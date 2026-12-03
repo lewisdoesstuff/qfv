@@ -503,6 +503,20 @@ impl Engine {
         }
     }
 
+    /// The bytes of `range` of texture `id` (and no other texture) are to be
+    /// uploaded at the next submission, though no write touched them
+    /// (WP-M20b): the texture was made after the title wrote them, at its
+    /// first use, and nothing else would ever mark them. Reported in the next
+    /// `begin_submission`'s `dirty_textures` with the other marks (united per
+    /// texture); no write-log entry, no push. The texture must be known to
+    /// the consumer by then (vk_tex marks after the texture is findable).
+    /// Empty ranges are ignored. Locks: `carry`, a leaf.
+    pub fn mark_texture(&self, id: TextureId, range: Range) {
+        if !range.is_empty() {
+            locked(&self.carry).marked.push((id, range));
+        }
+    }
+
     /// WP-M17: xmem mapped or unmapped pages in `range`: the textures over it
     /// are queued for the residency step to recompute their presence (levels
     /// whose pages are all mapped). Deduped; a no-op while the feed is off
@@ -1471,6 +1485,36 @@ mod tests {
                 (TextureId(2), Range::new(b + 0x20, 8)),
             ],
             "a write is seen at every alias of the page, a mark only where it was made"
+        );
+    }
+
+    /// WP-M20b: `mark_texture` names one texture and a range of its bytes for
+    /// the next plan, whatever else lies over the range (a texture made after
+    /// the title wrote its bytes: nothing else will ever mark them); empty
+    /// ranges are ignored; marks of one texture unite as the others do.
+    #[test]
+    fn mark_texture_names_that_texture_alone_for_the_next_plan() {
+        let e = engine();
+        let (a, b) = (A, A + 4 * PAGE);
+        e.map(a, pg(0));
+        e.textures.watch(TextureId(1), Range::new(a, PAGE));
+        e.textures.watch(TextureId(2), Range::new(a, PAGE)); // aliases t1
+        e.textures.watch(TextureId(3), Range::new(b, PAGE));
+        e.mark_texture(TextureId(1), Range::new(a, PAGE));
+        e.mark_texture(TextureId(3), Range::new(b, 0)); // empty: nothing
+        let plan = e.begin_submission(1, &[]);
+        assert_eq!(
+            plan.dirty_textures,
+            vec![(TextureId(1), Range::new(a, PAGE))]
+        );
+        assert!(plan.push.runs.is_empty() && plan.homeless.is_empty());
+        // Reported once; with a write in the same plan the texture's ranges unite.
+        assert!(e.begin_submission(2, &[]).dirty_textures.is_empty());
+        e.mark_texture(TextureId(3), Range::new(b, 0x1000));
+        e.mark_texture(TextureId(3), Range::new(b + 0x1000, 0x1000));
+        assert_eq!(
+            e.begin_submission(3, &[]).dirty_textures,
+            vec![(TextureId(3), Range::new(b, 0x2000))]
         );
     }
 

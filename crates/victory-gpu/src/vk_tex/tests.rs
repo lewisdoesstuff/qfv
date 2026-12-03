@@ -152,6 +152,9 @@ enum Op {
     RemoveLookups,
     ForgetDescriptors,
     FreeTitleMemory,
+    /// WP-M20b: the work of the list the release belongs to, which runs after
+    /// the hook's uploads.
+    ListWork,
     // WP-20b (`tests/residency.rs`). Images are the fake's own numbers
     // (`vk::Image::as_raw`), distinct for every texture and every swap.
     /// Phase 1: a new image made and its copy item submitted.
@@ -187,15 +190,33 @@ enum Op {
 /// `log` when the call was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SrcOp {
-    Guard { id: TextureId, subresources: usize },
-    Rearm { id: TextureId, at: usize },
-    Unguard { id: TextureId, at: usize },
+    Guard {
+        id: TextureId,
+        subresources: usize,
+    },
+    Rearm {
+        id: TextureId,
+        at: usize,
+    },
+    Unguard {
+        id: TextureId,
+        at: usize,
+    },
+    /// `mark_source`: the source bytes marked, and whether the texture was
+    /// already findable by id (a hook call from another thread must find it).
+    Mark {
+        id: TextureId,
+        bytes: u64,
+        found: bool,
+    },
 }
 
 struct FakeCard {
     /// WP-M20b: see [`SrcOp`]; `guard_ok` is what `guard_source` answers.
     src_ops: Mutex<Vec<SrcOp>>,
     guard_ok: AtomicBool,
+    /// Subresources one `record_upload` takes (`None`: all).
+    ring_limit: Mutex<Option<usize>>,
     log: Mutex<Vec<Op>>,
     // The backend's locks, taken by the calls that take them there:
     // `st` by `submitted`, `images` by create and retire, `views` by retire,
@@ -321,6 +342,7 @@ impl FakeCard {
             heap,
             src_ops: Mutex::new(Vec::new()),
             guard_ok: AtomicBool::new(true),
+            ring_limit: Mutex::new(None),
             engine: victory_mem::Engine::new(Range::new(0, 1 << 37)),
             scripted: Mutex::new(Default::default()),
             frame: AtomicU32::new(0),
@@ -522,16 +544,22 @@ impl TexCard for FakeCard {
         // Called under the submitter's lock, and (by the hook rule) with the
         // table's lock already let go.
         self.probe(true);
+        // WP-M20b: a staging ring that holds `ring_limit` subresources a call:
+        // the rest come back not done (as `tex::record_upload`'s full ring).
+        let limit = self.ring_limit.lock().unwrap().unwrap_or(usize::MAX);
+        let (done, left) = subresources.split_at(limit.min(subresources.len()));
         self.uploads_to
             .lock()
             .unwrap()
-            .push((t.image.as_raw(), subresources.to_vec()));
+            .push((t.image.as_raw(), done.to_vec()));
         self.push(Op::Upload {
             id: t.id,
-            subs: subresources.to_vec(),
+            subs: done.to_vec(),
         });
         tickets.push(Ticket(1000 + u64::from(t.id.0)));
-        Ok(self.not_done.lock().unwrap().clone())
+        let mut rest = left.to_vec();
+        rest.extend(self.not_done.lock().unwrap().iter().copied());
+        Ok(rest)
     }
 
     fn submitted(&self) -> GpuEpoch {
@@ -588,6 +616,35 @@ impl TexCard for FakeCard {
         self.probe(true);
         let at = self.log.lock().unwrap().len();
         self.src_ops.lock().unwrap().push(SrcOp::Rearm { id, at });
+    }
+
+    fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
+        // As the real one: the engine's mark of the whole extent; no submitter
+        // lock.
+        self.probe(false);
+        let start = source.subresources.iter().map(|s| s.0).min();
+        let end = source.subresources.iter().map(|s| s.0 + s.1).max();
+        let bytes: u64 = source.subresources.iter().map(|s| s.1).sum();
+        if let (Some(start), Some(end), true) = (start, end, bytes > 0) {
+            self.engine.mark_texture(
+                id,
+                Range {
+                    start: source.address + start,
+                    end: source.address + end,
+                },
+            );
+        }
+        let found = self
+            .textures
+            .lock()
+            .unwrap()
+            .upgrade()
+            .is_some_and(|t| t.by_id(id).is_some());
+        self.src_ops
+            .lock()
+            .unwrap()
+            .push(SrcOp::Mark { id, bytes, found });
+        bytes
     }
 
     fn unguard_source(&self, id: TextureId) {
@@ -1421,8 +1478,33 @@ fn the_hook_records_one_upload_per_texture_with_its_dirty_subresources() {
 
 // ---- WP-M20b: texture-source guards ----
 
+/// The guard calls (guard, re-arm, unguard); the initial marks are
+/// [`src_marks`].
 fn src_ops(card: &FakeCard) -> Vec<SrcOp> {
-    card.src_ops.lock().unwrap().clone()
+    card.src_ops
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|o| !matches!(o, SrcOp::Mark { .. }))
+        .cloned()
+        .collect()
+}
+
+fn src_marks(card: &FakeCard) -> Vec<SrcOp> {
+    card.src_ops
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o, SrcOp::Mark { .. }))
+        .cloned()
+        .collect()
+}
+
+/// The source bytes of a texture: the sum of its subresources.
+fn source_bytes(t: &VkTexture) -> u64 {
+    let cur = t.texture();
+    let s = cur.desc.source.as_ref().expect("a source");
+    s.subresources.iter().map(|r| r.1).sum()
 }
 
 /// Position of the first log entry that satisfies `f`.
@@ -1511,6 +1593,117 @@ fn a_texture_without_a_source_is_not_guarded() {
     assert!(src_ops(&card).is_empty(), "{:?}", src_ops(&card));
     let c = t.counters();
     assert_eq!((c.src_guarded, c.src_rearms), (0, 0));
+    assert_eq!((c.initial_marks, c.initial_mark_bytes), (0, 0), "no source");
+    assert!(src_marks(&card).is_empty());
+}
+
+/// WP-M20b, the run 1120 hole: a vk texture is made lazily, at its first use,
+/// so the title may have written its source long before: DirectStorage
+/// loads, CPU fills, the Bink planes. Nothing else would ever upload those
+/// bytes (the zero-filled image waits for a write that never comes). The
+/// create marks the whole source, after the guard (a store racing the create
+/// faults and marks again) and after the texture is findable by id (a hook
+/// call on another thread finds it), and counts it. The next submission's
+/// plan names every subresource, and the hook uploads all of them before the
+/// list's own work, with no later write.
+#[test]
+fn a_texture_made_over_bytes_the_title_wrote_earlier_is_uploaded_whole_at_the_next_release() {
+    let (t, card) = setup();
+    let a = make(&t, 1); // a 256x256 RGBA8 of two mips, class A source
+    let id = a.texture_id();
+    let total = source_bytes(&a);
+    assert_eq!(
+        src_marks(&card),
+        vec![SrcOp::Mark {
+            id,
+            bytes: total,
+            found: true
+        }]
+    );
+    assert!(
+        matches!(
+            card.src_ops.lock().unwrap()[..],
+            [SrcOp::Guard { .. }, SrcOp::Mark { .. }]
+        ),
+        "guard first, then mark: {:?}",
+        card.src_ops.lock().unwrap()
+    );
+    let c = t.counters();
+    assert_eq!((c.initial_marks, c.initial_mark_bytes), (1, total));
+
+    // The next submission: the plan drains the mark, the hook uploads, the
+    // list's work follows. No write anywhere.
+    let plan = card.engine.begin_submission(1, &[]);
+    assert_eq!(
+        plan.dirty_textures.iter().map(|d| d.0).collect::<Vec<_>>(),
+        vec![id]
+    );
+    t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+    card.push(Op::ListWork);
+    assert_eq!(
+        card.log(),
+        vec![
+            Op::Create(id),
+            Op::Upload {
+                id,
+                subs: vec![0, 1]
+            },
+            Op::ListWork
+        ],
+        "every subresource, before the list"
+    );
+    // Once: nothing more is marked.
+    assert!(
+        card.engine
+            .begin_submission(2, &[])
+            .dirty_textures
+            .is_empty()
+    );
+
+    // A source the engine does not guard (the card says not class B) is
+    // marked all the same.
+    card.guard_ok.store(false, Relaxed);
+    let b = make(&t, 2);
+    assert_eq!(t.counters().src_guarded, 1);
+    assert_eq!(t.counters().initial_marks, 2);
+    let plan = card.engine.begin_submission(3, &[]);
+    assert_eq!(
+        plan.dirty_textures.iter().map(|d| d.0).collect::<Vec<_>>(),
+        vec![b.texture_id()]
+    );
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// WP-M20b: a first upload bigger than the staging ring comes back partly not
+/// done. The rest is kept by id and finished by later hooks, each
+/// subresource once, and nothing is left when it is done.
+#[test]
+fn a_first_upload_bigger_than_the_ring_is_finished_by_later_releases() {
+    let (t, card) = setup();
+    *card.ring_limit.lock().unwrap() = Some(1);
+    let a = t
+        .get_or_create(key(1), &plain(256, 256, RGBA8, 4), addr(1))
+        .expect("create");
+    let id = a.texture_id();
+    let plan = card.engine.begin_submission(1, &[]);
+    t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+    // Later releases carry nothing new: the leftovers are retried by id.
+    for _ in 0..5 {
+        t.on_release_with(&rec(), &[], &mut Vec::new());
+    }
+    let ups: Vec<Vec<u32>> = card
+        .log()
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Upload { id: i, subs } if i == id => Some(subs),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ups, vec![vec![0], vec![1], vec![2], vec![3]], "each once");
+    let c = t.counters();
+    assert_eq!((c.hook_uploads, c.hook_not_done), (4, 3 + 2 + 1));
+    // The pending set is empty: a fifth call found nothing to do.
+    assert!(t.table.lock().unwrap().pending.is_empty());
 }
 
 /// The hook guards each dirty texture's source again **before** it reads any
@@ -2824,6 +3017,120 @@ fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_h
     drop(vt);
     assert!(t.release(&key(1), || {}, || {}, || {}));
     assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 0);
+}
+
+/// WP-M20b, on the real backend (class A reservation, as M20a's test): the
+/// title wrote the texture's bytes **before** its vk texture existed (made at
+/// first use). Nothing writes it afterwards and no harvest runs; the create
+/// marked the source, so the next submission's plan names the texture, the
+/// hook uploads it, and a read of the image after that upload (what a list
+/// recorded after the hook samples or copies) is the bytes. Run with
+/// `VICTORY_VK_VVL=1`. (Covers plan -> hook -> image on the real engine,
+/// staging ring and card; the recorder's own first use is vk-lead's path.)
+#[test]
+fn gpu_vk_tex_a_texture_made_over_bytes_written_before_holds_them_after_the_first_release() {
+    use crate::vk_arenas::{Arenas, BackendCard};
+    use crate::vk_heap::{Config, Heap, SourceClass, Space, WinSpace};
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let _ = victory_vk::device::take_messages();
+    let arenas = Arc::new(Arenas::new());
+    arenas.attach(Arc::new(BackendCard::new(backend)));
+    let len = MIB;
+    let at = WinSpace
+        .reserve(
+            len,
+            crate::vk_heap::REGION_LOWEST,
+            crate::vk_heap::REGION_HIGHEST,
+            true,
+        )
+        .expect("address space");
+    assert!(WinSpace.commit(at, len));
+    arenas.on_reserved(at as usize, len as usize, 0x2004, 0x3000);
+    arenas.on_committed(at as usize, len as usize);
+    let heap = Arc::new(Heap::with_config(
+        arenas.clone(),
+        Arc::new(WinSpace),
+        Arc::new(crate::vk_heap::testing::NeverLater),
+        Config::default(),
+    ));
+    let card = BackendTexCard::new(backend);
+    assert!(card.sources.set(heap.clone()).is_ok());
+    let t = Textures::new();
+    t.attach(Arc::new(card));
+    let desc = Desc {
+        layout: 1,
+        ..plain(64, 64, RGBA8, 1)
+    };
+    let size = victory_decode::texture::layout(&desc).unwrap().size as usize;
+    let source = at + 0x2000;
+    // The bytes are there first.
+    // SAFETY: committed memory of ours, `len` bytes, `source` inside it.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(source as *mut u8, size) };
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = 9u8.wrapping_add((i * 13 % 249) as u8);
+    }
+    let want = bytes.to_vec();
+    let _ = backend.engine.begin_submission(0, &[]); // earlier marks, gone
+    let vt = t.get_or_create(key(2), &desc, source).expect("made");
+    assert_eq!(vt.source_class(), SourceClass::TitleReservation);
+    assert_eq!(t.counters().initial_marks, 1);
+    let h = backend.submit.handle();
+    h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+        backend.prelude.record(d, cb)
+    })
+    .unwrap();
+    // The next submission: the plan names the texture; the hook uploads.
+    let plan = backend.engine.begin_submission(1, &[]);
+    let dirty: Vec<_> = plan
+        .dirty_textures
+        .iter()
+        .filter(|(id, _)| *id == vt.texture_id())
+        .copied()
+        .collect();
+    assert!(!dirty.is_empty(), "the create marked the source");
+    let mut tickets = Vec::new();
+    let epoch = h
+        .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+            t.on_release_with(
+                &Rec {
+                    device: Some(d),
+                    cb,
+                },
+                &dirty,
+                &mut tickets,
+            )
+        })
+        .unwrap();
+    assert!(!tickets.is_empty(), "the hook recorded an upload");
+    backend.staging.commit(&tickets, epoch);
+    assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());
+    backend.staging.recycle(epoch);
+    let got = backend
+        .read_back(
+            vt.texture().image,
+            vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            4,
+            epoch,
+        )
+        .expect("read back");
+    assert_eq!(got, want, "the image holds the bytes written before it");
+    // Nothing more is marked.
+    assert!(
+        !backend
+            .engine
+            .begin_submission(2, &[])
+            .dirty_textures
+            .iter()
+            .any(|(id, _)| *id == vt.texture_id())
+    );
+    let (errors, _warnings, first_error) = victory_vk::device::take_messages();
+    assert_eq!(errors, 0, "validation errors: {first_error:?}");
+    drop(vt);
+    assert!(t.release(&key(2), || {}, || {}, || {}));
 }
 
 #[test]

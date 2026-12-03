@@ -505,6 +505,16 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         victory_mem::guard::TexSourceCounters::default()
     }
 
+    /// Marks `id`'s whole source for upload at the next submission
+    /// (`Engine::mark_texture` over its extent): the title may have written
+    /// the bytes before the texture existed, and nothing else would ever
+    /// upload them. Returns the source bytes marked (0: nothing to mark).
+    /// Takes the engine's `carry` lock only.
+    fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
+        let _ = (id, source);
+        0
+    }
+
     // ---- WP-20b: residency ----
 
     /// The residency policy (the backend's): use stamps, `wanted`,
@@ -732,6 +742,24 @@ impl TexCard for BackendTexCard {
     }
     fn rearm_source(&self, id: TextureId) {
         self.backend.engine.rearm_texture_source(id);
+    }
+    fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
+        let start = source.subresources.iter().map(|s| s.0).min();
+        let end = source.subresources.iter().map(|s| s.0 + s.1).max();
+        let bytes: u64 = source.subresources.iter().map(|s| s.1).sum();
+        match (start, end) {
+            (Some(start), Some(end)) if bytes > 0 => {
+                self.backend.engine.mark_texture(
+                    id,
+                    Range {
+                        start: source.address + start,
+                        end: source.address + end,
+                    },
+                );
+                bytes
+            }
+            _ => 0,
+        }
     }
     fn unguard_source(&self, id: TextureId) {
         self.backend.engine.unguard_texture_source(id);
@@ -1143,6 +1171,11 @@ pub struct Counters {
     /// Re-arms the release hook made before an upload (one for each dirty
     /// texture it found).
     pub src_rearms: u64,
+    /// Textures marked whole at create (their source may hold bytes the title
+    /// wrote before the texture existed: nothing else would ever upload them),
+    /// and the source bytes those marks named.
+    pub initial_marks: u64,
+    pub initial_mark_bytes: u64,
     /// The engine's counters: textures guarded now and all-time, pages
     /// guarded, faults, collateral faults, marks the faults made, units
     /// opened, re-arms.
@@ -1154,6 +1187,8 @@ struct Counts {
     src_guarded: AtomicU64,
     src_unguarded: AtomicU64,
     src_rearms: AtomicU64,
+    initial_marks: AtomicU64,
+    initial_mark_bytes: AtomicU64,
     presence_recomputed: AtomicU64,
     presence_grows_queued: AtomicU64,
     presence_shrinks_started: AtomicU64,
@@ -1399,6 +1434,27 @@ impl Textures {
                 (_, false) => {}
             }
             drop(table);
+            // WP-M20b: the title may have written the source before this
+            // texture existed (it is made at first use): DirectStorage loads,
+            // CPU fills, the Bink planes. The image is zero; nothing would
+            // ever mark those bytes. So the whole source is marked, and the
+            // next submission's release hook uploads every subresource (what
+            // the card cannot take yet comes back not done and is retried by
+            // id). In this order: the guard came first (in `create`), so a
+            // store racing this create faults and marks again; the texture is
+            // findable by id (above), so a hook call on another thread that
+            // drains the mark finds it instead of skipping it; and the
+            // upload's read comes after both.
+            if let (Ok(a), true) = (&made, ours) {
+                let src = a.texture().desc.source.clone();
+                if let Some(src) = src {
+                    let bytes = card.mark_source(a.texture_id(), &src);
+                    if bytes > 0 {
+                        self.counts.initial_marks.fetch_add(1, Relaxed);
+                        self.counts.initial_mark_bytes.fetch_add(bytes, Relaxed);
+                    }
+                }
+            }
             // WP-M17: a map that landed between the presence read before the
             // create and the engine's watch (made by the create) was not
             // queued: the step checks every new texture once.
@@ -2309,6 +2365,8 @@ impl Textures {
             src_guarded: c.src_guarded.load(Relaxed),
             src_unguarded: c.src_unguarded.load(Relaxed),
             src_rearms: c.src_rearms.load(Relaxed),
+            initial_marks: c.initial_marks.load(Relaxed),
+            initial_mark_bytes: c.initial_mark_bytes.load(Relaxed),
             src: self
                 .card
                 .get()
@@ -2372,10 +2430,12 @@ fn source_tick(t: &Textures) {
         return;
     }
     let c = t.counters();
-    if c.src.registered == 0 && c.src.refused == 0 {
+    if c.src.registered == 0 && c.src.refused == 0 && c.initial_marks == 0 {
         return;
     }
     tracing::info!(
+        initial_marks = c.initial_marks,
+        initial_mark_bytes = c.initial_mark_bytes,
         guarded_now = c.src.live,
         registered = c.src.registered,
         refused_not_class_b = c.src.refused,
