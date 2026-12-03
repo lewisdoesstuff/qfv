@@ -1353,6 +1353,21 @@ impl Rev {
         self.by_key.get(key).is_some_and(|e| e.pending > 0)
     }
 
+    /// WP-M25 (read only): per `(key, texture id)`, how many slots name that
+    /// texture now. A key whose slots were written against another texture
+    /// (`KeySlots::id` differs) does not count; one whose slots wait for a
+    /// texture (`id` 0) does.
+    fn counts(&self, keys: &[(TexKey, u64)]) -> Vec<u32> {
+        keys.iter()
+            .map(|(key, id)| {
+                self.by_key
+                    .get(key)
+                    .filter(|e| e.id == 0 || e.id == *id)
+                    .map_or(0, |e| e.slots.len() as u32)
+            })
+            .collect()
+    }
+
     /// What a copy of `count` slots from `from` to `to` does to the map:
     /// the entries of the sources are copied, the destinations that had one
     /// and whose source has none lose it. Returns, per destination slot, what
@@ -1796,6 +1811,14 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     }
     count_tex(T_REPOINTS, 1);
     count_tex(T_REPOINTED, rewritten);
+}
+
+/// WP-M25 (read only; the card-budget audit's question "does any heap slot
+/// still name this texture?"): for each `(key, texture id)`, the number of
+/// slots that name it now (0: none). One lock of the reverse map for the
+/// whole slice, so a caller asks in chunks.
+pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
+    rev().counts(keys)
 }
 
 /// The texture of `key` was released (`Drop for Resource`, step 3 of
@@ -3246,6 +3269,32 @@ mod tests {
         assert_eq!(rev.drop_key(&a), 4);
         assert!(rev.slots_of(&a).is_empty());
         assert_eq!(rev.by_slot.len(), 1);
+    }
+
+    /// WP-M25: how many slots name a texture (the audit's read-only question).
+    #[test]
+    fn vk_cpu_rev_counts_the_slots_that_name_a_texture() {
+        let (a, b) = (TexKey::Resource(0xa0), TexKey::Resource(0xb0));
+        let mut rev = Rev::default();
+        rev.set(10, named(0xa0, 1, Some(5), false));
+        rev.set(11, named(0xa0, 1, Some(5), true));
+        rev.set(12, named(0xb0, 2, Some(6), false));
+        // A slot that waits for a texture (a null; the key's texture is not
+        // known yet) is a name too.
+        rev.set(30, named(0xc0, 0, None, false));
+        let c = TexKey::Resource(0xc0);
+        assert_eq!(
+            rev.counts(&[(a, 1), (b, 2), (c, 77), (TexKey::Resource(0xdead), 3)]),
+            vec![2, 1, 1, 0]
+        );
+        // The slots were written against texture 1: another texture of the
+        // key (a re-creation under the same key) is not named by them.
+        assert_eq!(rev.counts(&[(a, 9), (b, 2)]), vec![0, 1]);
+        // A slot rewritten with something else stops naming it.
+        rev.remove(10);
+        rev.remove(11);
+        assert_eq!(rev.counts(&[(a, 1)]), vec![0]);
+        assert!(rev.counts(&[]).is_empty());
     }
 
     // ---- through the vtables, on the card ----

@@ -372,6 +372,21 @@ impl ResidencyPolicy {
         }
     }
 
+    /// WP-M25 (read only): the last use of each of `ids`, in order: the later
+    /// of the locked stamp and the lock-free one, `None` for an id never
+    /// stamped (or whose use slot a later id took). One lock for the whole
+    /// call; an id the policy does not track still has its lock-free stamp.
+    /// The audit's age figures read it.
+    pub fn last_uses(&self, ids: &[TextureId]) -> Vec<Option<u32>> {
+        let g = self.lock();
+        ids.iter()
+            .map(|&t| match g.textures.get(&t) {
+                Some(tex) => self.last_use(t, tex),
+                None => self.fast_use(t),
+            })
+            .collect()
+    }
+
     /// Which of `candidates` should grow (WP-20b, vk-lead's call 6; this
     /// replaced the scan over every tracked texture). `candidates` are the
     /// textures the recorder noted as used while not fully resident. Returns
@@ -883,6 +898,31 @@ mod tests {
         p.note_use(TextureId(777), 60);
         p.note_use(TextureId(0), 60);
         assert_eq!(p.resident(TextureId(777)), None);
+    }
+
+    #[test]
+    fn last_uses_reads_both_kinds_of_stamp_and_changes_nothing() {
+        let p = ResidencyPolicy::new();
+        let (tracked_only, fast_only, both, never) =
+            (TextureId(5), TextureId(6), TextureId(7), TextureId(8));
+        // A tracked texture stamped under the lock, one noted lock-free, one
+        // with both (the later wins), one tracked but never stamped, and an id
+        // the policy does not track at all (only the lock-free stamp counts).
+        for t in [tracked_only, both, never] {
+            all_present_and_resident(&p, t);
+        }
+        p.stamp(&[tracked_only, both], 30);
+        p.note_use(fast_only, 12);
+        p.note_use(both, 44);
+        let ids = [tracked_only, fast_only, both, never, TextureId(999)];
+        assert_eq!(
+            p.last_uses(&ids),
+            vec![Some(30), Some(12), Some(44), None, None]
+        );
+        assert_eq!(p.last_uses(&[]), Vec::<Option<u32>>::new());
+        // Reading moves nothing.
+        assert_eq!(p.clock(), 44);
+        assert_eq!(p.resident(tracked_only).unwrap().last_used_frame, 30);
     }
 
     #[test]

@@ -46,6 +46,19 @@ pub(crate) struct Item {
     pub unmapped_src_bytes: u64,
     /// Residency may swap this image (sampled-only usage).
     pub eligible: bool,
+    // ---- WP-M25: superseded textures ----
+    /// Set by [`analyse`]: not the newest of its overlap cluster (the cluster
+    /// buckets' "old").
+    pub old: bool,
+    /// Set by [`analyse`]: a newer (larger id) live texture's source overlaps
+    /// this one's; and the newer ones cover its whole source range.
+    pub superseded: bool,
+    pub covered: bool,
+    /// Read for the `old` ones only, by the caller: the heap slots that name
+    /// the texture (`None`: not known) and the frame it was last named in
+    /// (`None`: never stamped).
+    pub slots: Option<u32>,
+    pub last_use: Option<u32>,
 }
 
 /// One bucket of overlap clusters.
@@ -74,6 +87,65 @@ impl Bucket {
     }
 }
 
+/// Textures and their image bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub textures: u64,
+    pub bytes: u64,
+}
+
+impl Tally {
+    fn add(&mut self, bytes: u64) {
+        self.textures += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// Last use younger than this many frames: "recent" (bucket 0).
+pub(crate) const AGE_RECENT: u32 = 60;
+/// Last use at least this many frames back: "idle" (bucket 2); between the
+/// two, bucket 1; never stamped, bucket 3.
+pub(crate) const AGE_IDLE: u32 = 600;
+/// The age buckets: `<AGE_RECENT`, `AGE_RECENT..AGE_IDLE`, `>=AGE_IDLE`, never.
+pub(crate) const AGES: usize = 4;
+pub(crate) const AGE_NAMES: [&str; AGES] = ["<60", "60-600", ">=600", "never"];
+
+/// The age bucket of a texture last named in frame `last` at clock `now`
+/// (wrapping; a stamp ahead of the clock is recent).
+pub(crate) fn age_bucket(now: u32, last: Option<u32>) -> usize {
+    let Some(last) = last else { return 3 };
+    let age = now.wrapping_sub(last);
+    if age > i32::MAX as u32 || age < AGE_RECENT {
+        0
+    } else if age < AGE_IDLE {
+        1
+    } else {
+        2
+    }
+}
+
+/// WP-M25: what the textures a newer one has superseded are, and how many of
+/// them the title could still be using.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Superseded {
+    /// The cluster buckets' old members (every member but the newest of each
+    /// overlap cluster): all, those named by no heap slot, and by last use.
+    pub old: Tally,
+    pub old_unnamed: Tally,
+    pub old_by_age: [Tally; AGES],
+    pub old_unnamed_by_age: [Tally; AGES],
+    /// Textures a newer live texture's source overlaps directly (a subset of
+    /// the old ones), and those whose whole range the newer ones cover.
+    pub direct: Tally,
+    pub direct_covered: Tally,
+    /// The retirable candidates by last use: directly overlapped by a newer
+    /// texture, sampled-only, named by no heap slot.
+    pub retirable_by_age: [Tally; AGES],
+    /// The heap slots were read for the old textures (else the "no slot"
+    /// figures are 0 because nothing was asked).
+    pub slots_known: bool,
+}
+
 /// What the audit found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Report {
@@ -94,6 +166,85 @@ pub(crate) struct Report {
     pub unmapped_src_bytes: u64,
     pub unmapped_image_bytes: u64,
     pub unmapped_image_bytes_eligible: u64,
+    /// WP-M25: set by the caller from [`tally`] once the old textures' slots
+    /// and last uses are read.
+    pub sup: Superseded,
+}
+
+/// WP-M25: the superseded-texture figures of `items` at clock `now`. Reads
+/// the flags [`analyse`] set and the slots and last uses the caller filled
+/// in for the old ones.
+pub(crate) fn tally(items: &[Item], now: u32) -> Superseded {
+    let mut s = Superseded::default();
+    for it in items {
+        let age = age_bucket(now, it.last_use);
+        let unnamed = it.slots == Some(0);
+        if it.old {
+            s.old.add(it.image_bytes);
+            s.old_by_age[age].add(it.image_bytes);
+            if unnamed {
+                s.old_unnamed.add(it.image_bytes);
+                s.old_unnamed_by_age[age].add(it.image_bytes);
+            }
+        }
+        if it.superseded {
+            s.direct.add(it.image_bytes);
+            if it.covered {
+                s.direct_covered.add(it.image_bytes);
+            }
+            if it.eligible && unnamed {
+                s.retirable_by_age[age].add(it.image_bytes);
+            }
+        }
+    }
+    s.slots_known = s.old.textures == 0 || items.iter().any(|i| i.old && i.slots.is_some());
+    s
+}
+
+/// Sets `superseded` and `covered` on every item with a source: a newer (larger
+/// id) item's source range overlaps it, and the newer ones' ranges together
+/// cover all of it. Items are taken newest first; `union` is the merged
+/// ranges of the ones taken so far, so one lookup says what overlaps.
+fn mark_superseded(items: &mut [Item]) {
+    use std::collections::BTreeMap;
+    use std::ops::Bound::Excluded;
+    let mut order: Vec<usize> = (0..items.len())
+        .filter(|&k| items[k].source && items[k].end > items[k].start)
+        .collect();
+    order.sort_unstable_by_key(|&k| std::cmp::Reverse(items[k].id));
+    let mut union: BTreeMap<u64, u64> = BTreeMap::new();
+    for k in order {
+        let (s, e) = (items[k].start, items[k].end);
+        // Bytes of [s, e) inside the union: the range that starts at or
+        // before `s` (it may reach in), then those that start inside.
+        let mut covered = 0;
+        if let Some((_, &b)) = union.range(..=s).next_back()
+            && b > s
+        {
+            covered += b.min(e) - s;
+        }
+        for (&a, &b) in union.range((Excluded(s), Excluded(e))) {
+            covered += b.min(e) - a;
+        }
+        if covered > 0 {
+            items[k].superseded = true;
+            items[k].covered = covered >= e - s;
+        }
+        // Into the union, merged with whatever it overlaps or touches.
+        let (mut ms, mut me) = (s, e);
+        if let Some((&a, &b)) = union.range(..=s).next_back()
+            && b >= s
+        {
+            ms = a;
+            me = me.max(b);
+            union.remove(&a);
+        }
+        while let Some((&a, &b)) = union.range(ms..=me).next() {
+            me = me.max(b);
+            union.remove(&a);
+        }
+        union.insert(ms, me);
+    }
 }
 
 /// Image bytes that stand for `unmapped` of `held` source bytes of an image
@@ -132,22 +283,25 @@ pub(crate) fn analyse(items: &mut [Item]) -> Report {
     }
     // Overlap: sorted by start, a texture joins the cluster while it starts
     // before the cluster's end (touching ranges do not overlap).
-    let mut ranged: Vec<Item> = items
-        .iter()
-        .copied()
-        .filter(|i| i.source && i.end > i.start)
+    let mut ranged: Vec<usize> = (0..items.len())
+        .filter(|&k| items[k].source && items[k].end > items[k].start)
         .collect();
-    ranged.sort_unstable_by_key(|i| (i.start, i.id));
+    ranged.sort_unstable_by_key(|&k| (items[k].start, items[k].id));
     let mut i = 0;
     while i < ranged.len() {
-        let mut end = ranged[i].end;
+        let mut end = items[ranged[i]].end;
         let mut j = i + 1;
-        while j < ranged.len() && ranged[j].start < end {
-            end = end.max(ranged[j].end);
+        while j < ranged.len() && items[ranged[j]].start < end {
+            end = end.max(items[ranged[j]].end);
             j += 1;
         }
-        let members = &ranged[i..j];
-        if members.len() > 1 {
+        if j - i > 1 {
+            let members: Vec<Item> = ranged[i..j].iter().map(|&k| items[k]).collect();
+            let newest = members.iter().map(|m| m.id).max().unwrap_or(0);
+            for &k in &ranged[i..j] {
+                items[k].old = items[k].id != newest;
+            }
+            let members = &members[..];
             let first = members[0];
             let same_shape = members.iter().all(|m| m.shape == first.shape);
             let same_range = members
@@ -163,6 +317,7 @@ pub(crate) fn analyse(items: &mut [Item]) -> Report {
         }
         i = j;
     }
+    mark_superseded(items);
     r
 }
 
@@ -215,9 +370,32 @@ pub(crate) fn format_line(
             x.old_bytes / MB
         )
     };
+    let tally = |x: &Tally| format!("{} textures, {} MB", x.textures, x.bytes / MB);
+    let ages = |a: &[Tally; AGES]| {
+        AGE_NAMES
+            .iter()
+            .zip(a)
+            .map(|(n, t)| format!("{n} frames [{}]", tally(t)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let s = &r.sup;
+    let superseded = format!(
+        "old in clusters [{}]; of them named by no heap slot [{}] (slots {}); old by last named: {}; no slot and last named: {}; \
+         directly overlapped by a newer texture [{}], covered whole [{}]; retirable (directly overlapped, sampled-only, no slot) by last named: {}",
+        tally(&s.old),
+        tally(&s.old_unnamed),
+        if s.slots_known { "read" } else { "not read" },
+        ages(&s.old_by_age),
+        ages(&s.old_unnamed_by_age),
+        tally(&s.direct),
+        tally(&s.direct_covered),
+        ages(&s.retirable_by_age),
+    );
     format!(
         "vk texture budget: made {} so far, released by the title {}, retired {}; live {} (resource keys {}, placed keys {}, no source {}), images {} MB | \
          overlapping live sources: same shape [{}]; same range in two formats [{}]; other [{}] | \
+         superseded: {} | \
          levels held over unmapped pages: {} textures, {} MB of source, ~{} MB of image (~{} MB in textures residency may swap) | \
          upload backlog: {} textures, {} subresources | \
          card: image arena {} MB from the driver, {} MB in use; sparse pool {} MB in blocks, {} MB free backings | \
@@ -233,6 +411,7 @@ pub(crate) fn format_line(
         b(&r.same_shape),
         b(&r.format_dup),
         b(&r.other),
+        superseded,
         r.unmapped_textures,
         r.unmapped_src_bytes / MB,
         r.unmapped_image_bytes / MB,
@@ -419,6 +598,242 @@ mod tests {
         assert_eq!(r.unmapped_src_bytes, 300);
         assert_eq!(r.unmapped_image_bytes, 250 + 500);
         assert_eq!(r.unmapped_image_bytes_eligible, 250);
+    }
+
+    fn flags(items: &[Item]) -> Vec<(u32, bool, bool, bool)> {
+        let mut v: Vec<_> = items
+            .iter()
+            .map(|i| (i.id, i.old, i.superseded, i.covered))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn a_texture_is_superseded_only_by_a_newer_one_that_overlaps_it() {
+        // The chain of a test above: A (id 3) over B (id 1) over-by C (id 2).
+        // The cluster's old members are everything but A (ids 1 and 2), but C
+        // overlaps only B, which is older: only B has a newer texture over it.
+        let mut v = [
+            tex(3, 0, 0x4000, 1, 10),
+            tex(1, 0x3000, 0x8000, 2, 30),
+            tex(2, 0x7000, 0xa000, 3, 20),
+        ];
+        analyse(&mut v);
+        assert_eq!(
+            flags(&v),
+            vec![
+                (1, true, true, false), // overlapped at both ends, the middle is free
+                (2, true, false, false),
+                (3, false, false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_range_the_newer_textures_cover_whole_is_covered() {
+        // id 1 sits inside id 2; ids 3 and 4 sit inside id 5; id 6 is only
+        // half covered (by id 9); id 7 is alone.
+        let mut v = [
+            tex(1, 0x1000, 0x2000, 1, 10),
+            tex(2, 0x0, 0x3000, 2, 10),
+            tex(5, 0x10000, 0x13000, 3, 10),
+            tex(3, 0x10000, 0x11800, 4, 10),
+            tex(4, 0x11800, 0x13000, 4, 10),
+            tex(6, 0x20000, 0x22000, 5, 10),
+            tex(9, 0x21000, 0x23000, 6, 10),
+            tex(7, 0x40000, 0x41000, 7, 10),
+        ];
+        analyse(&mut v);
+        let f = |id: u32| {
+            *flags(&v)
+                .iter()
+                .find(|t| t.0 == id)
+                .expect("the id is there")
+        };
+        assert_eq!(f(1), (1, true, true, true), "inside a newer one");
+        assert_eq!(f(2), (2, false, false, false), "the newest of its cluster");
+        // id 5 is the newest of its three: nothing is over it; 3 and 4 are older.
+        assert_eq!(f(5), (5, false, false, false));
+        assert_eq!(f(3), (3, true, true, true), "covered by id 5 whole");
+        assert_eq!(f(4), (4, true, true, true));
+        assert_eq!(f(6), (6, true, true, false), "half covered");
+        assert_eq!(f(9), (9, false, false, false));
+        assert_eq!(f(7), (7, false, false, false), "no neighbour");
+    }
+
+    #[test]
+    fn newer_ranges_that_touch_cover_what_they_span_and_a_gap_does_not() {
+        let mut v = [
+            tex(1, 0, 0x3000, 1, 10),
+            tex(5, 0, 0x1000, 2, 10),
+            tex(6, 0x1000, 0x2000, 3, 10),
+            tex(7, 0x2000, 0x3000, 4, 10),
+            tex(2, 0x10000, 0x13000, 1, 10),
+            tex(8, 0x10000, 0x11000, 2, 10),
+            tex(9, 0x12000, 0x13000, 3, 10),
+        ];
+        analyse(&mut v);
+        let f = |id: u32| *flags(&v).iter().find(|t| t.0 == id).unwrap();
+        assert_eq!(f(1), (1, true, true, true), "three pieces meet over it");
+        assert_eq!(f(2), (2, true, true, false), "a gap between the two");
+    }
+
+    #[test]
+    fn the_same_range_in_two_formats_supersedes_the_older() {
+        let mut v = [
+            tex(1, 0x40000, 0x80000, 1, 6),
+            tex(2, 0x40000, 0x80000, 2, 6),
+        ];
+        analyse(&mut v);
+        assert_eq!(
+            flags(&v),
+            vec![(1, true, true, true), (2, false, false, false)]
+        );
+    }
+
+    #[test]
+    fn age_buckets_use_the_wrapping_clock() {
+        assert_eq!(age_bucket(1000, Some(1000)), 0);
+        assert_eq!(age_bucket(1000, Some(941)), 0);
+        assert_eq!(age_bucket(1000, Some(940)), 1, "60 frames back");
+        assert_eq!(age_bucket(1000, Some(401)), 1);
+        assert_eq!(age_bucket(1000, Some(400)), 2, "600 frames back");
+        assert_eq!(age_bucket(1000, Some(0)), 2);
+        assert_eq!(age_bucket(1000, None), 3);
+        // Stamped ahead of the clock: recent. Across the wrap: 20 frames.
+        assert_eq!(age_bucket(1000, Some(1005)), 0);
+        assert_eq!(age_bucket(10, Some(u32::MAX - 9)), 0);
+        assert_eq!(age_bucket(400, Some(u32::MAX - 100)), 1, "501 frames");
+    }
+
+    #[test]
+    fn the_tally_splits_the_old_by_slot_and_by_last_use() {
+        let named = |n| Some(n);
+        let mut v = [
+            // The newest of the cluster: counted nowhere.
+            tex(9, 0, 0x1000, 1, 1000),
+            // Old, named by 2 slots, used 10 frames ago.
+            Item {
+                slots: named(2),
+                last_use: Some(990),
+                eligible: true,
+                ..tex(8, 0, 0x1000, 2, 500)
+            },
+            // Old, no slot, 300 frames ago: direct, sampled-only.
+            Item {
+                slots: named(0),
+                last_use: Some(700),
+                eligible: true,
+                ..tex(7, 0, 0x1000, 3, 400)
+            },
+            // Old, no slot, 900 frames ago, a render target (not eligible).
+            Item {
+                slots: named(0),
+                last_use: Some(100),
+                eligible: false,
+                ..tex(6, 0, 0x1000, 4, 300)
+            },
+            // Old, no slot, never stamped.
+            Item {
+                slots: named(0),
+                last_use: None,
+                eligible: true,
+                ..tex(5, 0, 0x1000, 5, 200)
+            },
+        ];
+        // The flags come from analyse (all five overlap, 9 is newest); the
+        // slots and uses were filled in above (analyse leaves them alone).
+        analyse(&mut v);
+        assert!(v.iter().filter(|i| i.old).count() == 4);
+        let s = tally(&v, 1000);
+        let t = |n, b| Tally {
+            textures: n,
+            bytes: b,
+        };
+        assert_eq!(s.old, t(4, 1400));
+        assert_eq!(s.old_unnamed, t(3, 900));
+        assert_eq!(s.old_by_age, [t(1, 500), t(1, 400), t(1, 300), t(1, 200)]);
+        assert_eq!(
+            s.old_unnamed_by_age,
+            [t(0, 0), t(1, 400), t(1, 300), t(1, 200)]
+        );
+        // Every old one is directly under id 9 (and the others newer than it).
+        assert_eq!(s.direct, t(4, 1400));
+        assert_eq!(s.direct_covered, t(4, 1400));
+        // Retirable: direct, sampled-only, no slot: ids 7 and 5.
+        assert_eq!(s.retirable_by_age, [t(0, 0), t(1, 400), t(0, 0), t(1, 200)]);
+        assert!(s.slots_known);
+        // Nothing read for the slots: the "no slot" figures stay 0 and say so.
+        let mut w = v;
+        for i in &mut w {
+            i.slots = None;
+        }
+        let s = tally(&w, 1000);
+        assert!(!s.slots_known);
+        assert_eq!(s.old_unnamed, Tally::default());
+        assert_eq!(s.retirable_by_age, [Tally::default(); AGES]);
+        assert_eq!(s.old, t(4, 1400));
+    }
+
+    /// The pass runs on a worker thread beside the title (run 1150: 51k
+    /// textures, 32 ms before the superseded maths; the pass may take ~100 ms).
+    #[test]
+    fn the_maths_on_51k_textures_with_long_chains_is_fast() {
+        let mut v: Vec<Item> = (0..51_000u32)
+            .map(|i| {
+                // Chains of ~30 textures that each reach into the next one,
+                // ids interleaved so no chain is in id order.
+                let chain = u64::from(i / 30);
+                let at = u64::from(i % 30);
+                let start = chain * 0x40_0000 + at * 0x8000;
+                Item {
+                    slots: Some(i % 3),
+                    last_use: Some(i % 2000),
+                    eligible: true,
+                    ..tex(
+                        i.wrapping_mul(2_654_435_761),
+                        start,
+                        start + 0x10000,
+                        u64::from(i % 7),
+                        4096,
+                    )
+                }
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let r = analyse(&mut v);
+        let s = tally(&v, 2000);
+        let took = t0.elapsed();
+        assert!(r.other.clusters > 1_000 && s.direct.textures > 30_000);
+        // An unoptimised test build on a shared machine took ~230 ms here; the
+        // optimised build is an order of magnitude less (the line's "this pass
+        // took" says). The bound only catches a quadratic step.
+        eprintln!("analyse + tally of 51k textures: {took:?}");
+        assert!(took.as_millis() < 2000, "{took:?}");
+    }
+
+    #[test]
+    fn the_superseded_figures_are_in_the_line() {
+        let mut v = [
+            Item {
+                slots: Some(0),
+                last_use: Some(0),
+                eligible: true,
+                ..tex(1, 0x10000, 0x20000, 1, 8 * MB)
+            },
+            tex(2, 0x10000, 0x20000, 1, 8 * MB),
+        ];
+        let mut r = analyse(&mut v);
+        r.sup = tally(&v, 5000);
+        let line = format_line(&r, 0, 0, Life::default(), Arenas::default(), 1);
+        for want in [
+            "superseded: old in clusters [1 textures, 8 MB]; of them named by no heap slot [1 textures, 8 MB] (slots read); ",
+            ">=600 frames [1 textures, 8 MB]",
+            "directly overlapped by a newer texture [1 textures, 8 MB], covered whole [1 textures, 8 MB]; retirable (directly overlapped, sampled-only, no slot) by last named: <60 frames [0 textures, 0 MB], 60-600 frames [0 textures, 0 MB], >=600 frames [1 textures, 8 MB]",
+        ] {
+            assert!(line.contains(want), "missing {want:?} in {line}");
+        }
     }
 
     #[test]

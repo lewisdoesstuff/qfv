@@ -578,6 +578,15 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         None
     }
 
+    /// WP-M25 (read only, the audit): per `(key, texture id)`, how many
+    /// descriptor-heap slots name that texture now (`vkdesc::slots_naming`).
+    /// An answer of another length than the question means "not known".
+    /// Default: not known.
+    fn slots_naming(&self, keys: &[(TexKey, u64)]) -> Vec<u32> {
+        let _ = keys;
+        Vec::new()
+    }
+
     /// The textures xmem's maps and unmaps touched since the last call
     /// (`Engine::take_presence_changed`).
     fn take_presence_changed(&self) -> Vec<TextureId> {
@@ -696,6 +705,9 @@ impl TexCard for BackendTexCard {
                 .engine
                 .levels_present(src.address, &src.subresources, desc.mips),
         )
+    }
+    fn slots_naming(&self, keys: &[(TexKey, u64)]) -> Vec<u32> {
+        crate::vkdesc::slots_naming(keys)
     }
     fn take_presence_changed(&self) -> Vec<TextureId> {
         self.backend.engine.take_presence_changed()
@@ -1017,11 +1029,20 @@ pub(crate) struct VkTexture {
     /// WP-M20a: the subresources the hook has uploaded (to tell a first
     /// upload from a re-upload). A leaf lock, taken under the submitter's.
     uploaded: Mutex<BTreeSet<u32>>,
+    /// WP-M25: a newer live texture's source overlapped this one's at the
+    /// last audit pass (`Textures::audit` sets it; the hook counts the marks
+    /// and uploads that land on such textures).
+    superseded: AtomicBool,
 }
 
 impl VkTexture {
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// WP-M25: see the field.
+    pub(crate) fn superseded(&self) -> bool {
+        self.superseded.load(Relaxed)
     }
 
     /// WP-M20a: the kind of memory the source bytes lay in at creation.
@@ -1131,6 +1152,28 @@ fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture) -> audit::Item {
         }
     }
     it
+}
+
+/// WP-M25: fills `slots` and `last_use` of the items [`audit::analyse`]
+/// marked old (`items[k]` is `live[k]`'s). In chunks, so the reverse map's
+/// lock and the policy's are held for a few hundred lookups at a time (the
+/// title's descriptor writes take both).
+fn read_old(card: &dyn TexCard, live: &[Arc<VkTexture>], items: &mut [audit::Item]) {
+    const CHUNK: usize = 512;
+    let old: Vec<usize> = (0..items.len()).filter(|&k| items[k].old).collect();
+    for chunk in old.chunks(CHUNK) {
+        let keys: Vec<(TexKey, u64)> = chunk
+            .iter()
+            .map(|&k| (live[k].key(), live[k].id()))
+            .collect();
+        let ids: Vec<TextureId> = chunk.iter().map(|&k| live[k].texture_id()).collect();
+        let slots = card.slots_naming(&keys);
+        let uses = card.policy().last_uses(&ids);
+        for (n, &k) in chunk.iter().enumerate() {
+            items[k].slots = (slots.len() == chunk.len()).then(|| slots[n]);
+            items[k].last_use = uses.get(n).copied().flatten();
+        }
+    }
 }
 
 /// A lock that a panic elsewhere does not make unusable (every update under
@@ -1307,6 +1350,18 @@ pub struct Counters {
     /// and the source bytes those marks named.
     pub initial_marks: u64,
     pub initial_mark_bytes: u64,
+    // ---- WP-M25: work that lands on superseded textures ----
+    /// Textures the release hook found dirty (one per texture per release),
+    /// and the ones among them that a newer live texture's source overlapped
+    /// at the last audit pass (`VkTexture::superseded`).
+    pub marks: u64,
+    pub marks_superseded: u64,
+    /// Subresources the hook uploaded, and their source bytes; the part of
+    /// both that went to superseded textures.
+    pub done_subs: u64,
+    pub done_subs_superseded: u64,
+    pub done_src_bytes: u64,
+    pub done_src_bytes_superseded: u64,
     /// The engine's counters: textures guarded now and all-time, pages
     /// guarded, faults, collateral faults, marks the faults made, units
     /// opened, re-arms.
@@ -1320,6 +1375,12 @@ struct Counts {
     src_rearms: AtomicU64,
     initial_marks: AtomicU64,
     initial_mark_bytes: AtomicU64,
+    marks: AtomicU64,
+    marks_superseded: AtomicU64,
+    done_subs: AtomicU64,
+    done_subs_superseded: AtomicU64,
+    done_src_bytes: AtomicU64,
+    done_src_bytes_superseded: AtomicU64,
     presence_recomputed: AtomicU64,
     presence_grows_queued: AtomicU64,
     presence_shrinks_started: AtomicU64,
@@ -1722,6 +1783,7 @@ impl Textures {
             dead: self.dead.clone(),
             class,
             uploaded: Mutex::new(BTreeSet::new()),
+            superseded: AtomicBool::new(false),
         }))
     }
 
@@ -1779,8 +1841,19 @@ impl Textures {
         };
         let card = self.card.get().map(|c| &**c);
         let mut items: Vec<audit::Item> = live.iter().map(|a| audit_item(card, a)).collect();
+        let mut report = audit::analyse(&mut items);
+        // WP-M25: the textures a newer one overlaps are flagged (the hook
+        // counts what lands on them), and for the old ones of the overlap
+        // clusters the heap slots that name them and their last use are read.
+        for (a, it) in live.iter().zip(&items) {
+            a.superseded.store(it.superseded, Relaxed);
+        }
+        if let Some(card) = card {
+            read_old(card, &live, &mut items);
+            report.sup = audit::tally(&items, card.policy().clock());
+        }
         drop(live);
-        (audit::analyse(&mut items), pending_textures, pending_subs)
+        (report, pending_textures, pending_subs)
     }
 
     /// The release hook's lookup: the live texture with this engine id.
@@ -2051,6 +2124,15 @@ impl Textures {
         }
     }
 
+    /// WP-M25: a dirty texture in a release's plan, and whether a newer live
+    /// texture had overlapped its source at the last audit pass.
+    fn count_mark(&self, t: &VkTexture) {
+        self.counts.marks.fetch_add(1, Relaxed);
+        if t.superseded() {
+            self.counts.marks_superseded.fetch_add(1, Relaxed);
+        }
+    }
+
     /// WP-M23b: the stop's cheap half for a texture the walk did not visit,
     /// when this release's plan named it dirty: its source is guarded again
     /// (the same re-arm the visit makes), its subresources are worked out from
@@ -2070,6 +2152,7 @@ impl Textures {
         };
         card.rearm_source(id);
         self.counts.src_rearms.fetch_add(1, Relaxed);
+        self.count_mark(&t);
         let mut subs = BTreeSet::new();
         {
             let shape = t.texture();
@@ -2118,6 +2201,7 @@ impl Textures {
             if item.dirty {
                 card.rearm_source(item.id);
                 self.counts.src_rearms.fetch_add(1, Relaxed);
+                self.count_mark(&t);
             }
             // The subresources come from the description (the same for every
             // image of the texture).
@@ -2154,12 +2238,30 @@ impl Textures {
                     {
                         let k = t.class.index();
                         let mut seen = lock(&t.uploaded);
+                        let (mut done, mut bytes) = (0u64, 0u64);
                         for &s in subs.iter().filter(|s| !rest.contains(s)) {
                             if seen.insert(s) {
                                 self.counts.class_uploads[k].fetch_add(1, Relaxed);
                             } else {
                                 self.counts.class_reuploads[k].fetch_add(1, Relaxed);
                             }
+                            done += 1;
+                            bytes += cur
+                                .desc
+                                .source
+                                .as_ref()
+                                .and_then(|src| src.subresources.get(s as usize))
+                                .map_or(0, |sub| sub.1);
+                        }
+                        // WP-M25: what was uploaded, and the part that went to
+                        // a texture a newer one has superseded.
+                        self.counts.done_subs.fetch_add(done, Relaxed);
+                        self.counts.done_src_bytes.fetch_add(bytes, Relaxed);
+                        if t.superseded() {
+                            self.counts.done_subs_superseded.fetch_add(done, Relaxed);
+                            self.counts
+                                .done_src_bytes_superseded
+                                .fetch_add(bytes, Relaxed);
                         }
                     }
                     if !rest.is_empty() {
@@ -2686,6 +2788,12 @@ impl Textures {
             src_rearms: c.src_rearms.load(Relaxed),
             initial_marks: c.initial_marks.load(Relaxed),
             initial_mark_bytes: c.initial_mark_bytes.load(Relaxed),
+            marks: c.marks.load(Relaxed),
+            marks_superseded: c.marks_superseded.load(Relaxed),
+            done_subs: c.done_subs.load(Relaxed),
+            done_subs_superseded: c.done_subs_superseded.load(Relaxed),
+            done_src_bytes: c.done_src_bytes.load(Relaxed),
+            done_src_bytes_superseded: c.done_src_bytes_superseded.load(Relaxed),
             src: self
                 .card
                 .get()
@@ -2869,6 +2977,12 @@ fn log_sources(t: &Textures, reason: &str, force: bool) {
         units_rearmed = c.src.rearmed_units,
         remaps = c.src.remaps,
         released = c.src_unguarded,
+        marks = c.marks,
+        marks_superseded = c.marks_superseded,
+        done_subs = c.done_subs,
+        done_subs_superseded = c.done_subs_superseded,
+        done_src_bytes = c.done_src_bytes,
+        done_src_bytes_superseded = c.done_src_bytes_superseded,
         hook_not_done = c.hook_not_done,
         walk_stopped = c.walk_stopped,
         walk_skipped = c.walk_skipped,
