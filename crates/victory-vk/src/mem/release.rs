@@ -855,6 +855,7 @@ pub(crate) mod tests {
             staged: vec![],
             counters: Default::default(),
             arena: CmdArena::detached(),
+            seq: 0,
         }
     }
 

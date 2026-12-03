@@ -2111,6 +2111,7 @@ mod tests {
                 staged: Vec::new(),
                 counters: Default::default(),
                 arena,
+                seq: 0,
             }
         }
 
