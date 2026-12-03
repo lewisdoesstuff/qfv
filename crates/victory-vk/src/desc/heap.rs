@@ -2037,6 +2037,38 @@ mod tests {
     }
 
     #[test]
+    fn vk_gpu_storage_descriptor_bytes_of_misaligned_addresses() {
+        // Neon 12-03 (run 1231: misaligned_ssbo_ro 238k, the geometry spikes): whether
+        // a storage descriptor below minStorageBufferOffsetAlignment keeps the
+        // address's low bits, or the card rounds them away.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let heap = Heap::new(dev, 64).unwrap();
+        let buf = dev.buffer(4096, usage(), host()).unwrap();
+        for (i, off) in [256u64, 260, 264, 268, 272].into_iter().enumerate() {
+            let address = buf.address + off;
+            heap.write_buffer(
+                dev,
+                i as u32 + 1,
+                &BufferDesc::Storage {
+                    address,
+                    len: 1024,
+                    writable: false,
+                },
+                None,
+            )
+            .unwrap();
+            eprintln!(
+                "storage {address:#x} (+{}): {:02x?}",
+                off - 256,
+                heap.slot_bytes(i as u32 + 1).unwrap()
+            );
+        }
+        dev.free(&buf);
+        heap.destroy(dev);
+    }
+
+    #[test]
     fn vk_gpu_a_store_through_an_image_null_read_as_a_buffer_is_dropped() {
         // r1s (runs 1137/1138): on the 5070 Ti an image's null descriptor is
         // ff ff ff ff then zeros, and zero bytes are texture header 0, not a
