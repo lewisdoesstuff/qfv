@@ -96,6 +96,9 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
             return None;
         }
         crate::gate::card("backend::vk()");
+        // r1x (run 1150): a stall with no device loss names its threads.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::hang::start();
         let cfg = victory_vk::backend::Config {
             vvl: std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"),
             // The title's own heap size (one host slot per title slot) and

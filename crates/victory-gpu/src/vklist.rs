@@ -1359,6 +1359,23 @@ fn tables_state(tables: &[(u8, u64, u32)]) -> String {
         .collect()
 }
 
+/// The mirror's view in each written slot of `tables` (the first
+/// [`TABLE_LOOK`] of each): the texture, its format and source, and the
+/// draws, clears and copies that wrote it (`vkdesc::slot_text`).
+fn tables_named(tables: &[(u8, u64, u32)]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for &(r, _, base) in tables {
+        for slot in base..base.saturating_add(TABLE_LOOK) {
+            if crate::vkdesc::kind_at(slot).is_some() {
+                let (text, _, _) = crate::vkdesc::slot_text(slot);
+                let _ = write!(out, "\n      root {r} {text}");
+            }
+        }
+    }
+    out
+}
+
 /// After an Execute's descriptor sync (t1): the watched calls not looked at
 /// since are looked at again (the first 16 said). Called by `queue.rs`.
 pub(crate) fn watched_after_sync() {
@@ -1368,7 +1385,9 @@ pub(crate) fn watched_after_sync() {
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
     for w in q.iter_mut().filter(|w| w.t1.is_none()) {
-        let state = tables_state(&w.tables);
+        // r1x (run 1150: the composite's slots were TM on colour and black
+        // frames alike): what each written slot names after the sync.
+        let state = tables_state(&w.tables) + &tables_named(&w.tables);
         if crate::capture::wanted(w.frame) || SAID.fetch_add(1, Relaxed) < 16 {
             let head = w.text.lines().next().unwrap_or("");
             tracing::info!(
