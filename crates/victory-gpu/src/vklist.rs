@@ -1014,6 +1014,7 @@ impl Side {
         rec.set_pipeline(&pipe);
         record(rec);
         ambient_after(rec, &roots[1], shader);
+        claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader));
         if flip::uav_targets_on() {
             note_uav_targets(&roots[1], shader);
         }
@@ -1399,6 +1400,7 @@ impl Side {
             rec.set_topology(primitive);
         }
         keep_call(rec, "draw", shaders, &roots[0], heaps);
+        claim_table_uavs(rec, &roots[0], shaders);
         rec.set_pipeline(&pipe);
         if rect {
             count(C::RectDraws, 1);
@@ -3051,6 +3053,63 @@ fn ambient_after(rec: &mut Recorder, roots: &[Root], shader: &Shader) {
 /// UAV, which the target log does not see): each texture UAV a dispatch's
 /// tables name, resolved as the heap would, counted per texture (or per
 /// shader when it resolves to no texture).
+/// Whether table UAV buffers are claimed as GPU writes (on unless
+/// `VICTORY_VK_TABLE_UAV_CLAIM=0`).
+fn table_uav_claim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TABLE_UAV_CLAIM").map_or(true, |v| v != "0"))
+}
+
+/// main 12-03 (run 1231: gpu_owned=0, fetched=0; the HUD's glyphs, the
+/// frame-to-frame geometry spikes): a writable buffer a program reaches
+/// through a descriptor table is a GPU write, as D3D12 notes it
+/// (`draw.rs`, `shadow.gpu_writes`). vk claimed only root windows and root
+/// UAVs, so what shaders wrote through the heap never went back to the
+/// title, and the next upload of that memory put the title's stale bytes
+/// over the card's.
+fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pipeline::Shader>]) {
+    if !table_uav_claim_on() {
+        return;
+    }
+    static CLAIMS: AtomicU64 = AtomicU64::new(0);
+    for shader in shaders {
+        let Some(t) = shader.translated() else {
+            continue;
+        };
+        for u in t.used.iter().filter(|u| {
+            u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
+        }) {
+            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                continue;
+            };
+            if let crate::vkdesc::Plan::Buffer {
+                address,
+                len,
+                writable: true,
+                ..
+            } = crate::vkdesc::plan(&v, |r| {
+                crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+            }) && len > 0
+            {
+                rec.note_gpu_write_as(Range::new(address, len), "table-uav");
+                let n = CLAIMS.fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() && n >= 1024 {
+                    tracing::info!(count = n, "vk: table UAV buffers claimed as GPU writes");
+                } else if n == 1 {
+                    tracing::info!(
+                        address = format_args!("{address:#x}"),
+                        len,
+                        "vk: the first table UAV buffer claimed as a GPU write"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn note_uav_targets(roots: &[Root], shader: &Shader) {
     let Some(t) = shader.translated() else {
         return;
