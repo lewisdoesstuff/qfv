@@ -195,6 +195,11 @@ use victory_vk::mem::residency::Swap;
 use victory_vk::mem::staging::Ticket;
 use victory_vk::tex;
 
+use crate::vk_heap::SourceClass;
+
+/// The textures of each source class logged in full (WP-M20a).
+const CLASS_LOGGED: u32 = 16;
+
 mod feed;
 mod presence;
 use presence::Grow;
@@ -452,6 +457,21 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         let _ = id;
     }
 
+    /// WP-M20a: texture `id` was made with its source at `address`, `bytes`
+    /// long: which kind of title memory that is
+    /// (`vk_heap::register_texture`: the watched kinds also join the set the
+    /// CPU-write harvest reads). Default: unknown.
+    fn register_source(&self, id: u64, address: u64, bytes: u64) -> SourceClass {
+        let _ = (id, address, bytes);
+        SourceClass::Unhomed
+    }
+
+    /// WP-M20a: texture `id` is released or gone: its range leaves the
+    /// harvest (idempotent). Takes no submitter lock.
+    fn forget_source(&self, id: u64) {
+        let _ = id;
+    }
+
     // ---- WP-20b: residency ----
 
     /// The residency policy (the backend's): use stamps, `wanted`,
@@ -542,6 +562,10 @@ pub(crate) struct BackendTexCard {
     /// The gpu tests' frame clock (`u64::MAX`: the process's `frame::current`).
     #[cfg(test)]
     frame_override: AtomicU64,
+    /// The gpu tests' own title heap (the real card otherwise uses the
+    /// process-global one).
+    #[cfg(test)]
+    pub(crate) sources: OnceLock<Arc<crate::vk_heap::Heap>>,
 }
 
 impl BackendTexCard {
@@ -554,6 +578,8 @@ impl BackendTexCard {
             ),
             #[cfg(test)]
             frame_override: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            sources: OnceLock::new(),
         }
     }
 
@@ -648,6 +674,20 @@ impl TexCard for BackendTexCard {
     fn forget_watch(&self, id: TextureId) {
         self.backend.engine.textures.forget(id);
         self.backend.policy.forget(id);
+    }
+    fn register_source(&self, id: u64, address: u64, bytes: u64) -> SourceClass {
+        #[cfg(test)]
+        if let Some(h) = self.sources.get() {
+            return h.register_texture(id, address, bytes);
+        }
+        crate::vk_heap::register_texture(id, address, bytes)
+    }
+    fn forget_source(&self, id: u64) {
+        #[cfg(test)]
+        if let Some(h) = self.sources.get() {
+            return h.forget_texture(id);
+        }
+        crate::vk_heap::forget_texture(id)
     }
     fn policy(&self) -> &victory_mem::resid::ResidencyPolicy {
         &self.backend.policy
@@ -843,11 +883,21 @@ pub(crate) struct VkTexture {
     /// Set once, at Release ([`Textures::release`]).
     last: OnceLock<GpuEpoch>,
     dead: Arc<DeadQueue>,
+    /// WP-M20a: where the source bytes were when the texture was made.
+    class: SourceClass,
+    /// WP-M20a: the subresources the hook has uploaded (to tell a first
+    /// upload from a re-upload). A leaf lock, taken under the submitter's.
+    uploaded: Mutex<BTreeSet<u32>>,
 }
 
 impl VkTexture {
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// WP-M20a: the kind of memory the source bytes lay in at creation.
+    pub(crate) fn source_class(&self) -> SourceClass {
+        self.class
     }
 
     pub(crate) fn key(&self) -> TexKey {
@@ -994,6 +1044,21 @@ pub struct Counters {
     /// Textures made with the UAV flag whose STORAGE usage was dropped
     /// because the image is depth/stencil (WP-M18b).
     pub storage_dropped_depth: u64,
+    // ---- WP-M20a: textures by where their source bytes are ----
+    /// Textures made, and the bytes of their sources (the extent the
+    /// subresources cover; the footprint for a texture with no source), by
+    /// [`SourceClass`] (index: [`SourceClass::index`]).
+    pub class_created: [u64; SourceClass::COUNT],
+    pub class_bytes: [u64; SourceClass::COUNT],
+    /// Subresource uploads the hook did, by class: the first upload of each
+    /// subresource, and the ones after it (a class whose CPU writes the
+    /// engine never learns of shows none: the planes of run 1120's intro
+    /// movie were the question).
+    pub class_uploads: [u64; SourceClass::COUNT],
+    pub class_reuploads: [u64; SourceClass::COUNT],
+    /// Textures logged in full (the first 16 of each class from
+    /// `VICTORY_VK_PLANE_LOG_FROM_FRAME`, default 65).
+    pub class_logged: [u64; SourceClass::COUNT],
     // ---- WP-M17: residency able to go live ----
     /// Textures whose presence the step recomputed (a map or unmap of their
     /// pages, or the one check after the create).
@@ -1044,6 +1109,12 @@ struct Counts {
     swap_refused_usage: AtomicU64,
     pressure_zero_steps: AtomicU64,
     storage_dropped_depth: AtomicU64,
+    class_created: [AtomicU64; SourceClass::COUNT],
+    class_bytes: [AtomicU64; SourceClass::COUNT],
+    class_uploads: [AtomicU64; SourceClass::COUNT],
+    class_reuploads: [AtomicU64; SourceClass::COUNT],
+    /// Textures logged in full so far, by class (the first 16 of each).
+    class_logged: [AtomicU32; SourceClass::COUNT],
     created: AtomicU64,
     retired: AtomicU64,
     retired_unreleased: AtomicU64,
@@ -1084,6 +1155,9 @@ pub(crate) struct Textures {
     shrink_frames: AtomicU32,
     /// When the presence backlog was last logged (`card.now_ms()`, 0: never).
     backlog_logged_ms: AtomicU64,
+    /// WP-M20a: the first 16 textures of each source class are logged only
+    /// from this frame on ([`log_from_frame_from_env`]; 0 until `attach`).
+    log_from_frame: AtomicU32,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -1317,11 +1391,60 @@ impl Textures {
         }
         // WP-M18b: over the title heap's unwatched Buffer region, the CPU's
         // texel writes are never seen: counted and logged.
-        crate::vk_heap::note_texture(
-            address,
-            victory_decode::texture::footprint(desc).map_or(0, |a| a.size),
-            desc.format as u32,
-        );
+        let footprint = victory_decode::texture::footprint(desc).map_or(0, |a| a.size);
+        crate::vk_heap::note_texture(address, footprint, desc.format as u32);
+        // WP-M20a: where the source bytes are (and, for the write-watched
+        // kinds, the range joins the CPU-write harvest).
+        let (class, bytes) = match &td.source {
+            None => (SourceClass::NoSource, footprint),
+            Some(s) => {
+                let extent = s
+                    .subresources
+                    .iter()
+                    .map(|&(o, l)| o + l)
+                    .max()
+                    .unwrap_or(0);
+                let bytes = if extent == 0 { footprint } else { extent };
+                (card.register_source(id, address, bytes), bytes)
+            }
+        };
+        let k = class.index();
+        self.counts.class_created[k].fetch_add(1, Relaxed);
+        self.counts.class_bytes[k].fetch_add(bytes, Relaxed);
+        // The first 16 of each class from `VICTORY_VK_PLANE_LOG_FROM_FRAME` on
+        // (the cap counts from there: run 1121 filled every cap before the
+        // intro movie began). A load first: once full a class pays no more
+        // contended adds.
+        let seen = &self.counts.class_logged[k];
+        if card.frame() >= self.log_from_frame.load(Relaxed)
+            && seen.load(Relaxed) < CLASS_LOGGED
+            && seen.fetch_add(1, Relaxed) < CLASS_LOGGED
+        {
+            tracing::info!(
+                class = class.name(),
+                at = format_args!("{address:#x}"),
+                bytes,
+                format = desc.format,
+                dxgi = td.dxgi,
+                width = td.extent.width,
+                height = td.extent.height,
+                depth = td.extent.depth,
+                mips = td.mips,
+                layers = td.layers,
+                tiling = td.source.as_ref().map(|s| s.tiling),
+                flags = format_args!(
+                    "{:#x} {}{}{}{}",
+                    desc.flags,
+                    if desc.flags & 1 != 0 { "RT " } else { "" },
+                    if desc.flags & 2 != 0 { "DS " } else { "" },
+                    if desc.flags & 4 != 0 { "UAV " } else { "" },
+                    if desc.flags & 8 != 0 { "deny-SRV" } else { "" },
+                ),
+                frame = card.frame(),
+                no_source = ?why,
+                "vk texture by source class"
+            );
+        }
         Ok(Arc::new(VkTexture {
             id,
             key,
@@ -1330,6 +1453,8 @@ impl Textures {
             cur: RwLock::new(TexImage::new(made, self.dead.clone())),
             last: OnceLock::new(),
             dead: self.dead.clone(),
+            class,
+            uploaded: Mutex::new(BTreeSet::new()),
         }))
     }
 
@@ -1389,6 +1514,8 @@ impl Textures {
                 continue;
             }
             gone.push(tex.id);
+            // A texture dropped without a Release still has its range.
+            card.forget_source(u64::from(tex.id.0));
             card.retire(tex, last);
             self.counts.retired.fetch_add(1, Relaxed);
             self.dead.depth.fetch_sub(1, Relaxed);
@@ -1450,6 +1577,9 @@ impl Textures {
         let last = held.as_ref().and_then(|a| {
             let card = self.card.get()?;
             card.forget_watch(a.texture_id());
+            // WP-M20a: the title memory may be reused before the deferred
+            // retire: its source range leaves the CPU-write harvest now.
+            card.forget_source(a.id());
             Some(card.submitted())
         });
         // 3.
@@ -1571,6 +1701,18 @@ impl Textures {
             match card.record_upload(rec, &cur, &subs, uploads) {
                 Ok(rest) => {
                     self.counts.hook_uploads.fetch_add(1, Relaxed);
+                    // WP-M20a: first upload of a subresource, or another.
+                    {
+                        let k = t.class.index();
+                        let mut seen = lock(&t.uploaded);
+                        for &s in subs.iter().filter(|s| !rest.contains(s)) {
+                            if seen.insert(s) {
+                                self.counts.class_uploads[k].fetch_add(1, Relaxed);
+                            } else {
+                                self.counts.class_reuploads[k].fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
                     if !rest.is_empty() {
                         self.counts
                             .hook_not_done
@@ -2005,6 +2147,12 @@ impl Textures {
         true
     }
 
+    /// WP-M20a: the frame (`TexCard::frame`) from which textures are logged
+    /// in full per source class.
+    pub(crate) fn set_log_from_frame(&self, frame: u32) {
+        self.log_from_frame.store(frame, Relaxed);
+    }
+
     /// D2: a `create_heap` call of `bytes`.
     pub(crate) fn note_heap(&self, bytes: u64) {
         self.counts.heap_calls.fetch_add(1, Relaxed);
@@ -2045,6 +2193,13 @@ impl Textures {
             swap_refused_usage: c.swap_refused_usage.load(Relaxed),
             pressure_zero_steps: c.pressure_zero_steps.load(Relaxed),
             storage_dropped_depth: c.storage_dropped_depth.load(Relaxed),
+            class_created: std::array::from_fn(|i| c.class_created[i].load(Relaxed)),
+            class_bytes: std::array::from_fn(|i| c.class_bytes[i].load(Relaxed)),
+            class_uploads: std::array::from_fn(|i| c.class_uploads[i].load(Relaxed)),
+            class_reuploads: std::array::from_fn(|i| c.class_reuploads[i].load(Relaxed)),
+            class_logged: std::array::from_fn(|i| {
+                u64::from(c.class_logged[i].load(Relaxed).min(CLASS_LOGGED))
+            }),
             presence_recomputed: c.presence_recomputed.load(Relaxed),
             presence_grows_queued: c.presence_grows_queued.load(Relaxed),
             presence_shrinks_started: c.presence_shrinks_started.load(Relaxed),
@@ -2120,12 +2275,24 @@ pub fn note_use(id: TextureId, frame: u32) {
     }
 }
 
+/// The frame from which the first 16 textures of each source class are logged
+/// in full: `VICTORY_VK_PLANE_LOG_FROM_FRAME` (default 65), the one setting
+/// that moves the plane log of vk-lead's list code too. Read here with the
+/// same name and default, not through their code.
+pub(crate) fn log_from_frame_from_env() -> u32 {
+    std::env::var("VICTORY_VK_PLANE_LOG_FROM_FRAME")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(65)
+}
+
 /// The backend exists: the table gets its card and the release hook goes in.
 pub fn attach(backend: &'static victory_vk::backend::Backend) {
     let t = global();
     if !t.attach(Arc::new(BackendTexCard::new(backend))) {
         tracing::warn!("vk_tex: a card was already attached");
     }
+    t.set_log_from_frame(log_from_frame_from_env());
     if residency_on() {
         t.set_presence(true);
         if let Some(n) = presence::shrink_frames_from_env() {

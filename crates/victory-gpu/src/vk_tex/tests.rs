@@ -267,6 +267,12 @@ struct FakeCard {
     feed_reads: Arc<AtomicU64>,
     /// Presence calls and the engine feed's switch, as the textures made them.
     presence_calls: AtomicU64,
+    // ---- WP-M20a ----
+    /// The title memory the sources are classified against: a glue that
+    /// records reservations (no card), and a heap over a fake address space.
+    glue: Arc<crate::vk_arenas::Arenas>,
+    space: Arc<crate::vk_heap::testing::DirtySpace>,
+    heap: Arc<crate::vk_heap::Heap>,
 }
 
 impl FakeCard {
@@ -289,7 +295,17 @@ impl FakeCard {
                 }
             })
         };
+        let glue = Arc::new(crate::vk_arenas::Arenas::new());
+        let space = Arc::new(crate::vk_heap::testing::DirtySpace::default());
+        let heap = Arc::new(crate::vk_heap::Heap::new(
+            glue.clone(),
+            space.clone(),
+            Arc::new(crate::vk_heap::testing::NeverLater),
+        ));
         FakeCard {
+            glue,
+            space,
+            heap,
             engine: victory_mem::Engine::new(Range::new(0, 1 << 37)),
             scripted: Mutex::new(Default::default()),
             frame: AtomicU32::new(0),
@@ -532,6 +548,14 @@ impl TexCard for FakeCard {
         self.watch_forgets.lock().unwrap().push((id, at));
         self.engine.textures.forget(id);
         self.policy.forget(id);
+    }
+
+    fn register_source(&self, id: u64, address: u64, bytes: u64) -> crate::vk_heap::SourceClass {
+        self.heap.register_texture(id, address, bytes)
+    }
+
+    fn forget_source(&self, id: u64) {
+        self.heap.forget_texture(id);
     }
 
     fn presence(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
@@ -1486,6 +1510,227 @@ fn a_texture_over_unwatched_title_heap_memory_is_counted() {
     assert_eq!(vk_heap::unwatched_textures().0, before.0 + 2);
 }
 
+// ---- WP-M20a: textures by where their source bytes are ----
+
+/// A class A reservation of 16 MiB at `at` (what xmem tells the glue).
+fn reserve_class_a(card: &FakeCard, at: u64) {
+    card.glue
+        .on_reserved(at as usize, (16 * MIB) as usize, 0x2004, 0x3000);
+    card.glue.on_committed(at as usize, (16 * MIB) as usize);
+}
+
+/// Every class is counted at create (count and the bytes the source covers),
+/// including a texture with no source and one over memory nothing records.
+#[test]
+fn m20a_textures_are_counted_by_where_their_source_is() {
+    use crate::vk_heap::{Purpose, SourceClass as S};
+    let (t, card) = setup();
+    reserve_class_a(&card, addr(1));
+    let pool = crate::vk_arenas::PLACEHOLDER_FLOOR + 0x4000_0000;
+    card.glue
+        .on_reserved(pool as usize, (16 * MIB) as usize, 0x404, 0x2040_2000);
+    let buffer = card
+        .heap
+        .alloc(MIB, 0x1_0000, Purpose::Buffer)
+        .expect("room");
+    let other = card
+        .heap
+        .alloc(MIB, 0x1_0000, Purpose::Other)
+        .expect("room");
+    let desc = plain(64, 64, RGBA8, 1);
+    let size = source_layout(&desc)
+        .expect("a layout")
+        .subresources
+        .iter()
+        .map(|&(o, l)| o + l)
+        .max()
+        .unwrap();
+    let ask = |n: u64, d: &Desc, at: u64| t.get_or_create(key(n), d, at).expect("made");
+    let target = Desc {
+        flags: RENDER_TARGET,
+        ..plain(64, 64, RGBA8, 1)
+    };
+    let kept = [
+        ask(1, &desc, addr(1) + 0x1_0000),
+        ask(2, &desc, addr(1) + 0x2_0000),
+        ask(3, &desc, other.at),
+        ask(4, &desc, buffer.at),
+        ask(5, &desc, pool),
+        ask(6, &desc, 0x2010fd50000), // the Rust heap: nothing records it
+        ask(7, &target, addr(1) + 0x4_0000),
+    ];
+    let c = t.counters();
+    let by = |s: S| (c.class_created[s.index()], c.class_bytes[s.index()]);
+    assert_eq!(by(S::TitleReservation), (2, 2 * size));
+    assert_eq!(by(S::HeapOther), (1, size));
+    assert_eq!(by(S::HeapBuffer), (1, size));
+    assert_eq!(by(S::ClassB), (1, size));
+    assert_eq!(by(S::ClassC), (0, 0));
+    assert_eq!(by(S::Unhomed), (1, size));
+    // No source: the bytes are the footprint the title asked for.
+    let foot = victory_decode::texture::footprint(&target)
+        .expect("a layout")
+        .size;
+    assert_eq!(by(S::NoSource), (1, foot));
+    assert_eq!(c.class_created.iter().sum::<u64>(), c.created);
+    let classes: Vec<S> = kept.iter().map(|k| k.source_class()).collect();
+    assert_eq!(
+        classes,
+        [
+            S::TitleReservation,
+            S::TitleReservation,
+            S::HeapOther,
+            S::HeapBuffer,
+            S::ClassB,
+            S::Unhomed,
+            S::NoSource
+        ]
+    );
+}
+
+/// Uploads are counted per class, the first of each subresource apart from the
+/// ones after it: the class that is never marked shows no second upload.
+#[test]
+fn m20a_reuploads_are_counted_per_class() {
+    use crate::vk_heap::SourceClass as S;
+    let (t, card) = setup();
+    reserve_class_a(&card, addr(1));
+    let a = t
+        .get_or_create(key(1), &plain(256, 256, RGBA8, 2), addr(1) + 0x1_0000)
+        .expect("class A");
+    let u = t
+        .get_or_create(key(2), &plain(256, 256, RGBA8, 2), addr(2))
+        .expect("unhomed");
+    let both = |t0: &VkTexture, i: usize| (t0.texture_id(), sub_range(t0, i));
+    let k = |c: &Counters, s: S| (c.class_uploads[s.index()], c.class_reuploads[s.index()]);
+    t.on_release_with(&rec(), &[both(&a, 0), both(&u, 0)], &mut Vec::new());
+    let c = t.counters();
+    assert_eq!(k(&c, S::TitleReservation), (1, 0), "mip 0, first time");
+    assert_eq!(k(&c, S::Unhomed), (1, 0));
+    // The same subresource again, and a new one.
+    t.on_release_with(&rec(), &[both(&a, 0), both(&a, 1)], &mut Vec::new());
+    let c = t.counters();
+    assert_eq!(k(&c, S::TitleReservation), (2, 1));
+    assert_eq!(k(&c, S::Unhomed), (1, 0), "never marked again");
+    // A subresource the card did not do is not counted; its retry is the first.
+    *card.not_done.lock().unwrap() = vec![1];
+    t.on_release_with(&rec(), &[both(&u, 1)], &mut Vec::new());
+    assert_eq!(k(&t.counters(), S::Unhomed), (1, 0));
+    card.not_done.lock().unwrap().clear();
+    t.on_release_with(&rec(), &[both(&u, 0)], &mut Vec::new());
+    let c = t.counters();
+    assert_eq!(
+        k(&c, S::Unhomed),
+        (2, 1),
+        "the pending mip 1 is done now, mip 0 again"
+    );
+}
+
+/// `VICTORY_VK_PLANE_LOG_FROM_FRAME` (default 65): nothing is logged before
+/// the frame, and the cap of 16 per class counts from it (run 1121 filled
+/// every cap before the intro movie began).
+#[test]
+fn m20a_the_per_class_log_starts_at_the_asked_frame_and_its_cap_counts_from_there() {
+    use crate::vk_heap::SourceClass as S;
+    let (t, card) = setup();
+    reserve_class_a(&card, addr(1));
+    t.set_log_from_frame(10);
+    let make_a = |n: u64| {
+        t.get_or_create(key(n), &plain(64, 64, RGBA8, 1), addr(1) + n * 0x1_0000)
+            .expect("class A")
+    };
+    // Frame 9: the movie has not begun; a class that would have filled its
+    // cap is silent.
+    card.frame.store(9, Relaxed);
+    let early: Vec<_> = (1..=40).map(make_a).collect();
+    assert_eq!(t.counters().class_logged, [0; S::COUNT]);
+    // Frame 10: the first 16 count from here, and no more.
+    card.frame.store(10, Relaxed);
+    let late: Vec<_> = (41..=60).map(make_a).collect();
+    let c = t.counters();
+    assert_eq!(c.class_logged[S::TitleReservation.index()], 16);
+    assert_eq!(c.class_created[S::TitleReservation.index()], 60);
+    // Another class has its own cap: three unhomed textures, three lines.
+    for n in 0..3 {
+        t.get_or_create(
+            key(100 + n),
+            &plain(64, 64, RGBA8, 1),
+            addr(5) + n * 0x1_0000,
+        )
+        .expect("unhomed");
+    }
+    let c = t.counters();
+    assert_eq!(c.class_logged[S::Unhomed.index()], 3);
+    assert_eq!(c.class_logged[S::TitleReservation.index()], 16);
+    drop((early, late));
+}
+
+#[test]
+fn m20a_the_log_frame_defaults_to_65() {
+    if std::env::var_os("VICTORY_VK_PLANE_LOG_FROM_FRAME").is_none() {
+        assert_eq!(log_from_frame_from_env(), 65);
+    }
+}
+
+/// A class A texture's source range is held while it lives; Release (and a
+/// drop without one, at the drain) takes it away.
+#[test]
+fn m20a_the_source_range_goes_at_release_and_at_a_drop_without_one() {
+    use crate::vk_heap::SourceClass as S;
+    let (t, card) = setup();
+    reserve_class_a(&card, addr(1));
+    let held = || card.heap.class_harvest(S::TitleReservation).1;
+    let a = t
+        .get_or_create(key(1), &plain(64, 64, RGBA8, 1), addr(1))
+        .unwrap();
+    let b = t
+        .get_or_create(key(2), &plain(64, 64, RGBA8, 1), addr(1) + 0x10_0000)
+        .unwrap();
+    assert_eq!(held(), 2);
+    drop(a);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    assert_eq!(held(), 1, "Release took the range");
+    // Dropped without a Release (the frontend's table lost it): the drain.
+    {
+        let mut table = t.table.lock().unwrap();
+        table.slots.clear();
+        table.by_id.clear();
+    }
+    drop(b);
+    t.drain_dead();
+    assert_eq!(held(), 0);
+}
+
+/// A texture made through the table has its source range in the harvest from
+/// the create (no hand-made range): exactly the extent its subresources
+/// cover, and a CPU write inside it is found while one outside is not read.
+/// (The engine's marking is the heap tests' with the real engine.)
+#[test]
+fn m20a_a_class_a_texture_made_through_the_table_is_harvested_over_its_source_extent() {
+    let (t, card) = setup();
+    reserve_class_a(&card, addr(1));
+    let at = addr(1) + 0x1_0000;
+    let desc = plain(128, 128, RGBA8, 1);
+    let extent = source_layout(&desc)
+        .expect("a layout")
+        .subresources
+        .iter()
+        .map(|&(o, l)| o + l)
+        .max()
+        .unwrap();
+    let _a = t.get_or_create(key(1), &desc, at).unwrap();
+    card.space
+        .dirty
+        .lock()
+        .unwrap()
+        .extend([(at + 0x2000, 0x1000), (at + extent + 0x1_0000, 0x1000)]);
+    assert_eq!(card.heap.harvest_writes(), 1, "the page inside only");
+    assert_eq!(
+        card.space.asked.lock().unwrap().clone(),
+        vec![(at, extent.next_multiple_of(0x1000))]
+    );
+}
+
 /// WP-M18b (H08 gate): the title flags some depth textures for unordered
 /// access, but a depth/stencil image can't be a storage image on the card
 /// (D24S8 and D32S8 with STORAGE: VK_ERROR_FORMAT_NOT_SUPPORTED, VVL
@@ -2234,6 +2479,160 @@ fn gpu_vk_tex_depth_stencil_with_uav_flags_makes_no_validation_messages() {
     t.drain_dead();
     let (errors, _warnings, first) = victory_vk::device::take_messages();
     assert_eq!(errors, 0, "validation errors: {first:?}");
+}
+
+/// WP-M20a, the run 1120 case on the real backend: a texture over a class A
+/// reservation the title made (write-watched, as xmem makes them), uploaded;
+/// the CPU rewrites its bytes; nothing marks it but the heap's harvest at the
+/// next `ExecuteCommandLists`; after that the hook uploads it again and the
+/// image holds the new bytes (read back; run with `VICTORY_VK_VVL=1`).
+#[test]
+fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_harvest() {
+    use crate::vk_arenas::{Arenas, BackendCard};
+    use crate::vk_heap::{Config, Heap, SourceClass, Space, WinSpace};
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let _ = victory_vk::device::take_messages();
+    // The title's reservation: write-watched memory below 2^40, committed,
+    // reported to the glue as class A (a home in the engine's table).
+    let arenas = Arc::new(Arenas::new());
+    arenas.attach(Arc::new(BackendCard::new(backend)));
+    let len = MIB;
+    let at = WinSpace
+        .reserve(
+            len,
+            crate::vk_heap::REGION_LOWEST,
+            crate::vk_heap::REGION_HIGHEST,
+            true,
+        )
+        .expect("address space");
+    assert!(WinSpace.commit(at, len));
+    arenas.on_reserved(at as usize, len as usize, 0x2004, 0x3000);
+    arenas.on_committed(at as usize, len as usize);
+    let heap = Arc::new(Heap::with_config(
+        arenas.clone(),
+        Arc::new(WinSpace),
+        Arc::new(crate::vk_heap::testing::NeverLater),
+        Config::default(),
+    ));
+    let card = BackendTexCard::new(backend);
+    assert!(card.sources.set(heap.clone()).is_ok());
+    let t = Textures::new();
+    t.attach(Arc::new(card));
+    // 64x64 RGBA8, linear: one subresource, 256-byte rows (what comes back is
+    // what was written).
+    let desc = Desc {
+        layout: 1,
+        ..plain(64, 64, RGBA8, 1)
+    };
+    let size = victory_decode::texture::layout(&desc).unwrap().size as usize;
+    assert_eq!(size, 64 * 64 * 4, "tight rows");
+    let source = at + 0x2000;
+    let vt = t.get_or_create(key(1), &desc, source).expect("made");
+    assert_eq!(vt.source_class(), SourceClass::TitleReservation);
+    let h = backend.submit.handle();
+    h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+        backend.prelude.record(d, cb)
+    })
+    .unwrap();
+    let write = |seed: u8| {
+        // SAFETY: committed memory of ours, `len` bytes, `source` inside it.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(source as *mut u8, size) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i * 7 % 251) as u8);
+        }
+        bytes.to_vec()
+    };
+    let upload = |dirty: &[(TextureId, Range)]| {
+        let mut tickets = Vec::new();
+        let epoch = h
+            .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+                t.on_release_with(
+                    &Rec {
+                        device: Some(d),
+                        cb,
+                    },
+                    dirty,
+                    &mut tickets,
+                )
+            })
+            .unwrap();
+        assert!(!tickets.is_empty(), "the hook recorded an upload");
+        backend.staging.commit(&tickets, epoch);
+        assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());
+        backend.staging.recycle(epoch);
+        epoch
+    };
+    let read = |epoch: GpuEpoch| {
+        backend
+            .read_back(
+                vt.texture().image,
+                vk::Extent2D {
+                    width: 64,
+                    height: 64,
+                },
+                4,
+                epoch,
+            )
+            .expect("read back")
+    };
+    // First bytes, uploaded as the create's first marking would.
+    let first = write(1);
+    let all = [(vt.texture_id(), Range::new(source, size as u64))];
+    assert_eq!(read(upload(&all)), first, "the first upload");
+    // (Whatever the create marked is behind us.)
+    let _ = backend.engine.begin_submission(0, &[]);
+    // The CPU rewrites the texture's bytes. Nothing tells the engine: before
+    // the harvest no submission names the texture (run 1120's green movie).
+    let second = write(100);
+    assert_ne!(first, second);
+    assert!(
+        !backend
+            .engine
+            .begin_submission(1, &[])
+            .dirty_textures
+            .iter()
+            .any(|(id, _)| *id == vt.texture_id()),
+        "nothing but the harvest can name it"
+    );
+    heap.harvest_writes();
+    // After the harvest the engine's plan names the texture.
+    let plan = backend.engine.begin_submission(2, &[]);
+    let dirty: Vec<_> = plan
+        .dirty_textures
+        .iter()
+        .filter(|(id, _)| *id == vt.texture_id())
+        .copied()
+        .collect();
+    assert!(!dirty.is_empty(), "the harvest marked the texture");
+    assert!(
+        dirty
+            .iter()
+            .all(|&(_, r)| r.start >= source && r.end <= source + size as u64 + 0x1000),
+        "inside the texture's pages: {dirty:?}"
+    );
+    assert_eq!(
+        read(upload(&dirty)),
+        second,
+        "the image holds the CPU's new bytes"
+    );
+    // Nothing more to do until the CPU writes again.
+    heap.harvest_writes();
+    assert!(
+        !backend
+            .engine
+            .begin_submission(3, &[])
+            .dirty_textures
+            .iter()
+            .any(|(id, _)| *id == vt.texture_id())
+    );
+    let c = t.counters();
+    assert!(c.class_reuploads[SourceClass::TitleReservation.index()] >= 1);
+    let (errors, _warnings, first_error) = victory_vk::device::take_messages();
+    assert_eq!(errors, 0, "validation errors: {first_error:?}");
+    drop(vt);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 0);
 }
 
 #[test]

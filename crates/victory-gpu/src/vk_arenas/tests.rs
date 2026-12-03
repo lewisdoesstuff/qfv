@@ -1921,7 +1921,7 @@ fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
 //
 // (Phase 1 ran them against a stub, `#[ignore]`d and failing; the body is in.)
 
-use crate::vk_heap::{self, Heap, Later, Path, Purpose, Route, Space};
+use crate::vk_heap::{self, Heap, Later, Path, Purpose, Route, SourceClass, Space};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SpaceOp {
@@ -1950,6 +1950,11 @@ struct FakeSpace {
     commit_fails: AtomicBool,
     /// Pages the "CPU wrote": `take_dirty` hands out what lies in its range.
     dirty: Mutex<Vec<(u64, u64)>>,
+    /// WP-M20a: every range `take_dirty` was asked about, and the
+    /// reservations `(base, len)` that are not write-watched (a range inside
+    /// one is refused).
+    asked: Mutex<Vec<(u64, u64)>>,
+    unwatched: Mutex<Vec<(u64, u64)>>,
 }
 
 impl FakeSpace {
@@ -1960,7 +1965,14 @@ impl FakeSpace {
             refuse: AtomicBool::new(false),
             commit_fails: AtomicBool::new(false),
             dirty: Mutex::new(Vec::new()),
+            asked: Mutex::new(Vec::new()),
+            unwatched: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The ranges `take_dirty` was asked about since the last call.
+    fn take_asked(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
     }
 
     /// `(len, lowest, highest, watch)` of each reserve.
@@ -1995,13 +2007,24 @@ impl FakeSpace {
 }
 
 impl Space for FakeSpace {
-    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) {
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        self.asked.lock().unwrap().push((at, len));
+        if self
+            .unwatched
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(b, l)| at >= b && at < b + l)
+        {
+            return false;
+        }
         let mut d = self.dirty.lock().unwrap();
         let (mine, rest): (Vec<_>, Vec<_>) = d
             .drain(..)
             .partition(|&(s, l)| s >= at && s + l <= at + len);
         *d = rest;
         out.extend(mine);
+        true
     }
     fn reserve(&self, len: u64, lowest: u64, highest: u64, watch: bool) -> Option<u64> {
         self.ops.lock().unwrap().push(SpaceOp::Reserve {
@@ -2567,13 +2590,19 @@ fn high_band_the_cpus_writes_to_texture_memory_mark_the_textures_over_them() {
     card.engine()
         .textures
         .watch(id, Range::new(tex.at + 0x2000, 0x4000));
-    // The CPU wrote two pages inside the texture and one far away.
+    // WP-M20a: the watch is read over texture source ranges only.
+    assert_eq!(
+        heap.register_texture(7, tex.at + 0x2000, 0x4000),
+        SourceClass::HeapOther
+    );
+    // The CPU wrote two pages inside the texture and one far away (outside
+    // every texture: not read, so not found).
     space
         .dirty
         .lock()
         .unwrap()
         .extend([(tex.at + 0x3000, 0x2000), (tex.at + 0x8_0000, 0x1000)]);
-    assert_eq!(heap.harvest_writes(), 3, "pages found");
+    assert_eq!(heap.harvest_writes(), 2, "pages found");
     let plan = card.engine().begin_submission(1, &[]);
     assert_eq!(
         plan.dirty_textures,
@@ -2591,7 +2620,7 @@ fn high_band_the_cpus_writes_to_texture_memory_mark_the_textures_over_them() {
     let k = heap.counters();
     assert_eq!(
         (k.harvest_calls, k.harvest_runs, k.harvest_pages),
-        (1, 2, 3)
+        (1, 1, 2)
     );
 }
 
@@ -2637,6 +2666,12 @@ fn high_band_a_real_write_watched_slab_reports_what_the_cpu_wrote() {
     assert!(b.at >= vk_heap::REGION_LOWEST && b.at < vk_heap::REGION_HIGHEST);
     assert!(b.fresh);
     let p = b.at as *mut u8;
+    // A texture over the whole block (WP-M20a: the watch is read over texture
+    // source ranges only).
+    assert_eq!(
+        heap.register_texture(1, b.at, b.len),
+        SourceClass::HeapOther
+    );
     // Commit alone leaves nothing dirty.
     let after_commit = heap.harvest_writes();
     // SAFETY: the block is committed memory of ours, 512 KiB.
@@ -2833,4 +2868,367 @@ fn gpu_vk_heap_slabs_and_dedicated_blocks_import_on_the_real_backend() {
     assert!(backend.resolve(&mut snap, gone.at, Some(0x1000)).is_err());
     assert_eq!(backend.resolver.stats().homeless, before + 1);
     assert_eq!(arenas.counters().host_imports, 3);
+}
+
+// ---- WP-M20a: the CPU's writes to class A, read over texture ranges only ----
+//
+// Run 1120: the intro movie's planes are written by the CPU into the title's
+// own reservations (class A, `MEM_WRITE_WATCH` from xmem), and nothing read
+// those bits. The heap now keeps the source range of every live texture over
+// a write-watched class A reservation (or the heap's `Other` region), and
+// once per `ExecuteCommandLists` reads the watch over those ranges only.
+
+/// A class A reservation the glue knows: `len` bytes at `at`, committed.
+fn class_a(arenas: &Arenas, at: u64, len: u64) {
+    reserve_committed(arenas, at, len);
+}
+
+fn tex_id(n: u32) -> victory_mem::TextureId {
+    victory_mem::TextureId(n)
+}
+
+/// A texture over a write-watched class A reservation: the CPU writes a page
+/// of it; the next harvest marks the texture, with the part written.
+#[test]
+fn m20a_a_cpu_write_to_a_class_a_texture_is_harvested_and_marks_it() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    let at = A2 + 0x1_0000;
+    assert_eq!(
+        heap.register_texture(7, at, 0x4000),
+        SourceClass::TitleReservation
+    );
+    card.engine()
+        .textures
+        .watch(tex_id(7), Range::new(at, 0x4000));
+    space.dirty.lock().unwrap().push((at + 0x2000, 0x1000));
+    assert_eq!(heap.harvest_writes(), 1, "pages found");
+    assert_eq!(
+        space.take_asked(),
+        vec![(at, 0x4000)],
+        "the texture's range"
+    );
+    let plan = card.engine().begin_submission(1, &[]);
+    assert_eq!(
+        plan.dirty_textures,
+        vec![(tex_id(7), Range::new(at + 0x2000, 0x1000))]
+    );
+    // Reset: nothing more the next time.
+    assert_eq!(heap.harvest_writes(), 0);
+    assert!(
+        card.engine()
+            .begin_submission(2, &[])
+            .dirty_textures
+            .is_empty()
+    );
+}
+
+/// A write outside every texture range marks nothing, and the pages around
+/// the textures are never asked about (the whole point: 64 MB of memory that
+/// holds no texture costs nothing).
+#[test]
+fn m20a_a_write_outside_every_texture_range_marks_nothing_and_is_not_scanned() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    let (t1, t2) = (A2 + 0x1_0000, A2 + 0x4_0000);
+    heap.register_texture(1, t1, 0x4000);
+    heap.register_texture(2, t2, 0x2000);
+    card.engine()
+        .textures
+        .watch(tex_id(1), Range::new(t1, 0x4000));
+    card.engine()
+        .textures
+        .watch(tex_id(2), Range::new(t2, 0x2000));
+    // Written: between the textures, before them, far past them.
+    space.dirty.lock().unwrap().extend([
+        (A2 + 0x2_0000, 0x1000),
+        (A2 + 0x1000, 0x1000),
+        (A2 + 0x20_0000, 0x1000),
+    ]);
+    assert_eq!(heap.harvest_writes(), 0);
+    assert_eq!(
+        space.take_asked(),
+        vec![(t1, 0x4000), (t2, 0x2000)],
+        "only the two texture ranges were read"
+    );
+    assert!(
+        card.engine()
+            .begin_submission(1, &[])
+            .dirty_textures
+            .is_empty()
+    );
+    assert_eq!(
+        space.dirty.lock().unwrap().len(),
+        3,
+        "the pages outside were not read, so not reset"
+    );
+}
+
+#[test]
+fn m20a_release_removes_the_range() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    let at = A2 + 0x1_0000;
+    heap.register_texture(7, at, 0x4000);
+    heap.register_texture(8, at + 0x8000, 0x1000);
+    card.engine()
+        .textures
+        .watch(tex_id(7), Range::new(at, 0x4000));
+    heap.forget_texture(7);
+    heap.forget_texture(7); // idempotent
+    space.dirty.lock().unwrap().push((at + 0x1000, 0x1000));
+    assert_eq!(heap.harvest_writes(), 0);
+    assert_eq!(
+        space.take_asked(),
+        vec![(at + 0x8000, 0x1000)],
+        "only the other texture's range"
+    );
+    assert_eq!(space.dirty.lock().unwrap().len(), 1, "unread");
+    heap.forget_texture(8);
+    heap.harvest_writes();
+    assert!(space.take_asked().is_empty(), "no range left: no call");
+}
+
+/// Ranges merge at 4 KiB granularity when they touch or overlap, and never
+/// across two reservations (a call must lie inside one).
+#[test]
+fn m20a_ranges_merge_at_4k_and_never_across_reservations() {
+    let (heap, arenas, _card, space, _later) = heap();
+    let (r1, r2) = (A2, A2 + MIB);
+    class_a(&arenas, r1, MIB);
+    class_a(&arenas, r2, MIB);
+    heap.register_texture(1, r1 + 0x1000, 0x1000);
+    // Touches the first at 4 KiB granularity (0x2000..0x4000).
+    heap.register_texture(2, r1 + 0x2000, 0x1800);
+    // Inside a page of its own, unaligned.
+    heap.register_texture(3, r1 + 0x8010, 0x20);
+    // Ends at the end of the first reservation; the next starts where it ends.
+    heap.register_texture(4, r1 + MIB - 0x1000, 0x1000);
+    heap.register_texture(5, r2, 0x1000);
+    heap.harvest_writes();
+    assert_eq!(
+        space.take_asked(),
+        vec![
+            (r1 + 0x1000, 0x3000),
+            (r1 + 0x8000, 0x1000),
+            (r1 + MIB - 0x1000, 0x1000),
+            (r2, 0x1000),
+        ]
+    );
+}
+
+/// Textures that alias the same bytes (placed in one heap) share a range: it
+/// stays until the last of them goes.
+#[test]
+fn m20a_aliased_textures_keep_the_range_until_the_last_is_released() {
+    let (heap, arenas, _card, space, _later) = heap();
+    class_a(&arenas, A2, MIB);
+    heap.register_texture(1, A2, 0x4000);
+    heap.register_texture(2, A2 + 0x1000, 0x2000);
+    heap.forget_texture(1);
+    heap.harvest_writes();
+    assert_eq!(space.take_asked(), vec![(A2 + 0x1000, 0x2000)]);
+    heap.forget_texture(2);
+    heap.harvest_writes();
+    assert!(space.take_asked().is_empty());
+}
+
+/// The restriction M18's harvest gets: textures in the heap's `Other` region
+/// are read by their ranges, not by the region's whole used extent.
+#[test]
+fn m20a_the_heap_other_region_is_read_over_texture_ranges_only() {
+    let (heap, _arenas, card, space, _later) = heap();
+    let b = heap.alloc(4 * MIB, ALIGN, Purpose::Other).expect("room");
+    let at = b.at + 0x2_0000;
+    assert_eq!(heap.register_texture(3, at, 0x8000), SourceClass::HeapOther);
+    card.engine()
+        .textures
+        .watch(tex_id(3), Range::new(at, 0x8000));
+    space.dirty.lock().unwrap().extend([
+        (at + 0x1000, 0x1000),
+        (b.at + 0x20_0000, 0x1000), // elsewhere in the block
+    ]);
+    assert_eq!(heap.harvest_writes(), 1);
+    assert_eq!(
+        space.take_asked(),
+        vec![(at, 0x8000)],
+        "not the whole extent"
+    );
+    let plan = card.engine().begin_submission(1, &[]);
+    assert_eq!(
+        plan.dirty_textures,
+        vec![(tex_id(3), Range::new(at + 0x1000, 0x1000))]
+    );
+    // No texture, no call: an `Other` region with only blocks costs nothing.
+    heap.forget_texture(3);
+    heap.harvest_writes();
+    assert!(space.take_asked().is_empty());
+}
+
+/// A reservation the OS refuses to watch (xmem watches only reservations it
+/// places itself): the first read finds out; its ranges are dropped, counted,
+/// and not kept again.
+#[test]
+fn m20a_a_reservation_the_os_will_not_watch_is_dropped_and_counted_once() {
+    let (heap, arenas, _card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    space.unwatched.lock().unwrap().push((A2, 4 * MIB));
+    heap.register_texture(1, A2 + 0x1000, 0x1000);
+    heap.register_texture(2, A2 + 0x8000, 0x1000);
+    heap.harvest_writes();
+    assert_eq!(
+        space.take_asked().len(),
+        1,
+        "the first run was refused: the reservation's other run is not asked"
+    );
+    let (k, held) = heap.class_harvest(SourceClass::TitleReservation);
+    assert_eq!((k.calls, k.refused, held), (1, 1, 0), "one reservation");
+    heap.harvest_writes();
+    assert!(space.take_asked().is_empty(), "not asked again");
+    // A texture made later over the same reservation is not kept either.
+    heap.register_texture(3, A2 + 0x2_0000, 0x1000);
+    heap.harvest_writes();
+    assert!(space.take_asked().is_empty());
+    assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 0);
+}
+
+/// Each kind of memory is told apart, and only the two write-watched kinds
+/// are ever read.
+#[test]
+fn m20a_the_source_classes_are_told_apart_and_only_watched_ones_are_read() {
+    let (heap, arenas, _card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    reserve_placeholder(&arenas, P, 4 * MIB);
+    let class_c = arenas
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .expect("placed") as u64;
+    let buf = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
+    let other = heap.alloc(BUF, ALIGN, Purpose::Other).expect("room");
+    let cases = [
+        (A2 + 0x1000, SourceClass::TitleReservation),
+        (other.at + 0x1000, SourceClass::HeapOther),
+        (buf.at + 0x1000, SourceClass::HeapBuffer),
+        (P + 0x1000, SourceClass::ClassB),
+        (class_c + 0x1000, SourceClass::ClassC),
+        (0x2010fd50000, SourceClass::Unhomed),
+        (A2 + 8 * MIB, SourceClass::Unhomed), // past the reservation
+    ];
+    for (i, &(at, want)) in cases.iter().enumerate() {
+        assert_eq!(
+            heap.register_texture(i as u64 + 1, at, 0x1000),
+            want,
+            "{at:#x}"
+        );
+    }
+    heap.harvest_writes();
+    let mut asked = space.take_asked();
+    asked.sort();
+    assert_eq!(
+        asked,
+        vec![(A2 + 0x1000, 0x1000), (other.at + 0x1000, 0x1000)],
+        "class A and the heap's Other region only"
+    );
+}
+
+/// The harvest's own figures: calls, ranges asked, bytes scanned, runs and
+/// pages, per class (the minute line's).
+#[test]
+fn m20a_the_class_harvests_are_counted() {
+    let (heap, arenas, _card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    heap.register_texture(1, A2, 0x4000);
+    heap.register_texture(2, A2 + 0x10_0000, 0x2000);
+    assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 2);
+    heap.harvest_writes(); // nothing written
+    space
+        .dirty
+        .lock()
+        .unwrap()
+        .extend([(A2 + 0x1000, 0x2000), (A2 + 0x10_1000, 0x1000)]);
+    heap.harvest_writes();
+    let (k, held) = heap.class_harvest(SourceClass::TitleReservation);
+    assert_eq!(held, 2, "merged runs held");
+    assert_eq!(k.calls, 2, "harvests that had a range");
+    assert_eq!(k.asked, 4, "two ranges each time");
+    assert_eq!(k.scanned_bytes, 2 * (0x4000 + 0x2000));
+    assert_eq!((k.runs, k.pages), (2, 3));
+    assert_eq!(k.refused, 0);
+    assert!(k.total_us >= k.max_us);
+    // The Other class did nothing.
+    assert_eq!(
+        heap.class_harvest(SourceClass::HeapOther).0,
+        Default::default()
+    );
+}
+
+/// The real OS: a texture range inside a `MEM_WRITE_WATCH` reservation, the
+/// CPU writes inside and outside it; the harvest finds the first only and
+/// leaves the other page's bit set. A reservation made without the watch is
+/// refused by the real `GetWriteWatch`, dropped and counted, with no error.
+#[test]
+fn m20a_a_real_write_watched_class_a_reservation_reports_only_the_texture_range() {
+    let (arenas, card) = attached();
+    let space = vk_heap::WinSpace;
+    let reserve = |len: u64, watch: bool| {
+        let at = space
+            .reserve(len, vk_heap::REGION_LOWEST, vk_heap::REGION_HIGHEST, watch)
+            .expect("address space");
+        assert!(space.commit(at, len));
+        arenas.on_reserved(at as usize, len as usize, A_PROTECT, A_COMMIT);
+        arenas.on_committed(at as usize, len as usize);
+        at
+    };
+    let len = 2 * MIB;
+    let at = reserve(len, true);
+    let later = Arc::new(FakeLater::default());
+    let heap = Heap::with_config(
+        arenas.clone(),
+        Arc::new(vk_heap::WinSpace),
+        later,
+        vk_heap::Config::default(),
+    );
+    // The texture: pages 4..7 of the reservation.
+    let tex = at + 4 * 4096;
+    assert_eq!(
+        heap.register_texture(1, tex, 3 * 4096),
+        SourceClass::TitleReservation
+    );
+    card.engine()
+        .textures
+        .watch(tex_id(1), Range::new(tex, 3 * 4096));
+    let p = at as *mut u8;
+    // SAFETY: committed memory of ours, 2 MiB.
+    unsafe {
+        p.add(5 * 4096 + 7).write_volatile(1); // inside
+        p.add(6 * 4096).write_volatile(2); // inside, next page
+        p.add(20 * 4096).write_volatile(3); // outside every texture
+    }
+    assert_eq!(heap.harvest_writes(), 2, "the two pages in the texture");
+    let plan = card.engine().begin_submission(1, &[]);
+    assert_eq!(
+        plan.dirty_textures,
+        vec![(tex_id(1), Range::new(at + 5 * 4096, 2 * 4096))]
+    );
+    assert_eq!(heap.harvest_writes(), 0, "reset over the texture's range");
+    // The page outside was not read, so its bit is still set.
+    let mut left = Vec::new();
+    assert!(space.take_dirty(at, len, &mut left));
+    assert_eq!(left, vec![(at + 20 * 4096, 4096)]);
+
+    // A reservation with no write watch: refused by the OS, dropped, counted.
+    let plain = reserve(len, false);
+    heap.register_texture(2, plain + 4096, 4096);
+    heap.harvest_writes();
+    let (k, held) = heap.class_harvest(SourceClass::TitleReservation);
+    assert_eq!(
+        (k.refused, held),
+        (1, 1),
+        "the refused reservation's range is gone, the watched one's stays"
+    );
+    heap.harvest_writes();
+    assert_eq!(
+        heap.class_harvest(SourceClass::TitleReservation).0.refused,
+        1,
+        "not asked again"
+    );
 }
