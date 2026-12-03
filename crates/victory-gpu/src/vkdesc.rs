@@ -1466,17 +1466,17 @@ pub(crate) fn texture_text(t: &VkTexture) -> String {
     )
 }
 
-/// What view-heap slot `slot` holds, in words (the r1l picture log), and
-/// the source address of its texture (0: none).
-pub(crate) fn slot_text(slot: u32) -> (String, u64) {
+/// What view-heap slot `slot` holds, in words (the r1l picture log), the
+/// source address of its texture (0: none) and the texture if it lives.
+pub(crate) fn slot_text(slot: u32) -> (String, u64, Option<std::sync::Arc<VkTexture>>) {
     let named = rev()
         .by_slot
         .get(&slot)
         .map(|n| (n.key, n.texture_id, n.unordered, n.image.is_some()));
     let Some((key, id, unordered, image)) = named else {
         return match kind_at(slot) {
-            Some(k) => (format!("{slot}: {k:?}"), 0),
-            None => (format!("{slot}: never written"), 0),
+            Some(k) => (format!("{slot}: {k:?}"), 0, None),
+            None => (format!("{slot}: never written"), 0, None),
         };
     };
     let rw = if unordered { "UAV" } else { "SRV" };
@@ -1488,11 +1488,16 @@ pub(crate) fn slot_text(slot: u32) -> (String, u64) {
     match t {
         Some(t) => {
             let at = t.texture().desc.source.as_ref().map_or(0, |s| s.address);
-            (format!("{slot}: {rw} {}{null}", texture_text(&t)), at)
+            (
+                format!("{slot}: {rw} {}{null}", texture_text(&t)),
+                at,
+                Some(t),
+            )
         }
         None => (
             format!("{slot}: {rw} key {key:?} texture {id} (not live){null}"),
             0,
+            None,
         ),
     }
 }
