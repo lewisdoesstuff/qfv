@@ -254,6 +254,8 @@ pub fn log_vk_memory_at_exit() {
 pub fn log_vk_at_crash() {
     #[cfg(feature = "vk")]
     vk_mempath::log_at_crash();
+    #[cfg(all(windows, feature = "vk"))]
+    vklist::flip::log_validation();
 }
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).

@@ -141,8 +141,23 @@ fn not_saved(why: &'static str) {
     }
 }
 
+/// Validation messages (VICTORY_VK_VVL=1) since the last call, logged: the
+/// device's callback only keeps them (the first 40) for the tests to take,
+/// so a game run never showed them (main 12-03, run 1168).
+pub(crate) fn log_validation() {
+    let (errors, warnings, first) = victory_vk::device::take_messages();
+    if errors == 0 && warnings == 0 {
+        return;
+    }
+    tracing::warn!(errors, warnings, "vk validation: messages since the last line (the first 40 follow)");
+    for m in first {
+        tracing::warn!("vk validation: {m}");
+    }
+}
+
 /// The counters as a line, with `vklist`'s once per 600 frames.
 pub(crate) fn log_line() {
+    log_validation();
     let n = counts();
     let (flips, flip_failures) = super::active().map_or((0, 0), |b| b.submit.flips());
     tracing::info!(
