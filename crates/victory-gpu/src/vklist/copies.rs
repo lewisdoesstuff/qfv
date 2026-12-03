@@ -1077,7 +1077,7 @@ impl Open<'_> {
         {
             return Err(Why::Overlap);
         }
-        self.rec.note_named(Range::new(src, len));
+        self.rec.note_named_as(Range::new(src, len), "copy-src");
         self.rec.note_gpu_write_as(Range::new(dst, len), "copy-dst");
         self.rec
             .copy_buffer((to.buffer, to.offset), (from.buffer, from.offset), len);
@@ -1377,7 +1377,7 @@ impl Open<'_> {
             return Err(Why::Alignment);
         }
         let region = plan.region.buffer_offset(offset);
-        self.rec.note_named(Range::new(start, len));
+        self.rec.note_named_as(Range::new(start, len), "tex-upload");
         self.rec.copy_buffer_to_image(t.image, at.buffer, &[region]);
         count(K::Uploads, 1);
         Ok(())

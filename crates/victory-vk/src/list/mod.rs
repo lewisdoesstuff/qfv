@@ -1214,6 +1214,15 @@ impl Recorder {
         push_unless_last(&mut self.named, r);
     }
 
+    /// [`note_named`](Self::note_named), counting the pages per naming site
+    /// (`VICTORY_VK_NAMED_SITES=1`).
+    pub fn note_named_as(&mut self, r: victory_mem::Range, site: &'static str) {
+        if crate::vram::named_sites_on() {
+            crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
+        }
+        self.note_named(r);
+    }
+
     /// The frontend: the list may write title range `r` (also named).
     pub fn note_gpu_write(&mut self, r: victory_mem::Range) {
         push_unless_last(&mut self.gpu_writes, r);

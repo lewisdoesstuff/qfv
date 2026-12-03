@@ -28,6 +28,14 @@ pub fn freed(site: Site, bytes: u64) {
     LIVE[site as usize].fetch_sub(bytes as i64, Relaxed);
 }
 
+/// Bytes of live places in the image arenas (main 12-03, run 1215: 8.4 GB of
+/// image blocks; held by live images or by part-empty blocks?).
+static IMAGES_PLACED: AtomicI64 = AtomicI64::new(0);
+
+pub fn placed(bytes: i64) {
+    IMAGES_PLACED.fetch_add(bytes, Relaxed);
+}
+
 /// `buffers=… bar=… images=… sparse=…` in MB, then the driver's own report
 /// when `VICTORY_VK_MEMREPORT=1` (`heap/object type=MB`, live).
 pub fn report() -> String {
@@ -38,6 +46,7 @@ pub fn report() -> String {
         }
         s.push_str(&format!("{n}={}MB", LIVE[i].load(Relaxed) >> 20));
     }
+    s.push_str(&format!(" images_placed={}MB", IMAGES_PLACED.load(Relaxed) >> 20));
     let d = driver().lock().unwrap_or_else(|e| e.into_inner());
     if !d.live.is_empty() {
         let mut by: std::collections::BTreeMap<(u32, i32), u64> = Default::default();
@@ -52,6 +61,58 @@ pub fn report() -> String {
         }
     }
     s
+}
+
+/// `VICTORY_VK_NAMED_SITES=1` (main 12-03, run 1215: the sparse pool held
+/// 5.8 GB): the distinct 64 KiB title pages each naming site has named, in
+/// MB, on the memory line. Diagnostic: a hash set per site.
+pub fn named_sites_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_NAMED_SITES").as_deref() == Ok("1"))
+}
+
+/// Per site: the pages named, and the exact ranges seen (a repeat is skipped).
+type Sites = std::collections::BTreeMap<
+    &'static str,
+    (std::collections::HashSet<u64>, std::collections::HashSet<(u64, u64)>),
+>;
+
+fn sites() -> &'static std::sync::Mutex<Sites> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Sites>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Notes that `site` named `len` bytes at title address `at`.
+pub fn note_named_site(at: u64, len: u64, site: &'static str) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at >> 16, (at + len - 1) >> 16);
+    let mut s = sites().lock().unwrap_or_else(|e| e.into_inner());
+    let (set, seen) = s.entry(site).or_default();
+    if !seen.insert((at, len)) {
+        return;
+    }
+    // A huge range (a root view to a buffer's end) is counted whole.
+    for p in first..=last {
+        set.insert(p);
+    }
+}
+
+/// `site=MB …` and the union, or empty when off.
+pub fn named_sites_report() -> String {
+    if !named_sites_on() {
+        return String::new();
+    }
+    let s = sites().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = std::collections::HashSet::new();
+    let mut out = String::new();
+    for (n, (set, _)) in s.iter() {
+        out.push_str(&format!("{n}={}MB ", set.len() >> 4));
+        all.extend(set.iter().copied());
+    }
+    out.push_str(&format!("union={}MB", all.len() >> 4));
+    out
 }
 
 #[derive(Default)]

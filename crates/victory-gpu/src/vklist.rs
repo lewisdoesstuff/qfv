@@ -1367,7 +1367,7 @@ impl Side {
                     skip(Skip::NoBuffers, "a vertex buffer the draw reads");
                     return;
                 };
-                rec.note_named(Range::new(v.address, u64::from(v.size)));
+                rec.note_named_as(Range::new(v.address, u64::from(v.size)), "vertex");
                 rec.set_vertex_buffers(
                     slot as u32,
                     &[(r.buffer, r.offset, u64::from(v.size), u64::from(v.stride))],
@@ -1386,7 +1386,7 @@ impl Side {
                     skip(Skip::NoBuffers, "the index buffer");
                     return;
                 };
-                rec.note_named(Range::new(index.address, u64::from(index.size)));
+                rec.note_named_as(Range::new(index.address, u64::from(index.size)), "index");
                 rec.set_index_buffer(r.buffer, r.offset, u64::from(index.size), ty);
             }
             rec.set_topology(primitive);
@@ -2840,7 +2840,7 @@ impl Args<'_> {
             static CLAIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let claim = *CLAIM.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_CLAIM").as_deref() != Ok("0"));
             for r in &windows {
-                rec.note_named(*r);
+                rec.note_named_as(*r, "root-window");
                 if t.stores && claim {
                     rec.note_gpu_write_as(*r, "root-window");
                 }
@@ -2896,7 +2896,7 @@ impl Args<'_> {
             r.room
         };
         let named = Range::new(address, left);
-        rec.note_named(named);
+        rec.note_named_as(named, "root-view");
         // Main 12-03 (Neon review item 2): root SRV/UAVs below
         // minStorageBufferOffsetAlignment (16) when the shader adds no bias.
         if at % 16 != 0 && !matches!(kind, RootViewKind::Cbv) {

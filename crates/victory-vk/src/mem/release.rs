@@ -305,6 +305,7 @@ fn reclaim_cold(
             budget_mb = b.device_budget >> 20,
             pool_free_mb = pool_free >> 20,
             ours = %crate::vram::report(),
+            named_sites = %crate::vram::named_sites_report(),
             "vk card memory by allocator"
         );
     }

@@ -90,6 +90,7 @@ impl ImageArena {
             });
             self.driver_bytes += size;
             self.in_use += size;
+            crate::vram::placed(size as i64);
             return Ok(ImagePlace {
                 memory,
                 offset: 0,
@@ -133,6 +134,7 @@ impl ImageArena {
         let b = self.blocks[bi].as_mut().expect("found block is live");
         b.used += size;
         self.in_use += size;
+        crate::vram::placed(size as i64);
         Ok(ImagePlace {
             memory: b.memory,
             offset,
@@ -151,6 +153,7 @@ impl ImageArena {
             .expect("ImageArena::free: unknown block");
         assert!(b.used >= place.size, "ImageArena::free: place not live");
         self.in_use -= place.size;
+        crate::vram::placed(-(place.size as i64));
         if b.dedicated {
             let block = self.blocks[bi].take().expect("checked above");
             self.driver_bytes -= block.bytes;

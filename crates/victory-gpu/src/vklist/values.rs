@@ -689,7 +689,7 @@ impl Side {
         // the list depends on it (a wait on memory the card does not know is
         // still recorded: the submitter reads title memory itself).
         if b.resolve(snap, address, Some(len)).is_ok() {
-            rec.note_named(Range::new(address, len));
+            rec.note_named_as(Range::new(address, len), "value");
         } else {
             count(C::Unresolved, 1);
         }
@@ -768,9 +768,9 @@ impl Side {
                 counted = Some(Range::new(at, 4));
             }
             // The ranges the clamp reads are named: the engine homes them.
-            rec.note_named(Range::new(args_at, len));
+            rec.note_named_as(Range::new(args_at, len), "indirect-args");
             if let Some(range) = counted {
-                rec.note_named(range);
+                rec.note_named_as(range, "indirect-count");
             }
             Call {
                 kind,
