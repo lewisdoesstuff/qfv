@@ -31,6 +31,31 @@ struct Block {
     free: Vec<(u64, u64)>,
     /// Bytes of live places in this block.
     used: u64,
+    /// Size class of the places it takes (`class_of`; 12-03).
+    class: u8,
+}
+
+/// `VICTORY_VK_ARENA_FIT=first`: first fit over every block, as before
+/// 12-03. Default: places of one size class share blocks, and the fullest
+/// block that fits takes a place, so the emptiest blocks drain and go back
+/// to the driver (run 1246: 8704 MB held for 5355 MB in use, the 3.4 GB
+/// over budget that held back every texture grow).
+fn first_fit() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("VICTORY_VK_ARENA_FIT").as_deref() == Ok("first"))
+}
+
+/// 0: under 1 MiB, 1: under 16 MiB, 2: larger.
+fn class_of(size: u64) -> u8 {
+    if first_fit() {
+        0
+    } else if size < (1 << 20) {
+        0
+    } else if size < (16 << 20) {
+        1
+    } else {
+        2
+    }
 }
 
 pub struct ImageArena {
@@ -42,6 +67,8 @@ pub struct ImageArena {
     driver_bytes: u64,
     /// Sum of the sizes of the live places.
     in_use: u64,
+    /// When the shape was last logged.
+    said: Option<std::time::Instant>,
 }
 
 impl ImageArena {
@@ -52,6 +79,7 @@ impl ImageArena {
             blocks: Vec::new(),
             driver_bytes: 0,
             in_use: 0,
+            said: None,
         }
     }
 
@@ -87,6 +115,7 @@ impl ImageArena {
                 dedicated: true,
                 free: Vec::new(),
                 used: size,
+                class: 2,
             });
             self.driver_bytes += size;
             self.in_use += size;
@@ -98,14 +127,32 @@ impl ImageArena {
                 block: block as u32,
             });
         }
-        // First fit over the standard blocks of this memory type.
+        let class = class_of(size);
+        self.say_shape();
+        // The fullest block of this type and class that fits (first fit by
+        // index with VICTORY_VK_ARENA_FIT=first: every class is 0 then).
+        let mut order: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.as_ref()
+                    .is_some_and(|b| !b.dedicated && b.ty == ty && (b.class == class || b.used == 0))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !first_fit() {
+            order.sort_by_key(|&i| {
+                std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.used))
+            });
+        }
         let mut found = None;
-        for (bi, slot) in self.blocks.iter_mut().enumerate() {
-            if let Some(b) = slot
-                && !b.dedicated
-                && b.ty == ty
+        for bi in order {
+            if let Some(b) = self.blocks[bi].as_mut()
                 && let Some(offset) = take_range(&mut b.free, size, align)
             {
+                // An empty block (the warm spare) joins this class.
+                b.class = class;
                 found = Some((bi, offset));
                 break;
             }
@@ -121,6 +168,7 @@ impl ImageArena {
                     dedicated: false,
                     free: vec![(0, self.block_bytes)],
                     used: 0,
+                    class,
                 });
                 self.driver_bytes += self.block_bytes;
                 let b = self.blocks[bi].as_mut().expect("block just inserted");
@@ -177,6 +225,47 @@ impl ImageArena {
             self.driver_bytes -= block.bytes;
             release(dev, block.memory, block.bytes);
         }
+    }
+
+    /// Every 30 s: the standard blocks by fill, and the free bytes in them.
+    fn say_shape(&mut self) {
+        let now = std::time::Instant::now();
+        if self.said.is_some_and(|t| now.duration_since(t).as_secs() < 30) {
+            return;
+        }
+        self.said = Some(now);
+        let mut by_fill = [0u32; 5];
+        let mut per_class = [(0u32, 0u64); 3];
+        let mut largest_hole = 0u64;
+        let mut free = 0u64;
+        for b in self.blocks.iter().flatten().filter(|b| !b.dedicated) {
+            let f = (b.used * 4 / b.bytes.max(1)).min(4) as usize;
+            by_fill[f] += 1;
+            let c = &mut per_class[b.class as usize];
+            c.0 += 1;
+            c.1 += b.used;
+            for &(_, l) in &b.free {
+                free += l;
+                largest_hole = largest_hole.max(l);
+            }
+        }
+        let dedicated = self.blocks.iter().flatten().filter(|b| b.dedicated).count();
+        tracing::info!(
+            driver_mb = self.driver_bytes >> 20,
+            in_use_mb = self.in_use >> 20,
+            free_in_blocks_mb = free >> 20,
+            largest_hole_mb = largest_hole >> 20,
+            blocks_under_25 = by_fill[0],
+            blocks_25_50 = by_fill[1],
+            blocks_50_75 = by_fill[2],
+            blocks_75_100 = by_fill[3] + by_fill[4],
+            dedicated,
+            class_small = ?per_class[0],
+            class_mid = ?per_class[1],
+            class_big = ?per_class[2],
+            first_fit = first_fit(),
+            "vk image arena shape (blocks, used bytes per class)"
+        );
     }
 
     /// (bytes from the driver, bytes in use).

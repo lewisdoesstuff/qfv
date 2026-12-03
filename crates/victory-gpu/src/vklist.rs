@@ -3067,6 +3067,19 @@ fn table_uav_claim_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TABLE_UAV_CLAIM").map_or(true, |v| v != "0"))
 }
 
+/// The largest table UAV view claimed as a GPU write, bytes
+/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`, default 16).
+fn table_uav_claim_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(16)
+            << 20
+    })
+}
+
 /// main 12-03 (run 1231: gpu_owned=0, fetched=0; the HUD's glyphs, the
 /// frame-to-frame geometry spikes): a writable buffer a program reaches
 /// through a descriptor table is a GPU write, as D3D12 notes it
@@ -3101,6 +3114,22 @@ fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pi
                 crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
             }) && len > 0
             {
+                if len > table_uav_claim_max() {
+                    // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
+                    // pool of title CPU data, claimed whole, was copied back
+                    // over live title pointers (the +0x4e9b54a crash).
+                    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                    let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            count = n,
+                            address = format_args!("{address:#x}"),
+                            len,
+                            "vk: a table UAV buffer too large to claim as a GPU write (VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB)"
+                        );
+                    }
+                    continue;
+                }
                 rec.note_gpu_write_as(Range::new(address, len), "table-uav");
                 let n = CLAIMS.fetch_add(1, Relaxed) + 1;
                 if n.is_power_of_two() && n >= 1024 {
