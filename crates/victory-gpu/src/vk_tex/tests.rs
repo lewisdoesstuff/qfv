@@ -217,6 +217,14 @@ struct FakeCard {
     guard_ok: AtomicBool,
     /// Subresources one `record_upload` takes (`None`: all).
     ring_limit: Mutex<Option<usize>>,
+    /// WP-M23b: a ring with room for this many more subresources in all
+    /// (`None`: unlimited); a call that asks for more takes what is left,
+    /// empties the room and counts one refusal, as `StagingRing::take`.
+    ring_room: Mutex<Option<usize>>,
+    /// `record_upload` calls, `unmapped` calls, and ring refusals so far.
+    upload_calls: AtomicU64,
+    unmapped_calls: AtomicU64,
+    ring_refusals: AtomicU64,
     /// Subresources with a page nothing maps (`unmapped` says so).
     unmapped_subs: Mutex<HashSet<u32>>,
     log: Mutex<Vec<Op>>,
@@ -345,6 +353,10 @@ impl FakeCard {
             src_ops: Mutex::new(Vec::new()),
             guard_ok: AtomicBool::new(true),
             ring_limit: Mutex::new(None),
+            ring_room: Mutex::new(None),
+            upload_calls: AtomicU64::new(0),
+            unmapped_calls: AtomicU64::new(0),
+            ring_refusals: AtomicU64::new(0),
             unmapped_subs: Mutex::new(HashSet::new()),
             engine: victory_mem::Engine::new(Range::new(0, 1 << 37)),
             scripted: Mutex::new(Default::default()),
@@ -549,7 +561,20 @@ impl TexCard for FakeCard {
         self.probe(true);
         // WP-M20b: a staging ring that holds `ring_limit` subresources a call:
         // the rest come back not done (as `tex::record_upload`'s full ring).
-        let limit = self.ring_limit.lock().unwrap().unwrap_or(usize::MAX);
+        self.upload_calls.fetch_add(1, Relaxed);
+        let mut limit = self.ring_limit.lock().unwrap().unwrap_or(usize::MAX);
+        if let Some(room) = self.ring_room.lock().unwrap().as_mut() {
+            let take = (*room).min(subresources.len());
+            if take < subresources.len() {
+                self.ring_refusals.fetch_add(1, Relaxed);
+            }
+            *room -= take;
+            limit = limit.min(take);
+            if take == 0 {
+                // Nothing staged: no upload to log, no ticket.
+                return Ok(subresources.to_vec());
+            }
+        }
         let (done, left) = subresources.split_at(limit.min(subresources.len()));
         self.uploads_to
             .lock()
@@ -621,7 +646,12 @@ impl TexCard for FakeCard {
         self.src_ops.lock().unwrap().push(SrcOp::Rearm { id, at });
     }
 
+    fn staging_refused(&self) -> u64 {
+        self.ring_refusals.load(Relaxed)
+    }
+
     fn unmapped(&self, _t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
+        self.unmapped_calls.fetch_add(1, Relaxed);
         let set = self.unmapped_subs.lock().unwrap();
         rest.iter().copied().filter(|s| set.contains(s)).collect()
     }
@@ -3294,4 +3324,148 @@ fn the_audit_counts_live_textures_overlaps_the_backlog_and_unmapped_levels() {
     assert!(r.unmapped_src_bytes > 0);
     assert_eq!((pending_textures, pending_subs), (1, 2));
     drop((a, b, c));
+}
+
+// ---- WP-M23b: a full staging ring stops the release hook's walk ----
+
+/// The ids with something still pending, with what is pending (id order).
+fn pending_of(t: &Textures) -> Vec<(u32, Vec<u32>)> {
+    let table = t.table.lock().unwrap();
+    let mut v: Vec<(u32, Vec<u32>)> = table
+        .pending
+        .iter()
+        .map(|(id, s)| (id.0, s.iter().copied().collect()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The uploads the card was given, in order, as `(id, subresources)`.
+fn uploads_of(card: &FakeCard) -> Vec<(u32, Vec<u32>)> {
+    card.log()
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Upload { id, subs } if !subs.is_empty() => Some((id.0, subs)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first release after `n` textures were made: their initial marks.
+fn first_release(t: &Textures, card: &FakeCard, frame: u32) {
+    let plan = card.engine.begin_submission(frame, &[]);
+    t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+}
+
+/// Run 1139's storm in miniature (48,644 refusals): the ring has room for 3
+/// of 12 two-subresource textures. The walk used to call `record_upload`
+/// (and then `unmapped`) for all 12; it must stop at the first refusal, keep
+/// the other textures' subresources pending, and a later release with room
+/// uploads each of them once.
+#[test]
+fn a_full_ring_stops_the_walk_and_the_rest_waits_untouched() {
+    let (t, card) = setup();
+    let made: Vec<_> = (1..=12).map(|n| make(&t, n)).collect();
+    let ids: Vec<u32> = made.iter().map(|m| m.texture_id().0).collect();
+    *card.ring_room.lock().unwrap() = Some(6); // three textures' worth
+    first_release(&t, &card, 1);
+
+    // Three whole textures, then the fourth is refused: four calls, not twelve.
+    let calls = card.upload_calls.load(Relaxed);
+    eprintln!(
+        "walk: {calls} record_upload calls, {} unmapped calls for 12 pending and a ring of 3",
+        card.unmapped_calls.load(Relaxed)
+    );
+    assert!(
+        calls <= 4,
+        "{calls} record_upload calls for a ring that holds 3"
+    );
+    assert_eq!(card.ring_refusals.load(Relaxed), 1);
+    assert!(
+        card.unmapped_calls.load(Relaxed) <= 1,
+        "the unvisited textures were not asked about unmapped pages ({})",
+        card.unmapped_calls.load(Relaxed)
+    );
+    let done: Vec<u32> = uploads_of(&card).iter().map(|u| u.0).collect();
+    assert_eq!(done, ids[..3], "the oldest first");
+
+    // Nothing was lost: the refused texture and the eight unvisited ones wait
+    // with both their subresources.
+    let waiting: Vec<(u32, Vec<u32>)> = ids[3..].iter().map(|&i| (i, vec![0, 1])).collect();
+    assert_eq!(pending_of(&t), waiting);
+    let c = t.counters();
+    assert_eq!((c.walk_stopped, c.walk_skipped), (1, 8));
+
+    // Every dirty texture was guarded again, visited or not.
+    let rearmed: std::collections::BTreeSet<u32> = card
+        .src_ops
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|o| match o {
+            SrcOp::Rearm { id, .. } => Some(id.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rearmed.len(), 12, "{rearmed:?}");
+
+    // A later release with room uploads each remaining subresource once.
+    *card.ring_room.lock().unwrap() = None;
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    let mut per: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+    for (id, subs) in uploads_of(&card) {
+        per.entry(id).or_default().extend(subs);
+    }
+    for id in &ids {
+        assert_eq!(per[id], vec![0, 1], "texture {id}: each subresource once");
+    }
+    assert!(pending_of(&t).is_empty());
+    drop(made);
+}
+
+/// The texture that was refused is the first one tried next time (ascending
+/// id, as before), not starved behind newer ones.
+#[test]
+fn the_refused_texture_goes_first_next_time() {
+    let (t, card) = setup();
+    let made: Vec<_> = (1..=6).map(|n| make(&t, n)).collect();
+    let ids: Vec<u32> = made.iter().map(|m| m.texture_id().0).collect();
+    *card.ring_room.lock().unwrap() = Some(3); // one and a half textures
+    first_release(&t, &card, 1);
+    // Texture 1 whole, texture 2 half (sub 0), refused on sub 1.
+    assert_eq!(
+        uploads_of(&card),
+        vec![(ids[0], vec![0, 1]), (ids[1], vec![0])]
+    );
+    assert_eq!(pending_of(&t)[0], (ids[1], vec![1]), "the refused is first");
+    // Room for two more subresources: texture 2's rest, then texture 3's first.
+    *card.ring_room.lock().unwrap() = Some(2);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    let next: Vec<(u32, Vec<u32>)> = uploads_of(&card).into_iter().skip(2).collect();
+    assert_eq!(next, vec![(ids[1], vec![1]), (ids[2], vec![0])]);
+    drop(made);
+}
+
+/// No texture waits forever: with one texture's room per release and a new
+/// texture arriving every release, the first five textures are all uploaded
+/// within five releases of the start, in id order.
+#[test]
+fn an_old_pending_texture_is_uploaded_within_a_bounded_number_of_releases() {
+    let (t, card) = setup();
+    let mut keep = Vec::new();
+    let first: Vec<_> = (1..=5).map(|n| make(&t, n)).collect();
+    let first_ids: Vec<u32> = first.iter().map(|m| m.texture_id().0).collect();
+    *card.ring_room.lock().unwrap() = Some(0);
+    first_release(&t, &card, 1); // refused at once; all five pending
+    assert_eq!(pending_of(&t).len(), 5);
+    for round in 0..5u64 {
+        // A newer texture arrives, with its own dirty range, every release.
+        keep.push(make(&t, 100 + round));
+        *card.ring_room.lock().unwrap() = Some(2);
+        let plan = card.engine.begin_submission(2 + round as u32, &[]);
+        t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+    }
+    let done: Vec<u32> = uploads_of(&card).iter().map(|u| u.0).collect();
+    assert_eq!(done, first_ids, "the first five, oldest first, none passed");
+    drop((first, keep));
 }
