@@ -3280,7 +3280,7 @@ mod tests {
             Err(Skip::MemoryPath)
         );
         let w = user_words(
-            &[user(0, 2, RootType::Other(USER_MEMORY_BASE), 0)],
+            &[user(2, 0, RootType::Other(USER_MEMORY_BASE), 0)],
             4,
             &roots,
             heap,
