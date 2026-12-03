@@ -11,7 +11,7 @@
 //! sets the period.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use victory_vk::mem::hostmem::Snapshot;
@@ -206,25 +206,85 @@ fn read() -> Inputs {
     }
 }
 
+/// The period in seconds from the knob's text: a positive whole number, else
+/// the default (unset, empty, 0 and junk all give it).
+pub(crate) fn parse_period(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_SECS)
+}
+
+/// The period of the periodic lines, read once: `VICTORY_VK_HOSTMEM_SECS`
+/// (default 15). The texture-source totals line (`vk_tex::source_tick`)
+/// uses it too.
+pub(crate) fn period_secs() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| parse_period(std::env::var("VICTORY_VK_HOSTMEM_SECS").ok().as_deref()))
+}
+
+/// Whether a line is due: `every` seconds have passed since `last`.
+pub(crate) fn due(now: u64, last: u64, every: u64) -> bool {
+    now >= last.saturating_add(every)
+}
+
+/// Runs `f` the first time `flag` is taken, never again; says whether it ran.
+pub(crate) fn once(flag: &AtomicBool, f: impl FnOnce()) -> bool {
+    if flag.swap(true, Relaxed) {
+        return false;
+    }
+    f();
+    true
+}
+
 /// Once a period (15 s, `VICTORY_VK_HOSTMEM_SECS`), from the title thread's
 /// entry points: logs the line. Costs one clock read and one load otherwise.
 pub(crate) fn tick() {
     static START: OnceLock<Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
-    static EVERY: OnceLock<u64> = OnceLock::new();
-    let every = *EVERY.get_or_init(|| {
-        std::env::var("VICTORY_VK_HOSTMEM_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&s| s > 0)
-            .unwrap_or(DEFAULT_SECS)
-    });
     let now = START.get_or_init(Instant::now).elapsed().as_secs();
     let last = LAST.load(Relaxed);
-    if now < last + every || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+    if !due(now, last, period_secs()) || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
         return;
     }
-    tracing::info!("{}", format_line(&read()));
+    tracing::info!(reason = "periodic", "{}", format_line(&read()));
+}
+
+/// Both lines now, with the reason (a loss, the exit): this one and the
+/// texture-source totals.
+pub(crate) fn log_now(reason: &str) {
+    tracing::info!(reason, "{}", format_line(&read()));
+    crate::vk_tex::log_sources_now(reason);
+}
+
+/// The first device loss: logs both lines, once, on a thread of its own (the
+/// loss path may hold the submitter's lock, and the lines read counters
+/// behind other locks, so nothing here may wait on the caller's thread).
+pub(crate) fn log_on_loss_once(call: &'static str) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    once(&DONE, || {
+        let spawned = std::thread::Builder::new()
+            .name("vk-hostmem-loss".into())
+            .spawn(move || log_now(&format!("device lost at {call}")));
+        if spawned.is_err() {
+            tracing::warn!("vk host memory: no thread for the device-loss line");
+        }
+    });
+}
+
+/// The process ends cleanly (`lifecycle::end`): both lines, once, here (the
+/// process is about to be terminated: nothing may be left to a thread).
+pub(crate) fn log_at_exit() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if crate::backend::vk().is_some() {
+        once(&DONE, || log_now("exit"));
+    }
+}
+
+/// Registers the device-loss hook with victory-vk (once): the first loss
+/// logs both lines. Called when the backend attaches.
+pub(crate) fn install_loss_hook() {
+    victory_vk::sync::set_loss_hook(Box::new(log_on_loss_once));
 }
 
 #[cfg(test)]
@@ -265,6 +325,43 @@ mod tests {
         i.host.overflow_bytes = 2100 * MB;
         i.host.overflow_largest = 1500 * MB;
         i
+    }
+
+    #[test]
+    fn the_period_knob_takes_a_positive_number_and_defaults_otherwise() {
+        assert_eq!(parse_period(None), 15);
+        assert_eq!(parse_period(Some("")), 15);
+        assert_eq!(parse_period(Some("0")), 15);
+        assert_eq!(parse_period(Some("-3")), 15);
+        assert_eq!(parse_period(Some("soon")), 15);
+        assert_eq!(parse_period(Some("5")), 5);
+        assert_eq!(parse_period(Some(" 60 ")), 60);
+        assert_eq!(DEFAULT_SECS, 15);
+    }
+
+    #[test]
+    fn a_line_is_due_once_the_period_has_passed() {
+        assert!(!due(0, 0, 15));
+        assert!(!due(14, 0, 15));
+        assert!(due(15, 0, 15));
+        assert!(due(40, 20, 15));
+        assert!(!due(40, 30, 15));
+        // A huge `last` never wraps into "due".
+        assert!(!due(5, u64::MAX, 15));
+    }
+
+    #[test]
+    fn a_once_only_call_runs_once() {
+        let flag = AtomicBool::new(false);
+        let mut ran = 0;
+        assert!(once(&flag, || ran += 1));
+        assert!(!once(&flag, || ran += 1));
+        assert!(!once(&flag, || ran += 1));
+        assert_eq!(ran, 1);
+        // A flag of its own is a fresh once.
+        let other = AtomicBool::new(false);
+        assert!(once(&other, || ran += 10));
+        assert_eq!(ran, 11);
     }
 
     #[test]

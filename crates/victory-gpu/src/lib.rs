@@ -235,6 +235,14 @@ mod vk_heap;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_hostmem;
+/// The vk host-memory and texture-source lines, once, at a clean process end
+/// (`lifecycle::end`, WP-M21): a short run shows its last numbers. Nothing
+/// without the vk feature or the vk backend.
+#[cfg(windows)]
+pub fn log_vk_memory_at_exit() {
+    #[cfg(feature = "vk")]
+    vk_hostmem::log_at_exit();
+}
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).
 #[cfg(all(windows, feature = "vk"))]

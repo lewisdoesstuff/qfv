@@ -300,6 +300,9 @@ pub(crate) fn write_pgo_profile() {
 }
 
 fn end() {
+    // WP-M21: under vk, the host-memory and texture-source lines once more.
+    #[cfg(windows)]
+    victory_gpu::log_vk_memory_at_exit();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
