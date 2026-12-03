@@ -168,11 +168,16 @@ pub(crate) fn analyse(items: &mut [Item]) -> Report {
 
 const MB: u64 = 1 << 20;
 
-/// The table's all-time counts: textures made, released by the title (a
-/// `Release` that found one), and retired (their images given back).
+/// The table's all-time counts: textures made, released by the title, and
+/// retired (their images given back).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Life {
     pub created: u64,
+    /// `Counters::src_unguarded`: bumped by `Textures::release` when the title
+    /// drops a resource that had a live texture, whatever the texture's kind
+    /// (one with a source or without). Textures dropped without a Release (a
+    /// list's last Arc, retired unreleased) are not counted: that is
+    /// `retired_unreleased`, inside `retired`.
     pub released: u64,
     pub retired: u64,
 }
@@ -199,6 +204,7 @@ pub(crate) fn format_line(
     pending_subs: u64,
     life: Life,
     card: Arenas,
+    audit_ms: u64,
 ) -> String {
     let b = |x: &Bucket| {
         format!(
@@ -214,7 +220,8 @@ pub(crate) fn format_line(
          overlapping live sources: same shape [{}]; same range in two formats [{}]; other [{}] | \
          levels held over unmapped pages: {} textures, {} MB of source, ~{} MB of image (~{} MB in textures residency may swap) | \
          upload backlog: {} textures, {} subresources | \
-         card: image arena {} MB from the driver, {} MB in use; sparse pool {} MB in blocks, {} MB free backings",
+         card: image arena {} MB from the driver, {} MB in use; sparse pool {} MB in blocks, {} MB free backings | \
+         this pass took {} ms",
         life.created,
         life.released,
         life.retired,
@@ -236,6 +243,7 @@ pub(crate) fn format_line(
         mb(card.image_used),
         mb(card.pool_blocks),
         mb(card.pool_free),
+        audit_ms,
     )
 }
 
@@ -430,7 +438,7 @@ mod tests {
             pool_blocks: Some(2_048 * MB),
             pool_free: None,
         };
-        let line = format_line(&analyse(&mut v), 12, 345, life, card);
+        let line = format_line(&analyse(&mut v), 12, 345, life, card, 37);
         for want in [
             "made 48073 so far, released by the title 19, retired 4; live 2 (resource keys 2, placed keys 0, no source 0), images 16 MB",
             "same shape [0 clusters, 0 textures, extra 0 MB, old 0 MB]",
@@ -438,6 +446,7 @@ mod tests {
             "levels held over unmapped pages: 0 textures",
             "upload backlog: 12 textures, 345 subresources",
             "card: image arena 14000 MB from the driver, 13000 MB in use; sparse pool 2048 MB in blocks, ? MB free backings",
+            "this pass took 37 ms",
         ] {
             assert!(line.contains(want), "missing {want:?} in {line}");
         }

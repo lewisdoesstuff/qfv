@@ -179,6 +179,7 @@
 //! to one resource, so a placed texture is keyed by that resource too
 //! ([`placed_key`] and `TexKey::Placed` stay for a caller with no resource).
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::atomic::{
@@ -567,6 +568,14 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         let _ = on;
     }
 
+    /// WP-M23b: how many times the up staging ring has refused a piece for
+    /// want of room since the process began (`StagingRing::counts`). The
+    /// release hook reads it before and after a `record_upload`: a rise is
+    /// "the ring is full", the signal to stop the walk.
+    fn staging_refused(&self) -> u64 {
+        0
+    }
+
     /// Bytes a grow may add now: the device-local heap's low watermark minus
     /// its usage (`Budget::headroom`'s `room`); `u64::MAX` without a budget
     /// figure. Takes no submitter lock.
@@ -680,6 +689,9 @@ impl TexCard for BackendTexCard {
     }
     fn presence_feed(&self, on: bool) {
         self.backend.engine.presence.set_on(on);
+    }
+    fn staging_refused(&self) -> u64 {
+        self.backend.staging.counts()[0].1
     }
     fn grow_room(&self) -> u64 {
         self.feed.poll(feed::now_ms()).headroom.room
@@ -1140,6 +1152,16 @@ enum Slot {
     Ready(Arc<VkTexture>),
 }
 
+/// One texture's turn in the release hook's walk: what an earlier release
+/// left of it (`subs`), this release's dirty ranges for it, and whether the
+/// plan named it dirty (so its source is guarded again before it is read).
+struct Work {
+    id: TextureId,
+    subs: BTreeSet<u32>,
+    ranges: Vec<Range>,
+    dirty: bool,
+}
+
 #[derive(Default)]
 struct Table {
     /// The frontend's lookups: one strong Arc per key.
@@ -1149,8 +1171,10 @@ struct Table {
     by_id: HashMap<TextureId, Weak<VkTexture>>,
     /// Subresources `record_upload` did not do (card-owned or unmapped pages,
     /// a full ring): the hook adds them to its next call's work. An entry
-    /// goes when its texture is released.
-    pending: HashMap<TextureId, BTreeSet<u32>>,
+    /// goes when its texture is released. Ordered by id (WP-M23b): the hook
+    /// pops it from the front, oldest texture first, and a walk that stops
+    /// leaves the rest in place.
+    pending: BTreeMap<TextureId, BTreeSet<u32>>,
 }
 
 /// The counters (the house report logs them). `created`, `retired`,
@@ -1186,6 +1210,11 @@ pub struct Counters {
     pub dropped_unmapped: u64,
     /// `record_upload` errors.
     pub hook_errors: u64,
+    /// WP-M23b: releases whose upload walk stopped early because the staging
+    /// ring refused a texture, and the textures that walk put back in
+    /// `pending` without a visit (no `record_upload`, no `unmapped`).
+    pub walk_stopped: u64,
+    pub walk_skipped: u64,
     /// D2: `create_heap` calls and bytes; `allocate_upload` calls and bytes.
     pub heap_calls: u64,
     pub heap_bytes: u64,
@@ -1318,6 +1347,8 @@ struct Counts {
     hook_not_done: AtomicU64,
     dropped_unmapped: AtomicU64,
     hook_errors: AtomicU64,
+    walk_stopped: AtomicU64,
+    walk_skipped: AtomicU64,
     heap_calls: AtomicU64,
     heap_bytes: AtomicU64,
     upload_calls: AtomicU64,
@@ -1915,42 +1946,148 @@ impl Textures {
         // phase 1 reads the counter before its copy is ordered, and every
         // call numbered above that is outside what the copy carries.
         let seq = self.hook_seq.fetch_add(1, AcqRel) + 1;
-        // The work: the subresources an earlier call left (by id), then this
-        // release's dirty ranges (by first appearance), one entry per id.
-        struct Item {
-            id: TextureId,
-            subs: BTreeSet<u32>,
-            ranges: Vec<Range>,
-            dirty: bool,
+        // The work, in this order: the subresources an earlier call left
+        // (`table.pending`, ascending id: the oldest first, as ever), each with
+        // this release's dirty ranges for the same id merged in; then the
+        // textures only this release's dirty list names, by first appearance.
+        //
+        // **WP-M23b: the walk stops at the first texture the up staging ring
+        // refuses.** Run 1139 walked all ~48k pending textures every release
+        // with the ring full, each time shaping and mapping the pieces of
+        // every subresource, to be refused (48,644 refusals). The textures
+        // not yet visited stay in `pending` as they are (it is popped from
+        // the front, so they were never taken out); the dirty ones among them
+        // are only re-armed and have their subresources worked out (cheap:
+        // arithmetic on the description), then wait in `pending` too. The
+        // refused texture's own not-done set goes back as before, and being
+        // the lowest id still waiting, it is the first tried next time.
+        let mut fresh: HashMap<TextureId, Vec<Range>> = HashMap::new();
+        let mut fresh_order: Vec<TextureId> = Vec::new();
+        for &(id, range) in dirty {
+            fresh
+                .entry(id)
+                .or_insert_with(|| {
+                    fresh_order.push(id);
+                    Vec::new()
+                })
+                .push(range);
         }
-        let mut pending: Vec<_> = std::mem::take(&mut lock(&self.table).pending)
-            .into_iter()
-            .collect();
-        pending.sort_by_key(|(id, _)| id.0);
-        let mut items: Vec<Item> = pending
-            .into_iter()
-            .map(|(id, subs)| Item {
+        // What the visited textures leave pending, and what the stop defers;
+        // both go into `table.pending` at the end (the walk pops from it).
+        let mut back: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
+        let mut deferred: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
+        let mut stopped = false;
+        loop {
+            let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
+                break;
+            };
+            let ranges = fresh.remove(&id);
+            let item = Work {
                 id,
                 subs,
-                ranges: Vec::new(),
-                dirty: false,
-            })
-            .collect();
-        for &(id, range) in dirty {
-            match items.iter_mut().find(|i| i.id == id) {
-                Some(i) => {
-                    i.ranges.push(range);
-                    i.dirty = true;
-                }
-                None => items.push(Item {
-                    id,
-                    subs: BTreeSet::new(),
-                    ranges: vec![range],
-                    dirty: true,
-                }),
+                dirty: ranges.is_some(),
+                ranges: ranges.unwrap_or_default(),
+            };
+            if self.visit(&**card, rec, seq, uploads, item, &mut back) {
+                stopped = true;
+                break;
             }
         }
-        for item in items {
+        for id in fresh_order {
+            let Some(ranges) = fresh.remove(&id) else {
+                continue; // merged into a pending one above
+            };
+            if stopped {
+                self.defer(&**card, seq, id, ranges, &mut deferred);
+                continue;
+            }
+            let item = Work {
+                id,
+                subs: BTreeSet::new(),
+                ranges,
+                dirty: true,
+            };
+            if self.visit(&**card, rec, seq, uploads, item, &mut back) {
+                stopped = true;
+            }
+        }
+        let mut skipped = 0;
+        {
+            let mut table = lock(&self.table);
+            let waiting = table.pending.len() as u64;
+            if stopped {
+                skipped = waiting;
+            }
+            for (id, subs) in deferred {
+                match table.pending.entry(id) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        skipped += 1;
+                        v.insert(subs);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => o.get_mut().extend(subs),
+                }
+            }
+            for (id, subs) in back {
+                // Retried at the next release, unless it is released by then
+                // (the entry goes with the texture).
+                if table.by_id.contains_key(&id) {
+                    table.pending.entry(id).or_default().extend(subs);
+                }
+            }
+        }
+        if stopped && skipped > 0 {
+            self.counts.walk_stopped.fetch_add(1, Relaxed);
+            self.counts.walk_skipped.fetch_add(skipped, Relaxed);
+        }
+    }
+
+    /// WP-M23b: the stop's cheap half for a texture the walk did not visit,
+    /// when this release's plan named it dirty: its source is guarded again
+    /// (the same re-arm the visit makes), its subresources are worked out from
+    /// the description, the swap window is told, and they wait in `deferred`
+    /// (then `pending`). No `record_upload`, no pieces, no `unmapped`.
+    fn defer(
+        &self,
+        card: &dyn TexCard,
+        seq: u64,
+        id: TextureId,
+        ranges: Vec<Range>,
+        deferred: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+    ) {
+        let Some(t) = self.by_id(id) else {
+            self.counts.hook_skips.fetch_add(1, Relaxed);
+            return;
+        };
+        card.rearm_source(id);
+        self.counts.src_rearms.fetch_add(1, Relaxed);
+        let mut subs = BTreeSet::new();
+        {
+            let shape = t.texture();
+            for r in ranges {
+                subs.extend(tex::dirty_subresources(&shape, r));
+            }
+        }
+        if subs.is_empty() {
+            return;
+        }
+        let v: Vec<u32> = subs.iter().copied().collect();
+        self.note_window(id, seq, &v);
+        deferred.entry(id).or_default().extend(subs);
+    }
+
+    /// One texture of the release hook's walk: its re-arm, its subresources,
+    /// one `record_upload`, and what it leaves pending (into `back`). True
+    /// when the up ring refused it for room: the walk stops.
+    fn visit(
+        &self,
+        card: &dyn TexCard,
+        rec: &Rec<'_>,
+        seq: u64,
+        uploads: &mut Vec<Ticket>,
+        item: Work,
+        back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+    ) -> bool {
+        {
             // The table is held only inside `by_id`, not across the upload.
             let Some(t) = self.by_id(item.id) else {
                 // Released, forgotten, or never ours (the plan may be older
@@ -1958,7 +2095,7 @@ impl Textures {
                 if item.dirty {
                     self.counts.hook_skips.fetch_add(1, Relaxed);
                 }
-                continue;
+                return false;
             };
             // WP-M20b: the source's guard goes back on **before any byte of
             // it is read** (the detile in `record_upload` below). A store
@@ -1982,7 +2119,7 @@ impl Textures {
                 }
             }
             if subs.is_empty() {
-                continue;
+                return false;
             }
             let subs: Vec<u32> = subs.into_iter().collect();
             // The dirty-set rule's window, noted BEFORE the image is taken
@@ -1993,8 +2130,13 @@ impl Textures {
             // before and the snapshot is the new image.
             self.note_window(item.id, seq, &subs);
             let cur = t.texture();
+            // The ring's refusals before and after: a rise means this texture
+            // found it full (WP-M23b), whatever else came back not done.
+            let refused_before = card.staging_refused();
+            let mut ring_full = false;
             match card.record_upload(rec, &cur, &subs, uploads) {
                 Ok(rest) => {
+                    ring_full = card.staging_refused() > refused_before;
                     self.counts.hook_uploads.fetch_add(1, Relaxed);
                     // WP-M20a: first upload of a subresource, or another.
                     {
@@ -2030,12 +2172,10 @@ impl Textures {
                                 .fetch_add(unmapped.len() as u64, Relaxed);
                         }
                         // Retried at the next release, unless it is released
-                        // by then (the entry goes with the texture).
+                        // by then (the walk checks when it puts `back` into
+                        // the table).
                         if !rest.is_empty() {
-                            let mut table = lock(&self.table);
-                            if table.by_id.contains_key(&item.id) {
-                                table.pending.entry(item.id).or_default().extend(rest);
-                            }
+                            back.entry(item.id).or_default().extend(rest);
                         }
                     }
                 }
@@ -2044,6 +2184,7 @@ impl Textures {
                     tracing::warn!(texture = item.id.0, error = %e, "vk texture upload failed");
                 }
             }
+            ring_full
         }
     }
 
@@ -2494,6 +2635,8 @@ impl Textures {
             hook_not_done: c.hook_not_done.load(Relaxed),
             dropped_unmapped: c.dropped_unmapped.load(Relaxed),
             hook_errors: c.hook_errors.load(Relaxed),
+            walk_stopped: c.walk_stopped.load(Relaxed),
+            walk_skipped: c.walk_skipped.load(Relaxed),
             heap_calls: c.heap_calls.load(Relaxed),
             heap_bytes: c.heap_bytes.load(Relaxed),
             upload_calls: c.upload_calls.load(Relaxed),
@@ -2613,7 +2756,9 @@ pub(crate) fn log_sources_now(reason: &str) {
 
 /// WP-M23: the card-budget audit line (`audit.rs`), now.
 fn log_audit(t: &Textures, reason: &str) {
+    let started = std::time::Instant::now();
     let (report, pending_textures, pending_subs) = t.audit();
+    let audit_ms = started.elapsed().as_millis() as u64;
     let c = t.counters();
     let life = audit::Life {
         created: c.created,
@@ -2638,7 +2783,14 @@ fn log_audit(t: &Textures, reason: &str) {
     tracing::info!(
         reason,
         "{}",
-        audit::format_line(&report, pending_textures, pending_subs, life, card)
+        audit::format_line(
+            &report,
+            pending_textures,
+            pending_subs,
+            life,
+            card,
+            audit_ms
+        )
     );
 }
 
@@ -2706,6 +2858,8 @@ fn log_sources(t: &Textures, reason: &str, force: bool) {
         remaps = c.src.remaps,
         released = c.src_unguarded,
         hook_not_done = c.hook_not_done,
+        walk_stopped = c.walk_stopped,
+        walk_skipped = c.walk_skipped,
         dropped_unmapped = c.dropped_unmapped,
         record_upload_card_owned = card_owned,
         record_upload_unmapped = unmapped,
