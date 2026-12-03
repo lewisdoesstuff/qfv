@@ -221,7 +221,13 @@ impl State {
     fn refill(&mut self, b: &Backend, table: &Arc<AddrTable>) {
         let dir = self.directory.words();
         dir.fill(0);
-        let homes = table.homes();
+        // Diagnostic (main 12-03): D3D12's directory holds only the UAV
+        // buffers root arguments name (`memory.rs map`, run 1115 never
+        // numbered 64 copies); vk's holds every home. `=1` leaves it empty:
+        // the path's reads give 0 and its stores drop, as D3D12 mostly does.
+        static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let empty = *EMPTY.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_EMPTY").is_ok_and(|v| v == "1"));
+        let homes = if empty { Vec::new() } else { table.homes() };
         let st: FillStats = fill(dir, &homes, |a| table.arena_size(a), &mut self.windows);
         COUNTS[FILLS].fetch_add(1, Relaxed);
         let _ = FIRST_FILL.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
