@@ -376,6 +376,16 @@ pub(crate) fn named_addresses(roots: &[Root]) -> Vec<u64> {
 /// the one after, clipped to the address's home (`None` for an address with
 /// no home). Merged where they touch.
 pub(crate) fn written_windows(table: &AddrTable, addresses: &[u64]) -> Vec<Range> {
+    // Diagnostic (main 12-03, runs 1160-1164): D3D12's rule, every home
+    // named, so writes through pointers the shader reads from memory are
+    // claimed too. Slow; it tells whether phase 2 is what the scene load
+    // lacks.
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_NAME_ALL").is_ok_and(|v| v == "1")) {
+        let mut homes: Vec<Range> = table.homes().into_iter().map(|(r, _, _)| r).collect();
+        homes.sort_by_key(|r| r.start);
+        return homes;
+    }
     let mut out: Vec<Range> = Vec::new();
     for &a in addresses {
         let Some((home, _)) = table.ranges().lookup(a) else {
