@@ -91,11 +91,13 @@ pub fn host_buf(bytes: u64, made: bool) {
     }
 }
 
-/// The release made a one-off overflow buffer of `bytes`.
-pub(crate) fn overflow(bytes: u64) {
-    OVERFLOW_MADE.fetch_add(1, Relaxed);
+/// The release made a one-off overflow buffer of `bytes`. Returns its
+/// ordinal (1 for the first), exact even when two threads make one at once.
+pub(crate) fn overflow(bytes: u64) -> u64 {
+    let ordinal = OVERFLOW_MADE.fetch_add(1, Relaxed) + 1;
     OVERFLOW_BYTES.fetch_add(bytes, Relaxed);
     OVERFLOW_LARGEST.fetch_max(bytes, Relaxed);
+    ordinal
 }
 
 /// Subtracts without wrapping (a counter that missed an add stops at 0).
@@ -264,6 +266,15 @@ mod tests {
         assert_eq!(after.overflow_made, before.overflow_made + 3);
         assert_eq!(after.overflow_bytes, before.overflow_bytes + (13 << 20));
         assert!(after.overflow_largest >= 9 << 20);
+    }
+
+    #[test]
+    fn serial_overflow_returns_its_ordinal() {
+        let before = snapshot().overflow_made;
+        let a = overflow(1 << 20);
+        let b = overflow(2 << 20);
+        assert!(a > before, "{a} after {before}");
+        assert!(b > a, "{b} after {a}");
     }
 
     #[test]

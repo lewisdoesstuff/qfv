@@ -880,6 +880,7 @@ dependencies = [
  "ash",
  "blake3",
  "libloading",
+ "tracing",
  "victory-formats",
  "victory-mem",
  "windows-sys",
