@@ -833,7 +833,10 @@ pub fn record_upload(
         return Ok(Vec::new());
     }
     let shape = shape(t, src)?;
-    let class_b = engine.pages.window().contains(src.address);
+    // By the address's home, not the page table's window: the window covers
+    // class A and C too since WP-M15 (run 1123: class A textures at ~7 GB
+    // were read as unmapped class B pages and never uploaded).
+    let class_b = engine.in_class_b(src.address);
 
     // Which can be read now: a class B subresource on a page the card owns
     // (or with nothing mapped) is left for a later call.
@@ -1143,7 +1146,7 @@ fn copy_out(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<(
     };
     let size = shape.layout.size;
 
-    if !engine.pages.window().contains(src.address) {
+    if !engine.in_class_b(src.address) {
         // SAFETY: class A or C title memory at its own address, `size`
         // bytes of the texture, written only by us here (the module's contract).
         let tiled = unsafe {
@@ -2393,6 +2396,86 @@ mod tests {
             textures.push(t);
         }
         rig.end(dev, textures);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_class_a_source_inside_the_page_table_window_uploads_and_reads_back() {
+        // Run 1123: since WP-M15 the page table's window covers class A and C
+        // too, and `record_upload` took "in the window" for "class B": class A
+        // textures (the Bink planes at ~7 GB) were looked up as pool pages,
+        // found unmapped and never uploaded (0 first + 0 again of 361). Here
+        // the window covers a class A source (an `InPlace` home, no Section):
+        // the upload reads it at its address, and the readback writes it back
+        // there (`finish_readback`'s own class test).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let mut rig = Rig::new(dev, "classa-window", 4 << 20, 2);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 1, 1);
+        let src0 = s.desc.source.clone().unwrap();
+        let size = s.layout.size as usize;
+        let stride = (size as u64).next_multiple_of(PAGE);
+        // One allocation for the source and the read-back copy, so one
+        // 64 KiB-aligned window covers both.
+        let mut mem = TitleMem::new(2 * stride as usize, PAGE as usize);
+        mem.bytes_mut()[..size].copy_from_slice(s.mem.bytes());
+        let at = mem.address();
+        let window = Range::new(at, 2 * stride);
+        let engine = Engine::new(window);
+        engine.edit_ranges(|t| {
+            t.insert(
+                window,
+                Home {
+                    class: Class::InPlace,
+                    kind: Kind::PcCached,
+                    arena: ArenaId(2),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        engine.set_page_bytes(Box::new(FakeBytes(rig.fake.clone())));
+        rig.engine = engine;
+        assert!(
+            rig.engine.pages.window().contains(at),
+            "the source is in the window"
+        );
+
+        let desc = TextureDesc {
+            source: Some(Source {
+                address: at,
+                ..src0.clone()
+            }),
+            ..s.desc.clone()
+        };
+        let t = rig.create(dev, 1, &desc);
+        rig.flush_prelude(dev);
+        let (rest, tickets) = rig.upload(dev, &t, &[0]);
+        assert!(
+            rest.is_empty(),
+            "a class A source in the window is read at its address, got {rest:?} back"
+        );
+        rig.release(&tickets);
+        read_back_into(
+            &rig,
+            dev,
+            &t,
+            Source {
+                address: at + stride,
+                ..src0
+            },
+        );
+        let bytes = mem.bytes();
+        let (want, got) = (
+            &bytes[..size],
+            &bytes[stride as usize..stride as usize + size],
+        );
+        let diff = want.iter().zip(got).position(|(a, b)| a != b);
+        assert_eq!(
+            diff, None,
+            "title bytes differ after the round trip (first at {diff:?})"
+        );
+        rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }
 

@@ -940,6 +940,19 @@ impl Engine {
         }
     }
 
+    /// Whether title address `at` lies in a class B home (a `Section`: pool
+    /// pages shown through views), the only memory whose bytes are read
+    /// through the page table and [`PageBytes`]. Class A and C memory is read
+    /// at its own address. Not the page table's window: since WP-M15 that
+    /// covers class A and C as well (run 1123: class A textures at ~7 GB were
+    /// taken for class B and never uploaded).
+    pub fn in_class_b(&self, at: u64) -> bool {
+        self.with_ranges(|t| {
+            t.lookup(at)
+                .is_some_and(|(_, h)| h.class == crate::Class::Section)
+        })
+    }
+
     /// `page` can't be served any more: opens it for good, in the guard
     /// table and at every view (the handler's answer to `Touch::Failed`,
     /// where the thread is resumed on stale bytes and would fault again at
@@ -1441,6 +1454,42 @@ mod tests {
             std::thread::spawn(move || e2.ranges().lookup(0x1000_0000).is_some())
         };
         assert!(t.join().unwrap());
+    }
+
+    /// Run 1123: the page table's window covers class A and C too (WP-M15:
+    /// it starts at 0), so "inside the window" is not "class B". Only a
+    /// Section home is; class A and C homes in the window, and addresses with
+    /// no home, are not.
+    #[test]
+    fn class_b_is_a_section_home_not_the_page_table_window() {
+        // The window as under vk: [0, 2^37).
+        let e = Engine::new(Range::new(0, 1 << 37));
+        let home = |class| Home {
+            class,
+            kind: Kind::PcCached,
+            arena: ArenaId(2),
+            offset: 0,
+        };
+        let a = 0x1_bd92_0000; // run 1123's Bink planes: class A, ~7 GB
+        let c = 0x1_0000_0000;
+        let b = 0x4_0000_0000; // the title's placeholders: 16 GB up
+        let b_end = b + 0x40_0000;
+        e.edit_ranges(|t| {
+            t.insert(Range::new(a, 0x40_0000), home(Class::InPlace))
+                .unwrap();
+            t.insert(Range::new(b, 0x40_0000), home(Class::Section))
+                .unwrap();
+            t.insert(Range::new(c, 0x40_0000), home(Class::CardArena))
+                .unwrap();
+        });
+        for at in [a, b, c, b_end] {
+            assert!(e.pages.window().contains(at), "{at:#x} is in the window");
+        }
+        assert!(!e.in_class_b(a), "class A in the window");
+        assert!(e.in_class_b(b) && e.in_class_b(b_end - 1), "class B");
+        assert!(!e.in_class_b(b_end), "past the class B home");
+        assert!(!e.in_class_b(c), "class C in the window");
+        assert!(!e.in_class_b(0x2_0000_0000), "no home");
     }
 
     use crate::guard::{GuardOp, Protect};
