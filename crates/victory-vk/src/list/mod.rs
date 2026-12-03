@@ -546,10 +546,19 @@ impl CmdArenaPool {
         if let Some(mut a) = taken {
             // SAFETY: the arena came back after its lists finished on the card
             // and nobody else holds it; the reset is on this thread.
-            let reset = unsafe {
-                dev.device
-                    .reset_command_pool(a.pool, vk::CommandPoolResetFlags::empty())
+            // Main 12-03 (run 1194's driver report: 1.1-1.4 GB of command
+            // memory in system memory, 118 MB on the card):
+            // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
+            // reset, to see whether NVIDIA's driver returns it.
+            static RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let flags = if *RELEASE
+                .get_or_init(|| std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1"))
+            {
+                vk::CommandPoolResetFlags::RELEASE_RESOURCES
+            } else {
+                vk::CommandPoolResetFlags::empty()
             };
+            let reset = unsafe { dev.device.reset_command_pool(a.pool, flags) };
             return match reset {
                 Ok(()) => {
                     a.used = 0;
