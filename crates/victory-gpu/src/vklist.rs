@@ -1017,6 +1017,9 @@ impl Side {
         if flip::uav_targets_on() {
             note_uav_targets(&roots[1], shader);
         }
+        if kind_check_on() {
+            kind_check(&roots[1], shader);
+        }
         if watched_shader(&shader.hash) {
             keep_watched(
                 "dispatch",
@@ -3090,6 +3093,71 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
             }
             Some(_) => flip::note_uav(None, shader_hash, "not a UAV record"),
         }
+    }
+}
+
+/// `VICTORY_VK_KIND_CHECK=1` (main 12-03, runs 1226-1233: device faults
+/// at low addresses no binding held, ~a quarter of our images' addresses:
+/// a descriptor read as another kind, r1u): see [`kind_check`].
+fn kind_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_KIND_CHECK").as_deref() == Ok("1"))
+}
+
+/// For each table entry a dispatch's program reads: the console reads a
+/// 4-dword descriptor as a buffer and an 8-dword one as an image; whether
+/// the record there plans the other (a texture read as a buffer, or a
+/// buffer read as an image). Each (program, entry, what) logged once, the
+/// first 256.
+fn kind_check(roots: &[Root], shader: &Shader) {
+    use crate::vkdesc::Plan;
+    let Some(t) = shader.translated() else {
+        return;
+    };
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u32, u8, &'static str)>>> =
+        std::sync::OnceLock::new();
+    for u in t.used.iter().filter(|u| {
+        u.root == RootType::Table
+            && matches!(
+                u.kind,
+                victory_shader::ResourceType::Uav | victory_shader::ResourceType::Srv
+            )
+    }) {
+        let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+            continue;
+        };
+        let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+            continue;
+        };
+        let plan = crate::vkdesc::plan(&v, |r| {
+            crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+        });
+        let what = match (u.dwords, &plan) {
+            (4, Plan::Texture { .. }) => "texture read as a buffer",
+            (8, Plan::Buffer { .. }) => "buffer read as an image",
+            (8, Plan::Cbv { .. }) => "constants read as an image",
+            _ => continue,
+        };
+        let key = (shader.hash.to_string(), u.table_offset_dwords, u.slot, what);
+        let mut seen = SEEN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 256 || !seen.insert(key) {
+            continue;
+        }
+        drop(seen);
+        tracing::warn!(
+            shader = %shader.hash,
+            program = shader.program_name().unwrap_or_default(),
+            root = u.slot,
+            offset_dwords = u.table_offset_dwords,
+            kind = ?u.kind,
+            dwords = u.dwords,
+            view = ?v,
+            what,
+            "vk: a table entry read as another kind than its record"
+        );
     }
 }
 
