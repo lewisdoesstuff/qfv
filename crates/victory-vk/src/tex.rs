@@ -1006,6 +1006,40 @@ pub fn record_upload(
     Ok(asked.into_iter().filter(|i| !done.contains(i)).collect())
 }
 
+/// Which of `subresources` (title numbering) of `t` have a 64 KiB page of their
+/// title bytes with nothing mapped now (WP-M20b). Only a class B source has
+/// such; anything else (class A or C, homeless, no source, an error) answers
+/// none. Lock-free reads of the page table. For the caller of
+/// [`record_upload`] that got these back as not done: an unmapped one needs no
+/// retry (xmem's map of its pages marks the texture again), a card-owned one
+/// does (its pages come back to the CPU with no map event). A subresource
+/// mapped by the time this looks is not reported (kept for the retry), which
+/// is safe: the map's mark comes after the map.
+pub fn unmapped_subresources(
+    engine: &victory_mem::Engine,
+    t: &Texture,
+    subresources: &[u32],
+) -> Vec<u32> {
+    let Some(src) = &t.desc.source else {
+        return Vec::new();
+    };
+    if source_at(engine, src.address) != SourceAt::Pages {
+        return Vec::new();
+    }
+    let Ok(shape) = shape(t, src) else {
+        return Vec::new();
+    };
+    subresources
+        .iter()
+        .copied()
+        .filter(|&i| {
+            sub_of(t, src, &shape, i)
+                .and_then(|sub| pieces(engine, sub.range))
+                .is_ok_and(|ps| ps.iter().any(|p| p.phys.is_none()))
+        })
+        .collect()
+}
+
 /// Gives back ring space taken for a call that failed before recording.
 fn cancel(ring: &crate::mem::staging::StagingRing, staged: &[Staged]) {
     let tickets: Vec<Ticket> = staged.iter().map(|s| s.ticket).collect();
@@ -3133,6 +3167,10 @@ mod tests {
         rest.sort_unstable();
         assert_eq!(rest, want, "the subresources touching the card-owned page");
         assert!(
+            unmapped_subresources(&rig.engine, &t, &rest).is_empty(),
+            "card-owned is not unmapped: those are retried"
+        );
+        assert!(
             !rig.fake.asked().contains(&pg(1)),
             "the card-owned page's bytes were never read: {:?}",
             rig.fake.asked()
@@ -3140,6 +3178,42 @@ mod tests {
         assert!(!tickets.is_empty(), "the others were staged");
         rig.release(&tickets);
         assert!(matches!(rig.engine.owners.owner(pg(1)), Owner::Gpu(_)));
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_class_b_subresources_on_an_unmapped_page_are_told_apart_from_card_owned_ones() {
+        // WP-M20b: page 1 of the source has nothing mapped. `record_upload`
+        // returns the subresources touching it as not done, and
+        // `unmapped_subresources` names exactly those (the caller drops them
+        // from its retry set: xmem's map marks the texture again), none of the
+        // others.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "unmapped", 4 << 20, 1);
+        let s = subject(formats::Swizzle::LINEAR, 64, 64, 4, 3);
+        let src_va = POOL + 0x10_0000;
+        let src = put_class_b(&rig, &s, src_va, 0);
+        let mut desc = s.desc.clone();
+        desc.source = Some(src.clone());
+        let t = rig.create(dev, 1, &desc);
+        rig.flush_prelude(dev);
+        assert_eq!(rig.engine.unmap(src_va + PAGE), Some(pg(1)));
+        let on_page_1 = |&(off, len): &(u64, u64)| off + len > PAGE && off < 2 * PAGE;
+        let want: Vec<u32> = (0..src.subresources.len() as u32)
+            .filter(|&i| on_page_1(&src.subresources[i as usize]))
+            .collect();
+        assert!(!want.is_empty() && want.len() < src.subresources.len());
+        let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+        assert_eq!(unmapped_subresources(&rig.engine, &t, &all), want);
+        let (mut rest, tickets) = rig.upload(dev, &t, &all);
+        rest.sort_unstable();
+        assert_eq!(rest, want, "not done: the same ones");
+        // Mapped again: none.
+        rig.engine.map(src_va + PAGE, pg(1));
+        assert!(unmapped_subresources(&rig.engine, &t, &all).is_empty());
+        rig.release(&tickets);
         rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }

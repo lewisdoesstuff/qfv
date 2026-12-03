@@ -505,6 +505,14 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         victory_mem::guard::TexSourceCounters::default()
     }
 
+    /// Which of `rest` (subresources `record_upload` did not do) have a page
+    /// of their bytes with nothing mapped (`tex::unmapped_subresources`,
+    /// lock-free): they are not retried. Default: none.
+    fn unmapped(&self, t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
+        let _ = (t, rest);
+        Vec::new()
+    }
+
     /// Marks `id`'s whole source for upload at the next submission
     /// (`Engine::mark_texture` over its extent): the title may have written
     /// the bytes before the texture existed, and nothing else would ever
@@ -742,6 +750,9 @@ impl TexCard for BackendTexCard {
     }
     fn rearm_source(&self, id: TextureId) {
         self.backend.engine.rearm_texture_source(id);
+    }
+    fn unmapped(&self, t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
+        tex::unmapped_subresources(&self.backend.engine, t, rest)
     }
     fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
         let start = source.subresources.iter().map(|s| s.0).min();
@@ -1092,6 +1103,9 @@ pub struct Counters {
     /// Subresources `record_upload` returned as not done (they are not
     /// retried by the hook: see the note on [`Textures::on_release`]).
     pub hook_not_done: u64,
+    /// Of those, subresources dropped from the retry set because a page of
+    /// their bytes is unmapped (xmem's map marks the texture again; WP-M20b).
+    pub dropped_unmapped: u64,
     /// `record_upload` errors.
     pub hook_errors: u64,
     /// D2: `create_heap` calls and bytes; `allocate_upload` calls and bytes.
@@ -1224,6 +1238,7 @@ struct Counts {
     hook_skips: AtomicU64,
     hook_uploads: AtomicU64,
     hook_not_done: AtomicU64,
+    dropped_unmapped: AtomicU64,
     hook_errors: AtomicU64,
     heap_calls: AtomicU64,
     heap_bytes: AtomicU64,
@@ -1868,11 +1883,30 @@ impl Textures {
                         self.counts
                             .hook_not_done
                             .fetch_add(rest.len() as u64, Relaxed);
+                        // WP-M20b: a subresource with a page nothing maps
+                        // needs no retry: xmem's map of its pages marks the
+                        // texture again (`Engine::mark_textures`). Kept, it
+                        // would be tried at every release for as long as the
+                        // title leaves it unmapped (a streamed texture's finer
+                        // mips: tens of thousands of textures). One on a page
+                        // the card owns stays: those pages come back to the
+                        // CPU with no map event. So does one the ring had no
+                        // room for.
+                        let unmapped = card.unmapped(&cur, &rest);
+                        let rest: Vec<u32> =
+                            rest.into_iter().filter(|s| !unmapped.contains(s)).collect();
+                        if !unmapped.is_empty() {
+                            self.counts
+                                .dropped_unmapped
+                                .fetch_add(unmapped.len() as u64, Relaxed);
+                        }
                         // Retried at the next release, unless it is released
                         // by then (the entry goes with the texture).
-                        let mut table = lock(&self.table);
-                        if table.by_id.contains_key(&item.id) {
-                            table.pending.entry(item.id).or_default().extend(rest);
+                        if !rest.is_empty() {
+                            let mut table = lock(&self.table);
+                            if table.by_id.contains_key(&item.id) {
+                                table.pending.entry(item.id).or_default().extend(rest);
+                            }
                         }
                     }
                 }
@@ -2329,6 +2363,7 @@ impl Textures {
             hook_skips: c.hook_skips.load(Relaxed),
             hook_uploads: c.hook_uploads.load(Relaxed),
             hook_not_done: c.hook_not_done.load(Relaxed),
+            dropped_unmapped: c.dropped_unmapped.load(Relaxed),
             hook_errors: c.hook_errors.load(Relaxed),
             heap_calls: c.heap_calls.load(Relaxed),
             heap_bytes: c.heap_bytes.load(Relaxed),

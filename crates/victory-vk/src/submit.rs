@@ -916,6 +916,10 @@ impl Shared {
             binds_at = p.binds_at;
             prepared = Some(p);
         }
+        // Not a repeat of the record before the hook: this takes what was
+        // added since (images made on other title threads while the memory
+        // half ran, or by the hook itself), so those wait no further batch.
+        // With nothing new it returns at once.
         self.prelude.record(d, pre);
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title

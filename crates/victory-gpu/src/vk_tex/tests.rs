@@ -217,6 +217,8 @@ struct FakeCard {
     guard_ok: AtomicBool,
     /// Subresources one `record_upload` takes (`None`: all).
     ring_limit: Mutex<Option<usize>>,
+    /// Subresources with a page nothing maps (`unmapped` says so).
+    unmapped_subs: Mutex<HashSet<u32>>,
     log: Mutex<Vec<Op>>,
     // The backend's locks, taken by the calls that take them there:
     // `st` by `submitted`, `images` by create and retire, `views` by retire,
@@ -343,6 +345,7 @@ impl FakeCard {
             src_ops: Mutex::new(Vec::new()),
             guard_ok: AtomicBool::new(true),
             ring_limit: Mutex::new(None),
+            unmapped_subs: Mutex::new(HashSet::new()),
             engine: victory_mem::Engine::new(Range::new(0, 1 << 37)),
             scripted: Mutex::new(Default::default()),
             frame: AtomicU32::new(0),
@@ -616,6 +619,11 @@ impl TexCard for FakeCard {
         self.probe(true);
         let at = self.log.lock().unwrap().len();
         self.src_ops.lock().unwrap().push(SrcOp::Rearm { id, at });
+    }
+
+    fn unmapped(&self, _t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
+        let set = self.unmapped_subs.lock().unwrap();
+        rest.iter().copied().filter(|s| set.contains(s)).collect()
     }
 
     fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
@@ -1672,6 +1680,64 @@ fn a_texture_made_over_bytes_the_title_wrote_earlier_is_uploaded_whole_at_the_ne
         vec![b.texture_id()]
     );
     assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// WP-M20b: a subresource with a page nothing maps is not retried at every
+/// hook (a streamed texture's unmapped finer mips: tens of thousands of
+/// textures); it is counted, and xmem's map of its pages (a mark) uploads it.
+/// One on a page the card owns stays in the retry set (those pages come back
+/// to the CPU with no map event).
+#[test]
+fn an_unmapped_subresource_is_dropped_from_the_retry_set_and_a_map_mark_uploads_it() {
+    let (t, card) = setup();
+    let a = make(&t, 1); // two mips
+    let id = a.texture_id();
+    let uploads = |card: &FakeCard| {
+        card.log()
+            .into_iter()
+            .filter_map(|o| match o {
+                Op::Upload { id: i, subs } if i == id => Some(subs),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Subresource 1 has an unmapped page: the upload says not done for it.
+    *card.not_done.lock().unwrap() = vec![1];
+    card.unmapped_subs.lock().unwrap().insert(1);
+    let plan = card.engine.begin_submission(1, &[]);
+    t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+    assert_eq!(uploads(&card), vec![vec![0, 1]]);
+    let c = t.counters();
+    assert_eq!((c.hook_not_done, c.dropped_unmapped), (1, 1));
+    assert!(t.table.lock().unwrap().pending.is_empty(), "not kept");
+    // Later releases, no new mark: not tried again.
+    for _ in 0..3 {
+        t.on_release_with(&rec(), &[], &mut Vec::new());
+    }
+    assert_eq!(uploads(&card).len(), 1);
+    assert_eq!(t.counters().hook_not_done, 1);
+
+    // The title maps its pages: xmem's `mapped()` marks the texture over the
+    // address; the next hook uploads it.
+    card.unmapped_subs.lock().unwrap().clear();
+    card.not_done.lock().unwrap().clear();
+    card.engine.mark_textures(sub_range(&a, 1));
+    let plan = card.engine.begin_submission(2, &[]);
+    t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+    assert_eq!(uploads(&card), vec![vec![0, 1], vec![1]]);
+
+    // A card-owned subresource (not done, not unmapped) is kept and retried.
+    *card.not_done.lock().unwrap() = vec![1];
+    card.engine.mark_textures(sub_range(&a, 1));
+    let plan = card.engine.begin_submission(3, &[]);
+    t.on_release_with(&rec(), &plan.dirty_textures, &mut Vec::new());
+    assert_eq!(
+        t.table.lock().unwrap().pending.get(&id).map(|s| s.len()),
+        Some(1)
+    );
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads(&card).len(), 4, "retried by id");
+    assert_eq!(t.counters().dropped_unmapped, 1);
 }
 
 /// WP-M20b: a first upload bigger than the staging ring comes back partly not
