@@ -1019,6 +1019,10 @@ const ALL: u32 = u32::MAX;
 pub(crate) fn view_dxgi(image_dxgi: u32, format: u32) -> u32 {
     if format == 0 {
         image_dxgi
+    } else if image_dxgi == 28 && matches!(pc_format(format), 86 | 115) {
+        // The RGBA8 stand-in of a 16-bit colour storage texture
+        // (`vk_tex::image_dxgi`): its views name the stand-in.
+        28
     } else {
         pc_format(format)
     }

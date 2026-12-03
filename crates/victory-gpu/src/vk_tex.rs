@@ -332,7 +332,13 @@ pub(crate) fn texture_desc(
         Dimension::Tex2d => vk::ImageType::TYPE_2D,
         Dimension::Tex3d => vk::ImageType::TYPE_3D,
     };
-    let why = if !s.addressable {
+    // A stand-in format (`image_dxgi`) has texels of another width than the
+    // title's memory: the card writes it, nothing uploads it.
+    let stood_in = dxgi != victory_decode::format::pc_format(desc.format)
+        && victory_decode::format::STAND_INS
+            .iter()
+            .any(|&(f, to)| f == victory_decode::format::pc_format(desc.format) && to == dxgi);
+    let why = if !s.addressable || stood_in {
         Some(NoSource::NotAddressable)
     } else if s.planes > 1 {
         Some(NoSource::Planes)
@@ -381,6 +387,16 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on =
         *ON.get_or_init(|| std::env::var("VICTORY_VK_TYPELESS_DEPTH").map_or(true, |v| v != "0"));
+    // Main 12-03 (Neon's review; run 1231: the sun's tiled cascade shadow
+    // mask, 2560x1440 B5G5R5A1, is written as unordered access, and NVIDIA
+    // has no storage for A1R5G5B5: every write dropped, all shadowed): a
+    // 16-bit colour texture the card writes as unordered access is made in
+    // the D3D12 path's stand-in, RGBA8 (`victory_decode::format::STAND_INS`);
+    // its views name it too (`vkdesc::view_dxgi`). `VICTORY_VK_STAND_INS=0`:
+    // off.
+    if flags & 4 != 0 && matches!(dxgi, 86 | 115) && stand_ins_on() {
+        return 28;
+    }
     if flags & 2 == 0 || !on {
         return dxgi;
     }
@@ -389,6 +405,13 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
         53 => 55,
         _ => dxgi,
     }
+}
+
+/// Whether [`image_dxgi`] gives 16-bit colour storage textures their
+/// RGBA8 stand-in (`VICTORY_VK_STAND_INS`, on; `=0` off).
+pub(crate) fn stand_ins_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_STAND_INS").map_or(true, |v| v != "0"))
 }
 
 /// `ImageUsageFlags` for the title's resource flags: sampled unless bit 3
