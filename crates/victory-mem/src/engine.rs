@@ -610,6 +610,14 @@ impl Engine {
 
     /// Step 1 (module doc).
     pub fn begin_submission(&self, frame: u32, named: &[Range]) -> SubmissionPlan {
+        // Hot units judged per frame (guard.rs `Inner::frame`);
+        // `VICTORY_VK_HOT_PER_FRAME=0` keeps the per-submission history.
+        static PER_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PER_FRAME.get_or_init(|| {
+            std::env::var("VICTORY_VK_HOT_PER_FRAME").map_or(true, |v| v != "0")
+        }) {
+            self.guards.set_frame(frame);
+        }
         // Names first: a take only guarantees what was named before it.
         for r in named {
             self.pages.name(*r);
@@ -1854,6 +1862,7 @@ mod tests {
                 after: plan.after,
                 push_first: plan.push_first.clone(),
                 wait: plan.wait.clone(),
+                keep: plan.keep.clone(),
             });
             true
         }

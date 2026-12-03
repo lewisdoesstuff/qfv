@@ -256,6 +256,14 @@ struct Inner {
     hot_pages: HashSet<PhysPage>,
     /// Submissions seen: the number of `after_push` calls so far.
     sub: u64,
+    /// Per-frame history (main 12-03, run 1196): the frame the backend says
+    /// the next submission belongs to ([`GuardTable::set_frame`]), and the
+    /// frame `sub` was last moved for. While `frame` is set, `sub` counts
+    /// frames, not submissions: a unit the title writes once a frame was
+    /// never hot over several submissions a frame (~4,500 faults a frame,
+    /// ~1.3 s of the render thread).
+    frame: Option<u32>,
+    sub_frame: Option<u32>,
     c: GuardCounters,
     /// The CPU watches (WP-M19).
     watch: watch::WatchSet,
@@ -399,10 +407,18 @@ impl GuardTable {
                 pages: HashMap::new(),
                 hot_pages: HashSet::new(),
                 sub: 0,
+                frame: None,
+                sub_frame: None,
                 c: GuardCounters::default(),
                 watch: watch::WatchSet::default(),
             }),
         }
+    }
+
+    /// The frame of the submissions to come: from now on the hot history
+    /// counts frames ([`Inner::frame`]).
+    pub fn set_frame(&self, frame: u32) {
+        self.lock().frame = Some(frame);
     }
 
     /// A panic elsewhere must not turn every later fault into a panic.
@@ -550,7 +566,22 @@ impl GuardTable {
             sub,
             c,
             watch,
+            frame,
+            sub_frame,
         } = &mut *inner;
+        // Per frame: `sub` moves at the first submission of a new frame, and
+        // the hot units age only then.
+        let per_frame = frame.is_some();
+        let age_now = if per_frame {
+            let moved = *sub_frame != *frame;
+            if moved {
+                *sub += 1;
+                *sub_frame = *frame;
+            }
+            moved
+        } else {
+            true
+        };
         let now = *sub;
 
         // Newly backed pages: a fresh guard, every unit armed.
@@ -575,7 +606,7 @@ impl GuardTable {
         // Age the hot units: re-arm the ones due, judge the ones that were
         // re-armed at the last submission. (Before the pushes below, so a
         // unit that turns hot now starts its countdown at the full value.)
-        if !hot_pages.is_empty() {
+        if age_now && !hot_pages.is_empty() {
             let mut list: Vec<PhysPage> = hot_pages.iter().copied().collect();
             list.sort_unstable();
             for p in list {
@@ -584,6 +615,9 @@ impl GuardTable {
                     continue;
                 };
                 g.roll(now);
+                // Per frame, the re-arm was a frame ago: its faults are in
+                // the frame before this one.
+                let since_rearm = if per_frame { g.hist[0] | g.hist[1] } else { g.hist[0] };
                 let mut rearm = 0u16;
                 for u in 0..N {
                     let bit = 1u16 << u;
@@ -592,7 +626,7 @@ impl GuardTable {
                     }
                     if g.probe & bit != 0 {
                         g.probe &= !bit;
-                        if g.hist[0] & bit != 0 {
+                        if since_rearm & bit != 0 {
                             // Faulted since the re-arm: still hot (and open).
                             g.age[u] = RECHECK;
                         } else {
@@ -672,7 +706,9 @@ impl GuardTable {
         for &(p, m) in &raw {
             watch.rearmed(p, m);
         }
-        *sub += 1;
+        if !per_frame {
+            *sub += 1;
+        }
         drop(inner);
         (merge_ops(raw, Protect::WriteGuard), hot_runs)
     }
