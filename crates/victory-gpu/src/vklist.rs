@@ -889,7 +889,14 @@ impl Side {
         rec.set_pipeline(&pipe);
         record(rec);
         if watched_shader(&shader.hash) {
-            keep_watched("dispatch", std::slice::from_ref(shader), &roots[1], heaps);
+            keep_watched(
+                "dispatch",
+                std::slice::from_ref(shader),
+                &roots[1],
+                heaps,
+                "",
+                None,
+            );
         }
         if flip::dispatch_log_wanted() {
             say_tables(
@@ -1242,7 +1249,19 @@ impl Side {
         // r1p: draws too (run 1133: the faulting d126bcae5d5d8d26 is a pixel
         // shader, and r1o watched dispatches only).
         if shaders.iter().any(|s| watched_shader(&s.hash)) {
-            keep_watched("draw", shaders, &roots[0], heaps);
+            // r1z2 (run 1153: the composite had good tables and drew black):
+            // the draw's targets, dynamic state and pipeline tests, and in a
+            // capture frame its colour target 0 right after it.
+            let state = format!(
+                "\n    state: {}\n    pso: {:?}",
+                rec.state_text(),
+                vk.state()
+                    .map(|s| (&s.depth, s.depth_bounds, &s.blend, &s.raster))
+            );
+            let snap = crate::capture::wanted(crate::frame::current())
+                .then(|| snapshot(b, rec))
+                .flatten();
+            keep_watched("draw", shaders, &roots[0], heaps, &state, snap);
         }
         if flip::draw_log_wanted(&targets.notes) {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
@@ -1285,6 +1304,12 @@ struct Watched {
     t1: Option<String>,
     /// The frame of the call (t1 is said for every call of a capture frame).
     frame: u64,
+    /// r1z2: t2 was said (at the first present after the call's list ran).
+    t2_said: bool,
+    /// The call's number among the watched calls.
+    call: u64,
+    /// r1z2: colour target 0 right after the draw (capture frames).
+    snap: Option<Snap>,
 }
 
 static WATCHED: std::sync::Mutex<std::collections::VecDeque<Watched>> =
@@ -1376,8 +1401,9 @@ fn tables_named(tables: &[(u8, u64, u32)]) -> String {
     out
 }
 
-/// Bytes of a buffer slot's title range shown by [`title_values`].
-const VALUES_LOOK: usize = 64;
+/// Bytes of a buffer slot's title range shown by [`title_values`] (r1z2:
+/// 512, the composite's whole constant buffer; was 64).
+const VALUES_LOOK: usize = 512;
 
 /// r1y (run 1152: at frame 1024 the composite's input, t1703, held the art
 /// and its output was black; the composite reads t1703, a storage buffer and
@@ -1408,18 +1434,44 @@ fn title_values(slot: u32) -> String {
     )
 }
 
-/// r1y: after a capture frame's GPU work (the capture waited for it), the
-/// watched calls of that frame once more (t2): their slots' views and the
-/// buffers' title values, to set beside t0 (Draw) and t1 (the sync).
-pub(crate) fn watched_at_present(frame: u64) {
-    let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    for w in q.iter().filter(|w| w.frame == frame) {
+/// r1y: after a capture frame's GPU work (the capture waited for `after`),
+/// the watched calls of capture frames once more (t2): their slots' views and
+/// the buffers' title values, to set beside t0 (Draw) and t1 (the sync).
+/// r1z2 (run 1153: a call recorded before a present had its list executed
+/// after it, and read "not synced" here): only calls whose list was executed
+/// (t1 said) before this present, each once, at the first present after;
+/// with the snapshot of its colour target 0 right after the draw.
+pub(crate) fn watched_at_present(frame: u64, after: victory_vk::submit::GpuEpoch) {
+    let Some(b) = active() else { return };
+    let mut q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let due = |w: &Watched| crate::capture::wanted(w.frame) && w.t1.is_some() && !w.t2_said;
+    if !q.iter().any(due) {
+        return;
+    }
+    // The flip's epoch is after every list executed before this present.
+    let passed = matches!(
+        b.submit.handle().wait_epoch(after, 10_000_000_000),
+        Ok(true)
+    );
+    for w in q.iter_mut().filter(|w| due(w)) {
+        w.t2_said = true;
         let head = w.text.lines().next().unwrap_or("");
         tracing::info!(
-            "vk: a watched call's tables after its frame ran (r1y t2):\n{head}{}{}",
+            "vk: a watched call's tables after its list ran (r1y t2, present of frame {frame}):\n{head}{}{}",
             tables_state(&w.tables),
             tables_named(&w.tables)
         );
+        if let Some(s) = w.snap.take() {
+            let name = format!("frame-{}-after-call-{}", w.frame, w.call);
+            if passed {
+                say_snap(b, s, &name);
+            } else {
+                tracing::warn!(
+                    name,
+                    "vk: a snapshot's copy did not pass in 10 s; left unread"
+                );
+            }
+        }
     }
 }
 
@@ -1506,6 +1558,8 @@ fn keep_watched(
     shaders: &[Arc<crate::pipeline::Shader>],
     roots: &[Root],
     heaps: &[usize; 2],
+    state: &str,
+    snap: Option<Snap>,
 ) {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     register_fault_note();
@@ -1514,12 +1568,15 @@ fn keep_watched(
     let key = watch_key(watch(), &hashes).unwrap_or_default();
     let tables = view_tables(roots, heaps);
     let text = format!(
-        "  {what} {hashes:?} (call {n}, frame {}):{}{}\n    t0 (at Draw):{}",
+        "  {what} {hashes:?} (call {n}, frame {}):{state}{}{}\n    t0 (at Draw):{}",
         crate::frame::current(),
         roots_text(roots),
         tables_text(roots, heaps, false, true),
         tables_state(&tables)
     );
+    if crate::capture::wanted(crate::frame::current()) {
+        tracing::info!("vk: a watched call in a capture frame (r1z2 t0):\n{text}");
+    }
     if n < 8 {
         tracing::info!("vk: a watched shader's call (r1o):\n{text}");
     }
@@ -1532,8 +1589,65 @@ fn keep_watched(
             tables,
             t1: None,
             frame: crate::frame::current(),
+            t2_said: false,
+            call: n,
+            snap,
         },
     );
+}
+
+/// r1z2: a watched draw's colour target 0, copied right after the draw into
+/// a host buffer (capture frames only). Read once the call's list has run
+/// (t2); one dropped unread (pushed out of its ring first) leaks its buffer
+/// rather than free memory a copy may still write.
+pub(crate) struct Snap {
+    buf: victory_vk::device::Buf,
+    len: u64,
+    format: vk::Format,
+    extent: vk::Extent2D,
+}
+
+/// Records the copy of `rec`'s colour target 0 into a new host buffer.
+fn snapshot(b: &Backend, rec: &mut Recorder) -> Option<Snap> {
+    let (format, extent) = rec.color0()?;
+    let texel = flip::texel_bytes(format)?;
+    let len = u64::from(extent.width) * u64::from(extent.height) * u64::from(texel);
+    let buf = b
+        .dev
+        .buffer(
+            len,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .ok()?;
+    if !rec.snapshot_color0(buf.buffer, len, texel) {
+        b.dev.free(&buf);
+        return None;
+    }
+    Some(Snap {
+        buf,
+        len,
+        format,
+        extent,
+    })
+}
+
+/// Reads, says and saves a snapshot whose copy has passed, and frees it.
+fn say_snap(b: &Backend, s: Snap, name: &str) {
+    // SAFETY: the caller waited for the copy; the mapping is host-coherent,
+    // `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(s.buf.mapped, s.len as usize) }.to_vec();
+    b.dev.free(&s.buf);
+    match flip::to_rgba8(s.format, &bytes) {
+        Some(rgba) => {
+            flip::say_texels(name, &rgba);
+            let (w, h) = (s.extent.width, s.extent.height);
+            crate::capture::save_as(name, w, h, w as usize * 4, false, &rgba);
+        }
+        None => {
+            tracing::info!(name, format = ?s.format, "vk: a snapshot's format is not converted")
+        }
+    }
 }
 
 /// The fault note (once): the watched shaders' calls, then the calls the
@@ -2912,6 +3026,9 @@ mod tests {
             tables: vec![],
             t1: None,
             frame: 0,
+            t2_said: false,
+            call: i as u64,
+            snap: None,
         };
         let mut q = std::collections::VecDeque::new();
         for i in 0..(WATCHED_KEPT + 3) {
@@ -2961,6 +3078,9 @@ mod tests {
             tables: vec![],
             t1: None,
             frame: 0,
+            t2_said: false,
+            call: i as u64,
+            snap: None,
         };
         let mut q = std::collections::VecDeque::new();
         push_watched(&mut q, call("89d08e561897d4e5", 0));

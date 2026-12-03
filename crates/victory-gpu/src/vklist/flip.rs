@@ -582,7 +582,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         let after = queued.unwrap_or_default();
         capture(b, &t, after, frame);
         // r1y: after the capture's wait, the frame's watched calls (t2).
-        super::watched_at_present(frame);
+        super::watched_at_present(frame, after);
         capture_targets(b, after, frame, t.id());
         say_small(b, after, frame);
     }
@@ -663,7 +663,7 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
 /// Bytes a texel of `format` takes in a read-back, for the formats the
 /// capture converts: R8G8B8A8, B8G8R8A8 (UNORM and sRGB), R10G10B10A2 and
 /// R16G16B16A16_FLOAT. Any other is not saved.
-fn texel_bytes(format: vk::Format) -> Option<u32> {
+pub(super) fn texel_bytes(format: vk::Format) -> Option<u32> {
     use vk::Format as F;
     match format {
         F::R8G8B8A8_UNORM
@@ -700,7 +700,7 @@ fn unorm8(v: f32) -> u8 {
 
 /// The tight rows `bytes` of texels of `format` as RGBA8 (R8G8B8A8) rows; `None` for a format
 /// the capture does not convert.
-fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
     use vk::Format as F;
     let texel = texel_bytes(format)? as usize;
     let texels = bytes.chunks_exact(texel);
@@ -797,7 +797,7 @@ fn texel_share(rgba: &[u8]) -> (u64, u64) {
 
 /// Logs what a read-back holds (run 1117: the presented texture read all
 /// zeros, alpha too).
-fn say_texels(name: &str, rgba: &[u8]) {
+pub(super) fn say_texels(name: &str, rgba: &[u8]) {
     let (colour, alpha) = texel_share(rgba);
     tracing::info!(
         name,

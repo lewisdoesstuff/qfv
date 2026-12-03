@@ -456,8 +456,12 @@ pub(crate) fn key_of(
         conservative: r.conservative != 0,
     };
     let d = &state.depth;
-    let depth_on = d.depth_enable != 0 && depth_format != vk::Format::UNDEFINED;
-    let stencil_on = d.stencil_enable != 0 && stencil_format != vk::Format::UNDEFINED;
+    // r1z2 A/B (run 1153): `VICTORY_VK_DEPTH_TEST=0` turns the depth, stencil
+    // and depth-bounds tests off in every pipeline (a diagnostic: a picture
+    // that comes back with it says a test rejects the draws).
+    let tests = depth_tests_on();
+    let depth_on = tests && d.depth_enable != 0 && depth_format != vk::Format::UNDEFINED;
+    let stencil_on = tests && d.stencil_enable != 0 && stencil_format != vk::Format::UNDEFINED;
     let depth_stencil = DepthStencil {
         depth_test: depth_on,
         depth_write: depth_on && d.depth_write_mask != 0,
@@ -466,7 +470,7 @@ pub(crate) fn key_of(
         } else {
             vk::CompareOp::ALWAYS
         },
-        depth_bounds_test: state.depth_bounds && depth_format != vk::Format::UNDEFINED,
+        depth_bounds_test: tests && state.depth_bounds && depth_format != vk::Format::UNDEFINED,
         stencil: if stencil_on {
             Some((stencil_face(&d.front)?, stencil_face(&d.back)?))
         } else {
@@ -499,6 +503,19 @@ pub(crate) fn key_of(
         topology_class,
         strip_cut: state.strip_cut != 0,
         rect_list,
+    })
+}
+
+/// Whether pipelines keep their depth, stencil and depth-bounds tests (r1z2;
+/// `VICTORY_VK_DEPTH_TEST=0`: off, a diagnostic A/B).
+fn depth_tests_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_DEPTH_TEST").map_or(true, |v| v != "0");
+        if !on {
+            tracing::warn!("vk: VICTORY_VK_DEPTH_TEST=0: every pipeline's depth, stencil and depth-bounds tests are off (a diagnostic)");
+        }
+        on
     })
 }
 
