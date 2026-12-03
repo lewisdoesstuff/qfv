@@ -908,18 +908,32 @@ impl PageTable {
     /// write through, given the binds taken (a `map` after this call is for
     /// the next take). The release claims these runs, not a later resolution
     /// of the same addresses (WP-M13).
+    ///
+    /// The ranges are merged first (sorted, overlapping and touching ones
+    /// joined): a list declares a written range once per draw or dispatch,
+    /// and runs 1150-1152 hung resolving and claiming thousands of copies of
+    /// the same range each release. The bytes covered are the same.
     pub fn take_binds_resolving(&self, ranges: &[Range]) -> (Vec<Bind>, Vec<PhysRange>) {
+        let mut merged = ranges.to_vec();
+        crate::log::union_ranges(&mut merged);
         let mut inner = self.lock();
         let binds = std::mem::take(&mut inner.binds);
         let mut runs = Vec::new();
-        for r in ranges {
-            self.for_each_run(*r, |_, run| runs.extend(run));
+        for r in merged {
+            self.for_each_run(r, |_, run| runs.extend(run));
         }
         (binds, runs)
     }
 
     pub fn backing(&self, phys: PhysPage) -> Option<Backing> {
         self.lock().backed.get(&phys).map(|i| i.backing)
+    }
+
+    /// For each of `pages`, whether it has a backing: one hold of the lock
+    /// (the claim's check, once per distinct page).
+    pub fn backed_pages(&self, pages: &[PhysPage]) -> Vec<bool> {
+        let inner = self.lock();
+        pages.iter().map(|p| inner.backed.contains_key(p)).collect()
     }
 
     /// Every virtual page `phys` shows at now, ascending.
@@ -1680,6 +1694,38 @@ mod parking_tests {
         );
         t.map(A, page(1));
         assert_eq!(t.take_binds_resolving(&[]).0.len(), 2, "unbind + park");
+    }
+
+    /// Runs 1150-1152 hang: a list declares the same written range once per
+    /// draw or dispatch, so a release resolved thousands of copies of it to
+    /// page runs (and claimed each). Copies and overlaps resolve once.
+    #[test]
+    fn take_binds_resolving_resolves_repeated_and_overlapping_ranges_once() {
+        let t = PageTable::new(W);
+        for i in 0..4u32 {
+            t.map(A + u64::from(i) * PAGE, page(i));
+        }
+        let one = Range::new(A, 4 * PAGE);
+        let (_, once) = t.take_binds_resolving(&[one]);
+        let mut many = vec![one; 10_000];
+        many.push(Range::new(A + 0x100, PAGE)); // inside `one`
+        many.push(Range::new(A + 4 * PAGE - 8, 8)); // its last bytes
+        let (_, runs) = t.take_binds_resolving(&many);
+        assert_eq!(runs, once, "10,002 ranges inside one resolve as that one");
+    }
+
+    /// `backed_pages`: one hold of the lock for many pages (the claim's
+    /// check, once per distinct page).
+    #[test]
+    fn backed_pages_answers_for_each_page_in_one_call() {
+        let t = PageTable::new(W);
+        t.map(A, page(0));
+        t.map(A + PAGE, page(1));
+        assert!(t.set_backing(page(1), Backing { block: 0, page: 1 }));
+        assert_eq!(
+            t.backed_pages(&[page(0), page(1), page(7)]),
+            vec![false, true, false]
+        );
     }
 }
 

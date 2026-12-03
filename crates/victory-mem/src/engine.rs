@@ -85,7 +85,7 @@
 //! page readable). That lock is never held across a copy-back.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
@@ -784,19 +784,24 @@ impl Engine {
 
     /// Step 7 for runs from [`take_binds_resolving`](Engine::take_binds_resolving).
     pub fn end_submission_runs(&self, runs: &[PhysRange], epoch: GpuEpoch) {
+        // Sorted, exact copies dropped: the claim is per page (runs
+        // 1150-1152 hung on a locked backing lookup for each of thousands of
+        // repeated runs a release).
         let mut runs = runs.to_vec();
+        runs.sort_unstable_by_key(|r| (r.page, r.offset, r.len));
+        runs.dedup();
+        let mut pages: Vec<PhysPage> = runs.iter().map(|r| r.page).collect();
+        pages.dedup();
         // A page with no backing has nothing on the card to claim: its
         // copy-back would read the pool's zero page over the CPU's bytes.
-        runs.retain(|r| self.pages.backing(r.page).is_some());
+        // One look per distinct page, in one hold of the page table's lock.
+        let backed = self.pages.backed_pages(&pages);
+        let mut keep = backed.iter();
+        pages.retain(|_| *keep.next().unwrap_or(&false));
+        runs.retain(|r| pages.binary_search(&r.page).is_ok());
         if runs.is_empty() {
             return;
         }
-        let pages: Vec<PhysPage> = runs
-            .iter()
-            .map(|r| r.page)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
         // A claim supersedes the runs pushed onto its pages: the copy-back
         // waits for this epoch, after this submission's pushes ran. Under
         // the same lock as the claim, so a reader sees the old owner with
@@ -1584,6 +1589,33 @@ mod tests {
             e.begin_submission(3, &[]).dirty_textures,
             vec![(TextureId(3), Range::new(b, 0x2000))]
         );
+    }
+
+    /// Runs 1150-1152 hang: the claim checked each run's backing (a locked
+    /// hash lookup) and claimed each, thousands of copies a release. Now one
+    /// check per distinct page; the outcome is the same: a backed page is
+    /// the card's from the epoch, an unbacked one stays the CPU's.
+    #[test]
+    fn a_claim_of_many_repeated_runs_claims_each_backed_page_once() {
+        let e = engine();
+        e.map(A, pg(0));
+        e.map(A + PAGE, pg(1));
+        e.begin_submission(1, &[Range::new(A, 4)]);
+        e.backed(pg(0), Backing { block: 0, page: 0 });
+        e.take_binds();
+        let run = |page, offset| PhysRange {
+            page: pg(page),
+            offset,
+            len: 0x100,
+        };
+        let mut runs = Vec::new();
+        for i in 0..5_000u32 {
+            runs.push(run(0, (i % 4) * 0x100));
+            runs.push(run(1, 0));
+        }
+        e.end_submission_runs(&runs, GpuEpoch([9, 0, 0]));
+        assert_eq!(e.owners.owner(pg(0)), crate::Owner::Gpu(GpuEpoch([9, 0, 0])));
+        assert_eq!(e.owners.owner(pg(1)), crate::Owner::Cpu, "no backing: nothing to claim");
     }
 
     #[test]
