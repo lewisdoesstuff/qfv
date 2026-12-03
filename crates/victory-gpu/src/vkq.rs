@@ -189,6 +189,20 @@ pub(crate) fn new_queue(kind: u32) -> Option<QueueVk> {
 /// The title is not seen to make one, so it is said once.
 fn map_kind(kind: u32) -> QueueKind {
     static SAID: AtomicBool = AtomicBool::new(false);
+    // Neon 12-03 (vk/REVIEW-neon-corruption-1203.md, the user's video of run
+    // 1242): screen-space tile corruption in single frames, a cross-queue
+    // race candidate. `VICTORY_VK_SINGLE_QUEUE=1`: every title queue is the
+    // graphics queue (the A/B).
+    static SINGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SINGLE.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_SINGLE_QUEUE").as_deref() == Ok("1");
+        if on {
+            tracing::info!("vk: every title queue is the graphics queue (VICTORY_VK_SINGLE_QUEUE=1)");
+        }
+        on
+    }) {
+        return QueueKind::Graphics;
+    }
     match kind {
         0 => QueueKind::Graphics,
         2 => QueueKind::Compute,
