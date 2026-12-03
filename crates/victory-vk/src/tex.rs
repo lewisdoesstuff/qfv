@@ -71,6 +71,47 @@ pub fn not_done_counts() -> (u64, u64) {
     )
 }
 
+/// A texture source inside the page table's window with no home (a released
+/// placeholder, freed memory): `record_upload` returns its subresources not
+/// done and `finish_readback` drops the bytes, never touching the address.
+static NOT_DONE_HOMELESS: AtomicU64 = AtomicU64::new(0);
+static READBACK_HOMELESS: AtomicU64 = AtomicU64::new(0);
+
+/// `(uploads, readbacks)`: subresources `record_upload` returned not done,
+/// and readbacks dropped, because the source has no home (since the process
+/// began).
+pub fn homeless_counts() -> (u64, u64) {
+    (
+        NOT_DONE_HOMELESS.load(Ordering::Relaxed),
+        READBACK_HOMELESS.load(Ordering::Relaxed),
+    )
+}
+
+/// Where a texture source's bytes are read and written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceAt {
+    /// Class B: through the page table and `PageBytes`.
+    Pages,
+    /// Class A or C (or, outside the page table's window, memory the glue
+    /// never homed, as before WP-M15): at its own address.
+    InPlace,
+    /// No home inside the window: not touched.
+    Homeless,
+}
+
+/// By the address's home, not the page table's window: the window covers
+/// class A and C too since WP-M15 (run 1123: class A textures at ~7 GB were
+/// read as unmapped class B pages and never uploaded). No home inside the
+/// window is a released placeholder or freed memory (vk-lead's review).
+fn source_at(engine: &victory_mem::Engine, at: u64) -> SourceAt {
+    match engine.home_class(at) {
+        Some(victory_mem::Class::Section) => SourceAt::Pages,
+        Some(_) => SourceAt::InPlace,
+        None if engine.pages.window().contains(at) => SourceAt::Homeless,
+        None => SourceAt::InPlace,
+    }
+}
+
 /// What the frontend asks for (decoded from the title's resource desc).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureDesc {
@@ -833,7 +874,14 @@ pub fn record_upload(
         return Ok(Vec::new());
     }
     let shape = shape(t, src)?;
-    let class_b = engine.pages.window().contains(src.address);
+    let class_b = match source_at(engine, src.address) {
+        SourceAt::Pages => true,
+        SourceAt::InPlace => false,
+        SourceAt::Homeless => {
+            NOT_DONE_HOMELESS.fetch_add(asked.len() as u64, Ordering::Relaxed);
+            return Ok(asked);
+        }
+    };
 
     // Which can be read now: a class B subresource on a page the card owns
     // (or with nothing mapped) is left for a later call.
@@ -1143,7 +1191,13 @@ fn copy_out(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<(
     };
     let size = shape.layout.size;
 
-    if !engine.pages.window().contains(src.address) {
+    let at = source_at(engine, src.address);
+    if at == SourceAt::Homeless {
+        // Nothing there to write to: dropped, counted.
+        READBACK_HOMELESS.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    if at == SourceAt::InPlace {
         // SAFETY: class A or C title memory at its own address, `size`
         // bytes of the texture, written only by us here (the module's contract).
         let tiled = unsafe {
@@ -2393,6 +2447,128 @@ mod tests {
             textures.push(t);
         }
         rig.end(dev, textures);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_class_a_source_inside_the_page_table_window_uploads_and_reads_back() {
+        // Run 1123: since WP-M15 the page table's window covers class A and C
+        // too, and `record_upload` took "in the window" for "class B": class A
+        // textures (the Bink planes at ~7 GB) were looked up as pool pages,
+        // found unmapped and never uploaded (0 first + 0 again of 361). Here
+        // the window covers a class A source (an `InPlace` home, no Section):
+        // the upload reads it at its address, and the readback writes it back
+        // there (`finish_readback`'s own class test).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let mut rig = Rig::new(dev, "classa-window", 4 << 20, 2);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 1, 1);
+        let src0 = s.desc.source.clone().unwrap();
+        let size = s.layout.size as usize;
+        let stride = (size as u64).next_multiple_of(PAGE);
+        // One allocation for the source, the read-back copy and a third
+        // stride with no home, so one 64 KiB-aligned window covers all three.
+        let mut mem = TitleMem::new(3 * stride as usize, PAGE as usize);
+        mem.bytes_mut()[..size].copy_from_slice(s.mem.bytes());
+        mem.bytes_mut()[2 * stride as usize..2 * stride as usize + size]
+            .copy_from_slice(s.mem.bytes());
+        let at = mem.address();
+        let window = Range::new(at, 3 * stride);
+        let engine = Engine::new(window);
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(at, 2 * stride),
+                Home {
+                    class: Class::InPlace,
+                    kind: Kind::PcCached,
+                    arena: ArenaId(2),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        engine.set_page_bytes(Box::new(FakeBytes(rig.fake.clone())));
+        rig.engine = engine;
+        assert!(
+            rig.engine.pages.window().contains(at),
+            "the source is in the window"
+        );
+
+        let desc = TextureDesc {
+            source: Some(Source {
+                address: at,
+                ..src0.clone()
+            }),
+            ..s.desc.clone()
+        };
+        let t = rig.create(dev, 1, &desc);
+        rig.flush_prelude(dev);
+        let (rest, tickets) = rig.upload(dev, &t, &[0]);
+        assert!(
+            rest.is_empty(),
+            "a class A source in the window is read at its address, got {rest:?} back"
+        );
+        rig.release(&tickets);
+        read_back_into(
+            &rig,
+            dev,
+            &t,
+            Source {
+                address: at + stride,
+                ..src0.clone()
+            },
+        );
+        let bytes = mem.bytes();
+        let (want, got) = (
+            &bytes[..size],
+            &bytes[stride as usize..stride as usize + size],
+        );
+        let diff = want.iter().zip(got).position(|(a, b)| a != b);
+        assert_eq!(
+            diff, None,
+            "title bytes differ after the round trip (first at {diff:?})"
+        );
+
+        // vk-lead's review: a source in the window with no home (a released
+        // placeholder, freed memory) is neither read nor written: the upload
+        // returns it not done and the readback is dropped, both counted.
+        let homeless = at + 2 * stride;
+        let desc2 = TextureDesc {
+            source: Some(Source {
+                address: homeless,
+                ..src0.clone()
+            }),
+            ..s.desc.clone()
+        };
+        let t2 = rig.create(dev, 2, &desc2);
+        rig.flush_prelude(dev);
+        let (up0, back0) = homeless_counts();
+        let (rest, tickets) = rig.upload(dev, &t2, &[0]);
+        assert_eq!(rest, vec![0], "a homeless source in the window is not read");
+        assert!(tickets.is_empty(), "nothing staged for it");
+        assert_eq!(homeless_counts().0, up0 + 1, "counted");
+        // Its readback (of t's image, into the homeless stride) writes nothing.
+        let before = mem.bytes()[2 * stride as usize..].to_vec();
+        read_back_into(
+            &rig,
+            dev,
+            &t,
+            Source {
+                address: homeless,
+                ..src0
+            },
+        );
+        assert_eq!(
+            homeless_counts().1,
+            back0 + 1,
+            "the dropped readback is counted"
+        );
+        assert_eq!(
+            &mem.bytes()[2 * stride as usize..],
+            &before[..],
+            "nothing written into the homeless stride"
+        );
+        rig.end(dev, vec![t, t2]);
         k.vvl_check().unwrap();
     }
 
