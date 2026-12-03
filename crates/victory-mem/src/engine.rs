@@ -199,7 +199,7 @@ pub fn block_hash(b: &[u8]) -> u32 {
 }
 
 /// The block hashes of one page's `PAGE` bytes.
-fn page_block_hashes(bytes: &[u8]) -> Box<[u32]> {
+pub fn page_block_hashes(bytes: &[u8]) -> Box<[u32]> {
     bytes.chunks_exact(BLOCK).map(block_hash).collect()
 }
 
@@ -852,7 +852,23 @@ impl Engine {
 
     /// Step 7 for runs from [`take_binds_resolving`](Engine::take_binds_resolving).
     pub fn end_submission_runs(&self, runs: &[PhysRange], epoch: GpuEpoch) {
-        self.claim_runs(runs, epoch);
+        self.claim_runs(runs, epoch, &[]);
+    }
+
+    /// [`end_submission_runs`](Engine::end_submission_runs), with `based`
+    /// (sorted) the CPU-owned pages whose card bytes the backend read before
+    /// the lists ran: they get no hashes of the title's bytes here; the
+    /// backend sets the card's with [`set_block_hashes`](Engine::set_block_hashes)
+    /// (main 12-03, run 1248: the card's copy of a CPU-owned page was stale,
+    /// so every block hashed different from the title's and a copy-back
+    /// carried stale bytes over live title pointers).
+    pub fn end_submission_runs_based(&self, runs: &[PhysRange], epoch: GpuEpoch, based: &[PhysPage]) {
+        self.claim_runs(runs, epoch, based);
+    }
+
+    /// The block hashes a copy-back compares the card's bytes with.
+    pub fn set_block_hashes(&self, page: PhysPage, hashes: Box<[u32]>) {
+        locked(&self.block_hashes).insert(page, hashes);
     }
 
     /// [`PageTable::map_seq`]: the recorder captures it with its address
@@ -881,7 +897,7 @@ impl Engine {
         if remapped != 0 {
             self.claim_remapped.fetch_add(remapped, Ordering::Relaxed);
         }
-        let unbacked = self.claim_runs(&runs, epoch);
+        let unbacked = self.claim_runs(&runs, epoch, &[]);
         if unbacked != 0 {
             self.claim_unbacked.fetch_add(unbacked, Ordering::Relaxed);
         }
@@ -898,7 +914,7 @@ impl Engine {
 
     /// The claim of `runs` (steps 7 and `claim_written`). Returns how many
     /// distinct pages were left out for having no backing.
-    fn claim_runs(&self, runs: &[PhysRange], epoch: GpuEpoch) -> u64 {
+    fn claim_runs(&self, runs: &[PhysRange], epoch: GpuEpoch, based: &[PhysPage]) -> u64 {
         // Sorted, exact copies dropped: the claim is per page (runs
         // 1150-1152 hung on a locked backing lookup for each of thousands of
         // repeated runs a release).
@@ -945,6 +961,15 @@ impl Engine {
                 .copied()
                 .filter(|p| matches!(self.owners.owner(*p), crate::own::Owner::Cpu))
                 .collect();
+            let (fresh, from_card): (Vec<PhysPage>, Vec<PhysPage>) =
+                fresh.into_iter().partition(|p| based.binary_search(p).is_err());
+            if !from_card.is_empty() {
+                // The backend's card bytes come later; no stale entry meanwhile.
+                let mut m = locked(&self.block_hashes);
+                for p in &from_card {
+                    m.remove(p);
+                }
+            }
             if !fresh.is_empty() {
                 let mut made: Vec<(PhysPage, Option<Box<[u32]>>)> = Vec::with_capacity(fresh.len());
                 self.with_page_bytes(&fresh, &mut |ptrs| {

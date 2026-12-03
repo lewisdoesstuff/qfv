@@ -1,0 +1,163 @@
+//! The card's bytes of CPU-owned pages at their claim (main 12-03, run
+//! 1248). A copy-back writes only the 64-byte blocks the card changed since
+//! the claim. Their hashes used to come from the title's bytes at the claim.
+//! When the card's copy of a CPU-owned page was stale (a write the log never
+//! saw, an alias's bytes), every block hashed different, and the copy-back
+//! carried stale card bytes over live title pointers: the +0x4e9b54a crash.
+//!
+//! The release reads each such page's card bytes after its pushes and before
+//! its lists ([`CardBase`], recorded with the release), and the hashes come
+//! from those bytes: once the release's epoch passes (the retire), or at a
+//! copy-back that comes first (it waits for the claim's epoch, which is
+//! later). `VICTORY_VK_CARD_BASE=0` turns it off.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ash::vk;
+use victory_mem::{PAGE, PhysPage};
+
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CARD_BASE").map_or(true, |v| v != "0"))
+}
+
+/// All time: pages read, hashed at the retire, hashed at a copy-back, and
+/// releases whose buffer could not be made.
+pub static COUNTS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// One release's read of the card's bytes: `pages[i]` at `buf`'s `i * PAGE`.
+pub(crate) struct CardBase {
+    pub buf: crate::device::Buf,
+    /// (page, its pool offset), sorted by page.
+    pub pages: Vec<(PhysPage, u64)>,
+    pub device: ash::Device,
+}
+
+// SAFETY: the mapping is plain host memory, read only after the epoch passed.
+unsafe impl Send for CardBase {}
+// SAFETY: as above; shared use reads the mapping and the handles only.
+unsafe impl Sync for CardBase {}
+
+impl Drop for CardBase {
+    fn drop(&mut self) {
+        // SAFETY: the last holder is the release's retire closure, which runs
+        // after its epoch (see `register`), so the card is done with it.
+        unsafe {
+            self.device.destroy_buffer(self.buf.buffer, None);
+            self.device.free_memory(self.buf.memory, None);
+        }
+    }
+}
+
+impl CardBase {
+    /// The read's copies, to record after the pushes and before the lists.
+    pub(crate) fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, pool: vk::Buffer) {
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+        let regions: Vec<vk::BufferCopy> = self
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, o))| vk::BufferCopy {
+                src_offset: o,
+                dst_offset: i as u64 * PAGE,
+                size: PAGE,
+            })
+            .collect();
+        let host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: recording; the pool lives for good and `buf` until the
+        // release's epoch passes (`Drop` after the retire).
+        unsafe {
+            dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+            dev.cmd_copy_buffer(cb, pool, self.buf.buffer, &regions);
+            dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&host));
+        }
+    }
+
+    fn hashes(&self, i: usize) -> Box<[u32]> {
+        // SAFETY: `buf` is host-visible, coherent and mapped for
+        // `pages.len() * PAGE` bytes; callers run after the epoch passed.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.buf.mapped.add(i * PAGE as usize), PAGE as usize)
+        };
+        victory_mem::engine::page_block_hashes(bytes)
+    }
+}
+
+type Pending = HashMap<PhysPage, (Arc<CardBase>, usize)>;
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+/// Makes the read for `pages` (pool offsets known), or `None`.
+pub(crate) fn make(dev: &crate::device::Device, mut pages: Vec<(PhysPage, u64)>) -> Option<Arc<CardBase>> {
+    if pages.is_empty() {
+        return None;
+    }
+    pages.sort_unstable_by_key(|p| p.0);
+    pages.dedup_by_key(|p| p.0);
+    let size = pages.len() as u64 * PAGE;
+    let usage = vk::BufferUsageFlags::TRANSFER_DST;
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let buf = dev
+        .buffer(size, usage, host | vk::MemoryPropertyFlags::HOST_CACHED)
+        .or_else(|_| dev.buffer(size, usage, host));
+    let Ok(buf) = buf else {
+        COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    COUNTS[0].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    Some(Arc::new(CardBase {
+        buf,
+        pages,
+        device: dev.device.clone(),
+    }))
+}
+
+/// The base's pages wait for their hashes (after the claim, before the
+/// retire that hashes them all).
+pub(crate) fn register(b: &Arc<CardBase>) {
+    let mut g = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let m = g.get_or_insert_with(Default::default);
+    for (i, &(p, _)) in b.pages.iter().enumerate() {
+        m.insert(p, (b.clone(), i));
+    }
+}
+
+/// The retire (the release's epoch passed): hashes every page still waiting
+/// on this base.
+pub(crate) fn settle(engine: &victory_mem::Engine, b: &Arc<CardBase>) {
+    let mut g = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(m) = g.as_mut() else { return };
+    for (i, &(p, _)) in b.pages.iter().enumerate() {
+        if m.get(&p).is_some_and(|(o, _)| Arc::ptr_eq(o, b)) {
+            m.remove(&p);
+            engine.set_block_hashes(p, b.hashes(i));
+            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A copy-back of `pages` (after the claim's epoch): their hashes first.
+pub(crate) fn settle_pages(engine: &victory_mem::Engine, pages: &[PhysPage]) {
+    let mut g = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(m) = g.as_mut() else { return };
+    for p in pages {
+        if let Some((b, i)) = m.remove(p) {
+            engine.set_block_hashes(*p, b.hashes(i));
+            COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}

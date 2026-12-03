@@ -19,6 +19,7 @@
 //! 0 MiB of card memory; afterwards 950 binds take 6.0 ms against 23.1.
 
 pub mod bar;
+pub mod cardbase;
 pub mod coalesce;
 pub mod copyback;
 pub mod host_import;

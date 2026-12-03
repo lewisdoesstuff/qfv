@@ -431,6 +431,9 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         // main 12-03, run 1180): saved before the page copy, put back after.
         // The check's story of each page, asked before the callback (which
         // must not call into the engine).
+        // Hashes of the card's bytes at the claim still waiting (cardbase):
+        // now, before the callback (it must not call into the engine).
+        super::cardbase::settle_pages(engine, &plan.fetch);
         let stories: Vec<String> = if verify_on() {
             plan.fetch.iter().map(|p| page_story(engine, *p)).collect()
         } else {

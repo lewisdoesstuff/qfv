@@ -3068,14 +3068,14 @@ fn table_uav_claim_on() -> bool {
 }
 
 /// The largest table UAV view claimed as a GPU write, bytes
-/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`, default 64: run 1249 at 16 left a 50 MB view unclaimed, the skinned characters lost their shape).
+/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`; 0, the default, is no cap: the card-base mask (cardbase.rs) made claims of any size safe, run 1251).
 fn table_uav_claim_max() -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(64)
+            .unwrap_or(0)
             << 20
     })
 }
@@ -3114,7 +3114,7 @@ fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pi
                 crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
             }) && len > 0
             {
-                if len > table_uav_claim_max() {
+                if table_uav_claim_max() != 0 && len > table_uav_claim_max() {
                     // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
                     // pool of title CPU data, claimed whole, was copied back
                     // over live title pointers (the +0x4e9b54a crash).

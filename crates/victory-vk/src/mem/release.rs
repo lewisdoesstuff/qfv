@@ -144,6 +144,9 @@ pub struct Prepared {
     claims: Vec<PhysRange>,
     /// `VICTORY_VK_CLAIM_AUDIT=1`: see [`ClaimAudit`].
     audit: Option<ClaimAudit>,
+    /// The card's bytes of the CPU-owned pages the lists claim
+    /// (`cardbase`): the copy-back's hashes come from them.
+    base: Option<std::sync::Arc<super::cardbase::CardBase>>,
 }
 
 /// Claim audit (main 12-03, run 1205: copy-backs put zeros, -1 and float
@@ -813,7 +816,26 @@ impl MemRelease {
             })
             .flatten();
 
+        // The card's bytes of every CPU-owned, backed page the lists claim
+        // (cardbase, main 12-03, run 1248).
+        let base = (super::cardbase::on() && !claims.is_empty())
+            .then(|| {
+                let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
+                ps.sort_unstable();
+                ps.dedup();
+                ps.retain(|p| matches!(engine.owners.owner(*p), victory_mem::Owner::Cpu));
+                let pool = lock_pool(&self.sparse);
+                let pages: Vec<(PhysPage, u64)> = ps
+                    .into_iter()
+                    .filter_map(|p| engine.pages.backing(p).and_then(|b| pool.target(b)).map(|o| (p, o)))
+                    .collect();
+                drop(pool);
+                super::cardbase::make(dev, pages)
+            })
+            .flatten();
+
         Ok(Prepared {
+            base,
             binds_at,
             dirty_textures: plan.dirty_textures,
             counters,
@@ -847,6 +869,9 @@ impl MemRelease {
 
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
         self.record_copies(dev, cb, p);
+        if let Some(b) = &p.base {
+            b.record(dev, cb, p.pool);
+        }
         // The claim audit's read of the card's bytes: after the pushes, before
         // the lists (they come after this command buffer).
         if let Some(a) = &p.audit {
@@ -954,7 +979,26 @@ impl MemRelease {
         // title's CPU bytes (the card's writes to class B stay on the card).
         static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*NO.get_or_init(|| std::env::var("VICTORY_VK_NO_CLAIMS").is_ok_and(|v| v == "1")) {
-            self.engine.end_submission_runs(&p.claims, claim_at);
+            match &p.base {
+                Some(b) => {
+                    let based: Vec<PhysPage> = b.pages.iter().map(|x| x.0).collect();
+                    // Pending before the claim: a copy-back after the claim
+                    // finds the page waiting, never the title's hashes.
+                    super::cardbase::register(b);
+                    self.engine.end_submission_runs_based(&p.claims, claim_at, &based);
+                }
+                None => self.engine.end_submission_runs(&p.claims, claim_at),
+            }
+        }
+        if let Some(b) = p.base.clone() {
+            let engine = self.engine.clone();
+            retire.after(
+                commit_at,
+                Box::new(move || {
+                    super::cardbase::settle(&engine, &b);
+                    drop(b);
+                }),
+            );
         }
         if let Some(a) = p.audit {
             let device = p.device.clone();
