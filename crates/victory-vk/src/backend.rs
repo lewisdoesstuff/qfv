@@ -151,6 +151,30 @@ pub const SPARSE_ARENA: victory_mem::ArenaId = victory_mem::ArenaId(u32::MAX - 1
 /// Bytes per block of the image arena.
 const IMAGE_BLOCK: u64 = 256 << 20;
 
+/// Runs 1120-1124: an arena's card address range, said when it is bound and
+/// when it is forgotten (the first 4096 of each), so a fault's address can be
+/// matched to an arena and to whether it was already gone.
+fn say_arena(what: &str, id: victory_mem::ArenaId, vk: &crate::addr::ArenaVk) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAID: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let i = usize::from(what == "forgotten");
+    if SAID[i].fetch_add(1, Ordering::Relaxed) < 4096 {
+        eprintln!(
+            "victory-vk: arena {} {what}: card {:#x}..{:#x} ({} KiB, buffer {:#x}, {:.3} s after the backend)",
+            id.0,
+            vk.address,
+            vk.address.saturating_add(vk.size),
+            vk.size >> 10,
+            ash::vk::Handle::as_raw(vk.buffer),
+            SINCE
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs_f64()
+        );
+    }
+}
+
 impl Backend {
     /// Makes the device and every per-device piece (the sparse pool
     /// pre-touched: 1.47 s once, probe Q2). Homes (the range table) start
@@ -171,14 +195,13 @@ impl Backend {
             crate::mem::sparse::POOL_SIZE,
         )));
         let mut addr = AddrTable::new(engine.ranges());
-        addr.add_arena(
-            SPARSE_ARENA,
-            crate::addr::ArenaVk {
-                buffer: sparse.buffer,
-                address: sparse.address,
-                size: crate::mem::sparse::POOL_SIZE,
-            },
-        );
+        let pool = crate::addr::ArenaVk {
+            buffer: sparse.buffer,
+            address: sparse.address,
+            size: crate::mem::sparse::POOL_SIZE,
+        };
+        say_arena("bound (the sparse pool)", SPARSE_ARENA, &pool);
+        addr.add_arena(SPARSE_ARENA, pool);
         let sparse = Arc::new(std::sync::Mutex::new(sparse));
         let heap = Heap::new(&dev, cfg.heap_slots)?;
         let samplers = SamplerHeap::new(&dev, cfg.sampler_slots, &cfg.cache_dir)?;
@@ -268,6 +291,7 @@ impl Backend {
     /// arena made for an xmem arena). Recorders that began before this keep
     /// their snapshot.
     pub fn add_arena(&self, id: victory_mem::ArenaId, vk: crate::addr::ArenaVk) {
+        say_arena("bound", id, &vk);
         let mut w = self.addr.write().unwrap_or_else(|e| e.into_inner());
         let mut t = AddrTable::clone(&w);
         t.add_arena(id, vk);
@@ -278,10 +302,58 @@ impl Backend {
     /// range table in the same step and retires the object itself.
     pub fn remove_arena(&self, id: victory_mem::ArenaId) -> Result<()> {
         let mut w = self.addr.write().unwrap_or_else(|e| e.into_inner());
+        let gone = w.arena_vk(id);
         let mut t = AddrTable::clone(&w);
         t.remove_arena(id)?;
         *w = Arc::new(t);
+        drop(w);
+        if let Some(vk) = gone {
+            say_arena("forgotten", id, &vk);
+            self.say_stale_slots(id);
+        }
         Ok(())
+    }
+
+    /// Runs 1120-1124 (device lost at frames ~1200-1350, card addresses
+    /// that fail to translate): heap buffer descriptors hold the card address
+    /// their arena had when they were written, and nothing re-points them
+    /// when the arena's object goes. Counts the view heap's buffer slots whose
+    /// title range is now homeless or still in arena `id` (whose object was
+    /// just forgotten): what the card would read or write through a freed
+    /// buffer's address once the object is destroyed. The first 256 removals
+    /// are said, with up to 4 slots each.
+    fn say_stale_slots(&self, id: victory_mem::ArenaId) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) >= 256 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let ranges = self.engine.ranges();
+        let (mut stale, mut homeless, mut named) = (0u64, 0u64, 0u64);
+        let mut first = Vec::new();
+        for slot in 0..self.heap.slots {
+            let Some(r) = self.heap.title_of(slot) else {
+                continue;
+            };
+            named += 1;
+            match ranges.lookup(r.start) {
+                Some((_, h)) if h.arena != id => continue,
+                Some(_) => stale += 1,
+                None => homeless += 1,
+            }
+            if first.len() < 4 {
+                first.push(format!("{slot}: {:#x}..{:#x}", r.start, r.end));
+            }
+        }
+        eprintln!(
+            "victory-vk: arena {} forgotten: {stale} heap slots still in it, {homeless} homeless, \
+             of {named} naming title memory ({:.1} ms){}{}",
+            id.0,
+            started.elapsed().as_secs_f64() * 1e3,
+            if first.is_empty() { "" } else { "; e.g. " },
+            first.join(", ")
+        );
     }
 
     /// A card-handed address (descriptor, root view, indirect argument) in
