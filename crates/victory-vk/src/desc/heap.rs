@@ -59,6 +59,12 @@ fn buf_err(e: String) -> Error {
     Error::Other(e)
 }
 
+/// Heap storage-buffer descriptors written at an address that is not
+/// 16-aligned (Vulkan's minStorageBufferOffsetAlignment on the card), all
+/// time: [read-only, writable] (main 12-03; Neon's review item 1).
+pub static MISALIGNED_SSBO: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// What a buffer descriptor is (no view object; written from an address).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferDesc {
@@ -880,7 +886,20 @@ impl Heap {
                 unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform]) };
             }
             BufferDesc::Cbv { .. } => tmp = self.nulls[NullKind::Uniform.index()],
-            BufferDesc::Storage { address, len, .. } if len > 0 => {
+            BufferDesc::Storage { address, len, writable } if len > 0 => {
+                if address % 16 != 0 {
+                    let i = usize::from(writable);
+                    let n = MISALIGNED_SSBO[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        tracing::warn!(
+                            slot,
+                            address = format_args!("{address:#x}"),
+                            len,
+                            writable,
+                            "vk heap: a storage buffer descriptor below minStorageBufferOffsetAlignment (16)"
+                        );
+                    }
+                }
                 let info = vk::DescriptorAddressInfoEXT::default()
                     .address(address)
                     .range(len);
