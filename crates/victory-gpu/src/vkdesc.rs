@@ -1472,15 +1472,19 @@ pub(crate) fn slot_text(slot: u32) -> (String, u64, Option<std::sync::Arc<VkText
     let named = rev()
         .by_slot
         .get(&slot)
-        .map(|n| (n.key, n.texture_id, n.unordered, n.image.is_some()));
-    let Some((key, id, unordered, image)) = named else {
+        .map(|n| (n.key, n.texture_id, n.unordered, n.image));
+    let Some((key, id, unordered, slot_image)) = named else {
         return match kind_at(slot) {
             Some(k) => (format!("{slot}: {k:?}"), 0, None),
             None => (format!("{slot}: never written"), 0, None),
         };
     };
     let rw = if unordered { "UAV" } else { "SRV" };
-    let null = if image { "" } else { " (slot holds a null)" };
+    let null = if slot_image.is_some() {
+        ""
+    } else {
+        " (slot holds a null)"
+    };
     let t = u32::try_from(id)
         .ok()
         .filter(|&i| i != 0)
@@ -1488,8 +1492,21 @@ pub(crate) fn slot_text(slot: u32) -> (String, u64, Option<std::sync::Arc<VkText
     match t {
         Some(t) => {
             let at = t.texture().desc.source.as_ref().map_or(0, |s| s.address);
+            // r1p (run 1133: t1703 holds the picture, the composite that
+            // samples it gives black): the image the slot's descriptor names
+            // against the texture's image now.
+            let now = t.texture().image;
+            let image = match slot_image {
+                Some(i) if i == now => format!(" image {:#x}", vk::Handle::as_raw(i)),
+                Some(i) => format!(
+                    " image {:#x} NOT the texture's image now {:#x}",
+                    vk::Handle::as_raw(i),
+                    vk::Handle::as_raw(now)
+                ),
+                None => String::new(),
+            };
             (
-                format!("{slot}: {rw} {}{null}", texture_text(&t)),
+                format!("{slot}: {rw} {}{image}{null}", texture_text(&t)),
                 at,
                 Some(t),
             )
