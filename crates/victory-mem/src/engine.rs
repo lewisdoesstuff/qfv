@@ -174,6 +174,35 @@ fn merge_textures(v: &mut Vec<(TextureId, Range)>) {
     *v = out;
 }
 
+/// Bytes of one copy-back block (main 12-03).
+pub const BLOCK: usize = 64;
+
+/// Per-block copy-back (main 12-03, runs 1180-1184: a whole-page copy-back
+/// put the card's older bytes over the title's newer CPU writes on the same
+/// page). At a page's claim from CPU ownership each 64-byte block of its
+/// bytes is hashed; a copy-back writes only the blocks whose card bytes hash
+/// differently (the card wrote them). `VICTORY_VK_BLOCK_HASH=0` turns it off.
+pub fn block_hash_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_BLOCK_HASH").map_or(true, |v| v != "0"))
+}
+
+/// 32-bit hash of one [`BLOCK`]-byte block (not cryptographic).
+pub fn block_hash(b: &[u8]) -> u32 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+    for w in b.chunks_exact(8) {
+        let v = u64::from_le_bytes(w.try_into().unwrap_or([0; 8]));
+        h = (h ^ v).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 29;
+    }
+    (h ^ (h >> 32)) as u32
+}
+
+/// The block hashes of one page's `PAGE` bytes.
+fn page_block_hashes(bytes: &[u8]) -> Box<[u32]> {
+    bytes.chunks_exact(BLOCK).map(block_hash).collect()
+}
+
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -307,6 +336,9 @@ pub struct Engine {
     /// WP-M17: the textures xmem's maps and unmaps touched, for the backend's
     /// residency step (off until it turns it on).
     pub presence: PresenceFeed,
+    /// [`block_hash_on`]: each claimed page's block hashes, taken at its
+    /// claim from CPU ownership.
+    block_hashes: Mutex<std::collections::HashMap<PhysPage, Box<[u32]>>>,
     id: u64,
     /// The published virtual map; its lock is the publish lock.
     master: Mutex<Arc<RangeTable>>,
@@ -357,6 +389,7 @@ impl Engine {
             textures: TextureIndex::new(),
             guards: GuardTable::new(),
             presence: PresenceFeed::new(),
+            block_hashes: Mutex::new(std::collections::HashMap::new()),
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             master: Mutex::new(Arc::new(RangeTable::new())),
             generation: AtomicU64::new(0),
@@ -903,6 +936,43 @@ impl Engine {
                 self.log.record_phys(&hot, Producer::Guard);
             }
         }
+        // Block hashes of the pages the CPU owns now (a page already the
+        // card's keeps the hashes of its first claim: since then only the
+        // card, and pushes of the title's own bytes, changed it).
+        if block_hash_on() {
+            let fresh: Vec<PhysPage> = pages
+                .iter()
+                .copied()
+                .filter(|p| matches!(self.owners.owner(*p), crate::own::Owner::Cpu))
+                .collect();
+            if !fresh.is_empty() {
+                let mut made: Vec<(PhysPage, Option<Box<[u32]>>)> = Vec::with_capacity(fresh.len());
+                self.with_page_bytes(&fresh, &mut |ptrs| {
+                    for (p, ptr) in fresh.iter().zip(ptrs) {
+                        let h = ptr.map(|ptr| {
+                            // SAFETY: `with_page_bytes` hands `PAGE` readable
+                            // bytes of the page for this call.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(ptr.as_ptr(), crate::PAGE as usize)
+                            };
+                            page_block_hashes(bytes)
+                        });
+                        made.push((*p, h));
+                    }
+                });
+                let mut m = locked(&self.block_hashes);
+                for (p, h) in made {
+                    match h {
+                        Some(h) => {
+                            m.insert(p, h);
+                        }
+                        None => {
+                            m.remove(&p);
+                        }
+                    }
+                }
+            }
+        }
         // A claim supersedes the runs pushed onto its pages: the copy-back
         // waits for this epoch, after this submission's pushes ran. Under
         // the same lock as the claim, so a reader sees the old owner with
@@ -972,6 +1042,12 @@ impl Engine {
     /// Runs `f` with the host bytes of `pages` (see [`PageBytes`]). Without
     /// a registered source (tests, before xmem attaches) every page is
     /// `None`.
+    /// The block hashes `page` was claimed with ([`block_hash_on`]), if any:
+    /// a copy-back writes only the blocks whose card bytes differ.
+    pub fn block_hashes(&self, page: PhysPage) -> Option<Box<[u32]>> {
+        locked(&self.block_hashes).get(&page).cloned()
+    }
+
     pub fn with_page_bytes(
         &self,
         pages: &[PhysPage],

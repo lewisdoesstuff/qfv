@@ -38,6 +38,12 @@ use crate::submit::{QueueKind, SubmitHandle, WeakSubmitHandle};
 
 /// Runs of the title's own bytes a copy-back left in place (`keep`), all time.
 pub static KEPT_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Block copy-back (`victory_mem::engine::block_hash_on`), all time: blocks
+/// written back, blocks left (unchanged on the card), and pages copied whole
+/// (no hashes).
+pub static BLOCKS_COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BLOCKS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WHOLE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Ring pieces start on this boundary (as the release's).
 const ALIGN: u64 = 16;
@@ -345,7 +351,31 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                     // has `PAGE` bytes the card finished writing (the epoch
                     // passed, the item ended in a host-read barrier); distinct
                     // allocations.
-                    unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
+                    match engine.block_hashes(*page) {
+                        // Only the blocks the card changed since the claim
+                        // (main 12-03): the title's newer bytes elsewhere stay.
+                        Some(h) if h.len() * victory_mem::engine::BLOCK == PAGE as usize => {
+                            let bs = victory_mem::engine::BLOCK;
+                            let mut copied = 0u64;
+                            for (i, want) in h.iter().enumerate() {
+                                // SAFETY: block `i` lies inside the `PAGE`
+                                // bytes of both (as the whole-page copy below).
+                                let card = unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
+                                if victory_mem::engine::block_hash(card) != *want {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(card.as_ptr(), p.as_ptr().add(i * bs), bs)
+                                    };
+                                    copied += 1;
+                                }
+                            }
+                            BLOCKS_COPIED.fetch_add(copied, std::sync::atomic::Ordering::Relaxed);
+                            BLOCKS_LEFT.fetch_add(h.len() as u64 - copied, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        _ => {
+                            WHOLE_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
+                        }
+                    }
                     for (o, bytes) in &kept {
                         // SAFETY: as above; `o + len <= PAGE`.
                         unsafe {
