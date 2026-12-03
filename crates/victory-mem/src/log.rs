@@ -205,7 +205,7 @@ fn merge_group(group: &[Item], out: &mut Vec<(PhysRange, bool)>) {
 }
 
 /// Sorts `v` by start and merges ranges that overlap or touch.
-fn union_ranges(v: &mut Vec<Range>) {
+pub(crate) fn union_ranges(v: &mut Vec<Range>) {
     v.sort_unstable();
     let mut w = 0;
     for i in 0..v.len() {
