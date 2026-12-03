@@ -555,7 +555,7 @@ impl TexCard for FakeCard {
         t: &tex::Texture,
         subresources: &[u32],
         tickets: &mut Vec<Ticket>,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<tex::Uploaded, String> {
         // Called under the submitter's lock, and (by the hook rule) with the
         // table's lock already let go.
         self.probe(true);
@@ -563,16 +563,21 @@ impl TexCard for FakeCard {
         // the rest come back not done (as `tex::record_upload`'s full ring).
         self.upload_calls.fetch_add(1, Relaxed);
         let mut limit = self.ring_limit.lock().unwrap().unwrap_or(usize::MAX);
+        let mut ring_full = false;
         if let Some(room) = self.ring_room.lock().unwrap().as_mut() {
             let take = (*room).min(subresources.len());
             if take < subresources.len() {
                 self.ring_refusals.fetch_add(1, Relaxed);
+                ring_full = true;
             }
             *room -= take;
             limit = limit.min(take);
             if take == 0 {
                 // Nothing staged: no upload to log, no ticket.
-                return Ok(subresources.to_vec());
+                return Ok(tex::Uploaded {
+                    not_done: subresources.to_vec(),
+                    ring_full,
+                });
             }
         }
         let (done, left) = subresources.split_at(limit.min(subresources.len()));
@@ -587,7 +592,10 @@ impl TexCard for FakeCard {
         tickets.push(Ticket(1000 + u64::from(t.id.0)));
         let mut rest = left.to_vec();
         rest.extend(self.not_done.lock().unwrap().iter().copied());
-        Ok(rest)
+        Ok(tex::Uploaded {
+            not_done: rest,
+            ring_full,
+        })
     }
 
     fn submitted(&self) -> GpuEpoch {
@@ -644,10 +652,6 @@ impl TexCard for FakeCard {
         self.probe(true);
         let at = self.log.lock().unwrap().len();
         self.src_ops.lock().unwrap().push(SrcOp::Rearm { id, at });
-    }
-
-    fn staging_refused(&self) -> u64 {
-        self.ring_refusals.load(Relaxed)
     }
 
     fn unmapped(&self, _t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
@@ -2770,7 +2774,11 @@ fn create_and_upload(
             ));
         })
         .unwrap();
-    assert_eq!(rest.unwrap().unwrap(), Vec::<u32>::new(), "all of it done");
+    assert_eq!(
+        rest.unwrap().unwrap(),
+        tex::Uploaded::default(),
+        "all of it done, the ring not full"
+    );
     assert!(!tickets.is_empty());
     backend.staging.commit(&tickets, epoch);
     assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());

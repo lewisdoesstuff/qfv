@@ -858,6 +858,28 @@ pub fn record_upload(
     subresources: &[u32],
     tickets: &mut Vec<crate::mem::staging::Ticket>,
 ) -> Result<Vec<u32>> {
+    record_upload_ring(d, cb, ring, engine, t, subresources, tickets).map(|u| u.not_done)
+}
+
+/// What [`record_upload_ring`] left: the subresources not done, and whether
+/// this call's own ring take was refused for room (WP-M23b: the release
+/// hook's walk stops on it; other users' refusals of the ring don't count).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Uploaded {
+    pub not_done: Vec<u32>,
+    pub ring_full: bool,
+}
+
+/// [`record_upload`], also saying whether the ring ran out in this call.
+pub fn record_upload_ring(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    ring: &crate::mem::staging::StagingRing,
+    engine: &victory_mem::Engine,
+    t: &Texture,
+    subresources: &[u32],
+    tickets: &mut Vec<crate::mem::staging::Ticket>,
+) -> Result<Uploaded> {
     let Some(src) = &t.desc.source else {
         return Err(Error::Other(format!(
             "texture {:?} has no title source to upload",
@@ -873,7 +895,7 @@ pub fn record_upload(
         .filter(|i| seen.insert(*i) && t.holds(*i))
         .collect();
     if asked.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Uploaded::default());
     }
     let shape = shape(t, src)?;
     let class_b = match source_at(engine, src.address) {
@@ -881,7 +903,10 @@ pub fn record_upload(
         SourceAt::InPlace => false,
         SourceAt::Homeless => {
             NOT_DONE_HOMELESS.fetch_add(asked.len() as u64, Ordering::Relaxed);
-            return Ok(asked);
+            return Ok(Uploaded {
+                not_done: asked,
+                ring_full: false,
+            });
         }
     };
 
@@ -913,10 +938,14 @@ pub fn record_upload(
 
     // Ring space, in order, until it runs out.
     let mut staged: Vec<Staged> = Vec::with_capacity(jobs.len());
+    let mut ring_full = false;
     for job in &jobs {
         match ring.take(Direction::Up, job.sub.bytes(), STAGE_ALIGN) {
             Ok(s) => staged.push(s),
-            Err(Error::Exhausted(_)) => break,
+            Err(Error::Exhausted(_)) => {
+                ring_full = true;
+                break;
+            }
             Err(e) => {
                 cancel(ring, &staged);
                 return Err(e);
@@ -1005,7 +1034,10 @@ pub fn record_upload(
     }
 
     let done: HashSet<u32> = jobs.iter().map(|j| j.index).collect();
-    Ok(asked.into_iter().filter(|i| !done.contains(i)).collect())
+    Ok(Uploaded {
+        not_done: asked.into_iter().filter(|i| !done.contains(i)).collect(),
+        ring_full,
+    })
 }
 
 /// Which of `subresources` (title numbering) of `t` have a 64 KiB page of their
@@ -1783,12 +1815,18 @@ mod tests {
         /// release's prelude one), run and waited for. Returns what was not
         /// done and the ring tickets taken (not yet committed).
         fn upload(&self, dev: &Device, t: &Texture, subs: &[u32]) -> (Vec<u32>, Vec<Ticket>) {
+            let (u, tickets) = self.upload_ring(dev, t, subs);
+            (u.not_done, tickets)
+        }
+
+        /// [`Rig::upload`] through `record_upload_ring` (WP-M23b's flag).
+        fn upload_ring(&self, dev: &Device, t: &Texture, subs: &[u32]) -> (Uploaded, Vec<Ticket>) {
             let mut tickets = Vec::new();
-            let mut rest = Vec::new();
+            let mut rest = Uploaded::default();
             dev.once(|cb| {
                 // Earlier waited-for submissions' writes before the copies.
                 dev.barrier(cb);
-                rest = record_upload(
+                rest = record_upload_ring(
                     &dev.device,
                     cb,
                     &self.ring,
@@ -2933,7 +2971,9 @@ mod tests {
 
         let filler = rig.ring.take(Direction::Up, 56 << 10, 256).unwrap();
         let before = rig.ring.counts()[0].1;
-        let (rest, tickets) = rig.upload(dev, &t, &all);
+        let (up, tickets) = rig.upload_ring(dev, &t, &all);
+        assert!(up.ring_full, "WP-M23b: this call's own take was refused");
+        let rest = up.not_done;
         assert!(!rest.is_empty(), "8 KiB of ring cannot take a 16 KiB mip");
         assert!(
             rest.contains(&0),
@@ -2960,7 +3000,17 @@ mod tests {
         rig.release(&tickets);
         rig.ring.cancel(&[filler.ticket]);
 
-        let (rest2, tickets) = rig.upload(dev, &t, &rest);
+        // WP-M23b: another ring user refused just before (the release path's
+        // page uploads share the up ring) doesn't make this call's flag.
+        let hog = rig.ring.take(Direction::Up, 64 << 10, 256).unwrap();
+        let other = rig.ring.counts()[0].1;
+        assert!(rig.ring.take(Direction::Up, 4 << 10, 256).is_err());
+        assert!(rig.ring.counts()[0].1 > other, "the other user's refusal counted");
+        rig.ring.cancel(&[hog.ticket]);
+
+        let (up2, tickets) = rig.upload_ring(dev, &t, &rest);
+        assert!(!up2.ring_full, "no refusal of its own: {up2:?}");
+        let rest2 = up2.not_done;
         assert!(rest2.is_empty(), "the later call finishes them: {rest2:?}");
         assert!(!tickets.is_empty());
         rig.release(&tickets);

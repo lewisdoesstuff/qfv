@@ -436,15 +436,17 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// `tex::retire`: views and heap slots first, the image and its place
     /// after `last`.
     fn retire(&self, t: tex::Texture, last: GpuEpoch);
-    /// `tex::record_upload` into the hook's command buffer. Returns the
-    /// subresources not done (card-owned or unmapped pages, ring full).
+    /// `tex::record_upload_ring` into the hook's command buffer. Returns the
+    /// subresources not done (card-owned or unmapped pages, ring full) and
+    /// whether this call's own ring take was refused for room (WP-M23b: the
+    /// walk stops on it; other ring users' refusals don't count).
     fn record_upload(
         &self,
         rec: &Rec<'_>,
         t: &tex::Texture,
         subresources: &[u32],
         tickets: &mut Vec<Ticket>,
-    ) -> Result<Vec<u32>, String>;
+    ) -> Result<tex::Uploaded, String>;
     /// `submit.handle().submitted()`: takes the submitter's lock.
     fn submitted(&self) -> GpuEpoch;
     /// Whether `image`'s creation transition is still queued in the prelude
@@ -568,14 +570,6 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         let _ = on;
     }
 
-    /// WP-M23b: how many times the up staging ring has refused a piece for
-    /// want of room since the process began (`StagingRing::counts`). The
-    /// release hook reads it before and after a `record_upload`: a rise is
-    /// "the ring is full", the signal to stop the walk.
-    fn staging_refused(&self) -> u64 {
-        0
-    }
-
     /// Bytes a grow may add now: the device-local heap's low watermark minus
     /// its usage (`Budget::headroom`'s `room`); `u64::MAX` without a budget
     /// figure. Takes no submitter lock.
@@ -690,9 +684,6 @@ impl TexCard for BackendTexCard {
     fn presence_feed(&self, on: bool) {
         self.backend.engine.presence.set_on(on);
     }
-    fn staging_refused(&self) -> u64 {
-        self.backend.staging.counts()[0].1
-    }
     fn grow_room(&self) -> u64 {
         self.feed.poll(feed::now_ms()).headroom.room
     }
@@ -738,12 +729,12 @@ impl TexCard for BackendTexCard {
         t: &tex::Texture,
         subresources: &[u32],
         tickets: &mut Vec<Ticket>,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<tex::Uploaded, String> {
         let b = self.backend;
         let Some(d) = rec.device else {
             return Err("record_upload without a device".into());
         };
-        tex::record_upload(d, rec.cb, &b.staging, &b.engine, t, subresources, tickets)
+        tex::record_upload_ring(d, rec.cb, &b.staging, &b.engine, t, subresources, tickets)
             .map_err(|e| e.to_string())
     }
     fn submitted(&self) -> GpuEpoch {
@@ -2130,13 +2121,15 @@ impl Textures {
             // before and the snapshot is the new image.
             self.note_window(item.id, seq, &subs);
             let cur = t.texture();
-            // The ring's refusals before and after: a rise means this texture
-            // found it full (WP-M23b), whatever else came back not done.
-            let refused_before = card.staging_refused();
+            // WP-M23b: this call's own ring take refused for room (not another
+            // ring user's: the release path's page uploads share the up ring).
             let mut ring_full = false;
             match card.record_upload(rec, &cur, &subs, uploads) {
-                Ok(rest) => {
-                    ring_full = card.staging_refused() > refused_before;
+                Ok(tex::Uploaded {
+                    not_done: rest,
+                    ring_full: full,
+                }) => {
+                    ring_full = full;
                     self.counts.hook_uploads.fetch_add(1, Relaxed);
                     // WP-M20a: first upload of a subresource, or another.
                     {
