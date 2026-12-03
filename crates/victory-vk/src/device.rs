@@ -753,8 +753,10 @@ impl Device {
         dci.p_next = head;
         // Run 1118: Aftermath wrote no crash dump for our device. Its dumps need
         // the diagnostics config at device creation, not only the feature.
-        // Asked for with breadcrumbs or `VICTORY_VK_AFTERMATH=1` (it costs:
-        // debug info and resource tracking in every shader).
+        // Asked for with `VICTORY_VK_AFTERMATH=1` only: debug info and
+        // resource tracking slow every pipeline compile (run 1119, with it
+        // on through breadcrumbs: 50 recordings waited over 1 s for a
+        // pipeline, against 31 in run 1118).
         let env_on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
         // Not ENABLE_SHADER_ERROR_REPORTING: it makes a store through a null
         // descriptor (valid with nullDescriptor, and what D3D12 allows) lose
@@ -766,7 +768,7 @@ impl Device {
         );
         let aftermath = has("VK_NV_device_diagnostics_config")
             && feats.diag.diagnostics_config != 0
-            && (env_on("VICTORY_VK_AFTERMATH") || env_on("VICTORY_VK_BREADCRUMBS"));
+            && env_on("VICTORY_VK_AFTERMATH");
         if aftermath {
             dcfg.p_next = head;
             dci.p_next = (&raw const dcfg).cast();

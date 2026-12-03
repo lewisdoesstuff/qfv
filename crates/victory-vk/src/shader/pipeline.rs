@@ -530,6 +530,8 @@ struct Shared {
     libs: Libs,
     queues: Mutex<Queues>,
     work: Condvar,
+    /// The urgent worker sleeps here ([`CompilePool::hurry`] wakes it).
+    urgent_work: Condvar,
     /// `wait` sleeps here; a worker locks it after setting a result.
     done: Mutex<()>,
     done_cv: Condvar,
@@ -581,23 +583,46 @@ impl Shared {
         self.work.notify_one();
     }
 
-    fn next_job(&self) -> Option<Job> {
+    /// The next job for a worker; `urgent_only`: the worker kept for the
+    /// jobs a recording waits for ([`CompilePool::hurry`]).
+    fn next_job(&self, urgent_only: bool) -> Option<Job> {
         let mut q = lock(&self.queues);
         loop {
             if q.shutdown {
                 return None;
             }
-            if let Some(j) = q
-                .urgent
-                .pop_front()
-                .or_else(|| q.fast.pop_front())
-                .or_else(|| q.opt.pop_front())
-            {
+            let q2 = &mut *q;
+            if let Some(j) = pick(&mut q2.urgent, &mut q2.fast, &mut q2.opt, urgent_only) {
                 return Some(j);
             }
-            q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
+            // The urgent worker waits on its own condvar: a general job's
+            // notify_one must not be spent waking it (r1f gate: a lost
+            // wakeup left a test's pipeline unmade).
+            let cv = if urgent_only {
+                &self.urgent_work
+            } else {
+                &self.work
+            };
+            q = cv.wait(q).unwrap_or_else(|p| p.into_inner());
         }
     }
+}
+
+/// The job a worker takes: a waited-for one first, then a first pipeline,
+/// then an optimising link; the urgent worker takes waited-for ones only.
+fn pick<J>(
+    urgent: &mut VecDeque<J>,
+    fast: &mut VecDeque<J>,
+    opt: &mut VecDeque<J>,
+    urgent_only: bool,
+) -> Option<J> {
+    if urgent_only {
+        return urgent.pop_front();
+    }
+    urgent
+        .pop_front()
+        .or_else(|| fast.pop_front())
+        .or_else(|| opt.pop_front())
 }
 
 /// Takes the job of `ticket` out of `q`, if it is there.
@@ -659,6 +684,7 @@ impl CompilePool {
             libs: Libs::default(),
             queues: Mutex::new(Queues::default()),
             work: Condvar::new(),
+            urgent_work: Condvar::new(),
             done: Mutex::new(()),
             done_cv: Condvar::new(),
         });
@@ -666,11 +692,21 @@ impl CompilePool {
             shared,
             workers: Vec::new(),
         };
-        for i in 0..threads.max(1) {
+        // `threads` workers, and one more kept for the jobs a recording waits
+        // for: with every worker on a boot-time pipeline (~1 s each), a
+        // hurried job waited for one of them to finish first (run 1119: back
+        // to back waits of 1.0-2.5 s until the title's 30 s watchdog fired).
+        for i in 0..=threads.max(1) {
             let sh = pool.shared.clone();
+            let urgent_only = i == threads.max(1);
+            let name = if urgent_only {
+                "vk-pipeline-urgent".to_string()
+            } else {
+                format!("vk-pipeline-{i}")
+            };
             let spawned = std::thread::Builder::new()
-                .name(format!("vk-pipeline-{i}"))
-                .spawn(move || worker(sh));
+                .name(name)
+                .spawn(move || worker(sh, urgent_only));
             match spawned {
                 Ok(h) => pool.workers.push(h),
                 Err(e) => {
@@ -802,6 +838,9 @@ impl CompilePool {
         let job = take_ticket(&mut q.fast, t.0, Job::ticket)?;
         q.urgent.push_back(job);
         drop(q);
+        // The urgent worker, and an idle general one if there is one
+        // (whichever comes first takes it; the other finds nothing and waits).
+        sh.urgent_work.notify_one();
         sh.work.notify_one();
         Some(at)
     }
@@ -845,6 +884,7 @@ impl CompilePool {
             q.opt.clear();
         }
         self.shared.work.notify_all();
+        self.shared.urgent_work.notify_all();
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
@@ -910,8 +950,8 @@ fn spirv_hash(s: &Spirv) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn worker(sh: Arc<Shared>) {
-    while let Some(job) = sh.next_job() {
+fn worker(sh: Arc<Shared>, urgent_only: bool) {
+    while let Some(job) = sh.next_job(urgent_only) {
         let id = job.ticket();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&sh, job)));
         if ran.is_err() {
@@ -1528,6 +1568,29 @@ mod hurry_tests {
         assert!(q.iter().copied().eq((0..1000).filter(|&j| j != 934)));
         assert_eq!(take_ticket(&mut q, 934, |&j| j), None, "already taken");
         assert_eq!(take_ticket(&mut q, 5000, |&j| j), None, "never queued");
+    }
+
+    // vk-lead 12-02 (run 1119): the urgent worker takes only waited-for jobs; the others take
+    // them first, then first pipelines, then optimising links.
+    #[test]
+    fn vk_cpu_the_urgent_worker_takes_only_waited_for_jobs() {
+        let (mut u, mut f, mut o): (VecDeque<u32>, VecDeque<u32>, VecDeque<u32>) =
+            ([1].into(), [2].into(), [3].into());
+        assert_eq!(pick(&mut u, &mut f, &mut o, true), Some(1));
+        assert_eq!(
+            pick(&mut u, &mut f, &mut o, true),
+            None,
+            "no first pipelines"
+        );
+        assert_eq!(pick(&mut u, &mut f, &mut o, false), Some(2));
+        assert_eq!(pick(&mut u, &mut f, &mut o, false), Some(3));
+        u.push_back(4);
+        f.push_back(5);
+        assert_eq!(
+            pick(&mut u, &mut f, &mut o, false),
+            Some(4),
+            "waited-for first"
+        );
     }
 }
 
