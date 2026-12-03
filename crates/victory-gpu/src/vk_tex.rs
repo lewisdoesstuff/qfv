@@ -2620,10 +2620,25 @@ fn log_audit(t: &Textures, reason: &str) {
         released: c.src_unguarded,
         retired: c.retired,
     };
+    // The card's own books, if no lock is busy (a loss may hold one): the
+    // image arena's blocks and the sparse pool's.
+    let mut card = audit::Arenas::default();
+    if let Some(b) = crate::backend::vk() {
+        if let Ok(images) = b.images.try_lock() {
+            let (driver, used) = images.counters();
+            card.image_driver = Some(driver);
+            card.image_used = Some(used);
+        }
+        if let Ok(pool) = b.sparse.try_lock() {
+            let (blocks, free) = pool.bytes();
+            card.pool_blocks = Some(blocks);
+            card.pool_free = Some(free);
+        }
+    }
     tracing::info!(
         reason,
         "{}",
-        audit::format_line(&report, pending_textures, pending_subs, life)
+        audit::format_line(&report, pending_textures, pending_subs, life, card)
     );
 }
 

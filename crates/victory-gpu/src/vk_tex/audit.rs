@@ -177,12 +177,28 @@ pub(crate) struct Life {
     pub retired: u64,
 }
 
+/// What the card holds besides the textures' own bytes: the image arena's
+/// blocks (from the driver, and the part in use) and the sparse pool's blocks
+/// (and the free backings in them). `None`: not read (a lock was busy).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Arenas {
+    pub image_driver: Option<u64>,
+    pub image_used: Option<u64>,
+    pub pool_blocks: Option<u64>,
+    pub pool_free: Option<u64>,
+}
+
+fn mb(x: Option<u64>) -> String {
+    x.map_or_else(|| "?".into(), |b| (b / MB).to_string())
+}
+
 /// The log line.
 pub(crate) fn format_line(
     r: &Report,
     pending_textures: u64,
     pending_subs: u64,
     life: Life,
+    card: Arenas,
 ) -> String {
     let b = |x: &Bucket| {
         format!(
@@ -197,7 +213,8 @@ pub(crate) fn format_line(
         "vk texture budget: made {} so far, released by the title {}, retired {}; live {} (resource keys {}, placed keys {}, no source {}), images {} MB | \
          overlapping live sources: same shape [{}]; same range in two formats [{}]; other [{}] | \
          levels held over unmapped pages: {} textures, {} MB of source, ~{} MB of image (~{} MB in textures residency may swap) | \
-         upload backlog: {} textures, {} subresources",
+         upload backlog: {} textures, {} subresources | \
+         card: image arena {} MB from the driver, {} MB in use; sparse pool {} MB in blocks, {} MB free backings",
         life.created,
         life.released,
         life.retired,
@@ -215,6 +232,10 @@ pub(crate) fn format_line(
         r.unmapped_image_bytes_eligible / MB,
         pending_textures,
         pending_subs,
+        mb(card.image_driver),
+        mb(card.image_used),
+        mb(card.pool_blocks),
+        mb(card.pool_free),
     )
 }
 
@@ -403,13 +424,20 @@ mod tests {
             released: 19,
             retired: 4,
         };
-        let line = format_line(&analyse(&mut v), 12, 345, life);
+        let card = Arenas {
+            image_driver: Some(14_000 * MB),
+            image_used: Some(13_000 * MB),
+            pool_blocks: Some(2_048 * MB),
+            pool_free: None,
+        };
+        let line = format_line(&analyse(&mut v), 12, 345, life, card);
         for want in [
             "made 48073 so far, released by the title 19, retired 4; live 2 (resource keys 2, placed keys 0, no source 0), images 16 MB",
             "same shape [0 clusters, 0 textures, extra 0 MB, old 0 MB]",
             "same range in two formats [1 clusters, 2 textures, extra 8 MB, old 8 MB]",
             "levels held over unmapped pages: 0 textures",
             "upload backlog: 12 textures, 345 subresources",
+            "card: image arena 14000 MB from the driver, 13000 MB in use; sparse pool 2048 MB in blocks, ? MB free backings",
         ] {
             assert!(line.contains(want), "missing {want:?} in {line}");
         }
