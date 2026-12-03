@@ -37,6 +37,7 @@ pub fn run(what: LibraryCommand) -> Result<()> {
             save_minutes: 5,
             force,
             promote_only: true,
+            vk: false,
         }),
         LibraryCommand::Retire { out } => {
             let dir = out.unwrap_or_else(|| configured.clone());

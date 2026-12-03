@@ -646,6 +646,8 @@ pub(crate) struct GraphicsPso {
     tickets: Mutex<HashMap<Bound, Ticket>>,
     /// Requests made of the compile pool (tickets are cached, not asked twice).
     asks: AtomicU64,
+    /// The title's shaders, for `victory warm --vk`'s records.
+    shaders: Vec<Arc<Shader>>,
 }
 
 /// A title pipeline's vk side.
@@ -833,7 +835,11 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
     let kind = match shaders {
         [] => refuse("no shaders".into(), shaders),
         [cs] if cs.stage == "compute" => match prepare(b, cs, Stage::Compute, 0) {
-            Ok((p, _)) => Kind::Compute(b.compile.compute(p.spirv, p.root.clone()), p.root),
+            Ok((p, _)) => {
+                #[cfg(windows)]
+                crate::pipeline::vk_warm::note_compute(shaders);
+                Kind::Compute(b.compile.compute(p.spirv, p.root.clone()), p.root)
+            }
             Err(why) => refuse(why, shaders),
         },
         _ => match graphics_stages(b, shaders, state) {
@@ -898,6 +904,7 @@ fn graphics_stages(
         rect_gs: OnceLock::new(),
         tickets: Mutex::new(HashMap::new()),
         asks: AtomicU64::new(0),
+        shaders: shaders.to_vec(),
     })
 }
 
@@ -988,6 +995,8 @@ pub(crate) fn graphics(
     let t = pso.b.compile.graphics(&key, programs);
     g.asks.fetch_add(1, Ordering::Relaxed);
     tickets.insert(bound, t);
+    #[cfg(windows)]
+    crate::pipeline::vk_warm::note_graphics(&g.shaders, state, colors, depth, samples, ia_rects);
     Ok(t)
 }
 

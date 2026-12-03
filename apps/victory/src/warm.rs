@@ -27,6 +27,8 @@ pub struct Options {
     /// Only move pipelines from the old single library file into shards;
     /// compile nothing (`victory library split`).
     pub promote_only: bool,
+    /// Compile the recorded vk pipelines instead (`--vk`).
+    pub vk: bool,
 }
 
 pub fn run(o: Options) -> Result<()> {
@@ -61,6 +63,26 @@ pub fn run(o: Options) -> Result<()> {
     victory_gpu::pipeline::use_pipeline_cache(dir.clone());
     println!("pipelines    {}", dir.display());
     println!("translator   {}", victory_shader::TRANSLATOR_FINGERPRINT);
+
+    if o.vk {
+        // SAFETY: set before any thread of ours reads the environment (the
+        // backend is chosen on its first use, below).
+        unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
+        if let Some(j) = o.jobs {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", j.to_string()) };
+        } else if std::env::var_os("VICTORY_VK_COMPILE_THREADS").is_none() {
+            let n = std::thread::available_parallelism().map_or(8, |n| n.get());
+            // SAFETY: as above.
+            unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", n.to_string()) };
+        }
+        let said = victory_gpu::pipeline::warm_vk(&|done, total, busy| {
+            println!("vk warm      {done}/{total} asked or made, pool busy {busy}");
+        })
+        .context("victory warm --vk")?;
+        println!("vk warm      {said}");
+        return Ok(());
+    }
 
     let mut plan = warm::plan().context("reading the early list and records")?;
     let (compute, graphics) = plan.counts();

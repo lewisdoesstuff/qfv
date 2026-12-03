@@ -206,6 +206,10 @@ enum Command {
         /// library).
         #[arg(long)]
         force: bool,
+        /// Compile the vk pipelines the last vk runs recorded (vk/vk-warm.txt)
+        /// into the vk driver's blob instead of the D3D12 library.
+        #[arg(long)]
+        vk: bool,
     },
     /// The host pipeline library on disk: its files, moving the old
     /// single file into shards, and timing saves.
@@ -411,6 +415,7 @@ fn main() -> Result<()> {
             check_roots,
             save_minutes,
             force,
+            vk,
         } => warm::run(warm::Options {
             out,
             rpf,
@@ -423,6 +428,7 @@ fn main() -> Result<()> {
             save_minutes,
             force,
             promote_only: false,
+            vk,
         }),
         #[cfg(not(windows))]
         Command::Warm { .. } => anyhow::bail!("victory warm needs Windows (host D3D12)"),

@@ -860,6 +860,25 @@ impl CompilePool {
         Some(at)
     }
 
+    /// Jobs queued or being compiled (`victory warm --vk` waits for 0, so the
+    /// optimised pipelines are in the blob too).
+    pub fn busy(&self) -> usize {
+        let q = lock(&self.shared.queues);
+        q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize
+    }
+
+    /// Saves the driver's pipeline cache blob now; its bytes.
+    pub fn save_blob(&self) -> Result<usize> {
+        let sh = &self.shared;
+        // SAFETY: the cache is internally synchronised (no EXTERNALLY_SYNCHRONIZED flag).
+        let blob = unsafe { sh.device.get_pipeline_cache_data(sh.vk_cache) }
+            .map_err(|e| Error::vk("vkGetPipelineCacheData", e))?;
+        if !blob.is_empty() {
+            sh.cache.save_pipeline_blob(&blob)?;
+        }
+        Ok(blob.len())
+    }
+
     /// Blocks until `t` is made (for warm / tests; never on a title thread).
     pub fn wait(&self, t: Ticket) -> Result<Pipeline> {
         let sh = &self.shared;
@@ -965,10 +984,15 @@ fn spirv_hash(s: &Spirv) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Jobs a worker has taken and not finished (`CompilePool::busy`).
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
 fn worker(sh: Arc<Shared>, urgent_only: bool) {
     while let Some(job) = sh.next_job(urgent_only) {
         let id = job.ticket();
+        RUNNING.fetch_add(1, Ordering::Relaxed);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&sh, job)));
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
         if ran.is_err() {
             // A waiter must never hang on a ticket whose compile panicked.
             sh.publish(id, Err(Error::Other("a pipeline compile panicked".into())));
