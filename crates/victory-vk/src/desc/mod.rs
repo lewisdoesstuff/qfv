@@ -26,3 +26,13 @@ pub use heap::{
 
 /// The title's heap size; one host slot per title slot.
 pub const TITLE_SLOTS: u32 = 1_245_184;
+
+/// r1u (static pass 12-03): the host view heap's one slot past the title's,
+/// never written, so it reads the image null the heap is filled with.
+/// Translated shaders clamp every view index to it (`set_view_heap_limit`),
+/// as the D3D12 path does: a view index read from data past the title's
+/// heap reads this null, not whatever lies past the heap.
+pub const NULL_VIEW_SLOT: u32 = TITLE_SLOTS;
+
+/// The host view heap's slots: the title's and [`NULL_VIEW_SLOT`].
+pub const HOST_VIEW_SLOTS: u32 = TITLE_SLOTS + 1;

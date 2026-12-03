@@ -485,7 +485,26 @@ fn buffer_kind(shape: Shape, writable: bool) -> NullKind {
 /// The plan of a buffer view over the buffer at `base` (a title address):
 /// `words` its ten description words (the PC layout), `unordered` for an
 /// unordered access view.
+/// r1u (run 1142): a typed buffer view is written as a storage (raw)
+/// descriptor, not a texel one. Translated shaders read buffers raw
+/// (`rawBufferLoad`, raw atomics; the four faulting shaders have no typed
+/// buffer op), and on NVIDIA a texel descriptor's first word is the address
+/// divided by the element size, so a raw read of it went to a card address
+/// nothing is bound at (0xd71d5260 for a buffer at 0x35c754980, 89d08e5's
+/// StorageTexel slot 933861). Typed reads (`bufferLoad`, `buffer_*_format`)
+/// of such a slot are then wrong instead, until the heap has a texel array
+/// beside the mutable one. `VICTORY_VK_TYPED_AS_RAW=0` writes texel ones.
+pub(crate) fn typed_as_raw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TYPED_AS_RAW").map_or(true, |v| v != "0"))
+}
+
 pub(crate) fn buffer_plan(base: u64, words: &[u32; 10], unordered: bool) -> Plan {
+    buffer_plan_as(base, words, unordered, typed_as_raw())
+}
+
+/// [`buffer_plan`] with the typed-as-raw choice given.
+fn buffer_plan_as(base: u64, words: &[u32; 10], unordered: bool, typed_raw: bool) -> Plan {
     let bv = if unordered {
         victory_decode::view::uav_buffer(words)
     } else {
@@ -500,7 +519,11 @@ pub(crate) fn buffer_plan(base: u64, words: &[u32; 10], unordered: bool) -> Plan
         // A typed view: a color format of one texel per element.
         match victory_vk::fmt::from_dxgi(bv.format) {
             Some(f) if f.aspect == vk::ImageAspectFlags::COLOR && f.block == (1, 1) => {
-                Shape::Texel(f.vk)
+                if typed_raw {
+                    Shape::Storage
+                } else {
+                    Shape::Texel(f.vk)
+                }
             }
             _ => {
                 return Plan::Null(if unordered {
@@ -1819,6 +1842,8 @@ fn prune() {
 /// heap's slot `index`.
 fn write_view(b: &Backend, index: u32, view: Option<View>) {
     let t = table(false);
+    // `kinds` covers the title's slots only, so the null slot past them
+    // (r1u) is never written here.
     let (Some(kind_cell), true) = (t.kinds.get(index as usize), index < b.heap.slots) else {
         count(REFUSED, 1);
         return;
@@ -1974,7 +1999,9 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let Some(b) = active() else { return true };
     // The runs are inside the heap (what `copy_slots` checks, and the tables'
     // size) or this is not ours to copy.
-    let slots = u64::from(b.heap.slots);
+    // The title's slots only: the host heap's last slot is the null view
+    // indices clamp to (r1u), never written.
+    let slots = u64::from(b.heap.slots.min(TITLE_SLOTS));
     if u64::from(to) + u64::from(count_) > slots || u64::from(from) + u64::from(count_) > slots {
         return false;
     }
@@ -2309,19 +2336,42 @@ mod tests {
             buffer_resource(0x1000),
             srv_words(0, 64, 0, 0, 41, at),
         );
-        let Plan::Buffer { shape, len, .. } = plan(&v, none) else {
+        // r1u (run 1142): by default a typed view is written as storage, the way
+        // translated shaders read it (raw); texel with VICTORY_VK_TYPED_AS_RAW=0.
+        let View::Placed(_, _, d) = &v else {
+            unreachable!()
+        };
+        let words: &[u32; 10] = d[..10].try_into().unwrap();
+        let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+        let Plan::Buffer { shape, len, .. } = buffer_plan_as(base, words, false, false) else {
             panic!("a typed buffer view is a buffer");
         };
         assert_eq!((shape, len), (Shape::Texel(Format::R32_SFLOAT), 256));
+        let Plan::Buffer { shape, len, .. } = buffer_plan_as(base, words, false, true) else {
+            panic!("a typed buffer view is a buffer");
+        };
+        assert_eq!((shape, len), (Shape::Storage, 256));
         let v = View::Placed(
             true,
             buffer_resource(0x1000),
             uav_words(0, 64, 0, 0, 41, at),
         );
+        let View::Placed(_, _, d) = &v else {
+            unreachable!()
+        };
+        let words: &[u32; 10] = d[..10].try_into().unwrap();
         assert!(matches!(
-            plan(&v, none),
+            buffer_plan_as(base, words, true, false),
             Plan::Buffer {
                 shape: Shape::Texel(_),
+                writable: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            buffer_plan_as(base, words, true, true),
+            Plan::Buffer {
+                shape: Shape::Storage,
                 writable: true,
                 ..
             }
@@ -3416,8 +3466,14 @@ mod tests {
         assert_eq!(kind_at(3), Some(NullKind::Uniform));
         assert_eq!(kind_at(4), Some(NullKind::Storage));
         assert_eq!(kind_at(5), Some(NullKind::Storage));
-        assert_eq!(kind_at(6), Some(NullKind::UniformTexel));
-        assert_eq!(kind_at(8), Some(NullKind::StorageTexel));
+        // r1u: typed views are storage descriptors unless VICTORY_VK_TYPED_AS_RAW=0.
+        let (typed_srv, typed_uav) = if typed_as_raw() {
+            (NullKind::Storage, NullKind::Storage)
+        } else {
+            (NullKind::UniformTexel, NullKind::StorageTexel)
+        };
+        assert_eq!(kind_at(6), Some(typed_srv));
+        assert_eq!(kind_at(8), Some(typed_uav));
         assert_eq!(kind_at(7), Some(NullKind::Uniform));
         assert_eq!(
             strides_of(b, &[3, 4, 5, 6, 7, 8]),

@@ -1211,6 +1211,19 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // r1u (static pass 12-03, runs 1133-1141): under vk there is no
+        // D3D12 host, so this returned here and vk's shaders were translated
+        // with no view clamp at all; d126, fcee6129, 89d08e5 and 17af read
+        // view indices from data (a 27-bit field in d126), and an index past
+        // the heap read past the descriptor buffer.
+        if let Some(null_slot) = vk_view_limit(crate::backend::selected()) {
+            tracing::info!(
+                null_slot,
+                "vk view heap: view indices are clamped to the null slot past the title's from the first shader on"
+            );
+            victory_shader::emit::set_view_heap_limit(null_slot);
+            return;
+        }
         let Some(host) = host() else { return };
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
@@ -1236,6 +1249,18 @@ pub(crate) fn probe_view_limit() {
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
     });
+}
+
+/// The null slot vk's translated shaders clamp view indices to: the vk view
+/// heap's slot past the title's (`None` for the D3D12 backend, which probes
+/// its host instead).
+fn vk_view_limit(backend: crate::backend::Backend) -> Option<u32> {
+    #[cfg(feature = "vk")]
+    if backend == crate::backend::Backend::Vk {
+        return Some(victory_vk::desc::NULL_VIEW_SLOT);
+    }
+    let _ = backend;
+    None
 }
 
 /// Slots past the title's in a view heap, for tables a draw needs made
@@ -5159,6 +5184,23 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vk")]
+    #[test]
+    fn vk_cpu_vk_shaders_clamp_view_indices_to_the_null_slot_past_the_titles() {
+        // r1u (static pass 12-03): the view limit came only from probing the D3D12
+        // host, which a vk run has none of, so vk shaders were translated with no
+        // view clamp; d126/fcee6129/89d08e5/17af read view indices from data.
+        use crate::backend::Backend;
+        use victory_vk::desc::{HOST_VIEW_SLOTS, NULL_VIEW_SLOT, TITLE_SLOTS};
+        assert_eq!(vk_view_limit(Backend::Vk), Some(NULL_VIEW_SLOT));
+        assert_eq!(vk_view_limit(Backend::D3d12), None, "D3D12 probes its host");
+        // The null slot is past every title slot and inside the host heap.
+        assert_eq!(NULL_VIEW_SLOT, TITLE_SLOTS);
+        assert_eq!(HOST_VIEW_SLOTS, NULL_VIEW_SLOT + 1);
+        // The mirror's table covers the title's slots only: it never writes the null.
+        assert_eq!(crate::vkdesc::kind_at(NULL_VIEW_SLOT), None);
+    }
 
     /// Lock audit (lock-audit-2026-11-28): the recorders' per-record steps
     /// on shared heap and texture state, ns per op, on 1, 4 and 6 threads at

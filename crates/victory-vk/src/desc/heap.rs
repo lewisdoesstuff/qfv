@@ -1648,9 +1648,11 @@ mod tests {
         // r1s (runs 1120-1138): zero bytes are texture header 0 on NVIDIA; a
         // slot nothing wrote must read as a null image. The old heap left zeros.
         let Some(k) = Kit::for_test() else { return };
-        let heap = Heap::new(&k.dev, TITLE_SLOTS).unwrap();
+        // r1u: the host heap is the title's slots and the null slot view
+        // indices clamp to, past them.
+        let heap = Heap::new(&k.dev, crate::desc::HOST_VIEW_SLOTS).unwrap();
         let null = heap.nulls[NullKind::SampledImage.index()];
-        for slot in [0, 1, 340_852, TITLE_SLOTS - 1] {
+        for slot in [0, 1, 340_852, TITLE_SLOTS - 1, crate::desc::NULL_VIEW_SLOT] {
             assert_eq!(heap.slot_bytes(slot), Some(null), "slot {slot}");
         }
         // A buffer null written over one is the buffer's own null again.
@@ -1659,6 +1661,54 @@ mod tests {
             heap.slot_bytes(7),
             Some(heap.nulls[NullKind::Storage.index()])
         );
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_texel_descriptor_does_not_name_its_buffer_as_a_storage_one_does() {
+        // r1u (run 1142): 89d08e5 read its StorageTexel slot 933861 raw and the card
+        // faulted at the slot's first word, 0xd71d5260, a quarter of the R32 buffer's
+        // address 0x35c754980. A slot's kind must be the kind the shader reads: the
+        // descriptor bytes of a texel buffer are not those of a storage buffer of the
+        // same range, so translated shaders (raw reads) need storage descriptors.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let heap = Heap::new(dev, 64).unwrap();
+        let buf = dev.buffer(4096, usage(), host()).unwrap();
+        let address = buf.address + 256;
+        heap.write_buffer(
+            dev,
+            1,
+            &BufferDesc::Storage {
+                address,
+                len: 1024,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+        heap.write_buffer(
+            dev,
+            2,
+            &BufferDesc::Texel {
+                address,
+                len: 1024,
+                format: vk::Format::R32_UINT,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+        let (storage, texel) = (heap.slot_bytes(1).unwrap(), heap.slot_bytes(2).unwrap());
+        let first = |b: [u8; 16]| u64::from_le_bytes(b[..8].try_into().unwrap());
+        eprintln!(
+            "address {address:#x}: storage first word {:#x}, R32_UINT texel first word {:#x}",
+            first(storage),
+            first(texel)
+        );
+        assert_ne!(storage, texel);
+        dev.free(&buf);
+        heap.destroy(dev);
         k.vvl_check().unwrap();
     }
 

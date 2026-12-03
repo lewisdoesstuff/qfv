@@ -879,6 +879,13 @@ impl Side {
             skip(why, "dispatch");
             return;
         }
+        keep_call(
+            rec,
+            "dispatch",
+            std::slice::from_ref(shader),
+            &roots[1],
+            heaps,
+        );
         rec.set_pipeline(&pipe);
         record(rec);
         if watched_shader(&shader.hash) {
@@ -1211,6 +1218,7 @@ impl Side {
             }
             rec.set_topology(primitive);
         }
+        keep_call(rec, "draw", shaders, &roots[0], heaps);
         rec.set_pipeline(&pipe);
         match draw {
             Draw::Plain {
@@ -1245,24 +1253,31 @@ impl Side {
 /// r1o (runs 1120-1130: compute 17af15c4015cb4b6 is on the card at 4 of 7
 /// device losses, an atomic fault each time): the calls of the shaders named
 /// in `VICTORY_VK_WATCH_SHADERS` (hashes, comma-separated) keep their tables'
-/// text; the last [`WATCHED_KEPT`] go into the device-fault report, and the
-/// first 8 are logged.
-fn watched_shader(hash: &str) -> bool {
+/// text; the last [`WATCHED_KEPT`] of each listed shader go into the
+/// device-fault report, and the first 8 calls are logged.
+fn watch() -> &'static [String] {
     static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let w = WATCH.get_or_init(|| {
+    WATCH.get_or_init(|| {
         std::env::var("VICTORY_VK_WATCH_SHADERS")
             .map(|v| watch_list(&v))
             .unwrap_or_default()
-    });
-    watched_in(w, &[hash])
+    })
 }
 
-const WATCHED_KEPT: usize = 6;
+fn watched_shader(hash: &str) -> bool {
+    watched_in(watch(), &[hash])
+}
+
+/// Calls kept per watched shader (r1t, run 1140: one ring for all let a
+/// frequent draw push a rare dispatch out, so each listed hash has its own).
+const WATCHED_KEPT: usize = 4;
 
 /// One watched call: its text at Draw, the view tables it binds, and their
 /// state after the next Execute's sync (r1q, Neon 12-03: t0 at Draw, t1
 /// after the sync, then at the fault).
 struct Watched {
+    /// The listed hash the call matched (its ring).
+    key: String,
     text: String,
     /// (root slot, heap start, first slot).
     tables: Vec<(u8, u64, u32)>,
@@ -1368,7 +1383,7 @@ pub(crate) fn watched_after_sync() {
 fn watched_note() -> String {
     let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = format!(
-        "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS), oldest first; tables per slot: T title record, M mirror written:\n",
+        "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS; up to {WATCHED_KEPT} each), oldest first; tables per slot: T title record, M mirror written:\n",
         q.len()
     );
     for w in q.iter() {
@@ -1398,9 +1413,23 @@ fn watch_list(v: &str) -> Vec<String> {
         .collect()
 }
 
+/// The listed hash a call's `hashes` match first (its ring's key).
+fn watch_key(watch: &[String], hashes: &[&str]) -> Option<String> {
+    hashes.iter().find_map(|h| {
+        watch
+            .iter()
+            .find(|w| w.eq_ignore_ascii_case(h))
+            .map(|w| w.clone())
+    })
+}
+
+/// Keeps `w`, dropping the oldest call of its key when that key already has
+/// [`WATCHED_KEPT`]; other keys' calls stay.
 fn push_watched(q: &mut std::collections::VecDeque<Watched>, w: Watched) {
-    if q.len() == WATCHED_KEPT {
-        q.pop_front();
+    if q.iter().filter(|o| o.key == w.key).count() >= WATCHED_KEPT
+        && let Some(i) = q.iter().position(|o| o.key == w.key)
+    {
+        q.remove(i);
     }
     q.push_back(w);
 }
@@ -1412,12 +1441,10 @@ fn keep_watched(
     heaps: &[usize; 2],
 ) {
     static SEEN: AtomicU64 = AtomicU64::new(0);
-    static NOTE: std::sync::Once = std::sync::Once::new();
-    NOTE.call_once(|| {
-        victory_vk::sync::set_fault_note(Box::new(watched_note));
-    });
+    register_fault_note();
     let n = SEEN.fetch_add(1, Relaxed);
     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+    let key = watch_key(watch(), &hashes).unwrap_or_default();
     let tables = view_tables(roots, heaps);
     let text = format!(
         "  {what} {hashes:?} (call {n}, frame {}):{}{}\n    t0 (at Draw):{}",
@@ -1433,12 +1460,207 @@ fn keep_watched(
     push_watched(
         &mut q,
         Watched {
+            key,
             text,
             tables,
             t1: None,
             frame: crate::frame::current(),
         },
     );
+}
+
+/// The fault note (once): the watched shaders' calls, then the calls the
+/// breadcrumbs name.
+fn register_fault_note() {
+    static NOTE: std::sync::Once = std::sync::Once::new();
+    NOTE.call_once(|| {
+        victory_vk::sync::set_fault_note(Box::new(|| {
+            let mut s = String::new();
+            if !WATCHED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                s.push_str(&watched_note());
+            }
+            s.push_str(&crumb_calls_note());
+            s
+        }));
+    });
+}
+
+/// r1t (runs 1139-1141: each loss came in a shader the watch list did not
+/// name yet): with breadcrumbs on, every draw and dispatch keeps its roots
+/// here under a context id the breadcrumbs carry, and the fault report
+/// shows the tables of the calls the breadcrumbs name, whatever their shader.
+struct CallCtx {
+    what: &'static str,
+    hashes: Vec<String>,
+    roots: Vec<Root>,
+    heaps: [usize; 2],
+    frame: u64,
+}
+
+/// Calls kept (the breadcrumbs keep as many tags).
+const CALLS_KEPT: usize = 1 << 16;
+
+static CALLS: std::sync::Mutex<std::collections::VecDeque<(u64, CallCtx)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Bytes of a root view's memory the fault note reads to look for the fault
+/// addresses (main 12-03: a pointer embedded in data).
+const VIEW_LOOK: usize = 4096;
+
+/// How near a value must be to a fault range to be named (either side).
+const NEAR: u64 = 16 << 20;
+
+/// Keeps the call's roots for a fault report and gives the recorder its id
+/// (breadcrumbs on only).
+fn keep_call(
+    rec: &mut Recorder,
+    what: &'static str,
+    shaders: &[Arc<crate::pipeline::Shader>],
+    roots: &[Root],
+    heaps: &[usize; 2],
+) {
+    if !rec.crumbs_on() {
+        return;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    register_fault_note();
+    let id = NEXT.fetch_add(1, Relaxed);
+    let ctx = CallCtx {
+        what,
+        hashes: shaders.iter().map(|s| s.hash.clone()).collect(),
+        roots: roots.to_vec(),
+        heaps: *heaps,
+        frame: crate::frame::current(),
+    };
+    {
+        let mut q = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() == CALLS_KEPT {
+            q.pop_front();
+        }
+        q.push_back((id, ctx));
+    }
+    rec.set_call_ctx(id);
+}
+
+/// The values among `bytes` (8-byte aligned words, little-endian) within
+/// [`NEAR`] of any of `ranges`: (byte offset, value).
+fn near_fault(bytes: &[u8], ranges: &[(i32, u64, u64)]) -> Vec<(usize, u64)> {
+    bytes
+        .chunks_exact(8)
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let v = u64::from_le_bytes(w.try_into().ok()?);
+            ranges
+                .iter()
+                .any(|&(_, lo, hi)| {
+                    v != 0 && v >= lo.saturating_sub(NEAR) && v < hi.saturating_add(NEAR)
+                })
+                .then_some((i * 8, v))
+        })
+        .collect()
+}
+
+/// A root view's first bytes (title memory) and any word near a fault range.
+fn view_bytes_text(address: u64, ranges: &[(i32, u64, u64)]) -> String {
+    let Some(b) = crate::backend::vk() else {
+        return String::new();
+    };
+    let mut bytes = vec![0u8; VIEW_LOOK];
+    if !b.engine.read_bytes(address, &mut bytes) {
+        return format!("\n      (its {VIEW_LOOK} bytes at title {address:#x} are unreadable)");
+    }
+    let head: Vec<String> = bytes
+        .chunks_exact(8)
+        .take(8)
+        .map(|w| {
+            format!(
+                "{:#018x}",
+                u64::from_le_bytes(w.try_into().unwrap_or([0; 8]))
+            )
+        })
+        .collect();
+    let near = near_fault(&bytes, ranges);
+    let near_text = if near.is_empty() {
+        format!("none in its first {VIEW_LOOK} bytes")
+    } else {
+        near.iter()
+            .take(16)
+            .map(|(o, v)| format!("+{o:#x}: {v:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "\n      first 64 bytes: {}\n      words near a fault address: {near_text}",
+        head.join(" ")
+    )
+}
+
+/// The fault note's calls the breadcrumbs name: each one's roots (with its
+/// root views' first bytes), its tables with raw slot bytes, and the title
+/// records against the mirror now.
+fn crumb_calls_note() -> String {
+    use std::fmt::Write;
+    let Some(found) = victory_vk::sync::fault_found() else {
+        return String::new();
+    };
+    let mut out = String::from(
+        "victory-vk: the calls the breadcrumbs name (r1t; roots, tables with raw slot bytes, title records now):\n",
+    );
+    let mut said = std::collections::HashSet::new();
+    for &(queue, stage, marker) in &found.markers {
+        let (list, seg, call) = victory_vk::sync::crumb_parts(marker);
+        let Some(ctx) = victory_vk::sync::crumb_call(marker) else {
+            let _ = writeln!(
+                out,
+                "  {queue} {stage:?} list {list} segment {seg} call {call}: no call context"
+            );
+            continue;
+        };
+        if !said.insert(ctx) {
+            let _ = writeln!(
+                out,
+                "  {queue} {stage:?} list {list} segment {seg} call {call}: as above"
+            );
+            continue;
+        }
+        let kept = {
+            let q = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+            q.iter()
+                .rev()
+                .find(|e| e.0 == ctx)
+                .map(|(_, c)| (c.what, c.hashes.clone(), c.roots.clone(), c.heaps, c.frame))
+        };
+        let Some((what, hashes, roots, heaps, frame)) = kept else {
+            let _ = writeln!(
+                out,
+                "  {queue} {stage:?} list {list} segment {seg} call {call}: its context is gone"
+            );
+            continue;
+        };
+        let _ = write!(
+            out,
+            "  {queue} {stage:?} list {list} segment {seg} call {call}: {what} {hashes:?} (frame {frame}):{}",
+            roots_text(&roots)
+        );
+        for (r, root) in roots.iter().enumerate() {
+            if let Root::View(address) = *root
+                && address != 0
+            {
+                let _ = write!(
+                    out,
+                    "\n    root {r} view's memory:{}",
+                    view_bytes_text(address, &found.ranges)
+                );
+            }
+        }
+        out.push_str(&tables_text(&roots, &heaps, false, true));
+        let _ = writeln!(
+            out,
+            "\n    title records now:{}",
+            tables_state(&view_tables(&roots, &heaps))
+        );
+    }
+    out
 }
 
 /// r1p: the root array's views and constants in words: a root view's title
@@ -2575,21 +2797,71 @@ mod tests {
         assert!(watched_in(&w, &["089d6271be6650ef", "d126bcae5d5d8d26"]));
         assert!(!watched_in(&w, &["089d6271be6650ef"]));
         assert!(!watched_in(&[], &["d126bcae5d5d8d26"]));
+        let call = |key: &str, i: usize| Watched {
+            key: key.into(),
+            text: format!("{key} {i}"),
+            tables: vec![],
+            t1: None,
+            frame: 0,
+        };
         let mut q = std::collections::VecDeque::new();
         for i in 0..(WATCHED_KEPT + 3) {
-            push_watched(
-                &mut q,
-                Watched {
-                    text: format!("call {i}"),
-                    tables: vec![],
-                    t1: None,
-                    frame: 0,
-                },
-            );
+            push_watched(&mut q, call("d126", i));
         }
         assert_eq!(q.len(), WATCHED_KEPT);
-        assert_eq!(q.front().map(|w| w.text.as_str()), Some("call 3"));
+        assert_eq!(q.front().map(|w| w.text.as_str()), Some("d126 3"));
         assert_eq!(tables_state(&[]), "");
+        assert_eq!(
+            watch_key(&w, &["089d6271be6650ef", "D126BCAE5D5D8D26"]).as_deref(),
+            Some("d126bcae5d5d8d26")
+        );
+    }
+
+    #[test]
+    fn vk_cpu_words_near_a_fault_address_are_named_with_their_offsets() {
+        // r1t (main 12-03): a root view's memory is searched for a pointer that lands near a
+        // fault range (16 MiB either side); zero never matches.
+        let ranges = [
+            (1, 0x8198_0000u64, 0x8198_1000u64),
+            (0, 0xd713_b000, 0xd713_c000),
+        ];
+        let words: [u64; 6] = [
+            0,
+            0x8198_0040,
+            0x1234,
+            0x8098_0000,
+            0xd800_0000,
+            0x7198_0000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(
+            near_fault(&bytes, &ranges),
+            [(8, 0x8198_0040), (24, 0x8098_0000), (32, 0xd800_0000)]
+        );
+        assert!(near_fault(&[0; 64], &ranges).is_empty());
+    }
+
+    #[test]
+    fn vk_cpu_a_frequent_watched_draw_does_not_push_out_a_rare_dispatch() {
+        // r1t (runs 1139/1140): with one ring of 6 for every watched shader, the frequent
+        // d126 draws after 89d08e5's one dispatch would push it out before the loss is seen.
+        // Each listed hash keeps its own last WATCHED_KEPT calls.
+        let call = |key: &str, i: usize| Watched {
+            key: key.into(),
+            text: format!("{key} {i}"),
+            tables: vec![],
+            t1: None,
+            frame: 0,
+        };
+        let mut q = std::collections::VecDeque::new();
+        push_watched(&mut q, call("89d08e561897d4e5", 0));
+        for i in 0..50 {
+            push_watched(&mut q, call("d126bcae5d5d8d26", i));
+        }
+        let texts: Vec<&str> = q.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts.len(), WATCHED_KEPT + 1);
+        assert_eq!(texts[0], "89d08e561897d4e5 0");
+        assert_eq!(texts[WATCHED_KEPT], "d126bcae5d5d8d26 49");
     }
 
     #[test]

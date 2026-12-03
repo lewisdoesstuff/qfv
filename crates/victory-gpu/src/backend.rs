@@ -98,8 +98,9 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
         crate::gate::card("backend::vk()");
         let cfg = victory_vk::backend::Config {
             vvl: std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"),
-            // The title's own heap size: one host slot per title slot.
-            heap_slots: victory_vk::desc::TITLE_SLOTS,
+            // The title's own heap size (one host slot per title slot) and
+            // the null slot past it that view indices clamp to (r1u).
+            heap_slots: victory_vk::desc::HOST_VIEW_SLOTS,
             sampler_slots: 4096,
             compile_threads: 4,
             // Beside the D3D12 pipeline library, never in %TEMP%.
