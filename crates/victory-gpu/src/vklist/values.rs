@@ -218,12 +218,84 @@ pub(crate) fn counts() -> Counts {
     }
 }
 
+/// r1m (run 1127: the title sat at the logo for minutes): the last value the
+/// card was told to write at each title address (the latest recording's), with
+/// the frame it was recorded in. At most [`RECENT_KEPT`] addresses.
+type Recent = std::collections::HashMap<u64, (u64, bool, u64)>;
+static RECENT: std::sync::Mutex<Option<Recent>> = std::sync::Mutex::new(None);
+const RECENT_KEPT: usize = 256;
+
+fn note_recent(address: u64, value: u64, wide: bool) {
+    let frame = crate::frame::current();
+    let mut g = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() < RECENT_KEPT || m.contains_key(&address) {
+        m.insert(address, (value, wide, frame));
+    }
+}
+
+/// What the CPU sees where the card wrote values recorded at least 3 frames
+/// ago: a title that polls such a word and never sees the card's value waits
+/// forever (vk-mem 12-03: a class B write that reaches only the backing page).
+/// Each address is read only if it has a home (`Engine::home_class`), as the
+/// title reads it.
+fn say_value_landings(b: &Backend) {
+    let now = crate::frame::current();
+    let snapshot: Vec<(u64, (u64, bool, u64))> = RECENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.iter().map(|(&a, &v)| (a, v)).collect())
+        .unwrap_or_default();
+    let (mut same, mut differ, mut homeless) = (0u32, 0u32, 0u32);
+    let mut said = Vec::new();
+    for (address, (value, wide, frame)) in snapshot {
+        if frame + 3 > now {
+            continue;
+        }
+        let Some(class) = b.engine.home_class(address) else {
+            homeless += 1;
+            continue;
+        };
+        // SAFETY: title memory with a home, aligned (the write was checked),
+        // read as the title reads it (a class B page the card claimed faults
+        // into a copy-back here, as for the title).
+        let seen = unsafe {
+            if wide {
+                std::ptr::read_volatile(address as usize as *const u64)
+            } else {
+                u64::from(std::ptr::read_volatile(address as usize as *const u32))
+            }
+        };
+        if seen == value {
+            same += 1;
+        } else {
+            differ += 1;
+            if said.len() < 8 {
+                said.push(format!(
+                    "{address:#x} ({class:?}): card {value:#x} (frame {frame}), CPU sees {seen:#x}"
+                ));
+            }
+        }
+    }
+    tracing::info!(
+        same,
+        differ,
+        homeless,
+        examples = ?said,
+        "vk: card value writes as the CPU sees them (r1m; a later CPU or card write may explain a difference)"
+    );
+}
+
 /// The counters as a line, once per 600 frames (at an Execute, after P5's).
 pub(crate) fn log_now() {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     let bucket = crate::frame::current() / 600;
     if bucket == 0 || LOGGED.fetch_max(bucket, Relaxed) >= bucket {
         return;
+    }
+    if let Some(b) = crate::backend::vk() {
+        say_value_landings(b);
     }
     let n = counts();
     tracing::info!(
@@ -582,6 +654,7 @@ impl Side {
             wide,
         });
         count(C::Writes, 1);
+        note_recent(address, value, wide);
     }
 
     /// The card's timestamp, in ticks, into the 8 bytes at `address`.
