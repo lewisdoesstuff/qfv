@@ -659,7 +659,13 @@ impl MemRelease {
         // The claim follows the binds `before` took (its `claims`), not the
         // page table as it is now.
         let _ = lists;
-        self.engine.end_submission_runs(&p.claims, claim_at);
+        // `VICTORY_VK_NO_CLAIMS=1` (diagnostic, main 12-03, run 1180): no
+        // GPU write is claimed, so nothing is ever copied back over the
+        // title's CPU bytes (the card's writes to class B stay on the card).
+        static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*NO.get_or_init(|| std::env::var("VICTORY_VK_NO_CLAIMS").is_ok_and(|v| v == "1")) {
+            self.engine.end_submission_runs(&p.claims, claim_at);
+        }
         let mut tickets = p.tickets;
         tickets.extend_from_slice(&p.uploads);
         if !tickets.is_empty() {
