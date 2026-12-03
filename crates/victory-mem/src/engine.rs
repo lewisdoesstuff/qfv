@@ -940,17 +940,14 @@ impl Engine {
         }
     }
 
-    /// Whether title address `at` lies in a class B home (a `Section`: pool
-    /// pages shown through views), the only memory whose bytes are read
-    /// through the page table and [`PageBytes`]. Class A and C memory is read
-    /// at its own address. Not the page table's window: since WP-M15 that
-    /// covers class A and C as well (run 1123: class A textures at ~7 GB were
-    /// taken for class B and never uploaded).
-    pub fn in_class_b(&self, at: u64) -> bool {
-        self.with_ranges(|t| {
-            t.lookup(at)
-                .is_some_and(|(_, h)| h.class == crate::Class::Section)
-        })
+    /// The class of the home title address `at` lies in, or `None` (no
+    /// home). Only a `Section` (class B: pool pages shown through views) is
+    /// read through the page table and [`PageBytes`]; class A and C memory is
+    /// read at its own address. Not the page table's window: since WP-M15
+    /// that covers class A and C as well (run 1123: class A textures at ~7 GB
+    /// were taken for class B and never uploaded).
+    pub fn home_class(&self, at: u64) -> Option<crate::Class> {
+        self.with_ranges(|t| t.lookup(at).map(|(_, h)| h.class))
     }
 
     /// `page` can't be served any more: opens it for good, in the guard
@@ -1485,11 +1482,24 @@ mod tests {
         for at in [a, b, c, b_end] {
             assert!(e.pages.window().contains(at), "{at:#x} is in the window");
         }
-        assert!(!e.in_class_b(a), "class A in the window");
-        assert!(e.in_class_b(b) && e.in_class_b(b_end - 1), "class B");
-        assert!(!e.in_class_b(b_end), "past the class B home");
-        assert!(!e.in_class_b(c), "class C in the window");
-        assert!(!e.in_class_b(0x2_0000_0000), "no home");
+        assert_eq!(
+            e.home_class(a),
+            Some(Class::InPlace),
+            "class A in the window"
+        );
+        assert_eq!(e.home_class(b), Some(Class::Section), "class B");
+        assert_eq!(
+            e.home_class(b_end - 1),
+            Some(Class::Section),
+            "class B's end"
+        );
+        assert_eq!(e.home_class(b_end), None, "past the class B home");
+        assert_eq!(
+            e.home_class(c),
+            Some(Class::CardArena),
+            "class C in the window"
+        );
+        assert_eq!(e.home_class(0x2_0000_0000), None, "no home");
     }
 
     use crate::guard::{GuardOp, Protect};
