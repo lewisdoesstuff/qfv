@@ -142,6 +142,67 @@ pub struct Prepared {
     /// take_binds_resolving`): what the card writes through. `after` claims
     /// these, not a later resolution of the addresses (WP-M13).
     claims: Vec<PhysRange>,
+    /// `VICTORY_VK_CLAIM_AUDIT=1`: see [`ClaimAudit`].
+    audit: Option<ClaimAudit>,
+}
+
+/// Claim audit (main 12-03, run 1205: copy-backs put zeros, -1 and float
+/// data over the title's pointers on pages the card claims). For a few
+/// CPU-owned pages this release's lists will claim: the title's bytes as
+/// `before` pushed them, and the card's bytes of the same page read after
+/// the pushes and before the lists. They should match; a page that differs
+/// means the card's copy of a CPU-owned page is stale, so a later copy-back
+/// carries old card bytes over the title's.
+struct ClaimAudit {
+    buf: crate::device::Buf,
+    /// (page, its pool offset) per `PAGE` slot of `buf` and `cpu`.
+    pages: Vec<(PhysPage, u64)>,
+    cpu: Vec<u8>,
+}
+
+/// Pages audited per release, and whether the audit is on.
+fn claim_audit_pages() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if std::env::var("VICTORY_VK_CLAIM_AUDIT").is_ok_and(|v| v == "1") { 8 } else { 0 }
+    })
+}
+
+/// The audit's all-time counts: pages compared, pages that differed, 64 B
+/// blocks that differed.
+pub static CLAIM_AUDIT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+fn claim_audit_compare(a: &ClaimAudit) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    for (i, &(page, _)) in a.pages.iter().enumerate() {
+        let at = i * PAGE as usize;
+        // SAFETY: `buf` is host-visible, coherent and mapped for `pages.len()
+        // * PAGE` bytes; the epoch passed, so the card finished writing it.
+        let card = unsafe { std::slice::from_raw_parts(a.buf.mapped.add(at), PAGE as usize) };
+        let cpu = &a.cpu[at..at + PAGE as usize];
+        CLAIM_AUDIT[0].fetch_add(1, Ordering::Relaxed);
+        let diff: Vec<usize> = (0..PAGE as usize / 64)
+            .filter(|b| card[b * 64..b * 64 + 64] != cpu[b * 64..b * 64 + 64])
+            .collect();
+        if diff.is_empty() {
+            continue;
+        }
+        CLAIM_AUDIT[1].fetch_add(1, Ordering::Relaxed);
+        CLAIM_AUDIT[2].fetch_add(diff.len() as u64, Ordering::Relaxed);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 48 {
+            let b = diff[0] * 64;
+            let w = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap());
+            let o = (0..8).map(|k| b + k * 8).find(|&o| w(card, o) != w(cpu, o)).unwrap_or(b);
+            tracing::warn!(
+                "vk: claim audit: the card's copy differs page={page:?} blocks={} first={:#x} cpu={:#018x} card={:#018x} card_all_zero={}",
+                diff.len(),
+                o,
+                w(cpu, o),
+                w(card, o),
+                card.iter().all(|&x| x == 0)
+            );
+        }
+    }
 }
 
 /// One buffer-to-buffer copy into the pool.
@@ -224,6 +285,9 @@ fn reclaim_cold(
             cb_kept_runs = super::copyback::KEPT_RUNS.load(Ordering::Relaxed),
             cb_verify_changed = super::copyback::VERIFY_WORDS[0].load(Ordering::Relaxed),
             cb_verify_ptr_lost = super::copyback::VERIFY_WORDS[1].load(Ordering::Relaxed),
+            claim_audit_pages = CLAIM_AUDIT[0].load(Ordering::Relaxed),
+            claim_audit_stale = CLAIM_AUDIT[1].load(Ordering::Relaxed),
+            claim_audit_blocks = CLAIM_AUDIT[2].load(Ordering::Relaxed),
             misaligned_ssbo_ro = crate::desc::heap::MISALIGNED_SSBO[0].load(Ordering::Relaxed),
             misaligned_ssbo_rw = crate::desc::heap::MISALIGNED_SSBO[1].load(Ordering::Relaxed),
             same_value_drops = g.same_value_drops,
@@ -692,6 +756,50 @@ impl MemRelease {
         };
         self.totals.add(&counters);
 
+        // The claim audit: CPU-owned, backed pages the lists will claim.
+        let audit = (claim_audit_pages() > 0 && !claims.is_empty())
+            .then(|| {
+                let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
+                ps.dedup();
+                ps.retain(|p| matches!(engine.owners.owner(*p), victory_mem::Owner::Cpu));
+                let pool = lock_pool(&self.sparse);
+                let pages: Vec<(PhysPage, u64)> = ps
+                    .into_iter()
+                    .filter_map(|p| engine.pages.backing(p).and_then(|b| pool.target(b)).map(|o| (p, o)))
+                    .take(claim_audit_pages())
+                    .collect();
+                drop(pool);
+                if pages.is_empty() {
+                    return None;
+                }
+                let buf = dev
+                    .buffer(
+                        pages.len() as u64 * PAGE,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .ok()?;
+                let list: Vec<PhysPage> = pages.iter().map(|p| p.0).collect();
+                let mut cpu = vec![0u8; pages.len() * PAGE as usize];
+                let mut ok = true;
+                engine.with_page_bytes(&list, &mut |ptrs| {
+                    for (i, p) in ptrs.iter().enumerate() {
+                        match p {
+                            // SAFETY: `PAGE` readable bytes for this call.
+                            Some(p) => cpu[i * PAGE as usize..(i + 1) * PAGE as usize]
+                                .copy_from_slice(unsafe { std::slice::from_raw_parts(p.as_ptr(), PAGE as usize) }),
+                            None => ok = false,
+                        }
+                    }
+                });
+                if !ok {
+                    dev.free(&buf);
+                    return None;
+                }
+                Some(ClaimAudit { buf, pages, cpu })
+            })
+            .flatten();
+
         Ok(Prepared {
             binds_at,
             dirty_textures: plan.dirty_textures,
@@ -710,6 +818,7 @@ impl MemRelease {
                 .map(|(_, b)| b)
                 .collect(),
             claims,
+            audit,
         })
     }
 
@@ -717,6 +826,41 @@ impl MemRelease {
     /// buffer, before anything else), then one dependency that makes them
     /// visible to every later command.
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
+        self.record_copies(dev, cb, p);
+        // The claim audit's read of the card's bytes: after the pushes, before
+        // the lists (they come after this command buffer).
+        if let Some(a) = &p.audit {
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            let regions: Vec<vk::BufferCopy> = a
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, o))| vk::BufferCopy {
+                    src_offset: o,
+                    dst_offset: i as u64 * PAGE,
+                    size: PAGE,
+                })
+                .collect();
+            let host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            // SAFETY: recording; the pool and `a.buf` outlive the release
+            // (`after` frees `a.buf` at its epoch).
+            unsafe {
+                dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+                dev.cmd_copy_buffer(cb, p.pool, a.buf.buffer, &regions);
+                dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&host));
+            }
+        }
+    }
+
+    fn record_copies(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
         if p.copies.is_empty() && p.zeros.is_empty() {
             return;
         }
@@ -791,6 +935,20 @@ impl MemRelease {
         static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*NO.get_or_init(|| std::env::var("VICTORY_VK_NO_CLAIMS").is_ok_and(|v| v == "1")) {
             self.engine.end_submission_runs(&p.claims, claim_at);
+        }
+        if let Some(a) = p.audit {
+            let device = p.device.clone();
+            retire.after(
+                commit_at,
+                Box::new(move || {
+                    claim_audit_compare(&a);
+                    // SAFETY: the epoch passed; nothing else holds the buffer.
+                    unsafe {
+                        device.destroy_buffer(a.buf.buffer, None);
+                        device.free_memory(a.buf.memory, None);
+                    }
+                }),
+            );
         }
         let mut tickets = p.tickets;
         tickets.extend_from_slice(&p.uploads);
