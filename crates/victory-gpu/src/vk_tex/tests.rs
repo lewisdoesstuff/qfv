@@ -75,6 +75,22 @@ fn e(n: u64) -> GpuEpoch {
     GpuEpoch([n, n + 1, n + 2])
 }
 
+#[test]
+fn vk_cpu_alias_watch_parses_ids_and_picks_its_frames() {
+    use super::alias_watch::{due, overlaps, parse_ids};
+    assert_eq!(parse_ids(Some("1703, 12,x,,7")), vec![1703, 12, 7]);
+    assert!(parse_ids(None).is_empty());
+    assert!(parse_ids(Some("")).is_empty());
+    assert!(due(5, 300, true));
+    assert!(due(600, 300, false));
+    assert!(!due(601, 300, false));
+    assert!(!due(0, 300, false));
+    assert!(!due(600, 0, false));
+    assert!(overlaps((0x100, 0x200), (0x1ff, 0x300)));
+    assert!(!overlaps((0x100, 0x200), (0x200, 0x300)));
+    assert!(overlaps((0x100, 0x400), (0x200, 0x300)));
+}
+
 // WP-20b: residency grow/shrink through the card seam (`tests/residency.rs`;
 // a child of this module: it uses the fake card's private state).
 mod residency;
