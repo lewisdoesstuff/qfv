@@ -2852,11 +2852,27 @@ impl Args<'_> {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, at),
             RootViewKind::Srv => rec.set_root_view_range(self.bind, stage, index, at, room),
             RootViewKind::Uav => {
-                rec.note_gpu_write(named);
+                // Diagnostic (main 12-03, Neon review): a root UAV has no
+                // size, so the claim ran to its home's end (GiBs of the
+                // title's CPU data claimed as GPU writes, then copied back
+                // stale). `VICTORY_VK_ROOT_UAV_MB=n` caps the claim.
+                rec.note_gpu_write(Range::new(address, r.room.min(root_uav_cap())));
                 rec.set_root_view_range(self.bind, stage, index, at, room);
             }
         }
     }
+}
+
+/// `VICTORY_VK_ROOT_UAV_MB`: the most of a root UAV claimed as written
+/// (unlimited when unset).
+fn root_uav_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_ROOT_UAV_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb << 20)
+    })
 }
 
 // ---- pipelines --------------------------------------------------------
