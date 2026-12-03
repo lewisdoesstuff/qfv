@@ -145,6 +145,9 @@ pub(crate) fn log_line(reason: &str) {
         cb_kept_runs = victory_vk::mem::copyback::KEPT_RUNS.load(Relaxed),
         cb_verify_changed = victory_vk::mem::copyback::VERIFY_WORDS[0].load(Relaxed),
         cb_verify_ptr_lost = victory_vk::mem::copyback::VERIFY_WORDS[1].load(Relaxed),
+        claim_audit_pages = victory_vk::mem::release::CLAIM_AUDIT[0].load(Relaxed),
+        claim_audit_stale = victory_vk::mem::release::CLAIM_AUDIT[1].load(Relaxed),
+        claim_audit_blocks = victory_vk::mem::release::CLAIM_AUDIT[2].load(Relaxed),
         "vk memory path: counters and the engine's copy-backs"
     );
 }

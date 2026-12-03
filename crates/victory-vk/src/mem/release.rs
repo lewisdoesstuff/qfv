@@ -164,7 +164,12 @@ struct ClaimAudit {
 fn claim_audit_pages() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        if std::env::var("VICTORY_VK_CLAIM_AUDIT").is_ok_and(|v| v == "1") { 8 } else { 0 }
+        // The value is the pages per release (`1` means 8).
+        match std::env::var("VICTORY_VK_CLAIM_AUDIT").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(1) => 8,
+            Some(n) => n,
+            None => 0,
+        }
     })
 }
 
@@ -174,6 +179,10 @@ pub static CLAIM_AUDIT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), 
 
 fn claim_audit_compare(a: &ClaimAudit) {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    if RAN.fetch_add(1, Ordering::Relaxed) < 40 {
+        tracing::info!("vk: claim audit ran pages={}", a.pages.len());
+    }
     for (i, &(page, _)) in a.pages.iter().enumerate() {
         let at = i * PAGE as usize;
         // SAFETY: `buf` is host-visible, coherent and mapped for `pages.len()
