@@ -2085,6 +2085,28 @@ mod tests {
     // D3D12_SAMPLER_DESC: 0x55 is the anisotropic filter, bit 7 a comparison
     // sampler.
     #[test]
+    fn vk_cpu_records_that_name_no_view_say_why() {
+        // r1s (run 1137): a title record the mirror leaves unwritten is named by why.
+        let tag = crate::descriptor::VIEW_TAG;
+        assert_eq!(no_view_why([0; 3]), Some("zero"));
+        assert_eq!(no_view_why([0x1234_5678, 1, 2]), Some("not ours"));
+        // An entry far past any made, generation 7: gone.
+        assert_eq!(no_view_why([tag, 0x0FFF_FFFF, 7]), Some("gone entry"));
+        // A placed view (kind 2) with a shape index no view registered.
+        assert_eq!(
+            no_view_why([tag, 0, (2 << 30) | 0x3FFF_FF00]),
+            Some("unknown shape")
+        );
+        assert_eq!(no_view_why([tag, 0, 3 << 30]), Some("other kind"));
+        // A constant (kind 1) always names a view.
+        assert_eq!(no_view_why([tag, 0x1000, (1 << 30) | 0x100]), None);
+        let mut r = [0u8; 32];
+        r[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(unwritten_why(5, &r), "not ours");
+        assert_eq!(unwritten_why(5, &r[..8]), "short");
+    }
+
+    #[test]
     fn vk_cpu_d3d_sampler_words_decode() {
         let mut w = [0u32; 13];
         w[0] = 0x55;
@@ -3320,6 +3342,10 @@ mod tests {
             untracked_heaps: n.untracked_heaps - before.untracked_heaps,
             refused: n.refused - before.refused,
             unsupported: n.unsupported - before.unsupported,
+            gone_entries: n.gone_entries - before.gone_entries,
+            unknown_shapes: n.unknown_shapes - before.unknown_shapes,
+            other_kinds: n.other_kinds - before.other_kinds,
+            not_ours: n.not_ours - before.not_ours,
         }
     }
 
