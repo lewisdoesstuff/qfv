@@ -2884,6 +2884,22 @@ impl Args<'_> {
         };
         let named = Range::new(address, left);
         rec.note_named(named);
+        // Main 12-03 (Neon review item 2): root SRV/UAVs below
+        // minStorageBufferOffsetAlignment (16) when the shader adds no bias.
+        if at % 16 != 0 && !matches!(kind, RootViewKind::Cbv) {
+            static N: [std::sync::atomic::AtomicU64; 2] =
+                [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+            let uav = matches!(kind, RootViewKind::Uav);
+            let n = N[usize::from(uav)].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    uav,
+                    count = n,
+                    address = format_args!("{address:#x}"),
+                    "vk: a root view below 16-byte alignment, no bias in the shader"
+                );
+            }
+        }
         match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, at),
             RootViewKind::Srv => rec.set_root_view_range(self.bind, stage, index, at, room),
