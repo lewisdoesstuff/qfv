@@ -1053,6 +1053,10 @@ pub(crate) struct VkTexture {
     /// last audit pass (`Textures::audit` sets it; the hook counts the marks
     /// and uploads that land on such textures).
     superseded: AtomicBool,
+    /// Main 12-03 (`VICTORY_VK_TEX_SHRINK_SUPERSEDED`): shrunk to its
+    /// coarsest level as a superseded texture no slot names; no grow until a
+    /// slot names it again ([`on_named`]).
+    held_small: AtomicBool,
     /// WP-M28: sampled only at creation (no render, depth or storage usage;
     /// `tex::residency_eligible`).
     sampled_only: bool,
@@ -1417,6 +1421,10 @@ pub struct Counters {
     pub named_stale: u64,
     pub stale_bytes_skipped: u64,
     pub stale_now: u64,
+    /// Main 12-03: superseded textures shrunk to their coarsest level, and
+    /// those a slot named again after.
+    pub super_shrinks: u64,
+    pub super_named: u64,
     /// The engine's counters: textures guarded now and all-time, pages
     /// guarded, faults, collateral faults, marks the faults made, units
     /// opened, re-arms.
@@ -1440,6 +1448,8 @@ struct Counts {
     named_stale: AtomicU64,
     stale_bytes_skipped: AtomicU64,
     stale_now: AtomicU64,
+    super_shrinks: AtomicU64,
+    super_named: AtomicU64,
     presence_recomputed: AtomicU64,
     presence_grows_queued: AtomicU64,
     presence_shrinks_started: AtomicU64,
@@ -1624,6 +1634,9 @@ struct Resid {
     presence_grow: Vec<TextureId>,
     /// Presence shrinks waiting out the hysteresis, by texture.
     shrink_wait: HashMap<TextureId, presence::ShrinkWait>,
+    /// Superseded textures no slot names, to shrink to their coarsest level
+    /// (the audit fills it; the step drains it).
+    super_shrink: Vec<TextureId>,
     /// Bytes pressure shrinks freed, finished within the last second: they
     /// have not shown in the budget reading yet.
     freed_recent: Vec<(u64, u64)>,
@@ -1848,6 +1861,7 @@ impl Textures {
             class,
             uploaded: Mutex::new(BTreeSet::new()),
             superseded: AtomicBool::new(false),
+            held_small: AtomicBool::new(false),
             sampled_only: tex::residency_eligible(td.usage),
             copy_src: AtomicBool::new(false),
             stale: Mutex::new(false),
@@ -1917,7 +1931,30 @@ impl Textures {
         }
         if let Some(card) = card {
             read_old(card, &live, &mut items);
-            report.sup = audit::tally(&items, card.policy().clock());
+            let now = card.policy().clock();
+            report.sup = audit::tally(&items, now);
+            if super_shrink_on() {
+                let min_age = super_shrink_frames();
+                let ids: Vec<TextureId> = live
+                    .iter()
+                    .zip(&items)
+                    .filter(|(a, it)| {
+                        it.superseded
+                            && it.eligible
+                            && it.slots == Some(0)
+                            && !a.held_small.load(Relaxed)
+                            && it.last_use.is_none_or(|l| {
+                                let age = now.wrapping_sub(l);
+                                age >= min_age && age <= i32::MAX as u32
+                            })
+                    })
+                    .map(|(a, _)| a.texture_id())
+                    .collect();
+                if !ids.is_empty() {
+                    let mut r = lock(&self.resid);
+                    r.super_shrink = ids;
+                }
+            }
         }
         drop(live);
         (report, pending_textures, pending_subs)
@@ -2728,6 +2765,53 @@ impl Textures {
             self.presence_shrinks(card, &may, &mut done, &mut rep);
         }
 
+        // 3b. Superseded textures no slot names (main 12-03): to their
+        // coarsest level, so the title's live textures have room.
+        if may(done) {
+            let list = std::mem::take(&mut lock(&self.resid).super_shrink);
+            let mut keep = Vec::new();
+            let mut it = list.into_iter();
+            for id in it.by_ref() {
+                if !may(done) {
+                    keep.push(id);
+                    break;
+                }
+                let Some(vk) = self.by_id(id) else { continue };
+                if vk.last().is_some() || !vk.superseded.load(Relaxed) || self.has_pending(id) {
+                    continue;
+                }
+                let to = vk.texture().desc.mips.saturating_sub(1);
+                if vk.first_level() >= to {
+                    vk.held_small.store(true, Relaxed);
+                    continue;
+                }
+                vk.held_small.store(true, Relaxed);
+                match self.start_swap(card, id, to, 0) {
+                    Started::Yes => {
+                        rep.shrinks += 1;
+                        done += 1;
+                        self.counts.super_shrinks.fetch_add(1, Relaxed);
+                    }
+                    Started::Failed => {
+                        vk.held_small.store(false, Relaxed);
+                        rep.failed += 1;
+                        done += 1;
+                    }
+                    Started::Waits => {
+                        keep.push(id);
+                    }
+                    Started::Refused | Started::Skipped => vk.held_small.store(false, Relaxed),
+                }
+            }
+            keep.extend(it);
+            if !keep.is_empty() {
+                let mut r = lock(&self.resid);
+                if r.super_shrink.is_empty() {
+                    r.super_shrink = keep;
+                }
+            }
+        }
+
         // 3. Shrink under pressure.
         if may(done) {
             if pressure == 0 {
@@ -2792,6 +2876,10 @@ impl Textures {
         };
         let from = vk.first_level();
         if vk.last().is_some() || to == from {
+            return Started::Skipped;
+        }
+        // Held small (superseded, no slot): no grow until a slot names it.
+        if to < from && vk.held_small.load(Relaxed) {
             return Started::Skipped;
         }
         let cur = vk.texture();
@@ -3016,6 +3104,8 @@ impl Textures {
             named_stale: c.named_stale.load(Relaxed),
             stale_bytes_skipped: c.stale_bytes_skipped.load(Relaxed),
             stale_now: c.stale_now.load(Relaxed),
+            super_shrinks: c.super_shrinks.load(Relaxed),
+            super_named: c.super_named.load(Relaxed),
             src: self
                 .card
                 .get()
@@ -3133,6 +3223,28 @@ fn log_audit(t: &Textures, reason: &str) {
             card,
             audit_ms
         )
+    );
+    // Main 12-03: the residency step's own books (nothing logged them).
+    tracing::info!(
+        reason,
+        budget_mb = c.budget_bytes >> 20,
+        usage_mb = c.usage_bytes >> 20,
+        pressure_mb = c.pressure_bytes >> 20,
+        steps_under_pressure = c.steps_under_pressure,
+        pressure_zero_steps = c.pressure_zero_steps,
+        swaps_grown = c.swaps_grown,
+        swaps_shrunk = c.swaps_shrunk,
+        swaps_finished = c.swaps_finished,
+        swaps_failed = c.swaps_failed,
+        swap_waits_prelude = c.swap_waits_prelude,
+        swap_refused_usage = c.swap_refused_usage,
+        grows_deferred_headroom = c.grows_deferred_headroom,
+        presence_grows_queued = c.presence_grows_queued,
+        presence_shrinks_started = c.presence_shrinks_started,
+        presence_backlog_max = c.presence_backlog_max,
+        super_shrinks = c.super_shrinks,
+        super_named = c.super_named,
+        "vk texture residency books"
     );
 }
 
@@ -3259,10 +3371,38 @@ pub(crate) fn stale_on() -> bool {
 /// A stale texture is made live again. Off: returns at once.
 pub(crate) fn on_named(key: TexKey, texture_id: u64) {
     let t = global();
+    if super_shrink_on()
+        && let Some(v) = u32::try_from(texture_id).ok().and_then(|i| t.by_id(TextureId(i)))
+        && v.key == key
+        && v.held_small.swap(false, Relaxed)
+    {
+        // Named again: it may grow back (presence decides, next step).
+        t.counts.super_named.fetch_add(1, Relaxed);
+        lock(&t.resid).recompute.insert(v.texture_id());
+    }
     if !t.stale_on.load(Relaxed) {
         return;
     }
     t.on_named_with(key, texture_id);
+}
+
+/// `VICTORY_VK_TEX_SHRINK_SUPERSEDED=1` (main 12-03): superseded, sampled-only
+/// textures no heap slot names are shrunk to their coarsest level.
+pub(crate) fn super_shrink_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_SHRINK_SUPERSEDED").is_ok_and(|v| v == "1"))
+}
+
+/// Frames since a superseded texture was last named before it is shrunk
+/// (`VICTORY_VK_TEX_SHRINK_FRAMES`, default 60).
+fn super_shrink_frames() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_SHRINK_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(60)
+    })
 }
 
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
