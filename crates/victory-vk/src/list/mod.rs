@@ -2282,6 +2282,54 @@ impl Recorder {
         }
     }
 
+    /// Fills every level and layer of a 32-bit integer storage image (resting
+    /// in GENERAL) with `value`, between full barriers: shader writes before
+    /// it land first, shader reads after it see it (main 12-03: the ambient
+    /// stand-in, `VICTORY_AMBIENT`, after the probe resolve).
+    pub fn fill_storage_u32(&mut self, image: vk::Image, value: u32) {
+        live!(self);
+        self.may_write = true;
+        self.end_pass();
+        let all = |src: vk::PipelineStageFlags2, dst: vk::PipelineStageFlags2| {
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(src)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(dst)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(vk::REMAINING_MIP_LEVELS)
+            .base_array_layer(0)
+            .layer_count(vk::REMAINING_ARRAY_LAYERS);
+        let value = vk::ClearColorValue {
+            uint32: [value, 0, 0, 0],
+        };
+        let before = [all(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::PipelineStageFlags2::CLEAR,
+        )];
+        let after = [all(
+            vk::PipelineStageFlags2::CLEAR,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+        )];
+        // SAFETY: recording outside a pass; the image is live for the list
+        // and rests in GENERAL.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&before),
+            );
+            self.dev
+                .cmd_clear_color_image(self.cb, image, vk::ImageLayout::GENERAL, &value, &[range]);
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&after),
+            );
+        }
+    }
+
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
         live!(self);
         self.may_write = true;

@@ -1508,6 +1508,12 @@ fn texture_source(view: &View) -> Option<Source> {
     })
 }
 
+/// The vk texture a texture view names, if it has been made.
+pub(crate) fn texture_of(view: &View) -> Option<std::sync::Arc<crate::vk_tex::VkTexture>> {
+    let s = texture_source(view)?;
+    crate::vk_tex::global().lookup(&s.key)
+}
+
 /// What writing a texture slot came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fill {

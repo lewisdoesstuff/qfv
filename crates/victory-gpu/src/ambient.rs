@@ -59,6 +59,23 @@ fn parse(value: Option<&str>) -> Option<Mode> {
     (level.is_finite() && level > 0.0).then_some(Mode { floor, level })
 }
 
+/// `level * tint` packed as R9G9B9E5 (the shader's `pack`), for vk's fill.
+pub(crate) fn packed(level: f32) -> u32 {
+    let c = TINT.map(|t| (t * level).clamp(0.0, 65408.0));
+    let most = c.iter().copied().fold(0.0f32, f32::max);
+    let mut e = (most.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
+    let mut scale = (24 - e) as f32;
+    if most * scale.exp2() >= 511.5 {
+        e = (e + 1).min(31);
+        scale = (24 - e) as f32;
+    }
+    let m = c.map(|x| ((x * scale.exp2() + 0.5) as u32).min(511));
+    m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
+}
+
+/// The stand-in light's colour (with the level): D3D12's constants.
+const TINT: [f32; 3] = [1.0, 0.98, 0.94];
+
 /// The mode, if on.
 pub(crate) fn mode() -> Option<Mode> {
     static MODE: OnceLock<Option<Mode>> = OnceLock::new();
@@ -275,6 +292,20 @@ pub(crate) fn apply(list: &HostList, light: This) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vk's fill value unpacks (as the title reads R9G9B9E5) to the tinted level.
+    #[test]
+    fn vk_cpu_the_packed_light_unpacks_to_the_tinted_level() {
+        for level in [0.6f32, 0.05, 3.0] {
+            let v = packed(level);
+            let e = (v >> 27) as f32 - 24.0;
+            let got = [v & 511, (v >> 9) & 511, (v >> 18) & 511].map(|m| m as f32 * e.exp2());
+            for (g, t) in got.iter().zip(TINT) {
+                let want = t * level;
+                assert!((g - want).abs() <= want * 0.01, "{level}: {got:?}");
+            }
+        }
+    }
 
     /// Off unless a level above 0 is given; `floor:` picks the floor.
     #[test]

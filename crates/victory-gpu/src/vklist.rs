@@ -1013,6 +1013,7 @@ impl Side {
         );
         rec.set_pipeline(&pipe);
         record(rec);
+        ambient_after(rec, &roots[1], shader);
         if watched_shader(&shader.hash) {
             keep_watched(
                 "dispatch",
@@ -2971,6 +2972,72 @@ impl Args<'_> {
         }
     }
 }
+
+/// After a dispatch: D3D12's stand-in indirect light (`VICTORY_AMBIENT`,
+/// `ambient.rs`) on vk (main 12-03, user: D3D12 run 1195 had it at 0.6 and
+/// vk not, so whatever the sun misses was black). After the program that
+/// resolves the probes' light, its output (an R9G9B9E5 image as R32_UINT) is
+/// filled with the constant. The `floor:` mode is not on vk (said once).
+fn ambient_after(rec: &mut Recorder, roots: &[Root], shader: &Shader) {
+    let Some(mode) = crate::ambient::mode() else {
+        return;
+    };
+    if !shader.resolves_light() {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let say = |why: &'static str| {
+        SAID.call_once(|| tracing::warn!(program = %shader.hash, why, "vk: no ambient light"));
+    };
+    if mode.floor {
+        say("the floor mode is D3D12's only");
+        return;
+    }
+    let Some(t) = shader.translated() else {
+        return;
+    };
+    let (slot, offset) = crate::ambient::LIGHT;
+    let view = t
+        .used
+        .iter()
+        .find(|u| {
+            u.kind == victory_shader::ResourceType::Uav
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })
+        .and_then(|u| match roots.get(usize::from(u.slot)) {
+            Some(Root::Table(table)) => {
+                crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            }
+            _ => None,
+        });
+    let Some(view @ crate::descriptor::View::Unordered(..)) = view else {
+        say("the resolve's tables are not as expected");
+        return;
+    };
+    let Some(tex) = crate::vkdesc::texture_of(&view) else {
+        say("its output image is not made");
+        return;
+    };
+    let image = tex.texture();
+    if image.format != vk::Format::R32_UINT {
+        say("its output is another kind of image");
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            level = mode.level,
+            program = %shader.hash,
+            "vk: ambient light (VICTORY_AMBIENT): the probes' indirect diffuse light is a constant"
+        )
+    });
+    rec.fill_storage_u32(image.image, crate::ambient::packed(mode.level));
+    AMBIENT_FILLS.fetch_add(1, Relaxed);
+}
+
+/// Ambient fills recorded (diagnostics).
+pub(crate) static AMBIENT_FILLS: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_VK_ROOT_VIEW_MB=n`: the most a root SRV or UAV names (and so
 /// backs on the card); unset, no cap.
