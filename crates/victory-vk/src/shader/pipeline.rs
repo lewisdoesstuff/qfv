@@ -1014,7 +1014,7 @@ fn run(sh: &Shared, job: Job) {
             // Main 12-03 (run 1185): title threads waited 1-3.4 s per
             // compute pipeline at the world load; the driver's part.
             if ms >= 300 {
-                tracing::warn!(ticket = j.ticket.0, ms, spirv_words = j.spirv.words.len(), "vk: a compute pipeline took long to make (driver)");
+                tracing::warn!(ticket = j.ticket, ms, spirv_words = j.spirv.words.len(), "vk: a compute pipeline took long to make (driver)");
             }
             sh.publish(j.ticket, r);
         }
