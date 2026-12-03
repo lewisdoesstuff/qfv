@@ -359,18 +359,12 @@ mod tests {
                                 // the map: a fresh hole then. The title's
                                 // addresses stay reserved by xmem, so this
                                 // race is the test's own.
-                                let mut placed = None;
-                                for _ in 0..8 {
-                                    let at = hole(len as usize);
-                                    match BarArena::place_on(d, &h, ArenaId(20 + t), at, len, 3) {
-                                        Ok(b) => {
-                                            placed = Some(b);
-                                            break;
-                                        }
-                                        Err(e) => eprintln!("hole {at:#x} taken: {e}"),
-                                    }
-                                }
-                                placed.expect("a BAR arena placed in one of 8 holes")
+                                // A hole the driver refuses stays reserved, so
+                                // the next search gives another one.
+                                place_in_some_hole(len as usize, 8, &mut |at| {
+                                    BarArena::place_on(d, &h, ArenaId(20 + t), at, len, 3)
+                                })
+                                .expect("a BAR arena placed in one of 8 holes")
                             };
                             // SAFETY: the arena is mapped at `b.at`, `len` bytes.
                             let cpu = unsafe {
@@ -399,6 +393,106 @@ mod tests {
         Arc::into_inner(writer).unwrap().destroy(d);
         Arc::into_inner(slab).unwrap().destroy(d);
         k.vvl_check().unwrap();
+    }
+
+    /// Calls `attempt` with the address of a free hole of `len` bytes, up to
+    /// `tries` times, and returns the first success. A hole `attempt` refuses is
+    /// not tried again: the old loop released every hole and asked for another,
+    /// and the OS hands back the same lowest free address each time, so a hole
+    /// the driver would not map at was retried to the end (run of 12-03, "hole
+    /// 0x21b48400000 taken" eight times). Refused holes stay reserved (the
+    /// next search cannot return them) until this returns.
+    #[cfg(windows)]
+    fn place_in_some_hole<T, E: std::fmt::Display>(
+        len: usize,
+        tries: usize,
+        attempt: &mut dyn FnMut(u64) -> Result<T, E>,
+    ) -> Option<T> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        let mut held: Vec<usize> = Vec::new();
+        let mut won = None;
+        for _ in 0..tries {
+            let at = hole(len);
+            match attempt(at) {
+                Ok(x) => {
+                    won = Some(x);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("hole {at:#x} taken: {e}");
+                    // Keep it out of the next search. (If something took the
+                    // address meanwhile the reserve fails and it is not ours.)
+                    // SAFETY: a plain reservation, released below.
+                    let p = unsafe {
+                        VirtualAlloc(at as usize as *const _, len, MEM_RESERVE, PAGE_NOACCESS)
+                    };
+                    if !p.is_null() {
+                        held.push(p as usize);
+                    }
+                }
+            }
+        }
+        for p in held {
+            // SAFETY: our own reservations from above.
+            unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        }
+        won
+    }
+
+    /// An attempt that refuses the first hole it is offered finds another one
+    /// (it does not get the same address again), and the refused hole is free
+    /// again when the search is over.
+    #[cfg(windows)]
+    #[test]
+    fn vk_cpu_bar_hole_search_moves_past_a_refused_hole() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        let len = MIN_PLACED as usize;
+        let mut offered = Vec::new();
+        let got = place_in_some_hole(len, 8, &mut |at| {
+            offered.push(at);
+            if offered.len() == 1 {
+                Err("memory did not land at the requested address")
+            } else {
+                Ok(at)
+            }
+        });
+        assert_eq!(
+            offered.len(),
+            2,
+            "one refusal, then a success: {offered:x?}"
+        );
+        assert_ne!(
+            offered[0], offered[1],
+            "the refused hole is not offered again"
+        );
+        assert_eq!(got, Some(offered[1]));
+        // A refusal every time: each try is a different hole, the number of
+        // tries is respected, and everything is released afterwards.
+        let mut seen = Vec::new();
+        let none: Option<u64> = place_in_some_hole(len, 8, &mut |at| {
+            seen.push(at);
+            Err::<u64, _>("refused")
+        });
+        assert_eq!(none, None);
+        let mut distinct = seen.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(seen.len(), 8);
+        assert_eq!(distinct.len(), 8, "eight different holes: {seen:x?}");
+        // Nothing is left held: every offered hole can be reserved again.
+        for &at in offered.iter().chain(&seen) {
+            // SAFETY: a probe reservation at an address that should be free,
+            // released at once.
+            unsafe {
+                let p = VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!p.is_null(), "{at:#x} is still held");
+                VirtualFree(p, 0, MEM_RELEASE);
+            }
+        }
     }
 
     /// A free hole of `len` bytes in this process's address space (reserved,
