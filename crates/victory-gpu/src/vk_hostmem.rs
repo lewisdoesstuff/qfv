@@ -257,17 +257,76 @@ pub(crate) fn log_now(reason: &str) {
     crate::vk_tex::log_sources_now(reason);
 }
 
-/// The first device loss: logs both lines, once, on a thread of its own (the
-/// loss path may hold the submitter's lock, and the lines read counters
-/// behind other locks, so nothing here may wait on the caller's thread).
+/// How long the loss hook waits for its lines under `VICTORY_VK_EXIT_ON_LOST`
+/// (the process ends right after the hook returns): a counter lock that is
+/// stuck costs at most this.
+const LOSS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What [`run_lines`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lines {
+    /// Started on a thread, not waited for.
+    Left,
+    /// Waited for and finished.
+    Written,
+    /// Waited `limit` and the thread had not finished (a stuck lock).
+    TimedOut,
+    /// No thread could be made.
+    NoThread,
+}
+
+/// Runs `write` on a thread of its own: the loss path may hold the
+/// submitter's lock, and the lines read counters behind other locks, so
+/// nothing may wait on the caller's thread without a limit. With `wait`
+/// (the process is about to end, `VICTORY_VK_EXIT_ON_LOST`) it waits for the
+/// thread, at most `limit`; without, it returns at once.
+pub(crate) fn run_lines(
+    wait: bool,
+    limit: std::time::Duration,
+    write: impl FnOnce() + Send + 'static,
+) -> Lines {
+    /// Tells the waiter the thread is over, even if `write` panics.
+    struct Done(std::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("vk-hostmem-loss".into())
+        .spawn(move || {
+            let _done = Done(tx);
+            write();
+        });
+    if spawned.is_err() {
+        return Lines::NoThread;
+    }
+    if !wait {
+        return Lines::Left;
+    }
+    match rx.recv_timeout(limit) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Lines::Written,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Lines::TimedOut,
+    }
+}
+
+/// The first device loss: logs both lines, once, on a thread of its own
+/// ([`run_lines`]); under exit-on-lost the hook waits (2 s at most) for it,
+/// since the process ends when the hook returns.
 pub(crate) fn log_on_loss_once(call: &'static str) {
     static DONE: AtomicBool = AtomicBool::new(false);
     once(&DONE, || {
-        let spawned = std::thread::Builder::new()
-            .name("vk-hostmem-loss".into())
-            .spawn(move || log_now(&format!("device lost at {call}")));
-        if spawned.is_err() {
-            tracing::warn!("vk host memory: no thread for the device-loss line");
+        let wait = victory_vk::sync::exit_on_lost();
+        let how = run_lines(wait, LOSS_WAIT, move || {
+            log_now(&format!("device lost at {call}"))
+        });
+        match how {
+            Lines::NoThread => tracing::warn!("vk host memory: no thread for the device-loss line"),
+            Lines::TimedOut => eprintln!(
+                "victory-gpu: the device-loss memory lines were not written in 2 s (a counter lock held?)"
+            ),
+            Lines::Left | Lines::Written => {}
         }
     });
 }
@@ -348,6 +407,64 @@ mod tests {
         assert!(!due(40, 30, 15));
         // A huge `last` never wraps into "due".
         assert!(!due(5, u64::MAX, 15));
+    }
+
+    /// A writer that sleeps `ms` and then sets a flag: "the lines".
+    fn slow_writer(ms: u64) -> (std::sync::Arc<AtomicBool>, impl FnOnce() + Send + 'static) {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        (flag, move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            f.store(true, Relaxed);
+        })
+    }
+
+    #[test]
+    fn under_exit_on_lost_the_hook_returns_after_the_lines_are_written() {
+        let (flag, w) = slow_writer(150);
+        let t = Instant::now();
+        let how = run_lines(true, std::time::Duration::from_secs(5), w);
+        assert_eq!(how, Lines::Written);
+        assert!(flag.load(Relaxed), "returned before the lines were written");
+        assert!(t.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn under_exit_on_lost_a_stuck_writer_costs_the_limit_and_no_more() {
+        use std::sync::mpsc::channel;
+        let (release, held) = channel::<()>();
+        let t = Instant::now();
+        let how = run_lines(true, std::time::Duration::from_millis(200), move || {
+            let _ = held.recv(); // a counter lock nobody lets go of
+        });
+        let took = t.elapsed();
+        assert_eq!(how, Lines::TimedOut);
+        assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        drop(release); // let the thread end
+    }
+
+    #[test]
+    fn without_exit_on_lost_the_hook_returns_at_once() {
+        let (flag, w) = slow_writer(400);
+        let t = Instant::now();
+        let how = run_lines(false, std::time::Duration::from_secs(5), w);
+        assert_eq!(how, Lines::Left);
+        assert!(t.elapsed() < std::time::Duration::from_millis(300));
+        assert!(!flag.load(Relaxed), "the lines were waited for");
+        // The thread still writes them.
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        assert!(flag.load(Relaxed));
+    }
+
+    #[test]
+    fn a_writer_that_panics_still_frees_the_waiter() {
+        let t = Instant::now();
+        let how = run_lines(true, std::time::Duration::from_secs(5), || {
+            panic!("a counter read failed (expected in this test)")
+        });
+        assert_eq!(how, Lines::Written);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]
