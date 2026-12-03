@@ -946,6 +946,16 @@ fn report_fault() {
         "{}",
         describe_fault(&desc, &addrs, &vendor, binary, dump.as_deref())
     );
+    // r1k: what held each fault address (VICTORY_VK_ADDR_REPORT=1).
+    let (binds, unbinds, unmatched) = crate::addr_report::counts();
+    eprintln!(
+        "victory-vk: fault addresses by binding ({binds} binds, {unbinds} unbinds, {unmatched} unmatched):"
+    );
+    for a in &addrs {
+        let p = a.precision.max(1);
+        let lo = a.address & !(p - 1);
+        eprint!("{}", crate::addr_report::describe(lo, lo.saturating_add(p)));
+    }
 }
 
 type FaultInfo = (String, Vec<FaultAddress>, Vec<(String, u64, u64)>, u64);

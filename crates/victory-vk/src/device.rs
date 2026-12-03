@@ -524,6 +524,8 @@ pub struct Device {
     pub dropped_features: Vec<String>,
     pub vvl: bool,
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// r1k: the address binding report's messenger.
+    addr_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pool: vk::CommandPool,
     pub dbuf: Option<ash::ext::descriptor_buffer::Device>,
     pub so: Option<ash::ext::shader_object::Device>,
@@ -614,6 +616,11 @@ impl Device {
             layers.push(layer.as_ptr());
             inst_exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
+        // r1k: the address binding report goes to a messenger of its own.
+        let addr_report = crate::addr_report::on();
+        if addr_report && !vvl {
+            inst_exts.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
         // VK_KHR_swapchain needs VK_KHR_surface on the instance (VUID 01840).
         // SAFETY: plain query.
         let inst_have: BTreeSet<String> =
@@ -671,6 +678,26 @@ impl Device {
                         | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
                 )
                 .pfn_user_callback(Some(on_message));
+            // SAFETY: valid create info.
+            let m =
+                unsafe { du.create_debug_utils_messenger(&ci, None) }.map_err(|e| e.to_string())?;
+            Some((du, m))
+        } else {
+            None
+        };
+        // r1k: made before the device, so its own bindings are reported too.
+        let addr_messenger = if addr_report {
+            crate::addr_report::start();
+            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let ci = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::INFO
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                )
+                .message_type(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING)
+                .pfn_user_callback(Some(crate::addr_report::on_binding));
             // SAFETY: valid create info.
             let m =
                 unsafe { du.create_debug_utils_messenger(&ci, None) }.map_err(|e| e.to_string())?;
@@ -736,6 +763,14 @@ impl Device {
         if o.heap && has("VK_EXT_descriptor_heap") {
             enabled.push("VK_EXT_descriptor_heap".into());
         }
+        // r1k (`VICTORY_VK_ADDR_REPORT=1` only; outside `WANTED`, so the
+        // fixed set the caches key on is unchanged without it).
+        let report = addr_report && has("VK_EXT_device_address_binding_report");
+        if report {
+            enabled.push("VK_EXT_device_address_binding_report".into());
+        }
+        let mut report_feat = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
+            .report_address_binding(true);
         let names: Vec<CString> = enabled
             .iter()
             .map(|n| CString::new(n.as_str()).unwrap())
@@ -773,6 +808,15 @@ impl Device {
             dcfg.p_next = head;
             dci.p_next = (&raw const dcfg).cast();
             eprintln!("victory-vk: diagnostics config on (Aftermath crash dumps)");
+        }
+        if report {
+            report_feat.p_next = dci.p_next as *mut c_void;
+            dci.p_next = (&raw const report_feat).cast();
+            eprintln!("victory-vk: address binding report on (fault addresses are named)");
+        } else if addr_report {
+            eprintln!(
+                "victory-vk: VICTORY_VK_ADDR_REPORT=1 but the device has no VK_EXT_device_address_binding_report"
+            );
         }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.
@@ -831,6 +875,7 @@ impl Device {
             dropped_features,
             vvl,
             messenger,
+            addr_messenger,
             pool,
             dbuf,
             so,
@@ -1053,6 +1098,9 @@ impl Drop for Device {
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             if let Some((du, m)) = self.messenger.take() {
+                du.destroy_debug_utils_messenger(m, None);
+            }
+            if let Some((du, m)) = self.addr_messenger.take() {
                 du.destroy_debug_utils_messenger(m, None);
             }
             self.instance.destroy_instance(None);
