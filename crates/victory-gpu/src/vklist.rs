@@ -102,6 +102,25 @@ const TICKET_LIMIT: Duration = Duration::from_secs(5);
 const WAIT_WINDOW: Duration = Duration::from_secs(10);
 const WAIT_BUDGET: Duration = Duration::from_secs(3);
 
+/// `VICTORY_VK_WAIT_BUDGET_S=n` (main 12-03, run 1176): a title thread may
+/// wait n s per window instead of [`WAIT_BUDGET`] (and one ticket as long),
+/// so a world load's new pipelines are waited for, not skipped (a skipped
+/// dispatch leaves its output unwritten for the title to read).
+fn wait_budget() -> Duration {
+    static B: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    B.get_or_init(|| {
+        std::env::var("VICTORY_VK_WAIT_BUDGET_S")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+    })
+    .unwrap_or(WAIT_BUDGET)
+}
+
+fn ticket_limit() -> Duration {
+    TICKET_LIMIT.max(wait_budget())
+}
+
 /// What one title thread has waited in its current window.
 #[derive(Clone, Copy, Debug)]
 struct WaitBudget {
@@ -123,7 +142,7 @@ impl WaitBudget {
         if now.duration_since(self.window_start) >= WAIT_WINDOW {
             *self = WaitBudget::new(now);
         }
-        WAIT_BUDGET.saturating_sub(self.spent).min(TICKET_LIMIT)
+        wait_budget().saturating_sub(self.spent).min(ticket_limit())
     }
 
     fn spend(&mut self, d: Duration) {
@@ -2968,17 +2987,17 @@ fn wait_ticket_for(
                         "vk: a recording has waited 1 s for a pipeline (a title thread)"
                     );
                 }
-                if limit < TICKET_LIMIT && start.elapsed() >= limit {
+                if limit < ticket_limit() && start.elapsed() >= limit {
                     // The thread's budget, not the ticket's limit: the draw
                     // goes, the recording stays (the job stays hurried).
                     return Err(Wait::Busy);
                 }
-                if start.elapsed() >= TICKET_LIMIT {
+                if start.elapsed() >= ticket_limit() {
                     count(C::Waits, 1);
                     count_longest(start.elapsed().as_micros() as u64);
                     return Err(Wait::TimedOut(format!(
-                        "no pipeline for ticket {} after {TICKET_LIMIT:?}",
-                        ticket.0
+                        "no pipeline for ticket {} after {:?}",
+                        ticket.0, ticket_limit()
                     )));
                 }
                 std::thread::sleep(Duration::from_micros(200));
