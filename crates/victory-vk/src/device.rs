@@ -771,6 +771,11 @@ impl Device {
         }
         let mut report_feat = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
             .report_address_binding(true);
+        let memreport = std::env::var("VICTORY_VK_MEMREPORT").is_ok_and(|v| v == "1")
+            && has("VK_EXT_device_memory_report");
+        if memreport {
+            enabled.push("VK_EXT_device_memory_report".into());
+        }
         let names: Vec<CString> = enabled
             .iter()
             .map(|n| CString::new(n.as_str()).unwrap())
@@ -808,6 +813,19 @@ impl Device {
             dcfg.p_next = head;
             dci.p_next = (&raw const dcfg).cast();
             eprintln!("victory-vk: diagnostics config on (Aftermath crash dumps)");
+        }
+        // Main 12-03 (runs 1192-1193: ~3 GB of the card's use not ours):
+        // `VICTORY_VK_MEMREPORT=1` asks the driver for every allocation it
+        // makes (`crate::vram::driver_report`). Outside `WANTED`.
+        let mut mr_feat =
+            vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default().device_memory_report(true);
+        let mut mr_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default()
+            .pfn_user_callback(Some(crate::vram::driver_report));
+        if memreport {
+            mr_feat.p_next = dci.p_next as *mut c_void;
+            mr_ci.p_next = (&raw const mr_feat).cast();
+            dci.p_next = (&raw const mr_ci).cast();
+            eprintln!("victory-vk: device memory report on");
         }
         if report {
             report_feat.p_next = dci.p_next as *mut c_void;
