@@ -699,14 +699,65 @@ pub fn crumb(list: u32, segment: u32, call: u32) -> u64 {
 /// the tag being what the frontend named the call by (its shader's hash;
 /// rung 1, run 1117: a loss in "compute list 4221 segment 1 call 3" named no
 /// shader). Kept only with breadcrumbs on.
-static CRUMB_TAGS: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+static CRUMB_TAGS: std::sync::Mutex<std::collections::VecDeque<(u64, CrumbTag)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// What a breadcrumb marks: a title draw or dispatch (its shader's hash), or
+/// one of the recorder's own commands that writes memory with a detail
+/// (run 1121: the fault came after the last checkpointed dispatch, in work
+/// the breadcrumbs did not mark).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrumbTag {
+    Shader(u64),
+    /// The op and its detail: the card address of a value write, the
+    /// destination offset of a buffer copy, 0 for the others.
+    Op(CrumbOp, u64),
+}
+
+/// The recorder's commands that write memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrumbOp {
+    CopyBuffer,
+    CopyImage,
+    BufferToImage,
+    ImageToBuffer,
+    Resolve,
+    ClearColor,
+    ClearDepth,
+    WriteValue,
+    Timestamp,
+}
+
+impl CrumbOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            CrumbOp::CopyBuffer => "copy buffer",
+            CrumbOp::CopyImage => "copy image",
+            CrumbOp::BufferToImage => "buffer to image",
+            CrumbOp::ImageToBuffer => "image to buffer",
+            CrumbOp::Resolve => "resolve",
+            CrumbOp::ClearColor => "clear colour",
+            CrumbOp::ClearDepth => "clear depth",
+            CrumbOp::WriteValue => "value write",
+            CrumbOp::Timestamp => "timestamp copy",
+        }
+    }
+}
 
 /// How many tagged calls are kept (the in-flight work of a few frames).
 const CRUMB_TAGS_KEPT: usize = 1 << 16;
 
-/// Breadcrumb `marker`'s call is named `tag`.
+/// Breadcrumb `marker`'s call is named `tag` (its shader's hash).
 pub fn tag_crumb(marker: u64, tag: u64) {
+    push_tag(marker, CrumbTag::Shader(tag));
+}
+
+/// Breadcrumb `marker` is the recorder's `op` with `detail`.
+pub fn tag_crumb_op(marker: u64, op: CrumbOp, detail: u64) {
+    push_tag(marker, CrumbTag::Op(op, detail));
+}
+
+fn push_tag(marker: u64, tag: CrumbTag) {
     let mut q = CRUMB_TAGS.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() == CRUMB_TAGS_KEPT {
         q.pop_front();
@@ -715,7 +766,7 @@ pub fn tag_crumb(marker: u64, tag: u64) {
 }
 
 /// The tag of breadcrumb `marker`'s call, the latest if it was recorded twice.
-pub fn crumb_tag(marker: u64) -> Option<u64> {
+pub fn crumb_tag(marker: u64) -> Option<CrumbTag> {
     let q = CRUMB_TAGS.lock().unwrap_or_else(|e| e.into_inner());
     q.iter().rev().find(|e| e.0 == marker).map(|e| e.1)
 }
@@ -734,7 +785,7 @@ pub fn crumb_parts(m: u64) -> (u32, u32, u32) {
 /// from `tag`), in its order.
 pub fn describe_crumbs(
     per_queue: &[(&str, Vec<(vk::PipelineStageFlags, u64)>)],
-    tag: impl Fn(u64) -> Option<u64>,
+    tag: impl Fn(u64) -> Option<CrumbTag>,
 ) -> String {
     let mut out = String::from("victory-vk: breadcrumbs (list seq, segment, call):\n");
     for (name, points) in per_queue {
@@ -746,7 +797,8 @@ pub fn describe_crumbs(
             let (list, seg, call) = crumb_parts(m);
             out += &format!("  {name}: {stage:?} list {list} segment {seg} call {call}");
             match tag(m) {
-                Some(t) => out += &format!(" shader {t:016x}\n"),
+                Some(CrumbTag::Shader(t)) => out += &format!(" shader {t:016x}\n"),
+                Some(CrumbTag::Op(op, detail)) => out += &format!(" {} {detail:#x}\n", op.name()),
                 None => out += " (no tag)\n",
             }
         }
@@ -991,9 +1043,25 @@ mod tests {
                         (vk::PipelineStageFlags::BOTTOM_OF_PIPE, crumb(41, 0, 8)),
                     ],
                 ),
-                ("compute", vec![]),
+                (
+                    "compute",
+                    vec![(vk::PipelineStageFlags::TOP_OF_PIPE, crumb(42, 1, 3))],
+                ),
             ],
-            |m| (m == crumb(41, 0, 9)).then_some(0x25c5_ee50_63e1_a41f),
+            |m| {
+                if m == crumb(41, 0, 9) {
+                    Some(CrumbTag::Shader(0x25c5_ee50_63e1_a41f))
+                } else if m == crumb(42, 1, 3) {
+                    Some(CrumbTag::Op(CrumbOp::WriteValue, 0x40))
+                } else {
+                    None
+                }
+            },
+        );
+        // Run 1121: the recorder's own writing commands are named, with their detail.
+        assert!(
+            r.contains("compute: TOP_OF_PIPE list 42 segment 1 call 3 value write 0x40"),
+            "{r}"
         );
         assert!(
             r.contains("graphics: TOP_OF_PIPE list 41 segment 0 call 9 shader 25c5ee5063e1a41f"),
@@ -1003,7 +1071,7 @@ mod tests {
             r.contains("graphics: BOTTOM_OF_PIPE list 41 segment 0 call 8 (no tag)"),
             "{r}"
         );
-        assert!(r.contains("compute: none"), "{r}");
+        assert!(!r.contains("compute: none"), "{r}");
     }
 
     #[test]
@@ -1013,12 +1081,15 @@ mod tests {
         let base = crumb(0xFFFF_FF00, 0, 0);
         tag_crumb(base, 1);
         tag_crumb(base, 2);
-        assert_eq!(crumb_tag(base), Some(2));
+        assert_eq!(crumb_tag(base), Some(CrumbTag::Shader(2)));
         for i in 0..CRUMB_TAGS_KEPT as u64 {
             tag_crumb(crumb(0xFFFF_FF01, 0, i as u32), i);
         }
         assert_eq!(crumb_tag(base), None, "pushed out");
-        assert_eq!(crumb_tag(crumb(0xFFFF_FF01, 0, 5)), Some(5));
+        assert_eq!(
+            crumb_tag(crumb(0xFFFF_FF01, 0, 5)),
+            Some(CrumbTag::Shader(5))
+        );
     }
 
     #[test]

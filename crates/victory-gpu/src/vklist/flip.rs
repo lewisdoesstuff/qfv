@@ -295,6 +295,15 @@ fn note(id: u64, t: Option<&Target>, which: usize) {
     e.1[which] += 1;
 }
 
+/// The draws into, clears of and copies into texture `id` recorded so far
+/// (unordered-access writes are not counted).
+pub(crate) fn writes_of(id: u64) -> [u64; 3] {
+    writes()
+        .as_ref()
+        .and_then(|m| m.get(&id))
+        .map_or([0; 3], |e| e.1)
+}
+
 /// A draw was recorded into `targets`.
 pub(crate) fn note_draw(targets: &[Target]) {
     for t in targets {
