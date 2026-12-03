@@ -944,7 +944,11 @@ impl Arenas {
             let len = extent.next_multiple_of(IMPORT_ALIGN);
             st.in_flight.insert(id);
             drop(st);
+            // WP-M21: the PC's free RAM around the import (run 1133: does
+            // importing a title range make it resident and unpageable?).
+            let free_before = crate::framelog::free_mb();
             let made = card.import(id, at, len);
+            let free_after = crate::framelog::free_mb();
             st = self.lock();
             st.in_flight.remove(&id);
             self.done.notify_all();
@@ -988,6 +992,14 @@ impl Arenas {
             }
             st.counters.host_imports += 1;
             st.counters.host_import_bytes += len;
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                len_mb = len >> 20,
+                free_before_mb = free_before,
+                free_after_mb = free_after,
+                held_mb = st.counters.host_import_bytes >> 20,
+                "vk arenas: host import made (PC free RAM around it)"
+            );
             return Some(made.vk);
         }
     }
