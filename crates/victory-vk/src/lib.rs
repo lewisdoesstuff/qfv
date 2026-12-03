@@ -30,6 +30,7 @@ pub mod error;
 pub mod fmt;
 pub mod list;
 pub mod mem;
+pub mod mempath;
 pub mod platform;
 pub mod query;
 pub mod rt;

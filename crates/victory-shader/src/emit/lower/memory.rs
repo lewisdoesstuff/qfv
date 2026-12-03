@@ -88,7 +88,15 @@ impl Lower<'_> {
         }
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        // vk: the copies' views lie past the title's null slot
+        // (`set_memory_view_limit`); elsewhere the view limit, as before.
+        let limit = match crate::emit::shader::memory_view_limit() {
+            0 => crate::emit::shader::view_heap_limit(),
+            m => m,
+        };
+        let h = self
+            .s
+            .heap_handle_to(c, slot, false, true, (11 | 0x1000, 0), limit);
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);

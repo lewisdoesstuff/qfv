@@ -108,6 +108,25 @@ impl AddrTable {
     }
 
     /// The title address range → home table (the engine's snapshot).
+    /// Every home of the range table, as (title range, arena, offset of the
+    /// range's start in the arena): the memory path's directory
+    /// (`mempath::fill`).
+    pub fn homes(&self) -> Vec<(Range, ArenaId, u64)> {
+        self.ranges
+            .overlapping(Range {
+                start: 0,
+                end: u64::MAX,
+            })
+            .into_iter()
+            .map(|(r, h)| (r, h.arena, h.offset))
+            .collect()
+    }
+
+    /// The size of `arena`'s buffer, if it has its Vulkan object.
+    pub fn arena_size(&self, arena: ArenaId) -> Option<u64> {
+        self.arenas.get(&arena).map(|a| a.size)
+    }
+
     pub fn ranges(&self) -> &victory_mem::RangeTable {
         self.ranges.as_ref()
     }

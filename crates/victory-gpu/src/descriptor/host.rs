@@ -1222,6 +1222,12 @@ pub(crate) fn probe_view_limit() {
                 "vk view heap: view indices are clamped to the null slot past the title's from the first shader on"
             );
             victory_shader::emit::set_view_heap_limit(null_slot);
+            // vk's memory path (vk-lead 12-03): the copies' views are the run
+            // past the null slot, clamped to its last slot.
+            #[cfg(all(windows, feature = "vk"))]
+            if crate::vk_mempath::on() {
+                victory_shader::emit::set_memory_view_limit(crate::vk_mempath::last_slot());
+            }
             return;
         }
         let Some(host) = host() else { return };
@@ -5197,7 +5203,8 @@ mod tests {
         assert_eq!(vk_view_limit(Backend::D3d12), None, "D3D12 probes its host");
         // The null slot is past every title slot and inside the host heap.
         assert_eq!(NULL_VIEW_SLOT, TITLE_SLOTS);
-        assert_eq!(HOST_VIEW_SLOTS, NULL_VIEW_SLOT + 1);
+        // vk-lead 12-03: the memory path's run of copy views follows it.
+        assert_eq!(HOST_VIEW_SLOTS, NULL_VIEW_SLOT + victory_vk::mempath::RUN);
         // The mirror's table covers the title's slots only: it never writes the null.
         assert_eq!(crate::vkdesc::kind_at(NULL_VIEW_SLOT), None);
     }

@@ -194,8 +194,9 @@ pub use shader::{
     ROOT_SRV0, RecordRoute, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, record_buffer_check, record_buffer_pages, record_buffer_route,
-    record_buffer_windowed, record_window_bytes, set_view_heap_limit, view_heap_limit,
+    constants_raw, memory_view_limit, record_buffer_check, record_buffer_pages,
+    record_buffer_route, record_buffer_windowed, record_window_bytes, set_memory_view_limit,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -432,7 +433,12 @@ pub fn translation_settings() -> String {
         shader::view_heap_limit(),
         shader_opt(),
         opt_key()
-    )
+    ) + &match shader::memory_view_limit() {
+        // vk's memory path (vk-lead 12-03): only when set, so the D3D12
+        // host's keys are unchanged.
+        0 => String::new(),
+        m => format!(" memory-limit={m}"),
+    }
 }
 
 /// The clean-up passes that run over a translated program before it is

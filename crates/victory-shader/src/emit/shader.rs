@@ -391,6 +391,23 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// vk's memory path (vk-lead 12-03): the views of title memory by address
+/// ([`SLOT_MEMORY`]'s copies) lie in a run of host slots *past* the null slot
+/// title view indices are clamped to, so their handles are clamped to the
+/// run's last slot instead (0: the view limit, as before; the D3D12 host
+/// keeps its run inside the heap).
+static MEMORY_VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`MEMORY_VIEW_LIMIT`]: the last slot of the run of memory views.
+pub fn set_memory_view_limit(last_slot: u32) {
+    MEMORY_VIEW_LIMIT.store(last_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`MEMORY_VIEW_LIMIT`] (0: none set).
+pub fn memory_view_limit() -> u32 {
+    MEMORY_VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// For a test's thread alone: [`constants_mode`].
@@ -744,6 +761,22 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        self.heap_handle_to(block, index, sampler, nonuniform, props, limit)
+    }
+
+    /// [`Shader::heap_handle`] with view indices clamped to `limit` (0: not
+    /// clamped) instead of the view limit: the memory path's views
+    /// ([`MEMORY_VIEW_LIMIT`]).
+    pub fn heap_handle_to(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        limit: u32,
+    ) -> V {
         // `VICTORY_SLOT_VIEW_NONUNIFORM`: an index read from the host's
         // slot table is the lane's own (`NonUniformResourceIndex`).
         let nonuniform = nonuniform
@@ -751,7 +784,6 @@ impl Shader {
                 && super::lower::slot_view_nonuniform()
                 && self.slot_viewed.contains(&index));
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);

@@ -396,6 +396,7 @@ fn log_now() {
         view_misses = n.view_misses,
         late_tables = COUNTS[C::LateTables as usize].load(Relaxed),
         no_attachment_draws = COUNTS[C::NoAttachmentDraws as usize].load(Relaxed),
+        memory_path_bound_fills_pages_windows_faults_named_namedbytes = ?crate::vk_mempath::counts(),
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
@@ -448,14 +449,16 @@ pub(crate) struct Words {
 /// `roots` is the title's root array of the stage's bind point,
 /// `heap_start` gives the start of the bound heap that holds a table's
 /// handle, `buffer_address` the title address of the buffer view at a table
-/// entry's handle. `Err` for a shader that finds title memory by address
-/// (`USER_MEMORY_BASE`): not supported under vk.
+/// entry's handle. `memory_base`: the memory path's base slot
+/// (`USER_MEMORY_BASE`, `vk_mempath::Ready::base`); `Err` for a shader that
+/// asks for it when there is none.
 pub(crate) fn user_words(
     user_data: &[UserData],
     len: usize,
     roots: &[Root],
     heap_start: impl Fn(u64) -> Option<u64>,
     buffer_address: impl Fn(u64) -> Option<u64>,
+    memory_base: Option<u32>,
 ) -> Result<Words, Skip> {
     let mut out = Words {
         words: vec![0; len],
@@ -466,7 +469,13 @@ pub(crate) fn user_words(
         let value = match u.root {
             RootType::Other(kind) => {
                 let which = match kind {
-                    USER_MEMORY_BASE => return Err(Skip::MemoryPath),
+                    USER_MEMORY_BASE => {
+                        let base = memory_base.ok_or(Skip::MemoryPath)?;
+                        if let Some(word) = out.words.get_mut(u.index as usize) {
+                            *word = base;
+                        }
+                        continue;
+                    }
                     USER_VIEW_BIAS => HostWord::ViewBias,
                     USER_VIEW_ADDRESS => HostWord::ViewAddressLow,
                     k if k == USER_VIEW_ADDRESS + 1 => HostWord::ViewAddressHigh,
@@ -528,10 +537,18 @@ fn view_slots(host: &HostShader) -> [(RootViewKind, &[u8]); 3] {
 /// the memory directory is the unsupported path, the others (records, rows,
 /// verification) are options of the D3D12 host that are off. The strides
 /// table (`SLOT_STRIDES`) is ours to give.
-pub(crate) fn host_views(host: &HostShader) -> Result<(), Skip> {
+pub(crate) fn host_views(host: &HostShader, memory: bool) -> Result<(), Skip> {
     for (_, slots) in view_slots(host) {
         for &slot in slots {
             if slot < HOST_SLOTS || slot == SLOT_STRIDES {
+                continue;
+            }
+            // vk-lead 12-03: the memory path's directory and faults, when
+            // `vk_mempath` gives them.
+            if memory
+                && (slot == victory_shader::emit::SLOT_MEMORY
+                    || slot == victory_shader::emit::SLOT_FAULTS)
+            {
                 continue;
             }
             return Err(
@@ -546,6 +563,17 @@ pub(crate) fn host_views(host: &HostShader) -> Result<(), Skip> {
         }
     }
     Ok(())
+}
+
+/// Whether the stage reads or writes title memory by address (the memory
+/// path: its directory, its faults or its base word).
+pub(crate) fn uses_memory(host: &HostShader) -> bool {
+    host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+        || host.root_uavs.contains(&victory_shader::emit::SLOT_FAULTS)
+        || host
+            .user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(USER_MEMORY_BASE))
 }
 
 // ---- the list's side --------------------------------------------------
@@ -2632,7 +2660,16 @@ impl Args<'_> {
             return Err(Skip::Refused);
         };
         let host = &t.host;
-        host_views(host)?;
+        // vk-lead 12-03: title memory by address (`vk_mempath`).
+        let memory = if uses_memory(host) {
+            if !crate::vk_mempath::on() {
+                return Err(Skip::MemoryPath);
+            }
+            Some(crate::vk_mempath::ready(self.b, snap).ok_or(Skip::MemoryPath)?)
+        } else {
+            None
+        };
+        host_views(host, memory.is_some())?;
         self.note_unwritten_tables(host);
         if rec.crumbs_on() {
             // Run 1117: a fault report names the call's shader (for a draw,
@@ -2645,6 +2682,7 @@ impl Args<'_> {
             self.roots,
             |h| self.heap_start(h),
             Self::buffer_address,
+            memory.map(|m| m.base),
         )?;
         count(C::UnsetArgs, u64::from(words.unset));
         count(C::OutsideHeaps, u64::from(words.outside));
@@ -2656,6 +2694,28 @@ impl Args<'_> {
                 let Some(index) = view_index(layout, slot, kind) else {
                     continue;
                 };
+                if let Some(m) = memory {
+                    if slot == victory_shader::emit::SLOT_MEMORY {
+                        rec.set_root_view_range(
+                            self.bind,
+                            stage,
+                            index,
+                            m.directory,
+                            crate::vk_mempath::DIRECTORY_BYTES,
+                        );
+                        continue;
+                    }
+                    if slot == victory_shader::emit::SLOT_FAULTS {
+                        rec.set_root_view_range(
+                            self.bind,
+                            stage,
+                            index,
+                            m.faults,
+                            crate::vk_mempath::FAULTS_BYTES,
+                        );
+                        continue;
+                    }
+                }
                 if slot >= HOST_SLOTS {
                     // The strides table (`host_views` let nothing else by).
                     rec.set_root_view_range(
@@ -2672,6 +2732,24 @@ impl Args<'_> {
                     .iter()
                     .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
                 self.bind_view(snap, rec, stage, index, slot, kind, biased);
+            }
+        }
+        if memory.is_some() {
+            // Phase 1 (vk-mem 12-03): what the root arguments point at is
+            // named (backed and pushed before the list runs) and, for a
+            // stage that stores, written (claimed after it).
+            let windows = crate::vk_mempath::written_windows(
+                snap,
+                &crate::vk_mempath::named_addresses(self.roots),
+            );
+            for r in &windows {
+                rec.note_named(*r);
+                if t.stores {
+                    rec.note_gpu_write(*r);
+                }
+            }
+            if t.stores {
+                crate::vk_mempath::count_named(&windows);
             }
         }
         Ok(())
@@ -3165,7 +3243,7 @@ mod tests {
             // A host value this build does not know.
             user(9, 0, RootType::Other(0x1ff), 0),
         ];
-        let w = user_words(&data, 12, &roots, heap, entry).expect("no memory path");
+        let w = user_words(&data, 12, &roots, heap, entry, None).expect("no memory path");
         assert_eq!(
             w.words,
             [7, 9, 0x140, 4, 0x2345_6780, 1, 0, 0, 0, 0, 0, 0],
@@ -3184,20 +3262,33 @@ mod tests {
             &roots,
             heap,
             none,
+            None,
         )
         .expect("no memory path");
         assert_eq!((w.words[0], w.no_address), (0, 1));
-        // The memory directory's base is not supported under vk.
+        // The memory directory's base: the path's base slot when it is bound
+        // (vk-lead 12-03), else the call is skipped for the memory path.
         assert_eq!(
             user_words(
                 &[user(0, 0, RootType::Other(USER_MEMORY_BASE), 0)],
                 4,
                 &roots,
                 heap,
-                none
+                none,
+                None
             ),
             Err(Skip::MemoryPath)
         );
+        let w = user_words(
+            &[user(0, 2, RootType::Other(USER_MEMORY_BASE), 0)],
+            4,
+            &roots,
+            heap,
+            none,
+            Some(1_245_184),
+        )
+        .expect("the path is bound");
+        assert_eq!(w.words, [0, 0, 1_245_184, 0]);
     }
 
     // P5, vk-lead 12-02: a root view is named to the recorder by its place among the stage's
@@ -3342,17 +3433,30 @@ mod tests {
     fn vk_cpu_host_owned_root_views_are_given_or_skipped() {
         use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS};
         let with = |srvs: Vec<u8>, uavs: Vec<u8>| host_shader(Vec::new(), Vec::new(), srvs, uavs);
-        assert_eq!(host_views(&with(vec![3, SLOT_STRIDES], vec![2])), Ok(()));
         assert_eq!(
-            host_views(&with(vec![SLOT_STRIDES, SLOT_MEMORY], vec![])),
+            host_views(&with(vec![3, SLOT_STRIDES], vec![2]), false),
+            Ok(())
+        );
+        assert_eq!(
+            host_views(&with(vec![SLOT_STRIDES, SLOT_MEMORY], vec![]), false),
             Err(Skip::MemoryPath)
         );
         assert_eq!(
-            host_views(&with(vec![], vec![SLOT_FAULTS])),
+            host_views(&with(vec![], vec![SLOT_FAULTS]), false),
             Err(Skip::MemoryPath)
         );
+        // vk-lead 12-03: with the memory path bound, its slots are given.
         assert_eq!(
-            host_views(&with(vec![SLOT_RECORDS], vec![])),
+            host_views(
+                &with(vec![SLOT_STRIDES, SLOT_MEMORY], vec![SLOT_FAULTS]),
+                true
+            ),
+            Ok(())
+        );
+        assert!(uses_memory(&with(vec![SLOT_MEMORY], vec![])));
+        assert!(!uses_memory(&with(vec![SLOT_STRIDES], vec![2])));
+        assert_eq!(
+            host_views(&with(vec![SLOT_RECORDS], vec![]), true),
             Err(Skip::HostView)
         );
     }

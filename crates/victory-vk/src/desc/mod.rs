@@ -35,5 +35,7 @@ pub const TITLE_SLOTS: u32 = 1_245_184;
 /// heap reads this null, not whatever lies past the heap.
 pub const NULL_VIEW_SLOT: u32 = TITLE_SLOTS;
 
-/// The host view heap's slots: the title's and [`NULL_VIEW_SLOT`].
-pub const HOST_VIEW_SLOTS: u32 = TITLE_SLOTS + 1;
+/// The host view heap's slots: the title's, [`NULL_VIEW_SLOT`], then the
+/// memory path's run of copy views (`mempath::RUN` slots from the null slot
+/// on: the null is the run's slot 0; vk-lead 12-03).
+pub const HOST_VIEW_SLOTS: u32 = TITLE_SLOTS + crate::mempath::RUN;

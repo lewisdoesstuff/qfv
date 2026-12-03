@@ -1,0 +1,311 @@
+//! Title memory by address under vk (vk-lead 12-03; design note
+//! `vk/mem-path-design-2026-12-03.md`; the pure part is
+//! `victory_vk::mempath`): the card buffers and heap slots that the translated
+//! shaders of the memory-directory path read (`victory_shader::emit::SLOT_MEMORY`,
+//! `SLOT_FAULTS`, `USER_MEMORY_BASE`). The D3D12 host's `memory.rs` does this
+//! with host copies; under vk the title memory is already on the card, in the
+//! arenas of the address table, so:
+//!
+//! - the **directory** (16 MiB, host-visible) is filled from the range table
+//!   whenever the backend's `AddrTable` snapshot changes (`Arc::ptr_eq`);
+//! - copy `n`'s view is a storage-buffer descriptor of arena window `n` at
+//!   heap slot `NULL_VIEW_SLOT + n` (the run past the title's slots; slot
+//!   `NULL_VIEW_SLOT` is the null every page without a copy reads);
+//! - the **faults** buffer (16 KiB) takes the pages shaders found empty; read
+//!   once a frame for the log only (every homed page already has its copy).
+//!
+//! Writes (phase 1, agreed with vk-mem 12-03): a stage that can store through
+//! the path names as GPU writes the 4 MiB windows around each title address
+//! its root arguments give (root views; root-constant pairs and 256-byte-unit
+//! constants, as the D3D12 host), clipped to the address's home. Phase 2 (the
+//! shader's own list of written pages, claimed after the list ran with
+//! vk-mem's `Engine::claim_written`) replaces it.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use ash::vk;
+use victory_decode::root::Root;
+use victory_mem::Range;
+use victory_vk::addr::AddrTable;
+use victory_vk::backend::Backend;
+use victory_vk::desc::{BufferDesc, NULL_VIEW_SLOT};
+use victory_vk::device::Buf;
+use victory_vk::mempath::{FillStats, MEMORY_FAULTS, MEMORY_PAGES, PAGE, RUN, Windows, fill};
+
+/// The window around a named address (as the D3D12 host's `CELL`).
+const CELL: u64 = 4 << 20;
+
+/// What a call binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ready {
+    /// Device address of the directory (`t<SLOT_MEMORY>`).
+    pub directory: u64,
+    /// Device address of the faults buffer (`u<SLOT_FAULTS>`).
+    pub faults: u64,
+    /// The user-data word `USER_MEMORY_BASE`: the run's null slot.
+    pub base: u32,
+}
+
+/// Bytes of the directory and of the faults buffer.
+pub(crate) const DIRECTORY_BYTES: u64 = MEMORY_PAGES as u64 * 8;
+pub(crate) const FAULTS_BYTES: u64 = MEMORY_FAULTS as u64 * 4;
+
+struct State {
+    directory: Buf,
+    faults: Buf,
+    windows: Windows,
+    /// Windows whose views are in the heap.
+    viewed: u32,
+    /// The AddrTable the directory was filled from.
+    seen: Option<Arc<AddrTable>>,
+    /// The frame the faults were last read in.
+    frame: u64,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// `[calls bound, directory fills, pages filled, windows, fault pages seen,
+/// windows named as written, bytes named as written]` (the per-600 line).
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const BOUND: usize = 0;
+const FILLS: usize = 1;
+const PAGES: usize = 2;
+const WINDOWS: usize = 3;
+const FAULTS: usize = 4;
+const NAMED: usize = 5;
+const NAMED_BYTES: usize = 6;
+
+pub(crate) fn counts() -> [u64; 7] {
+    std::array::from_fn(|i| COUNTS[i].load(Relaxed))
+}
+
+/// `VICTORY_VK_MEMORY_PATH=0`: calls of the path stay skipped, as before.
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_PATH").map_or(true, |v| v != "0"))
+}
+
+/// The heap slot a shader clamps a copy's view index to: the run's last.
+pub(crate) const fn last_slot() -> u32 {
+    NULL_VIEW_SLOT + RUN - 1
+}
+
+impl State {
+    fn new(b: &Backend) -> Option<State> {
+        let make = |len: u64| {
+            b.dev
+                .buffer(
+                    len,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .map_err(|e| tracing::error!(error = %e, len, "vk memory path: no buffer"))
+                .ok()
+        };
+        let directory = make(DIRECTORY_BYTES)?;
+        let faults = make(FAULTS_BYTES)?;
+        directory.words().fill(0);
+        faults.words().fill(0);
+        let range = u64::from(b.dev.props.limits.max_storage_buffer_range);
+        tracing::info!(
+            max_storage_buffer_range = range,
+            "vk memory path: a shader reads or writes title memory by address"
+        );
+        Some(State {
+            directory,
+            faults,
+            windows: Windows::new(range),
+            viewed: 0,
+            seen: None,
+            frame: u64::MAX,
+        })
+    }
+
+    /// Refills the directory from `table` (every entry anew: homes that went
+    /// leave none behind), then writes the views of newly numbered windows.
+    fn refill(&mut self, b: &Backend, table: &Arc<AddrTable>) {
+        let dir = self.directory.words();
+        dir.fill(0);
+        let homes = table.homes();
+        let st: FillStats = fill(dir, &homes, |a| table.arena_size(a), &mut self.windows);
+        COUNTS[FILLS].fetch_add(1, Relaxed);
+        COUNTS[PAGES].store(st.pages, Relaxed);
+        for n in self.viewed + 1..=self.windows.len() {
+            let Some(w) = self.windows.get(n) else {
+                continue;
+            };
+            let Some(a) = table.arena_vk(w.arena) else {
+                continue;
+            };
+            let d = BufferDesc::Storage {
+                address: a.address + w.start,
+                len: w.len,
+                writable: true,
+            };
+            if let Err(e) = b.heap.write_buffer(&b.dev, NULL_VIEW_SLOT + n, &d, None) {
+                tracing::error!(error = %e, n, "vk memory path: a window's view was refused");
+            }
+        }
+        self.viewed = self.windows.len();
+        COUNTS[WINDOWS].store(u64::from(self.viewed), Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 16 {
+            tracing::info!(
+                homes = homes.len(),
+                ?st,
+                windows = self.viewed,
+                "vk memory path: the directory filled from the range table (first 16 said)"
+            );
+        }
+        self.seen = Some(table.clone());
+    }
+
+    /// The pages shaders found empty since the last frame: counted, said.
+    fn take_faults(&mut self) {
+        let words = self.faults.words();
+        let mut pages = Vec::new();
+        for w in words.iter_mut().skip(1) {
+            // SAFETY: `w` is a dword of our host-coherent mapping; the card
+            // may be writing it (a number missed now comes again next frame).
+            let page = unsafe { std::ptr::read_volatile(w) };
+            if page != 0 {
+                pages.push(page);
+                // SAFETY: as above.
+                unsafe { std::ptr::write_volatile(w, 0) };
+            }
+        }
+        if pages.is_empty() {
+            return;
+        }
+        COUNTS[FAULTS].fetch_add(pages.len() as u64, Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 32 {
+            tracing::warn!(
+                pages = pages.len(),
+                first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
+                "vk memory path: shaders touched title pages with no copy (no home in the range table): those reads gave 0, the stores were dropped"
+            );
+        }
+    }
+}
+
+/// Before a call whose shader reads title memory by address: the directory
+/// up to date with `table`, the copies' views in the heap. `None` if the
+/// buffers cannot be made (the call is then skipped).
+pub(crate) fn ready(b: &Backend, table: &Arc<AddrTable>) -> Option<Ready> {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = State::new(b);
+    }
+    let s = guard.as_mut()?;
+    let frame = crate::frame::current();
+    if s.frame != frame {
+        s.frame = frame;
+        s.take_faults();
+    }
+    if !s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)) {
+        s.refill(b, table);
+    }
+    COUNTS[BOUND].fetch_add(1, Relaxed);
+    Some(Ready {
+        directory: s.directory.address,
+        faults: s.faults.address,
+        base: NULL_VIEW_SLOT,
+    })
+}
+
+/// The title addresses a call's root arguments give (the D3D12 host's rule):
+/// root views; a root constant followed by one of 1..=0xFF (bits 32-39) with
+/// the first at least 64 KiB; a root constant at least 2^24 taken in 256-byte
+/// units.
+pub(crate) fn named_addresses(roots: &[Root]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for root in roots {
+        match root {
+            Root::View(a) => out.push(*a),
+            Root::Constants(values) => {
+                for (i, &c) in values.iter().enumerate() {
+                    if let Some(&high) = values.get(i + 1)
+                        && (1..=0xFF).contains(&high)
+                        && c >= 0x1_0000
+                    {
+                        out.push(u64::from(c) | u64::from(high) << 32);
+                    }
+                    if c >= 0x0100_0000 {
+                        out.push(u64::from(c) << 8);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Phase 1's write naming: for each address, the 4 MiB window around it and
+/// the one after, clipped to the address's home (`None` for an address with
+/// no home). Merged where they touch.
+pub(crate) fn written_windows(table: &AddrTable, addresses: &[u64]) -> Vec<Range> {
+    let mut out: Vec<Range> = Vec::new();
+    for &a in addresses {
+        let Some((home, _)) = table.ranges().lookup(a) else {
+            continue;
+        };
+        let start = (a & !(CELL - 1)).max(home.start);
+        let end = ((a & !(CELL - 1)) + 2 * CELL).min(home.end);
+        if start < end {
+            out.push(Range { start, end });
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range> = Vec::with_capacity(out.len());
+    for r in out {
+        match merged.last_mut() {
+            Some(m) if r.start <= m.end => m.end = m.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// Counts phase 1's named windows.
+pub(crate) fn count_named(windows: &[Range]) {
+    COUNTS[NAMED].fetch_add(windows.len() as u64, Relaxed);
+    let bytes: u64 = windows.iter().map(|r| r.end - r.start).sum();
+    COUNTS[NAMED_BYTES].fetch_add(bytes, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // vk-lead 12-03: the vk directory's geometry is the translator's.
+    #[test]
+    fn vk_cpu_the_memory_paths_sizes_are_the_translators() {
+        assert_eq!(MEMORY_PAGES, victory_shader::emit::MEMORY_PAGES);
+        assert_eq!(MEMORY_FAULTS, victory_shader::emit::MEMORY_FAULTS);
+        assert_eq!(
+            victory_vk::desc::HOST_VIEW_SLOTS,
+            victory_vk::desc::TITLE_SLOTS + RUN,
+            "the run of copy views ends the host heap"
+        );
+        assert_eq!(last_slot(), victory_vk::desc::HOST_VIEW_SLOTS - 1);
+    }
+
+    // The root arguments that give title addresses: views, constant pairs (low dword, then
+    // bits 32-39) and constants in 256-byte units; small constants give none.
+    #[test]
+    fn vk_cpu_root_arguments_name_title_addresses_as_the_d3d12_host_reads_them() {
+        let roots = [
+            Root::View(0x5_1234_5000),
+            Root::Constants(vec![0x2000_0000, 0x05, 7, 0x10]),
+            Root::Constants(vec![3, 4]),
+        ];
+        let got = named_addresses(&roots);
+        assert!(got.contains(&0x5_1234_5000));
+        assert!(got.contains(&0x5_2000_0000), "a pair: {got:x?}");
+        assert!(got.contains(&(0x2000_0000u64 << 8)), "256-byte units");
+        assert_eq!(got.len(), 3, "{got:x?}");
+    }
+}
