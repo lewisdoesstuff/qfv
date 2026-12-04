@@ -1249,6 +1249,14 @@ pub(crate) fn class_c_on() -> bool {
 /// global instance under the knob.
 pub fn place_class_c(size: usize, lowest: usize, highest: usize) -> Option<usize> {
     register();
+    // Main 12-04 (runs 1290/1293): with class C on, the title's first
+    // write-combined reservation came before the card (`no card yet`), so it
+    // stayed a class A host import the card read over PCIe (3-30 GB/s, its
+    // own memory idle). Make the backend now, as the D3D12 VRAM home makes
+    // its host; the engine hooks attach the card before the placement.
+    if class_c_on() {
+        let _ = crate::backend::vk();
+    }
     global().reserve_class_c(class_c_on(), size, lowest, highest)
 }
 
