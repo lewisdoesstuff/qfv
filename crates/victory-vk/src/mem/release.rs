@@ -361,20 +361,20 @@ pub struct MemRelease {
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
 /// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post]`.
 static REL_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// Wave 49: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes]`.
-static REL_HASH_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Wave 49 + 50: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes, skip_hot]`.
+static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn take_rel_sub_report() -> String {
     let b = victory_mem::engine::take_begin_sub_ns();
     let r: [u64; 8] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
-    let hs: [u64; 4] = std::array::from_fn(|i| REL_HASH_STATS[i].swap(0, Ordering::Relaxed));
+    let hs: [u64; 5] = std::array::from_fn(|i| REL_HASH_STATS[i].swap(0, Ordering::Relaxed));
     let hash_gb_s = if r[3] > 0 {
         hs[2] as f64 / r[3] as f64
     } else {
         0.0
     };
     format!(
-        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
         b[0] as f64 / 1e6,
         b[1] as f64 / 1e6,
         b[2] as f64 / 1e6,
@@ -385,6 +385,7 @@ fn take_rel_sub_report() -> String {
         r[2] as f64 / 1e6,
         r[3] as f64 / 1e6,
         hs[0],
+        hs[4],
         hs[1],
         hs[2] as f64 / (1024.0 * 1024.0),
         hs[3] as f64 / (1024.0 * 1024.0),
@@ -761,12 +762,28 @@ impl MemRelease {
         frame: u32,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
+        self.before_opts(dev, lists, frame, false, reserve)
+    }
+
+    /// Wave 50: `skip_hot` skips re-hashing `carry.hot` on back-to-back batches
+    /// in the same `pump_batches` call whose queue already flushed hot units.
+    pub fn before_opts(
+        &self,
+        dev: &Device,
+        lists: &[&Recorded],
+        frame: u32,
+        skip_hot: bool,
+        reserve: &mut dyn FnMut() -> TransferSlot,
+    ) -> Result<Prepared> {
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
+        if skip_hot {
+            REL_HASH_STATS[4].fetch_add(1, Ordering::Relaxed);
+        }
         let engine = &*self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
         let plan = {
             let _t = Meter(&BEGIN_NS, std::time::Instant::now());
-            engine.begin_submission(frame, &named)
+            engine.begin_submission_opts(frame, &named, skip_hot)
         };
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.

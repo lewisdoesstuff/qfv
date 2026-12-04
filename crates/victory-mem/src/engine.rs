@@ -739,6 +739,18 @@ impl Engine {
 
     /// Step 1 (module doc).
     pub fn begin_submission(&self, frame: u32, named: &[Range]) -> SubmissionPlan {
+        self.begin_submission_opts(frame, named, false)
+    }
+
+    /// Wave 50: `skip_hot` skips re-injecting `carry.hot` on back-to-back
+    /// batches released inside the same `pump_batches` call on a queue whose
+    /// hot units were already hashed and pushed microseconds earlier.
+    pub fn begin_submission_opts(
+        &self,
+        frame: u32,
+        named: &[Range],
+        skip_hot: bool,
+    ) -> SubmissionPlan {
         // Hot units judged per frame (guard.rs `Inner::frame`);
         // `VICTORY_VK_HOT_PER_FRAME=0` keeps the per-submission history.
         static PER_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -773,12 +785,17 @@ impl Engine {
             }
         });
         let t_name = t0.elapsed().as_nanos() as u64;
-        // Hot units stay open, so their writes are pushed every submission.
+        // Hot units stay open, so their writes are pushed every submission
+        // unless `skip_hot` (back-to-back batch in the same `pump_batches`).
         let hot = {
             let mut carry = locked(&self.carry);
             // The generations of dropped sections (`Carry::dropped_now`).
             carry.dropped_prev = std::mem::take(&mut carry.dropped_now);
-            std::mem::take(&mut carry.hot)
+            if skip_hot {
+                Vec::new()
+            } else {
+                std::mem::take(&mut carry.hot)
+            }
         };
         if !hot.is_empty() {
             self.log.record_phys(&hot, Producer::Guard);

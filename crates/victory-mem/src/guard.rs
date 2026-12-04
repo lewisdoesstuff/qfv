@@ -201,6 +201,21 @@ fn recheck_period() -> u16 {
     })
 }
 
+/// Wave 50: age decrement per frame for a hot unit that had zero byte changes
+/// across the entire previous frame (`VICTORY_VK_HOT_COOL_STEP`, default 4 in
+/// production -> cools in 3 unchanged frames instead of 12 while keeping
+/// triple-buffered rings hot; 1 in tests).
+fn unchanged_cool_step() -> u16 {
+    static S: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_VK_HOT_COOL_STEP")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(if cfg!(test) { 1 } else { 4 })
+    })
+}
+
 const ALL: u16 = u16::MAX;
 /// The re-check countdown start (fits the per-unit `u16` age).
 const RECHECK: u16 = HOT_RECHECK as u16;
@@ -224,6 +239,9 @@ struct PageGuard {
     probe: u16,
     /// Units whose `hashes` entry is the card's current bytes.
     hashed: u16,
+    /// Wave 50: units whose hash actually differed at least once during the
+    /// current frame (cleared on each frame roll in `after_push`).
+    changed_frame: u16,
     /// Fault bits per submission: `hist[0]` is submission `hist_sub`,
     /// `hist[i]` the one `i` before it.
     hist: [u16; W],
@@ -248,6 +266,7 @@ impl PageGuard {
             hot: 0,
             probe: 0,
             hashed: 0,
+            changed_frame: 0,
             hist: [0; W],
             hist_sub: sub,
             age: [0; N],
@@ -846,14 +865,21 @@ fn run_open_units() -> u32 {
                             c.hot_units -= 1;
                         }
                     } else {
-                        g.age[u] = g.age[u].saturating_sub(1);
-                        if g.age[u] == 0 {
-                            g.armed |= bit;
-                            g.probe |= bit;
-                            rearm |= bit;
+                        if g.changed_frame & bit != 0 {
+                            // Wave 50: genuinely active this frame — refresh age
+                            // and avoid unnecessary probe faults.
+                            g.age[u] = recheck_period();
+                        } else {
+                            g.age[u] = g.age[u].saturating_sub(unchanged_cool_step());
+                            if g.age[u] == 0 {
+                                g.armed |= bit;
+                                g.probe |= bit;
+                                rearm |= bit;
+                            }
                         }
                     }
                 }
+                g.changed_frame = 0;
                 if rearm != 0 {
                     raw.push((p, rearm));
                 }
@@ -1059,6 +1085,7 @@ fn run_open_units() -> u32 {
                     differs = true;
                     g.hashes[u] = r.hashes[u];
                     g.hashed |= bit;
+                    g.changed_frame |= bit;
                 }
             }
             if !differs {
@@ -1100,6 +1127,7 @@ fn run_open_units() -> u32 {
                     differs = true;
                     g.hashes[u] = r.hashes[u];
                     g.hashed |= bit;
+                    g.changed_frame |= bit;
                 }
             }
             if !differs {

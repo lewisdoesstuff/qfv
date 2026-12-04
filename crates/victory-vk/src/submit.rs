@@ -903,10 +903,33 @@ impl Shared {
         let batches = st.core.pump(&mut |c| self.met(c));
         let mut flips = Vec::new();
         let mut r = Ok(());
+        // Wave 50: track the timeline value of the batch that hashed & pushed
+        // `carry.hot` on each queue during this `pump_batches` call. A later
+        // batch in the same call may skip re-hashing `carry.hot` ONLY if it
+        // runs on the same queue (submission-ordered after the flushed batch)
+        // OR explicitly waits on a timeline value `>= hot_flushed_val[wq]`
+        // (guaranteed ordered after that queue's staging copies on the GPU).
+        static SKIP_HOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_hot_on = *SKIP_HOT.get_or_init(|| {
+            std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0")
+        });
+        let mut hot_flushed_val = [0u64; 3];
         for b in batches {
             if r.is_ok() {
-                match self.release(st, b) {
-                    Ok(mut ops) => flips.append(&mut ops),
+                let qi = b.qi;
+                let last_val = b.items.last().map_or(0, |p| p.item.value);
+                let wait_flushed = b.items.first().and_then(|p| p.wait).is_some_and(|(wq, v)| {
+                    let fv = hot_flushed_val[wq];
+                    fv != 0 && v >= fv
+                });
+                let skip_hot = skip_hot_on && (hot_flushed_val[qi] != 0 || wait_flushed);
+                match self.release(st, b, skip_hot) {
+                    Ok((mut ops, did_mem)) => {
+                        if did_mem && !skip_hot && last_val != 0 {
+                            hot_flushed_val[qi] = last_val;
+                        }
+                        flips.append(&mut ops);
+                    }
                     Err(e) => r = Err(e),
                 }
             }
@@ -952,7 +975,8 @@ impl Shared {
         &self,
         st: &mut State,
         b: Batch,
-    ) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
+        skip_hot: bool,
+    ) -> Result<(Vec<(usize, crate::device::present::PresentOp)>, bool)> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let qi = b.qi;
@@ -1007,7 +1031,7 @@ impl Shared {
                     readers: [(sems[0], readers[0]), (sems[1], readers[1])],
                 }
             };
-            let mut p = mem.before(dev, &refs, frame, &mut reserve)?;
+            let mut p = mem.before_opts(dev, &refs, frame, skip_hot, &mut reserve)?;
             if let Some(v) = p.binds_at {
                 // The bind went to Vulkan inside `before`.
                 sent[2] = v;
@@ -1185,6 +1209,7 @@ impl Shared {
                 flips.push((qi, op));
             }
         }
+        let did_mem = prepared.is_some();
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
             // Claimed at the lists' last reserved values (vk-mem 12-02: a
             // copy-back waits for every segment's writes); the release's
@@ -1223,7 +1248,7 @@ impl Shared {
         }
         st.kick = true;
         self.cv.notify_all();
-        Ok(flips)
+        Ok((flips, did_mem))
     }
 
     /// Prints the held queues (L7): each stuck head with its condition, the
