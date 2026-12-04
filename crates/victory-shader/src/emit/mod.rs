@@ -94,12 +94,12 @@
 //!   as well. The host has one geometry stage: a pipeline with such a
 //!   shader and a rectangle-list topology gets no host pipeline.
 
-mod bitcode;
+pub(crate) mod bitcode;
 #[cfg(all(test, windows))]
 mod choice_tests;
 #[cfg(test)]
 mod compute_pair_tests;
-mod container;
+pub(crate) mod container;
 #[cfg(all(test, windows))]
 mod cube_level_tests;
 #[cfg(all(test, windows))]
@@ -136,7 +136,7 @@ mod review;
 #[cfg(all(test, windows))]
 mod review_tests;
 mod sampler;
-mod shader;
+pub(crate) mod shader;
 #[cfg(all(test, windows))]
 mod split_tests;
 mod threading;

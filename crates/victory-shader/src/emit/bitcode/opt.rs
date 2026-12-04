@@ -240,7 +240,7 @@ impl Module {
     }
 
     /// The blocks reached from the entry.
-    pub(super) fn reached(&self) -> Vec<bool> {
+    pub(crate) fn reached(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];
         if self.blocks.is_empty() {
             return seen;

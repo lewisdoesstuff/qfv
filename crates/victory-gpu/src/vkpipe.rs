@@ -751,6 +751,48 @@ fn static_samplers(
         .collect()
 }
 
+/// Stage 4A: direct `victory-shader` -> SPIR-V 1.6 emission (`VICTORY_VK_DIRECT_SPIRV=1`),
+/// bypassing DXIL serialization and `dxil-spirv`, with automatic fallback on unsupported ops.
+fn direct_spirv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_VK_DIRECT_SPIRV")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "yes" | "on")
+        )
+    })
+}
+
+static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
+static DIRECT_SPIRV_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvLayout {
+    use victory_shader::emit_spirv::{SpirvLayout, SpirvRootViewKind};
+    use victory_vk::shader::dxil::RootViewKind;
+    SpirvLayout {
+        user_data_words: root.user_data_words,
+        root_views: root
+            .root_views
+            .iter()
+            .map(|&(reg, kind)| {
+                let k = match kind {
+                    RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                    RootViewKind::Srv => SpirvRootViewKind::Srv,
+                    RootViewKind::Uav => SpirvRootViewKind::Uav,
+                };
+                (reg, k)
+            })
+            .collect(),
+        push_base: root.push_base,
+        static_samplers: root.static_samplers.clone(),
+        bounded: root.bounded,
+        bda_records: false,
+    }
+}
+
 /// DXIL to SPIR-V for one stage: deduplicated in memory by `Key` (Wave 47:
 /// reclaims ~3+ GiB of duplicate `Spirv` bytecode across pipelines sharing the
 /// same shader stage), else from the translation cache, else converted and
@@ -761,18 +803,39 @@ fn convert(
     stage: Stage,
     root: &RootLayout,
 ) -> Result<(Arc<Spirv>, [u8; 32]), Why> {
+    convert_with_container(b, None, dxil, stage, root)
+}
+
+fn convert_with_container(
+    b: &Backend,
+    container: Option<&[u8]>,
+    dxil: &[u8],
+    stage: Stage,
+    root: &RootLayout,
+) -> Result<(Arc<Spirv>, [u8; 32]), Why> {
     use std::sync::{LazyLock, Weak};
     static TARGET: OnceLock<Target> = OnceLock::new();
     // The device facts of M0 (the target's defaults); vk-lead owns the
     // device-derived target (none in the backend yet).
     let target = TARGET.get_or_init(Target::default);
+    let direct = direct_spirv_on() && container.is_some();
     static REV: OnceLock<String> = OnceLock::new();
-    let rev = REV.get_or_init(|| {
-        format!(
-            "{CONVERTER_REV} {}",
-            victory_vk::shader::dxil::extra_options_key()
-        )
-    });
+    static REV_DIRECT: OnceLock<String> = OnceLock::new();
+    let rev = if direct {
+        REV_DIRECT.get_or_init(|| {
+            format!(
+                "{CONVERTER_REV} {} direct-spv-v1",
+                victory_vk::shader::dxil::extra_options_key()
+            )
+        })
+    } else {
+        REV.get_or_init(|| {
+            format!(
+                "{CONVERTER_REV} {}",
+                victory_vk::shader::dxil::extra_options_key()
+            )
+        })
+    };
     static INTERN: LazyLock<Mutex<HashMap<[u8; 32], Weak<Spirv>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = Key::new(dxil, stage, root, target, rev);
@@ -787,10 +850,36 @@ fn convert(
     let s = if let Some(s) = b.cache.get(&key) {
         s
     } else {
-        let lib = Library::shared().map_err(|e| format!("no dxil-spirv: {e}"))?;
-        let s = lib
-            .convert_full(dxil, stage, root, target)
-            .map_err(|e| format!("{stage:?} does not convert: {e}"))?;
+        let mut direct_out = None;
+        if let Some(bytes) = container.filter(|_| direct) {
+            let layout = root_to_spirv_layout(root);
+            match victory_shader::emit_spirv::translate_spirv(bytes, &layout) {
+                Ok((words, wave_size)) => {
+                    let ok = DIRECT_SPIRV_OK.fetch_add(1, Ordering::Relaxed) + 1;
+                    if ok == 1 || ok.is_multiple_of(200) {
+                        let fb = DIRECT_SPIRV_FALLBACK.load(Ordering::Relaxed);
+                        tracing::info!(direct_ok = ok, direct_fallback = fb, "vk: direct SPIR-V progress");
+                    }
+                    direct_out = Some(Spirv {
+                        words,
+                        wave_size: wave_size.unwrap_or(0),
+                    });
+                }
+                Err(e) => {
+                    let fb = DIRECT_SPIRV_FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
+                    if fb <= 25 {
+                        tracing::info!(?stage, fallback = fb, err = %e, "vk: direct SPIR-V fallback to dxil-spirv");
+                    }
+                }
+            }
+        }
+        let s = if let Some(s) = direct_out {
+            s
+        } else {
+            let lib = Library::shared().map_err(|e| format!("no dxil-spirv: {e}"))?;
+            lib.convert_full(dxil, stage, root, target)
+                .map_err(|e| format!("{stage:?} does not convert: {e}"))?
+        };
         if let Err(e) = b.cache.put(&key, &s) {
             tracing::debug!(error = %e, "vk: translation not cached");
         }
@@ -828,7 +917,7 @@ fn prepare(
     );
     root.push_base = base;
     root.static_samplers = static_samplers(b, host)?;
-    let (spirv, hash) = convert(b, &host.dxil, stage, &root)?;
+    let (spirv, hash) = convert_with_container(b, Some(&shader.container), &host.dxil, stage, &root)?;
     // Main 12-03 (run 1186): compute SPIR-V of 175k-225k words took 1-5 s
     // each in the driver. Big ones are said (DXIL bytes beside SPIR-V
     // words) and, with `VICTORY_VK_DUMP_BIG=<dir>`, their DXIL and SPIR-V

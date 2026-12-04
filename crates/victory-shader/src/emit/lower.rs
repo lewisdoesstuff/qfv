@@ -2916,6 +2916,15 @@ impl<'a> Lower<'a> {
         record_srvs.dedup();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let nonuniform_handles = self.s.nonuniform_handles;
+        #[cfg(test)]
+        let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        let dxil = if crate::emit_spirv::maybe_capture_spirv(&self.s) {
+            Vec::new()
+        } else {
+            self.s.finish()
+        };
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2925,10 +2934,10 @@ impl<'a> Lower<'a> {
             record_srvs,
             half_views: self.half_views.iter().copied().collect(),
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            dxil: self.s.finish(),
+            wave_ops,
+            dxil,
             user_data,
             samplers: self.samplers,
         })

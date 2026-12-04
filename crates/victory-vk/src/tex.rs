@@ -34,6 +34,8 @@
 //!   is never finished. A `Readback` dropped unended is counted
 //!   ([`leaked_readbacks`]) and panics in a debug build (see `mem::staging`).
 
+pub mod gpu_detile;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,0 +1,1143 @@
+//! Resource handles, push constants, root views, buffer/CBV loads/stores/atomics,
+//! and Stage 4A Phase 2 64-bit BDA (`PhysicalStorageBuffer`) record decoding.
+//!
+//! Handles are symbolic: `createHandleFromBinding` / `createHandleFromHeap` /
+//! `annotateHandle` only fill `EmitCtx::handles`; the consuming op (`cbufferLoadLegacy`,
+//! `rawBufferLoad`, ...) picks the Vulkan access path from the recorded [`HandleKind`]:
+//!
+//! - user data (`b0`, space 0): push-constant words after the root-view addresses;
+//! - root views (space 1): a 64-bit device address from the push block (BDA,
+//!   `PhysicalStorageBuffer`), or a bounded SSBO at set 2 binding `push_base / 8 + slot`;
+//! - heap views: set 0 binding 0, one mutable descriptor array, read as SSBO
+//!   (`Block { u32[] }`), UBO (`Block { uvec4[4096] }`) or texel buffer (typed buffers).
+//!
+//! Buffer data is always moved as 32-bit words; 64-bit elements are two words (low first),
+//! so no 8/16/64-bit storage capabilities are needed. Only 64-bit atomics use a separate
+//! `u64[]` view of the same binding.
+
+use super::writer::{ImageTypeKey, spv};
+use super::{EmitCtx, HEAP_SET, HandleKind, ROOT_VIEW_SET, SpirvRootViewKind};
+use crate::emit::bitcode::{Const, Ty, TypeDef, V};
+
+/// victory-shader's register spaces (`emit/shader.rs`).
+const USER_DATA_SPACE: u32 = 0;
+const SAMPLER_SPACE: u32 = 0;
+const ROOT_CBV_SPACE: u32 = 1;
+
+/// `dxil::ResourceClass`.
+const CLASS_SRV: u32 = 0;
+const CLASS_UAV: u32 = 1;
+const CLASS_CBV: u32 = 2;
+const CLASS_SAMPLER: u32 = 3;
+
+/// `dxil::ResourceKind` values this module cares about (low byte of props word 0).
+const KIND_TYPED_BUFFER: u32 = 10;
+const KIND_STRUCTURED_BUFFER: u32 = 12;
+/// Props word 0 bit: the resource is a UAV.
+const PROPS_UAV: u32 = 0x1000;
+
+/// Capabilities the writer's `spv` table has with the wrong value (or lacks); the real
+/// SPIR-V numbers.
+const CAP_SAMPLED_BUFFER: u32 = 46;
+const CAP_IMAGE_BUFFER: u32 = 47;
+const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM: u32 = 5306;
+const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM: u32 = 5308;
+const CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM: u32 = 5311;
+const CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM: u32 = 5312;
+const DEC_ALIASED: u32 = 20;
+
+/// Largest uniform buffer (64 KiB) in `uvec4` rows.
+const UBO_ROWS: u32 = 4096;
+
+/// Bookkeeping keys in `EmitCtx::bounded_vars` (real bindings are `0..32`).
+/// `binding + WIDE_VIEW` is the `u64[]` view of bounded binding `binding`.
+const WIDE_VIEW: u32 = 0x100;
+const HEAP_WIDE_VAR: u32 = 0xFFFF_0010;
+const MARK_STRIDE4: u32 = 0xFFFF_0001;
+const MARK_STRIDE8: u32 = 0xFFFF_0002;
+const MARK_STRIDE16: u32 = 0xFFFF_0003;
+
+// ---------------------------------------------------------------------------------------
+// dispatch
+// ---------------------------------------------------------------------------------------
+
+/// `dx.op.<base>` or `dx.op.<base>.<overload>`.
+fn is_op(fname: &str, base: &str) -> bool {
+    fname
+        .strip_prefix("dx.op.")
+        .and_then(|r| r.strip_prefix(base))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+pub(crate) fn try_emit_dx_op(
+    ctx: &mut EmitCtx<'_>,
+    inst_v: V,
+    fname: &str,
+    opcode: u32,
+    ret_ty: Ty,
+    args: &[V],
+) -> Result<Option<Option<u32>>, String> {
+    let need = |n: usize| -> Result<(), String> {
+        if args.len() < n {
+            Err(format!("`{fname}`: expected {n} operands, got {}", args.len()))
+        } else {
+            Ok(())
+        }
+    };
+    match opcode {
+        217 if is_op(fname, "createHandleFromBinding") => {
+            need(4)?;
+            create_handle_from_binding(ctx, inst_v, args).map(|id| Some(Some(id)))
+        }
+        218 if is_op(fname, "createHandleFromHeap") => {
+            need(4)?;
+            create_handle_from_heap(ctx, inst_v, args).map(|id| Some(Some(id)))
+        }
+        216 if is_op(fname, "annotateHandle") => {
+            need(3)?;
+            annotate_handle(ctx, inst_v, args).map(|id| Some(Some(id)))
+        }
+        59 if is_op(fname, "cbufferLoadLegacy") => {
+            need(3)?;
+            cbuffer_load_legacy(ctx, fname, ret_ty, args).map(|id| Some(Some(id)))
+        }
+        139 if is_op(fname, "rawBufferLoad") => {
+            need(6)?;
+            buffer_load(ctx, fname, ret_ty, args, true).map(|id| Some(Some(id)))
+        }
+        68 if is_op(fname, "bufferLoad") => {
+            need(4)?;
+            buffer_load(ctx, fname, ret_ty, args, false).map(|id| Some(Some(id)))
+        }
+        140 if is_op(fname, "rawBufferStore") => {
+            need(10)?;
+            buffer_store(ctx, fname, args)?;
+            Ok(Some(None))
+        }
+        69 if is_op(fname, "bufferStore") => {
+            need(9)?;
+            buffer_store(ctx, fname, args)?;
+            Ok(Some(None))
+        }
+        78 if is_op(fname, "atomicBinOp") => {
+            need(7)?;
+            buffer_atomic(ctx, fname, ret_ty, args, false)
+        }
+        79 if is_op(fname, "atomicCompareExchange") => {
+            need(7)?;
+            buffer_atomic(ctx, fname, ret_ty, args, true)
+        }
+        _ => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------------------
+
+/// Fields of a constant aggregate (`ResBind`, `ResourceProperties`) as `u32`s.
+fn const_fields(ctx: &EmitCtx<'_>, v: V, what: &str) -> Result<Vec<u32>, String> {
+    let m = ctx.m();
+    let V::Const(i) = v else {
+        return Err(format!("{what}: operand is not a constant"));
+    };
+    let Const::Aggregate(ids) = &m.consts[i as usize].1 else {
+        return Err(format!("{what}: constant is not an aggregate"));
+    };
+    ids.iter()
+        .map(|&c| match m.consts[c as usize].1 {
+            Const::Int(n) => Ok(n as u32),
+            Const::Undef => Ok(0),
+            _ => Err(format!("{what}: non-integer field")),
+        })
+        .collect()
+}
+
+fn is_undef(ctx: &EmitCtx<'_>, v: V) -> bool {
+    matches!(v, V::Const(i) if matches!(ctx.m().consts[i as usize].1, Const::Undef))
+}
+
+fn lookup_handle(ctx: &EmitCtx<'_>, h: V, fname: &str) -> Result<HandleKind, String> {
+    ctx.handles
+        .get(&h)
+        .cloned()
+        .ok_or_else(|| format!("`{fname}`: handle operand {h:?} has no decoded provenance"))
+}
+
+/// Sets `dec` on `target` once per `marker` (the writer dedups types, not decorations).
+fn decorate_once(ctx: &mut EmitCtx<'_>, marker: u32, target: u32, dec: u32, lits: &[u32]) {
+    if ctx.bounded_vars.insert(marker, 1).is_none() {
+        ctx.w.decorate(target, dec, lits);
+    }
+}
+
+fn mark_nu(ctx: &mut EmitCtx<'_>, id: u32, nu: bool) -> u32 {
+    if nu {
+        ctx.w.decorate(id, spv::DEC_NON_UNIFORM, &[]);
+    }
+    id
+}
+
+fn iadd(ctx: &mut EmitCtx<'_>, a: u32, b: u32) -> u32 {
+    let t = ctx.w.ty_u32();
+    ctx.w.emit_res(spv::OP_I_ADD, t, &[a, b])
+}
+
+fn iadd_const(ctx: &mut EmitCtx<'_>, a: u32, k: u32) -> u32 {
+    if k == 0 {
+        return a;
+    }
+    let c = ctx.w.const_u32(k);
+    iadd(ctx, a, c)
+}
+
+fn bitcast(ctx: &mut EmitCtx<'_>, ty: u32, v: u32) -> u32 {
+    ctx.w.emit_res(spv::OP_BITCAST, ty, &[v])
+}
+
+/// Scalar element class of a buffer access.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Elem {
+    F32,
+    I32,
+    I64,
+    F64,
+}
+
+impl Elem {
+    fn words(self) -> u32 {
+        match self {
+            Elem::F32 | Elem::I32 => 1,
+            Elem::I64 | Elem::F64 => 2,
+        }
+    }
+}
+
+fn elem_of(ctx: &EmitCtx<'_>, ty: Ty) -> Result<Elem, String> {
+    match &ctx.m().types[ty.0 as usize] {
+        TypeDef::Float => Ok(Elem::F32),
+        TypeDef::Int(32) => Ok(Elem::I32),
+        TypeDef::Int(64) => Ok(Elem::I64),
+        TypeDef::Double => Ok(Elem::F64),
+        other => Err(format!("unsupported buffer element type {other:?}")),
+    }
+}
+
+fn elem_spv(ctx: &mut EmitCtx<'_>, e: Elem) -> u32 {
+    match e {
+        Elem::F32 => ctx.w.ty_f32(),
+        Elem::I32 => ctx.w.ty_u32(),
+        Elem::I64 => ctx.w.ty_u64(),
+        Elem::F64 => ctx.w.ty_float(64),
+    }
+}
+
+/// Element type of the first field of a `ResRet` / `CBufRet` struct, and the field count.
+fn ret_elem(ctx: &EmitCtx<'_>, ret_ty: Ty, fname: &str) -> Result<(Elem, usize), String> {
+    match &ctx.m().types[ret_ty.0 as usize] {
+        TypeDef::Struct(_, fields) if !fields.is_empty() => {
+            Ok((elem_of(ctx, fields[0])?, fields.len()))
+        }
+        _ => Err(format!("`{fname}`: return type is not a struct")),
+    }
+}
+
+/// Builds one element from its 32-bit words (low word first).
+fn pack_elem(ctx: &mut EmitCtx<'_>, e: Elem, w: &[u32]) -> u32 {
+    match e {
+        Elem::I32 => w[0],
+        Elem::F32 => {
+            let f = ctx.w.ty_f32();
+            bitcast(ctx, f, w[0])
+        }
+        Elem::I64 | Elem::F64 => {
+            let u64_ty = ctx.w.ty_u64();
+            let lo = ctx.w.emit_res(spv::OP_U_CONVERT, u64_ty, &[w[0]]);
+            let hi = ctx.w.emit_res(spv::OP_U_CONVERT, u64_ty, &[w[1]]);
+            let c32 = ctx.w.const_u64(32);
+            let hi = ctx
+                .w
+                .emit_res(spv::OP_SHIFT_LEFT_LOGICAL, u64_ty, &[hi, c32]);
+            let v = ctx.w.emit_res(spv::OP_BITWISE_OR, u64_ty, &[lo, hi]);
+            if e == Elem::F64 {
+                let f = ctx.w.ty_float(64);
+                bitcast(ctx, f, v)
+            } else {
+                v
+            }
+        }
+    }
+}
+
+/// Splits one element into its 32-bit words (low word first).
+fn unpack_elem(ctx: &mut EmitCtx<'_>, e: Elem, v: u32) -> Vec<u32> {
+    let u32_ty = ctx.w.ty_u32();
+    match e {
+        Elem::I32 => vec![v],
+        Elem::F32 => vec![bitcast(ctx, u32_ty, v)],
+        Elem::I64 | Elem::F64 => {
+            let u64_ty = ctx.w.ty_u64();
+            let u = if e == Elem::F64 {
+                bitcast(ctx, u64_ty, v)
+            } else {
+                v
+            };
+            let lo = ctx.w.emit_res(spv::OP_U_CONVERT, u32_ty, &[u]);
+            let c32 = ctx.w.const_u64(32);
+            let sh = ctx
+                .w
+                .emit_res(spv::OP_SHIFT_RIGHT_LOGICAL, u64_ty, &[u, c32]);
+            let hi = ctx.w.emit_res(spv::OP_U_CONVERT, u32_ty, &[sh]);
+            vec![lo, hi]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// BDA (PhysicalStorageBuffer) helpers (Stage 4A Phase 2)
+// ---------------------------------------------------------------------------------------
+
+/// `base + zext(byte_offset)` as a `u64` device address.
+fn bda_addr(ctx: &mut EmitCtx<'_>, base_addr_u64: u32, byte_offset_u32: u32) -> u32 {
+    let u64_ty = ctx.w.ty_u64();
+    let off = ctx
+        .w
+        .emit_res(spv::OP_U_CONVERT, u64_ty, &[byte_offset_u32]);
+    ctx.w.emit_res(spv::OP_I_ADD, u64_ty, &[base_addr_u64, off])
+}
+
+fn bda_addr_const(ctx: &mut EmitCtx<'_>, addr: u32, delta: u32) -> u32 {
+    if delta == 0 {
+        return addr;
+    }
+    let u64_ty = ctx.w.ty_u64();
+    let c = ctx.w.const_u64(u64::from(delta));
+    ctx.w.emit_res(spv::OP_I_ADD, u64_ty, &[addr, c])
+}
+
+/// `ptr PhysicalStorageBuffer u32|u64` at the device address `addr`.
+fn bda_ptr(ctx: &mut EmitCtx<'_>, addr: u32, wide: bool) -> u32 {
+    let blk_ptr_ty = if wide {
+        ctx.ensure_bda_u64_ptr_ty()
+    } else {
+        ctx.ensure_bda_u32_ptr_ty()
+    };
+    let elem = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
+    let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, elem);
+    let blk = ctx.w.emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let zero = ctx.w.const_u32(0);
+    ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero])
+}
+
+/// `u32` load at `base_addr_u64 + byte_offset_u32` (4-byte aligned).
+#[allow(dead_code)]
+pub(crate) fn emit_bda_load_u32(
+    ctx: &mut EmitCtx<'_>,
+    base_addr_u64: u32,
+    byte_offset_u32: u32,
+) -> u32 {
+    let addr = bda_addr(ctx, base_addr_u64, byte_offset_u32);
+    let ptr = bda_ptr(ctx, addr, false);
+    let u32_ty = ctx.w.ty_u32();
+    ctx.w
+        .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4])
+}
+
+/// `u32` store of `value` at `base_addr_u64 + byte_offset_u32` (4-byte aligned).
+#[allow(dead_code)]
+pub(crate) fn emit_bda_store_u32(
+    ctx: &mut EmitCtx<'_>,
+    base_addr_u64: u32,
+    byte_offset_u32: u32,
+    value: u32,
+) {
+    let addr = bda_addr(ctx, base_addr_u64, byte_offset_u32);
+    let ptr = bda_ptr(ctx, addr, false);
+    ctx.w
+        .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, 4]);
+}
+
+// ---------------------------------------------------------------------------------------
+// descriptor variables
+// ---------------------------------------------------------------------------------------
+
+/// `struct Block { elem[] }` (fresh type; `elem` is `u32` or `u64`).
+fn ssbo_block(ctx: &mut EmitCtx<'_>, wide: bool) -> u32 {
+    let elem = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
+    let rt = ctx.w.ty_runtime_array(elem);
+    let (marker, stride) = if wide {
+        (MARK_STRIDE8, 8)
+    } else {
+        (MARK_STRIDE4, 4)
+    };
+    decorate_once(ctx, marker, rt, spv::DEC_ARRAY_STRIDE, &[stride]);
+    let blk = ctx.w.ty_struct(&[rt]);
+    ctx.w.decorate(blk, spv::DEC_BLOCK, &[]);
+    ctx.w.member_decorate(blk, 0, spv::DEC_OFFSET, &[0]);
+    blk
+}
+
+/// Bounded root-view SSBO at set 2 `binding` (`wide`: its `u64[]` view, for 64-bit atomics).
+fn ensure_bounded_var(ctx: &mut EmitCtx<'_>, binding: u32, wide: bool) -> u32 {
+    let key = binding + if wide { WIDE_VIEW } else { 0 };
+    if let Some(&v) = ctx.bounded_vars.get(&key) {
+        return v;
+    }
+    let blk = ssbo_block(ctx, wide);
+    let ptr_ty = ctx.w.ty_ptr(spv::SC_STORAGE_BUFFER, blk);
+    let var = ctx.w.global_var(ptr_ty, spv::SC_STORAGE_BUFFER, None);
+    ctx.w
+        .decorate(var, spv::DEC_DESCRIPTOR_SET, &[ROOT_VIEW_SET]);
+    ctx.w.decorate(var, spv::DEC_BINDING, &[binding]);
+    ctx.w.decorate(var, DEC_ALIASED, &[]);
+    ctx.bounded_vars.insert(key, var);
+    var
+}
+
+fn heap_array_var(
+    ctx: &mut EmitCtx<'_>,
+    storage_class: u32,
+    elem_block: u32,
+) -> u32 {
+    let arr = ctx.w.ty_runtime_array(elem_block);
+    let ptr_ty = ctx.w.ty_ptr(storage_class, arr);
+    let var = ctx.w.global_var(ptr_ty, storage_class, None);
+    ctx.w.decorate(var, spv::DEC_DESCRIPTOR_SET, &[HEAP_SET]);
+    ctx.w.decorate(var, spv::DEC_BINDING, &[0]);
+    ctx.w.capability(spv::CAP_RUNTIME_DESCRIPTOR_ARRAY);
+    var
+}
+
+/// Set 0 binding 0 as `Block { u32[] }[]` storage buffers (raw / structured views).
+pub(crate) fn ensure_heap_ssbo_var(ctx: &mut EmitCtx<'_>) -> u32 {
+    if let Some(v) = ctx.heap_ssbo_var {
+        return v;
+    }
+    let blk = ssbo_block(ctx, false);
+    let var = heap_array_var(ctx, spv::SC_STORAGE_BUFFER, blk);
+    ctx.w.decorate(var, DEC_ALIASED, &[]);
+    ctx.heap_ssbo_var = Some(var);
+    var
+}
+
+/// The `Block { u64[] }[]` view of set 0 binding 0 (64-bit atomics).
+fn ensure_heap_ssbo_wide_var(ctx: &mut EmitCtx<'_>) -> u32 {
+    if let Some(&v) = ctx.bounded_vars.get(&HEAP_WIDE_VAR) {
+        return v;
+    }
+    let blk = ssbo_block(ctx, true);
+    let var = heap_array_var(ctx, spv::SC_STORAGE_BUFFER, blk);
+    ctx.w.decorate(var, DEC_ALIASED, &[]);
+    ctx.bounded_vars.insert(HEAP_WIDE_VAR, var);
+    var
+}
+
+/// Set 0 binding 0 as `Block { uvec4[4096] }[]` uniform buffers (CBVs).
+pub(crate) fn ensure_heap_ubo_var(ctx: &mut EmitCtx<'_>) -> u32 {
+    if let Some(v) = ctx.heap_ubo_var {
+        return v;
+    }
+    let u32_ty = ctx.w.ty_u32();
+    let v4 = ctx.w.ty_vec(u32_ty, 4);
+    let rows = ctx.w.ty_array(v4, UBO_ROWS);
+    decorate_once(ctx, MARK_STRIDE16, rows, spv::DEC_ARRAY_STRIDE, &[16]);
+    let blk = ctx.w.ty_struct(&[rows]);
+    ctx.w.decorate(blk, spv::DEC_BLOCK, &[]);
+    ctx.w.member_decorate(blk, 0, spv::DEC_OFFSET, &[0]);
+    let var = heap_array_var(ctx, spv::SC_UNIFORM, blk);
+    ctx.w.decorate(var, DEC_ALIASED, &[]);
+    ctx.heap_ubo_var = Some(var);
+    var
+}
+
+/// Set 0 binding 0 as an array of `texture buffer` images (typed buffers).
+fn ensure_heap_texel_var(ctx: &mut EmitCtx<'_>, sampled_ty: u32, uav: bool) -> (u32, u32) {
+    let key = ImageTypeKey {
+        sampled_ty,
+        dim: spv::DIM_BUFFER,
+        depth: 0,
+        arrayed: 0,
+        ms: 0,
+        sampled: if uav { 2 } else { 1 },
+        format: spv::FMT_UNKNOWN,
+    };
+    let img_ty = ctx.w.ty_image(key);
+    if let Some(&v) = ctx.heap_image_vars.get(&key) {
+        return (v, img_ty);
+    }
+    let var = heap_array_var(ctx, spv::SC_UNIFORM_CONSTANT, img_ty);
+    ctx.w.capability(if uav {
+        CAP_IMAGE_BUFFER
+    } else {
+        CAP_SAMPLED_BUFFER
+    });
+    if uav {
+        ctx.w.capability(spv::CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
+        ctx.w.capability(spv::CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+    }
+    ctx.heap_image_vars.insert(key, var);
+    (var, img_ty)
+}
+
+// ---------------------------------------------------------------------------------------
+// handles
+// ---------------------------------------------------------------------------------------
+
+fn create_handle_from_binding(
+    ctx: &mut EmitCtx<'_>,
+    inst_v: V,
+    args: &[V],
+) -> Result<u32, String> {
+    let f = const_fields(ctx, args[1], "createHandleFromBinding ResBind")?;
+    if f.len() < 4 {
+        return Err("createHandleFromBinding: malformed ResBind".into());
+    }
+    let (reg, space, class) = (f[0], f[2], f[3] & 0xFF);
+    let kind = match (space, class) {
+        (USER_DATA_SPACE, CLASS_CBV) => HandleKind::UserData,
+        (SAMPLER_SPACE, CLASS_SAMPLER) => {
+            let slot = ctx
+                .layout
+                .static_samplers
+                .iter()
+                .find(|&&(r, _)| r == reg)
+                .map(|&(_, s)| s)
+                .ok_or_else(|| format!("static sampler s{reg} is not in the layout"))?;
+            HandleKind::StaticSampler { slot }
+        }
+        (ROOT_CBV_SPACE, c @ (CLASS_SRV | CLASS_UAV | CLASS_CBV)) => {
+            let kind = match c {
+                CLASS_SRV => SpirvRootViewKind::Srv,
+                CLASS_UAV => SpirvRootViewKind::Uav,
+                _ => SpirvRootViewKind::Cbv,
+            };
+            let push_slot = ctx
+                .layout
+                .root_views
+                .iter()
+                .position(|&(r, k)| r == reg && k == kind)
+                .ok_or_else(|| format!("root view {kind:?} register {reg} is not in the layout"))?
+                as u32;
+            let bounded = push_slot < 32
+                && (ctx.layout.bounded >> push_slot) & 1 != 0
+                && kind != SpirvRootViewKind::Cbv;
+            HandleKind::RootView {
+                reg,
+                kind,
+                push_slot,
+                bounded,
+            }
+        }
+        _ => {
+            return Err(format!(
+                "createHandleFromBinding: unsupported binding (space {space}, class {class}, register {reg})"
+            ));
+        }
+    };
+    ctx.handles.insert(inst_v, kind);
+    Ok(ctx.w.const_u32(0))
+}
+
+fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Result<u32, String> {
+    let index_spv = ctx.val(args[1])?;
+    let sampler = ctx
+        .const_u32_val(args[2])
+        .ok_or("createHandleFromHeap: sampler-heap flag is not constant")?
+        != 0;
+    // an unknown flag is taken as non-uniform (always safe)
+    let non_uniform = ctx.const_u32_val(args[3]).is_none_or(|n| n != 0);
+    let kind = if sampler {
+        HandleKind::HeapSampler {
+            index_spv,
+            non_uniform,
+        }
+    } else {
+        HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            props: None,
+        }
+    };
+    ctx.handles.insert(inst_v, kind);
+    Ok(index_spv)
+}
+
+fn annotate_handle(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Result<u32, String> {
+    let mut kind = lookup_handle(ctx, args[1], "annotateHandle")?;
+    if let HandleKind::HeapView { props, .. } = &mut kind {
+        let p = const_fields(ctx, args[2], "annotateHandle ResourceProperties")?;
+        if p.len() < 2 {
+            return Err("annotateHandle: malformed ResourceProperties".into());
+        }
+        *props = Some((p[0], p[1]));
+    }
+    ctx.handles.insert(inst_v, kind);
+    ctx.val(args[1])
+}
+
+// ---------------------------------------------------------------------------------------
+// constant buffer loads
+// ---------------------------------------------------------------------------------------
+
+/// A push-constant word at a dynamic index (clamped into the 64-word block).
+fn load_push_dyn(ctx: &mut EmitCtx<'_>, idx: u32) -> u32 {
+    let var = ctx.ensure_push_var();
+    let u32_ty = ctx.w.ty_u32();
+    let ptr_ty = ctx.w.ty_ptr(spv::SC_PUSH_CONSTANT, u32_ty);
+    let zero = ctx.w.const_u32(0);
+    let ptr = ctx
+        .w
+        .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, zero, idx]);
+    ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr])
+}
+
+fn cbuffer_load_legacy(
+    ctx: &mut EmitCtx<'_>,
+    fname: &str,
+    ret_ty: Ty,
+    args: &[V],
+) -> Result<u32, String> {
+    let handle = lookup_handle(ctx, args[1], fname)?;
+    let (elem, n) = ret_elem(ctx, ret_ty, fname)?;
+    if elem.words() * n as u32 != 4 {
+        return Err(format!(
+            "`{fname}`: unsupported CBufRet shape ({n} x {elem:?})"
+        ));
+    }
+    let row_const = ctx.const_u32_val(args[2]);
+    // the row's four dwords
+    let mut words = [0u32; 4];
+    match handle {
+        HandleKind::UserData => {
+            let base = ctx.layout.push_base / 4 + ctx.layout.root_views.len() as u32 * 2;
+            match row_const {
+                Some(row) => {
+                    let first = base.saturating_add(row.saturating_mul(4));
+                    if first.saturating_add(4) > 64 {
+                        return Err(format!(
+                            "`{fname}`: user-data row {row} is past the push block"
+                        ));
+                    }
+                    for (k, w) in words.iter_mut().enumerate() {
+                        *w = ctx.load_push_u32(first + k as u32);
+                    }
+                }
+                None => {
+                    let row = ctx.val(args[2])?;
+                    let u32_ty = ctx.w.ty_u32();
+                    let c4 = ctx.w.const_u32(4);
+                    let r4 = ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[row, c4]);
+                    let first = iadd_const(ctx, r4, base);
+                    let c60 = ctx.w.const_u32(60);
+                    let first = ctx
+                        .w
+                        .glsl_op(u32_ty, spv::GLSL_U_MIN, &[first, c60]);
+                    for (k, w) in words.iter_mut().enumerate() {
+                        let idx = iadd_const(ctx, first, k as u32);
+                        *w = load_push_dyn(ctx, idx);
+                    }
+                }
+            }
+        }
+        HandleKind::RootView {
+            kind: SpirvRootViewKind::Cbv,
+            push_slot,
+            ..
+        } => {
+            let base = ctx.load_push_u64(ctx.layout.push_base + push_slot * 8);
+            let row16 = match row_const {
+                Some(row) => ctx.w.const_u32(row.wrapping_mul(16)),
+                None => {
+                    let row = ctx.val(args[2])?;
+                    let u32_ty = ctx.w.ty_u32();
+                    let c16 = ctx.w.const_u32(16);
+                    ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[row, c16])
+                }
+            };
+            let addr = bda_addr(ctx, base, row16);
+            for (k, w) in words.iter_mut().enumerate() {
+                let a = bda_addr_const(ctx, addr, 4 * k as u32);
+                let ptr = bda_ptr(ctx, a, false);
+                let u32_ty = ctx.w.ty_u32();
+                *w = ctx
+                    .w
+                    .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4]);
+            }
+        }
+        HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } => {
+            let var = ensure_heap_ubo_var(ctx);
+            let u32_ty = ctx.w.ty_u32();
+            let v4 = ctx.w.ty_vec(u32_ty, 4);
+            let ptr_ty = ctx.w.ty_ptr(spv::SC_UNIFORM, v4);
+            let heap_idx = if non_uniform {
+                ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);
+                ctx.w.capability(CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM);
+                let c = ctx.w.emit_res(spv::OP_COPY_OBJECT, u32_ty, &[index_spv]);
+                mark_nu(ctx, c, true)
+            } else {
+                index_spv
+            };
+            let zero = ctx.w.const_u32(0);
+            let row = ctx.val(args[2])?;
+            let ptr = ctx
+                .w
+                .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, heap_idx, zero, row]);
+            mark_nu(ctx, ptr, non_uniform);
+            let v = ctx.w.emit_res(spv::OP_LOAD, v4, &[ptr]);
+            mark_nu(ctx, v, non_uniform);
+            for (k, w) in words.iter_mut().enumerate() {
+                *w = ctx
+                    .w
+                    .emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[v, k as u32]);
+            }
+        }
+        other => {
+            return Err(format!(
+                "`{fname}`: cannot read a constant buffer through {other:?}"
+            ));
+        }
+    }
+    let mut parts = Vec::with_capacity(n);
+    for c in 0..n {
+        let w = c * elem.words() as usize;
+        parts.push(pack_elem(ctx, elem, &words[w..w + elem.words() as usize]));
+    }
+    let ret_spv = ctx.spv_ty(ret_ty)?;
+    Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts))
+}
+
+// ---------------------------------------------------------------------------------------
+// raw / structured buffer access
+// ---------------------------------------------------------------------------------------
+
+/// How a buffer's words are reached for one op.
+#[derive(Clone, Copy)]
+enum Access {
+    /// Storage buffer (bounded root view or heap SSBO); `widx0` is the first word's index
+    /// (`byte >> 2`, or `byte >> 3` for the 64-bit view).
+    Ssbo {
+        var: u32,
+        heap_idx: Option<u32>,
+        nu: bool,
+        widx0: u32,
+        wide: bool,
+    },
+    /// 64-bit device address of the first word.
+    Bda { addr0: u32, wide: bool },
+}
+
+/// Byte offset of an access: `index * stride + elementOffset` (stride 1 for raw views).
+fn byte_offset(
+    ctx: &mut EmitCtx<'_>,
+    handle: &HandleKind,
+    index: V,
+    elem_off: V,
+) -> Result<u32, String> {
+    let stride = match handle {
+        HandleKind::HeapView {
+            props: Some((p0, p1)),
+            ..
+        } if p0 & 0xFF == KIND_STRUCTURED_BUFFER && *p1 > 1 => *p1,
+        _ => 1,
+    };
+    let off_const = if is_undef(ctx, elem_off) {
+        Some(0)
+    } else {
+        ctx.const_u32_val(elem_off)
+    };
+    if let (Some(i), Some(o)) = (ctx.const_u32_val(index), off_const) {
+        return Ok(ctx.w.const_u32(i.wrapping_mul(stride).wrapping_add(o)));
+    }
+    let u32_ty = ctx.w.ty_u32();
+    let mut at = ctx.val(index)?;
+    if stride > 1 {
+        let c = ctx.w.const_u32(stride);
+        at = ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[at, c]);
+    }
+    if off_const != Some(0) {
+        let off = ctx.val(elem_off)?;
+        at = iadd(ctx, at, off);
+    }
+    Ok(at)
+}
+
+/// Resolves `handle` to its memory at `byte` (`wide`: 64-bit element view, for atomics).
+fn begin_access(
+    ctx: &mut EmitCtx<'_>,
+    handle: &HandleKind,
+    byte: u32,
+    wide: bool,
+    fname: &str,
+) -> Result<Access, String> {
+    let u32_ty = ctx.w.ty_u32();
+    let shift = if wide { 3 } else { 2 };
+    match *handle {
+        HandleKind::RootView {
+            bounded: true,
+            push_slot,
+            ..
+        } => {
+            let binding = ctx.layout.push_base / 8 + push_slot;
+            if binding >= 32 {
+                return Err(format!(
+                    "`{fname}`: bounded root view binding {binding} is past the set"
+                ));
+            }
+            let var = ensure_bounded_var(ctx, binding, wide);
+            let c = ctx.w.const_u32(shift);
+            let widx0 = ctx
+                .w
+                .emit_res(spv::OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[byte, c]);
+            Ok(Access::Ssbo {
+                var,
+                heap_idx: None,
+                nu: false,
+                widx0,
+                wide,
+            })
+        }
+        HandleKind::RootView {
+            bounded: false,
+            push_slot,
+            ..
+        } => {
+            let base = ctx.load_push_u64(ctx.layout.push_base + push_slot * 8);
+            let addr0 = bda_addr(ctx, base, byte);
+            Ok(Access::Bda { addr0, wide })
+        }
+        HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } => {
+            let var = if wide {
+                ensure_heap_ssbo_wide_var(ctx)
+            } else {
+                ensure_heap_ssbo_var(ctx)
+            };
+            let heap_idx = if non_uniform {
+                ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);
+                ctx.w.capability(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM);
+                let c = ctx.w.emit_res(spv::OP_COPY_OBJECT, u32_ty, &[index_spv]);
+                mark_nu(ctx, c, true)
+            } else {
+                index_spv
+            };
+            let c = ctx.w.const_u32(shift);
+            let widx0 = ctx
+                .w
+                .emit_res(spv::OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[byte, c]);
+            Ok(Access::Ssbo {
+                var,
+                heap_idx: Some(heap_idx),
+                nu: non_uniform,
+                widx0,
+                wide,
+            })
+        }
+        ref other => Err(format!("`{fname}`: cannot access a buffer through {other:?}")),
+    }
+}
+
+/// Pointer to the access's word (or 64-bit element) number `delta`.
+fn word_ptr(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
+    match *a {
+        Access::Ssbo {
+            var,
+            heap_idx,
+            nu,
+            widx0,
+            wide,
+        } => {
+            let idx = iadd_const(ctx, widx0, delta);
+            let elem = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
+            let ptr_ty = ctx.w.ty_ptr(spv::SC_STORAGE_BUFFER, elem);
+            let zero = ctx.w.const_u32(0);
+            let ptr = match heap_idx {
+                Some(h) => ctx
+                    .w
+                    .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, h, zero, idx]),
+                None => ctx
+                    .w
+                    .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, zero, idx]),
+            };
+            mark_nu(ctx, ptr, nu)
+        }
+        Access::Bda { addr0, wide } => {
+            let step = if wide { 8 } else { 4 };
+            let addr = bda_addr_const(ctx, addr0, delta * step);
+            bda_ptr(ctx, addr, wide)
+        }
+    }
+}
+
+fn load_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
+    let ptr = word_ptr(ctx, a, delta);
+    let u32_ty = ctx.w.ty_u32();
+    match *a {
+        Access::Ssbo { nu, .. } => {
+            let v = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr]);
+            mark_nu(ctx, v, nu)
+        }
+        Access::Bda { .. } => ctx
+            .w
+            .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4]),
+    }
+}
+
+fn store_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32, value: u32) {
+    let ptr = word_ptr(ctx, a, delta);
+    match *a {
+        Access::Ssbo { .. } => ctx.w.emit_void(spv::OP_STORE, &[ptr, value]),
+        Access::Bda { .. } => ctx
+            .w
+            .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, 4]),
+    }
+}
+
+/// Props kind of a heap view (`None` props: an unannotated view is taken as raw).
+fn heap_kind(handle: &HandleKind) -> Option<(u32, bool)> {
+    match handle {
+        HandleKind::HeapView {
+            props: Some((p0, _)),
+            ..
+        } => Some((p0 & 0xFF, p0 & PROPS_UAV != 0)),
+        _ => None,
+    }
+}
+
+fn mask_of(ctx: &EmitCtx<'_>, v: V, fname: &str) -> Result<u32, String> {
+    ctx.const_u32_val(v)
+        .map(|m| m & 0xF)
+        .ok_or_else(|| format!("`{fname}`: component mask is not constant"))
+}
+
+fn buffer_load(
+    ctx: &mut EmitCtx<'_>,
+    fname: &str,
+    ret_ty: Ty,
+    args: &[V],
+    raw: bool,
+) -> Result<u32, String> {
+    let handle = lookup_handle(ctx, args[1], fname)?;
+    let (elem, n_fields) = ret_elem(ctx, ret_ty, fname)?;
+    if n_fields != 5 {
+        return Err(format!("`{fname}`: ResRet has {n_fields} fields, expected 5"));
+    }
+    let mask = if raw { mask_of(ctx, args[4], fname)? } else { 0xF };
+    let ret_spv = ctx.spv_ty(ret_ty)?;
+    let e_ty = elem_spv(ctx, elem);
+    let null = ctx.w.const_null(e_ty);
+    let mut parts = [null; 5];
+
+    if let Some((KIND_TYPED_BUFFER, uav)) = heap_kind(&handle) {
+        let HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } = handle
+        else {
+            unreachable!()
+        };
+        let sampled = match elem {
+            Elem::F32 | Elem::I32 => e_ty,
+            _ => return Err(format!("`{fname}`: typed buffer of 64-bit elements")),
+        };
+        let (var, img_ty) = ensure_heap_texel_var(ctx, sampled, uav);
+        let img = load_texel_image(ctx, var, img_ty, index_spv, non_uniform);
+        let coord = ctx.val(args[2])?;
+        let v4 = ctx.w.ty_vec(sampled, 4);
+        let texel = ctx.w.emit_res(
+            if uav {
+                spv::OP_IMAGE_READ
+            } else {
+                spv::OP_IMAGE_FETCH
+            },
+            v4,
+            &[img, coord],
+        );
+        mark_nu(ctx, texel, non_uniform);
+        for (c, p) in parts.iter_mut().take(4).enumerate() {
+            if mask >> c & 1 != 0 {
+                *p = ctx
+                    .w
+                    .emit_res(spv::OP_COMPOSITE_EXTRACT, sampled, &[texel, c as u32]);
+            }
+        }
+        parts[4] = ctx.w.const_u32(0);
+        return Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts));
+    }
+
+    let byte = byte_offset(ctx, &handle, args[2], args[3])?;
+    let access = begin_access(ctx, &handle, byte, false, fname)?;
+    let wpe = elem.words();
+    for c in 0..4u32 {
+        if mask >> c & 1 == 0 {
+            continue;
+        }
+        let mut w = [0u32; 2];
+        for (k, slot) in w.iter_mut().enumerate().take(wpe as usize) {
+            *slot = load_word(ctx, &access, c * wpe + k as u32);
+        }
+        parts[c as usize] = pack_elem(ctx, elem, &w[..wpe as usize]);
+    }
+    // the status word: every access is fully mapped
+    parts[4] = ctx.w.const_u32(0);
+    Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts))
+}
+
+fn buffer_store(
+    ctx: &mut EmitCtx<'_>,
+    fname: &str,
+    args: &[V],
+) -> Result<(), String> {
+    let handle = lookup_handle(ctx, args[1], fname)?;
+    let vals = &args[4..8];
+    let mask = mask_of(ctx, args[8], fname)?;
+    let elem = elem_of(ctx, ctx.val_ty(vals[0]))?;
+
+    if let Some((KIND_TYPED_BUFFER, uav)) = heap_kind(&handle) {
+        let HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } = handle
+        else {
+            unreachable!()
+        };
+        if !uav {
+            return Err(format!("`{fname}`: store to a read-only typed buffer"));
+        }
+        let sampled = match elem {
+            Elem::F32 | Elem::I32 => elem_spv(ctx, elem),
+            _ => return Err(format!("`{fname}`: typed buffer of 64-bit elements")),
+        };
+        let (var, img_ty) = ensure_heap_texel_var(ctx, sampled, true);
+        let img = load_texel_image(ctx, var, img_ty, index_spv, non_uniform);
+        let coord = ctx.val(args[2])?;
+        let mut comps = Vec::with_capacity(4);
+        for &v in vals {
+            comps.push(ctx.val(v)?);
+        }
+        let v4 = ctx.w.ty_vec(sampled, 4);
+        let texel = ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, v4, &comps);
+        ctx.w.emit_void(spv::OP_IMAGE_WRITE, &[img, coord, texel]);
+        return Ok(());
+    }
+
+    let byte = byte_offset(ctx, &handle, args[2], args[3])?;
+    let access = begin_access(ctx, &handle, byte, false, fname)?;
+    let wpe = elem.words();
+    for c in 0..4u32 {
+        if mask >> c & 1 == 0 {
+            continue;
+        }
+        let v = ctx.val(vals[c as usize])?;
+        for (k, w) in unpack_elem(ctx, elem, v).into_iter().enumerate() {
+            store_word(ctx, &access, c * wpe + k as u32, w);
+        }
+    }
+    Ok(())
+}
+
+/// Loads the texel-buffer image at `heap[index]`.
+fn load_texel_image(
+    ctx: &mut EmitCtx<'_>,
+    var: u32,
+    img_ty: u32,
+    index_spv: u32,
+    nu: bool,
+) -> u32 {
+    let u32_ty = ctx.w.ty_u32();
+    let idx = if nu {
+        ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);
+        ctx.w.capability(CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM);
+        ctx.w.capability(CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM);
+        let c = ctx.w.emit_res(spv::OP_COPY_OBJECT, u32_ty, &[index_spv]);
+        mark_nu(ctx, c, true)
+    } else {
+        index_spv
+    };
+    let ptr_ty = ctx.w.ty_ptr(spv::SC_UNIFORM_CONSTANT, img_ty);
+    let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, idx]);
+    mark_nu(ctx, ptr, nu);
+    let img = ctx.w.emit_res(spv::OP_LOAD, img_ty, &[ptr]);
+    mark_nu(ctx, img, nu)
+}
+
+// ---------------------------------------------------------------------------------------
+// buffer atomics
+// ---------------------------------------------------------------------------------------
+
+/// `atomicBinOp` / `atomicCompareExchange` on a buffer (raw, structured, root view).
+/// Image and typed-buffer handles return `Ok(None)` for `textures.rs`.
+fn buffer_atomic(
+    ctx: &mut EmitCtx<'_>,
+    fname: &str,
+    ret_ty: Ty,
+    args: &[V],
+    compare: bool,
+) -> Result<Option<Option<u32>>, String> {
+    let handle = lookup_handle(ctx, args[1], fname)?;
+    if let Some((kind, _)) = heap_kind(&handle) {
+        if (1..=KIND_TYPED_BUFFER).contains(&kind) {
+            return Ok(None);
+        }
+    }
+    let elem = elem_of(ctx, ret_ty)?;
+    let wide = match elem {
+        Elem::I32 => false,
+        Elem::I64 => {
+            ctx.w.capability(spv::CAP_INT64_ATOMICS);
+            true
+        }
+        _ => return Err(format!("`{fname}`: atomic on a non-integer element")),
+    };
+    // atomicBinOp:         [78, h, op, c0, c1, c2, value]
+    // atomicCompareExchange: [79, h, c0, c1, c2, compare, new]
+    let (c0, c1) = if compare {
+        (args[2], args[3])
+    } else {
+        (args[3], args[4])
+    };
+    let byte = byte_offset(ctx, &handle, c0, c1)?;
+    let access = begin_access(ctx, &handle, byte, wide, fname)?;
+    let nu = matches!(access, Access::Ssbo { nu: true, .. });
+    let ptr = word_ptr(ctx, &access, 0);
+    let res_ty = elem_spv(ctx, elem);
+    let scope = ctx.w.const_u32(spv::SCOPE_DEVICE);
+    let sem = ctx.w.const_u32(spv::MEM_SEM_NONE);
+    let id = if compare {
+        let cmp = ctx.val(args[5])?;
+        let new = ctx.val(args[6])?;
+        ctx.w.emit_res(
+            spv::OP_ATOMIC_COMPARE_EXCHANGE,
+            res_ty,
+            &[ptr, scope, sem, sem, new, cmp],
+        )
+    } else {
+        let code = ctx
+            .const_u32_val(args[2])
+            .ok_or_else(|| format!("`{fname}`: atomic op code is not constant"))?;
+        let op = match code {
+            0 => spv::OP_ATOMIC_I_ADD,
+            1 => spv::OP_ATOMIC_AND,
+            2 => spv::OP_ATOMIC_OR,
+            3 => spv::OP_ATOMIC_XOR,
+            4 => spv::OP_ATOMIC_S_MIN,
+            5 => spv::OP_ATOMIC_S_MAX,
+            6 => spv::OP_ATOMIC_U_MIN,
+            7 => spv::OP_ATOMIC_U_MAX,
+            8 => spv::OP_ATOMIC_EXCHANGE,
+            _ => return Err(format!("`{fname}`: unknown atomic op code {code}")),
+        };
+        let value = ctx.val(args[6])?;
+        ctx.w.emit_res(op, res_ty, &[ptr, scope, sem, value])
+    };
+    mark_nu(ctx, id, nu);
+    Ok(Some(Some(id)))
+}

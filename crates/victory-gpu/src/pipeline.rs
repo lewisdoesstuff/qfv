@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     /// Shared with the host pipelines made from it, which keep the one
     /// they were made with (a diagnostics build can translate again,
     /// `crate::reload`).

@@ -15,7 +15,7 @@ pub(crate) mod interp;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub(crate) struct Ty(pub(crate) u32);
 
 /// What the lowering made an instruction for, where it says so (counted by
 /// [`census`], nothing else reads it).
@@ -30,7 +30,7 @@ pub(crate) enum Tag {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeDef {
+pub(crate) enum TypeDef {
     Void,
     Int(u32),
     Float,
@@ -53,18 +53,18 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
-struct Global {
-    name: String,
-    ty: Ty,
+pub(crate) struct Global {
+    pub(crate) name: String,
+    pub(crate) ty: Ty,
     /// Its pointer type.
-    ptr: Ty,
-    space: u32,
+    pub(crate) ptr: Ty,
+    pub(crate) space: u32,
     /// An internal constant with this initialiser (a constant table).
-    init: Option<u32>,
+    pub(crate) init: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(crate) enum Const {
     Int(i64),
     Float(u32),
     Undef,
@@ -149,7 +149,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -169,9 +169,9 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
-    ty: Ty,
-    op: Op,
+pub(crate) struct Inst {
+    pub(crate) ty: Ty,
+    pub(crate) op: Op,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,10 +182,10 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
-    phis: Vec<u32>,
-    body: Vec<u32>,
-    term: Option<Term>,
+pub(crate) struct Block {
+    pub(crate) phis: Vec<u32>,
+    pub(crate) body: Vec<u32>,
+    pub(crate) term: Option<Term>,
 }
 
 /// Function attributes of a `dx.op` declaration.
@@ -198,11 +198,11 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
-    name: String,
-    ty: Ty,
-    attr: Option<Attr>,
-    body: bool,
+pub(crate) struct Func {
+    pub(crate) name: String,
+    pub(crate) ty: Ty,
+    pub(crate) attr: Option<Attr>,
+    pub(crate) body: bool,
 }
 
 /// A metadata node operand.
@@ -217,15 +217,15 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
-    types: Vec<TypeDef>,
+    pub(crate) types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
-    consts: Vec<(Ty, Const)>,
+    pub(crate) consts: Vec<(Ty, Const)>,
     const_ids: HashMap<(Ty, Const), u32>,
-    globals: Vec<Global>,
-    funcs: Vec<Func>,
+    pub(crate) globals: Vec<Global>,
+    pub(crate) funcs: Vec<Func>,
     func_ids: HashMap<String, u32>,
-    insts: Vec<Inst>,
-    blocks: Vec<Block>,
+    pub(crate) insts: Vec<Inst>,
+    pub(crate) blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
