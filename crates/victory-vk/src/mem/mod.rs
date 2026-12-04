@@ -101,18 +101,6 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
         } else {
             out.device_budget.min(os.budget)
         };
-        // Main 12-04 (runs 1307/1315): this driver counts host-pointer
-        // imports (class A, 2.5 GB) in the device heap's usage although they
-        // are host memory on a host-heap type; the residency feed then chased
-        // ~2.5 GB that freeing card memory cannot reach. Taken out when the
-        // Vulkan figure exceeds the OS's local usage by most of the imports.
-        // `VICTORY_VK_BUDGET_IMPORTS=keep` leaves the figure as it is.
-        let imports = host_import::live_bytes();
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let keep = *KEEP.get_or_init(|| std::env::var("VICTORY_VK_BUDGET_IMPORTS").as_deref() == Ok("keep"));
-        if !keep && imports > 0 && out.device_usage >= os.usage.saturating_add(imports / 4 * 3) {
-            out.device_usage -= imports;
-        }
     }
     out
 }

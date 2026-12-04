@@ -166,7 +166,6 @@ impl HostImport {
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
-        LIVE_BYTES.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
         Ok(HostImport {
             arena,
             memory,
@@ -180,7 +179,6 @@ impl HostImport {
     pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
         let device = dev.device.clone();
         let (buffer, memory) = (self.buffer, self.memory);
-        let len = self.range.end - self.range.start;
         // Runs 1120-1124's A/B: a freed import's card address may still be
         // named by a heap descriptor or an old recording.
         if keep_imports() {
@@ -199,29 +197,18 @@ impl HostImport {
                     device.destroy_buffer(buffer, None);
                     device.free_memory(memory, None);
                 }
-                LIVE_BYTES.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
             }),
         );
     }
 
     /// Frees it now (the caller knows the card is done: tests, teardown).
     pub fn destroy(self, dev: &Device) {
-        LIVE_BYTES.fetch_sub(self.range.end - self.range.start, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: ours; the caller knows the card is done with both.
         unsafe {
             dev.device.destroy_buffer(self.buffer, None);
             dev.device.free_memory(self.memory, None);
         }
     }
-}
-
-/// Bytes of live imports (main 12-04: `mem::budget` takes them out of the
-/// device heap's usage when the driver counts them there).
-pub static LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Live import bytes.
-pub fn live_bytes() -> u64 {
-    LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
