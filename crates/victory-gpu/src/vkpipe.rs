@@ -751,14 +751,17 @@ fn static_samplers(
         .collect()
 }
 
-/// DXIL to SPIR-V for one stage: from the translation cache, else converted
-/// and stored. The `Key` is the program's hash.
+/// DXIL to SPIR-V for one stage: deduplicated in memory by `Key` (Wave 47:
+/// reclaims ~3+ GiB of duplicate `Spirv` bytecode across pipelines sharing the
+/// same shader stage), else from the translation cache, else converted and
+/// stored. The `Key` is the program's hash.
 fn convert(
     b: &Backend,
     dxil: &[u8],
     stage: Stage,
     root: &RootLayout,
-) -> Result<(Spirv, [u8; 32]), Why> {
+) -> Result<(Arc<Spirv>, [u8; 32]), Why> {
+    use std::sync::{LazyLock, Weak};
     static TARGET: OnceLock<Target> = OnceLock::new();
     // The device facts of M0 (the target's defaults); vk-lead owns the
     // device-derived target (none in the backend yet).
@@ -770,18 +773,36 @@ fn convert(
             victory_vk::shader::dxil::extra_options_key()
         )
     });
+    static INTERN: LazyLock<Mutex<HashMap<[u8; 32], Weak<Spirv>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = Key::new(dxil, stage, root, target, rev);
-    if let Some(s) = b.cache.get(&key) {
-        return Ok((s, key.0));
+    if let Some(hit) = INTERN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key.0)
+        .and_then(Weak::upgrade)
+    {
+        return Ok((hit, key.0));
     }
-    let lib = Library::shared().map_err(|e| format!("no dxil-spirv: {e}"))?;
-    let s = lib
-        .convert_full(dxil, stage, root, target)
-        .map_err(|e| format!("{stage:?} does not convert: {e}"))?;
-    if let Err(e) = b.cache.put(&key, &s) {
-        tracing::debug!(error = %e, "vk: translation not cached");
+    let s = if let Some(s) = b.cache.get(&key) {
+        s
+    } else {
+        let lib = Library::shared().map_err(|e| format!("no dxil-spirv: {e}"))?;
+        let s = lib
+            .convert_full(dxil, stage, root, target)
+            .map_err(|e| format!("{stage:?} does not convert: {e}"))?;
+        if let Err(e) = b.cache.put(&key, &s) {
+            tracing::debug!(error = %e, "vk: translation not cached");
+        }
+        s
+    };
+    let mut map = INTERN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = map.get(&key.0).and_then(Weak::upgrade) {
+        return Ok((hit, key.0));
     }
-    Ok((s, key.0))
+    let arc = Arc::new(s);
+    map.insert(key.0, Arc::downgrade(&arc));
+    Ok((arc, key.0))
 }
 
 /// One shader's stage, translated with its part of the push block at `base`.
@@ -825,7 +846,7 @@ fn prepare(
     Ok((
         Prepared {
             stage,
-            spirv: Arc::new(spirv),
+            spirv,
             root,
             hash,
         },
@@ -941,7 +962,7 @@ impl GraphicsPso {
             let (spirv, hash) = convert(b, &dxil, Stage::Geometry, &root)?;
             Ok(Prepared {
                 stage: Stage::Geometry,
-                spirv: Arc::new(spirv),
+                spirv,
                 root,
                 hash,
             })
