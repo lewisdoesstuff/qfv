@@ -359,9 +359,16 @@ impl Core {
                             break;
                         }
                     };
-                    // A batch ends before an item that waits on a timeline:
-                    // what follows a wait never runs before it (L3, L5).
-                    if wait.is_some() && !cur.is_empty() {
+                    // A batch ends before an item that waits on a *different*
+                    // queue's timeline: what follows a cross-queue wait never
+                    // runs before it (L3, L5). Same-queue waits (`wq == qi`)
+                    // stay in the same `Batch` as a later `VkSubmitInfo2` with
+                    // their own `wait_semaphore_infos` (Wave 51), avoiding an
+                    // extra `vkQueueSubmit2` + `mem.before` + `mem.after`!
+                    if let Some((wq, _)) = wait
+                        && wq != qi
+                        && !cur.is_empty()
+                    {
                         self.hand(qi, &mut out, std::mem::take(&mut cur));
                     }
                     if wait.is_some() {

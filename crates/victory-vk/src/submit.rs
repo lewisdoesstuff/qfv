@@ -1125,10 +1125,6 @@ impl Shared {
                     given(st, 2, v);
                     w.push(sem(self.tl[2].semaphore, v));
                 }
-                if let Some((q, v)) = p.wait {
-                    given(st, q, v);
-                    w.push(sem(self.tl[q].semaphore, v));
-                }
                 // Bug B: behind every other queue's last prelude that wrote
                 // memory (once per value; a value Vulkan has, so no cycle).
                 if prep_wait() {
@@ -1142,7 +1138,15 @@ impl Shared {
                     }
                 }
             }
-            debug_assert!(i == 0 || p.wait.is_none(), "a batch ends before a wait");
+            if let Some((q, v)) = p.wait {
+                if i == 0 {
+                    given(st, q, v);
+                } else {
+                    debug_assert!(q == qi, "cross-queue waits must start a new batch");
+                    debug_assert!(v < p.item.value, "same-queue wait must precede item");
+                }
+                w.push(sem(self.tl[q].semaphore, v));
+            }
             let mut s = vec![sem(self.tl[qi].semaphore, p.item.value)];
             if let Work::Present { id } = p.item.work {
                 // The swapchain image is ready (binary; only the blit waits).
