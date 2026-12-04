@@ -361,12 +361,20 @@ pub struct MemRelease {
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
 /// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post]`.
 static REL_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Wave 49: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes]`.
+static REL_HASH_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn take_rel_sub_report() -> String {
     let b = victory_mem::engine::take_begin_sub_ns();
     let r: [u64; 8] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
+    let hs: [u64; 4] = std::array::from_fn(|i| REL_HASH_STATS[i].swap(0, Ordering::Relaxed));
+    let hash_gb_s = if r[3] > 0 {
+        hs[2] as f64 / r[3] as f64
+    } else {
+        0.0
+    };
     format!(
-        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0} judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
         b[0] as f64 / 1e6,
         b[1] as f64 / 1e6,
         b[2] as f64 / 1e6,
@@ -376,6 +384,11 @@ fn take_rel_sub_report() -> String {
         r[1] as f64 / 1e6,
         r[2] as f64 / 1e6,
         r[3] as f64 / 1e6,
+        hs[0],
+        hs[1],
+        hs[2] as f64 / (1024.0 * 1024.0),
+        hs[3] as f64 / (1024.0 * 1024.0),
+        hash_gb_s,
         r[4] as f64 / 1e6,
         r[5] as f64 / 1e6,
         r[6] as f64 / 1e6,
@@ -931,8 +944,12 @@ impl MemRelease {
             PREHASH_SCRATCH.with(|pre_cell| {
                 JUDGED_SCRATCH.with(|judged_cell| {
                     let mut prehashed = pre_cell.borrow_mut();
-                    prehashed.clear();
-                    prehashed.resize(n, None);
+                    // Wave 49: grow lazily and never zero `0..n` on the main
+                    // thread — `hash_slice` writes every slot in `0..n`
+                    // (`None` when `base == 0`, `Some(...)` otherwise).
+                    if prehashed.len() < n {
+                        prehashed.resize(n, None);
+                    }
                     let hash_slice =
                         |lo: usize, dst_slice: &mut [Option<victory_mem::guard::PrehashedRun>]| {
                             for (j, slot) in dst_slice.iter_mut().enumerate() {
@@ -940,6 +957,7 @@ impl MemRelease {
                                 let run = pushes[i].0;
                                 let base = raw_ptrs[push_page_idx[i]];
                                 if base == 0 {
+                                    *slot = None;
                                     continue;
                                 }
                                 // SAFETY: `base` is valid for `PAGE` bytes for the
@@ -973,13 +991,13 @@ impl MemRelease {
                             hash_slice(lo, dst_slice);
                         });
                     } else {
-                        hash_slice(0, &mut prehashed);
+                        hash_slice(0, &mut prehashed[..n]);
                     }
                     par_hash_ns = t_ph.elapsed().as_nanos() as u64;
 
                     let t_judge = std::time::Instant::now();
                     let mut judged = judged_cell.borrow_mut();
-                    engine.guards.judge_prehashed_opt(&prehashed, &mut judged);
+                    engine.guards.judge_prehashed_opt(&prehashed[..n], &mut judged);
                     judge_ns = t_judge.elapsed().as_nanos() as u64;
 
                     let t_copy = std::time::Instant::now();
@@ -996,6 +1014,13 @@ impl MemRelease {
                             counters.unchanged_bytes += u64::from(run.len);
                         }
                     }
+                    REL_HASH_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    REL_HASH_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
+                    REL_HASH_STATS[2].fetch_add(
+                        counters.pushed_bytes + counters.unchanged_bytes,
+                        Ordering::Relaxed,
+                    );
+                    REL_HASH_STATS[3].fetch_add(counters.pushed_bytes, Ordering::Relaxed);
                     if budget > 0 {
                         for (i, &changed) in judged.iter().enumerate() {
                             if !changed {

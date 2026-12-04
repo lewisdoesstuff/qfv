@@ -413,12 +413,80 @@ fn word(b: &[u8; 64], i: usize) -> u64 {
 /// bijection in each lane for the others fixed). Not cryptographic; made to
 /// make an accidental collision negligible (~2^-64 per comparison).
 /// ~10 GB/s on a Threadripper 1920X (Zen 1) with the release profile.
+/// Wave 49: 4× 256-bit VAES lanes (128 B/iter = 4 `vaesenc` instructions per
+/// 128 bytes vs 22 in `hash_unit_avx2` — 5.5× fewer instructions and full AES
+/// 128-bit nonlinear avalanche per lane). Eliminates past-end software
+/// prefetches (Zen 3 hardware stride prefetcher covers sequential 4 KiB pages).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "vaes,avx2")]
+unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut a = _mm256_loadu_si256(SEEDS.as_ptr().cast());
+        let mut b = _mm256_loadu_si256(SEEDS.as_ptr().add(4).cast());
+        let mut c = _mm256_xor_si256(a, _mm256_set1_epi64x(0x517c_c1b7_2722_0a95u64 as i64));
+        let mut d = _mm256_xor_si256(b, _mm256_set1_epi64x(0x94d0_49bb_1331_11ebu64 as i64));
+        let mut p = unit.as_ptr();
+        let end = p.add(unit.len());
+        while p < end {
+            a = _mm256_aesenc_epi128(a, _mm256_loadu_si256(p.cast()));
+            b = _mm256_aesenc_epi128(b, _mm256_loadu_si256(p.add(32).cast()));
+            c = _mm256_aesenc_epi128(c, _mm256_loadu_si256(p.add(64).cast()));
+            d = _mm256_aesenc_epi128(d, _mm256_loadu_si256(p.add(96).cast()));
+            p = p.add(128);
+        }
+        // Extra rounds so even the last 128 bytes get 3+ full AES rounds of diffusion.
+        let k = _mm256_loadu_si256(SEEDS.as_ptr().cast());
+        a = _mm256_aesenc_epi128(a, c);
+        b = _mm256_aesenc_epi128(b, d);
+        a = _mm256_aesenc_epi128(a, b);
+        a = _mm256_aesenc_epi128(a, k);
+        let mut lanes = [0u64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), a);
+        let mut h = 0u64;
+        for (i, lane) in lanes.iter().enumerate() {
+            h = fmix(h ^ lane.rotate_left(13 * i as u32));
+        }
+        h
+    }
+}
+
+/// Wave 49: 4× 128-bit AES-NI fallback (64 B/iter = 4 `aesenc` instructions)
+/// for x86-64 CPUs with AES-NI but without VAES.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hash_unit_aes(unit: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut a = _mm_loadu_si128(SEEDS.as_ptr().cast());
+        let mut b = _mm_loadu_si128(SEEDS.as_ptr().add(2).cast());
+        let mut c = _mm_loadu_si128(SEEDS.as_ptr().add(4).cast());
+        let mut d = _mm_loadu_si128(SEEDS.as_ptr().add(6).cast());
+        let mut p = unit.as_ptr();
+        let end = p.add(unit.len());
+        while p < end {
+            a = _mm_aesenc_si128(a, _mm_loadu_si128(p.cast()));
+            b = _mm_aesenc_si128(b, _mm_loadu_si128(p.add(16).cast()));
+            c = _mm_aesenc_si128(c, _mm_loadu_si128(p.add(32).cast()));
+            d = _mm_aesenc_si128(d, _mm_loadu_si128(p.add(48).cast()));
+            p = p.add(64);
+        }
+        let k = _mm_loadu_si128(SEEDS.as_ptr().cast());
+        a = _mm_aesenc_si128(a, c);
+        b = _mm_aesenc_si128(b, d);
+        a = _mm_aesenc_si128(a, b);
+        a = _mm_aesenc_si128(a, k);
+        let mut lanes = [0u64; 2];
+        _mm_storeu_si128(lanes.as_mut_ptr().cast(), a);
+        fmix(lanes[0] ^ fmix(lanes[1]))
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
     use std::arch::x86_64::*;
-    // Wave 30: 4× 256-bit (16× u64) lanes, 128 bytes/iter + prefetch 256 B ahead.
-    // Hides Zen 3 `_mm256_mul_epu32` latency and L2/L3 miss latency.
+    // Wave 30: 4× 256-bit (16× u64) lanes, 128 bytes/iter.
     unsafe {
         let mut a = _mm256_loadu_si256(SEEDS.as_ptr().cast());
         let mut b = _mm256_loadu_si256(SEEDS.as_ptr().add(4).cast());
@@ -429,8 +497,6 @@ unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
         while p < end {
-            _mm_prefetch(p.add(256).cast(), _MM_HINT_T0);
-            _mm_prefetch(p.add(320).cast(), _MM_HINT_T0);
             let v0 = _mm256_loadu_si256(p.cast());
             let v1 = _mm256_loadu_si256(p.add(32).cast());
             let v2 = _mm256_loadu_si256(p.add(64).cast());
@@ -466,9 +532,16 @@ unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
 pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
     debug_assert_eq!(unit.len(), UNIT as usize);
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: `avx2` feature checked at runtime; `unit.len() == 4096` is a multiple of 64.
-        return unsafe { hash_unit_avx2(unit) };
+    {
+        if std::is_x86_feature_detected!("vaes") && std::is_x86_feature_detected!("avx2") {
+            return unsafe { hash_unit_vaes(unit) };
+        }
+        if std::is_x86_feature_detected!("aes") {
+            return unsafe { hash_unit_aes(unit) };
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { hash_unit_avx2(unit) };
+        }
     }
     let mut l = SEEDS;
     let (chunks, rest) = unit.as_chunks::<64>();

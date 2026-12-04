@@ -429,7 +429,10 @@ pub(crate) fn heap_gone(at: usize) {
 fn release_slots() {
     let mut gone = Vec::new();
     for s in rev_shards() {
-        let map = std::mem::take(&mut *s.lock().unwrap_or_else(|e| e.into_inner()));
+        let map = std::mem::replace(
+            &mut *s.lock().unwrap_or_else(|e| e.into_inner()),
+            Rev::sharded(),
+        );
         gone.extend(map.by_slot);
     }
     if gone.is_empty() {
@@ -1770,44 +1773,197 @@ struct KeySlots {
     pending: u32,
 }
 
+/// Wave 49: direct-indexed `slot -> Named` map backed by a dense `Vec<Named>`
+/// and a `slot >> shift -> u32` index table (`u32::MAX` = absent).
+/// Eliminates `FxHashMap<u32, Named>` hashing & 152-byte bucket probing in
+/// `Rev::remove` (2.44% of exe, CPI 2.04) and `Rev::set` (2.07%, CPI 2.15)
+/// while keeping RAM overhead tiny (~4.8 MB across all 64 shards).
+#[derive(Default)]
+struct SlotMap {
+    idx: Vec<u32>,
+    entries: Vec<Named>,
+    slots: Vec<u32>,
+    shift: u8,
+}
+
+impl SlotMap {
+    const EMPTY: u32 = u32::MAX;
+
+    fn with_shift(shift: u8) -> Self {
+        Self {
+            idx: Vec::new(),
+            entries: Vec::new(),
+            slots: Vec::new(),
+            shift,
+        }
+    }
+
+    #[inline]
+    fn key(&self, slot: u32) -> usize {
+        (slot >> self.shift) as usize
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn get(&self, slot: &u32) -> Option<&Named> {
+        let k = self.key(*slot);
+        let i = *self.idx.get(k)?;
+        if i == Self::EMPTY {
+            None
+        } else {
+            Some(&self.entries[i as usize])
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, slot: &u32) -> Option<&mut Named> {
+        let k = self.key(*slot);
+        let i = *self.idx.get(k)?;
+        if i == Self::EMPTY {
+            None
+        } else {
+            Some(&mut self.entries[i as usize])
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u32, n: Named) -> Option<Named> {
+        let k = self.key(slot);
+        if k >= self.idx.len() {
+            self.idx.resize(k + 1, Self::EMPTY);
+        }
+        let i = self.idx[k];
+        if i != Self::EMPTY {
+            Some(std::mem::replace(&mut self.entries[i as usize], n))
+        } else {
+            let new_i = self.entries.len() as u32;
+            self.entries.push(n);
+            self.slots.push(slot);
+            self.idx[k] = new_i;
+            None
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: &u32) -> Option<Named> {
+        let k = self.key(*slot);
+        let i = *self.idx.get(k)?;
+        if i == Self::EMPTY {
+            return None;
+        }
+        self.idx[k] = Self::EMPTY;
+        let idx = i as usize;
+        let removed = self.entries.swap_remove(idx);
+        self.slots.swap_remove(idx);
+        if idx < self.slots.len() {
+            let moved_slot = self.slots[idx];
+            let moved_k = self.key(moved_slot);
+            self.idx[moved_k] = i;
+        }
+        Some(removed)
+    }
+}
+
+impl std::ops::Index<&u32> for SlotMap {
+    type Output = Named;
+    fn index(&self, slot: &u32) -> &Named {
+        self.get(slot).expect("slot present in SlotMap")
+    }
+}
+
+impl IntoIterator for SlotMap {
+    type Item = (u32, Named);
+    type IntoIter = std::iter::Zip<std::vec::IntoIter<u32>, std::vec::IntoIter<Named>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.into_iter().zip(self.entries)
+    }
+}
+
 /// TexKey → the slots whose records name it, and each slot's entry. Slots
 /// that name no texture (buffers, nulls without a key) are in neither map.
 #[derive(Default)]
 struct Rev {
-    // FxHash (main 12-04, WPR 1320: SipHash on the mirror path).
-    by_slot: victory_mem::fxhash::FxHashMap<u32, Named>,
+    by_slot: SlotMap,
     by_key: victory_mem::fxhash::FxHashMap<TexKey, KeySlots>,
     /// The size at which the next sweep of released textures runs.
     prune_at: usize,
 }
 
 impl Rev {
+    fn sharded() -> Self {
+        Self {
+            by_slot: SlotMap::with_shift(REV_SHARDS.trailing_zeros() as u8),
+            by_key: Default::default(),
+            prune_at: 0,
+        }
+    }
+
     /// `slot` holds `n` now. True when that gives a texture its **first**
     /// name (WP-M28): `n` names a texture (`texture_id` not 0) that no slot
     /// named before (`counts` was 0: a first slot of the key, or another
     /// texture of the key than the slots held). The caller tells
     /// `vk_tex::on_named` once its lock is let go.
     fn set(&mut self, slot: u32, n: Named) -> bool {
-        // Wave 23: fast-path when `slot` already names the exact same texture
-        // key and id with the same pending status — update in-place without
-        // touching `by_key` or `BTreeSet`.
-        if let Some(cur) = self.by_slot.get_mut(&slot)
-            && cur.key == n.key
-            && cur.texture_id == n.texture_id
-            && cur.image.is_some() == n.image.is_some()
-        {
-            *cur = n;
-            return false;
+        // Wave 23 + Wave 49: direct-indexed fast path; if `slot` already holds
+        // the exact same texture key/id/pending status, update in-place with
+        // one array load and zero `by_key` lookups.
+        let prev = if let Some(cur) = self.by_slot.get_mut(&slot) {
+            if cur.key == n.key
+                && cur.texture_id == n.texture_id
+                && cur.image.is_some() == n.image.is_some()
+            {
+                *cur = n;
+                return false;
+            }
+            Some((cur.key, cur.image.is_none()))
+        } else {
+            None
+        };
+        // Detach the slot's previous key (if any) before attaching `n.key`.
+        // Keep exact `first` semantics when `old_key == n.key`: `slot` already
+        // belonged to `n.key` before this write, so update `by_key[n.key]` in
+        // place without removing and re-inserting `slot` or the key.
+        if let Some((old_key, old_pending)) = prev {
+            if old_key == n.key {
+                let ent = self.by_key.entry(n.key).or_default();
+                let first = n.texture_id != 0
+                    && !((ent.id == 0 || ent.id == n.texture_id) && !ent.slots.is_empty());
+                ent.pending = ent.pending.saturating_sub(u32::from(old_pending));
+                if n.texture_id != 0 {
+                    if ent.id != 0 && ent.id != n.texture_id {
+                        std::mem::take(&mut ent.slots).for_each(|s| {
+                            if s != slot {
+                                self.by_slot.remove(&s);
+                                slot_tex(s, 0);
+                            }
+                        });
+                        ent.pending = 0;
+                        ent.slots.insert(slot);
+                    }
+                    ent.id = n.texture_id;
+                }
+                ent.pending += u32::from(n.image.is_none());
+                slot_tex(slot, n.texture_id);
+                self.by_slot.insert(slot, n);
+                return first;
+            }
+            if let Some(ent) = self.by_key.get_mut(&old_key) {
+                ent.slots.remove(slot);
+                ent.pending = ent.pending.saturating_sub(u32::from(old_pending));
+                if ent.slots.is_empty() {
+                    self.by_key.remove(&old_key);
+                }
+            }
         }
-        // Wave 8: direct check without allocating a temporary `Vec<u32>` under
-        // the global `rev()` lock.
-        let first = n.texture_id != 0
-            && !self
-                .by_key
-                .get(&n.key)
-                .is_some_and(|e| (e.id == 0 || e.id == n.texture_id) && !e.slots.is_empty());
-        self.remove(slot);
+        // Wave 49: single `by_key.entry(n.key)` lookup for both `first` check
+        // and insertion (eliminates hashing the 72-byte `TexKey` twice).
         let ent = self.by_key.entry(n.key).or_default();
+        let first = n.texture_id != 0
+            && !((ent.id == 0 || ent.id == n.texture_id) && !ent.slots.is_empty());
         if n.texture_id != 0 {
             if ent.id != 0 && ent.id != n.texture_id {
                 // Another texture of this key: the slots of the one that went
@@ -1937,7 +2093,7 @@ const REV_SHARDS: usize = 64;
 
 fn rev_shards() -> &'static [Mutex<Rev>; REV_SHARDS] {
     static REV: OnceLock<[Mutex<Rev>; REV_SHARDS]> = OnceLock::new();
-    REV.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+    REV.get_or_init(|| std::array::from_fn(|_| Mutex::new(Rev::sharded())))
 }
 
 #[inline]
