@@ -337,6 +337,103 @@ pub struct Heap {
     image: Option<(usize, u64)>,
     /// CPU shadow of binding 2: two words per slot (empty without it).
     image_shadow: Box<[AtomicU64]>,
+    /// Self-verified direct 16-byte descriptor packers for storage/uniform
+    /// buffers (skipping `vkGetDescriptorEXT` per slot write).
+    fast_storage: Option<FastBufDesc>,
+    fast_uniform: Option<FastBufDesc>,
+}
+
+/// Verified direct 16-byte packer for `STORAGE_BUFFER` / `UNIFORM_BUFFER`
+/// descriptors (`VICTORY_VK_FAST_BUF_DESC=0` disables).
+#[derive(Clone, Copy, Debug)]
+struct FastBufDesc {
+    /// `lo = address | lo_mask`, `hi = ((len - len_sub) as u32 as u64) | hi_mask`.
+    lo_mask: u64,
+    hi_mask: u64,
+    len_sub: u64,
+}
+
+impl FastBufDesc {
+    fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_FAST_BUF_DESC").map_or(true, |v| v != "0")
+        })
+    }
+
+    #[inline]
+    fn pack(self, address: u64, len: u64) -> Option<[u8; 16]> {
+        if len == 0 || len > u32::MAX as u64 {
+            return None;
+        }
+        let lo = address | self.lo_mask;
+        let hi = ((len - self.len_sub) & 0xffff_ffff) | self.hi_mask;
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&lo.to_le_bytes());
+        out[8..].copy_from_slice(&hi.to_le_bytes());
+        Some(out)
+    }
+
+    fn probe(
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        ty: vk::DescriptorType,
+        size: usize,
+    ) -> (Option<Self>, [u8; 16]) {
+        const CASES: [(u64, u64); 4] = [
+            (0x0000_0010_0000_0000, 0x1000),
+            (0x0000_0023_4567_89c0, 0x12340),
+            (0x0000_0001_2345_6780, 0x4000_0000),
+            (0x0000_0000_0002_0010, 0x10),
+        ];
+        let mut got = [[0u8; 16]; 4];
+        if !Self::enabled() || size == 0 || size > 16 {
+            return (None, [0u8; 16]);
+        }
+        for (i, &(address, len)) in CASES.iter().enumerate() {
+            let info = vk::DescriptorAddressInfoEXT::default()
+                .address(address)
+                .range(len);
+            let data = if ty == vk::DescriptorType::UNIFORM_BUFFER {
+                vk::DescriptorDataEXT {
+                    p_uniform_buffer: &info,
+                }
+            } else {
+                vk::DescriptorDataEXT {
+                    p_storage_buffer: &info,
+                }
+            };
+            let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+            // SAFETY: valid get info; `size <= 16`.
+            unsafe { dbuf.get_descriptor(&get, &mut got[i][..size]) };
+        }
+        let lo0 = u64::from_le_bytes(got[0][..8].try_into().unwrap());
+        let hi0 = u64::from_le_bytes(got[0][8..].try_into().unwrap());
+        let (a0, l0) = CASES[0];
+        for len_sub in [0u64, 1u64] {
+            if lo0 & a0 != a0 {
+                continue;
+            }
+            let lo_mask = lo0 ^ a0;
+            let len_word = (l0 - len_sub) & 0xffff_ffff;
+            if (hi0 & 0xffff_ffff) != len_word {
+                continue;
+            }
+            let hi_mask = hi0 & !0xffff_ffffu64;
+            let cand = FastBufDesc {
+                lo_mask,
+                hi_mask,
+                len_sub,
+            };
+            if CASES
+                .iter()
+                .zip(got.iter())
+                .all(|(&(a, l), expected)| cand.pack(a, l).as_ref() == Some(expected))
+            {
+                return (Some(cand), got[0]);
+            }
+        }
+        (None, got[0])
+    }
 }
 
 /// r1w (Neon's review 12-03, the device losses of runs 1226-1234): binding 2
@@ -599,6 +696,10 @@ impl Heap {
             }
         };
 
+        let (fast_storage, s_sample) =
+            FastBufDesc::probe(dbuf, vk::DescriptorType::STORAGE_BUFFER, sizes.storage);
+        let (fast_uniform, u_sample) =
+            FastBufDesc::probe(dbuf, vk::DescriptorType::UNIFORM_BUFFER, sizes.uniform);
         let mut heap = Heap {
             root_views,
             address: buf.address,
@@ -617,7 +718,19 @@ impl Heap {
             texel_shadow: zeroed_atomics(if with_texel { slots as usize * 2 } else { 0 }),
             image: image_base.map(|t| (t as usize, image_stride)),
             image_shadow: zeroed_atomics(if with_image { slots as usize * 2 } else { 0 }),
+            fast_storage,
+            fast_uniform,
         };
+        static PROBE_SAID: std::sync::Once = std::sync::Once::new();
+        PROBE_SAID.call_once(|| {
+            tracing::info!(
+                fast_storage = ?fast_storage,
+                fast_uniform = ?fast_uniform,
+                s_sample = %format_args!("{s_sample:02x?}"),
+                u_sample = %format_args!("{u_sample:02x?}"),
+                "vk: fast buffer descriptor probe (VICTORY_VK_FAST_BUF_DESC)"
+            );
+        });
         for kind in NullKind::ALL {
             let mut tmp = [0u8; 16];
             heap.null_bytes(dev, kind, &mut tmp);
@@ -785,6 +898,11 @@ impl Heap {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
+        if self.texel_shadow[i].load(Ordering::Relaxed) == lo
+            && self.texel_shadow[i + 1].load(Ordering::Relaxed) == hi
+        {
+            return;
+        }
         self.texel_shadow[i].store(lo, Ordering::Relaxed);
         self.texel_shadow[i + 1].store(hi, Ordering::Relaxed);
         self.store_texel_heap(base, stride, slot, lo, hi);
@@ -800,6 +918,11 @@ impl Heap {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
+        if self.image_shadow[i].load(Ordering::Relaxed) == lo
+            && self.image_shadow[i + 1].load(Ordering::Relaxed) == hi
+        {
+            return;
+        }
         self.image_shadow[i].store(lo, Ordering::Relaxed);
         self.image_shadow[i + 1].store(hi, Ordering::Relaxed);
         self.store_texel_heap(base, stride, slot, lo, hi);
@@ -951,6 +1074,23 @@ impl Heap {
         d: &BufferDesc,
         title: Option<victory_mem::Range>,
     ) -> Result<Option<victory_mem::Range>> {
+        self.write_buffer_fast(dev, slot, d, title, true, true)
+    }
+
+    /// Wave 9: fast path for descriptor sync where the caller already knows
+    /// whether the slot previously held an image (`was_image`) or a pinned
+    /// Class B title range (`had_title`). Skipping `clear_image` and
+    /// `swap_title` when false avoids touching two 16 MiB shadow arrays per
+    /// buffer descriptor write (keeping the hot working set inside L3 cache).
+    pub fn write_buffer_fast(
+        &self,
+        dev: &Device,
+        slot: u32,
+        d: &BufferDesc,
+        title: Option<victory_mem::Range>,
+        was_image: bool,
+        had_title: bool,
+    ) -> Result<Option<victory_mem::Range>> {
         self.check(slot)?;
         let dbuf = dev
             .dbuf
@@ -959,29 +1099,37 @@ impl Heap {
         let mut tmp = [0u8; 16];
         match *d {
             BufferDesc::Cbv { address, len } if len > 0 && cbv_ssbo() => {
-                let info = vk::DescriptorAddressInfoEXT::default()
-                    .address(address)
-                    .range(len);
-                let get = vk::DescriptorGetInfoEXT::default()
-                    .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .data(vk::DescriptorDataEXT {
-                        p_storage_buffer: &info,
-                    });
-                // SAFETY: valid get info; the slice is the driver's size, at most 16.
-                unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage]) };
+                if let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) {
+                    tmp = packed;
+                } else {
+                    let info = vk::DescriptorAddressInfoEXT::default()
+                        .address(address)
+                        .range(len);
+                    let get = vk::DescriptorGetInfoEXT::default()
+                        .ty(vk::DescriptorType::STORAGE_BUFFER)
+                        .data(vk::DescriptorDataEXT {
+                            p_storage_buffer: &info,
+                        });
+                    // SAFETY: valid get info; the slice is the driver's size, at most 16.
+                    unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage]) };
+                }
             }
             BufferDesc::Cbv { .. } if cbv_ssbo() => tmp = self.nulls[NullKind::Storage.index()],
             BufferDesc::Cbv { address, len } if len > 0 => {
-                let info = vk::DescriptorAddressInfoEXT::default()
-                    .address(address)
-                    .range(len);
-                let get = vk::DescriptorGetInfoEXT::default()
-                    .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                    .data(vk::DescriptorDataEXT {
-                        p_uniform_buffer: &info,
-                    });
-                // SAFETY: valid get info; the slice is the driver's size, at most 16.
-                unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform]) };
+                if let Some(packed) = self.fast_uniform.and_then(|f| f.pack(address, len)) {
+                    tmp = packed;
+                } else {
+                    let info = vk::DescriptorAddressInfoEXT::default()
+                        .address(address)
+                        .range(len);
+                    let get = vk::DescriptorGetInfoEXT::default()
+                        .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                        .data(vk::DescriptorDataEXT {
+                            p_uniform_buffer: &info,
+                        });
+                    // SAFETY: valid get info; the slice is the driver's size, at most 16.
+                    unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform]) };
+                }
             }
             BufferDesc::Cbv { .. } => tmp = self.nulls[NullKind::Uniform.index()],
             BufferDesc::Storage { address, len, writable } if len > 0 => {
@@ -998,16 +1146,20 @@ impl Heap {
                         );
                     }
                 }
-                let info = vk::DescriptorAddressInfoEXT::default()
-                    .address(address)
-                    .range(len);
-                let get = vk::DescriptorGetInfoEXT::default()
-                    .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .data(vk::DescriptorDataEXT {
-                        p_storage_buffer: &info,
-                    });
-                // SAFETY: as above.
-                unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage]) };
+                if let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) {
+                    tmp = packed;
+                } else {
+                    let info = vk::DescriptorAddressInfoEXT::default()
+                        .address(address)
+                        .range(len);
+                    let get = vk::DescriptorGetInfoEXT::default()
+                        .ty(vk::DescriptorType::STORAGE_BUFFER)
+                        .data(vk::DescriptorDataEXT {
+                            p_storage_buffer: &info,
+                        });
+                    // SAFETY: as above.
+                    unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage]) };
+                }
             }
             BufferDesc::Storage { .. } => tmp = self.nulls[NullKind::Storage.index()],
             BufferDesc::Texel {
@@ -1018,8 +1170,15 @@ impl Heap {
             } => tmp = self.texel_bytes(dbuf, address, len, format, writable),
         }
         self.store(slot, &tmp);
-        self.clear_image(slot);
-        Ok(self.swap_title(slot, title))
+        if was_image {
+            self.clear_image(slot);
+        }
+        let old = if title.is_some() || had_title {
+            self.swap_title(slot, title)
+        } else {
+            None
+        };
+        Ok(old)
     }
 
     /// An image view's descriptor into `slot` (bytes cached by `ViewCache`,

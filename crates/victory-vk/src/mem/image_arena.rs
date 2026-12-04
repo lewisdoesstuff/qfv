@@ -75,6 +75,39 @@ pub struct ImageArena {
     quarantine: Vec<(vk::DeviceMemory, u64, std::time::Instant)>,
 }
 
+/// Main 12-04 (Wave 8): block size for `class_small` (`< 1 MiB` textures),
+/// `VICTORY_VK_SMALL_BLOCK_MB` (default 4 MiB, clamped to `<= block_bytes`).
+/// 32 MiB blocks for `< 1 MiB` textures trapped 1.32 GB of free holes across 68
+/// partially-empty blocks after residency shrinks; 4 MiB blocks empty and return
+/// to WDDM cleanly.
+fn small_block_bytes(block_bytes: u64) -> u64 {
+    static SZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let want = *SZ.get_or_init(|| {
+        let mb: u64 = std::env::var("VICTORY_VK_SMALL_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        mb.max(1).saturating_mul(1 << 20)
+    });
+    want.min(block_bytes)
+}
+
+/// Main 12-04 (Wave 7): images at least this large (`VICTORY_VK_DEDICATED_MIN_MB`,
+/// default 4 MiB; 0 disables) get their own `vkAllocateMemory` block instead of
+/// sub-allocating inside 32 MiB arena blocks. When residency shrinks or retires
+/// a large texture, 100% of its VRAM returns to WDDM with zero fragmentation
+/// slack and zero block-drain moves.
+fn dedicated_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let mb: u64 = std::env::var("VICTORY_VK_DEDICATED_MIN_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        mb.saturating_mul(1 << 20)
+    })
+}
+
 /// Main 12-04 (runs 1319/1320: device lost with the drain freeing blocks;
 /// 1321 with empty blocks kept: none): an emptied block goes back to the
 /// driver this long after (`VICTORY_VK_ARENA_QUARANTINE_MS`, default 5000;
@@ -185,9 +218,11 @@ impl ImageArena {
             .ok_or(Error::Unsupported("no device-local memory for this image"))?;
         let size = req.size;
         let align = req.alignment.max(1);
-        // A request that cannot fit in a block with its alignment slack gets
-        // its own memory.
-        if size.saturating_add(align - 1) > self.block_bytes {
+        // A request that cannot fit in a block with its alignment slack, or
+        // meets `dedicated_min()` (Wave 7: large textures return 100% of VRAM
+        // on shrink/free with zero arena fragmentation), gets its own memory.
+        let ded_min = dedicated_min();
+        if size.saturating_add(align - 1) > self.block_bytes || (ded_min > 0 && size >= ded_min) {
             let memory = allocate(dev, ty, size)?;
             let block = self.insert(Block {
                 memory,
@@ -209,6 +244,11 @@ impl ImageArena {
             });
         }
         let class = class_of(size);
+        let target_block_bytes = if class == 0 && !first_fit() {
+            small_block_bytes(self.block_bytes)
+        } else {
+            self.block_bytes
+        };
         self.say_shape();
         // The fullest block of this type and class that fits (first fit by
         // index with VICTORY_VK_ARENA_FIT=first: every class is 0 then).
@@ -217,8 +257,12 @@ impl ImageArena {
             .iter()
             .enumerate()
             .filter(|(_, s)| {
-                s.as_ref()
-                    .is_some_and(|b| !b.dedicated && b.ty == ty && (b.class == class || b.used == 0))
+                s.as_ref().is_some_and(|b| {
+                    !b.dedicated
+                        && b.ty == ty
+                        && (b.class == class
+                            || (b.used == 0 && b.bytes == target_block_bytes))
+                })
             })
             .filter(|(i, _)| !self.draining.contains(&(*i as u32)))
             .map(|(i, _)| i)
@@ -242,17 +286,18 @@ impl ImageArena {
         let (bi, offset) = match found {
             Some(hit) => hit,
             None => {
-                let memory = allocate(dev, ty, self.block_bytes)?;
+                let block_sz = target_block_bytes.max(size.saturating_add(align - 1));
+                let memory = allocate(dev, ty, block_sz)?;
                 let bi = self.insert(Block {
                     memory,
-                    bytes: self.block_bytes,
+                    bytes: block_sz,
                     ty,
                     dedicated: false,
-                    free: vec![(0, self.block_bytes)],
+                    free: vec![(0, block_sz)],
                     used: 0,
                     class,
                 });
-                self.driver_bytes += self.block_bytes;
+                self.driver_bytes += block_sz;
                 let b = self.blocks[bi].as_mut().expect("block just inserted");
                 // The block is empty and at least `size + align - 1` bytes,
                 // so the first fit always succeeds.
@@ -302,13 +347,18 @@ impl ImageArena {
         if *KEEP.get_or_init(|| std::env::var("VICTORY_VK_ARENA_KEEP_EMPTY").as_deref() == Ok("1")) {
             return;
         }
-        // An empty standard block stays warm as the one spare; any further
-        // empty block goes back to the driver.
+        // An empty standard block stays warm as the one spare of its block
+        // size; any further empty block goes back to the driver.
+        let my_bytes = b.bytes;
         let spare_elsewhere = self
             .blocks
             .iter()
             .enumerate()
-            .any(|(i, s)| i != bi && s.as_ref().is_some_and(|o| !o.dedicated && o.used == 0));
+            .any(|(i, s)| {
+                i != bi
+                    && s.as_ref()
+                        .is_some_and(|o| !o.dedicated && o.used == 0 && o.bytes == my_bytes)
+            });
         if spare_elsewhere {
             let block = self.blocks[bi].take().expect("checked above");
             self.let_go(dev, block.memory, block.bytes);

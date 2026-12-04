@@ -2823,8 +2823,32 @@ impl Recorder {
         gpu_writes.dedup();
         // Every written range is named too (S3).
         named.extend_from_slice(&gpu_writes);
-        named.sort_unstable();
-        named.dedup();
+        // Coalesce overlapping/touching 64 KiB page spans so `begin_submission`
+        // doesn't re-walk thousands of sub-buffer ranges per list.
+        if !named.is_empty() {
+            const P: u64 = victory_mem::PAGE;
+            for r in &mut named {
+                if !r.is_empty() {
+                    r.start &= !(P - 1);
+                    r.end = r.end.saturating_add(P - 1) & !(P - 1);
+                }
+            }
+            named.sort_unstable();
+            let mut w = 0;
+            for i in 0..named.len() {
+                let r = named[i];
+                if r.is_empty() {
+                    continue;
+                }
+                if w > 0 && r.start <= named[w - 1].end {
+                    named[w - 1].end = named[w - 1].end.max(r.end);
+                } else {
+                    named[w] = r;
+                    w += 1;
+                }
+            }
+            named.truncate(w);
+        }
         // The hoisted clamps' rows go into the arena's table, in call order.
         let rows: Vec<indirect::ClampRow> = self
             .clamps

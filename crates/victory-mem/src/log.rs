@@ -547,20 +547,32 @@ impl WriteLog {
         let mut pushes: Vec<(PhysRange, bool)> = Vec::new();
         let mut written: Vec<(ArenaId, u64)> = Vec::new();
         let mut spans: Vec<Range> = Vec::new();
+        // Collect unique page groups first so we can query PageTable in ONE
+        // batched lock instead of 2×N locks per submission.
+        let mut groups: Vec<(usize, usize, PhysPage)> = Vec::new();
         let mut i = 0;
         while i < items.len() {
             let page = items[i].page;
             let n = items[i..].iter().take_while(|it| it.page == page).count();
-            let group = &items[i..i + n];
+            groups.push((i, i + n, page));
             i += n;
-            let mut aliases: Option<Vec<u64>> = None;
-            if pages.backing(page).is_some() {
+        }
+        let group_pages: Vec<PhysPage> = groups.iter().map(|g| g.2).collect();
+        let need_aliases: Vec<bool> = groups
+            .iter()
+            .map(|&(lo, hi, _)| {
+                want_tex || items[lo..hi].iter().all(|it| it.arena.is_none())
+            })
+            .collect();
+        let page_info = pages.backed_and_aliases(&group_pages, &need_aliases);
+        for (&(lo, hi, _page), (backed, list)) in groups.iter().zip(page_info.iter()) {
+            let group = &items[lo..hi];
+            if *backed {
                 let first = pushes.len();
                 merge_group(group, &mut pushes);
                 let bytes: u64 = pushes[first..].iter().map(|(r, _)| u64::from(r.len)).sum();
                 let mut arena = group.iter().find_map(|it| it.arena);
                 if arena.is_none() {
-                    let list = aliases.insert(pages.aliases(page));
                     arena = list
                         .iter()
                         .find_map(|&va| ranges.lookup(va).map(|(_, h)| h.arena));
@@ -572,7 +584,7 @@ impl WriteLog {
                     }
                 }
             }
-            if want_tex {
+            if want_tex && !list.is_empty() {
                 // The bytes of the page written, by any producer, at every
                 // alias of the page now.
                 spans.clear();
@@ -581,7 +593,6 @@ impl WriteLog {
                     end: it.end,
                 }));
                 union_ranges(&mut spans);
-                let list = aliases.get_or_insert_with(|| pages.aliases(page));
                 for &va in list.iter() {
                     tex.extend(spans.iter().map(|s| Range {
                         start: va + s.start,
@@ -597,13 +608,9 @@ impl WriteLog {
         let mut dirty_textures: Vec<(TextureId, Range)> = Vec::new();
         if want_tex {
             // The written bytes themselves are united first (touching or
-            // overlapping only), then looked up; the 4 KiB merge is per
-            // texture, on what each texture reports.
+            // overlapping only), then looked up in ONE batched lock.
             union_ranges(&mut tex);
-            let mut found: Vec<(TextureId, Range)> = Vec::new();
-            for r in tex {
-                found.extend(textures.over(r));
-            }
+            let mut found = textures.over_many(&tex);
             found.sort_unstable_by_key(|(id, r)| (*id, r.start, r.end));
             for (id, r) in found {
                 match dirty_textures.last_mut() {

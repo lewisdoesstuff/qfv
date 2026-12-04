@@ -147,7 +147,24 @@ const NOT_OURS: usize = 15;
 const TEXELS: usize = 16;
 
 fn count(which: usize, n: u64) {
-    COUNTS[which].fetch_add(n, Relaxed);
+    thread_local! {
+        static LOCAL: std::cell::RefCell<([u64; N], u32)> =
+            const { std::cell::RefCell::new(([0; N], 0)) };
+    }
+    let _ = LOCAL.try_with(|c| {
+        let mut guard = c.borrow_mut();
+        guard.0[which] += n;
+        guard.1 += 1;
+        if guard.1 >= 256 {
+            for i in 0..N {
+                if guard.0[i] != 0 {
+                    COUNTS[i].fetch_add(guard.0[i], Relaxed);
+                    guard.0[i] = 0;
+                }
+            }
+            guard.1 = 0;
+        }
+    });
 }
 
 /// The counters now.
@@ -426,6 +443,16 @@ pub(crate) fn claimed(at: usize, samplers: bool) -> bool {
 
 // ---- slot kinds -------------------------------------------------------
 
+/// Bit 6 of `Table::kinds[slot]`: `heap.titles[slot]` holds a pinned Class B
+/// title range (Wave 9: skip touching the 16 MiB `titles` array for Class A/C
+/// buffers that neither pin nor replace a Class B range).
+const HAS_TITLE: u8 = 0x40;
+
+/// Bit 7 of `Table::kinds[slot]`: binding 1 (the texel array) holds a non-null
+/// texel descriptor for this slot (Wave 8: skip touching `texel_shadow` for
+/// the ~95% of changed slots that are not texel buffers).
+const HAS_TEXEL: u8 = 0x80;
+
 fn code(k: NullKind) -> u8 {
     match k {
         NullKind::SampledImage => 1,
@@ -438,7 +465,7 @@ fn code(k: NullKind) -> u8 {
 }
 
 fn kind_from(code: u8) -> Option<NullKind> {
-    Some(match code {
+    Some(match code & !(HAS_TEXEL | HAS_TITLE) {
         1 => NullKind::SampledImage,
         2 => NullKind::StorageImage,
         3 => NullKind::UniformTexel,
@@ -849,29 +876,58 @@ pub(crate) fn mirror_handle(handle: u64) {
 
 /// [`mirror`] for a record read from a page copy (the sync, H08).
 pub(crate) fn mirror_words(heap: &Heap, index: u32, words: [u32; 3]) {
+    mirror_words_with_snap(heap, index, words, None);
+}
+
+fn mirror_words_with_snap(
+    heap: &Heap,
+    index: u32,
+    words: [u32; 3],
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+) {
     let Some(b) = active() else { return };
     let samplers = heap.samplers();
     if !claimed(heap as *const Heap as usize, samplers) {
         count(EXTRA_HEAP_WRITES, 1);
         return;
     }
-    let view = crate::descriptor::view_of_words(words);
-    if view.is_none() {
-        count_no_view(words);
-    }
+    let view = if words[0] != crate::descriptor::VIEW_TAG {
+        if words != [0; 3] {
+            count(NOT_OURS, 1);
+        }
+        None
+    } else {
+        let v = crate::descriptor::view_of_words(words);
+        if v.is_none() {
+            count_no_view(words);
+        }
+        v
+    };
     if samplers {
         write_sampler(b, index, view);
     } else {
-        write_view(b, index, view);
+        write_view(b, index, view, snap);
     }
     if let Some(seen) = table(samplers).seen.get(index as usize) {
         seen.store(fingerprint(words), Relaxed);
     }
 }
 
+/// Wave 9: snapshot the active backend's `AddrTable` once per `sync_pages`
+/// worker thread instead of calling `b.addr()` (2 global RwLocks + 2 Arc
+/// refcount bounces) on every buffer descriptor slot.
+pub(crate) fn addr_snapshot() -> Option<std::sync::Arc<victory_vk::addr::AddrTable>> {
+    active().map(|b| b.addr())
+}
+
 /// The sync (H08) read `record` at title slot `index` of the claimed heap:
 /// mirrored unless it is the record last seen there. True if it was.
-pub(crate) fn sync_record(heap: &Heap, index: u32, record: &[u8]) -> bool {
+pub(crate) fn sync_record_with_snap(
+    heap: &Heap,
+    index: u32,
+    record: &[u8],
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+) -> bool {
     let Some(words) = words_of(record) else {
         return false;
     };
@@ -892,15 +948,26 @@ pub(crate) fn sync_record(heap: &Heap, index: u32, record: &[u8]) -> bool {
         return false;
     }
     count(RAW_SLOTS, 1);
-    mirror_words(heap, index, words);
+    mirror_words_with_snap(heap, index, words, snap);
     true
 }
 
-/// The card address range `[address, address + len)` in the current
-/// snapshot; a miss is counted (here and by the resolver).
-fn resolve(b: &Backend, address: u64, len: u64) -> Option<victory_vk::addr::Resolved> {
-    let mut snap = b.addr();
-    match b.resolve(&mut snap, address, Some(len)) {
+/// The card address range `[address, address + len)` in `snap` (or a fresh
+/// snapshot if `None`); a miss is counted (here and by the resolver).
+fn resolve_with(
+    b: &Backend,
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    address: u64,
+    len: u64,
+) -> Option<victory_vk::addr::Resolved> {
+    let res = match snap {
+        Some(s) => b.resolve(s, address, Some(len)),
+        None => {
+            let mut s = b.addr();
+            b.resolve(&mut s, address, Some(len))
+        }
+    };
+    match res {
         Ok(r) => Some(r),
         Err(_) => {
             count(RESOLVE_MISSES, 1);
@@ -909,14 +976,29 @@ fn resolve(b: &Backend, address: u64, len: u64) -> Option<victory_vk::addr::Reso
     }
 }
 
-/// A descriptor naming title memory `title` into `slot`, pinning it and
-/// letting go of what the slot named before.
-fn put_buffer(b: &Backend, slot: u32, desc: &BufferDesc, title: Range) -> bool {
-    match b.heap.write_buffer(&b.dev, slot, desc, Some(title)) {
+/// A descriptor naming title memory `title` (Class B only; Class A/C have no
+/// sparse pages to pin or back) into `slot`, pinning it and letting go of what
+/// the slot named before.
+fn put_buffer_fast(
+    b: &Backend,
+    slot: u32,
+    desc: &BufferDesc,
+    title: Option<Range>,
+    was_image: bool,
+    had_title: bool,
+) -> bool {
+    match b
+        .heap
+        .write_buffer_fast(&b.dev, slot, desc, title, was_image, had_title)
+    {
         Ok(old) => {
-            b.engine.pin(title);
-            if let Some(old) = old {
-                b.engine.unpin(old);
+            if old != title {
+                if let Some(t) = title {
+                    b.engine.pin(t);
+                }
+                if let Some(old) = old {
+                    b.engine.unpin(old);
+                }
             }
             count(WRITTEN, 1);
             true
@@ -1399,11 +1481,13 @@ impl Rev {
     /// texture of the key than the slots held). The caller tells
     /// `vk_tex::on_named` once its lock is let go.
     fn set(&mut self, slot: u32, n: Named) -> bool {
+        // Wave 8: direct check without allocating a temporary `Vec<u32>` under
+        // the global `rev()` lock.
         let first = n.texture_id != 0
-            && self
-                .counts(&[(n.key, n.texture_id)])
-                .first()
-                .is_some_and(|&c| c == 0);
+            && !self
+                .by_key
+                .get(&n.key)
+                .is_some_and(|e| (e.id == 0 || e.id == n.texture_id) && !e.slots.is_empty());
         self.remove(slot);
         let ent = self.by_key.entry(n.key).or_default();
         if n.texture_id != 0 {
@@ -1900,10 +1984,74 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
             .lookup(&s.key)
             .or_else(|| table.get_or_create(s.key, &s.desc, s.address).ok())
     });
+    // Wave 8: pre-resolve the image view + descriptor bytes (sharded RwLock
+    // read in `b.views.get`) and stamp `note_use` BEFORE acquiring the global
+    // `rev()` mutex. Under `rev()`, we verify `t.texture().image == pre_image`
+    // (99.999% hit) and only fall back to `fill()` if a concurrent residency
+    // swap replaced the image in between.
+    let pre = texture.as_deref().map(|t| {
+        crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
+        let mut tex = t.texture();
+        let base_img = tex.image;
+        if unordered
+            && let Some(tw) = t.twin()
+        {
+            let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
+            match tw.for_view(format) {
+                Some((img, _)) => tex = img.clone(),
+                None => {
+                    crate::vk_tex::twin::TWIN_COUNTS[3].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        say_plane(slot, t, &tex);
+        let res = match look(view_words(view).as_ref(), unordered, &tex.desc)
+            .and_then(|l| resident(l, tex.first_level))
+        {
+            Ok(l) => match b.views.get(&b.dev, &l.view_desc(tex.image), 0) {
+                Ok((_, bytes)) => Ok((tex.image, bytes)),
+                Err(e) => {
+                    refused(&e);
+                    Err(())
+                }
+            },
+            Err(why) => {
+                say_unsupported(why);
+                say_unsupported_of(why, t, &tex.desc, unordered, view);
+                Err(())
+            }
+        };
+        (base_img, res)
+    });
     let mut old = None;
-    let (filled, adopt, named) = {
+    let (filled, adopt, named, need_prune) = {
         let mut rev = rev();
-        let filled = fill(b, slot, view, unordered, texture.as_deref(), &mut old);
+        let filled = match (&texture, &pre) {
+            (Some(t), Some((base_img, res))) if t.texture().image == *base_img => {
+                let kind = image_kind(unordered);
+                match res {
+                    Ok((img, bytes)) => {
+                        b.views.note_slot(*img, slot, kind);
+                        match b.heap.write_image(slot, bytes) {
+                            Ok(o) => {
+                                old = o;
+                                Fill::Image(*img)
+                            }
+                            Err(e) => {
+                                refused(&e);
+                                null_slot(b, slot, kind, &mut old);
+                                Fill::Unsupported
+                            }
+                        }
+                    }
+                    Err(()) => {
+                        null_slot(b, slot, kind, &mut old);
+                        Fill::Unsupported
+                    }
+                }
+            }
+            _ => fill(b, slot, view, unordered, texture.as_deref(), &mut old),
+        };
         let mut named = None;
         match &source {
             Some(s) => {
@@ -1931,7 +2079,11 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
         // Slots of this texture that waited for it are filled now.
         let adopt = matches!(filled, Fill::Image(_))
             && source.as_ref().is_some_and(|s| rev.has_pending(&s.key));
-        (filled, adopt, named)
+        if rev.prune_at == 0 {
+            rev.prune_at = 4096;
+        }
+        let need_prune = rev.by_slot.len() >= rev.prune_at;
+        (filled, adopt, named, need_prune)
     };
     // WP-M28: the reverse map's lock is let go; the texture may be stale (no
     // slot named it until this write).
@@ -1949,7 +2101,9 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
     if adopt && let (Some(s), Some(t)) = (&source, &texture) {
         repoint(s.key, t);
     }
-    prune_if_large();
+    if need_prune {
+        prune();
+    }
     matches!(filled, Fill::Image(_))
 }
 
@@ -2076,7 +2230,12 @@ fn prune() {
 
 /// A view record `view` (none: the record names no live view) of the view
 /// heap's slot `index`.
-fn write_view(b: &Backend, index: u32, view: Option<View>) {
+fn write_view(
+    b: &Backend,
+    index: u32,
+    view: Option<View>,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+) {
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
@@ -2084,7 +2243,11 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
         count(REFUSED, 1);
         return;
     };
-    let before = kind_from(kind_cell.load(Relaxed));
+    let before_raw = kind_cell.load(Relaxed);
+    let before = kind_from(before_raw);
+    let had_texel = before_raw & HAS_TEXEL != 0;
+    let had_title = before_raw & HAS_TITLE != 0;
+    let was_image = before.is_some_and(is_image_kind);
     // r1v: binding 1 (the texel array) follows every write of the slot: a
     // typed view's texel descriptor, else a texel null.
     let texel_array = b.heap.has_texel_array();
@@ -2098,9 +2261,13 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
             if is_buffer_view(kind) {
                 b.strides.clear(index);
             }
-            if texel_array {
+            if texel_array && had_texel {
                 let _ = b.heap.write_texel(&b.dev, index, None);
             }
+            // Wave 8: mark slot cleared so subsequent non-view writes don't
+            // re-run `leave_image` (global `rev()` + `ViewCache::index` locks)
+            // and `put_null` over and over.
+            kind_cell.store(0, Relaxed);
         }
         return;
     };
@@ -2112,23 +2279,28 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
     if !matches!(planned, Plan::Texture { .. } | Plan::Sampler) {
         leave_image(b, index, before);
     }
-    // The kind the slot holds afterwards, and its strides entry if it is a
-    // buffer view.
-    let (now, strides) = match planned {
+    // The kind the slot holds afterwards, its strides entry if it is a
+    // buffer view, and whether it pinned a Class B title range.
+    let (now, strides, now_has_title) = match planned {
         Plan::Cbv { address, size } => {
             let len = u64::from(size);
+            let mut pinned = false;
             let wrote = len > 0
-                && resolve(b, address, len).is_some_and(|r| {
+                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|r| {
                     let desc = BufferDesc::Cbv {
                         address: r.address,
                         len,
                     };
-                    put_buffer(b, index, &desc, Range::new(address, len))
+                    let pin = (r.class == victory_mem::Class::Section)
+                        .then_some(Range::new(address, len));
+                    pinned = pin.is_some();
+                    put_buffer_fast(b, index, &desc, pin, was_image, had_title)
                 });
             if !wrote {
+                pinned = false;
                 put_null(b, index, NullKind::Uniform);
             }
-            (NullKind::Uniform, None)
+            (NullKind::Uniform, None, pinned)
         }
         Plan::Buffer {
             address,
@@ -2145,8 +2317,9 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
             } else {
                 buffer_kind(shape, writable)
             };
+            let mut pinned = false;
             let wrote = len > 0
-                && resolve(b, address, len).is_some_and(|r| {
+                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|r| {
                     let desc = match shape {
                         Shape::Texel(format) if both => {
                             texel = Some(BufferDesc::Texel {
@@ -2173,18 +2346,22 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
                             writable,
                         },
                     };
-                    put_buffer(b, index, &desc, Range::new(address, len))
+                    let pin = (r.class == victory_mem::Class::Section)
+                        .then_some(Range::new(address, len));
+                    pinned = pin.is_some();
+                    put_buffer_fast(b, index, &desc, pin, was_image, had_title)
                 });
             if !wrote {
+                pinned = false;
                 texel = None;
                 put_null(b, index, kind);
             }
-            (kind, Some((stride, address)))
+            (kind, Some((stride, address)), pinned)
         }
         Plan::Texture { unordered } => {
             // The image descriptor, or a null of the kind (counted).
             texture_view(b, index, &view, unordered);
-            (image_kind(unordered), None)
+            (image_kind(unordered), None, false)
         }
         Plan::Sampler => {
             // A sampler in the view heap: nothing a shader reads there.
@@ -2193,7 +2370,7 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
         }
         Plan::Null(kind) => {
             put_null(b, index, kind);
-            (kind, None)
+            (kind, None, false)
         }
         Plan::Accel => {
             if b.heap.write_accel(&b.dev, index, 0).is_ok() {
@@ -2208,16 +2385,22 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
                 ACCEL_VIEWS[1].fetch_add(1, Relaxed);
                 put_null(b, index, NullKind::SampledImage);
             }
-            (NullKind::SampledImage, None)
+            (NullKind::SampledImage, None, false)
         }
     };
-    if texel_array {
+    let has_texel = if texel_array && (texel.is_some() || had_texel) {
         let wrote = b.heap.write_texel(&b.dev, index, texel.as_ref()).is_ok();
         if wrote && texel.is_some() {
             count(TEXELS, 1);
+            true
+        } else {
+            false
         }
-    }
-    kind_cell.store(code(now), Relaxed);
+    } else {
+        false
+    };
+    let flags = (if has_texel { HAS_TEXEL } else { 0 }) | (if now_has_title { HAS_TITLE } else { 0 });
+    kind_cell.store(code(now) | flags, Relaxed);
     match strides {
         Some((stride, address)) if is_buffer_view(now) => b.strides.set(index, stride, address),
         _ if before.is_some_and(is_buffer_view) => b.strides.clear(index),

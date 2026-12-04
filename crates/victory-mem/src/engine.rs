@@ -378,6 +378,15 @@ pub struct ClaimWrittenCounters {
     pub unbacked: u64,
 }
 
+/// Sub-phase ns totals of `begin_submission`: [name, drain, plan, take, parked].
+static BEGIN_SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Takes and zeroes the `begin_submission` sub-phase ns totals:
+/// `[name, drain, plan, take, parked]`.
+pub fn take_begin_sub_ns() -> [u64; 5] {
+    std::array::from_fn(|i| BEGIN_SUB_NS[i].swap(0, Ordering::Relaxed))
+}
+
 impl Engine {
     /// An engine whose class B page table covers `pool` (the sparse pool's
     /// title window).
@@ -652,10 +661,31 @@ impl Engine {
             self.guards.set_frame(frame);
         }
         // Names first: a take only guarantees what was named before it.
+        // Skip ranges wholly inside Class A (Host) or Class C (Bar): they have
+        // no sparse pages in `PageTable`, so naming them only caused `take` to
+        // scan them as unmapped on every submission.
+        let t0 = std::time::Instant::now();
         self.pages.start_frame(frame);
-        for r in named {
-            self.pages.name(*r);
-        }
+        self.with_ranges(|t| {
+            let mut last: Option<(Range, crate::Class)> = None;
+            for &r in named {
+                if let Some((hr, cls)) = last
+                    && r.start >= hr.start
+                    && r.end <= hr.end
+                {
+                    if cls != crate::Class::Section {
+                        continue;
+                    }
+                } else if let Some((hr, h)) = t.lookup(r.start) {
+                    last = Some((hr, h.class));
+                    if h.class != crate::Class::Section && r.end <= hr.end {
+                        continue;
+                    }
+                }
+                self.pages.name(r);
+            }
+        });
+        let t_name = t0.elapsed().as_nanos() as u64;
         // Hot units stay open, so their writes are pushed every submission.
         let hot = {
             let mut carry = locked(&self.carry);
@@ -666,13 +696,16 @@ impl Engine {
         if !hot.is_empty() {
             self.log.record_phys(&hot, Producer::Guard);
         }
-        let (drained, mut push) = {
+        let t1 = std::time::Instant::now();
+        let (drained, mut push, t_drain, t_plan) = {
             // One step for CPU readers (see `pushed`).
             let mut pushed = locked(&self.pushed);
             // Drain before the take: writes on pages backed in this
             // submission are in the fill (it reads current bytes), so
             // dropping them is right.
             let drained = self.with_ranges(|t| self.log.drain(t, &self.pages, &self.textures));
+            let t_drain = t1.elapsed().as_nanos() as u64;
+            let t2 = std::time::Instant::now();
             // Before any claim of this submission (end_submission): run 942.
             let push = self.owners.plan_push(&drained.pushes);
             // Runs on card-owned pages are exact (`plan_push` refuses the
@@ -680,16 +713,26 @@ impl Engine {
             pushed.extend_from_slice(&push.runs);
             pushed.retain(|r| crate::copy::card_owned(self.owners.owner(r.page)));
             merge_runs(&mut pushed);
-            (drained, push)
+            let t_plan = t2.elapsed().as_nanos() as u64;
+            (drained, push, t_drain, t_plan)
         };
+        let t3 = std::time::Instant::now();
         let named = self.pages.take_newly_named(frame);
         let unmapped_named = self.class_b_pages_among(&named.unmapped_at);
+        let t_take = t3.elapsed().as_nanos() as u64;
         // Parked CPU-owned pages lose their backing now; their pushes are
         // dropped (nothing to push to, and `arm` must not guard them again).
+        let t4 = std::time::Instant::now();
         let gave = self.give_back_parked();
         if !gave.is_empty() {
             push.runs.retain(|r| !gave.contains(&r.page));
         }
+        let t_parked = t4.elapsed().as_nanos() as u64;
+        BEGIN_SUB_NS[0].fetch_add(t_name, Ordering::Relaxed);
+        BEGIN_SUB_NS[1].fetch_add(t_drain, Ordering::Relaxed);
+        BEGIN_SUB_NS[2].fetch_add(t_plan, Ordering::Relaxed);
+        BEGIN_SUB_NS[3].fetch_add(t_take, Ordering::Relaxed);
+        BEGIN_SUB_NS[4].fetch_add(t_parked, Ordering::Relaxed);
         let (free, marked) = {
             let mut carry = locked(&self.carry);
             (
@@ -1543,6 +1586,11 @@ impl Engine {
     /// The exact counters of the texture-source guards.
     pub fn texture_source_counters(&self) -> crate::guard::TexSourceCounters {
         self.guards.tex_counters()
+    }
+
+    /// Top 16 MiB VA buckets of currently hot units (diagnostic for Wave 2).
+    pub fn hot_report(&self) -> String {
+        self.guards.hot_report(&self.pages)
     }
 
     /// Hashes 4 KiB units of title memory through the page bytes

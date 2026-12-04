@@ -423,6 +423,29 @@ pub struct SubmitDeps {
     pub on_release: Option<ReleaseHook>,
 }
 
+/// Sub-phase ns totals of `submit` outside `release.before`:
+/// `[on_release_hook, vk_queue_submit2, mem_after]`.
+static SUBMIT_SUB_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn maybe_log_submit_sub() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Ok(mut g) = LAST.try_lock() {
+        let now = std::time::Instant::now();
+        if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+            *g = Some(now);
+            let h = SUBMIT_SUB_NS[0].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let q = SUBMIT_SUB_NS[1].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let a = SUBMIT_SUB_NS[2].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            tracing::info!(
+                hook_ms = %format_args!("{h:.0}"),
+                qsub_ms = %format_args!("{q:.0}"),
+                after_ms = %format_args!("{a:.0}"),
+                "vk submit split outside release_before (10 s totals)"
+            );
+        }
+    }
+}
+
 /// The submitter's counters (frame log, tests).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmitStats {
@@ -926,11 +949,13 @@ impl Shared {
             // this release was created before the plan drained its mark, so
             // its prelude item is in what this records.
             prep_wrote |= self.prelude.record_any(d, pre);
+            let t_hook = std::time::Instant::now();
             if let Some(h) = self.on_release.get() {
                 let before = p.uploads.len();
                 h(d, pre, &mut p);
                 prep_wrote |= p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
+            SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             binds_at = p.binds_at;
             prepared = Some(p);
         }
@@ -1065,8 +1090,10 @@ impl Shared {
         // buffer is ended and alive until its value passes (retire); a
         // semaphore wait in a vkQueueSubmit2 batch also orders every later
         // command in submission order, so later items stay behind it.
+        let t_qsub = std::time::Instant::now();
         unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
             .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
+        SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let last = b.items[b.items.len() - 1].item.value;
         st.sent[qi] = last;
         if prep_wrote {
@@ -1093,7 +1120,10 @@ impl Shared {
             let claim_at = epoch_with(st, qi, to);
             let commit_at = epoch_with(st, qi, last);
             let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
+            let t_after = std::time::Instant::now();
             mem.after(p, &refs, claim_at, commit_at, &self.retire);
+            SUBMIT_SUB_NS[2].fetch_add(t_after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_log_submit_sub();
         }
         self.retire_scratch(sc, epoch_with(st, qi, last));
         // Lists whose last segment went out: their command memory and

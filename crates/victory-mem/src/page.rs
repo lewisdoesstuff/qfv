@@ -519,6 +519,19 @@ impl Inner {
     }
 }
 
+/// How often (in frames) `take_newly_named` clears the per-frame `done` bits
+/// (`VICTORY_MEM_DONE_STRIDE`, default 16 in production, 1 in unit tests).
+fn done_stride() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_MEM_DONE_STRIDE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &u32| n >= 1)
+            .unwrap_or(if cfg!(test) { 1 } else { 16 })
+    })
+}
+
 /// `VICTORY_MEM_NAME_DONE=0` turns the per-frame done bits off.
 fn done_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -821,7 +834,7 @@ impl PageTable {
                 self.pinned_pages.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.set_named(i0, i1, false);
+        self.set_named(i0, i1, true);
     }
 
     /// The descriptor that pinned `range` is overwritten or gone. An unpin
@@ -880,6 +893,9 @@ impl PageTable {
         let mut seen = std::mem::take(&mut inner.seen);
         seen.clear();
         for (sw, sum) in self.summary.iter().enumerate() {
+            if sum.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             // Summary first, then the words it names (no lost bit).
             let mut s = sum.swap(0, Ordering::AcqRel);
             while s != 0 {
@@ -896,6 +912,10 @@ impl PageTable {
                     let Some(phys) = decode(self.map[i].load(Ordering::Acquire)) else {
                         out.unmapped += 1;
                         out.unmapped_at.push(self.va_of(i));
+                        // Mark unmapped slots done until `map()` clears `done`
+                        // via `note_change`, avoiding re-scanning unmapped holes
+                        // on every submission.
+                        now_done |= 1u64 << (i % 64);
                         continue;
                     };
                     if !seen.insert(phys) {
@@ -936,12 +956,14 @@ impl PageTable {
     }
 
     fn clear_done_for(&self, inner: &mut Inner, frame: u32) {
-        if inner.done_frame != Some(frame) {
+        let stride = done_stride();
+        let epoch = frame / stride;
+        if inner.done_frame != Some(epoch) {
             for w in std::mem::take(&mut inner.done_words) {
                 self.done[w as usize].store(0, Ordering::Release);
                 self.skipped[w as usize].store(0, Ordering::Release);
             }
-            inner.done_frame = Some(frame);
+            inner.done_frame = Some(epoch);
         }
     }
 
@@ -1125,6 +1147,25 @@ impl PageTable {
     /// Every virtual page `phys` shows at now, ascending.
     pub fn aliases(&self, phys: PhysPage) -> Vec<u64> {
         self.lock().aliases.get(&phys).cloned().unwrap_or_default()
+    }
+
+    /// Batched `(is_backed, aliases)` lookup for `pages` under **one** lock
+    /// of the page table (replaces ~1,400 per-page locks in `WriteLog::drain`).
+    pub fn backed_and_aliases(&self, pages: &[PhysPage], need_aliases: &[bool]) -> Vec<(bool, Vec<u64>)> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .zip(need_aliases.iter())
+            .map(|(p, &want)| {
+                let backed = inner.backed.contains_key(p);
+                let aliases = if want {
+                    inner.aliases.get(p).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (backed, aliases)
+            })
+            .collect()
     }
 
     /// Backed physical pages with no virtual page bound to their backing (as

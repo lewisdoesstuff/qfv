@@ -125,6 +125,44 @@ impl TextureIndex {
             .collect()
     }
 
+    /// Batched [`over`](TextureIndex::over) over `ranges` under **one** lock
+    /// of the texture index.
+    pub fn over_many(&self, ranges: &[Range]) -> Vec<(TextureId, Range)> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let g = self.lock();
+        if g.buckets.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(TextureId, Range)> = Vec::new();
+        let mut ids: Vec<TextureId> = Vec::new();
+        for &range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            ids.clear();
+            for r in Inner::regions(range) {
+                if let Some(v) = g.buckets.get(&r) {
+                    ids.extend_from_slice(v);
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            for &id in &ids {
+                if let Some(ext) = g.extents.get(&id)
+                    && let Some(part) = ext.intersect(&range)
+                {
+                    out.push((id, part));
+                }
+            }
+        }
+        out
+    }
+
     /// Textures watched.
     pub fn len(&self) -> usize {
         self.lock().extents.len()

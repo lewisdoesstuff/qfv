@@ -2797,7 +2797,7 @@ impl Textures {
     /// a fully resident texture costs one relaxed load. Takes `resid` only,
     /// never `table`; safe on any thread, with or without `st`.
     pub(crate) fn note_use(&self, t: &Arc<VkTexture>) {
-        if t.first_level() == 0 {
+        if t.first_level() == 0 || t.queued.load(Relaxed) {
             return;
         }
         let id = t.texture_id();
@@ -3790,7 +3790,33 @@ pub(crate) fn residency_on() -> bool {
 /// table lookup, so it is safe on any title thread. Nothing under D3D12, with
 /// residency off, or before the backend exists.
 pub fn note_use(id: TextureId, frame: u32) {
-    if residency_on() {
+    if !residency_on() {
+        return;
+    }
+    // Wave 6A: `sync_heaps_vk` calls this across 4 threads for every unchanged
+    // texture slot (~30k+/frame). Residency eviction uses a 60-600 frame
+    // horizon, so stamping once per 8-frame epoch via a per-thread 2048-slot
+    // direct-mapped cache (32 KB, L1-resident) eliminates >99% of global
+    // `ResidencyPolicy` mutex locks and HashMap lookups.
+    let epoch = frame >> 3;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Box<[(u64, u32)]>> =
+            std::cell::RefCell::new(vec![(0u64, u32::MAX); 2048].into_boxed_slice());
+    }
+    let key = u64::from(id.0);
+    let already = CACHE
+        .try_with(|c| {
+            let mut tbl = c.borrow_mut();
+            let slot = (key as usize) & 2047;
+            if tbl[slot] == (key, epoch) {
+                true
+            } else {
+                tbl[slot] = (key, epoch);
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !already {
         global().note_use_id(id, frame);
     }
 }

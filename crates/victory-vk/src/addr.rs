@@ -45,6 +45,7 @@ pub struct ArenaVk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub arena: ArenaId,
+    pub class: victory_mem::Class,
     pub buffer: vk::Buffer,
     /// Offset of the title address inside `buffer`.
     pub offset: u64,
@@ -166,6 +167,7 @@ impl AddrTable {
             .ok_or(Miss::Homeless(addr))?;
         Ok(Resolved {
             arena: home.arena,
+            class: home.class,
             buffer: arena.buffer,
             offset,
             address,

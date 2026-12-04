@@ -496,6 +496,7 @@ pub(crate) fn sync_heaps() {
 /// are not seen at all; [`crate::vkdesc::heap_made`] counts them.
 #[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk() {
+    let t_take = std::time::Instant::now();
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut work: Vec<SyncPage> = Vec::new();
@@ -548,21 +549,57 @@ fn sync_heaps_vk() {
     // a frame (one table per draw), 60-70 ms a frame on the submit thread.
     // Pages are independent (disjoint slots; title threads write slots
     // concurrently anyway): with enough of them, split over threads.
+    let take_ns = t_take.elapsed().as_nanos() as u64;
+    let t_pages = std::time::Instant::now();
     let threads = sync_threads();
     if threads > 1 && work.len() >= SYNC_SPLIT_MIN {
-        let chunk = work.len().div_ceil(threads);
-        std::thread::scope(|sc| {
-            let mut parts = work.chunks(chunk);
-            let mine = parts.next();
-            for part in parts {
-                sc.spawn(move || sync_pages(part));
-            }
-            if let Some(p) = mine {
-                sync_pages(p);
+        let len = work.len();
+        victory_vk::mem::release::run_parallel(threads, |tid, nthreads| {
+            let chunk = len.div_ceil(nthreads);
+            let lo = tid * chunk;
+            if lo < len {
+                let hi = (lo + chunk).min(len);
+                sync_pages(&work[lo..hi]);
             }
         });
     } else {
         sync_pages(&work);
+    }
+    let pages_ns = t_pages.elapsed().as_nanos() as u64;
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static TAKE: AtomicU64 = AtomicU64::new(0);
+        static PAGES: AtomicU64 = AtomicU64::new(0);
+        static NPAGES: AtomicU64 = AtomicU64::new(0);
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        TAKE.fetch_add(take_ns, Relaxed);
+        PAGES.fetch_add(pages_ns, Relaxed);
+        NPAGES.fetch_add(work.len() as u64, Relaxed);
+        if let Ok(mut g) = LAST.try_lock() {
+            let now = std::time::Instant::now();
+            if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+                *g = Some(now);
+                let tk = TAKE.swap(0, Relaxed) as f64 / 1e6;
+                let pg = PAGES.swap(0, Relaxed) as f64 / 1e6;
+                let np = NPAGES.swap(0, Relaxed);
+                let rd = SYNC_PAGE_SPLIT[0].swap(0, Relaxed) as f64 / 1e6;
+                let uc = SYNC_PAGE_SPLIT[1].swap(0, Relaxed) as f64 / 1e6;
+                let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
+                let ucc = SYNC_PAGE_SPLIT[3].swap(0, Relaxed);
+                let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
+                tracing::info!(
+                    take_ms = %format_args!("{tk:.0}"),
+                    pages_ms = %format_args!("{pg:.0}"),
+                    pages = np,
+                    read_cpu_ms = %format_args!("{rd:.0}"),
+                    unch_cpu_ms = %format_args!("{uc:.0}"),
+                    chg_cpu_ms = %format_args!("{ch:.0}"),
+                    unch_slots = ucc,
+                    chg_slots = chc,
+                    "vk sync_heaps_vk split (10 s totals)"
+                );
+            }
+        }
     }
 }
 
@@ -593,17 +630,36 @@ fn sync_threads() -> usize {
     })
 }
 
+/// Wave 7B: per-thread CPU-time split inside `sync_pages` (summed across
+/// worker threads, 10 s totals): `[read_ns, unchanged_ns, changed_ns,
+/// unchanged_slots, changed_slots]`.
+#[cfg(all(windows, feature = "vk"))]
+static SYNC_PAGE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// The records of `pages` handed to [`crate::vkdesc::sync_record`].
 #[cfg(all(windows, feature = "vk"))]
 fn sync_pages(pages: &[SyncPage]) {
-    let mut page_bytes: Vec<u8> = Vec::new();
+    let mut stack_buf = [0u8; crate::watch::PAGE];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let mut snap = crate::vkdesc::addr_snapshot();
+    let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for p in pages {
         // SAFETY: registered heaps are live (removed when dropped); the
         // caller holds the list's read lock until every page is done.
         let heap = unsafe { &*(p.at as *const Heap) };
         let (from, to, start, step) = (p.from, p.to, p.start, p.step);
-        page_bytes.resize(to - from, 0);
-        if !read_heap_bytes(from, &mut page_bytes) {
+        let len = to - from;
+        let page_bytes: &mut [u8] = if len <= stack_buf.len() {
+            &mut stack_buf[..len]
+        } else {
+            heap_buf.resize(len, 0);
+            &mut heap_buf[..]
+        };
+        let t0 = std::time::Instant::now();
+        let ok = read_heap_bytes(from, page_bytes);
+        read_ns += t0.elapsed().as_nanos() as u64;
+        if !ok {
             // B1: the watch's dirty bits were taken already; dropping
             // the range here lost its records for good (a no-access,
             // card-claimed page: claimed=432 in runs 1133/1134).
@@ -618,10 +674,30 @@ fn sync_pages(pages: &[SyncPage]) {
                 continue;
             };
             if let Some(record) = page_bytes.get(off..off + step as usize) {
-                crate::vkdesc::sync_record(heap, index as u32, record);
+                let ts = std::time::Instant::now();
+                let changed = crate::vkdesc::sync_record_with_snap(
+                    heap,
+                    index as u32,
+                    record,
+                    snap.as_mut(),
+                );
+                let dt = ts.elapsed().as_nanos() as u64;
+                if changed {
+                    chg_ns += dt;
+                    chg_n += 1;
+                } else {
+                    unch_ns += dt;
+                    unch_n += 1;
+                }
             }
         }
     }
+    use std::sync::atomic::Ordering::Relaxed;
+    SYNC_PAGE_SPLIT[0].fetch_add(read_ns, Relaxed);
+    SYNC_PAGE_SPLIT[1].fetch_add(unch_ns, Relaxed);
+    SYNC_PAGE_SPLIT[2].fetch_add(chg_ns, Relaxed);
+    SYNC_PAGE_SPLIT[3].fetch_add(unch_n, Relaxed);
+    SYNC_PAGE_SPLIT[4].fetch_add(chg_n, Relaxed);
 }
 
 /// B1 (Neon 12-03): a heap range a sync could not read, kept for the next

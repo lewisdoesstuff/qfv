@@ -309,6 +309,8 @@ fn reclaim_cold(
             pool_free_mb = pool_free >> 20,
             ours = %crate::vram::report(),
             named_sites = %crate::vram::named_sites_report(),
+            hot_top = %engine.hot_report(),
+            sub_phases = %take_rel_sub_report(),
             "vk card memory by allocator"
         );
     }
@@ -354,21 +356,135 @@ pub struct MemRelease {
     staging: Arc<StagingRing>,
     sparse: Arc<Mutex<SparsePool>>,
     totals: Totals,
-    /// The push runs' bytes between the title's views and the ring, kept
-    /// between releases (taken only inside `before`).
-    scratch: Mutex<Scratch>,
 }
 
-/// What a release keeps between calls.
-#[derive(Default)]
-struct Scratch {
-    bytes: Vec<u8>,
-    /// Where each push run starts in `bytes`.
-    at: Vec<usize>,
+/// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
+/// `[arm, binds, with_bytes_overhead, par_hash, judge, copy]`.
+static REL_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn take_rel_sub_report() -> String {
+    let b = victory_mem::engine::take_begin_sub_ns();
+    let r: [u64; 6] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
+    format!(
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0} judge={:.0} copy={:.0}]ms",
+        b[0] as f64 / 1e6,
+        b[1] as f64 / 1e6,
+        b[2] as f64 / 1e6,
+        b[3] as f64 / 1e6,
+        b[4] as f64 / 1e6,
+        r[0] as f64 / 1e6,
+        r[1] as f64 / 1e6,
+        r[2] as f64 / 1e6,
+        r[3] as f64 / 1e6,
+        r[4] as f64 / 1e6,
+        r[5] as f64 / 1e6,
+    )
 }
 
-/// `scratch` keeps at most this much capacity after a release.
-const SCRATCH_KEEP: usize = 4 << 20;
+fn push_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_PUSH_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    })
+}
+
+/// Persistent fork-join worker pool (replaces per-submission `std::thread::scope`,
+/// eliminating ~160 Windows `CreateThread`/`ExitThread` + TLS teardown cycles/frame).
+pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
+    if threads <= 1 {
+        f(0, 1);
+        return;
+    }
+    struct Job {
+        generation: u64,
+        /// Erased `&(dyn Fn(usize, usize) + Sync)` valid until `done == workers`.
+        fn_data: usize,
+        fn_vtable: usize,
+        active: usize,
+        done: usize,
+    }
+    struct Pool {
+        run_lock: Mutex<()>,
+        state: Mutex<Job>,
+        wake: std::sync::Condvar,
+        finished: std::sync::Condvar,
+        workers: usize,
+    }
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8) - 1)
+            .unwrap_or(3);
+        Pool {
+            run_lock: Mutex::new(()),
+            state: Mutex::new(Job {
+                generation: 0,
+                fn_data: 0,
+                fn_vtable: 0,
+                active: 1,
+                done: 0,
+            }),
+            wake: std::sync::Condvar::new(),
+            finished: std::sync::Condvar::new(),
+            workers,
+        }
+    });
+    static SPAWNED: std::sync::Once = std::sync::Once::new();
+    SPAWNED.call_once(|| {
+        for idx in 1..=pool.workers {
+            let _ = std::thread::Builder::new()
+                .name(format!("vk-par-{idx}"))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let (fn_data, fn_vtable, active, my_gen) = {
+                            let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            while st.generation == seen_gen {
+                                st = pool.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+                            }
+                            (st.fn_data, st.fn_vtable, st.active, st.generation)
+                        };
+                        seen_gen = my_gen;
+                        if idx < active {
+                            // SAFETY: `fn_data`/`fn_vtable` point to a live `&(dyn Fn(usize, usize) + Sync)`
+                            // on the caller's stack until every worker increments `done`.
+                            let trait_obj: &(dyn Fn(usize, usize) + Sync) =
+                                unsafe { std::mem::transmute([fn_data, fn_vtable]) };
+                            trait_obj(idx, active);
+                        }
+                        let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.done += 1;
+                        if st.done == pool.workers {
+                            pool.finished.notify_one();
+                        }
+                    }
+                });
+        }
+    });
+
+    let active = threads.min(pool.workers + 1);
+    let _guard = pool.run_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let trait_ref: &(dyn Fn(usize, usize) + Sync) = &f;
+    // SAFETY: fat pointer to `&(dyn Fn(usize, usize) + Sync)` has two `usize` words.
+    let [fn_data, fn_vtable]: [usize; 2] = unsafe { std::mem::transmute(trait_ref) };
+    {
+        let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.fn_data = fn_data;
+        st.fn_vtable = fn_vtable;
+        st.active = active;
+        st.done = 0;
+        st.generation += 1;
+        pool.wake.notify_all();
+    }
+    f(0, active);
+    let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+    while st.done < pool.workers {
+        st = pool.finished.wait(st).unwrap_or_else(PoisonError::into_inner);
+    }
+}
 
 fn lock_pool(m: &Mutex<SparsePool>) -> MutexGuard<'_, SparsePool> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -532,7 +648,6 @@ impl MemRelease {
             staging,
             sparse,
             totals: Totals::default(),
-            scratch: Mutex::new(Scratch::default()),
         }
     }
 
@@ -603,7 +718,9 @@ impl MemRelease {
         counters.backed_pages = backed.len() as u64;
         // Guards before any byte is read: a CPU write after this point is
         // logged for the next release (module doc).
+        let t_arm = std::time::Instant::now();
         engine.arm(&plan);
+        REL_SUB_NS[0].fetch_add(t_arm.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         // The binds, queued into the pool before any copy target is chosen: a
         // title thread's `map`/`unmap` after `take_binds` waits for the next
@@ -612,11 +729,13 @@ impl MemRelease {
         // The lists' card-written ranges resolve in the same hold of the page
         // table's lock: a `map` after this is for the next release's binds,
         // and the claim in `after` must not follow it (WP-M13).
+        let t_binds = std::time::Instant::now();
         let writes: Vec<Range> = lists
             .iter()
             .flat_map(|l| l.gpu_writes.iter().copied())
             .collect();
         let (binds, claims) = engine.take_binds_resolving(&writes);
+        REL_SUB_NS[1].fetch_add(t_binds.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if super::copyback::verify_on() {
             super::copyback::note_claim_sources(engine, &writes, frame);
         }
@@ -677,21 +796,23 @@ impl MemRelease {
         };
         let mut zeros: Vec<u64> = Vec::new();
         let mut gone = vec![false; pages.len()];
-        // The run bytes, copied out of the pages' views into a buffer that
-        // lives as long as `self` (no allocation per release): `changed` is
-        // the guard table's, so the callback can't ask it, and the up ring
-        // can't be read back (write-combined: ~0.3 GB/s against ~26, measured
-        // on the 5070 Ti PC; WP-M11 review note).
-        let mut scr = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        let Scratch {
-            bytes: scratch,
-            at: pushed_at,
-        } = &mut *scr;
-        scratch.clear();
-        pushed_at.clear();
-        // The one read of title bytes, with no engine lock held, and nothing
-        // in the callback but copies (it must not call into the engine).
+        // Map each push to its index in `pages` once (avoids binary search in
+        // parallel workers and in Pass 2).
+        let push_page_idx: Vec<usize> = pushes
+            .iter()
+            .map(|&(run, _)| pages.binary_search(&run.page).expect("listed page"))
+            .collect();
+        // Wave 2A: zero-copy parallel hashing directly from title RAM inside
+        // `with_page_bytes` (no 26+ MB `scratch` memcpy per submission!),
+        // followed by a single-lock batch `judge_prehashed` and a direct copy
+        // of ONLY the ~5% runs that actually changed into the staging ring.
+        let threads = push_threads();
+        let n = pushes.len();
+        let mut prehashed: Vec<Option<victory_mem::guard::PrehashedRun>> = vec![None; n];
+        let t_wpb = std::time::Instant::now();
+        let mut par_hash_ns = 0u64;
         engine.with_page_bytes(&pages, &mut |ptrs| {
+            let t_ph = std::time::Instant::now();
             for (i, &(page, dst)) in fills.iter().enumerate() {
                 let k = pages.binary_search(&page).expect("listed page");
                 match ptrs[k] {
@@ -708,54 +829,113 @@ impl MemRelease {
                     }
                 }
             }
-            for &(run, _) in &pushes {
-                let k = pages.binary_search(&run.page).expect("listed page");
-                pushed_at.push(scratch.len());
-                if let Some(p) = ptrs[k] {
-                    // SAFETY: as above; `offset + len <= PAGE` was checked.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            p.as_ptr().add(run.offset as usize),
-                            run.len as usize,
-                        )
-                    };
-                    scratch.extend_from_slice(bytes);
-                } else {
+            for (k, ptr) in ptrs.iter().enumerate() {
+                if ptr.is_none() {
                     gone[k] = true;
                 }
             }
+            // Convert to `usize` so scoped worker threads can read the pinned
+            // title page bytes concurrently; every thread joins before this
+            // closure returns.
+            let raw_ptrs: Vec<usize> = ptrs.iter().map(|p| p.map_or(0, |nn| nn.as_ptr() as usize)).collect();
+            let hash_slice = |lo: usize, dst_slice: &mut [Option<victory_mem::guard::PrehashedRun>]| {
+                for (j, slot) in dst_slice.iter_mut().enumerate() {
+                    let i = lo + j;
+                    let run = pushes[i].0;
+                    let base = raw_ptrs[push_page_idx[i]];
+                    if base == 0 {
+                        continue;
+                    }
+                    // SAFETY: `base` is valid for `PAGE` bytes for the
+                    // duration of `with_page_bytes`, and `offset + len <= PAGE`
+                    // was checked above.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            (base as *const u8).add(run.offset as usize),
+                            run.len as usize,
+                        )
+                    };
+                    *slot = Some(victory_mem::guard::GuardTable::hash_run(run, bytes));
+                }
+            };
+            if threads > 1 && n >= 256 {
+                let pre_ptr = prehashed.as_mut_ptr() as usize;
+                run_parallel(threads, |tid, nthreads| {
+                    let step = n.div_ceil(nthreads);
+                    let lo = tid * step;
+                    if lo >= n {
+                        return;
+                    }
+                    let len = step.min(n - lo);
+                    // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
+                    let dst_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>).add(lo),
+                            len,
+                        )
+                    };
+                    hash_slice(lo, dst_slice);
+                });
+            } else {
+                hash_slice(0, &mut prehashed);
+            }
+            par_hash_ns = t_ph.elapsed().as_nanos() as u64;
         });
+        let wpb_total = t_wpb.elapsed().as_nanos() as u64;
+        REL_SUB_NS[2].fetch_add(wpb_total.saturating_sub(par_hash_ns), Ordering::Relaxed);
+        REL_SUB_NS[3].fetch_add(par_hash_ns, Ordering::Relaxed);
         counters.filled_bytes = (fills.len() as u64) * PAGE;
         counters.gone_pages = gone.iter().filter(|g| **g).count() as u64;
-        pushed_at.push(scratch.len());
 
-        // The pushes: the same-value filter first (every run is asked, so a
-        // partial unit forgets its hash), then the copies of the runs that
-        // changed (an unchanged run never takes ring space).
-        let mut keep: Vec<(usize, u64, u64)> = Vec::new(); // (scratch start, dst, len)
-        for (i, &(run, dst)) in pushes.iter().enumerate() {
-            let (s, e) = (pushed_at[i], pushed_at[i + 1]);
-            if s == e && run.len != 0 {
-                continue; // its page's section was gone
+        // Single-lock batch judge against stored unit hashes.
+        let t_judge = std::time::Instant::now();
+        let mut valid_idx: Vec<usize> = Vec::with_capacity(n);
+        let mut valid_runs: Vec<victory_mem::guard::PrehashedRun> = Vec::with_capacity(n);
+        for (i, slot) in prehashed.into_iter().enumerate() {
+            if let Some(h) = slot {
+                valid_idx.push(i);
+                valid_runs.push(h);
             }
-            if engine.guards.changed(run, &scratch[s..e]) {
+        }
+        let judged = engine.guards.judge_prehashed(&valid_runs);
+        REL_SUB_NS[4].fetch_add(t_judge.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let mut keep: Vec<(PhysRange, u64)> = Vec::new();
+        for (idx, changed) in valid_idx.into_iter().zip(judged) {
+            let (run, dst) = pushes[idx];
+            if changed {
                 counters.pushed_bytes += u64::from(run.len);
-                keep.push((s, dst, u64::from(run.len)));
+                keep.push((run, dst));
             } else {
                 counters.unchanged_bytes += u64::from(run.len);
             }
         }
-        let mut budget: u64 = keep.iter().map(|k| k.2.next_multiple_of(ALIGN)).sum();
-        for &(s, dst, len) in &keep {
-            sink.put(dst, &scratch[s..s + len as usize], budget);
-            budget -= len.next_multiple_of(ALIGN);
+        if !keep.is_empty() {
+            let t_copy = std::time::Instant::now();
+            let mut keep_pages: Vec<PhysPage> = keep.iter().map(|k| k.0.page).collect();
+            keep_pages.sort_unstable();
+            keep_pages.dedup();
+            let mut budget: u64 = keep
+                .iter()
+                .map(|k| u64::from(k.0.len).next_multiple_of(ALIGN))
+                .sum();
+            engine.with_page_bytes(&keep_pages, &mut |ptrs| {
+                for &(run, dst) in &keep {
+                    let k = keep_pages.binary_search(&run.page).expect("listed page");
+                    if let Some(p) = ptrs[k] {
+                        // SAFETY: `offset + len <= PAGE` was checked above.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                p.as_ptr().add(run.offset as usize),
+                                run.len as usize,
+                            )
+                        };
+                        sink.put(dst, bytes, budget);
+                    }
+                    budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                }
+            });
+            REL_SUB_NS[5].fetch_add(t_copy.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        // A rare huge push must not pin its buffer for good.
-        if scratch.capacity() > SCRATCH_KEEP {
-            scratch.clear();
-            scratch.shrink_to(SCRATCH_KEEP);
-        }
-        drop(scr);
         counters.overflow_bytes = sink.spilled;
         if let Some(e) = sink.err.take() {
             // The binds are queued in the pool: send them (the next release

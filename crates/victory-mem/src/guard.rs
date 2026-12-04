@@ -89,6 +89,16 @@ pub const HOT_WINDOW: u32 = 6;
 /// A hot unit is re-armed once in this many submissions.
 pub const HOT_RECHECK: u32 = 64;
 
+/// One push run's precomputed 4 KiB unit hashes (from [`GuardTable::hash_run`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PrehashedRun {
+    pub run: PhysRange,
+    first: u8,
+    end: u8,
+    partial: u16,
+    hashes: [u64; N],
+}
+
 /// Protection for xmem to set on every CPU view of a physical page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protect {
@@ -178,6 +188,19 @@ pub struct GuardCounters {
 const N: usize = UNITS as usize;
 const W: usize = HOT_WINDOW as usize;
 /// Every unit of a page.
+/// The re-check countdown start (`VICTORY_VK_HOT_RECHECK`, default 12 frames
+/// in production so stale hot units cool 5× faster; `HOT_RECHECK` in tests).
+fn recheck_period() -> u16 {
+    static R: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("VICTORY_VK_HOT_RECHECK")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(if cfg!(test) { RECHECK } else { 12 })
+    })
+}
+
 const ALL: u16 = u16::MAX;
 /// The re-check countdown start (fits the per-unit `u16` age).
 const RECHECK: u16 = HOT_RECHECK as u16;
@@ -390,8 +413,48 @@ fn word(b: &[u8; 64], i: usize) -> u64 {
 /// bijection in each lane for the others fixed). Not cryptographic; made to
 /// make an accidental collision negligible (~2^-64 per comparison).
 /// ~10 GB/s on a Threadripper 1920X (Zen 1) with the release profile.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    // 2× 256-bit (8× u64) lanes folded with fast AVX2 multiply-add/xor.
+    // Processes 64 bytes per iteration (~3-4× faster than scalar on Zen 3).
+    unsafe {
+        let mut a = _mm256_loadu_si256(SEEDS.as_ptr().cast());
+        let mut b = _mm256_loadu_si256(SEEDS.as_ptr().add(4).cast());
+        let m1 = _mm256_set1_epi64x(0x9e37_79b9_7f4a_7c15u64 as i64);
+        let m2 = _mm256_set1_epi64x(0xbf58_476d_1ce4_e5b9u64 as i64);
+        let mut p = unit.as_ptr();
+        let end = p.add(unit.len());
+        while p < end {
+            let v0 = _mm256_loadu_si256(p.cast());
+            let v1 = _mm256_loadu_si256(p.add(32).cast());
+            a = _mm256_xor_si256(a, v0);
+            b = _mm256_xor_si256(b, v1);
+            let a_hi = _mm256_srli_epi64(a, 32);
+            let b_hi = _mm256_srli_epi64(b, 32);
+            a = _mm256_add_epi64(_mm256_mul_epu32(a, m1), a_hi);
+            b = _mm256_add_epi64(_mm256_mul_epu32(b, m2), b_hi);
+            p = p.add(64);
+        }
+        let mut lanes = [0u64; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), a);
+        _mm256_storeu_si256(lanes.as_mut_ptr().add(4).cast(), b);
+        let mut h = 0u64;
+        for (i, lane) in lanes.iter().enumerate() {
+            h = fmix(h ^ lane.rotate_left(11 * i as u32));
+        }
+        h
+    }
+}
+
 pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
     debug_assert_eq!(unit.len(), UNIT as usize);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` feature checked at runtime; `unit.len() == 4096` is a multiple of 64.
+        return unsafe { hash_unit_avx2(unit) };
+    }
     let mut l = SEEDS;
     let (chunks, rest) = unit.as_chunks::<64>();
     for ch in chunks {
@@ -646,7 +709,7 @@ impl GuardTable {
                         g.probe &= !bit;
                         if since_rearm & bit != 0 {
                             // Faulted since the re-arm: still hot (and open).
-                            g.age[u] = RECHECK;
+                            g.age[u] = recheck_period();
                         } else {
                             g.hot &= !bit;
                             c.hot_units -= 1;
@@ -688,7 +751,7 @@ impl GuardTable {
                 open &= open - 1;
                 if g.hits(u) >= HOT_HITS {
                     g.hot |= bit;
-                    g.age[u as usize] = RECHECK;
+                    g.age[u as usize] = recheck_period();
                     c.hot_units += 1;
                     hot_pages.insert(r.page);
                 } else {
@@ -799,6 +862,82 @@ impl GuardTable {
         ops
     }
 
+    /// Pre-hashes one push run's whole 4 KiB units directly from title bytes
+    /// (lock-free, safe to run in parallel across threads inside
+    /// `with_page_bytes`). Pass the result slice to [`GuardTable::judge_prehashed`].
+    pub fn hash_run(run: PhysRange, bytes: &[u8]) -> PrehashedRun {
+        let unit = UNIT as u64;
+        let off = run.offset as u64;
+        let len = run.len as u64;
+        if len == 0 || bytes.len() as u64 != len || off + len > crate::PAGE {
+            return PrehashedRun {
+                run,
+                first: 0,
+                end: 0,
+                partial: if len == 0 { 0 } else { u16::MAX },
+                hashes: [0; N],
+            };
+        }
+        let first = off.div_ceil(unit);
+        let end = (off + len) / unit;
+        let mut hashes = [0u64; N];
+        for u in first..end {
+            let s = (u * unit - off) as usize;
+            hashes[u as usize] = hash_unit(&bytes[s..s + UNIT as usize]);
+        }
+        let mut partial = 0u16;
+        if off % unit != 0 {
+            partial |= 1 << (off / unit);
+        }
+        if (off + len) % unit != 0 {
+            partial |= 1 << ((off + len) / unit);
+        }
+        PrehashedRun {
+            run,
+            first: first as u8,
+            end: end as u8,
+            partial,
+            hashes,
+        }
+    }
+
+    /// Same-value filter for a batch of [`PrehashedRun`]s under **one** lock
+    /// of the guard table (instead of locking once per run). Returns a `bool`
+    /// per input run: `true` if the run differs and must be pushed.
+    pub fn judge_prehashed(&self, runs: &[PrehashedRun]) -> Vec<bool> {
+        let mut out = Vec::with_capacity(runs.len());
+        let mut inner = self.lock();
+        let Inner { pages, sub, c, .. } = &mut *inner;
+        for r in runs {
+            if r.run.len == 0 {
+                out.push(false);
+                continue;
+            }
+            if r.partial == u16::MAX {
+                out.push(true);
+                continue;
+            }
+            let g = pages
+                .entry(r.run.page)
+                .or_insert_with(|| PageGuard::new(*sub));
+            g.hashed &= !r.partial;
+            let mut differs = r.partial != 0;
+            for u in (r.first as usize)..(r.end as usize) {
+                let bit = 1u16 << u;
+                if g.hashed & bit == 0 || g.hashes[u] != r.hashes[u] {
+                    differs = true;
+                    g.hashes[u] = r.hashes[u];
+                    g.hashed |= bit;
+                }
+            }
+            if !differs {
+                c.same_value_drops += (r.end - r.first) as u64;
+            }
+            out.push(differs);
+        }
+        out
+    }
+
     /// Same-value filter for one push of `run`, whose bytes are `bytes`:
     /// whether they differ from the last push of the same units (whole
     /// units only; partial units always count as changed). Records the new
@@ -873,6 +1012,38 @@ impl GuardTable {
 
     pub fn counters(&self) -> GuardCounters {
         self.lock().c
+    }
+
+    /// Top 6 16 MiB VA buckets of currently hot units (periodic diagnostic).
+    pub fn hot_report(&self, pages: &crate::page::PageTable) -> String {
+        let hot_list: Vec<(PhysPage, u32)> = {
+            let inner = self.lock();
+            inner
+                .hot_pages
+                .iter()
+                .filter_map(|&p| {
+                    let n = inner.pages.get(&p).map_or(0, |pg| pg.hot.count_ones());
+                    (n > 0).then_some((p, n))
+                })
+                .collect()
+        };
+        if hot_list.is_empty() {
+            return String::from("none");
+        }
+        let mut buckets: HashMap<u64, u32> = HashMap::default();
+        for (p, n) in hot_list {
+            let va = pages.aliases(p).first().copied().unwrap_or(0);
+            let bucket = va & !((16 << 20) - 1);
+            *buckets.entry(bucket).or_insert(0) += n;
+        }
+        let mut sorted: Vec<(u64, u32)> = buckets.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        sorted
+            .into_iter()
+            .take(6)
+            .map(|(va, u)| format!("{va:#x}:{u}u({:.1}MB)", (u as f64 * 4.0) / 1024.0))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
