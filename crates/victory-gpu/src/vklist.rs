@@ -1028,6 +1028,9 @@ impl Side {
         if flip::uav_targets_on() {
             note_uav_targets(&roots[1], shader);
         }
+        if !readers_of().is_empty() {
+            note_readers(&roots[1], shader, "dispatch");
+        }
         if kind_check_on() {
             kind_check(&roots[1], shader);
         }
@@ -1417,6 +1420,21 @@ impl Side {
         }
         keep_call(rec, "draw", shaders, &roots[0], heaps);
         claim_table_uavs(rec, &roots[0], shaders);
+        if !readers_of().is_empty() {
+            for s in shaders {
+                note_readers(&roots[0], s, "draw");
+            }
+        }
+        // Named pixel programs (VICTORY_VK_CAPTURE_PROGRAMS) get the same
+        // SRV/UAV logging and readback as named dispatches.
+        if flip::uav_targets_on() && !flip::capture_programs().is_empty() {
+            for s in shaders.iter().filter(|s| {
+                s.program_name()
+                    .is_some_and(|n| flip::capture_programs().iter().any(|w| n.contains(w.as_str())))
+            }) {
+                note_uav_targets(&roots[0], s);
+            }
+        }
         if shaders.iter().any(|s| {
             crate::draw::BAKE_PIXEL_SHADERS
                 .iter()
@@ -3243,6 +3261,63 @@ fn twins_after(
         if let Some(tw) = tex.twin() {
             let image = tex.texture();
             tw.record_copy(&b.dev, rec, &image, false, *planes);
+        }
+    }
+}
+
+/// Texture ids in `VICTORY_VK_READERS_OF` (comma separated): every program
+/// that names one in a table SRV or UAV is logged once (main 12-04: which
+/// pass turns the skin black after the SSS prefilter).
+fn readers_of() -> &'static [u64] {
+    static R: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        std::env::var("VICTORY_VK_READERS_OF")
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn note_readers(roots: &[Root], shader: &Shader, call: &str) {
+    let Some(t) = shader.translated() else {
+        return;
+    };
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u64, u32)>>> =
+        std::sync::OnceLock::new();
+    for u in t.used.iter().filter(|u| {
+        matches!(
+            u.kind,
+            victory_shader::ResourceType::Srv | victory_shader::ResourceType::Uav
+        ) && u.root == RootType::Table
+    }) {
+        let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+            continue;
+        };
+        let at = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(tex) = crate::descriptor::view(at).as_ref().and_then(crate::vkdesc::texture_of) else {
+            continue;
+        };
+        let id = tex.id() as u64;
+        if !readers_of().contains(&id) {
+            continue;
+        }
+        let name = shader.program_name().map(String::from).unwrap_or_default();
+        let fresh = SEEN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((shader.hash.to_string(), id, u.table_offset_dwords));
+        if fresh {
+            tracing::info!(
+                call,
+                shader = %shader.hash,
+                name,
+                stage = ?shader.stage,
+                kind = ?u.kind,
+                slot = u.slot,
+                offset_bytes = u.table_offset_dwords * 4,
+                id,
+                "vk: a reader of a watched texture"
+            );
         }
     }
 }
