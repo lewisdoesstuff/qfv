@@ -1014,13 +1014,35 @@ fn save_blob_now_and_then(sh: &Shared) {
     use std::time::{Duration, Instant};
     static MADE: AtomicU64 = AtomicU64::new(0);
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    MADE.fetch_add(1, Ordering::Relaxed);
+    // Wave 46: periodic saving of a 2+ GiB NVIDIA pipeline cache every 20 s
+    // after just 1 compile caused +4 GiB commit spikes, 1.2 GB/s pagefile
+    // thrashing, and 20->4 fps drops! Default to 300 s and >= 64 new pipelines
+    // (0 secs = save only on clean exit).
+    static CFG: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let &(secs, min_made) = CFG.get_or_init(|| {
+        let s = std::env::var("VICTORY_VK_CACHE_SAVE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(300);
+        let m = std::env::var("VICTORY_VK_CACHE_SAVE_MIN_MADE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64);
+        (s, m)
+    });
+    if secs == 0 {
+        return;
+    }
+    let count = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if count < min_made {
+        return;
+    }
     let Ok(mut last) = LAST.try_lock() else {
         return;
     };
     let now = Instant::now();
     let since = last.get_or_insert(now);
-    if now.duration_since(*since) < Duration::from_secs(20) || MADE.load(Ordering::Relaxed) == 0 {
+    if now.duration_since(*since) < Duration::from_secs(secs) {
         return;
     }
     *since = now;

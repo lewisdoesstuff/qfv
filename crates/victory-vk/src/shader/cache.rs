@@ -109,11 +109,50 @@ impl Cache {
     /// The driver pipeline-cache blob saved last run, if any.
     pub fn pipeline_blob(&self) -> Option<Vec<u8>> {
         let bytes = fs::read(self.dir.join(BLOB_NAME)).ok()?;
-        decode_blob(&bytes)
+        decode_blob_owned(bytes)
     }
 
     pub fn save_pipeline_blob(&self, blob: &[u8]) -> Result<()> {
-        self.write_atomic(BLOB_NAME, &encode_blob(blob))
+        // Wave 46: stream header + blob + blake3 checksum directly to the temp file
+        // without allocating a second 2+ GiB copy of `blob` in RAM.
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!("{BLOB_NAME}.{}-{n}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let len_bytes = (blob.len() as u64).to_le_bytes();
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(BLOB_MAGIC);
+            hasher.update(&len_bytes);
+            hasher.update(blob);
+            let sum = hasher.finalize();
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(BLOB_MAGIC)?;
+            f.write_all(&len_bytes)?;
+            f.write_all(blob)?;
+            f.write_all(sum.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(e));
+        }
+        let dst = self.dir.join(BLOB_NAME);
+        let _guard = self.rename_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut attempt = 0u32;
+        loop {
+            match fs::rename(&tmp, &dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt + 1 >= RENAME_TRIES => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(io_err(e));
+                }
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(u64::from(attempt.min(10))));
+                }
+            }
+        }
     }
 
     /// Writes `bytes` to a unique temporary file, then renames it over `name`.
@@ -234,6 +273,26 @@ fn decode_entry(key: &Key, bytes: &[u8]) -> Option<Spirv> {
     Some(Spirv { words, wave_size })
 }
 
+fn decode_blob_owned(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let body = verify(&bytes)?;
+    let hdr = BLOB_MAGIC.len() + 8;
+    if body.len() < hdr || &body[..BLOB_MAGIC.len()] != BLOB_MAGIC {
+        return None;
+    }
+    let n = usize::try_from(u64::from_le_bytes(
+        body[BLOB_MAGIC.len()..hdr].try_into().ok()?,
+    ))
+    .ok()?;
+    if body.len() != hdr + n {
+        return None;
+    }
+    // Wave 46: strip header/trailer in-place instead of allocating a second 2+ GiB Vec.
+    bytes.copy_within(hdr..hdr + n, 0);
+    bytes.truncate(n);
+    Some(bytes)
+}
+
+#[cfg(test)]
 fn encode_blob(blob: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(BLOB_MAGIC.len() + 8 + blob.len() + SUM_LEN);
     out.extend_from_slice(BLOB_MAGIC);
@@ -242,14 +301,9 @@ fn encode_blob(blob: &[u8]) -> Vec<u8> {
     seal(out)
 }
 
+#[cfg(test)]
 fn decode_blob(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut r = Reader(verify(bytes)?);
-    if r.take(BLOB_MAGIC.len())? != BLOB_MAGIC {
-        return None;
-    }
-    let n = usize::try_from(r.u64()?).ok()?;
-    let blob = r.take(n)?;
-    r.0.is_empty().then(|| blob.to_vec())
+    decode_blob_owned(bytes.to_vec())
 }
 
 #[cfg(test)]
