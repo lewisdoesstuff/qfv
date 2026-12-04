@@ -79,6 +79,28 @@ pub fn report() -> String {
                 s.push_str(&format!(" h{heap}/{}={}MB", type_name(ty), b >> 20));
             }
         }
+        // Heap 0 memory objects by size (main 12-04: 2.6 GB of heap 0 was
+        // in none of our books): imports apart, then the sizes held most.
+        let mut imp = 0u64;
+        let mut sizes: std::collections::BTreeMap<u64, (u32, u64)> = Default::default();
+        for (id, &(heap, ty, size)) in &d.live {
+            if heap != 0 || ty != ash::vk::ObjectType::DEVICE_MEMORY.as_raw() {
+                continue;
+            }
+            if d.imported.contains(id) {
+                imp += size;
+                continue;
+            }
+            let e = sizes.entry(size).or_default();
+            e.0 += 1;
+            e.1 += size;
+        }
+        let mut v: Vec<(u64, (u32, u64))> = sizes.into_iter().collect();
+        v.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+        s.push_str(&format!(" | h0 imports={}MB, by size:", imp >> 20));
+        for (size, (n, total)) in v.iter().take(10) {
+            s.push_str(&format!(" {}KBx{n}={}MB", size >> 10, total >> 20));
+        }
     }
     s
 }
@@ -139,6 +161,8 @@ pub fn named_sites_report() -> String {
 struct Driver {
     /// memory object id → (heap, object type, bytes).
     live: std::collections::HashMap<u64, (u32, i32, u64)>,
+    /// The ids that came in as imports (main 12-04: which heap they land in).
+    imported: std::collections::HashSet<u64>,
 }
 
 fn driver() -> &'static std::sync::Mutex<Driver> {
@@ -184,6 +208,9 @@ pub unsafe extern "system" fn driver_report(
     let mut d = driver().lock().unwrap_or_else(|e| e.into_inner());
     match e.ty {
         E::ALLOCATE | E::IMPORT => {
+            if e.ty == E::IMPORT {
+                d.imported.insert(e.memory_object_id);
+            }
             d.live.insert(
                 e.memory_object_id,
                 (e.heap_index, e.object_type.as_raw(), e.size),
@@ -191,6 +218,7 @@ pub unsafe extern "system" fn driver_report(
         }
         E::FREE | E::UNIMPORT => {
             d.live.remove(&e.memory_object_id);
+            d.imported.remove(&e.memory_object_id);
         }
         _ => {}
     }
