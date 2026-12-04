@@ -43,7 +43,7 @@
 //! the address, comparison and filter decoding.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ash::vk;
@@ -245,6 +245,17 @@ static SAMPLERS_HEAP: AtomicUsize = AtomicUsize::new(0);
 struct Table {
     kinds: Box<[AtomicU8]>,
     seen: Box<[AtomicU64]>,
+    /// The texture id the reverse map holds for each slot (0: none), kept by
+    /// `Rev` under its lock and read without it (main 12-04: the sync's use
+    /// stamps took the map's lock per unchanged record).
+    tex: Box<[AtomicU32]>,
+}
+
+/// Mirrors a reverse-map change of `slot` into the lock-free texture ids.
+fn slot_tex(slot: u32, id: u64) {
+    if let Some(c) = table(false).tex.get(slot as usize) {
+        c.store(u32::try_from(id).unwrap_or(0), Relaxed);
+    }
 }
 
 fn table(samplers: bool) -> &'static Table {
@@ -258,6 +269,7 @@ fn table(samplers: bool) -> &'static Table {
     cell.get_or_init(|| Table {
         kinds: (0..n).map(|_| AtomicU8::new(0)).collect(),
         seen: (0..n).map(|_| AtomicU64::new(0)).collect(),
+        tex: (0..n).map(|_| AtomicU32::new(0)).collect(),
     })
 }
 
@@ -872,10 +884,8 @@ pub(crate) fn sync_record(heap: &Heap, index: u32, record: &[u8]) -> bool {
         // use stamp is "last named"; the title's per-frame tables re-stamp
         // what they re-write). Only with residency on: it takes the map's lock.
         if !heap.samplers() && crate::vk_tex::residency_on() {
-            let id = rev().by_slot.get(&index).map_or(0, |n| n.texture_id);
-            if let Ok(id) = u32::try_from(id)
-                && id != 0
-            {
+            let id = table(false).tex.get(index as usize).map_or(0, |c| c.load(Relaxed));
+            if id != 0 {
                 crate::vk_tex::note_use(victory_mem::TextureId(id), crate::frame::current() as u32);
             }
         }
@@ -1402,6 +1412,7 @@ impl Rev {
                 // were nulled when it retired.
                 for s in std::mem::take(&mut ent.slots) {
                     self.by_slot.remove(&s);
+                    slot_tex(s, 0);
                 }
                 ent.pending = 0;
             }
@@ -1409,6 +1420,7 @@ impl Rev {
         }
         ent.slots.insert(slot);
         ent.pending += u32::from(n.image.is_none());
+        slot_tex(slot, n.texture_id);
         self.by_slot.insert(slot, n);
         first
     }
@@ -1416,6 +1428,7 @@ impl Rev {
     /// `slot` names no texture any more.
     fn remove(&mut self, slot: u32) -> Option<Named> {
         let n = self.by_slot.remove(&slot)?;
+        slot_tex(slot, 0);
         if let Some(ent) = self.by_key.get_mut(&n.key) {
             ent.slots.remove(&slot);
             ent.pending = ent.pending.saturating_sub(u32::from(n.image.is_none()));
@@ -1499,6 +1512,7 @@ impl Rev {
         };
         for s in &ent.slots {
             self.by_slot.remove(s);
+            slot_tex(*s, 0);
         }
         ent.slots.len()
     }

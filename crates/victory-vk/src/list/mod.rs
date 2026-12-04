@@ -1313,6 +1313,7 @@ impl Recorder {
         if crate::mem::copyback::verify_on() {
             crate::mem::copyback::note_write_site(r, site);
         }
+        watch_write(r, site);
         self.note_gpu_write(r);
     }
 
@@ -4075,5 +4076,35 @@ mod tests {
         }
         w.end(dev);
         k.vvl_check().unwrap();
+    }
+}
+
+/// `VICTORY_VK_WATCH_WRITE=<start hex>-<end hex>` (main 12-04, the title
+/// crash at +0x4e9b54a reading a clobbered pointer near 0x1041_8000): logs
+/// each card write a list records over the range (site, range; the first
+/// 256, then powers of two).
+fn watch_write(r: victory_mem::Range, site: &'static str) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let Some((a, z)) = *W.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_WATCH_WRITE").ok()?;
+        let (a, z) = v.split_once('-')?;
+        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        Some((p(a)?, p(z)?))
+    }) else {
+        return;
+    };
+    if r.start < z && r.end > a {
+        let n = N.fetch_add(1, Relaxed) + 1;
+        if n <= 256 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                site,
+                start = format_args!("{:#x}", r.start),
+                end = format_args!("{:#x}", r.end),
+                "vk: a card write over the watched range (VICTORY_VK_WATCH_WRITE)"
+            );
+        }
     }
 }

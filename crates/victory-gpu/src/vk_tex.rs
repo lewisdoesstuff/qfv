@@ -1001,15 +1001,18 @@ const DRAIN_BLOCKS: usize = 8;
 /// How often the drain set is picked again, ms.
 pub(crate) const DRAIN_PICK_MS: u64 = 500;
 
-/// `VICTORY_VK_DRAIN=<slack MB>,<fill %>` (default 256,40; `0` turns the
-/// drain off): the arena's free bytes in standard blocks above which its
-/// emptiest blocks under <fill %> full are drained.
+/// `VICTORY_VK_DRAIN=<slack MB>,<fill %>` (e.g. 256,40; off by default:
+/// runs 1319/1320/1323 device lost, an invalid read in a draw after ~7-16k
+/// moves, with the emptied blocks quarantined 5 s too; 1321 with them kept
+/// had none. Something still reads a moved image's old memory.) The arena's
+/// free bytes in standard blocks above which its emptiest blocks under
+/// <fill %> full are drained.
 fn drain_marks() -> (u64, u64) {
     static M: OnceLock<(u64, u64)> = OnceLock::new();
     *M.get_or_init(|| {
         let v = std::env::var("VICTORY_VK_DRAIN").unwrap_or_default();
         let mut it = v.split(',').map(|s| s.trim().parse::<u64>().ok());
-        let slack = it.next().flatten().unwrap_or(256);
+        let slack = it.next().flatten().unwrap_or(0);
         let fill = it.next().flatten().unwrap_or(40);
         (slack, fill)
     })

@@ -498,7 +498,7 @@ pub(crate) fn sync_heaps() {
 fn sync_heaps_vk() {
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut page_bytes: Vec<u8> = Vec::new();
+    let mut work: Vec<SyncPage> = Vec::new();
     let mut cpu_writes: Vec<victory_mem::Range> = Vec::new();
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -538,25 +538,87 @@ fn sync_heaps_vk() {
                 let from = page.max(range_from);
                 let to = (page + crate::watch::PAGE).min(range_end);
                 page += crate::watch::PAGE;
-                page_bytes.resize(to - from, 0);
-                if !read_heap_bytes(from, &mut page_bytes) {
-                    // B1: the watch's dirty bits were taken already; dropping
-                    // the range here lost its records for good (a no-access,
-                    // card-claimed page: claimed=432 in runs 1133/1134).
-                    keep_for_retry(at, from, to);
-                    continue;
-                }
-                for index in changed_slots(from, to, start as usize, step, heap.desc.count) {
-                    // A record that straddles the range's ends is left to
-                    // the range that holds its first byte.
-                    let handle = start + index * step;
-                    let Some(off) = (handle as usize).checked_sub(from) else {
-                        continue;
-                    };
-                    if let Some(record) = page_bytes.get(off..off + step as usize) {
-                        crate::vkdesc::sync_record(heap, index as u32, record);
-                    }
-                }
+                work.push(SyncPage { at, start, step, from, to });
+            }
+        }
+    }
+    // `heaps` stays read-locked until the pages are done (a heap is not
+    // dropped meanwhile).
+    // Main 12-04 (ECL meter, runs 1323/1324): the title changes ~96k records
+    // a frame (one table per draw), 60-70 ms a frame on the submit thread.
+    // Pages are independent (disjoint slots; title threads write slots
+    // concurrently anyway): with enough of them, split over threads.
+    let threads = sync_threads();
+    if threads > 1 && work.len() >= SYNC_SPLIT_MIN {
+        let chunk = work.len().div_ceil(threads);
+        std::thread::scope(|sc| {
+            let mut parts = work.chunks(chunk);
+            let mine = parts.next();
+            for part in parts {
+                sc.spawn(move || sync_pages(part));
+            }
+            if let Some(p) = mine {
+                sync_pages(p);
+            }
+        });
+    } else {
+        sync_pages(&work);
+    }
+}
+
+/// One page (or part) of a claimed heap to sync.
+#[cfg(all(windows, feature = "vk"))]
+struct SyncPage {
+    at: usize,
+    start: u64,
+    step: u64,
+    from: usize,
+    to: usize,
+}
+
+/// Fewest pages a sync splits over threads.
+#[cfg(all(windows, feature = "vk"))]
+const SYNC_SPLIT_MIN: usize = 32;
+
+/// `VICTORY_VK_SYNC_THREADS` (default 4; 1: on the submit thread only).
+#[cfg(all(windows, feature = "vk"))]
+fn sync_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n >= 1)
+            .unwrap_or(4)
+    })
+}
+
+/// The records of `pages` handed to [`crate::vkdesc::sync_record`].
+#[cfg(all(windows, feature = "vk"))]
+fn sync_pages(pages: &[SyncPage]) {
+    let mut page_bytes: Vec<u8> = Vec::new();
+    for p in pages {
+        // SAFETY: registered heaps are live (removed when dropped); the
+        // caller holds the list's read lock until every page is done.
+        let heap = unsafe { &*(p.at as *const Heap) };
+        let (from, to, start, step) = (p.from, p.to, p.start, p.step);
+        page_bytes.resize(to - from, 0);
+        if !read_heap_bytes(from, &mut page_bytes) {
+            // B1: the watch's dirty bits were taken already; dropping
+            // the range here lost its records for good (a no-access,
+            // card-claimed page: claimed=432 in runs 1133/1134).
+            keep_for_retry(p.at, from, to);
+            continue;
+        }
+        for index in changed_slots(from, to, start as usize, step, heap.desc.count) {
+            // A record that straddles the range's ends is left to
+            // the range that holds its first byte.
+            let handle = start + index * step;
+            let Some(off) = (handle as usize).checked_sub(from) else {
+                continue;
+            };
+            if let Some(record) = page_bytes.get(off..off + step as usize) {
+                crate::vkdesc::sync_record(heap, index as u32, record);
             }
         }
     }

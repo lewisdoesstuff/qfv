@@ -361,6 +361,9 @@ struct Inner {
     done_frame: Option<u32>,
     /// Words of `done` with a bit set (cleared at a new frame).
     done_words: Vec<u32>,
+    /// The take's dedupe, kept for its capacity (WPR 1320: a new set each
+    /// take spent ~6% of the submit thread growing).
+    seen: HashSet<PhysPage>,
     /// Virtual pages with an entry in `map`.
     mapped: u64,
     aliases: HashMap<PhysPage, Vec<u64>>,
@@ -874,7 +877,8 @@ impl PageTable {
         let use_done = done_on();
         self.clear_done_for(&mut inner, frame);
         let mut out = NewlyNamed::default();
-        let mut seen: HashSet<PhysPage> = HashSet::default();
+        let mut seen = std::mem::take(&mut inner.seen);
+        seen.clear();
         for (sw, sum) in self.summary.iter().enumerate() {
             // Summary first, then the words it names (no lost bit).
             let mut s = sum.swap(0, Ordering::AcqRel);
@@ -915,6 +919,11 @@ impl PageTable {
                 }
             }
         }
+        // A set grown far past this take's needs is let go.
+        if seen.capacity() > 4 * seen.len().max(1 << 16) {
+            seen = HashSet::default();
+        }
+        inner.seen = seen;
         out
     }
 
