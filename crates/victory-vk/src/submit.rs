@@ -132,12 +132,15 @@ impl Timeline {
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&sems)
             .values(&values);
+        let t0 = std::time::Instant::now();
         // SAFETY: our semaphore; `info`'s arrays outlive the call.
-        match unsafe { dev.device.wait_semaphores(&info, timeout_ns) } {
+        let r = match unsafe { dev.device.wait_semaphores(&info, timeout_ns) } {
             Ok(()) => Ok(true),
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(r) => Err(crate::error::Error::vk("vkWaitSemaphores", r)),
-        }
+        };
+        SUBMIT_SUB_NS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
     }
 
     pub fn destroy(self, dev: &Device) {
@@ -423,9 +426,9 @@ pub struct SubmitDeps {
     pub on_release: Option<ReleaseHook>,
 }
 
-/// Sub-phase ns totals of `submit` outside `release.before`:
-/// `[on_release_hook, vk_queue_submit2, mem_after]`.
-static SUBMIT_SUB_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Sub-phase ns totals (10 s): `[on_release_hook, vk_queue_submit2, mem_after,
+/// present, wait_semaphores]`.
+static SUBMIT_SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn maybe_log_submit_sub() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -436,10 +439,14 @@ fn maybe_log_submit_sub() {
             let h = SUBMIT_SUB_NS[0].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let q = SUBMIT_SUB_NS[1].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let a = SUBMIT_SUB_NS[2].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let p = SUBMIT_SUB_NS[3].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let w = SUBMIT_SUB_NS[4].swap(0, Ordering::Relaxed) as f64 / 1e6;
             tracing::info!(
                 hook_ms = %format_args!("{h:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
                 after_ms = %format_args!("{a:.0}"),
+                present_ms = %format_args!("{p:.0}"),
+                wait_ms = %format_args!("{w:.0}"),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -1561,6 +1568,7 @@ impl Submitter {
             matches!(queue, QueueKind::Graphics),
             "flips go on the graphics queue"
         );
+        let t0 = std::time::Instant::now();
         let sh = &*self.sh;
         let qi = queue as usize;
         let mut st = lock(&sh.st);
@@ -1572,6 +1580,7 @@ impl Submitter {
         let value = st.core.push(qi, None, Work::Present { id }, now);
         let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, value));
         drop(st);
+        SUBMIT_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let (Ok(e), Some(k)) = (&r, keep) {
             sh.retire.after(*e, Box::new(move || drop(k)));
         }
@@ -1858,12 +1867,15 @@ impl SubmitHandle {
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&sems)
             .values(&e.0);
+        let t0 = std::time::Instant::now();
         // SAFETY: our semaphores; the arrays outlive the call.
-        match unsafe { self.sh.dev.device.wait_semaphores(&info, timeout_ns) } {
+        let r = match unsafe { self.sh.dev.device.wait_semaphores(&info, timeout_ns) } {
             Ok(()) => Ok(true),
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(r) => Err(Error::vk("vkWaitSemaphores (epoch)", r)),
-        }
+        };
+        SUBMIT_SUB_NS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
     }
 
     /// The epoch every queue has submitted up to (reserved values included):

@@ -8,6 +8,10 @@ use ash::vk;
 use crate::device::Device;
 use crate::error::{Error, Result};
 
+/// Sentinel `ImagePlace::block` for images backed by [`AliasPool`] via
+/// `vkQueueBindSparse` (Wave 10: render-target physical-page aliasing).
+pub const ALIAS_BLOCK: u32 = u32::MAX;
+
 /// A place in an image arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImagePlace {
@@ -73,6 +77,8 @@ pub struct ImageArena {
     draining: Vec<u32>,
     /// Emptied blocks held before they go back to the driver (`quarantine_ms`).
     quarantine: Vec<(vk::DeviceMemory, u64, std::time::Instant)>,
+    /// Wave 10: physical-page aliasing pool for transient render targets.
+    alias: AliasPool,
 }
 
 /// Main 12-04 (Wave 8): block size for `class_small` (`< 1 MiB` textures),
@@ -133,6 +139,7 @@ impl ImageArena {
             said: None,
             draining: Vec::new(),
             quarantine: Vec::new(),
+            alias: AliasPool::new(),
         }
     }
 
@@ -318,9 +325,49 @@ impl ImageArena {
         })
     }
 
+    /// Wave 10: allocates 64 KiB sparse tiles from [`AliasPool`] keyed by the
+    /// title's physical pages `keys`, so render targets over shared physical
+    /// pages share card memory. Returns `Ok(None)` if the pool is full or
+    /// `req` cannot use the pool's memory type (caller falls back to `alloc`).
+    pub fn alloc_aliased(
+        &mut self,
+        dev: &Device,
+        req: vk::MemoryRequirements,
+        keys: &[(usize, usize)],
+    ) -> Result<Option<(ImagePlace, Vec<vk::SparseMemoryBind>)>> {
+        if req.size == 0 || req.size % ALIAS_TILE != 0 || req.alignment > ALIAS_TILE {
+            return Ok(None);
+        }
+        let total = (req.size / ALIAS_TILE) as u32;
+        let before_blocks = self.alias.blocks.len();
+        let Some((id, binds)) = self.alias.alloc_tiles(dev, req.memory_type_bits, keys, total)?
+        else {
+            return Ok(None);
+        };
+        let added = (self.alias.blocks.len() - before_blocks) as u64 * ALIAS_BLOCK_BYTES;
+        self.driver_bytes += added;
+        self.in_use += req.size;
+        crate::vram::placed(req.size as i64);
+        Ok(Some((
+            ImagePlace {
+                memory: vk::DeviceMemory::null(),
+                offset: id,
+                size: req.size,
+                block: ALIAS_BLOCK,
+            },
+            binds,
+        )))
+    }
+
     /// Returns a place (called by the retire queue, after the image's last use).
     pub fn free(&mut self, dev: &ash::Device, place: ImagePlace) {
         self.sweep(dev);
+        if place.block == ALIAS_BLOCK {
+            self.in_use -= place.size;
+            crate::vram::placed(-(place.size as i64));
+            self.alias.free(place.offset);
+            return;
+        }
         let bi = place.block as usize;
         let b = self
             .blocks
@@ -402,6 +449,10 @@ impl ImageArena {
             class_mid = ?per_class[1],
             class_big = ?per_class[2],
             first_fit = first_fit(),
+            alias_pool_mb = (self.alias.blocks.len() as u64 * ALIAS_BLOCK_BYTES) >> 20,
+            alias_placed_mb = self.alias.placed_bytes >> 20,
+            alias_made = self.alias.made,
+            alias_alive = self.alias.live.len(),
             "vk image arena shape (blocks, used bytes per class)"
         );
     }
@@ -486,26 +537,188 @@ fn give_back(free: &mut Vec<(u64, u64)>, off: u64, len: u64) {
     }
 }
 
-/// Render targets sharing memory when their lifetimes don't overlap.
+/// 64 KiB sparse tile size (matches Xbox Series X physical page size).
+pub const ALIAS_TILE: u64 = 64 << 10;
+/// 64 MiB backing block size (1,024 tiles per block, grown on demand).
+const ALIAS_BLOCK_BYTES: u64 = 64 << 20;
+const ALIAS_TILES_PER_BLOCK: u32 = (ALIAS_BLOCK_BYTES / ALIAS_TILE) as u32;
+
+fn alias_capacity_tiles() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb: u64 = std::env::var("VICTORY_ALIAS_TARGETS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1280)
+            .clamp(64, 4096);
+        ((mb << 20) / ALIAS_TILE) as u32
+    })
+}
+
+/// Render targets sharing physical card memory where the title's physical
+/// pages overlap (Wave 10: Vulkan equivalent of `alias_targets.rs`).
 pub struct AliasPool {
-    // (implementation: after M2's first picture gate)
+    capacity: u32,
+    memory_type: Option<u32>,
+    blocks: Vec<vk::DeviceMemory>,
+    next: u32,
+    free: Vec<u32>,
+    keyed: std::collections::HashMap<(usize, usize), (u32, u32)>,
+    live: std::collections::HashMap<u64, (Vec<(usize, usize)>, Vec<u32>, u64)>,
+    next_id: u64,
+    placed_bytes: u64,
+    made: u64,
 }
 
 impl AliasPool {
     pub fn new() -> AliasPool {
-        todo!("WP-14b (after M2 picture gate)")
+        AliasPool {
+            capacity: alias_capacity_tiles(),
+            memory_type: None,
+            blocks: Vec::new(),
+            next: 0,
+            free: Vec::new(),
+            keyed: std::collections::HashMap::new(),
+            live: std::collections::HashMap::new(),
+            next_id: 1,
+            placed_bytes: 0,
+            made: 0,
+        }
     }
 
-    /// Memory for a target used in `[first_use, last_use]` (frame-relative
-    /// submission order); targets with disjoint spans may share it.
-    pub fn place(
+    fn fresh(&mut self) -> Option<u32> {
+        self.free.pop().or_else(|| {
+            (self.next < self.capacity).then(|| {
+                let t = self.next;
+                self.next += 1;
+                t
+            })
+        })
+    }
+
+    fn ensure_blocks(&mut self, dev: &Device, ty: u32, max_tile: u32) -> Result<()> {
+        let need = (max_tile / ALIAS_TILES_PER_BLOCK) as usize + 1;
+        while self.blocks.len() < need {
+            let m = allocate(dev, ty, ALIAS_BLOCK_BYTES)?;
+            self.blocks.push(m);
+        }
+        Ok(())
+    }
+
+    /// Allocates `total` 64 KiB tiles, sharing tiles for `keys` and returning
+    /// coalesced `VkSparseMemoryBind` ranges + a handle `id` for `free`.
+    fn alloc_tiles(
         &mut self,
         dev: &Device,
-        req: vk::MemoryRequirements,
-        first_use: u32,
-        last_use: u32,
-    ) -> Result<ImagePlace> {
-        todo!("WP-14b (after M2 picture gate)")
+        mem_type_bits: u32,
+        keys: &[(usize, usize)],
+        total: u32,
+    ) -> Result<Option<(u64, Vec<vk::SparseMemoryBind>)>> {
+        let ty = match self.memory_type {
+            Some(t) if mem_type_bits & (1 << t) != 0 => t,
+            Some(_) => return Ok(None),
+            None => {
+                let Some(t) = (0..dev.mem.memory_type_count)
+                    .find(|&i| {
+                        let f = dev.mem.memory_types[i as usize].property_flags;
+                        mem_type_bits & (1 << i) != 0
+                            && f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                            && !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                    })
+                    .or_else(|| {
+                        dev.memory_type(mem_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    })
+                else {
+                    return Ok(None);
+                };
+                self.memory_type = Some(t);
+                t
+            }
+        };
+        let keyed = keys.len().min(total as usize);
+        let mut new_keys: Vec<(usize, usize)> = keys[..keyed]
+            .iter()
+            .filter(|k| !self.keyed.contains_key(k))
+            .copied()
+            .collect();
+        new_keys.sort_unstable();
+        new_keys.dedup();
+        let wanted = new_keys.len() as u64 + u64::from(total) - keyed as u64;
+        let room = u64::from(self.capacity - self.next) + self.free.len() as u64;
+        if wanted > room {
+            return Ok(None);
+        }
+        // Pre-allocate backing blocks before mutating pool state so an OOM
+        // leaves the pool untouched.
+        let need_new_top = self
+            .next
+            .saturating_add(wanted.saturating_sub(self.free.len() as u64) as u32);
+        if need_new_top > 0 {
+            self.ensure_blocks(dev, ty, need_new_top - 1)?;
+        }
+        let mut tiles = Vec::with_capacity(total as usize);
+        for key in &keys[..keyed] {
+            let entry = match self.keyed.get_mut(key) {
+                Some(e) => e,
+                None => {
+                    let tile = self.fresh().expect("room checked above");
+                    self.keyed.entry(*key).or_insert((tile, 0))
+                }
+            };
+            entry.1 += 1;
+            tiles.push(entry.0);
+        }
+        for _ in keyed..total as usize {
+            tiles.push(self.fresh().expect("room checked above"));
+        }
+        // Coalesce consecutive tiles within the same 64 MiB block.
+        let mut binds: Vec<vk::SparseMemoryBind> = Vec::new();
+        for (i, &tile) in tiles.iter().enumerate() {
+            let bi = (tile / ALIAS_TILES_PER_BLOCK) as usize;
+            let mem = self.blocks[bi];
+            let mem_off = u64::from(tile % ALIAS_TILES_PER_BLOCK) * ALIAS_TILE;
+            let res_off = (i as u64) * ALIAS_TILE;
+            if let Some(last) = binds.last_mut()
+                && last.memory == mem
+                && last.memory_offset + last.size == mem_off
+                && last.resource_offset + last.size == res_off
+            {
+                last.size += ALIAS_TILE;
+            } else {
+                binds.push(vk::SparseMemoryBind {
+                    resource_offset: res_off,
+                    size: ALIAS_TILE,
+                    memory: mem,
+                    memory_offset: mem_off,
+                    flags: vk::SparseMemoryBindFlags::empty(),
+                });
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let bytes = u64::from(total) * ALIAS_TILE;
+        self.placed_bytes += bytes;
+        self.made += 1;
+        self.live.insert(id, (keys[..keyed].to_vec(), tiles, bytes));
+        Ok(Some((id, binds)))
+    }
+
+    fn free(&mut self, id: u64) {
+        let Some((keys, tiles, bytes)) = self.live.remove(&id) else {
+            return;
+        };
+        self.placed_bytes = self.placed_bytes.saturating_sub(bytes);
+        let keyed = keys.len().min(tiles.len());
+        for key in &keys[..keyed] {
+            if let Some(entry) = self.keyed.get_mut(key) {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    self.free.push(entry.0);
+                    self.keyed.remove(key);
+                }
+            }
+        }
+        self.free.extend_from_slice(&tiles[keyed..]);
     }
 }
 

@@ -879,6 +879,33 @@ pub(crate) fn mirror_words(heap: &Heap, index: u32, words: [u32; 3]) {
     mirror_words_with_snap(heap, index, words, None);
 }
 
+/// Wave 10: per-branch CPU-time & count split of `mirror_words_with_snap` /
+/// `write_view` (10 s totals summed across worker threads):
+/// `[lookup_ns, cbv_ns, buf_ns, tex_ns, null_ns, cbv_n, buf_n, tex_n, null_n]`.
+pub(crate) static VIEW_SPLIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+std::thread_local! {
+    static VIEW_SPLIT_TL: std::cell::Cell<([u64; 9], u32)> = const { std::cell::Cell::new(([0; 9], 0)) };
+}
+
+#[inline]
+fn record_view_split(lookup_ns: u64, bucket: usize, ns: u64) {
+    let _ = VIEW_SPLIT_TL.try_with(|c| {
+        let (mut a, mut n) = c.get();
+        a[0] += lookup_ns;
+        a[1 + bucket] += ns;
+        a[5 + bucket] += 1;
+        n += 1;
+        if n >= 4096 {
+            for (dst, src) in VIEW_SPLIT.iter().zip(&mut a) {
+                dst.fetch_add(std::mem::take(src), Relaxed);
+            }
+            n = 0;
+        }
+        c.set((a, n));
+    });
+}
+
 fn mirror_words_with_snap(
     heap: &Heap,
     index: u32,
@@ -891,6 +918,7 @@ fn mirror_words_with_snap(
         count(EXTRA_HEAP_WRITES, 1);
         return;
     }
+    let t_look = std::time::Instant::now();
     let view = if words[0] != crate::descriptor::VIEW_TAG {
         if words != [0; 3] {
             count(NOT_OURS, 1);
@@ -903,10 +931,13 @@ fn mirror_words_with_snap(
         }
         v
     };
+    let look_ns = t_look.elapsed().as_nanos() as u64;
     if samplers {
         write_sampler(b, index, view);
     } else {
-        write_view(b, index, view, snap);
+        let t_w = std::time::Instant::now();
+        let bucket = write_view(b, index, view, snap);
+        record_view_split(look_ns, bucket, t_w.elapsed().as_nanos() as u64);
     }
     if let Some(seen) = table(samplers).seen.get(index as usize) {
         seen.store(fingerprint(words), Relaxed);
@@ -2230,18 +2261,19 @@ fn prune() {
 
 /// A view record `view` (none: the record names no live view) of the view
 /// heap's slot `index`.
+/// Returns bucket index for `VIEW_SPLIT`: 0=cbv, 1=buf, 2=tex, 3=null/other.
 fn write_view(
     b: &Backend,
     index: u32,
     view: Option<View>,
     mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
-) {
+) -> usize {
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
     let (Some(kind_cell), true) = (t.kinds.get(index as usize), index < b.heap.slots) else {
         count(REFUSED, 1);
-        return;
+        return 3;
     };
     let before_raw = kind_cell.load(Relaxed);
     let before = kind_from(before_raw);
@@ -2269,11 +2301,17 @@ fn write_view(
             // and `put_null` over and over.
             kind_cell.store(0, Relaxed);
         }
-        return;
+        return 3;
     };
     let buffer_base =
         |r: usize| crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64);
     let planned = plan(&view, buffer_base);
+    let bucket = match planned {
+        Plan::Cbv { .. } => 0,
+        Plan::Buffer { .. } => 1,
+        Plan::Texture { .. } => 2,
+        _ => 3,
+    };
     // A slot that named an image and is to name something else lets go of
     // the image first (P3b), before the new descriptor is stored.
     if !matches!(planned, Plan::Texture { .. } | Plan::Sampler) {
@@ -2366,7 +2404,7 @@ fn write_view(
         Plan::Sampler => {
             // A sampler in the view heap: nothing a shader reads there.
             count(UNSUPPORTED, 1);
-            return;
+            return 3;
         }
         Plan::Null(kind) => {
             put_null(b, index, kind);
@@ -2406,6 +2444,7 @@ fn write_view(
         _ if before.is_some_and(is_buffer_view) => b.strides.clear(index),
         _ => {}
     }
+    bucket
 }
 
 /// A sampler record of the sampler heap's slot `index`.

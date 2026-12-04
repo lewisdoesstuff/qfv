@@ -246,14 +246,45 @@ pub fn create_present(
     desc: &TextureDesc,
     present: Option<&[bool]>,
 ) -> Result<Texture> {
+    create_present_aliased(dev, arena, None, prelude, engine, policy, id, desc, present, None)
+}
+
+/// Wave 10: [`create_present`] with optional physical-page render-target
+/// aliasing via `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | ALIAS_BIT` and
+/// `vkQueueBindSparse` into `ImageArena`'s [`AliasPool`]. Falls back cleanly
+/// to a normal `ImageArena` allocation if `alias_keys` is `None` or the image
+/// cannot use the alias pool.
+#[allow(clippy::too_many_arguments)]
+pub fn create_present_aliased(
+    dev: &Device,
+    arena: &std::sync::Mutex<ImageArena>,
+    sparse: Option<&std::sync::Mutex<crate::mem::sparse::SparsePool>>,
+    prelude: &crate::sync::Prelude,
+    engine: &victory_mem::Engine,
+    policy: &victory_mem::resid::ResidencyPolicy,
+    id: TextureId,
+    desc: &TextureDesc,
+    present: Option<&[bool]>,
+    alias_keys: Option<&[(usize, usize)]>,
+) -> Result<Texture> {
     let present = present
         .filter(|p| p.len() == desc.mips as usize && residency_eligible(desc.usage))
         .filter(|_| desc.source.is_some());
     let first = present.map_or(0, |p| first_level_for(desc, p));
-    let (image, place, info) = make_image(dev, arena, desc, first)?;
+    let (image, place, info, aliased) = if let (Some(sp), Some(keys)) = (sparse, alias_keys)
+        && first == 0
+        && let Some(hit) = make_image_aliased(dev, arena, sp, desc, keys)?
+    {
+        (hit.0, hit.1, hit.2, true)
+    } else {
+        let (img, pl, inf) = make_image(dev, arena, desc, first)?;
+        (img, pl, inf, false)
+    };
     // The one UNDEFINED -> GENERAL transition, and the zero fill (block
-    // compressed images are filled by their upload instead).
-    prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
+    // compressed images are filled by their upload instead; aliased targets
+    // skip the zero fill so creating target B doesn't clobber live pages of
+    // target A).
+    prelude.add_image(image, image_aspect(info.vk), !aliased && info.block == (1, 1));
     if is_depth(info.vk) {
         say_depth_image("made", image, id, [0; 3]);
     }
@@ -388,6 +419,111 @@ fn make_image(
         return Err(Error::vk("bind_image_memory", r));
     }
     Ok((image, place, info))
+}
+
+/// Wave 10: creates a 2D single-mip single-layer render/depth/UAV target with
+/// `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | ALIAS_BIT` and binds its opaque 64 KiB
+/// tiles into `ImageArena`'s [`AliasPool`] via `vkQueueBindSparse`. Returns
+/// `Ok(None)` if the image requirements or pool cannot take it (caller falls
+/// back to [`make_image`]).
+fn make_image_aliased(
+    dev: &Device,
+    arena: &std::sync::Mutex<ImageArena>,
+    sparse: &std::sync::Mutex<crate::mem::sparse::SparsePool>,
+    desc: &TextureDesc,
+    keys: &[(usize, usize)],
+) -> Result<Option<(vk::Image, ImagePlace, crate::fmt::FormatInfo)>> {
+    if dev.feats.core.features.sparse_binding != vk::TRUE
+        || desc.image_type != vk::ImageType::TYPE_2D
+        || desc.mips != 1
+        || desc.layers != 1
+        || desc.samples != vk::SampleCountFlags::TYPE_1
+        || keys.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(info) = crate::fmt::from_dxgi(desc.dxgi) else {
+        return Ok(None);
+    };
+    let usage = desc.usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    let mut list: Vec<vk::Format> = crate::fmt::view_family(desc.dxgi).to_vec();
+    if !list.is_empty() && !list.contains(&info.vk) {
+        list.push(info.vk);
+    }
+    let mut flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS;
+    if !list.is_empty() {
+        flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+    }
+    let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&list);
+    let mut ci = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(info.vk)
+        .extent(desc.extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    if !list.is_empty() {
+        ci = ci.push_next(&mut format_list);
+    }
+    let d = &dev.device;
+    // SAFETY: valid create info; destroyed below on fallback/error.
+    let Ok(image) = (unsafe { d.create_image(&ci, None) }) else {
+        return Ok(None);
+    };
+    // SAFETY: our image.
+    let req = unsafe { d.get_image_memory_requirements(image) };
+    let allocated = arena
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc_aliased(dev, req, keys);
+    let (place, binds) = match allocated {
+        Ok(Some(hit)) => hit,
+        Ok(None) => {
+            // SAFETY: never bound or used.
+            unsafe { d.destroy_image(image, None) };
+            return Ok(None);
+        }
+        Err(e) => {
+            unsafe { d.destroy_image(image, None) };
+            return Err(e);
+        }
+    };
+    let opaque = [vk::SparseImageOpaqueMemoryBindInfo::default()
+        .image(image)
+        .binds(&binds)];
+    let bind_info = [vk::BindSparseInfo::default().image_opaque_binds(&opaque)];
+    // SAFETY: plain fence, waited and destroyed below.
+    let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(|r| Error::vk("vkCreateFence (alias bind)", r))?;
+    let bound = {
+        // Hold `sparse` lock to serialize `dev.queues.transfer` with SparsePool.
+        let _sp = sparse.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: image and pool memory are live; transfer queue is serialized
+        // by `sparse` lock.
+        unsafe { d.queue_bind_sparse(dev.queues.transfer, &bind_info, fence) }
+            .map_err(|r| Error::vk("vkQueueBindSparse (alias target)", r))
+    };
+    let waited = match bound {
+        Ok(()) => unsafe { d.wait_for_fences(&[fence], true, 10_000_000_000) }
+            .map_err(|r| Error::vk("vkWaitForFences (alias target)", r)),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = waited {
+        arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free(d, place);
+        unsafe { d.destroy_image(image, None) };
+        return Err(e);
+    }
+    // SAFETY: fence signalled.
+    unsafe { d.destroy_fence(fence, None) };
+    Ok(Some((image, place, info)))
 }
 
 /// A new image for texture `id` that holds title levels `first..` only

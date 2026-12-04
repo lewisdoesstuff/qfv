@@ -587,6 +587,8 @@ fn sync_heaps_vk() {
                 let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
                 let ucc = SYNC_PAGE_SPLIT[3].swap(0, Relaxed);
                 let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
+                let vs: [u64; 9] =
+                    std::array::from_fn(|i| crate::vkdesc::VIEW_SPLIT[i].swap(0, Relaxed));
                 tracing::info!(
                     take_ms = %format_args!("{tk:.0}"),
                     pages_ms = %format_args!("{pg:.0}"),
@@ -596,6 +598,14 @@ fn sync_heaps_vk() {
                     chg_cpu_ms = %format_args!("{ch:.0}"),
                     unch_slots = ucc,
                     chg_slots = chc,
+                    view_split = %format_args!(
+                        "look={:.0}ms cbv={:.0}ms/{} buf={:.0}ms/{} tex={:.0}ms/{} null={:.0}ms/{}",
+                        vs[0] as f64 / 1e6,
+                        vs[1] as f64 / 1e6, vs[5],
+                        vs[2] as f64 / 1e6, vs[6],
+                        vs[3] as f64 / 1e6, vs[7],
+                        vs[4] as f64 / 1e6, vs[8],
+                    ),
                     "vk sync_heaps_vk split (10 s totals)"
                 );
             }

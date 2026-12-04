@@ -523,6 +523,17 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         desc: &tex::TextureDesc,
         present: Option<&[bool]>,
     ) -> Result<tex::Texture, String>;
+    /// Wave 10: [`create`] with optional physical-page keys for render-target
+    /// aliasing (`VICTORY_VK_ALIAS_TARGETS`, default on).
+    fn create_aliased(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        present: Option<&[bool]>,
+        _alias_keys: Option<&[(usize, usize)]>,
+    ) -> Result<tex::Texture, String> {
+        self.create(id, desc, present)
+    }
     /// `tex::retire`: views and heap slots first, the image and its place
     /// after `last`.
     fn retire(&self, t: tex::Texture, last: GpuEpoch);
@@ -775,6 +786,28 @@ impl TexCard for BackendTexCard {
         let b = self.backend;
         tex::create_present(
             &b.dev, &b.images, &b.prelude, &b.engine, &b.policy, id, desc, present,
+        )
+        .map_err(|e| e.to_string())
+    }
+    fn create_aliased(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        present: Option<&[bool]>,
+        alias_keys: Option<&[(usize, usize)]>,
+    ) -> Result<tex::Texture, String> {
+        let b = self.backend;
+        tex::create_present_aliased(
+            &b.dev,
+            &b.images,
+            Some(&b.sparse),
+            &b.prelude,
+            &b.engine,
+            &b.policy,
+            id,
+            desc,
+            present,
+            alias_keys,
         )
         .map_err(|e| e.to_string())
     }
@@ -1916,8 +1949,38 @@ impl Textures {
         } else {
             None
         };
+        // Wave 10: alias transient 2D 1-mip 1-layer render/depth/UAV targets
+        // over shared physical pages (`VICTORY_VK_ALIAS_TARGETS`, default on).
+        let alias_keys: Option<Vec<(usize, usize)>> = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_ALIAS_TARGETS").map_or(true, |v| v != "0")
+            });
+            let target_like = desc.flags & (1 | 2 | 4) != 0;
+            let shape_ok = td.image_type == vk::ImageType::TYPE_2D
+                && td.mips == 1
+                && td.layers == 1
+                && td.samples == vk::SampleCountFlags::TYPE_1;
+            let fp = if on && target_like && shape_ok && address != 0 && address % (64 << 10) == 0 {
+                victory_decode::texture::footprint(desc).map_or(0, |a| a.size)
+            } else {
+                0
+            };
+            if fp > 0 {
+                let pages = fp.div_ceil(64 << 10) as usize;
+                let keys = crate::resource::physical_pages(address, fp);
+                (keys.len() == pages).then_some(keys)
+            } else {
+                None
+            }
+        };
         let made = card
-            .create(TextureId(engine_id), &td, present.as_deref())
+            .create_aliased(
+                TextureId(engine_id),
+                &td,
+                present.as_deref(),
+                alias_keys.as_deref(),
+            )
             .map_err(|e| {
                 self.counts.create_failed.fetch_add(1, Relaxed);
                 CreateError::Card(e)
