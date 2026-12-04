@@ -257,13 +257,16 @@ impl BarArena {
             })
         };
         match finish() {
-            Ok(address) => Ok(BarArena {
+            Ok(address) => Ok({
+                crate::vram::made(crate::vram::Site::Bar, len);
+                BarArena {
                 arena,
                 memory,
                 buffer,
                 address,
                 at,
                 len,
+            }
             }),
             Err(e) => {
                 // SAFETY: ours; nothing else has seen them (a device error
@@ -282,6 +285,7 @@ impl BarArena {
     pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
         let device = dev.device.clone();
         let (buffer, memory) = (self.buffer, self.memory);
+        let len = self.len;
         retire.after(
             last,
             Box::new(move || {
@@ -291,6 +295,7 @@ impl BarArena {
                     device.destroy_buffer(buffer, None);
                     device.free_memory(memory, None);
                 }
+                crate::vram::freed(crate::vram::Site::Bar, len);
             }),
         );
     }
@@ -307,6 +312,7 @@ impl BarArena {
             dev.device.destroy_buffer(self.buffer, None);
             dev.device.free_memory(self.memory, None);
         }
+        crate::vram::freed(crate::vram::Site::Bar, self.len);
     }
 }
 

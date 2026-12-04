@@ -818,7 +818,9 @@ impl MemRelease {
 
         // The card's bytes of every CPU-owned, backed page the lists claim
         // (cardbase, main 12-03, run 1248).
-        let base = (super::cardbase::on() && !claims.is_empty())
+        // Not with `VICTORY_VK_NO_CLAIMS=1` (Neon 12-04: run 1302 made a
+        // card base every submission for pages that never became card-owned).
+        let base = (super::cardbase::on() && !claims.is_empty() && !no_claims())
             .then(|| {
                 let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
                 ps.sort_unstable();
@@ -977,8 +979,7 @@ impl MemRelease {
         // `VICTORY_VK_NO_CLAIMS=1` (diagnostic, main 12-03, run 1180): no
         // GPU write is claimed, so nothing is ever copied back over the
         // title's CPU bytes (the card's writes to class B stay on the card).
-        static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*NO.get_or_init(|| std::env::var("VICTORY_VK_NO_CLAIMS").is_ok_and(|v| v == "1")) {
+        if !no_claims() {
             match &p.base {
                 Some(b) => {
                     let based: Vec<PhysPage> = b.pages.iter().map(|x| x.0).collect();
@@ -1048,6 +1049,12 @@ impl MemRelease {
             );
         }
     }
+}
+
+/// `VICTORY_VK_NO_CLAIMS=1` (diagnostic, main 12-03, run 1180).
+fn no_claims() -> bool {
+    static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO.get_or_init(|| std::env::var("VICTORY_VK_NO_CLAIMS").is_ok_and(|v| v == "1"))
 }
 
 /// Tests for [`MemRelease`]. The rig in here (an engine over the pool window,

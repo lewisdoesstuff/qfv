@@ -148,8 +148,20 @@ fn read_title(engine: &victory_mem::Engine, at: u64, out: &mut [u8]) -> bool {
 /// never take it (`ArenaId(u32::MAX)` is `bar`'s probe arena).
 pub const SPARSE_ARENA: victory_mem::ArenaId = victory_mem::ArenaId(u32::MAX - 1);
 
-/// Bytes per block of the image arena.
-const IMAGE_BLOCK: u64 = 256 << 20;
+/// Bytes per block of the image arena: 32 MiB (`VICTORY_VK_IMAGE_BLOCK_MB`;
+/// was 256). Main 12-04 (Neon review, runs 1315/1316): 256 MiB blocks held
+/// 1.4-2.2 GB of free space the residency step could not hand back, and the
+/// device heap sat ~1-2 GB over budget, so WDDM demoted card memory (card
+/// programs 15-40x slower). Smaller blocks empty and go back sooner;
+/// requests over a block get their own memory.
+fn image_block() -> u64 {
+    let mb = std::env::var("VICTORY_VK_IMAGE_BLOCK_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&m| m > 0)
+        .unwrap_or(32);
+    mb << 20
+}
 
 /// Runs 1120-1124: an arena's card address range, said when it is bound and
 /// when it is forgotten (the first 4096 of each), so a fault's address can be
@@ -267,7 +279,7 @@ impl Backend {
             layouts,
             compile,
             cache,
-            images: Arc::new(std::sync::Mutex::new(ImageArena::new(IMAGE_BLOCK))),
+            images: Arc::new(std::sync::Mutex::new(ImageArena::new(image_block()))),
             policy: victory_mem::ResidencyPolicy::new(),
             residency,
             sparse,
