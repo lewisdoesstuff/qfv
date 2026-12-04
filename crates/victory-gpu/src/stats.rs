@@ -406,9 +406,7 @@ fn sample(source: &Source, history: &mut History) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let mb = |bytes: u64| (bytes >> 20) as f64;
-    let [budget, used, _, shared] = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default();
+    let [budget, used, _, shared] = video_memory();
     let mut s: Snap = [0.0; FIELDS];
     s[F::Fps as usize] = r.fps;
     s[F::Ms as usize] = r.ms;
@@ -458,6 +456,20 @@ fn sample(source: &Source, history: &mut History) {
             g(F::TextWrites),
         );
     }
+}
+
+/// The card's video memory in bytes, as `[budget, used, _, shared]`. Under
+/// Vulkan the budget and use come from victory-vk (`Host::video_memory` is
+/// D3D12's and reads zero there); no shared figure is kept there.
+fn video_memory() -> [u64; 4] {
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::backend::selected() == crate::backend::Backend::Vk {
+        let (used, budget) = crate::vklist::flip::vram_bytes();
+        return [budget, used, 0, 0];
+    }
+    crate::host::host()
+        .and_then(|h| h.video_memory())
+        .unwrap_or_default()
 }
 
 /// Colours of a line of text, as indices into the overlay's palette.

@@ -405,6 +405,29 @@ fn write_graph<const BPP: usize>(
     }
 }
 
+/// Where the box is in the frame and how its bytes are laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    /// The box's top left corner in the frame, pixels.
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    /// The box's size, pixels.
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// Bytes a row of the box takes (a multiple of 256), and the whole box.
+    pub(crate) pitch: usize,
+    pub(crate) size: usize,
+}
+
+/// A frame's box as [`Overlay::place`] made it: where it goes, and when the
+/// work began and how long its text took so far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Frame {
+    pub(crate) placed: Placed,
+    began: Instant,
+    text_ns: u64,
+}
+
 /// A buffer the card copies the box from.
 struct Slot {
     buffer: ID3D12Resource,
@@ -448,10 +471,10 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
-    /// Notes that a frame was presented: its length, from the one before,
-    /// goes in the ring. Called at every present while the stats are on,
-    /// drawn or not (a diagnostics A/B has phases without the overlay, and
-    /// the sampler's numbers must not stop in them).
+    /// Notes this frame's length: from the one before, into the ring. Called
+    /// at every present while the stats are on, drawn or not (a diagnostics
+    /// A/B has phases without the overlay, and the sampler's numbers must
+    /// not stop in them).
     pub(crate) fn note(&mut self, source: &Source) {
         let now = Instant::now();
         if let Some(last) = self.last.replace(now) {
@@ -463,27 +486,20 @@ impl Overlay {
         }
     }
 
-    /// Notes this frame's length and records the overlay's copy onto
-    /// `back` (a frame of `width` by `height` pixels of `format`, which
-    /// `list` holds as a copy's destination). `make` makes a buffer of a
-    /// size, mapped; `finished` is the last submission the card finished.
-    /// Returns the buffer used: hand it to [`Overlay::sent`] with the
-    /// submission the list goes in. None if nothing was drawn (the format
-    /// is not ours, the frame too small, no buffer free).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw(
+    /// Makes this frame's box: its shape and place in the frame, and the
+    /// text again for a new snapshot of the numbers. Drops the stale buffers
+    /// no flight reads (`finished`: the last submission the card finished;
+    /// `u64::MAX` when nothing is in the air). Writes nothing into a buffer:
+    /// [`Overlay::fill`] does that, into `Frame::placed::size` bytes. None if
+    /// the format is not ours or the box does not fit the frame.
+    pub(crate) fn place(
         &mut self,
         source: &Source,
         config: &Config,
-        make: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, *mut u8)>,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         (width, height, format): (u32, u32, DXGI_FORMAT),
         finished: u64,
-    ) -> Option<usize> {
-        use std::sync::atomic::Ordering::Relaxed;
+    ) -> Option<Frame> {
         let began = Instant::now();
-        let mut text_ns = 0u64;
         let bpp = crate::fpsbox::pixel_bytes(format)?;
         let level = config.level;
         let scale = Layout::scale_for(config, height);
@@ -509,8 +525,9 @@ impl Overlay {
         }
         self.stale.retain(|s| s.flown > finished);
         let shape = self.shape.as_ref()?;
-        let (ox, oy) = shape.layout.origin(config.corner, width, height)?;
+        let (x, y) = shape.layout.origin(config.corner, width, height)?;
         // The text, again for a new snapshot of the numbers.
+        let mut text_ns = 0u64;
         let generation = source.snap.generation();
         if self.built != Some(generation) {
             let text_began = Instant::now();
@@ -518,35 +535,43 @@ impl Overlay {
             stats::lines(&snap, level, stats::ab_slot(config.ab), &mut self.lines);
             self.ink.fill(BG);
             for (i, line) in self.lines.iter().enumerate() {
-                let (x, y) = shape.layout.line_at(i as u32);
-                put_text(&mut self.ink, x, y, &line.text, line.colour);
+                let (tx, ty) = shape.layout.line_at(i as u32);
+                put_text(&mut self.ink, tx, ty, &line.text, line.colour);
             }
             self.usual_us = snap[stats::F::UsualUs as usize];
             self.max_us = snap[stats::F::GraphMaxUs as usize] as u32;
             self.built = Some(generation);
             text_ns += text_began.elapsed().as_nanos() as u64;
         }
-        // A buffer no flight in the air reads.
-        let index = match self.slots.iter().position(|s| s.flown <= finished) {
-            Some(i) => i,
-            None if self.slots.len() < MOST_SLOTS => {
-                let (buffer, data) = make(shape.size())?;
-                self.slots.push(Slot {
-                    buffer,
-                    data,
-                    size: shape.size() as usize,
-                    flown: 0,
-                    generation: None,
-                });
-                self.slots.len() - 1
-            }
-            None => return None,
+        Some(Frame {
+            placed: Placed {
+                x,
+                y,
+                width: shape.layout.width(),
+                height: shape.layout.height(),
+                pitch: shape.pitch,
+                size: shape.size() as usize,
+            },
+            began,
+            text_ns,
+        })
+    }
+
+    /// Writes the box `place` made into `out` (at least `Placed::size`
+    /// bytes): the bars and the line, every frame; the text rows too unless
+    /// the bytes already hold this text (`held`: the snapshot a buffer was
+    /// last written as, None if it is new), and then the rows under the
+    /// graph as well. Returns the nanoseconds the text took here.
+    pub(crate) fn fill(&mut self, source: &Source, out: &mut [u8], held: Option<u32>) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut text_ns = 0u64;
+        let Some(shape) = self.shape.as_ref() else {
+            return 0;
         };
         // The frames, as bars.
         let n = source.ring.last(&mut self.lengths);
-        let lengths = &self.lengths[..n];
         let tallest = bars(
-            lengths,
+            &self.lengths[..n],
             self.max_us,
             self.usual_us,
             shape.layout.graph_h(),
@@ -554,12 +579,7 @@ impl Overlay {
             &mut self.colours,
         );
         let line = line_from_bottom(self.max_us, shape.layout.graph_h());
-        let slot = &mut self.slots[index];
-        // SAFETY: the buffer's own mapped bytes, `size` of them; no flight
-        // in the air reads it (`flown <= finished`), and this is the only
-        // thread that writes it.
-        let out = unsafe { std::slice::from_raw_parts_mut(slot.data, slot.size) };
-        if slot.generation != self.built {
+        if held != self.built {
             let text_began = Instant::now();
             // Drawn once for this snapshot, copied into each buffer: the
             // text rows, and (for a buffer new or of another shape) the
@@ -573,7 +593,7 @@ impl Overlay {
             }
             let text_end = shape.layout.graph_top() as usize * shape.pitch;
             out[..text_end].copy_from_slice(&self.static_px[..text_end]);
-            if slot.generation.is_none() {
+            if held.is_none() {
                 let under =
                     (shape.layout.graph_top() + shape.layout.graph_h()) as usize * shape.pitch;
                 out[under..].copy_from_slice(&self.static_px[under..]);
@@ -585,23 +605,85 @@ impl Overlay {
             4 => write_graph::<4>(shape, &self.heights, &self.colours, tallest, line, out),
             _ => write_graph::<8>(shape, &self.heights, &self.colours, tallest, line, out),
         }
-        slot.generation = self.built;
-        // SAFETY: an open list; the back buffer is a copy's destination in
-        // it and the box lies inside it; our buffer holds `pitch * height`
-        // bytes and is kept until the copy has run (`flown`).
+        text_ns
+    }
+
+    /// Adds a drawn frame to the overlay's counters: its time since `place`
+    /// began, and its text's time (`place`'s and `fill`'s).
+    pub(crate) fn count(source: &Source, frame: &Frame, fill_text_ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        source
+            .overlay_ns
+            .fetch_add(frame.began.elapsed().as_nanos() as u64, Relaxed);
+        source
+            .overlay_text_ns
+            .fetch_add(frame.text_ns + fill_text_ns, Relaxed);
+        source.overlay_frames.fetch_add(1, Relaxed);
+    }
+
+    /// Notes the frame's length ([`Overlay::note`]) and records the overlay's
+    /// copy onto `back` (a frame of `width` by `height` pixels of `format`,
+    /// which `list` holds as a copy's destination). `make` makes a buffer of
+    /// a size, mapped; `finished` is the last submission the card finished.
+    /// Returns the buffer used: hand it to [`Overlay::sent`] with the
+    /// submission the list goes in. None if nothing was drawn (the format
+    /// is not ours, the frame too small, no buffer free).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(
+        &mut self,
+        source: &Source,
+        config: &Config,
+        make: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, *mut u8)>,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (width, height, format): (u32, u32, DXGI_FORMAT),
+        finished: u64,
+    ) -> Option<usize> {
+        let frame = self.place(source, config, (width, height, format), finished)?;
+        let placed = frame.placed;
+        // A buffer no flight in the air reads.
+        let index = match self.slots.iter().position(|s| s.flown <= finished) {
+            Some(i) => i,
+            None if self.slots.len() < MOST_SLOTS => {
+                let (buffer, data) = make(placed.size as u64)?;
+                self.slots.push(Slot {
+                    buffer,
+                    data,
+                    size: placed.size,
+                    flown: 0,
+                    generation: None,
+                });
+                self.slots.len() - 1
+            }
+            None => return None,
+        };
+        let (data, size, held) = {
+            let s = &self.slots[index];
+            (s.data, s.size, s.generation)
+        };
+        // SAFETY: the buffer's own mapped bytes, `size` of them; no flight in
+        // the air reads it (`flown <= finished`), and this is the only thread
+        // that writes it.
+        let out = unsafe { std::slice::from_raw_parts_mut(data, size) };
+        let text_ns = self.fill(source, out, held);
+        self.slots[index].generation = self.built;
+        let buffer = &self.slots[index].buffer;
+        // SAFETY: an open list; the back buffer is a copy's destination in it
+        // and the box lies inside it; our buffer holds `pitch * height` bytes
+        // and is kept until the copy has run (`flown`).
         unsafe {
             let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&slot.buffer),
+                pResource: std::mem::transmute_copy(buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: format,
-                            Width: shape.layout.width(),
-                            Height: shape.layout.height(),
+                            Width: placed.width,
+                            Height: placed.height,
                             Depth: 1,
-                            RowPitch: shape.pitch as u32,
+                            RowPitch: placed.pitch as u32,
                         },
                     },
                 },
@@ -613,13 +695,9 @@ impl Overlay {
                     SubresourceIndex: 0,
                 },
             };
-            list.CopyTextureRegion(&to, ox, oy, 0, &from, None);
+            list.CopyTextureRegion(&to, placed.x, placed.y, 0, &from, None);
         }
-        source
-            .overlay_ns
-            .fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-        source.overlay_text_ns.fetch_add(text_ns, Relaxed);
-        source.overlay_frames.fetch_add(1, Relaxed);
+        Overlay::count(source, &frame, text_ns);
         Some(index)
     }
 
@@ -1011,6 +1089,47 @@ mod tests {
     // ---- The overlay on a device (WARP by default; `VICTORY_STATS_TEST_GPU=1`: the card).
 
     /// A device, a direct queue and a fence to wait on.
+    #[test]
+    fn the_cpu_box_for_vulkan_is_placed_inside_the_frame_and_written_whole() {
+        // `place` then `fill` (what Vulkan does into its ring buffers): every
+        // visible byte of the box is written, whatever the buffer held before.
+        let config = Config {
+            level: 3,
+            scale: Some(2),
+            corner: Corner::BottomRight,
+            ab: false,
+        };
+        let source = source_with(16_667, 60.0);
+        let mut overlay = Overlay::default();
+        let frame = overlay
+            .place(
+                &source,
+                &config,
+                (1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM),
+                u64::MAX,
+            )
+            .expect("the box fits a 1920 by 1080 frame");
+        let p = frame.placed;
+        assert_eq!(p.size, p.pitch * p.height as usize);
+        assert_eq!(p.pitch % 256, 0);
+        assert!(p.pitch >= p.width as usize * 4);
+        assert!(p.x + p.width <= 1920 && p.y + p.height <= 1080, "{p:?}");
+        let mut zeros = vec![0u8; p.size];
+        let mut ones = vec![0xFFu8; p.size];
+        let t0 = overlay.fill(&source, &mut zeros, None);
+        let t1 = overlay.fill(&source, &mut ones, None);
+        Overlay::count(&source, &frame, t0 + t1);
+        let visible = p.width as usize * 4;
+        for y in 0..p.height as usize {
+            let row = y * p.pitch;
+            assert_eq!(
+                zeros[row..row + visible],
+                ones[row..row + visible],
+                "row {y}"
+            );
+        }
+    }
+
     struct Gpu {
         device: ID3D12Device,
         queue: ID3D12CommandQueue,

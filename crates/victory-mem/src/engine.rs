@@ -875,19 +875,28 @@ impl Engine {
     /// `plan.back`, the backing is not kept: it goes back to the backend in
     /// the next plan's `free`, and the page is not armed.
     pub fn backed(&self, phys: PhysPage, b: Backing) {
+        self.backed_many(&[(phys, b)]);
+    }
+
+    /// Wave 30: batched `backed()` under ONE `carry` lock.
+    pub fn backed_many(&self, entries: &[(PhysPage, Backing)]) {
+        if entries.is_empty() {
+            return;
+        }
         let mut carry = locked(&self.carry);
-        if carry.dropped_now.contains(&phys.section) || carry.dropped_prev.contains(&phys.section) {
-            carry.free.push((phys, b));
-            return;
+        for &(phys, b) in entries {
+            if carry.dropped_now.contains(&phys.section)
+                || carry.dropped_prev.contains(&phys.section)
+            {
+                carry.free.push((phys, b));
+                continue;
+            }
+            if !self.pages.set_backing(phys, b) {
+                carry.free.push((phys, b));
+                continue;
+            }
+            carry.backed.push(phys);
         }
-        if !self.pages.set_backing(phys, b) {
-            // Its last address went between the take and this call: nothing
-            // is bound to `b`, so it can't be filled or read back. Not kept,
-            // not armed; the next plan frees it (WP-M13).
-            carry.free.push((phys, b));
-            return;
-        }
-        carry.backed.push(phys);
     }
 
     /// The submission's pass over parked backings (WP-M13): a CPU-owned page

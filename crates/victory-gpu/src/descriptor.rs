@@ -753,7 +753,22 @@ fn sync_pages(pages: &[SyncPage]) {
             keep_for_retry(p.at, from, to);
             continue;
         }
-        for index in changed_slots(from, to, start as usize, step, heap.desc.count) {
+        let range = changed_slots(from, to, start as usize, step, heap.desc.count);
+        if !timed {
+            let (u, c) = crate::vkdesc::sync_page_fast(
+                heap,
+                page_bytes,
+                from,
+                start,
+                step,
+                range,
+                snap.as_mut(),
+            );
+            unch_n += u;
+            chg_n += c;
+            continue;
+        }
+        for index in range {
             // A record that straddles the range's ends is left to
             // the range that holds its first byte.
             let handle = start + index * step;
@@ -761,30 +776,19 @@ fn sync_pages(pages: &[SyncPage]) {
                 continue;
             };
             if let Some(record) = page_bytes.get(off..off + step as usize) {
-                if timed {
-                    let ts = std::time::Instant::now();
-                    let changed = crate::vkdesc::sync_record_with_snap(
-                        heap,
-                        index as u32,
-                        record,
-                        snap.as_mut(),
-                    );
-                    let dt = ts.elapsed().as_nanos() as u64;
-                    if changed {
-                        chg_ns += dt;
-                        chg_n += 1;
-                    } else {
-                        unch_ns += dt;
-                        unch_n += 1;
-                    }
-                } else if crate::vkdesc::sync_record_with_snap(
+                let ts = std::time::Instant::now();
+                let changed = crate::vkdesc::sync_record_with_snap(
                     heap,
                     index as u32,
                     record,
                     snap.as_mut(),
-                ) {
+                );
+                let dt = ts.elapsed().as_nanos() as u64;
+                if changed {
+                    chg_ns += dt;
                     chg_n += 1;
                 } else {
+                    unch_ns += dt;
                     unch_n += 1;
                 }
             }

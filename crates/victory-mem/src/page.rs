@@ -1137,6 +1137,15 @@ impl PageTable {
         self.lock().backed.get(&phys).map(|i| i.backing)
     }
 
+    /// Wave 30: batched `backing()` lookup for `pages` under ONE lock.
+    pub fn backings(&self, pages: &[PhysPage]) -> Vec<Option<Backing>> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| inner.backed.get(p).map(|i| i.backing))
+            .collect()
+    }
+
     /// For each of `pages`, whether it has a backing: one hold of the lock
     /// (the claim's check, once per distinct page).
     pub fn backed_pages(&self, pages: &[PhysPage]) -> Vec<bool> {

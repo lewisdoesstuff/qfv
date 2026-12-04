@@ -513,6 +513,12 @@ fn direct_indirect_draws() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DRAWS").as_deref() != Ok("0"))
 }
 
+#[inline]
+fn direct_indirect_dispatch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DISPATCH").as_deref() != Ok("0"))
+}
+
 /// One indirect call, resolved (a draw or dispatch the recorder makes once the
 /// draw state is bound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,11 +535,15 @@ pub(crate) struct Call {
 impl Call {
     /// The recorder's call.
     pub(super) fn record(self, rec: &mut Recorder) {
-        if direct_indirect_draws()
+        let direct_draw = direct_indirect_draws()
             && matches!(
                 self.kind,
                 Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh
-            )
+            );
+        let direct_disp = direct_indirect_dispatch()
+            && matches!(self.kind, Indirect::Dispatch | Indirect::DispatchSingle)
+            && self.count_buf.is_none();
+        if (direct_draw || direct_disp)
             && self.args_buf.1 % 4 == 0
             && self.count_buf.is_none_or(|(_, o)| o % 4 == 0)
         {

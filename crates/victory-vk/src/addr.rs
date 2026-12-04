@@ -176,6 +176,52 @@ impl AddrTable {
         })
     }
 
+    /// Wave 32: like [`resolve`](Self::resolve), also returning
+    /// `(valid_lo, valid_hi, base_card_addr)` for the entire contiguous
+    /// home+arena run so callers can cache hits in 2 integer compares.
+    pub fn resolve_with_bounds(
+        &self,
+        addr: u64,
+        len: u64,
+    ) -> std::result::Result<(Resolved, u64, u64, u64), Miss> {
+        let (r, home) = self.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
+        let end = addr.saturating_add(len);
+        if end > r.end {
+            return Err(Miss::Straddles(Range { start: addr, end }));
+        }
+        let arena = self
+            .arenas
+            .get(&home.arena)
+            .ok_or(Miss::Unbound(home.arena, addr))?;
+        let offset = home
+            .offset
+            .checked_add(addr - r.start)
+            .ok_or(Miss::Homeless(addr))?;
+        if offset.saturating_add(len) > arena.size {
+            return Err(Miss::Straddles(Range { start: addr, end }));
+        }
+        let address = arena
+            .address
+            .checked_add(offset)
+            .ok_or(Miss::Homeless(addr))?;
+        let base_card = arena
+            .address
+            .checked_add(home.offset)
+            .ok_or(Miss::Homeless(addr))?;
+        let valid_hi = r
+            .end
+            .min(r.start.saturating_add(arena.size.saturating_sub(home.offset)));
+        let res = Resolved {
+            arena: home.arena,
+            class: home.class,
+            buffer: arena.buffer,
+            offset,
+            address,
+            room: (r.end - addr).min(arena.size - offset),
+        };
+        Ok((res, r.start, valid_hi, base_card))
+    }
+
     /// Translates a root view / descriptor address whose length the title
     /// did not give (D3D12 root views have none): the room to the end of
     /// its home or of the arena's object, whichever comes first, is the

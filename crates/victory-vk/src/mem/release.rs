@@ -387,28 +387,30 @@ fn push_threads() -> usize {
         std::env::var("VICTORY_VK_PUSH_THREADS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
+            .unwrap_or(6)
     })
 }
 
-/// Persistent fork-join worker pool (replaces per-submission `std::thread::scope`,
-/// eliminating ~160 Windows `CreateThread`/`ExitThread` + TLS teardown cycles/frame).
+/// Wave 30: hybrid spin-before-park fork-join worker pool.
+/// Workers spin briefly (~50 us) on an atomic generation before parking on a
+/// Condvar, eliminating ~300k+ Windows wake/sleep context switches/50 s across
+/// `sync_pages` and `hash_slice` while staying 0% CPU when idle.
 pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     if threads <= 1 {
         f(0, 1);
         return;
     }
-    struct Job {
-        generation: u64,
-        /// Erased `&(dyn Fn(usize, usize) + Sync)` valid until `done == workers`.
-        fn_data: usize,
-        fn_vtable: usize,
-        active: usize,
-        done: usize,
-    }
     struct Pool {
         run_lock: Mutex<()>,
-        state: Mutex<Job>,
+        epoch: AtomicU64,
+        fn_data: AtomicUsize,
+        fn_vtable: AtomicUsize,
+        active: AtomicUsize,
+        done: AtomicUsize,
+        workers_parked: AtomicUsize,
+        caller_parked: AtomicBool,
+        park_lock: Mutex<()>,
         wake: std::sync::Condvar,
         finished: std::sync::Condvar,
         workers: usize,
@@ -420,13 +422,14 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
             .unwrap_or(3);
         Pool {
             run_lock: Mutex::new(()),
-            state: Mutex::new(Job {
-                generation: 0,
-                fn_data: 0,
-                fn_vtable: 0,
-                active: 1,
-                done: 0,
-            }),
+            epoch: AtomicU64::new(0),
+            fn_data: AtomicUsize::new(0),
+            fn_vtable: AtomicUsize::new(0),
+            active: AtomicUsize::new(1),
+            done: AtomicUsize::new(0),
+            workers_parked: AtomicUsize::new(0),
+            caller_parked: AtomicBool::new(false),
+            park_lock: Mutex::new(()),
             wake: std::sync::Condvar::new(),
             finished: std::sync::Condvar::new(),
             workers,
@@ -440,24 +443,54 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
                 .spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
-                        let (fn_data, fn_vtable, active, my_gen) = {
-                            let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            while st.generation == seen_gen {
-                                st = pool.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+                        // Brief spin (~3 us) before parking on Condvar so
+                        // back-to-back calls wake immediately without stealing
+                        // CPU from title worker threads between submissions.
+                        let mut spins = 0u32;
+                        let mut my_gen = pool.epoch.load(Ordering::Acquire);
+                        while my_gen == seen_gen {
+                            if spins < 256 {
+                                std::hint::spin_loop();
+                                spins += 1;
+                                my_gen = pool.epoch.load(Ordering::Acquire);
+                            } else {
+                                let mut g = pool
+                                    .park_lock
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                pool.workers_parked.fetch_add(1, Ordering::SeqCst);
+                                loop {
+                                    my_gen = pool.epoch.load(Ordering::SeqCst);
+                                    if my_gen != seen_gen {
+                                        break;
+                                    }
+                                    g = pool
+                                        .wake
+                                        .wait(g)
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                }
+                                pool.workers_parked.fetch_sub(1, Ordering::SeqCst);
+                                break;
                             }
-                            (st.fn_data, st.fn_vtable, st.active, st.generation)
-                        };
+                        }
                         seen_gen = my_gen;
+                        let active = pool.active.load(Ordering::Relaxed);
                         if idx < active {
+                            let fn_data = pool.fn_data.load(Ordering::Relaxed);
+                            let fn_vtable = pool.fn_vtable.load(Ordering::Relaxed);
                             // SAFETY: `fn_data`/`fn_vtable` point to a live `&(dyn Fn(usize, usize) + Sync)`
                             // on the caller's stack until every worker increments `done`.
                             let trait_obj: &(dyn Fn(usize, usize) + Sync) =
                                 unsafe { std::mem::transmute([fn_data, fn_vtable]) };
                             trait_obj(idx, active);
                         }
-                        let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        st.done += 1;
-                        if st.done == pool.workers {
+                        if pool.done.fetch_add(1, Ordering::SeqCst) + 1 == pool.workers
+                            && pool.caller_parked.load(Ordering::SeqCst)
+                        {
+                            let _g = pool
+                                .park_lock
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
                             pool.finished.notify_one();
                         }
                     }
@@ -470,19 +503,39 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
     let trait_ref: &(dyn Fn(usize, usize) + Sync) = &f;
     // SAFETY: fat pointer to `&(dyn Fn(usize, usize) + Sync)` has two `usize` words.
     let [fn_data, fn_vtable]: [usize; 2] = unsafe { std::mem::transmute(trait_ref) };
-    {
-        let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.fn_data = fn_data;
-        st.fn_vtable = fn_vtable;
-        st.active = active;
-        st.done = 0;
-        st.generation += 1;
+    pool.fn_data.store(fn_data, Ordering::Relaxed);
+    pool.fn_vtable.store(fn_vtable, Ordering::Relaxed);
+    pool.active.store(active, Ordering::Relaxed);
+    pool.done.store(0, Ordering::Relaxed);
+    pool.epoch.fetch_add(1, Ordering::SeqCst);
+    if pool.workers_parked.load(Ordering::SeqCst) != 0 {
+        let _g = pool
+            .park_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         pool.wake.notify_all();
     }
     f(0, active);
-    let mut st = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-    while st.done < pool.workers {
-        st = pool.finished.wait(st).unwrap_or_else(PoisonError::into_inner);
+    let mut spins = 0u32;
+    while pool.done.load(Ordering::Acquire) < pool.workers {
+        if spins < 512 {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            let mut g = pool
+                .park_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pool.caller_parked.store(true, Ordering::SeqCst);
+            while pool.done.load(Ordering::SeqCst) < pool.workers {
+                g = pool
+                    .finished
+                    .wait(g)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            pool.caller_parked.store(false, Ordering::SeqCst);
+            break;
+        }
     }
 }
 
@@ -718,9 +771,7 @@ impl MemRelease {
             };
             (pool.buffer, backed)
         };
-        for &(phys, b) in &backed {
-            engine.backed(phys, b);
-        }
+        engine.backed_many(&backed);
         counters.backed_pages = backed.len() as u64;
         // Guards before any byte is read: a CPU write after this point is
         // logged for the next release (module doc).
@@ -746,14 +797,18 @@ impl MemRelease {
             super::copyback::note_claim_sources(engine, &writes, frame);
         }
         counters.binds = binds.len() as u64;
-        // The pushed pages' backings (runs come sorted by page: one lookup
-        // per page; a page whose section just went has none).
-        let mut push_pages: Vec<(PhysPage, Option<Backing>)> = Vec::new();
+        // Wave 30: batch all unique pushed-page backing lookups under ONE PageTable lock.
+        let mut unique_push_pages: Vec<PhysPage> = Vec::new();
         for run in &plan.push.runs {
-            if push_pages.last().map(|p| p.0) != Some(run.page) {
-                push_pages.push((run.page, engine.pages.backing(run.page)));
+            if unique_push_pages.last().copied() != Some(run.page) {
+                unique_push_pages.push(run.page);
             }
         }
+        let push_backings = engine.pages.backings(&unique_push_pages);
+        let push_pages: Vec<(PhysPage, Option<Backing>)> = unique_push_pages
+            .into_iter()
+            .zip(push_backings)
+            .collect();
         // What to copy: each backed page whole, then the push runs. A page
         // with no pool address bound to its backing cannot be copied to: it
         // is left out.

@@ -117,6 +117,96 @@ pub struct FlipSource {
     pub extent: vk::Extent2D,
     pub format: vk::Format,
     pub keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// The stats overlay, copied onto the frame after the blit (`None`: no
+    /// overlay). Dropped by `Backend::present` if it does not fit the
+    /// swapchain image.
+    pub overlay: Option<FlipOverlay>,
+}
+
+/// A box of B8G8R8A8 bytes for a flip to copy onto the frame after its blit
+/// (the stats overlay): `width` by `height` pixels at (`x`, `y`), read from
+/// `buffer` at `offset`, `pitch` bytes a row. The flip keeps `buffer` until
+/// it has run, so the caller may write it again once [`OverlayBuf::with_bytes`]
+/// finds no other holder.
+pub struct FlipOverlay {
+    pub buffer: Arc<OverlayBuf>,
+    pub offset: u64,
+    pub pitch: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A host-visible buffer for flip overlays ([`Backend::overlay_buffer`]).
+/// The CPU writes it through [`OverlayBuf::with_bytes`] when no other holder
+/// (no flip in the air) exists; the card reads it in a flip. Freed when the
+/// last holder goes.
+pub struct OverlayBuf {
+    dev: Arc<Device>,
+    buf: crate::device::Buf,
+}
+
+// SAFETY: the mapping is host memory of ours; its bytes are written only by
+// `with_bytes`, and only with no other holder of the `Arc` (so no flip reads
+// them); the device is shared across threads as `Backend` already shares it.
+unsafe impl Send for OverlayBuf {}
+// SAFETY: as above; shared references never write.
+unsafe impl Sync for OverlayBuf {}
+
+impl OverlayBuf {
+    /// The Vulkan buffer (`TRANSFER_SRC`).
+    pub fn buffer(&self) -> vk::Buffer {
+        self.buf.buffer
+    }
+
+    /// Bytes the buffer holds.
+    pub fn size(&self) -> u64 {
+        self.buf.size
+    }
+
+    /// Runs `f` on the buffer's bytes if this is the only holder: `None`
+    /// (and `f` does not run) while a flip keeps it.
+    pub fn with_bytes<R>(self: &Arc<Self>, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        if Arc::strong_count(self) != 1 {
+            return None;
+        }
+        // SAFETY: the mapped bytes of ours, `size` long; the only holder is
+        // `self`, so no flip reads them, and the caller holds the one `Arc`
+        // that can write (the holder's owner calls this under its own lock).
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(self.buf.mapped, self.buf.size as usize) };
+        Some(f(bytes))
+    }
+}
+
+impl Drop for OverlayBuf {
+    fn drop(&mut self) {
+        // The last holder is gone, so no flip reads the buffer.
+        self.dev.free(&self.buf);
+    }
+}
+
+/// Whether `ov` fits the flip's destination: an image of `extent` and
+/// `format` (B8G8R8A8, the overlay's bytes) with the box inside it, and the
+/// box's bytes inside its buffer.
+fn overlay_fits(ov: &FlipOverlay, extent: vk::Extent2D, format: vk::Format) -> bool {
+    let bgra = matches!(
+        format,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+    );
+    let inside = u64::from(ov.x) + u64::from(ov.width) <= u64::from(extent.width)
+        && u64::from(ov.y) + u64::from(ov.height) <= u64::from(extent.height);
+    let row_ok = ov.width > 0
+        && ov.height > 0
+        && ov.pitch % 4 == 0
+        && u64::from(ov.pitch) >= u64::from(ov.width) * 4;
+    let bytes = u64::from(ov.pitch) * u64::from(ov.height);
+    let in_buffer = ov
+        .offset
+        .checked_add(bytes)
+        .is_some_and(|end| end <= ov.buffer.size());
+    bgra && inside && row_ok && in_buffer
 }
 
 /// What `present` did.
@@ -454,7 +544,7 @@ impl Backend {
     /// swapchain). Never blocks without a limit: a wait that runs out skips
     /// the flip.
     pub fn present(&self, frame: u32, src: FlipSource) -> Result<Presented> {
-        use crate::device::present::{Acquired, PresentOp};
+        use crate::device::present::{Acquired, OverlayCopy, PresentOp};
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         let Some(f) = g.as_mut() else {
             return Ok(Presented::Skipped("no window"));
@@ -546,6 +636,11 @@ impl Backend {
         };
         let dst_extent = f.sc.extent;
         let same = src.extent == dst_extent;
+        // The overlay goes on only where it fits the image (else the frame
+        // is shown without it).
+        let overlay = src
+            .overlay
+            .filter(|ov| overlay_fits(ov, dst_extent, f.sc.format));
         let op = PresentOp {
             src: src.image,
             src_extent: src.extent,
@@ -560,8 +655,23 @@ impl Backend {
             index,
             acquired,
             done: f.sc.render_done[index as usize],
+            overlay: overlay.as_ref().map(|ov| OverlayCopy {
+                buffer: ov.buffer.buffer(),
+                offset: ov.offset,
+                pitch: ov.pitch,
+                x: ov.x,
+                y: ov.y,
+                width: ov.width,
+                height: ov.height,
+            }),
         };
-        let e = self.submit.present(QueueKind::Graphics, op, src.keep)?;
+        // The flip holds the overlay's buffer with the source, until it has
+        // passed.
+        let keep: Option<Box<dyn std::any::Any + Send + Sync>> = match overlay {
+            Some(ov) => Some(Box::new((src.keep, ov.buffer))),
+            None => src.keep,
+        };
+        let e = self.submit.present(QueueKind::Graphics, op, keep)?;
         f.frames.push_back(e);
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -571,6 +681,41 @@ impl Backend {
             );
         }
         Ok(Presented::Queued(e))
+    }
+
+    /// A host-visible buffer of `size` bytes for a flip's overlay (see
+    /// [`OverlayBuf`]). Made per call: the caller keeps a ring of them.
+    pub fn overlay_buffer(&self, size: u64) -> Result<Arc<OverlayBuf>> {
+        let buf = self
+            .dev
+            .buffer(
+                size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .map_err(crate::error::Error::Other)?;
+        Ok(Arc::new(OverlayBuf {
+            dev: self.dev.clone(),
+            buf,
+        }))
+    }
+
+    /// The swapchain's format, once a window is attached (read-only).
+    pub fn swapchain_format(&self) -> Option<vk::Format> {
+        let g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|f| f.sc.format)
+    }
+
+    /// The card's video memory in use, MB (device-local heaps; usage from
+    /// Vulkan). Read-only; the budget is [`Backend::vram_budget_mb`].
+    pub fn vram_usage_mb(&self) -> u64 {
+        crate::mem::budget(&self.dev).device_usage >> 20
+    }
+
+    /// The card's video memory budget, MB (the smaller of the Vulkan figure
+    /// and the WDDM one on Windows; 0 if there is none).
+    pub fn vram_budget_mb(&self) -> u64 {
+        crate::mem::budget(&self.dev).device_budget >> 20
     }
 
     /// The first mip and layer of `image` (colour, `GENERAL`, `texel` bytes

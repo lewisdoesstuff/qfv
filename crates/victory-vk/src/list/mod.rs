@@ -2199,7 +2199,19 @@ impl Recorder {
                 }
             }
             Indirect::Dispatch | Indirect::DispatchSingle => {
-                debug_assert!(false, "indirect_direct is for graphics draws only");
+                debug_assert!(count.is_none(), "indirect_direct dispatch requires no count buffer");
+                if self.flush_compute() {
+                    for i in 0..u64::from(max_count) {
+                        unsafe {
+                            self.dev.cmd_dispatch_indirect(
+                                self.cb,
+                                args_buf,
+                                args_off + i * u64::from(stride),
+                            )
+                        };
+                    }
+                }
+                self.may_write = true;
             }
         }
     }

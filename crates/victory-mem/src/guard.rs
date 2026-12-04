@@ -417,26 +417,41 @@ fn word(b: &[u8; 64], i: usize) -> u64 {
 #[target_feature(enable = "avx2")]
 unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
     use std::arch::x86_64::*;
-    // 2× 256-bit (8× u64) lanes folded with fast AVX2 multiply-add/xor.
-    // Processes 64 bytes per iteration (~3-4× faster than scalar on Zen 3).
+    // Wave 30: 4× 256-bit (16× u64) lanes, 128 bytes/iter + prefetch 256 B ahead.
+    // Hides Zen 3 `_mm256_mul_epu32` latency and L2/L3 miss latency.
     unsafe {
         let mut a = _mm256_loadu_si256(SEEDS.as_ptr().cast());
         let mut b = _mm256_loadu_si256(SEEDS.as_ptr().add(4).cast());
+        let mut c = _mm256_xor_si256(a, _mm256_set1_epi64x(0x517c_c1b7_2722_0a95u64 as i64));
+        let mut d = _mm256_xor_si256(b, _mm256_set1_epi64x(0x94d0_49bb_1331_11ebu64 as i64));
         let m1 = _mm256_set1_epi64x(0x9e37_79b9_7f4a_7c15u64 as i64);
         let m2 = _mm256_set1_epi64x(0xbf58_476d_1ce4_e5b9u64 as i64);
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
         while p < end {
+            _mm_prefetch(p.add(256).cast(), _MM_HINT_T0);
+            _mm_prefetch(p.add(320).cast(), _MM_HINT_T0);
             let v0 = _mm256_loadu_si256(p.cast());
             let v1 = _mm256_loadu_si256(p.add(32).cast());
+            let v2 = _mm256_loadu_si256(p.add(64).cast());
+            let v3 = _mm256_loadu_si256(p.add(96).cast());
             a = _mm256_xor_si256(a, v0);
             b = _mm256_xor_si256(b, v1);
+            c = _mm256_xor_si256(c, v2);
+            d = _mm256_xor_si256(d, v3);
             let a_hi = _mm256_srli_epi64(a, 32);
             let b_hi = _mm256_srli_epi64(b, 32);
+            let c_hi = _mm256_srli_epi64(c, 32);
+            let d_hi = _mm256_srli_epi64(d, 32);
             a = _mm256_add_epi64(_mm256_mul_epu32(a, m1), a_hi);
             b = _mm256_add_epi64(_mm256_mul_epu32(b, m2), b_hi);
-            p = p.add(64);
+            c = _mm256_add_epi64(_mm256_mul_epu32(c, m1), c_hi);
+            d = _mm256_add_epi64(_mm256_mul_epu32(d, m2), d_hi);
+            p = p.add(128);
         }
+        // Fold c/d into a/b with asymmetric rotation/shift so lane collisions can't cancel.
+        a = _mm256_xor_si256(a, _mm256_add_epi64(_mm256_slli_epi64(c, 7), _mm256_srli_epi64(c, 57)));
+        b = _mm256_xor_si256(b, _mm256_add_epi64(_mm256_slli_epi64(d, 13), _mm256_srli_epi64(d, 51)));
         let mut lanes = [0u64; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr().cast(), a);
         _mm256_storeu_si256(lanes.as_mut_ptr().add(4).cast(), b);

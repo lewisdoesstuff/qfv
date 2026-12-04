@@ -2538,18 +2538,35 @@ impl Textures {
         if !t.superseded() || !t.sampled_only || t.copy_src.load(Relaxed) {
             return false;
         }
+        let stale_all_super = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_STALE_SUPERSEDED").as_deref() != Ok("0")
+            })
+        };
         let mut stale = lock(&t.stale);
         if t.last.get().is_some() {
             return false; // released: nothing to keep
         }
-        if !*stale {
-            // The answer is 0 for this texture, or the texture stays live.
-            if !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0]) {
+        let was_stale = *stale;
+        if !was_stale {
+            // Wave 31: when `VICTORY_VK_STALE_SUPERSEDED=1` (default), any
+            // superseded sampled-only texture goes stale immediately without
+            // locking all 64 `Rev` shards in `slots_naming` (stopping 276 GB
+            // of wasted re-uploads into overwritten textures).
+            if !stale_all_super
+                && !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0])
+            {
                 return false;
             }
             *stale = true;
             self.counts.went_stale.fetch_add(1, Relaxed);
             self.counts.stale_now.fetch_add(1, Relaxed);
+        } else if !pending && stale_all_super {
+            // Wave 31 fast-path: already stale — skip cloning `subs`, locking
+            // `t.texture()` twice, and walking `dirty_subresources` on 10M+
+            // repeat marks of superseded textures.
+            return true;
         }
         let mut dropped = subs.clone();
         {

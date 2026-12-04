@@ -971,6 +971,103 @@ pub(crate) fn addr_snapshot() -> Option<std::sync::Arc<victory_vk::addr::AddrTab
     active().map(|b| b.addr())
 }
 
+/// Wave 29: batched per-page descriptor sync that hoists `active()`, `table()`,
+/// `claimed()`, `residency_on()`, `frame::current()`, and `RAW_SLOTS` counting
+/// to once per page instead of once per slot (~30M slots / 10 s).
+/// Returns `(unchanged_count, changed_count)`.
+pub(crate) fn sync_page_fast(
+    heap: &Heap,
+    page_bytes: &[u8],
+    from: usize,
+    start: u64,
+    step: u64,
+    indices: std::ops::Range<u64>,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+) -> (u64, u64) {
+    let Some(b) = active() else {
+        return (0, 0);
+    };
+    let samplers = heap.samplers();
+    let is_claimed = claimed(heap as *const Heap as usize, samplers);
+    let t = table(samplers);
+    let resid = !samplers && crate::vk_tex::residency_on();
+    let frame = if resid { crate::frame::current() as u32 } else { 0 };
+    let timed = view_split_on();
+    let step_us = step as usize;
+    let (mut unch_n, mut chg_n, mut extra_n, mut refused_n) = (0u64, 0u64, 0u64, 0u64);
+    for index in indices {
+        let handle = start + index * step;
+        let Some(off) = (handle as usize).checked_sub(from) else {
+            continue;
+        };
+        let Some(record) = page_bytes.get(off..off + step_us) else {
+            continue;
+        };
+        let Some(words) = words_of(record) else {
+            unch_n += 1;
+            continue;
+        };
+        let Some(meta) = t.slots.get(index as usize) else {
+            refused_n += 1;
+            unch_n += 1;
+            continue;
+        };
+        let fp = fingerprint(words);
+        if meta.seen.load(Relaxed) == fp {
+            if resid {
+                let id = meta.tex.load(Relaxed);
+                if id != 0 {
+                    crate::vk_tex::note_use(victory_mem::TextureId(id), frame);
+                }
+            }
+            unch_n += 1;
+            continue;
+        }
+        chg_n += 1;
+        if !is_claimed {
+            extra_n += 1;
+            continue;
+        }
+        let t_look = timed.then(std::time::Instant::now);
+        let view = if words[0] != crate::descriptor::VIEW_TAG {
+            if words != [0; 3] {
+                count(NOT_OURS, 1);
+            }
+            None
+        } else if (words[2] >> 30) == 1 {
+            // Wave 32: direct CBV fast-path (skips `view_of_words` / TLS `QUICK`).
+            crate::descriptor::constant_in(words)
+        } else {
+            let v = crate::descriptor::view_of_words(words);
+            if v.is_none() {
+                count_no_view(words);
+            }
+            v
+        };
+        let look_ns = t_look.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
+        if samplers {
+            write_sampler(b, index as u32, view);
+        } else if timed {
+            let t_w = std::time::Instant::now();
+            let bucket = write_view(b, index as u32, view, snap.as_deref_mut());
+            record_view_split(look_ns, bucket, t_w.elapsed().as_nanos() as u64);
+        } else {
+            let _ = write_view(b, index as u32, view, snap.as_deref_mut());
+        }
+        meta.seen.store(fp, Relaxed);
+    }
+    if chg_n != 0 {
+        count(RAW_SLOTS, chg_n);
+    }
+    if extra_n != 0 {
+        count(EXTRA_HEAP_WRITES, extra_n);
+    }
+    if refused_n != 0 {
+        count(REFUSED, refused_n);
+    }
+    (unch_n, chg_n)
+}
+
 /// The sync (H08) read `record` at title slot `index` of the claimed heap:
 /// mirrored unless it is the record last seen there. True if it was.
 pub(crate) fn sync_record_with_snap(
@@ -1003,6 +1100,33 @@ pub(crate) fn sync_record_with_snap(
     true
 }
 
+/// Wave 32: 4-entry thread-local cache of `(snap_ptr, lo, hi, base_card, class)`
+/// so consecutive buffer/CBV descriptor resolves in `sync_page_fast` hit in L1
+/// registers instead of binary-searching `AddrTable` 12M+ times / 10 s.
+#[derive(Clone, Copy)]
+struct AddrCacheEntry {
+    snap_ptr: usize,
+    lo: u64,
+    hi: u64,
+    base_card: u64,
+    class: victory_mem::Class,
+}
+
+impl AddrCacheEntry {
+    const EMPTY: Self = Self {
+        snap_ptr: 0,
+        lo: 0,
+        hi: 0,
+        base_card: 0,
+        class: victory_mem::Class::InPlace,
+    };
+}
+
+std::thread_local! {
+    static ADDR_CACHE: std::cell::Cell<([AddrCacheEntry; 4], usize)> =
+        const { std::cell::Cell::new(([AddrCacheEntry::EMPTY; 4], 0)) };
+}
+
 /// The card address range `[address, address + len)` in `snap` (or a fresh
 /// snapshot if `None`); a miss is counted (here and by the resolver).
 fn resolve_with(
@@ -1010,19 +1134,50 @@ fn resolve_with(
     snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
     address: u64,
     len: u64,
-) -> Option<victory_vk::addr::Resolved> {
-    let res = match snap {
-        Some(s) => b.resolve(s, address, Some(len)),
-        None => {
-            let mut s = b.addr();
-            b.resolve(&mut s, address, Some(len))
-        }
-    };
-    match res {
-        Ok(r) => Some(r),
-        Err(_) => {
-            count(RESOLVE_MISSES, 1);
+) -> Option<(u64, victory_mem::Class)> {
+    let end = address.saturating_add(len);
+    if let Some(s) = snap {
+        let ptr = std::sync::Arc::as_ptr(s) as usize;
+        if let Ok(Some(hit)) = ADDR_CACHE.try_with(|c| {
+            let (entries, _) = c.get();
+            for e in &entries {
+                if e.snap_ptr == ptr && address >= e.lo && end <= e.hi {
+                    return Some((e.base_card + (address - e.lo), e.class));
+                }
+            }
             None
+        }) {
+            return Some(hit);
+        }
+        if let Ok((r, lo, hi, base_card)) = s.resolve_with_bounds(address, len) {
+            let _ = ADDR_CACHE.try_with(|c| {
+                let (mut entries, next) = c.get();
+                entries[next & 3] = AddrCacheEntry {
+                    snap_ptr: ptr,
+                    lo,
+                    hi,
+                    base_card,
+                    class: r.class,
+                };
+                c.set((entries, next.wrapping_add(1)));
+            });
+            return Some((r.address, r.class));
+        }
+        match b.resolve(s, address, Some(len)) {
+            Ok(r) => Some((r.address, r.class)),
+            Err(_) => {
+                count(RESOLVE_MISSES, 1);
+                None
+            }
+        }
+    } else {
+        let mut s = b.addr();
+        match b.resolve(&mut s, address, Some(len)) {
+            Ok(r) => Some((r.address, r.class)),
+            Err(_) => {
+                count(RESOLVE_MISSES, 1);
+                None
+            }
         }
     }
 }
@@ -1786,9 +1941,15 @@ fn is_image_kind(k: NullKind) -> bool {
 /// only for a slot whose kind says it held one.
 fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     if before.is_some_and(is_image_kind) {
-        let mut rev = rev_slot(slot);
-        rev.remove(slot);
-        b.views.slot_cleared(slot);
+        let removed = {
+            let mut rev = rev_slot(slot);
+            rev.remove(slot)
+        };
+        // Wave 32: only lock `ViewCache::index` when `slot` actually held a
+        // live image in `Rev` (skips `Plan::Accel` and `Null(SampledImage)`).
+        if removed.is_some_and(|n| n.image.is_some()) {
+            b.views.slot_cleared(slot);
+        }
     }
 }
 
@@ -2460,12 +2621,12 @@ fn write_view(
             let len = u64::from(size);
             let mut pinned = false;
             let wrote = len > 0
-                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|r| {
+                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|(card_addr, class)| {
                     let desc = BufferDesc::Cbv {
-                        address: r.address,
+                        address: card_addr,
                         len,
                     };
-                    let pin = (r.class == victory_mem::Class::Section)
+                    let pin = (class == victory_mem::Class::Section)
                         .then_some(Range::new(address, len));
                     pinned = pin.is_some();
                     put_buffer_fast(b, index, &desc, pin, was_image, had_title)
@@ -2493,34 +2654,34 @@ fn write_view(
             };
             let mut pinned = false;
             let wrote = len > 0
-                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|r| {
+                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|(card_addr, class)| {
                     let desc = match shape {
                         Shape::Texel(format) if both => {
                             texel = Some(BufferDesc::Texel {
-                                address: r.address,
+                                address: card_addr,
                                 len,
                                 format,
                                 writable,
                             });
                             BufferDesc::Storage {
-                                address: r.address,
+                                address: card_addr,
                                 len,
                                 writable,
                             }
                         }
                         Shape::Storage => BufferDesc::Storage {
-                            address: r.address,
+                            address: card_addr,
                             len,
                             writable,
                         },
                         Shape::Texel(format) => BufferDesc::Texel {
-                            address: r.address,
+                            address: card_addr,
                             len,
                             format,
                             writable,
                         },
                     };
-                    let pin = (r.class == victory_mem::Class::Section)
+                    let pin = (class == victory_mem::Class::Section)
                         .then_some(Range::new(address, len));
                     pinned = pin.is_some();
                     put_buffer_fast(b, index, &desc, pin, was_image, had_title)

@@ -44,6 +44,26 @@ pub struct PresentOp {
     pub index: u32,
     pub acquired: vk::Semaphore,
     pub done: vk::Semaphore,
+    /// A box copied onto the swapchain image after the blit (the stats
+    /// overlay), if any.
+    pub overlay: Option<OverlayCopy>,
+}
+
+/// A box of B8G8R8A8 texels copied onto the swapchain image after the
+/// blit: from `buffer` at `offset`, `pitch` bytes a row, into the image's
+/// rectangle at (`x`, `y`) of `width` by `height`. The buffer must be
+/// host-visible and hold the box until the flip has run (its holder is kept
+/// by `Backend::present`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayCopy {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    /// Bytes a row of the box takes in the buffer: a multiple of 4.
+    pub pitch: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// What [`Swapchain::acquire_within`] got.
@@ -70,7 +90,8 @@ pub const FLIP_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::BLIT;
 /// (any stage) made visible to the blit, the swapchain image to
 /// `TRANSFER_DST`, the blit (format conversion and scaling by the card),
 /// the image to `PRESENT_SRC`, and the source's later writers held behind
-/// the blit's reads.
+/// the blit's reads. With an overlay (`op.overlay`), its box is copied onto
+/// the image after the blit, behind the host's writes to its buffer.
 pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
@@ -92,8 +113,15 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         .image(op.dst)
         .subresource_range(range)];
+    // The last writer is the overlay's copy when there is one (its stage is
+    // COPY, which BLIT does not cover).
+    let last_write = if op.overlay.is_some() {
+        S::COPY
+    } else {
+        FLIP_STAGE
+    };
     let to_present = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(FLIP_STAGE)
+        .src_stage_mask(last_write)
         .src_access_mask(A::TRANSFER_WRITE)
         .dst_stage_mask(S::NONE)
         .dst_access_mask(A::NONE)
@@ -131,9 +159,54 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         .regions(&region)
         .filter(op.filter);
+    // The overlay (if any): the blit's writes to the image made visible to
+    // the copy, and the host's writes to the box's buffer made visible to
+    // the copy's reads.
+    let overlay = op.overlay.map(|ov| {
+        let to_copy = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(FLIP_STAGE)
+            .src_access_mask(A::TRANSFER_WRITE)
+            .dst_stage_mask(S::COPY)
+            .dst_access_mask(A::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(op.dst)
+            .subresource_range(range)];
+        let box_in = [vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(S::HOST)
+            .src_access_mask(A::HOST_WRITE)
+            .dst_stage_mask(S::COPY)
+            .dst_access_mask(A::TRANSFER_READ)
+            .buffer(ov.buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        let region = [vk::BufferImageCopy2::default()
+            .buffer_offset(ov.offset)
+            // Texels a row (4 bytes each); 0 would mean tight, which the
+            // box's pitch is not.
+            .buffer_row_length(ov.pitch / 4)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: ov.x as i32,
+                y: ov.y as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: ov.width,
+                height: ov.height,
+                depth: 1,
+            })];
+        (ov.buffer, to_copy, box_in, region)
+    });
     // SAFETY: `cb` is recording; the images are live until the flip's value
     // passes (the caller keeps the source; the swapchain outlives its
-    // presents, `Backend::present`), and the arrays outlive the calls.
+    // presents, `Backend::present`), the overlay's buffer is kept by the
+    // same holder, and the arrays outlive the calls.
     unsafe {
         d.cmd_pipeline_barrier2(
             cb,
@@ -142,6 +215,20 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
                 .image_memory_barriers(&to_dst),
         );
         d.cmd_blit_image2(cb, &blit);
+        if let Some((buffer, to_copy, box_in, region)) = overlay.as_ref() {
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default()
+                    .buffer_memory_barriers(box_in)
+                    .image_memory_barriers(to_copy),
+            );
+            let info = vk::CopyBufferToImageInfo2::default()
+                .src_buffer(*buffer)
+                .dst_image(op.dst)
+                .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .regions(region);
+            d.cmd_copy_buffer_to_image2(cb, &info);
+        }
         d.cmd_pipeline_barrier2(
             cb,
             &vk::DependencyInfo::default()

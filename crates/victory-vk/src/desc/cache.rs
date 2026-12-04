@@ -94,10 +94,9 @@ pub struct SamplerDesc {
 /// Shards of the view map (hits take one shard's read lock).
 const SHARDS: usize = 16;
 
-/// Wave 11: shards of the reverse index (`slot & (INDEX_SHARDS - 1)`), so
-/// parallel `sync_pages` threads calling `note_slot` / `slot_cleared` don't
-/// serialize on one global mutex.
-const INDEX_SHARDS: usize = 16;
+/// Wave 11 + Wave 32: 64-way sharded reverse index (`slot & (INDEX_SHARDS - 1)`),
+/// matching `REV_SHARDS = 64` so 6 parallel `sync_pages` threads never serialize.
+const INDEX_SHARDS: usize = 64;
 
 /// One live view: its handle, its descriptor bytes and the frame it was last
 /// used in (an atomic, so a hit needs only the shard's read lock).
