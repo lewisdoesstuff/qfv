@@ -3116,14 +3116,14 @@ fn table_uav_claim_on() -> bool {
 }
 
 /// The largest table UAV view claimed as a GPU write, bytes
-/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`; 0, the default, is no cap: the card-base mask (cardbase.rs) made claims of any size safe, run 1251).
+/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`, default 64; 0 is no cap). Run 1328 (CB_VERIFY): the card-base mask does not keep a 174 MB heap-wide view from copying card zeros over live title pointers (the +0x4e9b54a crash); run 1249: 16 MiB broke a 50 MB skinned buffer.
 fn table_uav_claim_max() -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(64)
             << 20
     })
 }
