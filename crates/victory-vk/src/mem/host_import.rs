@@ -102,9 +102,33 @@ impl HostImport {
             )));
         }
         let bits = req.memory_type_bits & hp.memory_type_bits;
-        let ty = dev
-            .memory_type(bits, vk::MemoryPropertyFlags::HOST_VISIBLE)
+        // Main 12-04 (run 1307: heap 0 held 17.2 GB = our device memory +
+        // the 2.5 GB of class A imports): a host-visible type that is not
+        // device local first, so the import is charged to the host heap and
+        // the budget feed sees the card's real use.
+        let not_local = (0..dev.mem.memory_type_count).find(|&i| {
+            let f = dev.mem.memory_types[i as usize].property_flags;
+            bits & (1 << i) != 0
+                && f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                && !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        let ty = not_local
+            .or_else(|| dev.memory_type(bits, vk::MemoryPropertyFlags::HOST_VISIBLE))
             .or_else(|| (bits != 0).then(|| bits.trailing_zeros()));
+        if let Some(t) = ty {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                let mt = dev.mem.memory_types[t as usize];
+                tracing::info!(
+                    bits = format!("{bits:#x}"),
+                    ty = t,
+                    heap = mt.heap_index,
+                    flags = ?mt.property_flags,
+                    not_local = not_local.is_some(),
+                    "vk: host import memory type"
+                );
+            }
+        }
         let Some(ty) = ty else {
             // SAFETY: our buffer, never bound.
             unsafe { d.destroy_buffer(buffer, None) };
