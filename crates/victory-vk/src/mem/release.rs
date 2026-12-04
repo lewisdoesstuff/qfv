@@ -443,6 +443,9 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
             let _ = std::thread::Builder::new()
                 .name(format!("vk-par-{idx}"))
                 .spawn(move || {
+                    // Wave 35: match the title's own priority (THREAD_PRIORITY_HIGHEST = 2 -> prio 10)
+                    // so fork-join sync/hash workers aren't preempted by title threads on 6c/12t CPUs.
+                    crate::set_current_thread_priority(2);
                     let mut seen_gen = 0u64;
                     loop {
                         // Brief spin (~3 us) before parking on Condvar so

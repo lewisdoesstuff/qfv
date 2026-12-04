@@ -48,3 +48,30 @@ pub use ash::vk::Format;
 pub use error::{Error, Result};
 /// The memory engine crate, so users of the seam name the same types.
 pub use victory_mem;
+
+/// Wave 35: set the current thread's Windows scheduling priority (`-1` =
+/// `THREAD_PRIORITY_BELOW_NORMAL`, `+1` = `THREAD_PRIORITY_ABOVE_NORMAL`,
+/// `+2` = `THREAD_PRIORITY_HIGHEST`, matching title threads at priority 10).
+/// Gated by `VICTORY_VK_THREAD_PRIORITY` (default on; `=0` off).
+pub(crate) fn set_current_thread_priority(prio: i32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_VK_THREAD_PRIORITY").as_deref() != Ok("0")) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+        }
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), prio);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = prio;
+    }
+}

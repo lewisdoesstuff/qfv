@@ -1521,7 +1521,11 @@ impl Submitter {
         let w = sh.clone();
         let watcher = std::thread::Builder::new()
             .name("vk-submit-watch".into())
-            .spawn(move || watch(w))
+            .spawn(move || {
+                // Wave 35: keep epoch retire + copy-back prefetch above normal (prio 9).
+                crate::set_current_thread_priority(1);
+                watch(w)
+            })
             .map_err(|e| Error::Other(format!("watcher thread: {e}")))?;
         Ok(Submitter {
             sh,

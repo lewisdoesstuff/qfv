@@ -721,7 +721,12 @@ impl CompilePool {
             };
             let spawned = std::thread::Builder::new()
                 .name(name)
-                .spawn(move || worker(sh, urgent_only));
+                .spawn(move || {
+                    // Wave 35: background shader compilers at BELOW_NORMAL (-1) like D3D12
+                    // so they don't starve render/sync threads; urgent worker at ABOVE_NORMAL (+1).
+                    crate::set_current_thread_priority(if urgent_only { 1 } else { -1 });
+                    worker(sh, urgent_only)
+                });
             match spawned {
                 Ok(h) => pool.workers.push(h),
                 Err(e) => {
