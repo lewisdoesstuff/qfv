@@ -243,6 +243,70 @@ impl ValueWriter {
     }
 }
 
+/// Main 12-04: the D24 depth-plane conversion (`programs::DEPTH24`), made at
+/// its first use and kept for the process (never destroyed: one per run).
+struct Depth24 {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+}
+
+/// Bytes of [`Depth24`]'s push block: two addresses, the pair count, the
+/// direction.
+const DEPTH24_PUSH: u32 = 24;
+
+fn depth24(d: &ash::Device) -> Option<&'static Depth24> {
+    static D24: std::sync::OnceLock<Option<Depth24>> = std::sync::OnceLock::new();
+    D24.get_or_init(|| {
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(DEPTH24_PUSH)];
+        // SAFETY: valid create info; kept for the process.
+        let layout = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                None,
+            )
+        }
+        .map_err(|r| tracing::warn!(?r, "vk: no D24 conversion layout"))
+        .ok()?;
+        // SAFETY: SPIR-V from glslang (programs.rs).
+        let module = unsafe {
+            d.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(programs::DEPTH24),
+                None,
+            )
+        }
+        .map_err(|r| tracing::warn!(?r, "vk: no D24 conversion module"))
+        .ok()?;
+        let mut rob = crate::shader::pipeline::robustness(false);
+        let ci = [vk::ComputePipelineCreateInfo::default()
+            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main")
+                    .push_next(&mut rob),
+            )
+            .layout(layout)];
+        // SAFETY: valid create info; the module outlives the call.
+        let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+        // SAFETY: the pipeline (if made) holds what it needs.
+        unsafe { d.destroy_shader_module(module, None) };
+        match made {
+            Ok(p) => Some(Depth24 {
+                pipeline: p[0],
+                layout,
+            }),
+            Err((_, r)) => {
+                tracing::warn!(?r, "vk: no D24 conversion pipeline");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 /// A finished segment.
 #[derive(Debug)]
 pub struct Segment {
@@ -2464,6 +2528,72 @@ impl Recorder {
             self.dev.cmd_clear_attachments(self.cb, &att, &r);
             self.dev.cmd_end_rendering(self.cb);
         }
+    }
+
+    /// Every write before is seen by every access after (main 12-04: the
+    /// copies between a depth texture and its colour twin). Ends an open pass.
+    pub fn full_barrier(&mut self) {
+        live!(self);
+        self.end_pass();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let all = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        // SAFETY: recording outside a pass.
+        unsafe {
+            self.dev
+                .cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&all))
+        };
+    }
+
+    /// Main 12-04: converts `pairs` pairs of 16-bit unorm depths at `half`
+    /// to 24-bit ones (a D24 aspect's buffer layout, one per uint) at `full`
+    /// if `to_full`, else back (`programs::DEPTH24`). The caller orders it
+    /// with barriers ([`Self::full_barrier`]). False if the program could
+    /// not be made.
+    pub fn depth24(
+        &mut self,
+        half: vk::DeviceAddress,
+        full: vk::DeviceAddress,
+        pairs: u32,
+        to_full: bool,
+    ) -> bool {
+        if self.fail.is_some() {
+            return false;
+        }
+        let Some(p) = depth24(&self.dev) else {
+            return false;
+        };
+        self.may_write = true;
+        self.end_pass();
+        let groups = pairs.div_ceil(64).max(1);
+        let (x, y) = (groups.min(65_535), groups.div_ceil(65_535));
+        let mut push = [0u8; DEPTH24_PUSH as usize];
+        push[0..8].copy_from_slice(&half.to_le_bytes());
+        push[8..16].copy_from_slice(&full.to_le_bytes());
+        push[16..20].copy_from_slice(&pairs.to_le_bytes());
+        push[20..24].copy_from_slice(&u32::from(to_full).to_le_bytes());
+        // SAFETY: recording outside a pass; our pipeline and layout.
+        unsafe {
+            self.dev
+                .cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+            self.dev.cmd_push_constants(
+                self.cb,
+                p.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &push,
+            );
+            self.dev.cmd_dispatch(self.cb, x, y, 1);
+        }
+        // Our pipeline and push block replaced the title's compute state.
+        self.st.pipe_dirty[CMP] = true;
+        self.st.heap_layout[CMP] = None;
+        self.st.push_owner = None;
+        true
     }
 
     pub fn barrier(&mut self, b: &[ConsoleBarrier]) {

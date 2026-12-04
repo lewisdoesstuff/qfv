@@ -443,6 +443,14 @@ fn small_floats(format: vk::Format, bytes: &[u8]) -> Option<Vec<f32>> {
     }
 }
 
+/// The aspect a read-back copies: depth of a depth image, else colour.
+fn aspect_of(format: vk::Format) -> vk::ImageAspectFlags {
+    match format {
+        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => vk::ImageAspectFlags::DEPTH,
+        _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
 /// Reads back and says the small textures noted this frame.
 fn say_small(b: &Backend, after: GpuEpoch, frame: u64) {
     let picks = std::mem::take(&mut *SMALL.lock().unwrap_or_else(|e| e.into_inner()));
@@ -453,7 +461,7 @@ fn say_small(b: &Backend, after: GpuEpoch, frame: u64) {
             tracing::info!(frame, id = t.id(), format = ?tex.format, "vk: a small texture not read (format or shape)");
             continue;
         };
-        let bytes = match b.read_back(tex.image, extent, texel, after) {
+        let bytes = match b.read_back_aspect(tex.image, extent, texel, after, aspect_of(tex.format)) {
             Ok(bytes) => bytes,
             Err(e) => {
                 tracing::info!(frame, id = t.id(), error = %e, "vk: a small texture's read-back failed");
@@ -680,7 +688,7 @@ fn texture_of(resource: This) -> Option<Arc<VkTexture>> {
 }
 
 /// The source's level-0 extent.
-fn extent_of(t: &VkTexture) -> vk::Extent2D {
+pub(crate) fn extent_of(t: &VkTexture) -> vk::Extent2D {
     let e = t.texture().desc.extent;
     vk::Extent2D {
         width: e.width,
@@ -751,6 +759,8 @@ pub(super) fn texel_bytes(format: vk::Format) -> Option<u32> {
         | F::R16G16_SFLOAT
         | F::R32_SFLOAT
         | F::R32_UINT => Some(4),
+        F::R8_UINT => Some(1),
+        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => Some(4),
         F::R16_SFLOAT => Some(2),
         F::R16G16B16A16_SFLOAT => Some(8),
         _ => None,
@@ -830,6 +840,22 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
                 [c(0), c(9), c(18), 255]
             })
             .collect(),
+        // Main 12-04 (run 1272): depth (the DEPTH aspect, reversed Z), stretched.
+        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => texels
+            .flat_map(|t| {
+                let d = f32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                let c = unorm8(d.max(0.0).powf(0.25));
+                [c, c, c, 255]
+            })
+            .collect(),
+        // Main 12-04 (run 1272): the water tile mask that gates GI is R8_UINT;
+        // any nonzero texel shows white.
+        F::R8_UINT => texels
+            .flat_map(|t| {
+                let c = if t[0] != 0 { 255 } else { 0 };
+                [c, c, c, 255]
+            })
+            .collect(),
         F::R16_SFLOAT => texels
             .flat_map(|t| {
                 let c = unorm8(half_to_f32(u16::from_le_bytes([t[0], t[1]])));
@@ -888,7 +914,7 @@ fn read_rgba(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) -> Option<
         not_saved("the source's format is not converted");
         return None;
     };
-    let bytes = match b.read_back(tex.image, extent, texel, after) {
+    let bytes = match b.read_back_aspect(tex.image, extent, texel, after, aspect_of(tex.format)) {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!(error = %e, frame, "vk: the frame could not be read back");
@@ -975,7 +1001,7 @@ pub(crate) fn note_uav(id: Option<u64>, shader: &str, why: &'static str) {
 /// `VICTORY_VK_CAPTURE_PROGRAMS=a,b,..` (main 12-03, run 1226: the sky
 /// LUTs are too small to be among the most-written): UAV targets of
 /// programs whose name holds one of these are read back too.
-fn capture_programs() -> &'static [String] {
+pub(crate) fn capture_programs() -> &'static [String] {
     static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         std::env::var("VICTORY_VK_CAPTURE_PROGRAMS")
@@ -1106,9 +1132,23 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         let Some(rgba) = read_rgba(b, &t, after, frame) else {
             continue;
         };
-        let name = format!("frame-{frame}-{tag}{id}");
-        say_texels(&name, &rgba);
+        // The title resource object, as the D3D12 dump names its files
+        // (`VICTORY_DUMP_TARGETS`: frame-<n>-<i>-0x<object>-...), so the two
+        // backends' targets pair up by name.
         let e = extent_of(&t);
+        let name = match t.key() {
+            crate::vk_tex::TexKey::Resource(o) => format!(
+                "frame-{frame}-{tag}{id}-{:#x}-{}x{}-v{}",
+                o,
+                e.width,
+                e.height,
+                t.texture().format.as_raw()
+            ),
+            crate::vk_tex::TexKey::Placed { address, .. } => {
+                format!("frame-{frame}-{tag}{id}-p{address:#x}-{}x{}", e.width, e.height)
+            }
+        };
+        say_texels(&name, &rgba);
         crate::capture::save_as(&name, e.width, e.height, e.width as usize * 4, false, &rgba);
     }
 }
@@ -1219,7 +1259,7 @@ mod tests {
             Some(vec![255, 128, 0, 255, 0, 0, 255, 85])
         );
         // A format the capture does not convert is not saved.
-        for f in [F::R8G8B8A8_UINT, F::D32_SFLOAT, F::R16G16B16A16_UNORM] {
+        for f in [F::R8G8B8A8_UINT, F::R16_UINT, F::R16G16B16A16_UNORM] {
             assert_eq!(texel_bytes(f), None, "{f:?}");
             assert_eq!(to_rgba8(f, &rgba), None, "{f:?}");
         }

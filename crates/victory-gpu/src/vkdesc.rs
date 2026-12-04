@@ -1092,7 +1092,31 @@ fn view_format(
     if view.vk != image.vk && !fmt::view_family(image_dxgi).contains(&view.vk) {
         return Err("a format outside the texture's family");
     }
+    // Main 12-04 (runs 1268-1271): the translated programs read every
+    // texture as float (`textureLoad.f32`, `textureGather.f32`); a sampled
+    // view of 32-bit integer channels may be made as the 32-bit float format
+    // of the same shape (the same bits). `VICTORY_VK_UINT_AS_FLOAT=1`; off by
+    // default: run 1271 showed no change (the black indirect light was the
+    // depth textures' dropped UAV writes: `vk_tex::twin`).
+    if !unordered && uint_as_float() {
+        let f = match view.vk {
+            vk::Format::R32_UINT | vk::Format::R32_SINT => Some(vk::Format::R32_SFLOAT),
+            vk::Format::R32G32_UINT | vk::Format::R32G32_SINT => Some(vk::Format::R32G32_SFLOAT),
+            vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SINT => {
+                Some(vk::Format::R32G32B32A32_SFLOAT)
+            }
+            _ => None,
+        };
+        if let Some(f) = f.filter(|f| *f == image.vk || fmt::view_family(image_dxgi).contains(f)) {
+            return Ok((f, vk::ImageAspectFlags::COLOR));
+        }
+    }
     Ok((view.vk, vk::ImageAspectFlags::COLOR))
+}
+
+fn uint_as_float() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_UINT_AS_FLOAT").is_ok_and(|v| v == "1"))
 }
 
 /// `D3D12_SHADER_COMPONENT_MAPPING` (word 2 of a shader view): three bits a
@@ -1551,6 +1575,11 @@ fn texture_source(view: &View) -> Option<Source> {
 }
 
 /// The vk texture a texture view names, if it has been made.
+/// The PC format number a view names (0: none, or a view without words).
+pub(crate) fn view_format_of(view: &View) -> u32 {
+    view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]))
+}
+
 pub(crate) fn texture_of(view: &View) -> Option<std::sync::Arc<crate::vk_tex::VkTexture>> {
     let s = texture_source(view)?;
     crate::vk_tex::global().lookup(&s.key)
@@ -1576,6 +1605,37 @@ fn say_unsupported(why: &str) {
             "vk: a texture view the texture cannot show (logged for the first 16)"
         );
     }
+}
+
+/// Main 12-04 (runs 1272-1275: 16 views refused, TemporalResolve takes its
+/// depth-0 early-out): each distinct refused view (reason, texture format,
+/// usage, kind, view words), with a texture id, the first 64.
+fn say_unsupported_of(
+    why: &str,
+    t: &VkTexture,
+    desc: &tex::TextureDesc,
+    unordered: bool,
+    view: &View,
+) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let words = view_words(view);
+    let key = format!("{why} {} {:?} {unordered} {:?}", desc.dxgi, desc.usage, words.map(|w| w[0]));
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 64 || g.contains(&key) {
+        return;
+    }
+    g.push(key);
+    drop(g);
+    tracing::warn!(
+        why,
+        id = t.id(),
+        dxgi = desc.dxgi,
+        usage = ?desc.usage,
+        extent = ?desc.extent,
+        unordered,
+        words = ?words,
+        "vk: a refused view (distinct, first 64)"
+    );
 }
 
 /// A null of `kind` into `slot`, which names no image now.
@@ -1729,7 +1789,20 @@ fn fill(
     // WP-M17: a texture a slot names is about to be used (the pressure
     // eviction's last-use stamp; lock-free, nothing with residency off).
     crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
-    let texture = t.texture();
+    let mut texture = t.texture();
+    // Main 12-04: an unordered view of a depth texture names its colour
+    // twin (`vk_tex::twin`).
+    if unordered
+        && let Some(tw) = t.twin()
+    {
+        let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
+        match tw.for_view(format) {
+            Some((img, _)) => texture = img.clone(),
+            None => {
+                crate::vk_tex::twin::TWIN_COUNTS[3].fetch_add(1, Relaxed);
+            }
+        }
+    }
     say_plane(slot, t, &texture);
     let looked = match look(view_words(view).as_ref(), unordered, &texture.desc)
         .and_then(|l| resident(l, texture.first_level))
@@ -1737,6 +1810,7 @@ fn fill(
         Ok(l) => l,
         Err(why) => {
             say_unsupported(why);
+            say_unsupported_of(why, t, &texture.desc, unordered, view);
             null_slot(b, slot, kind, old);
             return Fill::Unsupported;
         }

@@ -1571,6 +1571,9 @@ impl Open<'_> {
             read_only: false,
         };
         self.rec.clear_depth(&target, depth, stencil, &cut);
+        if let Some(tw) = m.tex.twin() {
+            tw.mark_stale();
+        }
         count(K::DepthClears, 1);
         Ok(())
     }

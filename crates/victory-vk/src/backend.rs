@@ -570,6 +570,19 @@ impl Backend {
         texel: u32,
         after: crate::submit::GpuEpoch,
     ) -> Result<Vec<u8>> {
+        self.read_back_aspect(image, extent, texel, after, vk::ImageAspectFlags::COLOR)
+    }
+
+    /// [`Self::read_back`] of one aspect (`DEPTH` of a depth image: main
+    /// 12-04, run 1272, TemporalResolve reads the depth as 0).
+    pub fn read_back_aspect(
+        &self,
+        image: vk::Image,
+        extent: vk::Extent2D,
+        texel: u32,
+        after: crate::submit::GpuEpoch,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Vec<u8>> {
         use crate::error::Error;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -600,7 +613,7 @@ impl Backend {
             let region = [vk::BufferImageCopy::default()
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .aspect_mask(aspect)
                         .layer_count(1),
                 )
                 .image_extent(vk::Extent3D {

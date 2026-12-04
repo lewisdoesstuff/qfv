@@ -219,6 +219,7 @@ mod audit;
 mod feed;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
+pub(crate) mod twin;
 use presence::Grow;
 
 // ---- the description ------------------------------------------------------
@@ -288,8 +289,26 @@ pub(crate) fn texture_desc(
     // The format the host has (`fmt::from_dxgi` takes the PC number: the
     // console's 16-bit depth with stencil, 118-120, is 45-47 there).
     let dxgi = image_dxgi(desc.flags, victory_decode::format::pc_format(desc.format));
-    let usage = usage_of(desc.flags, dxgi);
-    let samples = |n: u32| match n {
+    let mut usage = usage_of(desc.flags, dxgi);
+    // Main 12-04 (runs 1271-1272): the title reads textures it made with
+    // deny-shader-resource through shader views anyway (the D3D12 driver
+    // lets it); without SAMPLED those views were refused and read as 0 -
+    // among them, it seems, the depth ScreenProbes_TemporalResolve gates
+    // on, so all indirect light was lost.
+    if desc.flags & 8 != 0 && sample_denied() {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(
+                flags = desc.flags,
+                dxgi,
+                width = desc.width,
+                height = desc.height,
+                "vk: a deny-shader-resource texture made sampled (VICTORY_VK_SAMPLE_DENIED; first 16)"
+            );
+        }
+    }
+    let samples =|n: u32| match n {
         1 | 2 | 4 | 8 | 16 | 32 | 64 => Ok(vk::SampleCountFlags::from_raw(n)),
         _ => Err(NoSource::NoLayout),
     };
@@ -412,6 +431,14 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
 pub(crate) fn stand_ins_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_STAND_INS").map_or(true, |v| v != "0"))
+}
+
+/// Whether textures the title made with deny-shader-resource are still
+/// made sampled (`VICTORY_VK_SAMPLE_DENIED`, on; `=0` off): see
+/// [`texture_desc`].
+pub(crate) fn sample_denied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SAMPLE_DENIED").map_or(true, |v| v != "0"))
 }
 
 /// `ImageUsageFlags` for the title's resource flags: sampled unless bit 3
@@ -1092,9 +1119,17 @@ pub(crate) struct VkTexture {
     /// never `cur` for writing while the map is asked. Held by the decision,
     /// [`Textures::on_named_with`] and `release`.
     stale: Mutex<bool>,
+    /// Main 12-04: the colour twins of a depth texture the title writes as
+    /// unordered access ([`twin`]).
+    twin: Option<Arc<twin::Twin>>,
 }
 
 impl VkTexture {
+    /// See the field.
+    pub(crate) fn twin(&self) -> Option<&Arc<twin::Twin>> {
+        self.twin.as_ref()
+    }
+
     /// WP-M28: see the field. A relaxed load first: a texture copied from
     /// every frame pays one load.
     pub(crate) fn note_copy_src(&self) {
@@ -1891,6 +1926,11 @@ impl Textures {
                 "vk texture by source class"
             );
         }
+        let twin = if desc.flags & 4 != 0 && is_depth_stencil(desc.flags, td.dxgi) {
+            twin::make(card, &td, desc.format as u32, &self.next_id, &self.dead)
+        } else {
+            None
+        };
         Ok(Arc::new(VkTexture {
             id,
             key,
@@ -1906,6 +1946,7 @@ impl Textures {
             sampled_only: tex::residency_eligible(td.usage),
             copy_src: AtomicBool::new(false),
             stale: Mutex::new(false),
+            twin,
         }))
     }
 

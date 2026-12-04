@@ -994,6 +994,15 @@ impl Side {
                 return;
             }
         };
+        // Main 12-04: depth textures written through UAVs go through their
+        // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
+        // program) come before the title's state is bound.
+        let twins = if crate::vk_tex::twin::twins_on() {
+            twin_uses(&roots[1], std::slice::from_ref(shader))
+        } else {
+            Vec::new()
+        };
+        twins_before(b, rec, &twins);
         let args = Args {
             b,
             roots: &roots[1],
@@ -1013,6 +1022,7 @@ impl Side {
         );
         rec.set_pipeline(&pipe);
         record(rec);
+        twins_after(b, rec, &twins);
         ambient_after(rec, &roots[1], shader);
         claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader));
         if flip::uav_targets_on() {
@@ -1168,6 +1178,12 @@ impl Side {
                     say_depth_target("draw", &m);
                     let stencil = m.aspect.contains(vk::ImageAspectFlags::STENCIL);
                     let flags = m.flags;
+                    // Main 12-04: a writable depth target leaves its twins behind.
+                    if !(flags & 1 != 0 && (!stencil || flags & 2 != 0))
+                        && let Some(tw) = m.tex.twin()
+                    {
+                        tw.mark_stale();
+                    }
                     t.depth_format = m.dxgi;
                     t.samples = t.samples.max(m.samples);
                     t.depth = Some(DepthTarget {
@@ -3153,6 +3169,84 @@ fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pi
     }
 }
 
+/// Main 12-04: the depth textures with colour twins (`vk_tex::twin`) that
+/// `shaders` name through table UAVs, each once, with the planes named.
+fn twin_uses(
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+) -> Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)> {
+    use crate::vk_tex::twin::Planes;
+    let mut out: Vec<(Arc<VkTexture>, Planes)> = Vec::new();
+    for shader in shaders {
+        let Some(t) = shader.translated() else {
+            continue;
+        };
+        for u in t.used.iter().filter(|u| {
+            u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
+        }) {
+            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                continue;
+            };
+            if !matches!(
+                v,
+                crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
+            ) {
+                continue;
+            }
+            let Some(tex) = crate::vkdesc::texture_of(&v) else {
+                continue;
+            };
+            let Some(tw) = tex.twin() else {
+                continue;
+            };
+            let format = crate::vkdesc::view_format_of(&v);
+            let Some((_, planes)) = tw.for_view(format) else {
+                continue;
+            };
+            match out.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &tex)) {
+                Some((_, p)) if *p != planes => *p = Planes::Both,
+                Some(_) => {}
+                None => out.push((tex, planes)),
+            }
+        }
+    }
+    out
+}
+
+/// Before a call that writes `uses`: each depth texture drawn into since its
+/// twins last took it is copied into them.
+fn twins_before(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes)],
+) {
+    for (tex, _) in uses {
+        if let Some(tw) = tex.twin()
+            && tw.take_stale()
+        {
+            let image = tex.texture();
+            tw.record_copy(&b.dev, rec, &image, true, crate::vk_tex::twin::Planes::Both);
+        }
+    }
+}
+
+/// After the call: the planes it wrote go back into the depth textures.
+fn twins_after(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes)],
+) {
+    for (tex, planes) in uses {
+        if let Some(tw) = tex.twin() {
+            let image = tex.texture();
+            tw.record_copy(&b.dev, rec, &image, false, *planes);
+        }
+    }
+}
+
 fn note_uav_targets(roots: &[Root], shader: &Shader) {
     let Some(t) = shader.translated() else {
         return;
@@ -3170,6 +3264,52 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
         })
         .clone();
     let shader_hash = label.as_str();
+    // Main 12-04, run 1271: TemporalResolve takes its early-out (radiance
+    // 0) on vk; it reads a depth-like input and a 1/16 tile mask first.
+    // For programs named in VICTORY_VK_CAPTURE_PROGRAMS, table SRVs are
+    // logged (once per program and entry) and read back like UAV targets.
+    if flip::capture_programs().iter().any(|w| shader_hash.contains(w.as_str())) {
+        static SEEN: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(String, u8, u32, u32)>>,
+        > = std::sync::OnceLock::new();
+        for u in t.used.iter().filter(|u| {
+            u.kind == victory_shader::ResourceType::Srv && u.root == RootType::Table
+        }) {
+            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let at = table + u64::from(u.table_offset_dwords) * 4;
+            let view = crate::descriptor::view(at);
+            let tex = view.as_ref().and_then(crate::vkdesc::texture_of);
+            let (id, format, w, h) = tex.as_ref().map_or((0, 0, 0, 0), |t| {
+                let e = flip::extent_of(t);
+                (t.id(), t.texture().format.as_raw(), e.width, e.height)
+            });
+            let fresh = SEEN
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((shader_hash.to_string(), u.slot, u.table_offset_dwords, id as u32));
+            if fresh {
+                tracing::info!(
+                    shader = shader_hash,
+                    slot = u.slot,
+                    user_data = u.user_data,
+                    offset_bytes = u.table_offset_dwords * 4,
+                    lower_bound = u.lower_bound,
+                    id,
+                    vk_format = format,
+                    width = w,
+                    height = h,
+                    view = ?view.as_ref().map(|v| format!("{v:?}").chars().take(160).collect::<String>()),
+                    "vk: a named program's SRV"
+                );
+            }
+            if let Some(t) = tex {
+                flip::note_uav(Some(t.id()), shader_hash, "");
+            }
+        }
+    }
     for u in t.used.iter().filter(|u| {
         u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
     }) {
