@@ -658,6 +658,12 @@ impl MemRelease {
         self.totals.get()
     }
 
+    /// The memory engine (used by the watcher thread for proactive streaming
+    /// readback of hot card-owned pages once their GPU epoch completes).
+    pub fn engine(&self) -> &Arc<victory_mem::Engine> {
+        &self.engine
+    }
+
     /// Sends the queued binds, if any, in one flush on a slot from `reserve`;
     /// the slot's value, if one was reserved.
     fn flush_binds(

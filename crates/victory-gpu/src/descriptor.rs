@@ -494,8 +494,69 @@ pub(crate) fn sync_heaps() {
 /// the kernel and handed to [`crate::vkdesc::sync_record`], which skips the
 /// ones it last saw there. Heaps that are not write-watched (never tracked)
 /// are not seen at all; [`crate::vkdesc::heap_made`] counts them.
+/// Wave 20A: optional background descriptor heap sync thread for Vulkan
+/// (`VICTORY_VK_SYNC_THREAD=1`, default OFF — calling `take_cpu_writes` every
+/// 2 ms re-hashed hot units 20x too often).
+#[cfg(all(windows, feature = "vk"))]
+fn vk_sync_thread_on() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_THREAD").as_deref() == Ok("1"))
+    }
+}
+
+#[cfg(all(windows, feature = "vk"))]
+static VK_SYNC_LAST_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "vk"))]
+fn vk_sync_now_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(all(windows, feature = "vk"))]
+fn ensure_vk_sync_thread() {
+    if !vk_sync_thread_on() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let period_ms = std::env::var("VICTORY_VK_SYNC_THREAD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .max(1);
+        let _ = std::thread::Builder::new()
+            .name("vk-heap-sync".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(period_ms));
+                if !crate::vkdesc::selected() {
+                    continue;
+                }
+                let last = VK_SYNC_LAST_END_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if vk_sync_now_ms().saturating_sub(last) >= period_ms.saturating_sub(1).max(1) {
+                    // Use threads=1 on the background thread so it NEVER acquires
+                    // `victory_vk::mem::release::run_parallel`'s `POOL.run_lock`
+                    // (which would AB-BA deadlock with `release_before` holding `sh.st`).
+                    sync_heaps_vk_with(1);
+                }
+            });
+    });
+}
+
 #[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk() {
+    ensure_vk_sync_thread();
+    sync_heaps_vk_with(sync_threads());
+}
+
+#[cfg(all(windows, feature = "vk"))]
+fn sync_heaps_vk_with(threads: usize) {
     let t_take = std::time::Instant::now();
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -551,7 +612,6 @@ fn sync_heaps_vk() {
     // concurrently anyway): with enough of them, split over threads.
     let take_ns = t_take.elapsed().as_nanos() as u64;
     let t_pages = std::time::Instant::now();
-    let threads = sync_threads();
     if threads > 1 && work.len() >= SYNC_SPLIT_MIN {
         let len = work.len();
         victory_vk::mem::release::run_parallel(threads, |tid, nthreads| {
@@ -566,6 +626,7 @@ fn sync_heaps_vk() {
         sync_pages(&work);
     }
     let pages_ns = t_pages.elapsed().as_nanos() as u64;
+    VK_SYNC_LAST_END_MS.store(vk_sync_now_ms(), std::sync::atomic::Ordering::Relaxed);
     {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static TAKE: AtomicU64 = AtomicU64::new(0);
@@ -589,6 +650,12 @@ fn sync_heaps_vk() {
                 let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
                 let vs: [u64; 9] =
                     std::array::from_fn(|i| crate::vkdesc::VIEW_SPLIT[i].swap(0, Relaxed));
+                let r_rst = crate::vklist::REC_CPU_NS[0].swap(0, Relaxed) as f64 / 1e6;
+                let r_cls = crate::vklist::REC_CPU_NS[1].swap(0, Relaxed) as f64 / 1e6;
+                let r_drw = crate::vklist::REC_CPU_NS[2].swap(0, Relaxed) as f64 / 1e6;
+                let fs = victory_mem::Engine::take_fault_split();
+                let flt_w = fs[0] as f64 / 1e6;
+                let flt_f = fs[1] as f64 / 1e6;
                 tracing::info!(
                     take_ms = %format_args!("{tk:.0}"),
                     pages_ms = %format_args!("{pg:.0}"),
@@ -605,6 +672,10 @@ fn sync_heaps_vk() {
                         vs[2] as f64 / 1e6, vs[6],
                         vs[3] as f64 / 1e6, vs[7],
                         vs[4] as f64 / 1e6, vs[8],
+                    ),
+                    outside_ecl_cpu = %format_args!(
+                        "rec_reset={r_rst:.0}ms rec_close={r_cls:.0}ms rec_draw={r_drw:.0}ms flt_w={flt_w:.0}ms/{} flt_f={flt_f:.0}ms/{}",
+                        fs[2], fs[3]
                     ),
                     "vk sync_heaps_vk split (10 s totals)"
                 );

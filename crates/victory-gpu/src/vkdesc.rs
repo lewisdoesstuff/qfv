@@ -910,6 +910,12 @@ fn record_view_split(lookup_ns: u64, bucket: usize, ns: u64) {
     });
 }
 
+#[inline]
+fn view_split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_VIEW_SPLIT").as_deref() == Ok("1"))
+}
+
 fn mirror_words_with_snap(
     heap: &Heap,
     index: u32,
@@ -922,7 +928,8 @@ fn mirror_words_with_snap(
         count(EXTRA_HEAP_WRITES, 1);
         return;
     }
-    let t_look = std::time::Instant::now();
+    let timed = view_split_on();
+    let t_look = timed.then(std::time::Instant::now);
     let view = if words[0] != crate::descriptor::VIEW_TAG {
         if words != [0; 3] {
             count(NOT_OURS, 1);
@@ -935,13 +942,15 @@ fn mirror_words_with_snap(
         }
         v
     };
-    let look_ns = t_look.elapsed().as_nanos() as u64;
+    let look_ns = t_look.map_or(0, |t| t.elapsed().as_nanos() as u64);
     if samplers {
         write_sampler(b, index, view);
-    } else {
+    } else if timed {
         let t_w = std::time::Instant::now();
         let bucket = write_view(b, index, view, snap);
         record_view_split(look_ns, bucket, t_w.elapsed().as_nanos() as u64);
+    } else {
+        let _ = write_view(b, index, view, snap);
     }
     if let Some(seen) = table(samplers).seen.get(index as usize) {
         seen.store(fingerprint(words), Relaxed);
@@ -1028,11 +1037,23 @@ fn put_buffer_fast(
     {
         Ok(old) => {
             if old != title {
-                if let Some(t) = title {
-                    b.engine.pin(t);
-                }
-                if let Some(old) = old {
-                    b.engine.unpin(old);
+                // Wave 19E: `PageTable::pin`/`unpin` operate at 64 KiB page
+                // granularity (`Range::start >> 16 .. (end - 1) >> 16`). Skip
+                // both atomic page pin/unpin loops when the slot stays on the
+                // exact same 64 KiB page span (common for per-frame ring buffers).
+                let same_pages = old.zip(title).is_some_and(|(o, t)| {
+                    !o.is_empty()
+                        && !t.is_empty()
+                        && (o.start >> 16) == (t.start >> 16)
+                        && ((o.end - 1) >> 16) == ((t.end - 1) >> 16)
+                });
+                if !same_pages {
+                    if let Some(t) = title {
+                        b.engine.pin(t);
+                    }
+                    if let Some(old) = old {
+                        b.engine.unpin(old);
+                    }
                 }
             }
             count(WRITTEN, 1);
@@ -2070,9 +2091,17 @@ fn fill(
 /// slot's kind: counted as pending when no texture could be made (the map
 /// keeps the slot, and the next [`repoint`] of the key fills it), as
 /// unsupported when the texture cannot show the record.
-pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: bool) -> bool {
-    // (The header is P3's, locked; the names are as the body reads them.)
-    let (b, slot, view, unordered) = (_b, _slot, _view, _unordered);
+pub(crate) fn texture_view(b: &Backend, slot: u32, view: &View, unordered: bool) -> bool {
+    texture_view_fast(b, slot, view, unordered, true)
+}
+
+fn texture_view_fast(
+    b: &Backend,
+    slot: u32,
+    view: &View,
+    unordered: bool,
+    had_title: bool,
+) -> bool {
     let source = texture_source(view);
     // The texture, made on first use, with no lock of ours held.
     let texture = source.as_ref().and_then(|s| {
@@ -2130,7 +2159,7 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
                 match res {
                     Ok((img, bytes)) => {
                         b.views.note_slot(*img, slot, kind);
-                        match b.heap.write_image(slot, bytes) {
+                        match b.heap.write_image_fast(slot, bytes, had_title) {
                             Ok(o) => {
                                 old = o;
                                 Fill::Image(*img)
@@ -2473,7 +2502,7 @@ fn write_view(
         }
         Plan::Texture { unordered } => {
             // The image descriptor, or a null of the kind (counted).
-            texture_view(b, index, &view, unordered);
+            texture_view_fast(b, index, &view, unordered, had_title);
             (image_kind(unordered), None, false)
         }
         Plan::Sampler => {
@@ -2482,7 +2511,12 @@ fn write_view(
             return 3;
         }
         Plan::Null(kind) => {
-            put_null(b, index, kind);
+            if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
+                if let Some(old) = old {
+                    b.engine.unpin(old);
+                }
+                count(NULLS, 1);
+            }
             (kind, None, false)
         }
         Plan::Accel => {

@@ -1664,6 +1664,10 @@ pub(crate) struct Textures {
     dead: Arc<DeadQueue>,
     /// See the module doc: map operations only.
     table: Mutex<Table>,
+    /// Wave 13: 16-way sharded read-mostly `FxHashMap` mirror of `Slot::Ready`
+    /// entries so parallel `sync_pages` threads calling `lookup()` never
+    /// serialize on the global `table` mutex or pay SipHash across 57k entries.
+    fast_slots: [RwLock<victory_mem::fxhash::FxHashMap<TexKey, Arc<VkTexture>>>; 16],
     /// The grow set and the swaps in flight (WP-20b; a leaf like `table`).
     resid: Mutex<Resid>,
     /// Release-hook calls so far ([`Textures::on_release_with`] bumps it per
@@ -1885,6 +1889,10 @@ impl Textures {
                 (Ok(a), true) => {
                     table.slots.insert(key, Slot::Ready(a.clone()));
                     table.by_id.insert(a.texture_id(), Arc::downgrade(a));
+                    self.fast_shard(&key)
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, a.clone());
                 }
                 // Refused: the next ask tries again.
                 (Err(_), true) => {
@@ -2094,11 +2102,23 @@ impl Textures {
     }
 
     /// The texture a key has, if made and not released.
+    #[inline]
+    fn fast_shard(
+        &self,
+        key: &TexKey,
+    ) -> &RwLock<victory_mem::fxhash::FxHashMap<TexKey, Arc<VkTexture>>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = victory_mem::fxhash::FxHasher::default();
+        key.hash(&mut h);
+        &self.fast_slots[(h.finish() as usize) & 15]
+    }
+
     pub(crate) fn lookup(&self, key: &TexKey) -> Option<Arc<VkTexture>> {
-        match lock(&self.table).slots.get(key) {
-            Some(Slot::Ready(a)) => Some(a.clone()),
-            _ => None,
-        }
+        self.fast_shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
 
     /// Diagnostics (vk-lead r1l, the green movie): the live textures whose
@@ -2275,6 +2295,10 @@ impl Textures {
         let taken = {
             let mut table = lock(&self.table);
             let slot = table.slots.remove(key);
+            self.fast_shard(key)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(key);
             if let Some(Slot::Ready(a)) = &slot {
                 let id = a.texture_id();
                 table.by_id.remove(&id);

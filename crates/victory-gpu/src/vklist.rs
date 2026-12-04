@@ -733,6 +733,10 @@ pub(crate) struct Side {
     ran: bool,
     /// What the value, indirect and query calls keep (P7).
     values: values::State,
+    /// Wave 19G: 1-entry cache of the last resolved graphics `Pipeline` for
+    /// `(pipeline_ptr, color_formats[..n], n, depth_format, samples, ia_rects)`,
+    /// avoiding `vkpipe::graphics` + `wait_ticket_kind` locks on consecutive draws.
+    last_gfx_pipe: Option<(usize, [u32; 8], u8, u32, u32, bool, Pipeline)>,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -755,6 +759,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         closed: Arc::from(Vec::new()),
         ran: false,
         values: values::State::default(),
+        last_gfx_pipe: None,
     };
     side.begin();
     Some(side)
@@ -772,6 +777,21 @@ fn set_root(roots: &mut Vec<Root>, slot: u32, root: Root) {
 impl Drop for Side {
     fn drop(&mut self) {
         self.discard();
+    }
+}
+
+/// Wave 13: outside-ECL recording CPU ns totals (10 s, summed across recording
+/// threads): `[reset_ns, close_ns, draw_dispatch_ns]`.
+pub(crate) static REC_CPU_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+struct RecTimer(usize, std::time::Instant);
+
+impl Drop for RecTimer {
+    fn drop(&mut self) {
+        REC_CPU_NS[self.0].fetch_add(
+            self.1.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
@@ -809,6 +829,7 @@ impl Side {
     /// `Reset[X]`: the old recording is dropped, a new one begins with
     /// `pipeline` bound and nothing else.
     pub(crate) fn reset(&mut self, pipeline: This) {
+        let _t = RecTimer(0, std::time::Instant::now());
         self.discard();
         self.roots = [Vec::new(), Vec::new()];
         self.heaps = [0; 2];
@@ -819,11 +840,13 @@ impl Side {
         self.vertex = [VertexView::default(); 32];
         self.targets = Targets::default();
         self.values = values::State::default();
+        self.last_gfx_pipe = None;
         self.begin();
     }
 
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
+        let _t = RecTimer(1, std::time::Instant::now());
         if !matches!(self.phase, Phase::Open(_)) {
             // Closed twice, or never begun: what it was stays.
             return;
@@ -915,6 +938,7 @@ impl Side {
 
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        let _t = RecTimer(2, std::time::Instant::now());
         count(C::Dispatches, 1);
         self.dispatch_as(|rec| rec.dispatch(x, y, z));
     }
@@ -1231,6 +1255,7 @@ impl Side {
     /// waited for), each stage's user data and root views, the vertex and
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
+        let _t = RecTimer(2, std::time::Instant::now());
         count(C::Draws, 1);
         let Side {
             b,
@@ -1244,6 +1269,7 @@ impl Side {
             index,
             vertex,
             targets,
+            last_gfx_pipe,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1316,41 +1342,67 @@ impl Side {
             skip(Skip::WrongKind, "mesh and vertex pipelines mixed up");
             return;
         }
-        let ticket = match crate::vkpipe::graphics(
-            vk,
-            &targets.formats,
-            targets.depth_format,
-            targets.samples,
-            ia_rects,
-        ) {
-            Ok(t) => t,
-            Err(why) => {
-                if rect {
-                    rect_lost(&why);
+        let mut fmt_key = [0u32; 8];
+        let fmt_n = targets.formats.len().min(8);
+        fmt_key[..fmt_n].copy_from_slice(&targets.formats[..fmt_n]);
+        let pipe = if let Some((cp, cf, cn, cd, cs, cr, ref cached)) = *last_gfx_pipe
+            && cp == *pipeline
+            && cn == fmt_n as u8
+            && cf == fmt_key
+            && cd == targets.depth_format
+            && cs == targets.samples
+            && cr == ia_rects
+        {
+            cached.clone()
+        } else {
+            let ticket = match crate::vkpipe::graphics(
+                vk,
+                &targets.formats,
+                targets.depth_format,
+                targets.samples,
+                ia_rects,
+            ) {
+                Ok(t) => t,
+                Err(why) => {
+                    if rect {
+                        rect_lost(&why);
+                    }
+                    skip(Skip::Refused, &why);
+                    return;
                 }
-                skip(Skip::Refused, &why);
-                return;
-            }
-        };
-        let pipe = match wait_ticket_kind(b, ticket, true) {
-            Ok(p) => p,
-            Err(Wait::Failed(why)) => {
-                if rect {
-                    rect_lost(&why);
+            };
+            let p = match wait_ticket_kind(b, ticket, true) {
+                Ok(p) => p,
+                Err(Wait::Failed(why)) => {
+                    if rect {
+                        rect_lost(&why);
+                    }
+                    skip(Skip::Refused, &why);
+                    return;
                 }
-                skip(Skip::Refused, &why);
-                return;
+                Err(Wait::Busy) => {
+                    skip(Skip::NotReady, "its pipeline is still being made");
+                    return;
+                }
+                Err(Wait::TimedOut(why)) => {
+                    tracing::error!(%why, "vk: a recording fails");
+                    *failed = Some(why);
+                    skip(Skip::Failed, "a pipeline did not come");
+                    return;
+                }
+            };
+            if targets.formats.len() <= 8 {
+                *last_gfx_pipe = Some((
+                    *pipeline,
+                    fmt_key,
+                    fmt_n as u8,
+                    targets.depth_format,
+                    targets.samples,
+                    ia_rects,
+                    p.clone(),
+                ));
             }
-            Err(Wait::Busy) => {
-                skip(Skip::NotReady, "its pipeline is still being made");
-                return;
-            }
-            Err(Wait::TimedOut(why)) => {
-                tracing::error!(%why, "vk: a recording fails");
-                *failed = Some(why);
-                skip(Skip::Failed, "a pipeline did not come");
-                return;
-            }
+            p
         };
         let primitive = if mesh {
             None
@@ -3701,7 +3753,9 @@ fn wait_ticket_for(
 /// `ExecuteCommandLists[X]` on a queue of `kind`: each list's recording goes
 /// to the submitter, in the title's order. A list that has none (made before
 /// the backend, still open, failed, or named again) is skipped and counted.
-pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
+pub(crate) fn take_for_execute(
+    lists: &[This],
+) -> (Vec<Executable>, Vec<Arc<[Held]>>) {
     let mut recs = Vec::new();
     let mut holds: Vec<Arc<[Held]>> = Vec::new();
     for &list in lists {
@@ -3731,6 +3785,16 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
             }
         }
     }
+    (recs, holds)
+}
+
+pub(crate) fn execute_taken(
+    b: &'static Backend,
+    kind: QueueKind,
+    recs: Vec<Executable>,
+    holds: Vec<Arc<[Held]>>,
+    frame: u32,
+) {
     if recs.is_empty() {
         return;
     }
@@ -3739,10 +3803,7 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     let seqs: Vec<u32> = recs.iter().map(|e| e.rec().seq).collect();
     // Each execution holds its list's `Executable` (and so its textures,
     // the P2b contract) until it has run.
-    match b
-        .submit
-        .execute(&b.dev, kind, recs, crate::frame::current() as u32)
-    {
+    match b.submit.execute(&b.dev, kind, recs, frame) {
         Ok(epoch) => {
             count(C::Executed, n);
             watched_ran(&seqs, epoch);
@@ -3762,6 +3823,11 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     log_now();
     values::log_now();
     crate::vk_mempath::log_after_fill();
+}
+
+pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
+    let (recs, holds) = take_for_execute(lists);
+    execute_taken(b, kind, recs, holds, crate::frame::current() as u32);
 }
 
 static OPEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

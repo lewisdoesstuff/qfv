@@ -429,6 +429,7 @@ pub struct SubmitDeps {
 /// Sub-phase ns totals (10 s): `[on_release_hook, vk_queue_submit2, mem_after,
 /// present, bg_wait_semaphores, present_wait_epoch]`.
 static SUBMIT_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static PRES_KHR_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Records main-thread `wait_epoch` time inside `Backend::present`.
 pub(crate) fn add_present_wait_ns(ns: u64) {
@@ -447,11 +448,13 @@ fn maybe_log_submit_sub() {
             let p = SUBMIT_SUB_NS[3].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let w = SUBMIT_SUB_NS[4].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pw = SUBMIT_SUB_NS[5].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let pk = PRES_KHR_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
             tracing::info!(
                 hook_ms = %format_args!("{h:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
                 after_ms = %format_args!("{a:.0}"),
                 present_ms = %format_args!("{p:.0}"),
+                pres_khr_ms = %format_args!("{pk:.0}"),
                 present_wait_ms = %format_args!("{pw:.0}"),
                 bg_wait_ms = %format_args!("{w:.0}"),
                 "vk submit split outside release_before (10 s totals)"
@@ -757,7 +760,10 @@ impl Shared {
         // and the semaphore are live (`Backend::present` re-makes or drops a
         // swapchain only once its flips have passed), and `info` and its
         // arrays outlive the call.
-        match unsafe { fns.queue_present(self.queue(qi), &info) } {
+        let t_khr = std::time::Instant::now();
+        let res = unsafe { fns.queue_present(self.queue(qi), &info) };
+        PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        match res {
             Ok(false) => {
                 self.flips.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -1292,6 +1298,22 @@ fn watch(sh: Arc<Shared>) {
             let busy = st.core.any_held() || !st.waiters.is_empty();
             (busy, st.core.handed(), st.core.blocked_heads())
         };
+        // Wave 18B: proactive streaming readback of hot card-owned pages whose
+        // GPU epoch has already completed (`VICTORY_VK_PREFETCH_HOT`, default on;
+        // =0 off). Runs off `sh.st` in one batched Transfer DMA so title threads
+        // never hit `NoAccess` faults on recurring double-buffered readback pages.
+        if let Some(mem) = &sh.mem {
+            static PREFETCH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *PREFETCH_ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_PREFETCH_HOT").map_or(true, |v| v != "0")
+            });
+            if on {
+                let ready = mem.engine().ready_hot_pages(done);
+                if !ready.is_empty() {
+                    mem.engine().prefetch_ready(&ready);
+                }
+            }
+        }
         // Off the lock: blocked value waits read through the fetch path, so
         // a card-owned class B page comes back to memory (L6d); the next
         // pump sees it.
@@ -1808,6 +1830,20 @@ impl SubmitHandle {
         after: GpuEpoch,
         record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
     ) -> Result<GpuEpoch> {
+        self.run_item_ex(queue, after, record).map(|(_, _, e)| e)
+    }
+
+    /// Like [`run_item`](Self::run_item), also returning the actual queue and
+    /// timeline value this item signals (which may be `QueueKind::Transfer`
+    /// when `queue` held title work). Waiting on just `(ran_queue, ran_value)`
+    /// via [`wait_queue`](Self::wait_queue) waits only for this item and its
+    /// `after` dependencies — never for unrelated later work on other queues.
+    pub fn run_item_ex(
+        &self,
+        queue: QueueKind,
+        after: GpuEpoch,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(QueueKind, u64, GpuEpoch)> {
         let sh = &*self.sh;
         let d = &sh.dev.device;
         let mut st = lock(&sh.st);
@@ -1847,7 +1883,31 @@ impl SubmitHandle {
         sh.retire_scratch(sc, e);
         st.kick = true;
         sh.cv.notify_all();
-        Ok(e)
+        let ran_q = match qi {
+            0 => QueueKind::Graphics,
+            1 => QueueKind::Compute,
+            _ => QueueKind::Transfer,
+        };
+        Ok((ran_q, value, e))
+    }
+
+    /// Blocks until `queue`'s timeline reaches `value` (`Ok(false)` on timeout).
+    /// Unlike `wait_epoch`, does not wait on unrelated later work on other queues.
+    pub fn wait_queue(&self, queue: QueueKind, value: u64, timeout_ns: u64) -> Result<bool> {
+        let sems = [self.sh.tl[queue as usize].semaphore];
+        let vals = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        let t0 = std::time::Instant::now();
+        // SAFETY: our semaphore; the arrays outlive the call.
+        let r = match unsafe { self.sh.dev.device.wait_semaphores(&info, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(r) => Err(Error::vk("vkWaitSemaphores (queue)", r)),
+        };
+        SUBMIT_SUB_NS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
     }
 
     /// Blocks until every queue reaches `e` (`Ok(false)` on timeout).

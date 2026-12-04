@@ -176,6 +176,22 @@ use super::{
 use crate::page::PageTable;
 use crate::{PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
 
+/// Wave 14: on a non-backed CPU watch (descriptor heap) fault, open all armed
+/// units of the covering 64 KiB physical page in one `VirtualProtect(64 KiB)`
+/// instead of faulting 16 separate times on 4 KiB units (`VICTORY_VK_WATCH_WHOLE_PAGE`,
+/// default on in production; false in unit tests).
+#[cfg(not(test))]
+fn watch_whole_page() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_WATCH_WHOLE_PAGE").map_or(true, |s| s != "0")
+    })
+}
+#[cfg(test)]
+fn watch_whole_page() -> bool {
+    false
+}
+
 /// A unit dirty in this many consecutive takes stays open (hot).
 pub const WATCH_HOT_STREAK: u8 = 2;
 /// An open unit unchanged for this many takes is re-guarded.
@@ -480,6 +496,7 @@ impl WatchSet {
         // Which units open: the faulting one, and each covering texture
         // guard's units on the page that are still armed, but not the units
         // of a CPU watch (it hears its own stores).
+        let whole_cpu = !card && watch_whole_page();
         let (mut open, mut cpu) = (at, 0u16);
         for l in links {
             let Some(w) = self.watches.get(&l.watch) else {
@@ -490,11 +507,16 @@ impl WatchSet {
             };
             if w.tex.is_none() {
                 cpu |= s.mask();
+                if whole_cpu && s.mask() & at != 0 {
+                    open |= s.mask();
+                }
             } else if !card && s.mask() & at != 0 {
                 open |= s.mask();
             }
         }
-        open &= !(cpu & !at);
+        if !whole_cpu {
+            open &= !(cpu & !at);
+        }
         open &= armed | at;
         // Whether a texture guard covers the faulting unit, and whether the
         // faulting byte is inside one's exact range (a fault is counted once,
@@ -509,13 +531,27 @@ impl WatchSet {
             };
             let covers = s.mask() & at != 0;
             let Some(tex) = w.tex else {
-                // A CPU watch: its unit opens and is dirty.
-                if covers {
-                    let va = l.va + u64::from(offset / UNIT) * U64;
-                    let i = ((va - w.start) / U64) as usize;
-                    w.units[i].flags |= OPEN;
-                    w.mark_dirty(i);
-                    self.c.faults += 1;
+                // A CPU watch: its opened unit(s) open and are dirty.
+                let hit = if whole_cpu {
+                    s.mask() & open
+                } else if covers {
+                    at
+                } else {
+                    0
+                };
+                if hit != 0 {
+                    let mut m = hit;
+                    while m != 0 {
+                        let u = m.trailing_zeros();
+                        m &= m - 1;
+                        let va = l.va + u64::from(u) * U64;
+                        let i = ((va - w.start) / U64) as usize;
+                        w.units[i].flags |= OPEN;
+                        w.mark_dirty(i);
+                    }
+                    if covers {
+                        self.c.faults += 1;
+                    }
                 }
                 continue;
             };

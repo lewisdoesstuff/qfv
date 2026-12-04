@@ -327,6 +327,49 @@ enum Spot {
     InPlace,
 }
 
+/// Wave 14: `[write_ns, fetch_ns, write_cnt, fetch_cnt]` in `on_touch`.
+static ON_TOUCH_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Wave 18B: pages proactively streamed back by `prefetch_ready`.
+static PREFETCH_PAGES: AtomicU64 = AtomicU64::new(0);
+
+struct OnTouchTimer {
+    start: std::time::Instant,
+    is_fetch: bool,
+}
+
+impl Drop for OnTouchTimer {
+    fn drop(&mut self) {
+        let dt = self.start.elapsed().as_nanos() as u64;
+        if self.is_fetch {
+            ON_TOUCH_SPLIT[1].fetch_add(dt, Ordering::Relaxed);
+            ON_TOUCH_SPLIT[3].fetch_add(1, Ordering::Relaxed);
+        } else {
+            ON_TOUCH_SPLIT[0].fetch_add(dt, Ordering::Relaxed);
+            ON_TOUCH_SPLIT[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Wave 15: max contiguous same-or-older-epoch `CardOwned` pages fetched in
+/// one `copy_back` round-trip (`VICTORY_VK_FETCH_BATCH`, default 16 = 1 MiB
+/// in production; 1 in tests).
+#[cfg(not(test))]
+fn fetch_batch_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_FETCH_BATCH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n: &usize| n >= 1)
+            .unwrap_or(1)
+    })
+}
+#[cfg(test)]
+fn fetch_batch_max() -> usize {
+    1
+}
+
 pub struct Engine {
     pub pages: PageTable,
     pub log: WriteLog,
@@ -364,6 +407,10 @@ pub struct Engine {
     claim_remapped: AtomicU64,
     /// `claim_written` pages skipped for having no backing.
     claim_unbacked: AtomicU64,
+    /// Wave 18B: pages that triggered a `NoAccess` copy-back (`fetch`), with
+    /// hit counts. Pages hit >= 2 times are proactively streamed back by the
+    /// watcher thread as soon as their GPU epoch completes.
+    hot_fetch: Mutex<crate::fxhash::FxHashMap<PhysPage, u32>>,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -410,6 +457,7 @@ impl Engine {
             pushed: Mutex::new(Vec::new()),
             claim_remapped: AtomicU64::new(0),
             claim_unbacked: AtomicU64::new(0),
+            hot_fetch: Mutex::new(Default::default()),
         }
     }
 
@@ -527,6 +575,8 @@ impl Engine {
         carry.backed.retain(|p| p.section != s);
         carry.hot.retain(|r| r.page.section != s);
         carry.free.extend_from_slice(&gone);
+        drop(carry);
+        locked(&self.hot_fetch).retain(|p, _| p.section != s);
         gone
     }
 
@@ -1247,10 +1297,20 @@ impl Engine {
     /// returns `Fetch` with the plan it ran (or `Wait`, after waiting for
     /// another thread's fetch). Either way the protections are already set
     /// when this returns: the handler only resumes the thread (or passes
+    /// Wave 14: `[write_ns, fetch_ns, write_cnt, fetch_cnt]` spent inside
+    /// `on_touch` since the last swap.
+    pub fn take_fault_split() -> [u64; 4] {
+        std::array::from_fn(|i| ON_TOUCH_SPLIT[i].swap(0, Ordering::Relaxed))
+    }
+
     /// the fault on for `NotOurs`).
     pub fn on_touch(&self, page: PhysPage, offset: u32, write: bool) -> Touch {
         let Some(protector) = self.protector.get() else {
             return Touch::NotOurs;
+        };
+        let mut _t = OnTouchTimer {
+            start: std::time::Instant::now(),
+            is_fetch: false,
         };
         let p = locked(&self.protect);
         // The marks a texture-source guard queues (WP-M20b): no allocation
@@ -1290,6 +1350,7 @@ impl Engine {
                 Touch::Watched(op)
             }
             Hit::NoAccess => {
+                _t.is_fetch = true;
                 // Never hold the protect lock across a copy-back or a wait:
                 // the submitting thread may need it meanwhile.
                 drop(p);
@@ -1299,41 +1360,136 @@ impl Engine {
     }
 
     /// The no-access path of `on_touch`: acquire, copy back (or wait for the
-    /// thread that does), then write-guard the page.
+    /// thread that does), then write-guard the page(s).
     fn fetch(&self, page: PhysPage, protector: Option<&dyn Protector>) -> Touch {
-        let whole = PhysRange {
-            page,
-            offset: 0,
-            len: PAGE as u32,
-        };
-        let plan = self.acquire(&[whole], false);
+        let pages = self.owners.adjacent_gpu_owned(page, fetch_batch_max());
+        let ranges: Vec<PhysRange> = pages
+            .iter()
+            .map(|&p| PhysRange {
+                page: p,
+                offset: 0,
+                len: PAGE as u32,
+            })
+            .collect();
+        let plan = self.acquire(&ranges, false);
+        // Always finish any pages WE transitioned to Fetching before waiting
+        // on pages another thread is fetching (prevents any wait/fetch race).
+        if !plan.fetch.is_empty() {
+            {
+                let mut hf = locked(&self.hot_fetch);
+                for &p in &plan.fetch {
+                    let e = hf.entry(p).or_insert(0);
+                    *e = e.saturating_add(1);
+                }
+            }
+            let ok = self.copy_back.get().is_some_and(|c| c.copy_back(&plan));
+            let _p = locked(&self.protect);
+            self.owners.finish_cpu_acquire(&plan.fetch);
+            let ready: Vec<PhysPage> = plan
+                .fetch
+                .iter()
+                .copied()
+                .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
+                .collect();
+            if let Some(protector) = protector {
+                protector.protect(&self.guards.finish_fetch(&ready));
+            }
+            if !ok {
+                return Touch::Failed;
+            }
+        }
         if !plan.wait.is_empty() {
             let landed = self.owners.wait_fetched(&plan.wait, FETCH_WAIT);
-            return if landed {
-                Touch::Wait(plan.wait)
-            } else {
-                Touch::Failed
-            };
+            if !landed {
+                return Touch::Failed;
+            }
+            if plan.fetch.is_empty() {
+                return Touch::Wait(plan.wait);
+            }
         }
-        let ok = plan.fetch.is_empty() || self.copy_back.get().is_some_and(|c| c.copy_back(&plan));
-        // Ownership and protection change together, or a claim in between
-        // could be undone by this write guard.
+        if plan.fetch.is_empty() {
+            let _p = locked(&self.protect);
+            let ready: Vec<PhysPage> = std::iter::once(page)
+                .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
+                .collect();
+            if let Some(protector) = protector {
+                protector.protect(&self.guards.finish_fetch(&ready));
+            }
+        }
+        Touch::Fetch(plan)
+    }
+
+    /// Wave 18B: count of pages proactively streamed back by `prefetch_ready`
+    /// since the last swap.
+    pub fn take_prefetched_pages() -> u64 {
+        PREFETCH_PAGES.swap(0, Ordering::Relaxed)
+    }
+
+    /// Wave 18B: returns hot frequently-fetched pages currently owned by the
+    /// GPU whose claim epoch has ALREADY completed (`done >= e`).
+    pub fn ready_hot_pages(&self, done: GpuEpoch) -> Vec<PhysPage> {
+        let candidates: Vec<PhysPage> = {
+            let hf = locked(&self.hot_fetch);
+            if hf.is_empty() {
+                return Vec::new();
+            }
+            hf.iter()
+                .filter(|&(_, &cnt)| cnt >= 2)
+                .map(|(&p, _)| p)
+                .collect()
+        };
+        let mut ready = Vec::new();
+        for p in candidates {
+            match self.owners.owner(p) {
+                crate::own::Owner::Gpu(e) | crate::own::Owner::Mixed(e)
+                    if done.0[0] >= e.0[0] && done.0[1] >= e.0[1] && done.0[2] >= e.0[2] =>
+                {
+                    ready.push(p);
+                }
+                _ => {}
+            }
+        }
+        ready
+    }
+
+    /// Wave 18B: proactively copies back `pages` (already finished on the GPU)
+    /// in one batched Transfer DMA and transitions them back to `CpuOwned`
+    /// (`WriteGuard`) before any title thread faults on them.
+    pub fn prefetch_ready(&self, pages: &[PhysPage]) -> usize {
+        if pages.is_empty() {
+            return 0;
+        }
+        let Some(protector) = self.protector.get() else {
+            return 0;
+        };
+        let ranges: Vec<PhysRange> = pages
+            .iter()
+            .map(|&p| PhysRange {
+                page: p,
+                offset: 0,
+                len: PAGE as u32,
+            })
+            .collect();
+        let plan = self.acquire(&ranges, false);
+        if plan.fetch.is_empty() {
+            return 0;
+        }
+        let n = plan.fetch.len();
+        let ok = self.copy_back.get().is_some_and(|c| c.copy_back(&plan));
         let _p = locked(&self.protect);
-        if !plan.fetch.is_empty() {
-            self.owners.finish_cpu_acquire(&plan.fetch);
-        }
-        // A page the table still owns is write-guarded; one claimed again
-        // meanwhile stays no-access (the claim set it after our acquire).
-        let ready: Vec<PhysPage> = std::iter::once(page)
+        self.owners.finish_cpu_acquire(&plan.fetch);
+        let ready: Vec<PhysPage> = plan
+            .fetch
+            .iter()
+            .copied()
             .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
             .collect();
-        if let Some(protector) = protector {
-            protector.protect(&self.guards.finish_fetch(&ready));
-        }
+        protector.protect(&self.guards.finish_fetch(&ready));
         if ok {
-            Touch::Fetch(plan)
+            PREFETCH_PAGES.fetch_add(n as u64, Ordering::Relaxed);
+            n
         } else {
-            Touch::Failed
+            0
         }
     }
 

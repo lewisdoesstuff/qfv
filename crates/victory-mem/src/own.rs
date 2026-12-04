@@ -232,6 +232,40 @@ impl OwnershipTable {
         self.lock().owner(page)
     }
 
+    /// Wave 15: returns `page` followed by up to `max_pages - 1` contiguous
+    /// pages in the same section that are also `Owner::Gpu(e)` with `e <= base`
+    /// (same or older GPU epoch, so batching never adds extra GPU wait).
+    /// Returns `[page]` if `page` is not `Owner::Gpu` or `max_pages <= 1`.
+    pub fn adjacent_gpu_owned(&self, page: PhysPage, max_pages: usize) -> Vec<PhysPage> {
+        if max_pages <= 1 {
+            return vec![page];
+        }
+        let st = self.lock();
+        let Owner::Gpu(base) = st.owner(page) else {
+            return vec![page];
+        };
+        let mut out = Vec::with_capacity(max_pages);
+        out.push(page);
+        for d in 1..max_pages as u32 {
+            let Some(next_idx) = page.page.checked_add(d) else {
+                break;
+            };
+            let p = PhysPage {
+                section: page.section,
+                page: next_idx,
+            };
+            match st.owner(p) {
+                Owner::Gpu(e)
+                    if e.0[0] <= base.0[0] && e.0[1] <= base.0[1] && e.0[2] <= base.0[2] =>
+                {
+                    out.push(p);
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
     /// The card writes these runs in the submission that ends at `epoch`
     /// (called at submit, after that submission's `plan_push`). Each touched
     /// page becomes `Gpu(epoch)` (a later claim replaces an earlier one; the

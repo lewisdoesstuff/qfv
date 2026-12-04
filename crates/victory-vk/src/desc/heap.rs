@@ -976,6 +976,23 @@ impl Heap {
             };
             return self.nulls[kind.index()];
         }
+        // Wave 19B: per-thread 256-entry direct-mapped cache (~10 KiB, L1-resident)
+        // for `(address, len, format_raw, writable)` -> descriptor bytes, avoiding
+        // repeated `vkGetDescriptorEXT` driver calls for hot typed buffer views.
+        let key = (address, len, (format.as_raw() as u64) << 1 | u64::from(writable));
+        let idx = ((address >> 4) ^ (len >> 4) ^ key.2.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize
+            & 255;
+        thread_local! {
+            static TEXEL_CACHE: std::cell::RefCell<Box<[((u64, u64, u64), [u8; 16])]>> =
+                std::cell::RefCell::new(vec![((0, 0, 0), [0u8; 16]); 256].into_boxed_slice());
+        }
+        let cached = TEXEL_CACHE.try_with(|c| {
+            let e = c.borrow()[idx];
+            (e.0 == key).then_some(e.1)
+        }).ok().flatten();
+        if let Some(hit) = cached {
+            return hit;
+        }
         let mut tmp = [0u8; 16];
         let info = vk::DescriptorAddressInfoEXT::default()
             .address(address)
@@ -998,6 +1015,9 @@ impl Heap {
             // SAFETY: as above.
             unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform_texel]) };
         }
+        let _ = TEXEL_CACHE.try_with(|c| {
+            c.borrow_mut()[idx] = (key, tmp);
+        });
         tmp
     }
 
@@ -1189,6 +1209,17 @@ impl Heap {
         slot: u32,
         bytes: &crate::desc::DescBytes,
     ) -> Result<Option<victory_mem::Range>> {
+        self.write_image_fast(slot, bytes, true)
+    }
+
+    /// Wave 19A: fast image descriptor write skipping `swap_title` on the 16 MiB
+    /// `titles` array when the caller already knows `!had_title`.
+    pub fn write_image_fast(
+        &self,
+        slot: u32,
+        bytes: &crate::desc::DescBytes,
+        had_title: bool,
+    ) -> Result<Option<victory_mem::Range>> {
         self.check(slot)?;
         let b = bytes.as_slice();
         if b.len() > SLOT_BYTES as usize {
@@ -1200,7 +1231,12 @@ impl Heap {
         tmp[..b.len()].copy_from_slice(b);
         self.store(slot, &tmp);
         self.store_image(slot, &tmp);
-        Ok(self.swap_title(slot, None))
+        let old = if had_title {
+            self.swap_title(slot, None)
+        } else {
+            None
+        };
+        Ok(old)
     }
 
     /// An acceleration structure (ray query) into `slot`.

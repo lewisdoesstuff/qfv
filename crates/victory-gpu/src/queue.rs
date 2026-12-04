@@ -1472,7 +1472,20 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn record_vk_ecl(entry_ns: u64, sync_ns: u64, submit_ns: u64) {
+    ecl_meter::add(entry_ns, sync_ns, submit_ns);
+}
+
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    #[cfg(all(windows, feature = "vk"))]
+    if !this.is_null()
+        && let Some(vk) = &queue(this).vk
+        && crate::vkq::async_submit_on()
+    {
+        crate::vkq::enqueue_execute(vk, count, lists);
+        return;
+    }
     #[cfg(all(windows, feature = "vk"))]
     let t_entry = std::time::Instant::now();
     // Under vk a title-thread entry point: retire the textures that died.
@@ -2135,11 +2148,13 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     // behind the queue's held work, and saved if the frame is captured (P8).
     #[cfg(all(windows, feature = "vk"))]
     if on_vk {
-        crate::vklist::flip::present(
-            queue(this).kind == 0,
-            frame,
-            first_resource(planes, plane_parameters),
-        );
+        let graphics = queue(this).kind == 0;
+        let res = first_resource(planes, plane_parameters);
+        if crate::vkq::async_submit_on() {
+            crate::vkq::enqueue_present(graphics, frame, res);
+        } else {
+            crate::vklist::flip::present(graphics, frame, res);
+        }
     }
     #[cfg(windows)]
     if !sent_behind

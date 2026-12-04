@@ -36,6 +36,68 @@ use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::{QueueKind, SubmitHandle, WeakSubmitHandle};
 
+/// Wave 16/18: 10 s laser breakdown inside `copy_back`:
+/// `[run_item_ns, wait_epoch_ns, writeback_ns, calls, pages, already_done]`.
+static CB_SPLIT: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Wave 17: top virtual addresses triggering `copy_back` (10 s window):
+/// `va -> (calls, blocks_copied, blocks_total)`. Only touched ~48 times/sec.
+static CB_TOP: Mutex<Option<victory_mem::fxhash::FxHashMap<u64, (u32, u32, u32)>>> =
+    Mutex::new(None);
+
+fn note_cb_page(va: u64, copied: u32, total: u32) {
+    let mut g = CB_TOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let m = g.get_or_insert_with(Default::default);
+    let e = m.entry(va).or_default();
+    e.0 += 1;
+    e.1 += copied;
+    e.2 += total;
+}
+
+fn maybe_log_cb_split() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Ok(mut g) = LAST.try_lock() {
+        let now = std::time::Instant::now();
+        if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+            *g = Some(now);
+            let r = CB_SPLIT[0].swap(0, Relaxed) as f64 / 1e6;
+            let w = CB_SPLIT[1].swap(0, Relaxed) as f64 / 1e6;
+            let b = CB_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
+            let c = CB_SPLIT[3].swap(0, Relaxed);
+            let p = CB_SPLIT[4].swap(0, Relaxed);
+            let ad = CB_SPLIT[5].swap(0, Relaxed);
+            let pf = victory_mem::Engine::take_prefetched_pages();
+            let top = {
+                let mut tm = CB_TOP.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut entries: Vec<(u64, (u32, u32, u32))> = tm
+                    .as_mut()
+                    .map(|m| m.drain().collect())
+                    .unwrap_or_default();
+                entries.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0));
+                entries
+                    .into_iter()
+                    .take(8)
+                    .map(|(va, (n, cp, tot))| format!("{va:#x}:{n}({cp}/{tot}b)"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            tracing::info!(
+                run_item_ms = %format_args!("{r:.0}"),
+                wait_epoch_ms = %format_args!("{w:.0}"),
+                writeback_ms = %format_args!("{b:.0}"),
+                calls = c,
+                pages = p,
+                already_done = ad,
+                prefetched = pf,
+                top_va = %top,
+                "vk copy_back split (10 s totals)"
+            );
+        }
+    }
+}
+
 /// Runs of the title's own bytes a copy-back left in place (`keep`), all time.
 pub static KEPT_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Block copy-back (`victory_mem::engine::block_hash_on`), all time: blocks
@@ -326,6 +388,26 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         // section is gone has nothing to push (its fetch page is skipped
         // below as well).
         let transfer = vk::PipelineStageFlags2::ALL_TRANSFER;
+        // Wave 15: run copy-backs on QueueKind::Transfer (`VICTORY_VK_CB_TRANSFER`,
+        // default on; =0 uses Graphics) so a faulting title thread waits ONLY on
+        // `plan.after` (the epoch that wrote the page) instead of queuing behind
+        // unrelated graphics draws submitted later!
+        let use_transfer = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_CB_TRANSFER").map_or(true, |v| v != "0")
+            })
+        };
+        let queue = if use_transfer {
+            QueueKind::Transfer
+        } else {
+            QueueKind::Graphics
+        };
+        let src_stage = if use_transfer {
+            transfer
+        } else {
+            vk::PipelineStageFlags2::ALL_COMMANDS
+        };
         let mut missing = false;
         let mut record = |dev: &ash::Device, cb: vk::CommandBuffer| {
             // The targets are chosen here, under the submitter's lock: no
@@ -377,10 +459,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             barrier(
                 dev,
                 cb,
-                (
-                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                    vk::AccessFlags2::MEMORY_WRITE,
-                ),
+                (src_stage, vk::AccessFlags2::MEMORY_WRITE),
                 (
                     transfer,
                     vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
@@ -404,14 +483,22 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
             );
         };
-        let epoch = match submit.run_item(QueueKind::Graphics, plan.after, &mut record) {
-            Ok(e) => e,
+        if submit.reached(plan.after) {
+            CB_SPLIT[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t_run = std::time::Instant::now();
+        let (ran_q, ran_val, epoch) = match submit.run_item_ex(queue, plan.after, &mut record) {
+            Ok(v) => v,
             Err(_) => {
                 // Never submitted: the pieces are free.
                 ring.cancel(&tickets);
                 return false;
             }
         };
+        CB_SPLIT[0].fetch_add(
+            t_run.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if missing {
             // A page had nothing bound to read from or write to when the item
             // was recorded (its section went, or its backing was reclaimed,
@@ -420,11 +507,22 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             return false;
         }
         // No lock is held across the wait: this is a faulting title thread.
-        if !matches!(submit.wait_epoch(epoch, WAIT_NS), Ok(true)) {
+        // Wave 18A: wait ONLY on the queue/value our copy-back item signalled
+        // (never on `st.sent[0]`/`st.sent[1]` of unrelated later graphics/compute work!).
+        let t_wait = std::time::Instant::now();
+        let waited = matches!(submit.wait_queue(ran_q, ran_val, WAIT_NS), Ok(true));
+        CB_SPLIT[1].fetch_add(
+            t_wait.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if !waited {
             // Submitted: the card may still use the pieces.
             ring.commit(&tickets, epoch);
             return false;
         }
+        let t_wb = std::time::Instant::now();
+        CB_SPLIT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CB_SPLIT[4].fetch_add(plan.fetch.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
         // The card's bytes into the pages, through xmem's own section views.
         // The title's unpushed inexact writes stay (`CopyBackPlan::keep`,
@@ -507,6 +605,8 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                             }
                             BLOCKS_COPIED.fetch_add(copied, std::sync::atomic::Ordering::Relaxed);
                             BLOCKS_LEFT.fetch_add(h.len() as u64 - copied, std::sync::atomic::Ordering::Relaxed);
+                            let va = engine.pages.aliases(*page).first().copied().unwrap_or(0);
+                            note_cb_page(va, copied as u32, h.len() as u32);
                         }
                         _ => {
                             WHOLE_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -536,6 +636,11 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             }
         });
         ring.commit(&tickets, epoch);
+        CB_SPLIT[2].fetch_add(
+            t_wb.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        maybe_log_cb_split();
         true
     }
 }

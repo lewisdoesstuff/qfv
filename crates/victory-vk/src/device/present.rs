@@ -516,12 +516,27 @@ fn pick_format(formats: &[vk::SurfaceFormatKHR]) -> Result<vk::SurfaceFormatKHR>
         .ok_or(Error::Unsupported("no B8G8R8A8 swapchain format"))
 }
 
-/// FIFO with vsync; else MAILBOX or IMMEDIATE when the surface has them.
+/// FIFO with vsync; else IMMEDIATE (matching D3D12 `Present(0, 0)`) or MAILBOX
+/// when the surface has them. `VICTORY_VK_PRESENT_MODE=immediate|mailbox|fifo`
+/// overrides the choice when `!vsync`.
 fn pick_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> vk::PresentModeKHR {
     if vsync {
         return vk::PresentModeKHR::FIFO;
     }
-    [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
+    if let Ok(pref) = std::env::var("VICTORY_VK_PRESENT_MODE") {
+        let want = match pref.trim().to_ascii_lowercase().as_str() {
+            "mailbox" => Some(vk::PresentModeKHR::MAILBOX),
+            "fifo" => Some(vk::PresentModeKHR::FIFO),
+            "immediate" => Some(vk::PresentModeKHR::IMMEDIATE),
+            _ => None,
+        };
+        if let Some(m) = want
+            && modes.contains(&m)
+        {
+            return m;
+        }
+    }
+    [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
         .into_iter()
         .find(|m| modes.contains(m))
         .unwrap_or(vk::PresentModeKHR::FIFO)
