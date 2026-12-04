@@ -724,6 +724,74 @@ impl Arenas {
         }
     }
 
+    /// Wave 37 (`VICTORY_VK_RING_HOME`): `[at, at + len)` was carved out of a
+    /// placeholder by `xmem::ring` and backed with plain host-cached RAM at `at`.
+    /// Preserve any prefix/suffix of the parent placeholder as `Placeholder`,
+    /// and register `[at, at + len)` as a committed `Class::InPlace` host-import
+    /// arena so the entire 174 MB `0x8404` ring bypasses Class B write guards,
+    /// `hash_unit`, staging copies, and copy-back.
+    pub(crate) fn on_ring_placed(&self, at: usize, len: usize) {
+        let (at, len) = (at as u64, len as u64);
+        if len == 0 {
+            return;
+        }
+        let end = at + len;
+        let mut st = self.lock();
+        // Capture any prefix/suffix of overlapping placeholder reservations
+        // before removing them.
+        let mut leftovers: Vec<(u64, u64, u32, u32)> = Vec::new();
+        for (&s, rec) in st.reservations.range(..end) {
+            let rec_end = rec.end();
+            if rec_end <= at {
+                continue;
+            }
+            if is_placeholder(rec.r.kind) {
+                if s < at {
+                    leftovers.push((s, at - s, rec.r.protect, rec.r.kind));
+                }
+                if rec_end > end {
+                    leftovers.push((end, rec_end - end, rec.r.protect, rec.r.kind));
+                }
+            }
+        }
+        st.remove_overlapping(at, end);
+        for (l_at, l_len, l_prot, l_kind) in leftovers {
+            st.reservations.insert(
+                l_at,
+                Rec {
+                    r: Reservation {
+                        at: l_at,
+                        len: l_len,
+                        protect: l_prot,
+                        kind: l_kind,
+                        committed: Vec::new(),
+                    },
+                    bind: Bind::None,
+                },
+            );
+            st.home(l_at);
+        }
+        st.reservations.insert(
+            at,
+            Rec {
+                r: Reservation {
+                    at,
+                    len,
+                    protect: 0x04, // PAGE_READWRITE
+                    kind: MEM_COMMIT,
+                    committed: vec![Range::new(at, len)],
+                },
+                bind: Bind::None,
+            },
+        );
+        st.home(at);
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            mb = len >> 20,
+            "vk arenas: 0x8404 ring homed as Class A InPlace (VICTORY_VK_RING_HOME=1)"
+        );
+    }
+
     /// A reservation `[at, at + len)` with the title's `protect` and `kind`.
     /// Recorded always (replacing what was recorded at its addresses). With
     /// a card: overlapping homes are removed first (reuse is free; a class C

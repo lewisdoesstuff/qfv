@@ -2812,6 +2812,12 @@ impl Args<'_> {
     /// of those slots hold a record in the title's own heap now (read through
     /// the memory engine, never a fault). Nothing is mirrored or skipped here.
     fn note_unwritten_tables(&self, host: &HostShader) {
+        // Wave 39: diagnostic-only (allocated a Vec + `kind_at` per stage per
+        // draw, 73M+ hits). Off by default; set `VICTORY_VK_LATE_TABLES=1` to enable.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_VK_LATE_TABLES").as_deref() == Ok("1")) {
+            return;
+        }
         let mut seen: Vec<u8> = Vec::new();
         for u in host.user_data.iter().filter(|u| u.root == RootType::Table) {
             if seen.contains(&u.slot) {

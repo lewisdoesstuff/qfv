@@ -182,9 +182,19 @@ pub(super) fn carve_with(
         return; // a split inside an arena made already: bookkeeping only
     }
     let mut physical = Changing::new();
-    let end = reservation_end(base)
-        .filter(|&e| e >= base + size && e - base <= MOST && (e - base) % PAGE == 0)
-        .unwrap_or(base + size);
+    // Wave 40: under Vulkan, home only the 27 MiB `0x8404` split (the dynamic
+    // descriptor heap) in `MEM_WRITE_WATCH` PC RAM and leave the 147 MiB of
+    // GPU-read/write buffers behind it in GDDR7 VRAM (unless
+    // `VICTORY_VK_RING_HOME_FULL=1`).
+    let split_only = std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
+        && std::env::var("VICTORY_VK_RING_HOME_FULL").as_deref() != Ok("1");
+    let end = if split_only {
+        base + size
+    } else {
+        reservation_end(base)
+            .filter(|&e| e >= base + size && e - base <= MOST && (e - base) % PAGE == 0)
+            .unwrap_or(base + size)
+    };
     // An old reservation's end (one the title freed, its range reused) finds
     // other memory there: then the ring alone (inplace's review).
     if carve_once(&mut physical, base, size, end, protect, &mut place) == Outcome::NotPieces

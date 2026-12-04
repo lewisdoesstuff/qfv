@@ -579,7 +579,7 @@ fn sync_heaps_vk_with(threads: usize) {
             Some(written) => written.take(start as usize, end as usize),
             None => {
                 cpu_writes.clear();
-                if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
+                let mut out: Vec<(usize, usize)> = if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
                     Vec::new()
                 } else {
                     cpu_writes
@@ -589,7 +589,62 @@ fn sync_heaps_vk_with(threads: usize) {
                             (from < to).then_some((from as usize, to as usize))
                         })
                         .collect()
+                };
+                // Wave 39: if a shader-visible heap straddles into the Vulkan
+                // Class A `MEM_WRITE_WATCH` ring (`VICTORY_VK_RING_HOME=1`),
+                // query hardware PTE dirty pages on the ring overlap via
+                // `GetWriteWatch` so dynamic descriptor writes in the ring are
+                // mirrored with zero SEH faults!
+                if let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() {
+                    let o_from = (start as usize).max(r_start);
+                    let o_to = (end as usize).min(r_end);
+                    if o_from < o_to {
+                        use windows_sys::Win32::System::Memory::GetWriteWatch;
+                        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+                        static LOGGED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::info!(
+                                heap_start = format_args!("{start:#x}"),
+                                heap_end = format_args!("{end:#x}"),
+                                ring_start = format_args!("{r_start:#x}"),
+                                ring_end = format_args!("{r_end:#x}"),
+                                overlap_kb = (o_to - o_from) >> 10,
+                                "vk sync_heaps_vk: watching descriptor heap ring overlap via GetWriteWatch"
+                            );
+                        }
+                        const OS_PAGE: usize = 4096;
+                        let max_pages = (o_to - o_from).div_ceil(OS_PAGE).max(1);
+                        let mut addrs: Vec<*mut core::ffi::c_void> =
+                            vec![core::ptr::null_mut(); max_pages];
+                        let mut count = max_pages;
+                        let mut gran = 0u32;
+                        // SAFETY: `[o_from, o_to)` lies inside the `MEM_WRITE_WATCH`
+                        // allocation `[r_start, r_end)` made by `vram_home::ring_place`.
+                        let rc = unsafe {
+                            GetWriteWatch(
+                                WRITE_WATCH_FLAG_RESET,
+                                o_from as *const core::ffi::c_void,
+                                o_to - o_from,
+                                addrs.as_mut_ptr(),
+                                &mut count,
+                                &mut gran,
+                            )
+                        };
+                        if rc == 0 {
+                            let step_p = (gran as usize).max(OS_PAGE);
+                            for &p in &addrs[..count] {
+                                let pa = p as usize;
+                                let pf = pa.max(o_from);
+                                let pt = pa.saturating_add(step_p).min(o_to);
+                                if pf < pt {
+                                    out.push((pf, pt));
+                                }
+                            }
+                        }
+                    }
                 }
+                out
             }
         };
         // B1 (Neon 12-03): the ranges a sync could not read come back.

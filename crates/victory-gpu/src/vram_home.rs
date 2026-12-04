@@ -638,6 +638,50 @@ pub fn ring_place(at: usize, size: usize) -> bool {
     if !ring_on() || size == 0 || at % (64 << 10) != 0 || size % (64 << 10) != 0 {
         return false;
     }
+    #[cfg(feature = "vk")]
+    if crate::backend::selected() == crate::backend::Backend::Vk {
+        static VK_RING_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*VK_RING_ON
+            .get_or_init(|| std::env::var("VICTORY_VK_RING_HOME").as_deref() != Ok("0"))
+        {
+            return false;
+        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: `xmem::ring` just released the placeholder at `[at, at + size)`.
+        // `MEM_WRITE_WATCH` lets `descriptor.rs` watch the shader-visible
+        // descriptor heap inside the ring via hardware PTE dirty bits
+        // (`GetWriteWatch`) with zero SEH faults!
+        let ptr = unsafe {
+            VirtualAlloc(
+                at as *mut core::ffi::c_void,
+                size,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        if ptr as usize != at {
+            if !ptr.is_null() {
+                // SAFETY: just allocated above.
+                unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+            }
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                size,
+                got = format_args!("{:#x}", ptr as usize),
+                "vk ring home: VirtualAlloc did not land at ring address; as before"
+            );
+            return false;
+        }
+        VK_RING[0].store(at, Relaxed);
+        VK_RING[1].store(size, Relaxed);
+        RLO.fetch_min(at, Relaxed);
+        RHI.fetch_max(at + size, Relaxed);
+        crate::vk_arenas::global().on_ring_placed(at, size);
+        return true;
+    }
     let Some(device) = crate::host::host().map(|h| h.device.clone()) else {
         tracing::warn!("ring home: no device yet at the ring's split; as before");
         return false;
@@ -651,6 +695,19 @@ pub fn ring_place(at: usize, size: usize) -> bool {
         );
     }
     place_at(&device, at, size, Kind::Ring, std::time::Instant::now())
+}
+
+/// Wave 37: Vulkan Class A ring bounds `[at, len]` (zero when not placed).
+static VK_RING: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Wave 39: `(start, end)` of the Vulkan Class A `MEM_WRITE_WATCH` ring, if placed.
+pub(crate) fn vk_ring_bounds() -> Option<(usize, usize)> {
+    let len = VK_RING[1].load(Relaxed);
+    if len == 0 {
+        return None;
+    }
+    let at = VK_RING[0].load(Relaxed);
+    Some((at, at.saturating_add(len)))
 }
 
 /// Tests of the runtime's side (`victory-hle`'s xmem): plain memory
@@ -684,6 +741,13 @@ pub fn ring_inside(at: usize, len: usize) -> bool {
     if p != 0 {
         let from = PRETEND[0].load(Relaxed);
         if at < from + p && from < at.saturating_add(len) {
+            return true;
+        }
+    }
+    let vlen = VK_RING[1].load(Relaxed);
+    if vlen != 0 {
+        let from = VK_RING[0].load(Relaxed);
+        if at < from + vlen && from < at.saturating_add(len) {
             return true;
         }
     }
