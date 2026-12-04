@@ -696,7 +696,7 @@ struct SyncPage {
 
 /// Fewest pages a sync splits over threads.
 #[cfg(all(windows, feature = "vk"))]
-const SYNC_SPLIT_MIN: usize = 32;
+const SYNC_SPLIT_MIN: usize = 12;
 
 /// `VICTORY_VK_SYNC_THREADS` (default 4; 1: on the submit thread only).
 #[cfg(all(windows, feature = "vk"))]
@@ -737,9 +737,15 @@ fn sync_pages(pages: &[SyncPage]) {
             heap_buf.resize(len, 0);
             &mut heap_buf[..]
         };
-        let t0 = std::time::Instant::now();
+        let timed = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_SPLIT").as_deref() == Ok("1"))
+        };
+        let t0 = timed.then(std::time::Instant::now);
         let ok = read_heap_bytes(from, page_bytes);
-        read_ns += t0.elapsed().as_nanos() as u64;
+        if let Some(t) = t0 {
+            read_ns += t.elapsed().as_nanos() as u64;
+        }
         if !ok {
             // B1: the watch's dirty bits were taken already; dropping
             // the range here lost its records for good (a no-access,
@@ -755,19 +761,30 @@ fn sync_pages(pages: &[SyncPage]) {
                 continue;
             };
             if let Some(record) = page_bytes.get(off..off + step as usize) {
-                let ts = std::time::Instant::now();
-                let changed = crate::vkdesc::sync_record_with_snap(
+                if timed {
+                    let ts = std::time::Instant::now();
+                    let changed = crate::vkdesc::sync_record_with_snap(
+                        heap,
+                        index as u32,
+                        record,
+                        snap.as_mut(),
+                    );
+                    let dt = ts.elapsed().as_nanos() as u64;
+                    if changed {
+                        chg_ns += dt;
+                        chg_n += 1;
+                    } else {
+                        unch_ns += dt;
+                        unch_n += 1;
+                    }
+                } else if crate::vkdesc::sync_record_with_snap(
                     heap,
                     index as u32,
                     record,
                     snap.as_mut(),
-                );
-                let dt = ts.elapsed().as_nanos() as u64;
-                if changed {
-                    chg_ns += dt;
+                ) {
                     chg_n += 1;
                 } else {
-                    unch_ns += dt;
                     unch_n += 1;
                 }
             }

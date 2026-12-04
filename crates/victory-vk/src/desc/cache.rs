@@ -107,11 +107,11 @@ struct Entry {
     stamp: AtomicU32,
 }
 
-/// Reverse index: image → {slot: kind}, and slot → image.
+/// Reverse index: image → {slot: kind}, and slot → (image, kind).
 #[derive(Default)]
 struct Index {
     by_image: victory_mem::fxhash::FxHashMap<vk::Image, victory_mem::fxhash::FxHashMap<u32, NullKind>>,
-    by_slot: victory_mem::fxhash::FxHashMap<u32, vk::Image>,
+    by_slot: victory_mem::fxhash::FxHashMap<u32, (vk::Image, NullKind)>,
 }
 
 impl Index {
@@ -128,7 +128,7 @@ impl Index {
 
     /// Removes `slot` from whichever image names it.
     fn clear_slot(&mut self, slot: u32) {
-        if let Some(image) = self.by_slot.remove(&slot) {
+        if let Some((image, _)) = self.by_slot.remove(&slot) {
             if let Some(m) = self.by_image.get_mut(&image) {
                 m.remove(&slot);
                 if m.is_empty() {
@@ -237,16 +237,20 @@ impl ViewCache {
         let mut ix = self.index[(slot as usize) & (INDEX_SHARDS - 1)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = ix.by_slot.insert(slot, image) {
-            if old != image {
-                if let Some(m) = ix.by_image.get_mut(&old) {
+        if let Some(&(old_img, old_kind)) = ix.by_slot.get(&slot) {
+            if old_img == image && old_kind == kind {
+                return;
+            }
+            if old_img != image {
+                if let Some(m) = ix.by_image.get_mut(&old_img) {
                     m.remove(&slot);
                     if m.is_empty() {
-                        ix.by_image.remove(&old);
+                        ix.by_image.remove(&old_img);
                     }
                 }
             }
         }
+        ix.by_slot.insert(slot, (image, kind));
         ix.by_image.entry(image).or_default().insert(slot, kind);
     }
 

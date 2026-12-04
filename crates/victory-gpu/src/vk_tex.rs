@@ -1183,6 +1183,8 @@ pub(crate) struct VkTexture {
     /// what puts it on the dead queue. The lock is a leaf: held for a clone
     /// or a swap, nothing else.
     cur: RwLock<Arc<TexImage>>,
+    /// Wave 23: raw handle of `cur.image`, readable lock-free by `texture_view_fast`.
+    cur_image: AtomicU64,
     /// `cur`'s `first_level`, readable without the lock (`note_use`'s test
     /// "not fully resident").
     first: AtomicU32,
@@ -1273,6 +1275,12 @@ impl VkTexture {
         self.cur.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Wave 23: current `vk::Image` handle readable lock-free.
+    #[inline]
+    pub(crate) fn current_image(&self) -> vk::Image {
+        vk::Handle::from_raw(self.cur_image.load(Relaxed))
+    }
+
     /// The finest level the current image holds (0: every level).
     pub(crate) fn first_level(&self) -> u32 {
         self.first.load(Relaxed)
@@ -1284,11 +1292,13 @@ impl VkTexture {
     /// last list snapshot of it drops too.
     fn swap_image(&self, new: tex::Texture) -> Arc<TexImage> {
         let first = new.first_level;
+        let raw_img = vk::Handle::as_raw(new.image);
         let new = TexImage::new(new, self.dead.clone());
         let old = std::mem::replace(
             &mut *self.cur.write().unwrap_or_else(|e| e.into_inner()),
             new,
         );
+        self.cur_image.store(raw_img, Relaxed);
         self.first.store(first, Relaxed);
         old
     }
@@ -2086,6 +2096,7 @@ impl Textures {
             id,
             key,
             first: AtomicU32::new(made.first_level),
+            cur_image: AtomicU64::new(vk::Handle::as_raw(made.image)),
             queued: AtomicBool::new(false),
             cur: RwLock::new(TexImage::new(made, self.dead.clone())),
             last: OnceLock::new(),

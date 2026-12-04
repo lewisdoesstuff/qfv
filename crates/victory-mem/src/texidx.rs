@@ -20,23 +20,25 @@
 //! Watch and forget run on texture create and destroy (title threads);
 //! lookups run on the submitting thread's drain. Internal lock, `&self`.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
+use crate::fxhash::FxHashMap;
 use crate::{Range, TextureId};
 
-/// `addr >> REGION_SHIFT` is the bucket key: 2 MiB regions (`crate::REGION`).
-const REGION_SHIFT: u32 = 21;
+/// Wave 27: `addr >> REGION_SHIFT` is the bucket key: 64 KiB pages (32×
+/// finer than 2 MiB) + inline `(TextureId, Range)` per bucket + FxHashMap.
+const REGION_SHIFT: u32 = 16;
 
 #[derive(Default)]
 struct Inner {
-    extents: HashMap<TextureId, Range>,
-    /// 2 MiB region → textures whose extent touches it.
-    buckets: HashMap<u64, Vec<TextureId>>,
+    extents: FxHashMap<TextureId, Range>,
+    /// 64 KiB region → `(texture, extent)` pairs whose extent touches it.
+    buckets: FxHashMap<u64, Vec<(TextureId, Range)>>,
 }
 
 impl Inner {
     /// The regions an extent touches. Callers skip empty extents.
+    #[inline]
     fn regions(extent: Range) -> std::ops::RangeInclusive<u64> {
         (extent.start >> REGION_SHIFT)..=((extent.end - 1) >> REGION_SHIFT)
     }
@@ -46,7 +48,7 @@ impl Inner {
             return;
         }
         for r in Self::regions(extent) {
-            self.buckets.entry(r).or_default().push(t);
+            self.buckets.entry(r).or_default().push((t, extent));
         }
     }
 
@@ -55,9 +57,9 @@ impl Inner {
             return;
         }
         for r in Self::regions(extent) {
-            if let Some(ids) = self.buckets.get_mut(&r) {
-                ids.retain(|&id| id != t);
-                if ids.is_empty() {
+            if let Some(entries) = self.buckets.get_mut(&r) {
+                entries.retain(|&(id, _)| id != t);
+                if entries.is_empty() {
                     self.buckets.remove(&r);
                 }
             }
@@ -109,20 +111,32 @@ impl TextureIndex {
             return Vec::new();
         }
         let g = self.lock();
-        let mut ids: Vec<TextureId> = Vec::new();
-        for r in Inner::regions(range) {
+        let r0 = range.start >> REGION_SHIFT;
+        let r1 = (range.end - 1) >> REGION_SHIFT;
+        if r0 == r1 {
+            let Some(v) = g.buckets.get(&r0) else {
+                return Vec::new();
+            };
+            let mut out: Vec<(TextureId, Range)> = v
+                .iter()
+                .filter_map(|&(id, ext)| ext.intersect(&range).map(|part| (id, part)))
+                .collect();
+            out.sort_unstable_by_key(|(id, _)| *id);
+            return out;
+        }
+        let mut seen: Vec<(TextureId, Range)> = Vec::new();
+        for r in r0..=r1 {
             if let Some(v) = g.buckets.get(&r) {
-                ids.extend_from_slice(v);
+                for &(id, ext) in v {
+                    if let Some(part) = ext.intersect(&range) {
+                        seen.push((id, part));
+                    }
+                }
             }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        ids.into_iter()
-            .filter_map(|id| {
-                let ext = g.extents.get(&id)?;
-                ext.intersect(&range).map(|part| (id, part))
-            })
-            .collect()
+        seen.sort_unstable_by_key(|(id, _)| *id);
+        seen.dedup_by_key(|(id, _)| *id);
+        seen
     }
 
     /// Batched [`over`](TextureIndex::over) over `ranges` under **one** lock
@@ -136,29 +150,39 @@ impl TextureIndex {
             return Vec::new();
         }
         let mut out: Vec<(TextureId, Range)> = Vec::new();
-        let mut ids: Vec<TextureId> = Vec::new();
+        let mut multi: Vec<(TextureId, Range)> = Vec::new();
         for &range in ranges {
             if range.is_empty() {
                 continue;
             }
-            ids.clear();
-            for r in Inner::regions(range) {
-                if let Some(v) = g.buckets.get(&r) {
-                    ids.extend_from_slice(v);
+            let r0 = range.start >> REGION_SHIFT;
+            let r1 = (range.end - 1) >> REGION_SHIFT;
+            if r0 == r1 {
+                if let Some(v) = g.buckets.get(&r0) {
+                    for &(id, ext) in v {
+                        if let Some(part) = ext.intersect(&range) {
+                            out.push((id, part));
+                        }
+                    }
                 }
-            }
-            if ids.is_empty() {
                 continue;
             }
-            ids.sort_unstable();
-            ids.dedup();
-            for &id in &ids {
-                if let Some(ext) = g.extents.get(&id)
-                    && let Some(part) = ext.intersect(&range)
-                {
-                    out.push((id, part));
+            multi.clear();
+            for r in r0..=r1 {
+                if let Some(v) = g.buckets.get(&r) {
+                    for &(id, ext) in v {
+                        if let Some(part) = ext.intersect(&range) {
+                            multi.push((id, part));
+                        }
+                    }
                 }
             }
+            if multi.is_empty() {
+                continue;
+            }
+            multi.sort_unstable_by_key(|(id, _)| *id);
+            multi.dedup_by_key(|(id, _)| *id);
+            out.extend_from_slice(&multi);
         }
         out
     }

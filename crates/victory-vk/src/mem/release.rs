@@ -864,7 +864,7 @@ impl MemRelease {
                     *slot = Some(victory_mem::guard::GuardTable::hash_run(run, bytes));
                 }
             };
-            if threads > 1 && n >= 256 {
+            if threads > 1 && n >= 32 {
                 let pre_ptr = prehashed.as_mut_ptr() as usize;
                 run_parallel(threads, |tid, nthreads| {
                     let step = n.div_ceil(nthreads);

@@ -507,21 +507,46 @@ pub(crate) struct State {
     open: Option<(usize, u32)>,
 }
 
+#[inline]
+fn direct_indirect_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DRAWS").as_deref() != Ok("0"))
+}
+
 /// One indirect call, resolved (a draw or dispatch the recorder makes once the
 /// draw state is bound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Call {
     kind: Indirect,
     args: vk::DeviceAddress,
+    args_buf: (vk::Buffer, u64),
     stride: u32,
     max: u32,
     count_at: Option<vk::DeviceAddress>,
+    count_buf: Option<(vk::Buffer, u64)>,
 }
 
 impl Call {
     /// The recorder's call.
     pub(super) fn record(self, rec: &mut Recorder) {
-        rec.indirect(self.kind, self.args, self.stride, self.max, self.count_at);
+        if direct_indirect_draws()
+            && matches!(
+                self.kind,
+                Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh
+            )
+            && self.args_buf.1 % 4 == 0
+            && self.count_buf.is_none_or(|(_, o)| o % 4 == 0)
+        {
+            rec.indirect_direct(
+                self.kind,
+                self.args_buf,
+                self.stride,
+                self.max,
+                self.count_buf,
+            );
+        } else {
+            rec.indirect(self.kind, self.args, self.stride, self.max, self.count_at);
+        }
     }
 }
 
@@ -745,6 +770,7 @@ impl Side {
                 return;
             };
             let mut count_at = None;
+            let mut count_buf = None;
             let mut counted = None;
             if !count_buffer.is_null() {
                 let ok = crate::resource::buffer_bytes(count_buffer).filter(|&(_, size)| {
@@ -765,6 +791,7 @@ impl Side {
                     return;
                 };
                 count_at = Some(c.address);
+                count_buf = Some((c.buffer, c.offset));
                 counted = Some(Range::new(at, 4));
             }
             // The ranges the clamp reads are named: the engine homes them.
@@ -775,9 +802,11 @@ impl Side {
             Call {
                 kind,
                 args: r.address,
+                args_buf: (r.buffer, r.offset),
                 stride,
                 max,
                 count_at,
+                count_buf,
             }
         };
         count(C::Indirects, 1);

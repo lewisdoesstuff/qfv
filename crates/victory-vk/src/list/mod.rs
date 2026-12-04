@@ -422,17 +422,16 @@ impl CmdArena {
             .ok_or_else(|| Error::Other("set-2 ring missing".into()))
     }
 
-    /// A new set-2 record of `size` bytes at `align` (a ring index and the
-    /// offset in it), moving on to the next ring (made if there is none) when
-    /// the current one is full. Its bytes are a copy of the record `from`
-    /// (ring, offset), or zeros. Nothing reads it before the recorder binds it.
-    fn rv_record(
+    /// Wave 26: allocate a new set-2 record of `shadow.len()` bytes at `align`
+    /// and write-only stream `shadow` (L1-cached CPU RAM) into the WC ring,
+    /// avoiding any read from write-combined GPU memory.
+    fn rv_record_from_shadow(
         &mut self,
         dev: &crate::device::Device,
-        size: u64,
         align: u64,
-        from: Option<(usize, u64)>,
+        shadow: &[u8],
     ) -> Result<(usize, u64)> {
+        let size = shadow.len() as u64;
         let align = align.max(1);
         let (ring, at) = loop {
             let Some(r) = self.rv_rings.get_mut(self.rv_at) else {
@@ -446,33 +445,16 @@ impl CmdArena {
             }
             self.rv_at += 1;
         };
-        let (len, at_us) = (size as usize, at as usize);
         let dst = self.rv_rings[ring].buf.mapped;
         if dst.is_null() {
             return Err(Error::Other("set-2 ring is not mapped".into()));
         }
-        match from.and_then(|(r, o)| Some((self.rv_rings.get(r)?.buf.mapped, o as usize))) {
-            // SAFETY: both records are `len` bytes inside mapped rings of this
-            // arena (their offsets were handed out by this function, the
-            // sources hold at least `len` bytes), and they never overlap: a
-            // record is allocated once and only the newest is written.
-            Some((src, o)) if !src.is_null() => unsafe {
-                std::ptr::copy_nonoverlapping(src.add(o), dst.add(at_us), len)
-            },
-            // SAFETY: `len` bytes inside the mapped ring, ours alone.
-            _ => unsafe { std::ptr::write_bytes(dst.add(at_us), 0, len) },
+        // SAFETY: `shadow.len()` bytes inside the mapped ring (checked above),
+        // allocated once and ours alone; write-only streaming copy from cached RAM.
+        unsafe {
+            std::ptr::copy_nonoverlapping(shadow.as_ptr(), dst.add(at as usize), shadow.len());
         }
         Ok((ring, at))
-    }
-
-    /// The bytes of a record made by [`CmdArena::rv_record`], for the
-    /// recorder to write descriptors into before anything binds it.
-    fn rv_bytes(&mut self, ring: usize, at: u64, size: u64) -> &mut [u8] {
-        let r = &self.rv_rings[ring];
-        assert!(!r.buf.mapped.is_null() && at + size <= r.buf.size);
-        // SAFETY: inside the mapped ring (checked above), which lives as long
-        // as the arena; the record is the recorder's alone until bound.
-        unsafe { std::slice::from_raw_parts_mut(r.buf.mapped.add(at as usize), size as usize) }
     }
 
     /// A slot of `max_count` records of `stride` bytes in the current clamp
@@ -846,7 +828,25 @@ impl Default for StageArgs {
 
 /// The set-2 record a bind point's draws and dispatches read (D3): where it
 /// is in the arena's rings, and the (address, range) of each binding it holds.
-#[derive(Clone, Copy)]
+/// Wave 27+28: 10 s counters `[hoisted, inline, direct]` for `Recorder::indirect*`.
+pub(crate) static CLAMP_DIAG: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Wave 26: do not treat image-only ops (clears, image copies, resolves,
+/// timestamps) or mesh draws as potential indirect-argument buffer writers,
+/// so indirect mesh/draw calls hoist into the batched pre-pass without
+/// breaking the render pass or inserting ALL_COMMANDS GPU pipeline drains.
+/// Set `VICTORY_VK_HOIST_MESH=0` to restore conservative inline clamping.
+#[inline]
+fn hoist_mesh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_HOIST_MESH").as_deref() != Ok("0"))
+}
+
+#[derive(Clone)]
 struct RvRec {
     /// A record exists (`ring` and `at` are its place).
     have: bool,
@@ -855,6 +855,9 @@ struct RvRec {
     /// Bit `i` = binding `i` has been written into the record.
     valid: u32,
     content: [(u64, u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+    /// Wave 26: L1-cached CPU shadow of the current set-2 record so updating
+    /// a few bindings never reads back from the write-combined GPU ring.
+    shadow: Vec<u8>,
 }
 
 impl RvRec {
@@ -865,6 +868,7 @@ impl RvRec {
             at: 0,
             valid: 0,
             content: [(0, 0); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+            shadow: Vec::new(),
         }
     }
 }
@@ -1271,7 +1275,7 @@ impl Recorder {
             named: Vec::new(),
             staged: Vec::new(),
             counters: ListCounters::default(),
-            rv: [RvRec::new(); 2],
+            rv: [RvRec::new(), RvRec::new()],
             rv_limit: u64::from(limits.max_storage_buffer_range),
             st: Shadow::new(),
             max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
@@ -1425,20 +1429,19 @@ impl Recorder {
         if n == 0 && in_bound_ring {
             return true;
         }
-        let from = rec.have.then_some((rec.ring, rec.at));
-        let (ring, at) = match arena.rv_record(dev, layout.size, layout.align, from) {
-            Ok(r) => r,
-            Err(e) => return self.failed(e),
-        };
-        let set = arena.rv_bytes(ring, at, layout.size);
-        for &(binding, address, range) in &want[..n] {
-            layout.write(&self.dbuf, set, binding, address, range);
-        }
         let rec = &mut self.rv[b];
+        if rec.shadow.len() != layout.size as usize {
+            rec.shadow.resize(layout.size as usize, 0);
+        }
         for &(binding, address, range) in &want[..n] {
+            layout.write(&self.dbuf, &mut rec.shadow, binding, address, range);
             rec.valid |= 1 << binding;
             rec.content[binding as usize] = (address, range);
         }
+        let (ring, at) = match arena.rv_record_from_shadow(dev, layout.align, &rec.shadow) {
+            Ok(r) => r,
+            Err(e) => return self.failed(e),
+        };
         (rec.have, rec.ring, rec.at) = (true, ring, at);
         self.counters.root_view_sets += 1;
         self.counters.root_view_writes += n as u32;
@@ -2064,7 +2067,9 @@ impl Recorder {
 
     pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         let Some(mesh) = self.pool.mesh.as_ref() else {
             debug_assert!(false, "dispatch_mesh on a card without mesh shaders");
             return;
@@ -2126,6 +2131,79 @@ impl Recorder {
     ///
     /// A failure (ring, table or clamp program) goes into `fail` like the
     /// other calls' failures.
+    /// Wave 28: execute a graphics `ExecuteIndirect` (`Draw`, `DrawIndexed`,
+    /// `DispatchMesh`) directly against the title's resolved Vulkan buffers
+    /// inside the active render pass — zero `end_pass`, zero `ALL_COMMANDS`
+    /// full-GPU drain barrier, zero inline clamp compute dispatch, and zero
+    /// `begin_rendering` re-open.
+    pub fn indirect_direct(
+        &mut self,
+        kind: Indirect,
+        args: (vk::Buffer, u64),
+        stride: u32,
+        max_count: u32,
+        count: Option<(vk::Buffer, u64)>,
+    ) {
+        live!(self);
+        if max_count == 0 {
+            return;
+        }
+        let mesh = if kind == Indirect::DispatchMesh {
+            let Some(mesh) = self.pool.mesh.as_ref() else {
+                debug_assert!(false, "indirect mesh call on a card without mesh shaders");
+                return;
+            };
+            Some(mesh.clone())
+        } else {
+            None
+        };
+        CLAMP_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.crumb();
+        let (args_buf, args_off) = args;
+        match kind {
+            Indirect::Draw | Indirect::DrawIndexed => {
+                let indexed = kind == Indirect::DrawIndexed;
+                if self.flush_graphics(indexed) {
+                    unsafe {
+                        match (indexed, count) {
+                            (true, Some((cbuf, coff))) => self.dev.cmd_draw_indexed_indirect_count(
+                                self.cb, args_buf, args_off, cbuf, coff, max_count, stride,
+                            ),
+                            (true, None) => self.dev.cmd_draw_indexed_indirect(
+                                self.cb, args_buf, args_off, max_count, stride,
+                            ),
+                            (false, Some((cbuf, coff))) => self.dev.cmd_draw_indirect_count(
+                                self.cb, args_buf, args_off, cbuf, coff, max_count, stride,
+                            ),
+                            (false, None) => self.dev.cmd_draw_indirect(
+                                self.cb, args_buf, args_off, max_count, stride,
+                            ),
+                        }
+                    }
+                }
+            }
+            Indirect::DispatchMesh => {
+                if let Some(mesh) = mesh {
+                    if self.flush_graphics(false) {
+                        unsafe {
+                            match count {
+                                Some((cbuf, coff)) => mesh.cmd_draw_mesh_tasks_indirect_count(
+                                    self.cb, args_buf, args_off, cbuf, coff, max_count, stride,
+                                ),
+                                None => mesh.cmd_draw_mesh_tasks_indirect(
+                                    self.cb, args_buf, args_off, max_count, stride,
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+            Indirect::Dispatch | Indirect::DispatchSingle => {
+                debug_assert!(false, "indirect_direct is for graphics draws only");
+            }
+        }
+    }
+
     pub fn indirect(
         &mut self,
         kind: Indirect,
@@ -2159,8 +2237,10 @@ impl Recorder {
             }
         };
         let at = if self.may_write {
+            CLAMP_DIAG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             indirect::ClampAt::Inline
         } else {
+            CLAMP_DIAG[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             indirect::ClampAt::Hoisted
         };
         let entry = ClampEntry {
@@ -2258,7 +2338,9 @@ impl Recorder {
                         };
                     }
                 }
-                self.may_write = true;
+                if !hoist_mesh_on() {
+                    self.may_write = true;
+                }
             }
             Indirect::Dispatch | Indirect::DispatchSingle => {
                 if self.flush_compute() {
@@ -2300,7 +2382,9 @@ impl Recorder {
 
     pub fn copy_image(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageCopy2<'_>]) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         self.end_pass();
         self.crumb_op(crate::sync::CrumbOp::CopyImage, 0);
         let info = vk::CopyImageInfo2::default()
@@ -2320,7 +2404,9 @@ impl Recorder {
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         self.end_pass();
         self.crumb_op(crate::sync::CrumbOp::BufferToImage, 0);
         let info = vk::CopyBufferToImageInfo2::default()
@@ -2354,7 +2440,9 @@ impl Recorder {
     /// MSAA resolve (`ResolveSubresource`).
     pub fn resolve(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageResolve2<'_>]) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         self.end_pass();
         self.crumb_op(crate::sync::CrumbOp::Resolve, 0);
         let info = vk::ResolveImageInfo2::default()
@@ -2387,7 +2475,9 @@ impl Recorder {
     /// stand-in, `VICTORY_AMBIENT`, after the probe resolve).
     pub fn fill_storage_u32(&mut self, image: vk::Image, value: u32) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         self.end_pass();
         let all = |src: vk::PipelineStageFlags2, dst: vk::PipelineStageFlags2| {
             vk::MemoryBarrier2::default()
@@ -2431,7 +2521,9 @@ impl Recorder {
 
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         self.crumb_op(
             crate::sync::CrumbOp::ClearColor,
             vk::Handle::as_raw(target.image),
@@ -2498,7 +2590,9 @@ impl Recorder {
         rects: &[vk::Rect2D],
     ) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         // Its image (run 1122: the device was lost while a depth clear ran).
         self.crumb_op(
             crate::sync::CrumbOp::ClearDepth,
@@ -2700,7 +2794,9 @@ impl Recorder {
     /// title address): a timestamp query then a copy of its result.
     pub fn write_timestamp(&mut self, dst: (vk::Buffer, u64)) {
         live!(self);
-        self.may_write = true;
+        if !hoist_mesh_on() {
+            self.may_write = true;
+        }
         self.end_pass();
         let Some(arena) = self.arena.as_mut() else {
             return;

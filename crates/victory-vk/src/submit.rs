@@ -430,6 +430,8 @@ pub struct SubmitDeps {
 /// present, bg_wait_semaphores, present_wait_epoch]`.
 static SUBMIT_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PRES_KHR_NS: AtomicU64 = AtomicU64::new(0);
+/// Wave 24: `[calls, before_pending, waited_gpu, total_gap]` around `vkQueuePresentKHR`.
+static PRES_GPU_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Records main-thread `wait_epoch` time inside `Backend::present`.
 pub(crate) fn add_present_wait_ns(ns: u64) {
@@ -449,12 +451,21 @@ fn maybe_log_submit_sub() {
             let w = SUBMIT_SUB_NS[4].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pw = SUBMIT_SUB_NS[5].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pk = PRES_KHR_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let pc = PRES_GPU_DIAG[0].swap(0, Ordering::Relaxed);
+            let pb = PRES_GPU_DIAG[1].swap(0, Ordering::Relaxed);
+            let pg = PRES_GPU_DIAG[2].swap(0, Ordering::Relaxed);
+            let pgap = PRES_GPU_DIAG[3].swap(0, Ordering::Relaxed);
+            let ch = crate::list::CLAMP_DIAG[0].swap(0, Ordering::Relaxed);
+            let ci = crate::list::CLAMP_DIAG[1].swap(0, Ordering::Relaxed);
+            let cd = crate::list::CLAMP_DIAG[2].swap(0, Ordering::Relaxed);
             tracing::info!(
                 hook_ms = %format_args!("{h:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
                 after_ms = %format_args!("{a:.0}"),
                 present_ms = %format_args!("{p:.0}"),
                 pres_khr_ms = %format_args!("{pk:.0}"),
+                pres_gpu = %format_args!("waited={pg}/{pc} pending={pb} gap={pgap}"),
+                clamps = %format_args!("hoisted={ch} inline={ci} direct={cd}"),
                 present_wait_ms = %format_args!("{pw:.0}"),
                 bg_wait_ms = %format_args!("{w:.0}"),
                 "vk submit split outside release_before (10 s totals)"
@@ -730,6 +741,12 @@ struct Shared {
     /// Flips presented, and presents that failed (not lost).
     flips: AtomicU64,
     flip_errors: AtomicU64,
+    /// Wave 25A: leaf lock serializing `self.queues.graphics` (`queue_submit2`
+    /// on qi=0, `queue_present`, `with_queue(Graphics)`, `with_idle`) so
+    /// `vkQueuePresentKHR` can run *after* dropping `self.st`, unblocking
+    /// Transfer-queue `copy_back` (`run_item_ex`) and watcher progress.
+    /// Lock order: `st` -> `gfx_queue` (never the reverse).
+    gfx_queue: Mutex<()>,
 }
 
 impl Shared {
@@ -760,9 +777,16 @@ impl Shared {
         // and the semaphore are live (`Backend::present` re-makes or drops a
         // swapchain only once its flips have passed), and `info` and its
         // arrays outlive the call.
+        let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
         let t_khr = std::time::Instant::now();
         let res = unsafe { fns.queue_present(self.queue(qi), &info) };
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let after_khr = self.tl[qi].completed(&self.dev).unwrap_or(0);
+        PRES_GPU_DIAG[0].fetch_add(1, Ordering::Relaxed);
+        if after_khr > sent_last {
+            PRES_GPU_DIAG[2].fetch_add(1, Ordering::Relaxed);
+            PRES_GPU_DIAG[3].fetch_add(after_khr - sent_last, Ordering::Relaxed);
+        }
         match res {
             Ok(false) => {
                 self.flips.fetch_add(1, Ordering::Relaxed);
@@ -862,26 +886,52 @@ impl Shared {
     }
 
     /// Gives every queue's releasable head items to Vulkan, until nothing
-    /// moves. A failure is kept: every later call returns it.
-    fn pump(&self, st: &mut State) -> Result<()> {
+    /// moves. Returns any `PresentOp`s to flip *after* dropping `st` via
+    /// [`flip_presents`](Self::flip_presents). A failure is kept: every later
+    /// call returns it.
+    fn pump(&self, st: &mut State) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
         let r = self.pump_batches(st);
         self.publish_held(st);
         r
     }
 
-    fn pump_batches(&self, st: &mut State) -> Result<()> {
+    fn pump_batches(
+        &self,
+        st: &mut State,
+    ) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
         self.check(st)?;
         let batches = st.core.pump(&mut |c| self.met(c));
+        let mut flips = Vec::new();
         let mut r = Ok(());
         for b in batches {
             if r.is_ok() {
-                r = self.release(st, b);
+                match self.release(st, b) {
+                    Ok(mut ops) => flips.append(&mut ops),
+                    Err(e) => r = Err(e),
+                }
             }
         }
         if let Err(e) = &r {
             st.failed.get_or_insert_with(|| e.to_string());
         }
-        r
+        r.map(|()| flips)
+    }
+
+    /// Runs `vkQueuePresentKHR` for flips collected by [`pump`](Self::pump),
+    /// with `self.st` already dropped (holding only the leaf `gfx_queue` lock).
+    fn flip_presents(&self, ops: Vec<(usize, crate::device::present::PresentOp)>) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let _gq = lock(&self.gfx_queue);
+        for (qi, op) in ops {
+            if let Err(e) = self.queue_present(qi, &op) {
+                drop(_gq);
+                lock(&self.st).failed.get_or_insert_with(|| e.to_string());
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Stores each queue's "holds title work" for `SubmitHandle::held`.
@@ -898,7 +948,11 @@ impl Shared {
     /// uploads, the creation prelude); a list starting here gets its hoisted
     /// clamps at the front of its own info, behind everything before it
     /// (L3); each info signals its item's value.
-    fn release(&self, st: &mut State, b: Batch) -> Result<()> {
+    fn release(
+        &self,
+        st: &mut State,
+        b: Batch,
+    ) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let qi = b.qi;
@@ -1111,20 +1165,24 @@ impl Shared {
         // semaphore wait in a vkQueueSubmit2 batch also orders every later
         // command in submission order, so later items stay behind it.
         let t_qsub = std::time::Instant::now();
-        unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
-            .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
+        {
+            let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
+            unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
+                .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
+        }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let last = b.items[b.items.len() - 1].item.value;
         st.sent[qi] = last;
         if prep_wrote {
             st.prep_at[qi] = b.items[0].item.value;
         }
-        // The flips of this batch, in order, behind their blits.
+        // Collect flips to run via `flip_presents` *after* dropping `st` (Wave 25A).
+        let mut flips = Vec::new();
         for p in &b.items {
             if let Work::Present { id } = p.item.work
                 && let Some(op) = st.presents.remove(&id)
             {
-                self.queue_present(qi, &op)?;
+                flips.push((qi, op));
             }
         }
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
@@ -1165,7 +1223,7 @@ impl Shared {
         }
         st.kick = true;
         self.cv.notify_all();
-        Ok(())
+        Ok(flips)
     }
 
     /// Prints the held queues (L7): each stuck head with its condition, the
@@ -1286,18 +1344,22 @@ fn watch(sh: Arc<Shared>) {
             }
         };
         sh.fire_waiters();
-        let (busy, handed, blocked) = {
+        let (busy, handed, blocked, flips) = {
             let mut st = lock(&sh.st);
             st.core.completed(done.0);
+            let mut flips = Vec::new();
             if st.core.any_held() {
                 // A failure is kept in `failed` for the title's next call.
-                let _ = sh.pump(&mut st);
+                if let Ok(ops) = sh.pump(&mut st) {
+                    flips = ops;
+                }
                 sh.dump_stuck(&mut st, done);
             }
             st.kick = false;
             let busy = st.core.any_held() || !st.waiters.is_empty();
-            (busy, st.core.handed(), st.core.blocked_heads())
+            (busy, st.core.handed(), st.core.blocked_heads(), flips)
         };
+        let _ = sh.flip_presents(flips);
         // Wave 18B: proactive streaming readback of hot card-owned pages whose
         // GPU epoch has already completed (`VICTORY_VK_PREFETCH_HOT`, default on;
         // =0 off). Runs off `sh.st` in one batched Transfer DMA so title threads
@@ -1325,8 +1387,11 @@ fn watch(sh: Arc<Shared>) {
                 any |= read(w.address, &mut raw[..n]) && holds(&w, u64::from_le_bytes(raw));
             }
             if any {
-                let mut st = lock(&sh.st);
-                let _ = sh.pump(&mut st);
+                let flips = {
+                    let mut st = lock(&sh.st);
+                    sh.pump(&mut st).unwrap_or_default()
+                };
+                let _ = sh.flip_presents(flips);
             }
         }
         let timeout = if busy { BUSY_POLL } else { IDLE_POLL };
@@ -1449,6 +1514,7 @@ impl Submitter {
             stale: AtomicBool::new(false),
             flips: AtomicU64::new(0),
             flip_errors: AtomicU64::new(0),
+            gfx_queue: Mutex::new(()),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -1469,8 +1535,11 @@ impl Submitter {
         self.sh.check(&st)?;
         let now = self.sh.now_ms();
         let value = st.core.push(qi, cond, work, now);
-        self.sh.pump(&mut st)?;
-        Ok(epoch_with(&st, qi, value))
+        let flips = self.sh.pump(&mut st)?;
+        let epoch = epoch_with(&st, qi, value);
+        drop(st);
+        self.sh.flip_presents(flips)?;
+        Ok(epoch)
     }
 
     /// The blocking read the watcher uses, off its lock, for value waits
@@ -1577,10 +1646,16 @@ impl Submitter {
             }
         }
         let last = st.core.reserved(qi);
-        let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, last));
+        let r = sh.pump(&mut st).map(|flips| (epoch_with(&st, qi, last), flips));
         drop(st);
         drop(idle);
-        r
+        match r {
+            Ok((epoch, flips)) => {
+                sh.flip_presents(flips)?;
+                Ok(epoch)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The title's flip, in its queue's order (held behind held title work
@@ -1607,8 +1682,12 @@ impl Submitter {
         st.presents.insert(id, op);
         let now = sh.now_ms();
         let value = st.core.push(qi, None, Work::Present { id }, now);
-        let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, value));
+        let r = sh.pump(&mut st).map(|flips| (epoch_with(&st, qi, value), flips));
         drop(st);
+        let r = match r {
+            Ok((epoch, flips)) => sh.flip_presents(flips).map(|()| epoch),
+            Err(e) => Err(e),
+        };
         SUBMIT_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let (Ok(e), Some(k)) = (&r, keep) {
             sh.retire.after(*e, Box::new(move || drop(k)));
@@ -1656,12 +1735,14 @@ impl Submitter {
     pub fn cpu_signal(&self, slot: &FenceSlot, value: u64) {
         // SAFETY: as `FenceSlot::value`.
         unsafe { (*slot.cpu).store(value, Ordering::Release) };
-        {
+        let flips = {
             let mut st = lock(&self.sh.st);
             // A failure is kept for the title's next call.
-            let _ = self.sh.pump(&mut st);
+            let f = self.sh.pump(&mut st).unwrap_or_default();
             st.kick = true;
-        }
+            f
+        };
+        let _ = self.sh.flip_presents(flips);
         self.sh.cv.notify_all();
         self.sh.fire_waiters();
     }
@@ -1872,6 +1953,7 @@ impl SubmitHandle {
         // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
         // `value` is the next value of its timeline; on transfer it waits on
         // the previous transfer value (L2).
+        let _gq = (qi == 0).then(|| lock(&sh.gfx_queue));
         if let Err(r) = unsafe { d.queue_submit2(sh.queue(qi), &info, vk::Fence::null()) } {
             // The value is reserved and will never signal: fail for good.
             let e = Error::vk("vkQueueSubmit2 (item)", r);
@@ -1960,6 +2042,7 @@ impl SubmitHandle {
     /// anything else that must use a queue the submitter owns).
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
+        let _gq = matches!(queue, QueueKind::Graphics).then(|| lock(&self.sh.gfx_queue));
         f(self.sh.queue(queue as usize))
     }
 
@@ -1969,6 +2052,7 @@ impl SubmitHandle {
     /// the wait ends without the title.
     pub fn with_idle<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
         let _st = lock(&self.sh.st);
+        let _gq = lock(&self.sh.gfx_queue);
         // SAFETY: the submitter's queues are used under this lock only.
         unsafe { self.sh.dev.device.device_wait_idle() }
             .map_err(|r| Error::vk("vkDeviceWaitIdle (flip)", r))?;

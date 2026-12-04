@@ -233,9 +233,9 @@ pub(crate) fn unwritten_why(index: u32, record: &[u8]) -> &'static str {
         return why;
     }
     let seen = table(false)
-        .seen
+        .slots
         .get(index as usize)
-        .is_some_and(|s| s.load(Relaxed) == fingerprint(words));
+        .is_some_and(|s| s.seen.load(Relaxed) == fingerprint(words));
     if seen {
         "seen as nothing"
     } else {
@@ -257,21 +257,24 @@ fn once(flag: &AtomicBool, say: impl FnOnce()) {
 static VIEWS_HEAP: AtomicUsize = AtomicUsize::new(0);
 static SAMPLERS_HEAP: AtomicUsize = AtomicUsize::new(0);
 
-/// Per slot of a claimed heap: the null kind of what the slot last held, and
-/// the fingerprint of the record last seen there ([`fingerprint`]; 0: none).
+/// Wave 24: pack per-slot `(seen, tex, kind)` into one 16-byte struct so all
+/// three fields live on the exact same CPU cache line (cutting 3 DRAM misses
+/// per descriptor slot down to 1).
+#[repr(C)]
+struct SlotMeta {
+    seen: AtomicU64,
+    tex: AtomicU32,
+    kind: AtomicU8,
+}
+
 struct Table {
-    kinds: Box<[AtomicU8]>,
-    seen: Box<[AtomicU64]>,
-    /// The texture id the reverse map holds for each slot (0: none), kept by
-    /// `Rev` under its lock and read without it (main 12-04: the sync's use
-    /// stamps took the map's lock per unchanged record).
-    tex: Box<[AtomicU32]>,
+    slots: Box<[SlotMeta]>,
 }
 
 /// Mirrors a reverse-map change of `slot` into the lock-free texture ids.
 fn slot_tex(slot: u32, id: u64) {
-    if let Some(c) = table(false).tex.get(slot as usize) {
-        c.store(u32::try_from(id).unwrap_or(0), Relaxed);
+    if let Some(c) = table(false).slots.get(slot as usize) {
+        c.tex.store(u32::try_from(id).unwrap_or(0), Relaxed);
     }
 }
 
@@ -284,9 +287,13 @@ fn table(samplers: bool) -> &'static Table {
         (&VIEWS, TITLE_SLOTS as usize)
     };
     cell.get_or_init(|| Table {
-        kinds: (0..n).map(|_| AtomicU8::new(0)).collect(),
-        seen: (0..n).map(|_| AtomicU64::new(0)).collect(),
-        tex: (0..n).map(|_| AtomicU32::new(0)).collect(),
+        slots: (0..n)
+            .map(|_| SlotMeta {
+                seen: AtomicU64::new(0),
+                tex: AtomicU32::new(0),
+                kind: AtomicU8::new(0),
+            })
+            .collect(),
     })
 }
 
@@ -358,7 +365,7 @@ pub(crate) fn heap_made(
     }
     // A new heap starts with no record seen.
     let t = table(samplers);
-    t.seen.iter().for_each(|s| s.store(0, Relaxed));
+    t.slots.iter().for_each(|s| s.seen.store(0, Relaxed));
     if samplers {
         held().lock().unwrap_or_else(|e| e.into_inner()).clear();
     } else {
@@ -952,8 +959,8 @@ fn mirror_words_with_snap(
     } else {
         let _ = write_view(b, index, view, snap);
     }
-    if let Some(seen) = table(samplers).seen.get(index as usize) {
-        seen.store(fingerprint(words), Relaxed);
+    if let Some(meta) = table(samplers).slots.get(index as usize) {
+        meta.seen.store(fingerprint(words), Relaxed);
     }
 }
 
@@ -975,16 +982,16 @@ pub(crate) fn sync_record_with_snap(
     let Some(words) = words_of(record) else {
         return false;
     };
-    let Some(seen) = table(heap.samplers()).seen.get(index as usize) else {
+    let Some(meta) = table(heap.samplers()).slots.get(index as usize) else {
         count(REFUSED, 1);
         return false;
     };
-    if seen.load(Relaxed) == fingerprint(words) {
+    if meta.seen.load(Relaxed) == fingerprint(words) {
         // WP-M17: a record the title wrote again names its texture again (the
         // use stamp is "last named"; the title's per-frame tables re-stamp
         // what they re-write). Only with residency on: it takes the map's lock.
         if !heap.samplers() && crate::vk_tex::residency_on() {
-            let id = table(false).tex.get(index as usize).map_or(0, |c| c.load(Relaxed));
+            let id = meta.tex.load(Relaxed);
             if id != 0 {
                 crate::vk_tex::note_use(victory_mem::TextureId(id), crate::frame::current() as u32);
             }
@@ -1541,6 +1548,17 @@ impl Rev {
     /// texture of the key than the slots held). The caller tells
     /// `vk_tex::on_named` once its lock is let go.
     fn set(&mut self, slot: u32, n: Named) -> bool {
+        // Wave 23: fast-path when `slot` already names the exact same texture
+        // key and id with the same pending status — update in-place without
+        // touching `by_key` or `BTreeSet`.
+        if let Some(cur) = self.by_slot.get_mut(&slot)
+            && cur.key == n.key
+            && cur.texture_id == n.texture_id
+            && cur.image.is_some() == n.image.is_some()
+        {
+            *cur = n;
+            return false;
+        }
         // Wave 8: direct check without allocating a temporary `Vec<u32>` under
         // the global `rev()` lock.
         let first = n.texture_id != 0
@@ -1671,11 +1689,11 @@ enum IndexOp {
     Clear(u32),
 }
 
-/// Wave 11: 16-way sharded reverse map (`slot & (REV_SHARDS - 1)`), eliminating
-/// global mutex contention across the 4 parallel `sync_pages` worker threads in
-/// `texture_view` and `leave_image`. Cold multi-shard operations lock shards in
-/// ascending order `0..REV_SHARDS`.
-const REV_SHARDS: usize = 16;
+/// Wave 11 + Wave 26: 64-way sharded reverse map (`slot & (REV_SHARDS - 1)`),
+/// eliminating mutex contention across the 4 parallel `sync_pages` worker
+/// threads and title `copy_views` threads. Multi-shard operations lock only
+/// the touched shards in ascending order `0..REV_SHARDS`.
+const REV_SHARDS: usize = 64;
 
 fn rev_shards() -> &'static [Mutex<Rev>; REV_SHARDS] {
     static REV: OnceLock<[Mutex<Rev>; REV_SHARDS]> = OnceLock::new();
@@ -1689,15 +1707,24 @@ fn rev_slot(slot: u32) -> MutexGuard<'static, Rev> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn rev_all() -> [MutexGuard<'static, Rev>; REV_SHARDS] {
+/// Wave 26: lock only the shards whose bit is set in `mask`, in ascending
+/// shard order (deadlock-free with `rev_slot` and other `rev_masked` calls).
+fn rev_masked(mask: u64) -> [Option<MutexGuard<'static, Rev>>; REV_SHARDS] {
     let shards = rev_shards();
-    std::array::from_fn(|i| shards[i].lock().unwrap_or_else(|e| e.into_inner()))
+    std::array::from_fn(|i| {
+        if (mask >> i) & 1 != 0 {
+            Some(shards[i].lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        }
+    })
 }
 
 /// Copies `count` slots from `from` to `to` across the sharded reverse map
-/// (locking all shards in ascending order).
+/// (caller must have locked every shard touched by `from..from+count` and
+/// `to..to+count` via `rev_masked`).
 fn copy_sharded(
-    shards: &mut [MutexGuard<'static, Rev>; REV_SHARDS],
+    shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
     to: u32,
     from: u32,
     count: u32,
@@ -1706,6 +1733,8 @@ fn copy_sharded(
         .map(|i| {
             let src = from + i;
             shards[(src as usize) & (REV_SHARDS - 1)]
+                .as_deref()
+                .expect("source shard locked")
                 .by_slot
                 .get(&src)
                 .cloned()
@@ -1715,7 +1744,9 @@ fn copy_sharded(
     let mut named = Vec::new();
     for (i, source) in sources.into_iter().enumerate() {
         let dst = to + i as u32;
-        let sh = &mut shards[(dst as usize) & (REV_SHARDS - 1)];
+        let sh = shards[(dst as usize) & (REV_SHARDS - 1)]
+            .as_deref_mut()
+            .expect("dest shard locked");
         match source {
             Some(n) => {
                 effects.push(match n.image {
@@ -2154,7 +2185,7 @@ fn texture_view_fast(
     let (filled, adopt, named, need_prune) = {
         let mut rev = rev_slot(slot);
         let filled = match (&texture, &pre) {
-            (Some(t), Some((base_img, res))) if t.texture().image == *base_img => {
+            (Some(t), Some((base_img, res))) if t.current_image() == *base_img => {
                 let kind = image_kind(unordered);
                 match res {
                     Ok((img, bytes)) => {
@@ -2370,10 +2401,11 @@ fn write_view(
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
-    let (Some(kind_cell), true) = (t.kinds.get(index as usize), index < b.heap.slots) else {
+    let (Some(meta), true) = (t.slots.get(index as usize), index < b.heap.slots) else {
         count(REFUSED, 1);
         return 3;
     };
+    let kind_cell = &meta.kind;
     let before_raw = kind_cell.load(Relaxed);
     let before = kind_from(before_raw);
     let had_texel = before_raw & HAS_TEXEL != 0;
@@ -2623,27 +2655,29 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     }
     // P3b: when a slot of either run names an image, the reverse map and the
     // view cache's index follow the copy, and a repoint must not interleave
-    // with it: the map is held across the copy.
+    // with it: only the touched shards are held across the copy (Wave 26).
     let t = table(false);
     let (n, first, second) = (count_ as usize, from as usize, to as usize);
     let names_image = (0..n).any(|i| {
-        let named = |slot: usize| kind_from(t.kinds[slot].load(Relaxed)).is_some_and(is_image_kind);
+        let named = |slot: usize| kind_from(t.slots[slot].kind.load(Relaxed)).is_some_and(is_image_kind);
         named(first + i) || named(second + i)
     });
-    let mut texture_map = names_image.then(rev_all);
+    let shard_mask = if !names_image {
+        0u64
+    } else if n >= REV_SHARDS {
+        u64::MAX
+    } else {
+        let mut m = 0u64;
+        for i in 0..n {
+            m |= 1u64 << ((first + i) & (REV_SHARDS - 1));
+            m |= 1u64 << ((second + i) & (REV_SHARDS - 1));
+        }
+        m
+    };
+    let mut texture_map = (shard_mask != 0).then(|| rev_masked(shard_mask));
     let Ok(old) = b.heap.copy_slots(to, from, count_) else {
         return false;
     };
-    // The copies name their ranges again; what they replaced is let go of.
-    for slot in to..to + count_ {
-        if let Some(r) = b.heap.title_of(slot) {
-            b.engine.pin(r);
-        }
-    }
-    for r in old {
-        b.engine.unpin(r);
-    }
-    b.strides.copy_slots(to, from, count_);
     let mut named = Vec::new();
     if let Some(shards) = texture_map.as_mut() {
         let (ops, first_named) = copy_sharded(shards, to, from, count_);
@@ -2656,23 +2690,29 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         }
     }
     drop(texture_map);
+    // The copies name their ranges again; what they replaced is let go of.
+    for slot in to..to + count_ {
+        if let Some(r) = b.heap.title_of(slot) {
+            b.engine.pin(r);
+        }
+    }
+    for r in old {
+        b.engine.unpin(r);
+    }
+    b.strides.copy_slots(to, from, count_);
     // WP-M28: the copy named these textures for the first time (the map's
     // lock is let go).
     for (key, id) in named {
         crate::vk_tex::on_named(key, id);
     }
     // The slots' kinds and last seen records follow (the bytes are the same).
-    let kinds: Vec<u8> = t.kinds[first..first + n]
+    let saved: Vec<(u8, u64)> = t.slots[first..first + n]
         .iter()
-        .map(|k| k.load(Relaxed))
+        .map(|s| (s.kind.load(Relaxed), s.seen.load(Relaxed)))
         .collect();
-    let seen: Vec<u64> = t.seen[first..first + n]
-        .iter()
-        .map(|s| s.load(Relaxed))
-        .collect();
-    for i in 0..n {
-        t.kinds[second + i].store(kinds[i], Relaxed);
-        t.seen[second + i].store(seen[i], Relaxed);
+    for (i, &(k, s)) in saved.iter().enumerate() {
+        t.slots[second + i].kind.store(k, Relaxed);
+        t.slots[second + i].seen.store(s, Relaxed);
     }
     count(COPIED_SLOTS, u64::from(count_));
     true
@@ -2680,7 +2720,7 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
 
 /// The null kind slot `index` of the view heap holds (tests, the r1l log).
 pub(crate) fn kind_at(index: u32) -> Option<NullKind> {
-    kind_from(table(false).kinds.get(index as usize)?.load(Relaxed))
+    kind_from(table(false).slots.get(index as usize)?.kind.load(Relaxed))
 }
 
 /// The sampler written to slot `index` of the sampler heap (tests).

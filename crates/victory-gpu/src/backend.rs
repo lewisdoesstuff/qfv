@@ -49,6 +49,11 @@ pub(crate) fn vk_if_made() -> Option<&'static victory_vk::backend::Backend> {
 /// without it (or with D3D12 selected) the hooks are never called.
 pub type EngineHook = fn(std::sync::Arc<victory_mem::Engine>);
 static ENGINE_HOOKS: std::sync::Mutex<Vec<EngineHook>> = std::sync::Mutex::new(Vec::new());
+/// Wave 26: fast-path flag so `backend::vk()` (called millions of times/sec
+/// from `sync_pages` / `copy_views`) does not lock `ENGINE_HOOKS` once the
+/// startup hooks have drained.
+static ENGINE_HOOKS_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Registers `f` to receive the vk memory engine (see [`ENGINE_HOOKS`]).
 pub fn on_vk_engine(f: EngineHook) {
@@ -60,6 +65,7 @@ pub fn on_vk_engine(f: EngineHook) {
         return;
     }
     hooks.push(f);
+    ENGINE_HOOKS_PENDING.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The translator's host wave under vk: the card's widest subgroup, as the
@@ -147,8 +153,14 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
     });
     // The engine hooks run after the backend is published (never inside
     // its OnceLock: a hook may call back into this).
-    if let Some(b) = b {
-        let hooks = std::mem::take(&mut *ENGINE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(b) = b
+        && ENGINE_HOOKS_PENDING.load(std::sync::atomic::Ordering::Acquire)
+    {
+        let hooks = {
+            let mut g = ENGINE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            ENGINE_HOOKS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *g)
+        };
         for f in hooks {
             f(b.engine.clone());
         }
