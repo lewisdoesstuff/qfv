@@ -69,6 +69,8 @@ pub struct ImageArena {
     in_use: u64,
     /// When the shape was last logged.
     said: Option<std::time::Instant>,
+    /// Blocks being drained (`pick_drain`): no new place goes into them.
+    draining: Vec<u32>,
 }
 
 impl ImageArena {
@@ -80,7 +82,40 @@ impl ImageArena {
             driver_bytes: 0,
             in_use: 0,
             said: None,
+            draining: Vec::new(),
         }
+    }
+
+    /// Main 12-04 (run 1317): shrinks free places all over the blocks, and a
+    /// block only goes back to the driver when it is empty, so the arena held
+    /// 2.1 GB free in 7.4 GB while the heap was over budget. When the free
+    /// bytes in standard blocks are at least `min_slack`, the up to `n`
+    /// emptiest standard blocks under `max_fill_pct` full become the draining
+    /// set (no new place goes into them; their images are moved out by the
+    /// caller); otherwise the set is cleared. Returns the set.
+    pub fn pick_drain(&mut self, min_slack: u64, max_fill_pct: u64, n: usize) -> Vec<u32> {
+        let slack: u64 = self
+            .blocks
+            .iter()
+            .flatten()
+            .filter(|b| !b.dedicated)
+            .map(|b| b.bytes - b.used)
+            .sum();
+        self.draining.clear();
+        if slack < min_slack {
+            return Vec::new();
+        }
+        let mut c: Vec<(u64, u32)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|b| (i, b)))
+            .filter(|(_, b)| !b.dedicated && b.used > 0 && b.used * 100 < b.bytes * max_fill_pct)
+            .map(|(i, b)| (b.used, i as u32))
+            .collect();
+        c.sort_unstable();
+        self.draining = c.into_iter().take(n).map(|(_, i)| i).collect();
+        self.draining.clone()
     }
 
     /// Memory for `req` (from `vkGetImageMemoryRequirements`), zero-filled
@@ -139,6 +174,7 @@ impl ImageArena {
                 s.as_ref()
                     .is_some_and(|b| !b.dedicated && b.ty == ty && (b.class == class || b.used == 0))
             })
+            .filter(|(i, _)| !self.draining.contains(&(*i as u32)))
             .map(|(i, _)| i)
             .collect();
         if !first_fit() {
@@ -213,6 +249,7 @@ impl ImageArena {
         if b.used != 0 {
             return;
         }
+        self.draining.retain(|&d| d as usize != bi);
         // An empty standard block stays warm as the one spare; any further
         // empty block goes back to the driver.
         let spare_elsewhere = self

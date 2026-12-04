@@ -715,6 +715,18 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// cached views (`ViewCache::forget_image`) and the image and its place.
     /// No engine or policy forget (the texture, if it lives, keeps both).
     fn retire_replaced(&self, old: tex::Texture, last: GpuEpoch);
+
+    /// The image arena's draining blocks (`ImageArena::pick_drain`), picked
+    /// anew; empty when the arena's slack is small. Main 12-04.
+    fn drain_blocks(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// Phase 1 of a move: a new image of `t`'s levels in another place.
+    fn relocate_begin(&self, t: &tex::Texture) -> Result<Swap, String> {
+        let _ = t;
+        Err("no relocation on this card".into())
+    }
 }
 
 /// The real card, over the process's backend.
@@ -957,6 +969,55 @@ impl TexCard for BackendTexCard {
         let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
         r.retire_replaced(&cx, old, last);
     }
+    fn drain_blocks(&self) -> Vec<u32> {
+        let (slack_mb, fill) = drain_marks();
+        self.backend
+            .images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pick_drain(slack_mb << 20, fill, DRAIN_BLOCKS)
+    }
+    fn relocate_begin(&self, t: &tex::Texture) -> Result<Swap, String> {
+        let b = self.backend;
+        let handle = b.submit.handle();
+        let cx = victory_vk::mem::residency::ResidencyCtx {
+            dev: &b.dev,
+            arena: &b.images,
+            views: &b.views,
+            heap: &b.heap,
+            retire: b.submit.retire(),
+            ring: &b.staging,
+            engine: &b.engine,
+            policy: &b.policy,
+            run: &handle,
+        };
+        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
+        r.relocate(&cx, t).map_err(|e| e.to_string())
+    }
+}
+
+/// Blocks drained at once.
+const DRAIN_BLOCKS: usize = 8;
+/// How often the drain set is picked again, ms.
+pub(crate) const DRAIN_PICK_MS: u64 = 500;
+
+/// `VICTORY_VK_DRAIN=<slack MB>,<fill %>` (default 256,40; `0` turns the
+/// drain off): the arena's free bytes in standard blocks above which its
+/// emptiest blocks under <fill %> full are drained.
+fn drain_marks() -> (u64, u64) {
+    static M: OnceLock<(u64, u64)> = OnceLock::new();
+    *M.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_DRAIN").unwrap_or_default();
+        let mut it = v.split(',').map(|s| s.trim().parse::<u64>().ok());
+        let slack = it.next().flatten().unwrap_or(256);
+        let fill = it.next().flatten().unwrap_or(40);
+        (slack, fill)
+    })
+}
+
+/// Whether the drain is on (`VICTORY_VK_DRAIN=0` turns it off).
+fn drain_on() -> bool {
+    drain_marks().0 > 0
 }
 
 // ---- the texture and its dead queue ---------------------------------------------
@@ -1386,6 +1447,7 @@ pub struct Counters {
     /// Swaps started (phase 1), by direction; finished (phase 2); refused.
     pub swaps_grown: u64,
     pub swaps_shrunk: u64,
+    pub swaps_moved: u64,
     pub swaps_finished: u64,
     pub swaps_failed: u64,
     /// Swaps put off because the old image's creation transition was still
@@ -1523,6 +1585,7 @@ struct Counts {
     retired_replaced: AtomicU64,
     swaps_grown: AtomicU64,
     swaps_shrunk: AtomicU64,
+    swaps_moved: AtomicU64,
     swaps_finished: AtomicU64,
     swaps_failed: AtomicU64,
     swap_waits_prelude: AtomicU64,
@@ -1718,6 +1781,10 @@ struct Resid {
     evict_pick_ms: u64,
     /// Picked pressure shrinks not started yet (texture, to, freed).
     evict_queue: std::collections::VecDeque<(TextureId, u32, u64)>,
+    /// Textures in the arena's draining blocks, to move (main 12-04).
+    drain_queue: std::collections::VecDeque<TextureId>,
+    /// When the drain set was last picked (`now_ms`).
+    drain_pick_ms: u64,
     /// Presence shrinks waiting out the hysteresis, by texture.
     shrink_wait: HashMap<TextureId, presence::ShrinkWait>,
     /// Superseded textures no slot names, to shrink to their coarsest level
@@ -3015,9 +3082,67 @@ impl Textures {
                 r.evict_queue = q;
             }
         }
+        // 4. Drain (main 12-04, run 1317): under pressure, the textures in
+        // the arena's emptiest blocks move to fuller ones, so those blocks
+        // empty and go back to the driver (shrinks alone leave holes).
+        if pressure > 0 && drain_on() && may(done) {
+            self.drain_step(card, &may, &mut done);
+        }
         // The images this step replaced retire now unless a list holds them.
         self.drain_dead();
         rep
+    }
+
+    /// Step 4: picks the draining blocks every `DRAIN_PICK_MS` (their
+    /// textures found by one walk of the table), then starts moves.
+    fn drain_step(&self, card: &dyn TexCard, may: &dyn Fn(usize) -> bool, done: &mut usize) {
+        let now_ms = card.now_ms();
+        let repick = {
+            let mut r = lock(&self.resid);
+            let due = r.drain_queue.is_empty() && now_ms.wrapping_sub(r.drain_pick_ms) >= DRAIN_PICK_MS;
+            if due {
+                r.drain_pick_ms = now_ms;
+            }
+            due
+        };
+        let mut q = {
+            if repick {
+                let blocks = card.drain_blocks();
+                let mut ids = std::collections::VecDeque::new();
+                if !blocks.is_empty() {
+                    let weak: Vec<(TextureId, Weak<VkTexture>)> = lock(&self.table)
+                        .by_id
+                        .iter()
+                        .map(|(k, w)| (*k, w.clone()))
+                        .collect();
+                    for (id, w) in weak {
+                        let Some(v) = w.upgrade() else { continue };
+                        let t = v.texture();
+                        if blocks.contains(&t.place.block) && tex::residency_eligible(t.desc.usage) {
+                            ids.push_back(id);
+                        }
+                    }
+                }
+                lock(&self.resid).drain_queue = ids;
+            }
+            std::mem::take(&mut lock(&self.resid).drain_queue)
+        };
+        let mut waits = Vec::new();
+        while may(*done) {
+            let Some(id) = q.pop_front() else { break };
+            let Some(v) = self.by_id(id) else { continue };
+            let to = v.first_level();
+            drop(v);
+            match self.start_swap_as(card, id, to, 0, true) {
+                Started::Yes | Started::Failed => *done += 1,
+                Started::Waits => waits.push(id),
+                Started::Refused | Started::Skipped => {}
+            }
+        }
+        for w in waits.into_iter().rev() {
+            q.push_front(w);
+        }
+        lock(&self.resid).drain_queue = q;
     }
 
     /// Takes `id` out of the grow set's dedupe (its flag).
@@ -3032,11 +3157,16 @@ impl Textures {
     /// with nothing held, the entry filled in. `freed` is what a shrink will
     /// free, for the pressure accounting.
     fn start_swap(&self, card: &dyn TexCard, id: TextureId, to: u32, freed: u64) -> Started {
+        self.start_swap_as(card, id, to, freed, false)
+    }
+
+    /// `start_swap`, or with `mv` a move: same levels, another place.
+    fn start_swap_as(&self, card: &dyn TexCard, id: TextureId, to: u32, freed: u64, mv: bool) -> Started {
         let Some(vk) = self.by_id(id) else {
             return Started::Skipped;
         };
         let from = vk.first_level();
-        if vk.last().is_some() || to == from {
+        if vk.last().is_some() || (to == from) != mv {
             return Started::Skipped;
         }
         // Held small (superseded, no slot): no grow until a slot names it.
@@ -3087,7 +3217,8 @@ impl Textures {
                 not_done: Vec::new(),
             });
         }
-        match card.swap_begin(&cur, to) {
+        let begun = if mv { card.relocate_begin(&cur) } else { card.swap_begin(&cur, to) };
+        match begun {
             Ok(swap) => {
                 let mut r = lock(&self.resid);
                 self.counts
@@ -3098,7 +3229,9 @@ impl Textures {
                     p.e_copy = swap.e_copy;
                     p.not_done = swap.not_done;
                     drop(r);
-                    if to < from {
+                    if mv {
+                        self.counts.swaps_moved.fetch_add(1, Relaxed);
+                    } else if to < from {
                         self.counts.swaps_grown.fetch_add(1, Relaxed);
                     } else {
                         self.counts.swaps_shrunk.fetch_add(1, Relaxed);
@@ -3225,6 +3358,7 @@ impl Textures {
             retired_replaced: c.retired_replaced.load(Relaxed),
             swaps_grown: c.swaps_grown.load(Relaxed),
             swaps_shrunk: c.swaps_shrunk.load(Relaxed),
+            swaps_moved: c.swaps_moved.load(Relaxed),
             swaps_finished: c.swaps_finished.load(Relaxed),
             swaps_failed: c.swaps_failed.load(Relaxed),
             swap_waits_prelude: c.swap_waits_prelude.load(Relaxed),
@@ -3464,6 +3598,7 @@ fn log_audit(t: &Textures, reason: &str) {
         pressure_zero_steps = c.pressure_zero_steps,
         swaps_grown = c.swaps_grown,
         swaps_shrunk = c.swaps_shrunk,
+        swaps_moved = c.swaps_moved,
         swaps_finished = c.swaps_finished,
         swaps_failed = c.swaps_failed,
         swap_waits_prelude = c.swap_waits_prelude,

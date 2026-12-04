@@ -198,6 +198,13 @@ impl Residency {
         swap(cx, old, first, Vec::new())
     }
 
+    /// Phase 1 of a move (main 12-04, the arena's drain): a new image with
+    /// the same levels in another place; every level is copied from `old`.
+    pub fn relocate(&self, cx: &ResidencyCtx<'_>, old: &Texture) -> Result<Swap> {
+        refuse_usage(old)?;
+        swap(cx, old, old.first_level, Vec::new())
+    }
+
     /// Phase 2's end: `old` was replaced and re-pointed away from; `last` was
     /// read from `submitted()` after the re-point. Its views go to the retire
     /// queue at `last` (`ViewCache::forget_image`; any slot that still names it
