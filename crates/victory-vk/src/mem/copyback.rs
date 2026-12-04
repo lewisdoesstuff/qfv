@@ -464,12 +464,36 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                         // (main 12-03): the title's newer bytes elsewhere stay.
                         Some(h) if h.len() * victory_mem::engine::BLOCK == PAGE as usize => {
                             let bs = victory_mem::engine::BLOCK;
+                            let base = if super::cardbase::words_on() {
+                                super::cardbase::base_bytes(*page)
+                            } else {
+                                None
+                            };
                             let mut copied = 0u64;
                             for (i, want) in h.iter().enumerate() {
                                 // SAFETY: block `i` lies inside the `PAGE`
                                 // bytes of both (as the whole-page copy below).
                                 let card = unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
                                 if victory_mem::engine::block_hash(card) != *want {
+                                    if let Some(base) = base.as_deref().filter(|b| b.len() == PAGE as usize) {
+                                        // Only the words the card changed.
+                                        let was = &base[i * bs..(i + 1) * bs];
+                                        for w in (0..bs).step_by(8) {
+                                            if card[w..w + 8] != was[w..w + 8] {
+                                                if verify_on() {
+                                                    // SAFETY: inside block `i` of the page.
+                                                    let old = unsafe { std::slice::from_raw_parts(p.as_ptr().add(i * bs + w), 8) };
+                                                    verify_write(*page, story, i * bs + w, old, &card[w..w + 8]);
+                                                }
+                                                // SAFETY: as the block copy below.
+                                                unsafe {
+                                                    std::ptr::copy_nonoverlapping(card.as_ptr().add(w), p.as_ptr().add(i * bs + w), 8)
+                                                };
+                                            }
+                                        }
+                                        copied += 1;
+                                        continue;
+                                    }
                                     if verify_on() {
                                         // SAFETY: block `i` of the page, as below.
                                         let old = unsafe { std::slice::from_raw_parts(p.as_ptr().add(i * bs), bs) };

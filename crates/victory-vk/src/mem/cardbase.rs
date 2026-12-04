@@ -151,6 +151,7 @@ pub(crate) fn settle(engine: &victory_mem::Engine, b: &Arc<CardBase>) {
     for (i, &(p, _)) in b.pages.iter().enumerate() {
         if m.get(&p).is_some_and(|(o, _)| Arc::ptr_eq(o, b)) {
             m.remove(&p);
+            keep_bytes(b, i, p);
             engine.set_block_hashes(p, b.hashes(i));
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -163,8 +164,35 @@ pub(crate) fn settle_pages(engine: &victory_mem::Engine, pages: &[PhysPage]) {
     let Some(m) = g.as_mut() else { return };
     for p in pages {
         if let Some((b, i)) = m.remove(p) {
+            keep_bytes(&b, i, *p);
             engine.set_block_hashes(*p, b.hashes(i));
             COUNTS[2].fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// `VICTORY_VK_CB_WORDS=1` (main 12-04, runs 1328/1331): the card's base
+/// bytes are kept per page, and a copy-back writes only the 8-byte words
+/// that differ from them inside a changed block, not the whole 64-byte block.
+pub(crate) fn words_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CB_WORDS").is_ok_and(|v| v != "0"))
+}
+
+static BYTES: Mutex<Option<HashMap<PhysPage, Box<[u8]>>>> = Mutex::new(None);
+
+fn keep_bytes(b: &CardBase, i: usize, p: PhysPage) {
+    if !words_on() {
+        return;
+    }
+    // SAFETY: as `hashes`.
+    let bytes = unsafe { std::slice::from_raw_parts(b.buf.mapped.add(i * PAGE as usize), PAGE as usize) };
+    let mut g = BYTES.lock().unwrap_or_else(PoisonError::into_inner);
+    g.get_or_insert_with(Default::default).insert(p, bytes.into());
+}
+
+/// The card's bytes of `p` at its last claim, if kept (`words_on`).
+pub(crate) fn base_bytes(p: PhysPage) -> Option<Box<[u8]>> {
+    let g = BYTES.lock().unwrap_or_else(PoisonError::into_inner);
+    g.as_ref()?.get(&p).cloned()
 }
