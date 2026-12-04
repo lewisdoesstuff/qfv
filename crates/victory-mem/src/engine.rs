@@ -652,6 +652,7 @@ impl Engine {
             self.guards.set_frame(frame);
         }
         // Names first: a take only guarantees what was named before it.
+        self.pages.start_frame(frame);
         for r in named {
             self.pages.name(*r);
         }

@@ -316,6 +316,16 @@ pub struct PageTable {
     named: ZeroedArray<AtomicU64>,
     /// One bit per word of `named`: that word may have a bit set.
     summary: ZeroedArray<AtomicU64>,
+    /// `n` bits (main 12-04, WPR run 1320: names and takes were 24% of the
+    /// submit thread, every page named again by each of ~28 submissions a
+    /// frame): the page was taken this frame (`Inner::done_frame`) and was
+    /// backed then. `name` skips a word whose pages are all done; the take
+    /// skips done bits. A slot's change clears its bit (and names it again
+    /// when it was set); a lost backing clears its aliases' bits.
+    done: ZeroedArray<AtomicU64>,
+    /// `n` bits: a name of the page was skipped for its done bit this frame
+    /// (what a slot change must name again).
+    skipped: ZeroedArray<AtomicU64>,
     /// Pin counts per virtual page.
     pins: ZeroedArray<AtomicU32>,
     /// Virtual pages with a pin count above 0.
@@ -346,6 +356,11 @@ struct BackedInfo {
 struct Inner {
     /// The frame of the latest take (stamps `set_backing`).
     frame: u32,
+    /// The frame the `done` bits are of (`start_frame` clears them for
+    /// another).
+    done_frame: Option<u32>,
+    /// Words of `done` with a bit set (cleared at a new frame).
+    done_words: Vec<u32>,
     /// Virtual pages with an entry in `map`.
     mapped: u64,
     aliases: HashMap<PhysPage, Vec<u64>>,
@@ -501,6 +516,12 @@ impl Inner {
     }
 }
 
+/// `VICTORY_MEM_NAME_DONE=0` turns the per-frame done bits off.
+fn done_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_NAME_DONE").as_deref() != Ok("0"))
+}
+
 impl PageTable {
     /// A table for the virtual `window` (both ends 64 KiB aligned; the
     /// sparse pool's title range). Panics on an unaligned or empty window.
@@ -517,6 +538,8 @@ impl PageTable {
             stamp: ZeroedArray::new(n),
             map_seq: AtomicU64::new(0),
             named: ZeroedArray::new(words),
+            done: ZeroedArray::new(words),
+            skipped: ZeroedArray::new(words),
             summary: ZeroedArray::new(words.div_ceil(64)),
             pins: ZeroedArray::new(n),
             pinned_pages: AtomicU64::new(0),
@@ -602,6 +625,12 @@ impl PageTable {
             {
                 continue;
             }
+            if may_skip && done_on() && self.done[w].load(Ordering::Acquire) & mask == mask {
+                if self.skipped[w].load(Ordering::Relaxed) & mask != mask {
+                    self.skipped[w].fetch_or(mask, Ordering::AcqRel);
+                }
+                continue;
+            }
             word.fetch_or(mask, Ordering::AcqRel);
             if sum.load(Ordering::Acquire) & sbit == 0 {
                 sum.fetch_or(sbit, Ordering::AcqRel);
@@ -622,6 +651,18 @@ impl PageTable {
     fn note_change(&self, i: usize) {
         let seq = self.map_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.stamp[i].store(seq as u32, Ordering::Relaxed);
+        self.undo(i);
+    }
+
+    /// Clears page `i`'s done bit; a name skipped for it this frame is set
+    /// again (it must still reach the next take).
+    fn undo(&self, i: usize) {
+        let bit = 1u64 << (i % 64);
+        if self.done[i / 64].fetch_and(!bit, Ordering::AcqRel) & bit != 0
+            && self.skipped[i / 64].fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        {
+            self.set_named(i, i + 1, false);
+        }
     }
 
     /// The number of slot changes so far (map, remap, unmap, section drop):
@@ -830,6 +871,8 @@ impl PageTable {
     pub fn take_newly_named(&self, frame: u32) -> NewlyNamed {
         let mut inner = self.lock();
         inner.frame = frame;
+        let use_done = done_on();
+        self.clear_done_for(&mut inner, frame);
         let mut out = NewlyNamed::default();
         let mut seen: HashSet<PhysPage> = HashSet::default();
         for (sw, sum) in self.summary.iter().enumerate() {
@@ -839,6 +882,10 @@ impl PageTable {
                 let w = sw * 64 + s.trailing_zeros() as usize;
                 s &= s - 1;
                 let mut bits = self.named[w].swap(0, Ordering::AcqRel);
+                if use_done {
+                    bits &= !self.done[w].load(Ordering::Acquire);
+                }
+                let mut now_done = 0u64;
                 while bits != 0 {
                     let i = w * 64 + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
@@ -854,13 +901,51 @@ impl PageTable {
                         Some(info) => {
                             info.stamp = frame;
                             out.stamped += 1;
+                            now_done |= 1u64 << (i % 64);
                         }
                         None => out.back.push(phys),
+                    }
+                }
+                if use_done && now_done != 0 {
+                    // Aliases seen before in this take were skipped above
+                    // (`seen`) and are not marked: a later take does them.
+                    if self.done[w].fetch_or(now_done, Ordering::AcqRel) == 0 {
+                        inner.done_words.push(w as u32);
                     }
                 }
             }
         }
         out
+    }
+
+    /// A submission of `frame` begins: the done bits of another frame are
+    /// cleared before its names (so a page named once a frame is taken, and
+    /// stamped, every frame). The engine calls it before naming.
+    pub fn start_frame(&self, frame: u32) {
+        let mut inner = self.lock();
+        self.clear_done_for(&mut inner, frame);
+    }
+
+    fn clear_done_for(&self, inner: &mut Inner, frame: u32) {
+        if inner.done_frame != Some(frame) {
+            for w in std::mem::take(&mut inner.done_words) {
+                self.done[w as usize].store(0, Ordering::Release);
+                self.skipped[w as usize].store(0, Ordering::Release);
+            }
+            inner.done_frame = Some(frame);
+        }
+    }
+
+    /// Clears the done bits of every virtual page `phys` shows at (its
+    /// backing is about to go).
+    fn undo_aliases(&self, inner: &Inner, phys: PhysPage) {
+        if let Some(vas) = inner.aliases.get(&phys) {
+            for &va in vas {
+                if let Some(i) = self.index(va) {
+                    self.undo(i);
+                }
+            }
+        }
     }
 
     /// Records the backing made for `phys` (stamped with the frame of the
@@ -929,6 +1014,7 @@ impl PageTable {
         if inner.bound_rev.get(&b).map(Vec::as_slice) != Some(&[park][..]) {
             return None;
         }
+        self.undo_aliases(&inner, phys);
         let out = inner.forget_backing(phys);
         self.note_parked(&inner);
         out
@@ -1103,6 +1189,7 @@ impl PageTable {
             if needed {
                 continue;
             }
+            self.undo_aliases(&inner, phys);
             if let Some(b) = inner.forget_backing(phys) {
                 out.push((phys, b));
             }
@@ -1535,6 +1622,32 @@ mod tests {
         assert_eq!(t.counters().outside, 2);
         t.name(Range::new(A, 0)); // empty: nothing
         assert_eq!(t.take_newly_named(2), NewlyNamed::default());
+    }
+
+    /// Main 12-04: a backed page taken in this frame is skipped by later
+    /// names of the frame; a remap names it again; a new frame takes it
+    /// (and stamps it) again.
+    #[test]
+    fn done_pages_are_skipped_within_a_frame_and_remaps_name_again() {
+        let t = PageTable::new(W);
+        t.map(A, p(1, 0));
+        t.start_frame(7);
+        t.name(Range::new(A, 1));
+        assert_eq!(t.take_newly_named(7).back, vec![p(1, 0)]);
+        t.set_backing(p(1, 0), b(0));
+        t.name(Range::new(A, 1));
+        assert_eq!(t.take_newly_named(7).stamped, 1); // backed now: taken, done
+        t.name(Range::new(A, 1));
+        assert_eq!(t.take_newly_named(7), NewlyNamed::default()); // skipped
+        // A remap after a skipped name: the new page is taken.
+        t.name(Range::new(A, 1));
+        t.map(A, p(2, 0));
+        assert_eq!(t.take_newly_named(7).back, vec![p(2, 0)]);
+        // Next frame: named and stamped again.
+        t.set_backing(p(2, 0), b(1));
+        t.start_frame(8);
+        t.name(Range::new(A, 1));
+        assert_eq!(t.take_newly_named(8).stamped, 1);
     }
 
     /// 100k random operations against a naive model (WP-M1's own test).

@@ -71,6 +71,22 @@ pub struct ImageArena {
     said: Option<std::time::Instant>,
     /// Blocks being drained (`pick_drain`): no new place goes into them.
     draining: Vec<u32>,
+    /// Emptied blocks held before they go back to the driver (`quarantine_ms`).
+    quarantine: Vec<(vk::DeviceMemory, u64, std::time::Instant)>,
+}
+
+/// Main 12-04 (runs 1319/1320: device lost with the drain freeing blocks;
+/// 1321 with empty blocks kept: none): an emptied block goes back to the
+/// driver this long after (`VICTORY_VK_ARENA_QUARANTINE_MS`, default 5000;
+/// 0: at once, as before).
+fn quarantine_ms() -> u64 {
+    static Q: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| {
+        std::env::var("VICTORY_VK_ARENA_QUARANTINE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5000)
+    })
 }
 
 impl ImageArena {
@@ -83,6 +99,35 @@ impl ImageArena {
             in_use: 0,
             said: None,
             draining: Vec::new(),
+            quarantine: Vec::new(),
+        }
+    }
+
+    /// Hands an emptied block's memory back, after the quarantine.
+    fn let_go(&mut self, dev: &ash::Device, memory: vk::DeviceMemory, bytes: u64) {
+        if quarantine_ms() == 0 {
+            self.driver_bytes -= bytes;
+            release(dev, memory, bytes);
+            return;
+        }
+        self.quarantine.push((memory, bytes, std::time::Instant::now()));
+    }
+
+    /// Releases the quarantined blocks whose time is up.
+    fn sweep(&mut self, dev: &ash::Device) {
+        if self.quarantine.is_empty() {
+            return;
+        }
+        let q = std::time::Duration::from_millis(quarantine_ms());
+        let mut i = 0;
+        while i < self.quarantine.len() {
+            if self.quarantine[i].2.elapsed() >= q {
+                let (m, bytes, _) = self.quarantine.swap_remove(i);
+                self.driver_bytes -= bytes;
+                release(dev, m, bytes);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -124,6 +169,7 @@ impl ImageArena {
         if req.size == 0 {
             return Err(Error::Other("image arena: zero-byte request".into()));
         }
+        self.sweep(&dev.device);
         // Prefer a device-local type that isn't host-visible: the ReBAR types
         // are DEVICE_LOCAL too, may come first, and are class C's.
         let ty = (0..dev.mem.memory_type_count)
@@ -229,6 +275,7 @@ impl ImageArena {
 
     /// Returns a place (called by the retire queue, after the image's last use).
     pub fn free(&mut self, dev: &ash::Device, place: ImagePlace) {
+        self.sweep(dev);
         let bi = place.block as usize;
         let b = self
             .blocks
@@ -240,8 +287,7 @@ impl ImageArena {
         crate::vram::placed(-(place.size as i64));
         if b.dedicated {
             let block = self.blocks[bi].take().expect("checked above");
-            self.driver_bytes -= block.bytes;
-            release(dev, block.memory, block.bytes);
+            self.let_go(dev, block.memory, block.bytes);
             return;
         }
         give_back(&mut b.free, place.offset, place.size);
@@ -250,6 +296,12 @@ impl ImageArena {
             return;
         }
         self.draining.retain(|&d| d as usize != bi);
+        // `VICTORY_VK_ARENA_KEEP_EMPTY=1` (diagnostic, main 12-04, runs
+        // 1319/1320 device lost with the drain): empty blocks stay.
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *KEEP.get_or_init(|| std::env::var("VICTORY_VK_ARENA_KEEP_EMPTY").as_deref() == Ok("1")) {
+            return;
+        }
         // An empty standard block stays warm as the one spare; any further
         // empty block goes back to the driver.
         let spare_elsewhere = self
@@ -259,8 +311,7 @@ impl ImageArena {
             .any(|(i, s)| i != bi && s.as_ref().is_some_and(|o| !o.dedicated && o.used == 0));
         if spare_elsewhere {
             let block = self.blocks[bi].take().expect("checked above");
-            self.driver_bytes -= block.bytes;
-            release(dev, block.memory, block.bytes);
+            self.let_go(dev, block.memory, block.bytes);
         }
     }
 
