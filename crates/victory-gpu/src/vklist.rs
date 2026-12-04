@@ -2823,10 +2823,14 @@ impl Args<'_> {
         };
         host_views(host, memory.is_some())?;
         self.note_unwritten_tables(host);
-        if rec.crumbs_on() {
+        if rec.crumbs_on() || victory_vk::list::card_time::on() {
             // Run 1117: a fault report names the call's shader (for a draw,
-            // its last bound stage's).
-            rec.tag_calls(u64::from_str_radix(&shader.hash, 16).unwrap_or(0));
+            // its last bound stage's). Card time (12-04) charges by it too.
+            let tag = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);
+            rec.tag_calls(tag);
+            if victory_vk::list::card_time::on() {
+                victory_vk::list::card_time::name(tag, shader.program_name().as_deref().unwrap_or(""));
+            }
         }
         let words = user_words(
             &host.user_data,

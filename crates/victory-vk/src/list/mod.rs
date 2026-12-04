@@ -35,6 +35,7 @@
 //! call into [`crate::query`] (WP-18).
 
 pub mod indirect;
+pub mod card_time;
 mod programs;
 #[cfg(test)]
 mod test_shaders;
@@ -331,6 +332,8 @@ pub struct CmdArena {
     /// `ts_used` slots are taken in the current recording.
     ts_pools: Vec<vk::QueryPool>,
     ts_used: u32,
+    /// Card-time marks (`VICTORY_VK_CARD_TIME=1`), made at the first mark.
+    marks: Option<card_time::Marks>,
     /// The arena's clamp rings ([`Recorder::indirect`]), made on demand;
     /// `ring_at` is the one slots come from now (checkout resets them all).
     rings: Vec<indirect::ClampRing>,
@@ -395,6 +398,7 @@ impl CmdArena {
             used: 0,
             ts_pools: Vec::new(),
             ts_used: 0,
+            marks: None,
             rings: Vec::new(),
             ring_at: 0,
             table: None,
@@ -623,6 +627,9 @@ impl CmdArenaPool {
                 vk::CommandPoolResetFlags::empty()
             };
             let reset = unsafe { dev.device.reset_command_pool(a.pool, flags) };
+            if let Some(m) = a.marks.as_mut() {
+                m.harvest(&dev.device, f64::from(dev.props.limits.timestamp_period));
+            }
             return match reset {
                 Ok(()) => {
                     a.used = 0;
@@ -658,6 +665,7 @@ impl CmdArenaPool {
             used: 0,
             ts_pools: Vec::new(),
             ts_used: 0,
+            marks: None,
             rings: Vec::new(),
             ring_at: 0,
             table: None,
@@ -712,6 +720,9 @@ impl CmdArenaPool {
             }
             for r in &a.rv_rings {
                 dev.free(&r.buf);
+            }
+            if let Some(m) = a.marks {
+                m.destroy(&dev.device);
             }
             // SAFETY: idle by the caller's wait; the pool owns its buffers.
             unsafe {
@@ -1270,6 +1281,10 @@ impl Recorder {
             pass_layers: 1,
             open_queries: 0,
             fail: None,
+        })
+        .map(|mut r: Recorder| {
+            r.card_mark(card_time::OWN);
+            r
         })
     }
 
@@ -1952,9 +1967,27 @@ impl Recorder {
         self.call_ctx = ctx;
     }
 
+    /// A card-time mark (`card_time`): the time from here to the next mark
+    /// is charged to `label`.
+    fn card_mark(&mut self, label: u64) {
+        if !card_time::on() {
+            return;
+        }
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        if arena.marks.is_none() {
+            arena.marks = card_time::Marks::new(&self.dev);
+        }
+        if let Some(m) = arena.marks.as_mut() {
+            m.mark(&self.dev, self.cb, label);
+        }
+    }
+
     /// A breadcrumb before one of the recorder's own writing commands, named
     /// by `op` and `detail` (run 1121).
     fn crumb_op(&mut self, op: crate::sync::CrumbOp, detail: u64) {
+        self.card_mark(card_time::OWN);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
             // SAFETY: recording; the marker is an opaque value the driver
@@ -1967,6 +2000,7 @@ impl Recorder {
 
     /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
     fn crumb(&mut self) {
+        self.card_mark(self.call_tag);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
             // SAFETY: recording; the marker is an opaque value the driver
@@ -2712,6 +2746,7 @@ impl Recorder {
     /// Ends the open pass and command buffer; the segment goes to the list.
     fn close_segment(&mut self) -> Result<()> {
         self.end_pass();
+        self.card_mark(card_time::END);
         // SAFETY: `cb` is recording and no pass is open.
         let ended = unsafe { self.dev.end_command_buffer(self.cb) }
             .map_err(|r| Error::vk("vkEndCommandBuffer", r));
@@ -2734,6 +2769,7 @@ impl Recorder {
         self.cb = cb;
         self.wait = wait;
         self.st.reemit_all();
+        self.card_mark(card_time::OWN);
         Ok(())
     }
 

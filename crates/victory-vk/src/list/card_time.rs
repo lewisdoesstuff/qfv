@@ -1,0 +1,180 @@
+//! Card time per program (main 12-04, `VICTORY_VK_CARD_TIME=1`).
+//!
+//! The recorder writes a timestamp before each draw and dispatch (and at the
+//! start and end of each command buffer). The gap between two timestamps is
+//! charged to the program of the call recorded after the first one (the
+//! frontend's `tag_calls`, its shader hash). The arena's marks are read when
+//! the arena is checked out again (its lists have finished on the card by
+//! then), and a report of the busiest programs is logged every 10 s.
+//!
+//! Timestamps are written at `ALL_COMMANDS`: each one lands when all earlier
+//! work is done, so an interval is roughly the extra time the call took on
+//! top of what was already running. Work on overlapping queues counts twice.
+
+use ash::vk;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// The interval after this mark is not charged (a command buffer ended).
+pub(crate) const END: u64 = u64::MAX;
+/// The recorder's own work: barriers, copies, clears, the start of a list.
+pub(crate) const OWN: u64 = u64::MAX - 1;
+/// Marks per arena between two checkouts; later ones are dropped.
+const PER_ARENA: u32 = 32768;
+
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CARD_TIME").is_ok_and(|v| v == "1"))
+}
+
+#[derive(Default)]
+struct Books {
+    by_label: HashMap<u64, (f64, u64)>,
+    names: HashMap<u64, String>,
+    busy_ms: f64,
+    lists: u64,
+    dropped: u64,
+    since: Option<Instant>,
+}
+
+fn books() -> &'static Mutex<Books> {
+    static B: OnceLock<Mutex<Books>> = OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+/// Names `label` (a shader hash) in the reports.
+pub fn name(label: u64, name: &str) {
+    let mut b = books().lock().unwrap_or_else(|e| e.into_inner());
+    b.names.entry(label).or_insert_with(|| name.to_string());
+}
+
+/// One arena's timestamp marks.
+pub(crate) struct Marks {
+    pool: vk::QueryPool,
+    labels: Vec<u64>,
+    dropped: u64,
+}
+
+impl Marks {
+    pub(crate) fn new(d: &ash::Device) -> Option<Marks> {
+        let ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(PER_ARENA);
+        // SAFETY: a valid create info; destroyed by `destroy`.
+        let pool = unsafe { d.create_query_pool(&ci, None) }.ok()?;
+        // SAFETY: `hostQueryReset` is enabled (device.rs); the pool is new.
+        unsafe { d.reset_query_pool(pool, 0, PER_ARENA) };
+        Some(Marks {
+            pool,
+            labels: Vec::new(),
+            dropped: 0,
+        })
+    }
+
+    /// A timestamp into `cb` charged to `label` until the next one.
+    pub(crate) fn mark(&mut self, d: &ash::Device, cb: vk::CommandBuffer, label: u64) {
+        let slot = self.labels.len() as u32;
+        if slot >= PER_ARENA {
+            self.dropped += 1;
+            return;
+        }
+        // SAFETY: recording; the slot was reset on the host and is used once
+        // between checkouts.
+        unsafe {
+            d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, slot)
+        };
+        self.labels.push(label);
+    }
+
+    /// Reads the marks of lists that have finished (the arena came back),
+    /// charges the intervals and resets the slots.
+    pub(crate) fn harvest(&mut self, d: &ash::Device, period_ns: f64) {
+        let n = self.labels.len();
+        if n == 0 {
+            return;
+        }
+        let mut t = vec![0u64; n];
+        // SAFETY: the arena's lists have finished; the slots 0..n were
+        // written. No WAIT: a slot not written (a list never submitted)
+        // returns NOT_READY and is skipped.
+        let ok = unsafe {
+            d.get_query_pool_results(self.pool, 0, &mut t, vk::QueryResultFlags::TYPE_64)
+        }
+        .is_ok();
+        let mut b = books().lock().unwrap_or_else(|e| e.into_inner());
+        if ok {
+            for i in 0..n.saturating_sub(1) {
+                let label = self.labels[i];
+                if label == END {
+                    b.lists += 1;
+                    continue;
+                }
+                let (a, z) = (t[i], t[i + 1]);
+                if z < a {
+                    continue;
+                }
+                let ms = (z - a) as f64 * period_ns / 1e6;
+                // A gap over a second is a list that waited (not work).
+                if ms > 1000.0 {
+                    continue;
+                }
+                let e = b.by_label.entry(label).or_default();
+                e.0 += ms;
+                e.1 += 1;
+                b.busy_ms += ms;
+            }
+        }
+        b.dropped += std::mem::take(&mut self.dropped);
+        let now = Instant::now();
+        let since = *b.since.get_or_insert(now);
+        let secs = now.duration_since(since).as_secs_f64();
+        if secs >= 10.0 {
+            report(&mut b, secs);
+            b.since = Some(now);
+        }
+        drop(b);
+        // SAFETY: the lists that wrote the slots have finished.
+        unsafe { d.reset_query_pool(self.pool, 0, n as u32) };
+        self.labels.clear();
+    }
+
+    pub(crate) fn destroy(self, d: &ash::Device) {
+        // SAFETY: the arena's lists have finished (the pool's destroy waits).
+        unsafe { d.destroy_query_pool(self.pool, None) };
+    }
+}
+
+fn report(b: &mut Books, secs: f64) {
+    let mut v: Vec<(u64, f64, u64)> = b.by_label.iter().map(|(k, e)| (*k, e.0, e.1)).collect();
+    v.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let busy = b.busy_ms;
+    tracing::info!(
+        secs = format!("{secs:.1}"),
+        busy_ms_per_s = format!("{:.0}", busy / secs),
+        lists = b.lists,
+        programs = v.len(),
+        dropped = b.dropped,
+        "vk card time (VICTORY_VK_CARD_TIME): charged card ms per wall second"
+    );
+    for (label, ms, calls) in v.iter().take(40) {
+        let name = match *label {
+            OWN => "(recorder: barriers, copies, clears, list start)".to_string(),
+            0 => "(untagged)".to_string(),
+            l => b.names.get(&l).cloned().unwrap_or_default(),
+        };
+        tracing::info!(
+            "vk card time:   {:7.1} ms/s {:5.1}%  {:7} calls  {:7.3} ms/call  {:016x} {}",
+            ms / secs,
+            100.0 * ms / busy.max(1e-9),
+            calls,
+            ms / (*calls).max(1) as f64,
+            label,
+            name
+        );
+    }
+    b.by_label.clear();
+    b.busy_ms = 0.0;
+    b.lists = 0;
+    b.dropped = 0;
+}
