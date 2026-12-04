@@ -91,6 +91,51 @@ pub fn host_buf(bytes: u64, made: bool) {
     }
 }
 
+type Sites = std::collections::HashMap<u64, (&'static std::panic::Location<'static>, u64)>;
+static SITES: std::sync::Mutex<Option<Sites>> = std::sync::Mutex::new(None);
+
+/// Which call site made each live mapped buffer (main 12-04: "other mapped
+/// host buffers" grew ~650 MB every 15 s in runs 1300-1304). `at` is
+/// `Some` when made, `None` when freed.
+pub(crate) fn host_buf_site(
+    buffer: ash::vk::Buffer,
+    _bytes: u64,
+    at: Option<&'static std::panic::Location<'static>>,
+) {
+    use ash::vk::Handle;
+    let mut m = SITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = m.get_or_insert_with(Default::default);
+    match at {
+        Some(at) => {
+            m.insert(buffer.as_raw(), (at, _bytes));
+        }
+        None => {
+            m.remove(&buffer.as_raw());
+        }
+    }
+}
+
+/// The live mapped buffers by call site, largest first: `file:line=MB/count`.
+pub fn host_buf_sites() -> String {
+    let m = SITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(m) = m.as_ref() else {
+        return String::new();
+    };
+    let mut by: std::collections::HashMap<String, (u64, u64)> = Default::default();
+    for (at, bytes) in m.values() {
+        let e = by.entry(format!("{}:{}", at.file(), at.line())).or_default();
+        e.0 += bytes;
+        e.1 += 1;
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    v.iter()
+        .take(6)
+        .map(|(k, (b, n))| format!("{k}={}MB/{n}", b >> 20))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The release made a one-off overflow buffer of `bytes`. Returns its
 /// ordinal (1 for the first), exact even when two threads make one at once.
 pub(crate) fn overflow(bytes: u64) -> u64 {

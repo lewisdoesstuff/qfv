@@ -1031,6 +1031,9 @@ impl Side {
         if !readers_of().is_empty() {
             note_readers(&roots[1], shader, "dispatch");
         }
+        if !describe_programs().is_empty() {
+            describe_call(&roots[1], shader, "dispatch");
+        }
         if kind_check_on() {
             kind_check(&roots[1], shader);
         }
@@ -3279,6 +3282,56 @@ fn readers_of() -> &'static [u64] {
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default()
     })
+}
+
+/// `VICTORY_VK_DESCRIBE_PROGRAMS=name,...` (main 12-04: GatherCopy takes
+/// 32 ms a call on vk): the first 4 calls of each named program log every
+/// resource the program uses: root views with their home class, table
+/// views as recorded (texture id and size where one).
+fn describe_programs() -> &'static [String] {
+    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        std::env::var("VICTORY_VK_DESCRIBE_PROGRAMS")
+            .map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn describe_call(roots: &[Root], shader: &Shader, call: &str) {
+    use std::fmt::Write;
+    let Some(name) = shader.program_name() else { return };
+    if !describe_programs().iter().any(|w| name.contains(w.as_str())) {
+        return;
+    }
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    {
+        let mut m = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(name.clone()).or_default();
+        *n += 1;
+        if *n > 4 {
+            return;
+        }
+    }
+    let Some(t) = shader.translated() else { return };
+    let mut out = roots_text(roots);
+    for u in &t.used {
+        let _ = write!(out, "
+    use {:?} {:?} slot {} off {} reg {}", u.kind, u.root, u.slot, u.table_offset_dwords * 4, u.lower_bound);
+        if u.root == RootType::Table
+            && let Some(Root::Table(table)) = roots.get(usize::from(u.slot))
+        {
+            let at = table + u64::from(u.table_offset_dwords) * 4;
+            let view = crate::descriptor::view(at);
+            if let Some(tex) = view.as_ref().and_then(crate::vkdesc::texture_of) {
+                let e = flip::extent_of(&tex);
+                let _ = write!(out, " tex id {} {}x{} fmt {}", tex.id(), e.width, e.height, tex.texture().format.as_raw());
+            }
+            let v = view.as_ref().map(|v| format!("{v:?}").chars().take(220).collect::<String>());
+            let _ = write!(out, " view {v:?}");
+        }
+    }
+    tracing::info!(call, name, shader = %shader.hash, "vk: a described program's resources{out}");
 }
 
 fn note_readers(roots: &[Root], shader: &Shader, call: &str) {

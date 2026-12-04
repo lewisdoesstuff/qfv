@@ -4,6 +4,24 @@
 
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 
+/// `VICTORY_VK_MEM_PRIO=1` (main 12-04, run 1306: the process holds 15.1 GB
+/// dedicated + 6.0 GB shared; ~2.5 GB of device-local allocations were
+/// demoted, and none had a priority): VK_EXT_memory_priority values per
+/// allocator, so the driver demotes the sparse pool (title memory, much of
+/// it cold) before image arenas and the class C BAR arena. `None`: off.
+pub fn priority(site: Site) -> Option<f32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_VK_MEM_PRIO").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    Some(match site {
+        Site::Sparse => 0.25,
+        Site::Images => 0.75,
+        Site::Bar => 1.0,
+        Site::Buffer => 0.75,
+    })
+}
+
 /// Who made the memory.
 #[derive(Clone, Copy, Debug)]
 pub enum Site {

@@ -921,6 +921,7 @@ impl Device {
 
     /// A buffer with its own memory (device address on), mapped if the
     /// memory is host visible.
+    #[track_caller]
     pub fn buffer(
         &self,
         size: u64,
@@ -967,6 +968,7 @@ impl Device {
         };
         if !mapped.is_null() {
             crate::mem::hostmem::host_buf(size, true);
+            crate::mem::hostmem::host_buf_site(buffer, size, Some(std::panic::Location::caller()));
         }
         Ok(Buf {
             buffer,
@@ -980,6 +982,7 @@ impl Device {
     pub fn free(&self, b: &Buf) {
         if !b.mapped.is_null() {
             crate::mem::hostmem::host_buf(b.size, false);
+            crate::mem::hostmem::host_buf_site(b.buffer, b.size, None);
         } else {
             crate::vram::freed(crate::vram::Site::Buffer, b.size);
         }

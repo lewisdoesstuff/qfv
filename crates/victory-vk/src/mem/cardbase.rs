@@ -47,6 +47,13 @@ unsafe impl Sync for CardBase {}
 
 impl Drop for CardBase {
     fn drop(&mut self) {
+        // The host-buffer books (`Device::free` keeps them; this frees
+        // directly). Main 12-04: without it "other mapped host buffers" read
+        // as a 6 GB leak (runs 1300-1305).
+        if !self.buf.mapped.is_null() {
+            crate::mem::hostmem::host_buf(self.buf.size, false);
+            crate::mem::hostmem::host_buf_site(self.buf.buffer, self.buf.size, None);
+        }
         // SAFETY: the last holder is the release's retire closure, which runs
         // after its epoch (see `register`), so the card is done with it.
         unsafe {

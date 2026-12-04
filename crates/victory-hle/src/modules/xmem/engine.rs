@@ -734,9 +734,113 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
             s.engine.give_up(page);
             EXCEPTION_CONTINUE_EXECUTION
         }
-        Touch::Opened(_) | Touch::Watched(_) | Touch::Fetch(_) | Touch::Wait(_) => {
+        t @ (Touch::Opened(_) | Touch::Watched(_) | Touch::Fetch(_) | Touch::Wait(_)) => {
+            if fault_sites::on() {
+                let what = match t {
+                    Touch::Fetch(_) => 0,
+                    Touch::Wait(_) => 1,
+                    Touch::Opened(_) => 2,
+                    _ => 3,
+                };
+                fault_sites::note(what, addr, write, record.ExceptionAddress as usize);
+            }
             EXCEPTION_CONTINUE_EXECUTION
         }
+    }
+}
+
+/// `VICTORY_VK_FAULT_SITES=1` (main 12-04, WPR run 1300: ~250 fetches and
+/// ~2,900 guard faults a frame on title threads): every 10 s, the title
+/// code addresses and 64 KiB title pages that fault most, by kind.
+mod fault_sites {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    const KINDS: [&str; 4] = ["fetch", "wait", "guard", "watched"];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_FAULT_SITES").as_deref() == Ok("1"))
+    }
+
+    #[derive(Default)]
+    struct Books {
+        // (kind, write, rip) and (kind, write, page) -> count
+        by_rip: HashMap<(u8, bool, usize), u64>,
+        by_page: HashMap<(u8, bool, usize), u64>,
+        since: Option<Instant>,
+    }
+
+    fn books() -> &'static Mutex<Books> {
+        static B: OnceLock<Mutex<Books>> = OnceLock::new();
+        B.get_or_init(Default::default)
+    }
+
+    pub(super) fn note(kind: u8, addr: usize, write: bool, rip: usize) {
+        let _ = rip;
+        let mut b = books().lock().unwrap_or_else(|e| e.into_inner());
+        *b.by_rip.entry((kind, write, rip)).or_default() += 1;
+        *b.by_page.entry((kind, write, addr & !0xFFFF)).or_default() += 1;
+        let now = Instant::now();
+        let since = *b.since.get_or_insert(now);
+        if now.duration_since(since).as_secs() < 10 {
+            return;
+        }
+        b.since = Some(now);
+        for k in 0..4u8 {
+            let mut r: Vec<_> = b.by_rip.iter().filter(|e| e.0.0 == k).collect();
+            if r.is_empty() {
+                continue;
+            }
+            let total: u64 = r.iter().map(|e| *e.1).sum();
+            r.sort_by(|x, y| y.1.cmp(x.1));
+            let rips: Vec<String> = r
+                .iter()
+                .take(12)
+                .map(|e| {
+                    let base = module_base(e.0.2);
+                    format!("{}{:#x}+{:#x}={}", if e.0.1 { "W" } else { "R" }, base, e.0.2.wrapping_sub(base), e.1)
+                })
+                .collect();
+            let mut p: Vec<_> = b.by_page.iter().filter(|e| e.0.0 == k).collect();
+            p.sort_by(|x, y| y.1.cmp(x.1));
+            let pages: Vec<String> = p
+                .iter()
+                .take(12)
+                .map(|e| format!("{}{:#x}={}", if e.0.1 { "W" } else { "R" }, e.0.2, e.1))
+                .collect();
+            tracing::info!(
+                kind = KINDS[k as usize],
+                total,
+                distinct_sites = r.len(),
+                distinct_pages = p.len(),
+                "vk fault sites (VICTORY_VK_FAULT_SITES, 10 s): sites [{}] pages [{}]",
+                rips.join(" "),
+                pages.join(" ")
+            );
+        }
+        b.by_rip.clear();
+        b.by_page.clear();
+    }
+
+    /// The base of the module holding `rip` (0 when none).
+    fn module_base(rip: usize) -> usize {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleHandleExW,
+        };
+        let mut h = std::ptr::null_mut();
+        // SAFETY: FROM_ADDRESS reads `rip` as an address only; UNCHANGED_REFCOUNT
+        // takes no reference.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                rip as *const u16,
+                &mut h,
+            )
+        };
+        if ok == 0 { 0 } else { h as usize }
     }
 }
 

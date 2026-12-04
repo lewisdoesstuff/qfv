@@ -250,10 +250,15 @@ fn allocate(
 ) -> Result<vk::DeviceMemory> {
     let mut flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let ai = vk::MemoryAllocateInfo::default()
+    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+        .priority(crate::vram::priority(crate::vram::Site::Sparse).unwrap_or(0.5));
+    let mut ai = vk::MemoryAllocateInfo::default()
         .allocation_size(size)
         .memory_type_index(memory_type)
         .push_next(&mut flags);
+    if crate::vram::priority(crate::vram::Site::Sparse).is_some() {
+        ai = ai.push_next(&mut prio);
+    }
     // SAFETY: valid allocate info; freed by `destroy` (or by the caller on
     // an error path).
     unsafe { dev.device.allocate_memory(&ai, None) }.map_err(|r| Error::vk(what, r))

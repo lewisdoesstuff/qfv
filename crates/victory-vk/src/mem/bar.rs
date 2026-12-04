@@ -203,10 +203,15 @@ impl BarArena {
             // size, and a mapping any longer could not land in it.
             let mut flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default()
+            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+                .priority(crate::vram::priority(crate::vram::Site::Bar).unwrap_or(0.5));
+            let mut ai = vk::MemoryAllocateInfo::default()
                 .allocation_size(len)
                 .memory_type_index(ty)
                 .push_next(&mut flags);
+            if crate::vram::priority(crate::vram::Site::Bar).is_some() {
+                ai = ai.push_next(&mut prio);
+            }
             // SAFETY: valid allocate info; the memory is ours.
             let memory = unsafe { dev.device.allocate_memory(&ai, None) }
                 .map_err(|r| Error::vk("vkAllocateMemory", r))?;

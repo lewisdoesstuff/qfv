@@ -279,7 +279,7 @@ pub(crate) fn tick() {
     {
         return;
     }
-    tracing::info!(reason = "periodic", "{}", format_line(&read()));
+    tracing::info!(reason = "periodic", sites = %victory_vk::mem::hostmem::host_buf_sites(), "{}", format_line(&read()));
 }
 
 /// Both lines now, with the reason (a loss, the exit): this one and the

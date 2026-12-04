@@ -28,8 +28,86 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_CARD_TIME").is_ok_and(|v| v == "1"))
 }
 
+/// One command-buffer segment on the card (`VICTORY_VK_CARD_TIMELINE`).
+struct Seg {
+    start: u64,
+    end: u64,
+    calls: u32,
+    top: Vec<(u64, f64)>,
+}
+
+/// `VICTORY_VK_CARD_TIMELINE=<s>` (main 12-04: frames alternate ~70 / ~550
+/// ms on vk): the segments harvested from <s> seconds after the first
+/// harvest, for 3 s, logged once as a timeline (start, length, gap to the
+/// last end, calls, top programs).
+fn timeline_from() -> Option<f64> {
+    static T: OnceLock<Option<f64>> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("VICTORY_VK_CARD_TIMELINE").ok().and_then(|v| v.parse().ok()))
+}
+
+fn timeline_due(b: &mut Books) -> bool {
+    let Some(from) = timeline_from() else { return false };
+    if b.timeline_done {
+        return false;
+    }
+    let t0 = *b.t0.get_or_insert_with(Instant::now);
+    let s = t0.elapsed().as_secs_f64();
+    if s < from {
+        return false;
+    }
+    if s < from + 3.0 {
+        return true;
+    }
+    b.timeline_done = true;
+    dump_timeline(b);
+    false
+}
+
+fn dump_timeline(b: &mut Books) {
+    let mut segs = std::mem::take(&mut b.segs);
+    segs.sort_by_key(|s| s.start);
+    let Some(t0) = segs.first().map(|s| s.start) else { return };
+    let period = PERIOD_NS.get().copied().unwrap_or(1.0);
+    let ms = |t: u64| t.saturating_sub(t0) as f64 * period / 1e6;
+    let mut last_end = t0;
+    let mut busy_to = t0;
+    let mut idle = 0.0;
+    tracing::info!(segments = segs.len(), "vk card timeline (VICTORY_VK_CARD_TIMELINE): start ms, length ms, gap ms (card idle before it), calls, top programs");
+    for s in &segs {
+        let gap = if s.start > busy_to { (s.start - busy_to) as f64 * period / 1e6 } else { 0.0 };
+        idle += gap;
+        let names: Vec<String> = s
+            .top
+            .iter()
+            .map(|(l, m)| {
+                let n = match *l {
+                    OWN => "own".to_string(),
+                    l => b.names.get(&l).map(|n| n.chars().take(40).collect()).unwrap_or_else(|| format!("{l:x}")),
+                };
+                format!("{n}:{m:.2}")
+            })
+            .collect();
+        tracing::info!(
+            "vk card timeline: {:9.2} {:7.2} {:7.2} {:5} {}",
+            ms(s.start),
+            (s.end - s.start) as f64 * period / 1e6,
+            gap,
+            s.calls,
+            names.join(" ")
+        );
+        last_end = last_end.max(s.end);
+        busy_to = busy_to.max(s.end);
+    }
+    tracing::info!(span_ms = format!("{:.1}", ms(last_end)), idle_ms = format!("{idle:.1}"), "vk card timeline: end");
+}
+
+static PERIOD_NS: OnceLock<f64> = OnceLock::new();
+
 #[derive(Default)]
 struct Books {
+    segs: Vec<Seg>,
+    t0: Option<Instant>,
+    timeline_done: bool,
     by_label: HashMap<u64, (f64, u64)>,
     names: HashMap<u64, String>,
     busy_ms: f64,
@@ -90,6 +168,7 @@ impl Marks {
     /// Reads the marks of lists that have finished (the arena came back),
     /// charges the intervals and resets the slots.
     pub(crate) fn harvest(&mut self, d: &ash::Device, period_ns: f64) {
+        let _ = PERIOD_NS.set(period_ns);
         let n = self.labels.len();
         if n == 0 {
             return;
@@ -103,6 +182,34 @@ impl Marks {
         }
         .is_ok();
         let mut b = books().lock().unwrap_or_else(|e| e.into_inner());
+        if ok && timeline_due(&mut b) {
+            // Segments: from the mark after an END (or the first) to the END.
+            let mut first = 0usize;
+            for i in 0..n {
+                if self.labels[i] != END {
+                    continue;
+                }
+                let (a, z) = (t[first], t[i]);
+                if z >= a && i > first {
+                    let mut by: HashMap<u64, f64> = HashMap::new();
+                    for j in first..i {
+                        if t[j + 1] >= t[j] {
+                            *by.entry(self.labels[j]).or_default() += (t[j + 1] - t[j]) as f64 * period_ns / 1e6;
+                        }
+                    }
+                    let mut v: Vec<(u64, f64)> = by.into_iter().collect();
+                    v.sort_by(|x, y| y.1.total_cmp(&x.1));
+                    let top: Vec<(u64, f64)> = v.into_iter().take(3).collect();
+                    b.segs.push(Seg {
+                        start: a,
+                        end: z,
+                        calls: (i - first) as u32,
+                        top,
+                    });
+                }
+                first = i + 1;
+            }
+        }
         if ok {
             for i in 0..n.saturating_sub(1) {
                 let label = self.labels[i];

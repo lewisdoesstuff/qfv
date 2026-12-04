@@ -287,9 +287,14 @@ impl ImageArena {
 
 /// Allocates `bytes` of memory of type `ty`.
 fn allocate(dev: &Device, ty: u32, bytes: u64) -> Result<vk::DeviceMemory> {
-    let ai = vk::MemoryAllocateInfo::default()
+    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+        .priority(crate::vram::priority(crate::vram::Site::Images).unwrap_or(0.5));
+    let mut ai = vk::MemoryAllocateInfo::default()
         .allocation_size(bytes)
         .memory_type_index(ty);
+    if crate::vram::priority(crate::vram::Site::Images).is_some() {
+        ai = ai.push_next(&mut prio);
+    }
     // SAFETY: a valid allocate info for a memory type the device reported.
     // The memory is returned through `release`.
     let m = unsafe { dev.device.allocate_memory(&ai, None) }
