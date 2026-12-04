@@ -516,7 +516,10 @@ fn direct_indirect_draws() -> bool {
 #[inline]
 fn direct_indirect_dispatch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DISPATCH").as_deref() != Ok("0"))
+    // Wave 34: default OFF — unclamped indirect dispatches intermittently hit
+    // NVIDIA TDR (`device lost at vkQueueSubmit2 (item)`). With `RING_MIN=16 KiB`,
+    // clamped dispatches use ~8 MB VRAM instead of ~554 MB.
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DISPATCH").as_deref() == Ok("1"))
 }
 
 /// One indirect call, resolved (a draw or dispatch the recorder makes once the

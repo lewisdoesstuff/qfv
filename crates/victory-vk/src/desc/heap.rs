@@ -1155,8 +1155,26 @@ impl Heap {
             BufferDesc::Storage { address, len, writable } if len > 0 => {
                 if address % 16 != 0 {
                     let i = usize::from(writable);
-                    let n = MISALIGNED_SSBO[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if n < 8 {
+                    thread_local! {
+                        static MISALIGN_LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0, 0]) };
+                    }
+                    let flushed = MISALIGN_LOCAL
+                        .try_with(|c| {
+                            let mut v = c.get();
+                            v[i] += 1;
+                            if v[i] >= 256 {
+                                let delta = u64::from(v[i]);
+                                v[i] = 0;
+                                c.set(v);
+                                Some(MISALIGNED_SSBO[i].fetch_add(delta, std::sync::atomic::Ordering::Relaxed))
+                            } else {
+                                c.set(v);
+                                None
+                            }
+                        })
+                        .ok()
+                        .flatten();
+                    if matches!(flushed, Some(n) if n < 8) {
                         tracing::warn!(
                             slot,
                             address = format_args!("{address:#x}"),

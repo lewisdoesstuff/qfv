@@ -358,8 +358,10 @@ struct RvRing {
     used: u64,
 }
 
-/// The smallest clamp ring, bytes.
-const RING_MIN: u64 = 1 << 20;
+/// The smallest clamp ring, bytes (Wave 34: 16 KiB instead of 1 MiB saves
+/// ~545 MB VRAM across ~550 command-list arenas while still holding ~500
+/// indirect dispatch slots per arena and growing on demand).
+const RING_MIN: u64 = 16 << 10;
 /// The smallest clamp table, bytes.
 const TABLE_MIN: u64 = 4096;
 /// The smallest set-2 ring, bytes (it is made at least four records long).
