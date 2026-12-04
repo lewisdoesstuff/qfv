@@ -3273,7 +3273,10 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
             std::sync::Mutex<std::collections::HashSet<(String, u8, u32, u32)>>,
         > = std::sync::OnceLock::new();
         for u in t.used.iter().filter(|u| {
-            u.kind == victory_shader::ResourceType::Srv && u.root == RootType::Table
+            matches!(
+                u.kind,
+                victory_shader::ResourceType::Srv | victory_shader::ResourceType::Uav
+            ) && u.root == RootType::Table
         }) {
             let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
@@ -3293,6 +3296,7 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
             if fresh {
                 tracing::info!(
                     shader = shader_hash,
+                    kind = ?u.kind,
                     slot = u.slot,
                     user_data = u.user_data,
                     offset_bytes = u.table_offset_dwords * 4,
@@ -3302,10 +3306,15 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
                     width = w,
                     height = h,
                     view = ?view.as_ref().map(|v| format!("{v:?}").chars().take(160).collect::<String>()),
-                    "vk: a named program's SRV"
+                    "vk: a named program's SRV or UAV"
                 );
             }
-            if let Some(t) = tex {
+            // SRVs are read back too with VICTORY_VK_CAPTURE_SRVS=1.
+            static SRVS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if u.kind == victory_shader::ResourceType::Srv
+                && *SRVS.get_or_init(|| std::env::var("VICTORY_VK_CAPTURE_SRVS").is_ok_and(|v| v == "1"))
+                && let Some(t) = tex
+            {
                 flip::note_uav(Some(t.id()), shader_hash, "");
             }
         }

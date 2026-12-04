@@ -1144,6 +1144,30 @@ fn components_of(mapping: u32) -> [vk::ComponentSwizzle; 4] {
     out
 }
 
+/// A stencil view's mapping. D3D12's X24_G8 and X32_G8 views give the
+/// stencil in green; a Vulkan stencil-aspect view gives it in red. So a read
+/// of green takes red, red and blue read 0 and alpha 1 (vkd3d-proton does the
+/// same). `VICTORY_VK_STENCIL_SWIZZLE=0` leaves the mapping alone.
+fn stencil_components(c: [vk::ComponentSwizzle; 4]) -> [vk::ComponentSwizzle; 4] {
+    use vk::ComponentSwizzle as C;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_VK_STENCIL_SWIZZLE").map_or(true, |v| v != "0")) {
+        return c;
+    }
+    let identity = [C::R, C::G, C::B, C::A];
+    let mut out = c;
+    for (k, slot) in out.iter_mut().enumerate() {
+        let from = if *slot == C::IDENTITY { identity[k] } else { *slot };
+        *slot = match from {
+            C::G => C::R,
+            C::R | C::B => C::ZERO,
+            C::A => C::ONE,
+            other => other,
+        };
+    }
+    out
+}
+
 /// Whether Vulkan can show `image` as a cube (`tex::create` sets
 /// `CUBE_COMPATIBLE` by this rule).
 fn cube_compatible(image: &tex::TextureDesc) -> bool {
@@ -1288,6 +1312,8 @@ pub(crate) fn look(
         format,
         components: if unordered {
             [vk::ComponentSwizzle::IDENTITY; 4]
+        } else if aspect == vk::ImageAspectFlags::STENCIL {
+            stencil_components(components_of(words.map_or(0, |w| w[2])))
         } else {
             components_of(words.map_or(0, |w| w[2]))
         },
