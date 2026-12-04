@@ -94,9 +94,21 @@ pub struct SamplerDesc {
 /// Shards of the view map (hits take one shard's read lock).
 const SHARDS: usize = 16;
 
-/// Wave 11 + Wave 32: 64-way sharded reverse index (`slot & (INDEX_SHARDS - 1)`),
-/// matching `REV_SHARDS = 64` so 6 parallel `sync_pages` threads never serialize.
+/// Wave 11 + Wave 32 + Wave 52: 64-way page-aligned sharded reverse index
+/// (`(slot >> 7) & 63`, 128 slots = 1 full 4 KiB OS page per shard) with
+/// 64-byte cache-line padding per shard mutex. In `sync_pages`, each worker
+/// processes whole 4 KiB pages, so all 128 slots on a page hit ONE uncontended
+/// shard sequentially in L1 instead of bouncing across all 64 mutexes!
 const INDEX_SHARDS: usize = 64;
+const INDEX_PAGE_SHIFT: u32 = 7;
+
+#[inline]
+fn index_shard(slot: u32) -> usize {
+    ((slot as usize) >> INDEX_PAGE_SHIFT) & (INDEX_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct PaddedIndex(Mutex<Index>);
 
 /// One live view: its handle, its descriptor bytes and the frame it was last
 /// used in (an atomic, so a hit needs only the shard's read lock).
@@ -176,7 +188,10 @@ struct Index {
 impl Index {
     #[inline]
     fn slot_idx(slot: u32) -> usize {
-        (slot as usize) / INDEX_SHARDS
+        // Bijective local index stripping the 6 shard bits `(slot >> 7) & 63`:
+        // consecutive slots on a 4 KiB page map to contiguous indices!
+        let s = slot as usize;
+        ((s >> (INDEX_PAGE_SHIFT + 6)) << INDEX_PAGE_SHIFT) | (s & ((1 << INDEX_PAGE_SHIFT) - 1))
     }
 
     /// Removes `image` from the index, returning its slots and their kinds.
@@ -222,8 +237,8 @@ struct ViewShard {
 pub struct ViewCache {
     /// Views, sharded by `key.image` hash.
     shards: Box<[RwLock<ViewShard>]>,
-    /// Reverse index (image → slots), sharded by `slot & (INDEX_SHARDS - 1)`.
-    index: Box<[Mutex<Index>]>,
+    /// Reverse index (image → slots), page-aligned sharded by `(slot >> 7) & 63`.
+    index: Box<[PaddedIndex]>,
     /// Samplers by content (made once per distinct description).
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
     /// The device's function table, kept for the retire closures (set when
@@ -242,7 +257,7 @@ impl ViewCache {
         ViewCache {
             shards: (0..SHARDS).map(|_| RwLock::new(Default::default())).collect(),
             index: (0..INDEX_SHARDS)
-                .map(|_| Mutex::new(Index::default()))
+                .map(|_| PaddedIndex(Mutex::new(Index::default())))
                 .collect(),
             samplers: Mutex::new(HashMap::new()),
             dev: OnceLock::new(),
@@ -319,7 +334,8 @@ impl ViewCache {
     /// (the reverse index; `kind` is the null it gets if the image goes).
     /// A slot names one thing: noting it again moves it.
     pub fn note_slot(&self, image: vk::Image, slot: u32, kind: NullKind) {
-        let mut ix = self.index[(slot as usize) & (INDEX_SHARDS - 1)]
+        let mut ix = self.index[index_shard(slot)]
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let idx = Index::slot_idx(slot);
@@ -350,7 +366,8 @@ impl ViewCache {
     /// `slot` was overwritten with something that is not a view of an image
     /// (a buffer record, a null, a copy): it leaves the reverse index.
     pub fn slot_cleared(&self, slot: u32) {
-        let mut ix = self.index[(slot as usize) & (INDEX_SHARDS - 1)]
+        let mut ix = self.index[index_shard(slot)]
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ix.clear_slot(slot);
@@ -522,7 +539,7 @@ impl ViewCache {
         {
             let distinct: HashSet<vk::Image> = images.into_iter().collect();
             for shard in self.index.iter() {
-                let mut ix = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
                 for &img in &distinct {
                     slots.extend(ix.take_image(img));
                 }

@@ -1800,7 +1800,14 @@ impl SlotMap {
 
     #[inline]
     fn key(&self, slot: u32) -> usize {
-        (slot >> self.shift) as usize
+        if self.shift == 0 {
+            slot as usize
+        } else {
+            // Wave 52: page-aligned sharding strips bits `7..13` (`(slot >> 7) & 63`)
+            // so consecutive slots on a 4 KiB page map to contiguous indices.
+            let s = slot as usize;
+            ((s >> (REV_PAGE_SHIFT + 6)) << REV_PAGE_SHIFT) | (s & ((1 << REV_PAGE_SHIFT) - 1))
+        }
     }
 
     #[inline]
@@ -2085,20 +2092,37 @@ enum IndexOp {
     Clear(u32),
 }
 
-/// Wave 11 + Wave 26: 64-way sharded reverse map (`slot & (REV_SHARDS - 1)`),
-/// eliminating mutex contention across the 4 parallel `sync_pages` worker
-/// threads and title `copy_views` threads. Multi-shard operations lock only
-/// the touched shards in ascending order `0..REV_SHARDS`.
+/// Wave 11 + Wave 26 + Wave 52: 64-way page-aligned sharded reverse map
+/// (`(slot >> 7) & 63`, 128 slots = 1 full 4 KiB OS page per shard) with
+/// 64-byte cache-line alignment so parallel `sync_pages` threads stay on one
+/// uncontended shard per page with contiguous L1 locality.
 const REV_SHARDS: usize = 64;
+const REV_PAGE_SHIFT: u32 = 7;
 
-fn rev_shards() -> &'static [Mutex<Rev>; REV_SHARDS] {
-    static REV: OnceLock<[Mutex<Rev>; REV_SHARDS]> = OnceLock::new();
-    REV.get_or_init(|| std::array::from_fn(|_| Mutex::new(Rev::sharded())))
+#[inline]
+fn rev_shard_of(slot: u32) -> usize {
+    ((slot as usize) >> REV_PAGE_SHIFT) & (REV_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct PaddedRev(Mutex<Rev>);
+
+impl std::ops::Deref for PaddedRev {
+    type Target = Mutex<Rev>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn rev_shards() -> &'static [PaddedRev; REV_SHARDS] {
+    static REV: OnceLock<[PaddedRev; REV_SHARDS]> = OnceLock::new();
+    REV.get_or_init(|| std::array::from_fn(|_| PaddedRev(Mutex::new(Rev::sharded()))))
 }
 
 #[inline]
 fn rev_slot(slot: u32) -> MutexGuard<'static, Rev> {
-    rev_shards()[(slot as usize) & (REV_SHARDS - 1)]
+    rev_shards()[rev_shard_of(slot)]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -2128,7 +2152,7 @@ fn copy_sharded(
     let sources: Vec<Option<Named>> = (0..count)
         .map(|i| {
             let src = from + i;
-            shards[(src as usize) & (REV_SHARDS - 1)]
+            shards[rev_shard_of(src)]
                 .as_deref()
                 .expect("source shard locked")
                 .by_slot
@@ -2140,7 +2164,7 @@ fn copy_sharded(
     let mut named = Vec::new();
     for (i, source) in sources.into_iter().enumerate() {
         let dst = to + i as u32;
-        let sh = shards[(dst as usize) & (REV_SHARDS - 1)]
+        let sh = shards[rev_shard_of(dst)]
             .as_deref_mut()
             .expect("dest shard locked");
         match source {
@@ -2662,7 +2686,7 @@ fn texture_view_fast(
         repoint(s.key, t);
     }
     if need_prune {
-        prune_shard((slot as usize) & (REV_SHARDS - 1));
+        prune_shard(rev_shard_of(slot));
     }
     matches!(filled, Fill::Image(_))
 }
@@ -3066,14 +3090,19 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     });
     let shard_mask = if !names_image {
         0u64
-    } else if n >= REV_SHARDS {
+    } else if n >= (REV_SHARDS << REV_PAGE_SHIFT) {
         u64::MAX
     } else {
         let mut m = 0u64;
-        for i in 0..n {
-            m |= 1u64 << ((first + i) & (REV_SHARDS - 1));
-            m |= 1u64 << ((second + i) & (REV_SHARDS - 1));
-        }
+        let add_range = |m: &mut u64, start: usize| {
+            let p0 = start >> REV_PAGE_SHIFT;
+            let p1 = (start + n - 1) >> REV_PAGE_SHIFT;
+            for p in p0..=p1 {
+                *m |= 1u64 << (p & (REV_SHARDS - 1));
+            }
+        };
+        add_range(&mut m, first);
+        add_range(&mut m, second);
         m
     };
     let mut texture_map = (shard_mask != 0).then(|| rev_masked(shard_mask));

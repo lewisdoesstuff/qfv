@@ -2429,6 +2429,7 @@ std::thread_local! {
     static VIEW_AT_HERE: std::cell::Cell<([u32; 6], u32)> = const { std::cell::Cell::new(([0; 6], 0)) };
 }
 
+#[cfg(feature = "diagnostics")]
 fn count_view_at(at: At) {
     let _ = VIEW_AT_HERE.try_with(|c| {
         let (mut counts, mut n) = c.get();
@@ -2446,6 +2447,10 @@ fn count_view_at(at: At) {
         c.set((counts, n));
     });
 }
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn count_view_at(_at: At) {}
 
 /// The frame line of [`view_at`]: calls by how they found the view.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
