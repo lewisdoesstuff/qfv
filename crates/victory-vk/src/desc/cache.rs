@@ -168,10 +168,17 @@ impl SlotSet {
 #[derive(Default)]
 struct Index {
     by_image: victory_mem::fxhash::FxHashMap<vk::Image, SlotSet>,
-    by_slot: victory_mem::fxhash::FxHashMap<u32, (vk::Image, NullKind)>,
+    /// Wave 48: direct-indexed by `slot / INDEX_SHARDS` instead of `FxHashMap<u32, ...>`
+    /// (eliminates hash + probe cache misses in `slot_cleared` CPI 4.15 and `note_slot`).
+    by_slot: Vec<Option<(vk::Image, NullKind)>>,
 }
 
 impl Index {
+    #[inline]
+    fn slot_idx(slot: u32) -> usize {
+        (slot as usize) / INDEX_SHARDS
+    }
+
     /// Removes `image` from the index, returning its slots and their kinds.
     fn take_image(&mut self, image: vk::Image) -> Vec<(u32, NullKind)> {
         let Some(slots) = self.by_image.remove(&image) else {
@@ -179,18 +186,25 @@ impl Index {
         };
         let out = slots.into_vec();
         for &(s, _) in &out {
-            self.by_slot.remove(&s);
+            let idx = Self::slot_idx(s);
+            if idx < self.by_slot.len() {
+                self.by_slot[idx] = None;
+            }
         }
         out
     }
 
     /// Removes `slot` from whichever image names it.
+    #[inline]
     fn clear_slot(&mut self, slot: u32) {
-        if let Some((image, _)) = self.by_slot.remove(&slot) {
-            if let Some(m) = self.by_image.get_mut(&image) {
-                if m.remove(slot) {
-                    self.by_image.remove(&image);
-                }
+        let idx = Self::slot_idx(slot);
+        let Some(entry) = self.by_slot.get_mut(idx).and_then(Option::take) else {
+            return;
+        };
+        let (image, _) = entry;
+        if let Some(m) = self.by_image.get_mut(&image) {
+            if m.remove(slot) {
+                self.by_image.remove(&image);
             }
         }
     }
@@ -308,7 +322,8 @@ impl ViewCache {
         let mut ix = self.index[(slot as usize) & (INDEX_SHARDS - 1)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(&(old_img, old_kind)) = ix.by_slot.get(&slot) {
+        let idx = Index::slot_idx(slot);
+        if let Some(&Some((old_img, old_kind))) = ix.by_slot.get(idx) {
             if old_img == image && old_kind == kind {
                 return;
             }
@@ -320,7 +335,10 @@ impl ViewCache {
                 }
             }
         }
-        ix.by_slot.insert(slot, (image, kind));
+        if idx >= ix.by_slot.len() {
+            ix.by_slot.resize(idx + 1, None);
+        }
+        ix.by_slot[idx] = Some((image, kind));
         match ix.by_image.get_mut(&image) {
             Some(set) => set.insert(slot, kind),
             None => {

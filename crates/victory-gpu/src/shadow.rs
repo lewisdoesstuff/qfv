@@ -6719,13 +6719,64 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names;
 /// vk: a root view's bound, as D3D12's "all that is left of its buffer").
+///
+/// Wave 48: use shared `BUFFERS.read()` (was exclusive `BUFFERS.write()`!)
+/// behind an 8-entry per-thread `(start, end)` cache keyed by `TABLES_CHANGED`.
+/// Eliminates global write-lock serialization across title recording threads.
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    struct TlsExt {
+        epoch: u64,
+        next: usize,
+        entries: [(u64, u64); 8],
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<TlsExt> = const {
+            std::cell::RefCell::new(TlsExt {
+                epoch: u64::MAX,
+                next: 0,
+                entries: [(0, 0); 8],
+            })
+        };
+    }
+    let epoch = TABLES_CHANGED.load(std::sync::atomic::Ordering::Acquire);
+    let cached = CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.epoch != epoch {
+            c.epoch = epoch;
+            c.next = 0;
+            c.entries = [(0, 0); 8];
+            return None;
+        }
+        for &(s, e) in &c.entries {
+            if address >= s && address < e {
+                return Some((s, e - s));
+            }
+        }
+        None
+    });
+    if cached.is_some() {
+        return cached;
+    }
+    let found = BUFFERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
         .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+        .map(|(k, e)| (k.0, e.end - k.0));
+    if let Some((s, len)) = found {
+        let e = s + len;
+        CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            if c.epoch == epoch {
+                let idx = c.next & 7;
+                c.entries[idx] = (s, e);
+                c.next = c.next.wrapping_add(1);
+            }
+        });
+    }
+    found
 }
 
 /// The window outside buffers holding `address`, as (start, length), if
