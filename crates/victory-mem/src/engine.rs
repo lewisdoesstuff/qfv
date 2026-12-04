@@ -1366,14 +1366,17 @@ impl Engine {
         match self.guards.on_touch_marks(page, offset, write, &mut marks) {
             Hit::NotOurs => Touch::NotOurs,
             Hit::Opened(op) => {
-                // Logged before the store is retried: the unit is pushed at
-                // the next submission with whatever the thread writes now.
-                let unit = PhysRange {
+                // Logged before the store is retried: all opened units (1 or a
+                // contiguous run from `VICTORY_VK_RUN_OPEN`) are pushed at the
+                // next submission with whatever the thread writes now.
+                let first = op.units.trailing_zeros();
+                let count = op.units.count_ones().max(1);
+                let run = PhysRange {
                     page,
-                    offset: offset / UNIT * UNIT,
-                    len: UNIT,
+                    offset: first * UNIT,
+                    len: count * UNIT,
                 };
-                self.log.record_phys(&[unit], Producer::Guard);
+                self.log.record_phys(&[run], Producer::Guard);
                 protector.protect(&[op]);
                 Touch::Opened(op)
             }

@@ -737,6 +737,16 @@ pub(crate) struct Side {
     /// `(pipeline_ptr, color_formats[..n], n, depth_format, samples, ia_rects)`,
     /// avoiding `vkpipe::graphics` + `wait_ticket_kind` locks on consecutive draws.
     last_gfx_pipe: Option<(usize, [u32; 8], u8, u32, u32, bool, Pipeline)>,
+    /// Wave 44: per-list mutation generations + 1-entry memo caches to skip
+    /// redundant `bind_stage`, `claim_table_uavs`, and VB/IB resolution across
+    /// consecutive draws with unchanged state.
+    roots_gen: [u64; 2],
+    heaps_gen: u64,
+    vb_gen: u64,
+    ib_gen: u64,
+    last_gfx_bind: Option<(usize, u64, u64)>,
+    last_vb_bound: Option<(u32, u64)>,
+    last_ib_bound: Option<u64>,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -760,6 +770,13 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         ran: false,
         values: values::State::default(),
         last_gfx_pipe: None,
+        roots_gen: [0; 2],
+        heaps_gen: 0,
+        vb_gen: 0,
+        ib_gen: 0,
+        last_gfx_bind: None,
+        last_vb_bound: None,
+        last_ib_bound: None,
     };
     side.begin();
     Some(side)
@@ -841,6 +858,9 @@ impl Side {
         self.targets = Targets::default();
         self.values = values::State::default();
         self.last_gfx_pipe = None;
+        self.last_gfx_bind = None;
+        self.last_vb_bound = None;
+        self.last_ib_bound = None;
         self.begin();
     }
 
@@ -903,26 +923,25 @@ impl Side {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+        self.heaps_gen = self.heaps_gen.wrapping_add(1);
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        set_root(
-            &mut self.roots[usize::from(compute)],
-            slot,
-            Root::Table(handle),
-        );
+        let idx = usize::from(compute);
+        set_root(&mut self.roots[idx], slot, Root::Table(handle));
+        self.roots_gen[idx] = self.roots_gen[idx].wrapping_add(1);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        set_root(
-            &mut self.roots[usize::from(compute)],
-            slot,
-            Root::View(address),
-        );
+        let idx = usize::from(compute);
+        set_root(&mut self.roots[idx], slot, Root::View(address));
+        self.roots_gen[idx] = self.roots_gen[idx].wrapping_add(1);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let roots = &mut self.roots[usize::from(compute)];
+        let idx = usize::from(compute);
+        self.roots_gen[idx] = self.roots_gen[idx].wrapping_add(1);
+        let roots = &mut self.roots[idx];
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
             set_root(roots, slot, Root::Constants(Vec::new()));
@@ -1138,6 +1157,7 @@ impl Side {
     /// `IASetIndexBuffer` (none: cleared).
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         self.index = view.copied().unwrap_or_default();
+        self.ib_gen = self.ib_gen.wrapping_add(1);
     }
 
     /// `IASetVertexBuffers` with views.
@@ -1145,6 +1165,7 @@ impl Side {
         for (slot, v) in self.vertex.iter_mut().skip(start as usize).zip(views) {
             *slot = *v;
         }
+        self.vb_gen = self.vb_gen.wrapping_add(1);
     }
 
     /// `IASetVertexBuffers` with none: those slots are cleared.
@@ -1157,6 +1178,7 @@ impl Side {
         {
             *slot = VertexView::default();
         }
+        self.vb_gen = self.vb_gen.wrapping_add(1);
     }
 
     /// `OMSetRenderTargets`: each handle's view record names a resource and a
@@ -1270,6 +1292,13 @@ impl Side {
             vertex,
             targets,
             last_gfx_pipe,
+            roots_gen,
+            heaps_gen,
+            vb_gen,
+            ib_gen,
+            last_gfx_bind,
+            last_vb_bound,
+            last_ib_bound,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1416,22 +1445,27 @@ impl Side {
             }
         };
         let shaders = crate::pipeline::shaders_of(this);
-        let args = Args {
-            b,
-            roots: &roots[0],
-            heaps,
-            bind: Bind::Graphics,
-        };
-        for p in stages {
-            let name = stage_name(p.stage);
-            let Some(shader) = shaders.iter().find(|s| s.stage == name) else {
-                skip(Skip::NoPipeline, "a stage without its shader");
-                return;
+        let bind_key = (*pipeline, roots_gen[0], *heaps_gen);
+        let same_bind = *last_gfx_bind == Some(bind_key);
+        if !same_bind {
+            *last_gfx_bind = None;
+            let args = Args {
+                b,
+                roots: &roots[0],
+                heaps,
+                bind: Bind::Graphics,
             };
-            if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
-                let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
-                skip_shaders(why, "draw", &hashes);
-                return;
+            for p in stages {
+                let name = stage_name(p.stage);
+                let Some(shader) = shaders.iter().find(|s| s.stage == name) else {
+                    skip(Skip::NoPipeline, "a stage without its shader");
+                    return;
+                };
+                if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
+                    let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+                    skip_shaders(why, "draw", &hashes);
+                    return;
+                }
             }
         }
         if let Some(primitive) = primitive {
@@ -1443,19 +1477,24 @@ impl Side {
                     used |= 1 << e.slot;
                 }
             }
-            for slot in (0..32usize).filter(|s| used & 1 << s != 0) {
-                let v = vertex[slot];
-                let Some(r) = resolve_view(b, snap, v.address, u64::from(v.size)) else {
-                    skip(Skip::NoBuffers, "a vertex buffer the draw reads");
-                    return;
-                };
-                rec.note_named_as(Range::new(v.address, u64::from(v.size)), "vertex");
-                rec.set_vertex_buffers(
-                    slot as u32,
-                    &[(r.buffer, r.offset, u64::from(v.size), u64::from(v.stride))],
-                );
+            if *last_vb_bound != Some((used, *vb_gen)) {
+                *last_vb_bound = None;
+                for slot in (0..32usize).filter(|s| used & 1 << s != 0) {
+                    let v = vertex[slot];
+                    let Some(r) = resolve_view(b, snap, v.address, u64::from(v.size)) else {
+                        skip(Skip::NoBuffers, "a vertex buffer the draw reads");
+                        return;
+                    };
+                    rec.note_named_as(Range::new(v.address, u64::from(v.size)), "vertex");
+                    rec.set_vertex_buffers(
+                        slot as u32,
+                        &[(r.buffer, r.offset, u64::from(v.size), u64::from(v.stride))],
+                    );
+                }
+                *last_vb_bound = Some((used, *vb_gen));
             }
-            if draw.is_indexed() {
+            if draw.is_indexed() && *last_ib_bound != Some(*ib_gen) {
+                *last_ib_bound = None;
                 let ty = match index.format {
                     57 => vk::IndexType::UINT16,
                     42 => vk::IndexType::UINT32,
@@ -1470,32 +1509,36 @@ impl Side {
                 };
                 rec.note_named_as(Range::new(index.address, u64::from(index.size)), "index");
                 rec.set_index_buffer(r.buffer, r.offset, u64::from(index.size), ty);
+                *last_ib_bound = Some(*ib_gen);
             }
             rec.set_topology(primitive);
         }
-        keep_call(rec, "draw", shaders, &roots[0], heaps);
-        claim_table_uavs(rec, &roots[0], shaders);
-        if !readers_of().is_empty() {
-            for s in shaders {
-                note_readers(&roots[0], s, "draw");
+        if !same_bind {
+            keep_call(rec, "draw", shaders, &roots[0], heaps);
+            claim_table_uavs(rec, &roots[0], shaders);
+            if !readers_of().is_empty() {
+                for s in shaders {
+                    note_readers(&roots[0], s, "draw");
+                }
             }
-        }
-        // Named pixel programs (VICTORY_VK_CAPTURE_PROGRAMS) get the same
-        // SRV/UAV logging and readback as named dispatches.
-        if flip::uav_targets_on() && !flip::capture_programs().is_empty() {
-            for s in shaders.iter().filter(|s| {
-                s.program_name()
-                    .is_some_and(|n| flip::capture_programs().iter().any(|w| n.contains(w.as_str())))
+            // Named pixel programs (VICTORY_VK_CAPTURE_PROGRAMS) get the same
+            // SRV/UAV logging and readback as named dispatches.
+            if flip::uav_targets_on() && !flip::capture_programs().is_empty() {
+                for s in shaders.iter().filter(|s| {
+                    s.program_name()
+                        .is_some_and(|n| flip::capture_programs().iter().any(|w| n.contains(w.as_str())))
+                }) {
+                    note_uav_targets(&roots[0], s);
+                }
+            }
+            if shaders.iter().any(|s| {
+                crate::draw::BAKE_PIXEL_SHADERS
+                    .iter()
+                    .any(|b| s.hash.as_str().starts_with(b))
             }) {
-                note_uav_targets(&roots[0], s);
+                crate::vk_tex::note_bake_draw();
             }
-        }
-        if shaders.iter().any(|s| {
-            crate::draw::BAKE_PIXEL_SHADERS
-                .iter()
-                .any(|b| s.hash.as_str().starts_with(b))
-        }) {
-            crate::vk_tex::note_bake_draw();
+            *last_gfx_bind = Some(bind_key);
         }
         rec.set_pipeline(&pipe);
         if rect {

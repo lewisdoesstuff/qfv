@@ -603,12 +603,55 @@ impl GuardTable {
                 }
                 g.hist[0] |= bit;
                 c.write_faults += 1;
+                // Wave 44: contiguous write-fault run-open (`VICTORY_VK_RUN_OPEN`,
+                // default 4 units = 16 KiB; 1 in unit tests). Opens up to N
+                // contiguous currently-armed units in one `VirtualProtect`,
+                // slashing sequential SEH write faults on Class B buffers.
+                let max_run = Self::run_open_units();
+                if max_run > 1 {
+                    let u = offset / UNIT;
+                    let mut extra = 0u16;
+                    let mut k = 1u32;
+                    while k < max_run && u + k < 16 {
+                        let nb = 1u16 << (u + k);
+                        if g.armed & nb == 0 {
+                            break;
+                        }
+                        extra |= nb;
+                        k += 1;
+                    }
+                    if extra != 0 {
+                        g.armed &= !extra;
+                        op.units |= extra;
+                    }
+                }
                 Hit::Opened(op)
             }
         }
     }
 
-    /// The fetch of `pages` landed: they become CPU-owned and write-guarded
+    /// Wave 44: contiguous units to open on a Class B write fault (`VICTORY_VK_RUN_OPEN`,
+/// default 1 = off; run 1396 showed `0x2004` writes are scattered, so opening 4
+/// contiguous units increased `rel[arm]` without reducing `flt_w`).
+fn run_open_units() -> u32 {
+    #[cfg(test)]
+    {
+        1
+    }
+    #[cfg(not(test))]
+    {
+        static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("VICTORY_VK_RUN_OPEN")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(1)
+                .clamp(1, 16)
+        })
+    }
+}
+
+/// The fetch of `pages` landed: they become CPU-owned and write-guarded
     /// (the caller then sets these ops).
     pub fn finish_fetch(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
         let mut inner = self.lock();
