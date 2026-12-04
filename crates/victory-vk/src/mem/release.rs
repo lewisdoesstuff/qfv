@@ -359,14 +359,14 @@ pub struct MemRelease {
 }
 
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
-/// `[arm, binds, with_bytes_overhead, par_hash, judge, copy]`.
-static REL_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post]`.
+static REL_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn take_rel_sub_report() -> String {
     let b = victory_mem::engine::take_begin_sub_ns();
-    let r: [u64; 6] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
+    let r: [u64; 8] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
     format!(
-        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0} judge={:.0} copy={:.0}]ms",
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0} judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
         b[0] as f64 / 1e6,
         b[1] as f64 / 1e6,
         b[2] as f64 / 1e6,
@@ -378,6 +378,8 @@ fn take_rel_sub_report() -> String {
         r[3] as f64 / 1e6,
         r[4] as f64 / 1e6,
         r[5] as f64 / 1e6,
+        r[6] as f64 / 1e6,
+        r[7] as f64 / 1e6,
     )
 }
 
@@ -797,6 +799,7 @@ impl MemRelease {
             super::copyback::note_claim_sources(engine, &writes, frame);
         }
         counters.binds = binds.len() as u64;
+        let t_prep = std::time::Instant::now();
         // Wave 30: batch all unique pushed-page backing lookups under ONE PageTable lock.
         let mut unique_push_pages: Vec<PhysPage> = Vec::new();
         for run in &plan.push.runs {
@@ -837,13 +840,34 @@ impl MemRelease {
             }
             (fills, pushes)
         };
-        let mut pages: Vec<PhysPage> = fills
-            .iter()
-            .map(|f| f.0)
-            .chain(pushes.iter().map(|p| p.0.page))
-            .collect();
-        pages.sort_unstable();
-        pages.dedup();
+        // Wave 33: `pushes` is already sorted by `run.page`. When `fills` is
+        // empty (99% of submissions), build `pages` and `push_page_idx` in one
+        // O(n) pass — zero sort, zero dedup, zero binary_search!
+        let (pages, push_page_idx): (Vec<PhysPage>, Vec<usize>) = if fills.is_empty() {
+            let mut pages = Vec::with_capacity(push_pages.len());
+            let mut idx = Vec::with_capacity(pushes.len());
+            for &(run, _) in &pushes {
+                if pages.last().copied() != Some(run.page) {
+                    pages.push(run.page);
+                }
+                idx.push(pages.len() - 1);
+            }
+            (pages, idx)
+        } else {
+            let mut pages: Vec<PhysPage> = fills
+                .iter()
+                .map(|f| f.0)
+                .chain(pushes.iter().map(|p| p.0.page))
+                .collect();
+            pages.sort_unstable();
+            pages.dedup();
+            let idx = pushes
+                .iter()
+                .map(|&(run, _)| pages.binary_search(&run.page).expect("listed page"))
+                .collect();
+            (pages, idx)
+        };
+        REL_SUB_NS[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         let mut sink = Sink {
             dev,
@@ -857,21 +881,23 @@ impl MemRelease {
         };
         let mut zeros: Vec<u64> = Vec::new();
         let mut gone = vec![false; pages.len()];
-        // Map each push to its index in `pages` once (avoids binary search in
-        // parallel workers and in Pass 2).
-        let push_page_idx: Vec<usize> = pushes
-            .iter()
-            .map(|&(run, _)| pages.binary_search(&run.page).expect("listed page"))
-            .collect();
-        // Wave 2A: zero-copy parallel hashing directly from title RAM inside
-        // `with_page_bytes` (no 26+ MB `scratch` memcpy per submission!),
-        // followed by a single-lock batch `judge_prehashed` and a direct copy
-        // of ONLY the ~5% runs that actually changed into the staging ring.
+        // Wave 33: fused single `with_page_bytes` pass — parallel hash into a
+        // reusable TLS scratch buffer (zero 800 KB alloc/zero per sub), batch
+        // `judge_prehashed_opt` inside the same closure (`XPageBytes::with`
+        // holds no lock during `f`), and copy ONLY the ~5% changed runs
+        // directly from `raw_ptrs` with zero second `with_page_bytes` pass!
         let threads = push_threads();
         let n = pushes.len();
-        let mut prehashed: Vec<Option<victory_mem::guard::PrehashedRun>> = vec![None; n];
+        std::thread_local! {
+            static PREHASH_SCRATCH: std::cell::RefCell<Vec<Option<victory_mem::guard::PrehashedRun>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static JUDGED_SCRATCH: std::cell::RefCell<Vec<bool>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
         let t_wpb = std::time::Instant::now();
         let mut par_hash_ns = 0u64;
+        let mut judge_ns = 0u64;
+        let mut copy_ns = 0u64;
         engine.with_page_bytes(&pages, &mut |ptrs| {
             let t_ph = std::time::Instant::now();
             for (i, &(page, dst)) in fills.iter().enumerate() {
@@ -899,104 +925,110 @@ impl MemRelease {
             // title page bytes concurrently; every thread joins before this
             // closure returns.
             let raw_ptrs: Vec<usize> = ptrs.iter().map(|p| p.map_or(0, |nn| nn.as_ptr() as usize)).collect();
-            let hash_slice = |lo: usize, dst_slice: &mut [Option<victory_mem::guard::PrehashedRun>]| {
-                for (j, slot) in dst_slice.iter_mut().enumerate() {
-                    let i = lo + j;
-                    let run = pushes[i].0;
-                    let base = raw_ptrs[push_page_idx[i]];
-                    if base == 0 {
-                        continue;
+            PREHASH_SCRATCH.with(|pre_cell| {
+                JUDGED_SCRATCH.with(|judged_cell| {
+                    let mut prehashed = pre_cell.borrow_mut();
+                    prehashed.clear();
+                    prehashed.resize(n, None);
+                    let hash_slice =
+                        |lo: usize, dst_slice: &mut [Option<victory_mem::guard::PrehashedRun>]| {
+                            for (j, slot) in dst_slice.iter_mut().enumerate() {
+                                let i = lo + j;
+                                let run = pushes[i].0;
+                                let base = raw_ptrs[push_page_idx[i]];
+                                if base == 0 {
+                                    continue;
+                                }
+                                // SAFETY: `base` is valid for `PAGE` bytes for the
+                                // duration of `with_page_bytes`, and `offset + len <= PAGE`
+                                // was checked above.
+                                let bytes = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (base as *const u8).add(run.offset as usize),
+                                        run.len as usize,
+                                    )
+                                };
+                                *slot = Some(victory_mem::guard::GuardTable::hash_run(run, bytes));
+                            }
+                        };
+                    if threads > 1 && n >= 32 {
+                        let pre_ptr = prehashed.as_mut_ptr() as usize;
+                        run_parallel(threads, |tid, nthreads| {
+                            let step = n.div_ceil(nthreads);
+                            let lo = tid * step;
+                            if lo >= n {
+                                return;
+                            }
+                            let len = step.min(n - lo);
+                            // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
+                            let dst_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>).add(lo),
+                                    len,
+                                )
+                            };
+                            hash_slice(lo, dst_slice);
+                        });
+                    } else {
+                        hash_slice(0, &mut prehashed);
                     }
-                    // SAFETY: `base` is valid for `PAGE` bytes for the
-                    // duration of `with_page_bytes`, and `offset + len <= PAGE`
-                    // was checked above.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            (base as *const u8).add(run.offset as usize),
-                            run.len as usize,
-                        )
-                    };
-                    *slot = Some(victory_mem::guard::GuardTable::hash_run(run, bytes));
-                }
-            };
-            if threads > 1 && n >= 32 {
-                let pre_ptr = prehashed.as_mut_ptr() as usize;
-                run_parallel(threads, |tid, nthreads| {
-                    let step = n.div_ceil(nthreads);
-                    let lo = tid * step;
-                    if lo >= n {
-                        return;
+                    par_hash_ns = t_ph.elapsed().as_nanos() as u64;
+
+                    let t_judge = std::time::Instant::now();
+                    let mut judged = judged_cell.borrow_mut();
+                    engine.guards.judge_prehashed_opt(&prehashed, &mut judged);
+                    judge_ns = t_judge.elapsed().as_nanos() as u64;
+
+                    let t_copy = std::time::Instant::now();
+                    let mut budget: u64 = 0;
+                    for (i, &changed) in judged.iter().enumerate() {
+                        if prehashed[i].is_none() {
+                            continue;
+                        }
+                        let (run, _) = pushes[i];
+                        if changed {
+                            counters.pushed_bytes += u64::from(run.len);
+                            budget += u64::from(run.len).next_multiple_of(ALIGN);
+                        } else {
+                            counters.unchanged_bytes += u64::from(run.len);
+                        }
                     }
-                    let len = step.min(n - lo);
-                    // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
-                    let dst_slice = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>).add(lo),
-                            len,
-                        )
-                    };
-                    hash_slice(lo, dst_slice);
+                    if budget > 0 {
+                        for (i, &changed) in judged.iter().enumerate() {
+                            if !changed {
+                                continue;
+                            }
+                            let (run, dst) = pushes[i];
+                            let base = raw_ptrs[push_page_idx[i]];
+                            if base != 0 {
+                                // SAFETY: `base` is valid for `PAGE` bytes for
+                                // this call and `offset + len <= PAGE` was checked.
+                                let bytes = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (base as *const u8).add(run.offset as usize),
+                                        run.len as usize,
+                                    )
+                                };
+                                sink.put(dst, bytes, budget);
+                            }
+                            budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                        }
+                    }
+                    copy_ns = t_copy.elapsed().as_nanos() as u64;
                 });
-            } else {
-                hash_slice(0, &mut prehashed);
-            }
-            par_hash_ns = t_ph.elapsed().as_nanos() as u64;
+            });
         });
         let wpb_total = t_wpb.elapsed().as_nanos() as u64;
-        REL_SUB_NS[2].fetch_add(wpb_total.saturating_sub(par_hash_ns), Ordering::Relaxed);
+        REL_SUB_NS[2].fetch_add(
+            wpb_total.saturating_sub(par_hash_ns + judge_ns + copy_ns),
+            Ordering::Relaxed,
+        );
         REL_SUB_NS[3].fetch_add(par_hash_ns, Ordering::Relaxed);
+        REL_SUB_NS[4].fetch_add(judge_ns, Ordering::Relaxed);
+        REL_SUB_NS[5].fetch_add(copy_ns, Ordering::Relaxed);
         counters.filled_bytes = (fills.len() as u64) * PAGE;
         counters.gone_pages = gone.iter().filter(|g| **g).count() as u64;
-
-        // Single-lock batch judge against stored unit hashes.
-        let t_judge = std::time::Instant::now();
-        let mut valid_idx: Vec<usize> = Vec::with_capacity(n);
-        let mut valid_runs: Vec<victory_mem::guard::PrehashedRun> = Vec::with_capacity(n);
-        for (i, slot) in prehashed.into_iter().enumerate() {
-            if let Some(h) = slot {
-                valid_idx.push(i);
-                valid_runs.push(h);
-            }
-        }
-        let judged = engine.guards.judge_prehashed(&valid_runs);
-        REL_SUB_NS[4].fetch_add(t_judge.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let mut keep: Vec<(PhysRange, u64)> = Vec::new();
-        for (idx, changed) in valid_idx.into_iter().zip(judged) {
-            let (run, dst) = pushes[idx];
-            if changed {
-                counters.pushed_bytes += u64::from(run.len);
-                keep.push((run, dst));
-            } else {
-                counters.unchanged_bytes += u64::from(run.len);
-            }
-        }
-        if !keep.is_empty() {
-            let t_copy = std::time::Instant::now();
-            let mut keep_pages: Vec<PhysPage> = keep.iter().map(|k| k.0.page).collect();
-            keep_pages.sort_unstable();
-            keep_pages.dedup();
-            let mut budget: u64 = keep
-                .iter()
-                .map(|k| u64::from(k.0.len).next_multiple_of(ALIGN))
-                .sum();
-            engine.with_page_bytes(&keep_pages, &mut |ptrs| {
-                for &(run, dst) in &keep {
-                    let k = keep_pages.binary_search(&run.page).expect("listed page");
-                    if let Some(p) = ptrs[k] {
-                        // SAFETY: `offset + len <= PAGE` was checked above.
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                p.as_ptr().add(run.offset as usize),
-                                run.len as usize,
-                            )
-                        };
-                        sink.put(dst, bytes, budget);
-                    }
-                    budget -= u64::from(run.len).next_multiple_of(ALIGN);
-                }
-            });
-            REL_SUB_NS[5].fetch_add(t_copy.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
+        let t_post = std::time::Instant::now();
         counters.overflow_bytes = sink.spilled;
         if let Some(e) = sink.err.take() {
             // The binds are queued in the pool: send them (the next release
@@ -1070,16 +1102,19 @@ impl MemRelease {
                 let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
                 ps.sort_unstable();
                 ps.dedup();
-                ps.retain(|p| matches!(engine.owners.owner(*p), victory_mem::Owner::Cpu));
+                engine.owners.retain_cpu_owned(&mut ps);
+                let backings = engine.pages.backings(&ps);
                 let pool = lock_pool(&self.sparse);
                 let pages: Vec<(PhysPage, u64)> = ps
                     .into_iter()
-                    .filter_map(|p| engine.pages.backing(p).and_then(|b| pool.target(b)).map(|o| (p, o)))
+                    .zip(backings)
+                    .filter_map(|(p, b)| b.and_then(|b| pool.target(b)).map(|o| (p, o)))
                     .collect();
                 drop(pool);
                 super::cardbase::make(dev, pages)
             })
             .flatten();
+        REL_SUB_NS[7].fetch_add(t_post.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         Ok(Prepared {
             base,

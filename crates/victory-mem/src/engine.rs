@@ -797,8 +797,9 @@ impl Engine {
             let push = self.owners.plan_push(&drained.pushes);
             // Runs on card-owned pages are exact (`plan_push` refuses the
             // rest there). Pages that became CPU-owned (fetched) drop out.
+            // Wave 33: single batched `OwnershipTable` lock instead of N locks.
             pushed.extend_from_slice(&push.runs);
-            pushed.retain(|r| crate::copy::card_owned(self.owners.owner(r.page)));
+            self.owners.retain_card_owned(&mut pushed);
             merge_runs(&mut pushed);
             let t_plan = t2.elapsed().as_nanos() as u64;
             (drained, push, t_drain, t_plan)

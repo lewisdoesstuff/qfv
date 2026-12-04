@@ -232,6 +232,24 @@ impl OwnershipTable {
         self.lock().owner(page)
     }
 
+    /// Wave 33: retain only card-owned runs under ONE lock (replaces N per-run locks).
+    pub fn retain_card_owned(&self, runs: &mut Vec<PhysRange>) {
+        if runs.is_empty() {
+            return;
+        }
+        let st = self.lock();
+        runs.retain(|r| crate::copy::card_owned(st.owner(r.page)));
+    }
+
+    /// Wave 33: retain only CPU-owned pages under ONE lock.
+    pub fn retain_cpu_owned(&self, pages: &mut Vec<PhysPage>) {
+        if pages.is_empty() {
+            return;
+        }
+        let st = self.lock();
+        pages.retain(|p| matches!(st.owner(*p), Owner::Cpu));
+    }
+
     /// Wave 15: returns `page` followed by up to `max_pages - 1` contiguous
     /// pages in the same section that are also `Owner::Gpu(e)` with `e <= base`
     /// (same or older GPU epoch, so batching never adds extra GPU wait).

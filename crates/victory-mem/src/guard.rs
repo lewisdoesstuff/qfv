@@ -953,6 +953,46 @@ impl GuardTable {
         out
     }
 
+    /// Wave 33: zero-copy `judge_prehashed` over `Option<PrehashedRun>` slots
+    /// (skips `None` entries directly without allocating/copying `valid_runs`).
+    pub fn judge_prehashed_opt(&self, runs: &[Option<PrehashedRun>], out: &mut Vec<bool>) {
+        out.clear();
+        out.reserve(runs.len());
+        let mut inner = self.lock();
+        let Inner { pages, sub, c, .. } = &mut *inner;
+        for slot in runs {
+            let Some(r) = slot else {
+                out.push(false);
+                continue;
+            };
+            if r.run.len == 0 {
+                out.push(false);
+                continue;
+            }
+            if r.partial == u16::MAX {
+                out.push(true);
+                continue;
+            }
+            let g = pages
+                .entry(r.run.page)
+                .or_insert_with(|| PageGuard::new(*sub));
+            g.hashed &= !r.partial;
+            let mut differs = r.partial != 0;
+            for u in (r.first as usize)..(r.end as usize) {
+                let bit = 1u16 << u;
+                if g.hashed & bit == 0 || g.hashes[u] != r.hashes[u] {
+                    differs = true;
+                    g.hashes[u] = r.hashes[u];
+                    g.hashed |= bit;
+                }
+            }
+            if !differs {
+                c.same_value_drops += (r.end - r.first) as u64;
+            }
+            out.push(differs);
+        }
+    }
+
     /// Same-value filter for one push of `run`, whose bytes are `bytes`:
     /// whether they differ from the last push of the same units (whole
     /// units only; partial units always count as changed). Records the new

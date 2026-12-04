@@ -419,29 +419,50 @@ struct XPageBytes;
 
 impl PageBytes for XPageBytes {
     fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<NonNull<u8>>])) {
-        let held: Vec<Option<Arc<Section>>> = {
+        // Wave 33: `pages` is sorted by `(section, page)` and comes from only a
+        // handful of sections. Deduplicate `Section` lookups & `Arc` upgrades
+        // per unique section instead of doing 5,000+ HashMap/Arc/bury ops!
+        let mut unique_secs: Vec<(u32, Option<(Arc<Section>, usize)>)> = Vec::with_capacity(8);
+        {
             let known = sections();
-            pages
-                .iter()
-                .map(|p| known.get(&p.section.0).and_then(Weak::upgrade))
-                .collect()
-        };
-        let bytes: Vec<Option<NonNull<u8>>> = pages
-            .iter()
-            .zip(&held)
-            .map(|(p, section)| {
-                let section = section.as_ref()?;
-                let alias = section.alias()?;
-                let at = alias + p.page as usize * PAGE;
-                // The title's view of the page is committed in the section;
-                // the part of our view over it is committed too (once).
-                section
-                    .commit_in_alias(alias, at, PAGE)
-                    .then(|| NonNull::new(at as *mut u8))?
-            })
-            .collect();
+            let mut last_id = u32::MAX;
+            for p in pages {
+                let sid = p.section.0;
+                if sid != last_id {
+                    last_id = sid;
+                    if !unique_secs.iter().any(|(id, _)| *id == sid) {
+                        let resolved = known.get(&sid).and_then(Weak::upgrade).and_then(|s| {
+                            let alias = s.alias()?;
+                            Some((s, alias))
+                        });
+                        unique_secs.push((sid, resolved));
+                    }
+                }
+            }
+        }
+        let mut bytes: Vec<Option<NonNull<u8>>> = Vec::with_capacity(pages.len());
+        let mut cur_idx = 0usize;
+        for p in pages {
+            let sid = p.section.0;
+            if unique_secs.get(cur_idx).is_none_or(|(id, _)| *id != sid) {
+                cur_idx = unique_secs
+                    .iter()
+                    .position(|(id, _)| *id == sid)
+                    .unwrap_or(0);
+            }
+            let ptr = unique_secs
+                .get(cur_idx)
+                .and_then(|(_, s)| s.as_ref())
+                .and_then(|(section, alias)| {
+                    let at = *alias + p.page as usize * PAGE;
+                    section
+                        .commit_in_alias(*alias, at, PAGE)
+                        .then(|| NonNull::new(at as *mut u8))?
+                });
+            bytes.push(ptr);
+        }
         f(&bytes);
-        bury(held.into_iter().flatten());
+        bury(unique_secs.into_iter().filter_map(|(_, s)| s.map(|(sec, _)| sec)));
     }
 
     /// One page, nothing allocated (`Engine::read_bytes`, polled under the
