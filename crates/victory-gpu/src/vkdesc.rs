@@ -42,7 +42,7 @@
 //! [`static_sampler_desc`] (the immediate samplers of P4's `vkpipe`) share
 //! the address, comparison and filter decoding.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -1675,12 +1675,97 @@ struct Named {
     image: Option<vk::Image>,
 }
 
+/// Wave 36: inline single-slot fast path for `KeySlots` (replaces heap-allocated
+/// `BTreeSet<u32>` which was 1.49% of total CPU cycles at CPI ~2.0 in uProf).
+#[derive(Default)]
+enum KeySlotSet {
+    #[default]
+    Empty,
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl KeySlotSet {
+    fn is_empty(&self) -> bool {
+        matches!(self, KeySlotSet::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            KeySlotSet::Empty => 0,
+            KeySlotSet::One(_) => 1,
+            KeySlotSet::Many(v) => v.len(),
+        }
+    }
+
+    fn insert(&mut self, slot: u32) {
+        match self {
+            KeySlotSet::Empty => *self = KeySlotSet::One(slot),
+            KeySlotSet::One(s) => {
+                if *s != slot {
+                    *self = KeySlotSet::Many(vec![*s, slot]);
+                }
+            }
+            KeySlotSet::Many(v) => {
+                if !v.contains(&slot) {
+                    v.push(slot);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: u32) {
+        match self {
+            KeySlotSet::Empty => {}
+            KeySlotSet::One(s) => {
+                if *s == slot {
+                    *self = KeySlotSet::Empty;
+                }
+            }
+            KeySlotSet::Many(v) => {
+                if let Some(pos) = v.iter().position(|&x| x == slot) {
+                    v.swap_remove(pos);
+                }
+                if v.len() == 1 {
+                    *self = KeySlotSet::One(v[0]);
+                } else if v.is_empty() {
+                    *self = KeySlotSet::Empty;
+                }
+            }
+        }
+    }
+
+    fn to_sorted_vec(&self) -> Vec<u32> {
+        match self {
+            KeySlotSet::Empty => Vec::new(),
+            KeySlotSet::One(s) => vec![*s],
+            KeySlotSet::Many(v) => {
+                let mut out = v.clone();
+                out.sort_unstable();
+                out
+            }
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u32)) {
+        match self {
+            KeySlotSet::Empty => {}
+            KeySlotSet::One(s) => f(*s),
+            KeySlotSet::Many(v) => {
+                for &s in v {
+                    f(s);
+                }
+            }
+        }
+    }
+}
+
 /// The slots of one texture key.
 #[derive(Default)]
 struct KeySlots {
     /// The texture they were written against (0: none yet).
     id: u64,
-    slots: BTreeSet<u32>,
+    slots: KeySlotSet,
     /// How many of them hold a null for want of a texture.
     pending: u32,
 }
@@ -1727,10 +1812,10 @@ impl Rev {
             if ent.id != 0 && ent.id != n.texture_id {
                 // Another texture of this key: the slots of the one that went
                 // were nulled when it retired.
-                for s in std::mem::take(&mut ent.slots) {
+                std::mem::take(&mut ent.slots).for_each(|s| {
                     self.by_slot.remove(&s);
                     slot_tex(s, 0);
-                }
+                });
                 ent.pending = 0;
             }
             ent.id = n.texture_id;
@@ -1747,7 +1832,7 @@ impl Rev {
         let n = self.by_slot.remove(&slot)?;
         slot_tex(slot, 0);
         if let Some(ent) = self.by_key.get_mut(&n.key) {
-            ent.slots.remove(&slot);
+            ent.slots.remove(slot);
             ent.pending = ent.pending.saturating_sub(u32::from(n.image.is_none()));
             if ent.slots.is_empty() {
                 self.by_key.remove(&n.key);
@@ -1760,7 +1845,7 @@ impl Rev {
     fn slots_of(&self, key: &TexKey) -> Vec<u32> {
         self.by_key
             .get(key)
-            .map(|e| e.slots.iter().copied().collect())
+            .map(|e| e.slots.to_sorted_vec())
             .unwrap_or_default()
     }
 
@@ -1827,10 +1912,10 @@ impl Rev {
         let Some(ent) = self.by_key.remove(key) else {
             return 0;
         };
-        for s in &ent.slots {
-            self.by_slot.remove(s);
-            slot_tex(*s, 0);
-        }
+        ent.slots.for_each(|s| {
+            self.by_slot.remove(&s);
+            slot_tex(s, 0);
+        });
         ent.slots.len()
     }
 }
