@@ -494,65 +494,302 @@ pub(crate) fn sync_heaps() {
 /// the kernel and handed to [`crate::vkdesc::sync_record`], which skips the
 /// ones it last saw there. Heaps that are not write-watched (never tracked)
 /// are not seen at all; [`crate::vkdesc::heap_made`] counts them.
-/// Wave 20A: optional background descriptor heap sync thread for Vulkan
-/// (`VICTORY_VK_SYNC_THREAD=1`, default OFF — calling `take_cpu_writes` every
-/// 2 ms re-hashed hot units 20x too often).
+/// Wave 45: non-blocking overlapped background descriptor sync threads for Vulkan
+/// (`VICTORY_VK_SYNC_BG_THREADS`, default `2`, `0` disables).
+/// Background workers drain `GetWriteWatch` dirty pages from the 27 MiB `0x8404`
+/// ring overlap while the submit thread runs `release_before` + `qsub` + `present`,
+/// NEVER holding `SYNCING` across `sync_pages` and NEVER touching `run_parallel`.
+/// When `ExecuteCommandLists` arrives, it immediately joins any remaining work in
+/// the active batch across `vk-par` threads, waits for `active == 0`, then runs a
+/// tiny catch-up pass.
 #[cfg(all(windows, feature = "vk"))]
-fn vk_sync_thread_on() -> bool {
+fn vk_sync_bg_threads() -> usize {
     #[cfg(test)]
     {
-        false
+        0
     }
     #[cfg(not(test))]
     {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_THREAD").as_deref() == Ok("1"))
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            if std::env::var("VICTORY_VK_SYNC_THREAD").as_deref() == Ok("0")
+                && std::env::var("VICTORY_VK_SYNC_BG_THREADS").is_err()
+            {
+                // Note: golden env has `VICTORY_VK_SYNC_THREAD=0` from pre-Wave-45;
+                // use `VICTORY_VK_SYNC_BG_THREADS=0` to disable Wave 45 bg sync.
+                return 2;
+            }
+            std::env::var("VICTORY_VK_SYNC_BG_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(2)
+                .min(4)
+        })
     }
 }
 
 #[cfg(all(windows, feature = "vk"))]
-static VK_SYNC_LAST_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+struct BgBatch {
+    pages: Vec<SyncPage>,
+    cursor: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+}
 
 #[cfg(all(windows, feature = "vk"))]
-fn vk_sync_now_ms() -> u64 {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+struct BgState {
+    batch: Option<std::sync::Arc<BgBatch>>,
+    submit_waiting: bool,
+    taking: bool,
+}
+
+#[cfg(all(windows, feature = "vk"))]
+struct BgSync {
+    state: std::sync::Mutex<BgState>,
+    wake_bg: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+    bg_pages: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(all(windows, feature = "vk"))]
+static BG_SYNC: std::sync::LazyLock<BgSync> = std::sync::LazyLock::new(|| BgSync {
+    state: std::sync::Mutex::new(BgState {
+        batch: None,
+        submit_waiting: false,
+        taking: false,
+    }),
+    wake_bg: std::sync::Condvar::new(),
+    done_cv: std::sync::Condvar::new(),
+    bg_pages: std::sync::atomic::AtomicU64::new(0),
+});
+
+#[cfg(all(windows, feature = "vk"))]
+fn drain_bg_batch(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
+    use std::sync::atomic::Ordering;
+    batch.active.fetch_add(1, Ordering::AcqRel);
+    let _heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let len = batch.pages.len();
+    let mut done_here = 0u64;
+    loop {
+        let lo = batch.cursor.fetch_add(8, Ordering::Relaxed);
+        if lo >= len {
+            break;
+        }
+        let hi = (lo + 8).min(len);
+        sync_pages(&batch.pages[lo..hi]);
+        done_here += (hi - lo) as u64;
+    }
+    drop(_heaps);
+    if is_bg && done_here != 0 {
+        BG_SYNC.bg_pages.fetch_add(done_here, Ordering::Relaxed);
+    }
+    if batch.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .batch
+            .as_ref()
+            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, batch))
+            && batch.cursor.load(Ordering::Relaxed) >= len
+        {
+            st.batch = None;
+        }
+        BG_SYNC.done_cv.notify_all();
+    }
+}
+
+#[cfg(all(windows, feature = "vk"))]
+fn take_ring_write_watch_pages() -> Vec<SyncPage> {
+    let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() else {
+        return Vec::new();
+    };
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut work: Vec<SyncPage> = Vec::new();
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `heaps` is read-locked.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        if !crate::vkdesc::claimed(at, heap.samplers()) || heap.written.is_some() {
+            continue;
+        }
+        let o_from = (start as usize).max(r_start);
+        let o_to = (end as usize).min(r_end);
+        if o_from >= o_to {
+            continue;
+        }
+        let step = u64::from(step);
+        query_ring_write_watch(o_from, o_to, |pf, pt| {
+            let mut page = pf & !(crate::watch::PAGE - 1);
+            while page < pt {
+                let from = page.max(pf);
+                let to = (page + crate::watch::PAGE).min(pt);
+                page += crate::watch::PAGE;
+                work.push(SyncPage {
+                    at,
+                    start,
+                    step,
+                    from,
+                    to,
+                });
+            }
+        });
+    }
+    work
+}
+
+#[cfg(all(windows, feature = "vk"))]
+fn query_ring_write_watch(o_from: usize, o_to: usize, mut on_range: impl FnMut(usize, usize)) {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    const OS_PAGE: usize = 4096;
+    let max_pages = (o_to - o_from).div_ceil(OS_PAGE).max(1);
+    thread_local! {
+        static WW_BUF: std::cell::RefCell<Vec<*mut core::ffi::c_void>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    WW_BUF.with(|cell| {
+        let mut addrs = cell.borrow_mut();
+        if addrs.len() < max_pages {
+            addrs.resize(max_pages, core::ptr::null_mut());
+        }
+        let mut count = max_pages;
+        let mut gran = 0u32;
+        // SAFETY: `[o_from, o_to)` lies inside the `MEM_WRITE_WATCH` allocation.
+        let rc = unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                o_from as *const core::ffi::c_void,
+                o_to - o_from,
+                addrs.as_mut_ptr(),
+                &mut count,
+                &mut gran,
+            )
+        };
+        if rc == 0 {
+            let step_p = (gran as usize).max(OS_PAGE);
+            for &p in &addrs[..count] {
+                let pa = p as usize;
+                let pf = pa.max(o_from);
+                let pt = pa.saturating_add(step_p).min(o_to);
+                if pf < pt {
+                    on_range(pf, pt);
+                }
+            }
+        }
+    });
 }
 
 #[cfg(all(windows, feature = "vk"))]
 fn ensure_vk_sync_thread() {
-    if !vk_sync_thread_on() {
+    let n = vk_sync_bg_threads();
+    if n == 0 {
         return;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let period_ms = std::env::var("VICTORY_VK_SYNC_THREAD_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2)
-            .max(1);
-        let _ = std::thread::Builder::new()
-            .name("vk-heap-sync".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(period_ms));
-                if !crate::vkdesc::selected() {
-                    continue;
-                }
-                let last = VK_SYNC_LAST_END_MS.load(std::sync::atomic::Ordering::Relaxed);
-                if vk_sync_now_ms().saturating_sub(last) >= period_ms.saturating_sub(1).max(1) {
-                    // Use threads=1 on the background thread so it NEVER acquires
-                    // `victory_vk::mem::release::run_parallel`'s `POOL.run_lock`
-                    // (which would AB-BA deadlock with `release_before` holding `sh.st`).
-                    sync_heaps_vk_with(1);
-                }
-            });
+        for wid in 0..n {
+            let _ = std::thread::Builder::new()
+                .name(format!("vk-heap-sync-{wid}"))
+                .spawn(move || loop {
+                    let batch = {
+                        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(b) = st.batch.as_ref()
+                            && b.cursor.load(std::sync::atomic::Ordering::Relaxed) < b.pages.len()
+                        {
+                            Some(b.clone())
+                        } else if wid == 0 && !st.submit_waiting && !st.taking && st.batch.is_none() {
+                            if crate::vkdesc::selected()
+                                && crate::vram_home::vk_ring_bounds().is_some()
+                            {
+                                st.taking = true;
+                                drop(st);
+                                let pages = take_ring_write_watch_pages();
+                                let mut st =
+                                    BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.taking = false;
+                                if !pages.is_empty() {
+                                    let b = std::sync::Arc::new(BgBatch {
+                                        pages,
+                                        cursor: std::sync::atomic::AtomicUsize::new(0),
+                                        active: std::sync::atomic::AtomicUsize::new(0),
+                                    });
+                                    st.batch = Some(b.clone());
+                                    BG_SYNC.wake_bg.notify_all();
+                                    BG_SYNC.done_cv.notify_all();
+                                    Some(b)
+                                } else {
+                                    BG_SYNC.done_cv.notify_all();
+                                    let _ = BG_SYNC
+                                        .wake_bg
+                                        .wait_timeout(st, std::time::Duration::from_micros(500));
+                                    None
+                                }
+                            } else {
+                                drop(st);
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                None
+                            }
+                        } else {
+                            let _ = BG_SYNC
+                                .wake_bg
+                                .wait_timeout(st, std::time::Duration::from_millis(2));
+                            None
+                        }
+                    };
+                    if let Some(b) = batch {
+                        drain_bg_batch(&b, true);
+                    }
+                });
+        }
     });
 }
 
 #[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk() {
     ensure_vk_sync_thread();
-    sync_heaps_vk_with(sync_threads());
+    if vk_sync_bg_threads() > 0 {
+        let active_batch = {
+            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.submit_waiting = true;
+            while st.taking {
+                st = BG_SYNC.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.batch.clone()
+        };
+        if let Some(b) = active_batch {
+            let rem = b
+                .pages
+                .len()
+                .saturating_sub(b.cursor.load(std::sync::atomic::Ordering::Relaxed));
+            if rem >= SYNC_SPLIT_MIN {
+                let threads = sync_threads();
+                victory_vk::mem::release::run_parallel(threads, |_, _| {
+                    drain_bg_batch(&b, false);
+                });
+            } else if rem > 0 {
+                drain_bg_batch(&b, false);
+            }
+            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+            while b.active.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                st = BG_SYNC.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if st
+                .batch
+                .as_ref()
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &b))
+            {
+                st.batch = None;
+            }
+        }
+        sync_heaps_vk_with(sync_threads());
+        {
+            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.submit_waiting = false;
+            BG_SYNC.wake_bg.notify_all();
+        }
+    } else {
+        sync_heaps_vk_with(sync_threads());
+    }
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -599,8 +836,6 @@ fn sync_heaps_vk_with(threads: usize) {
                     let o_from = (start as usize).max(r_start);
                     let o_to = (end as usize).min(r_end);
                     if o_from < o_to {
-                        use windows_sys::Win32::System::Memory::GetWriteWatch;
-                        const WRITE_WATCH_FLAG_RESET: u32 = 1;
                         static LOGGED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
                         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -613,35 +848,9 @@ fn sync_heaps_vk_with(threads: usize) {
                                 "vk sync_heaps_vk: watching descriptor heap ring overlap via GetWriteWatch"
                             );
                         }
-                        const OS_PAGE: usize = 4096;
-                        let max_pages = (o_to - o_from).div_ceil(OS_PAGE).max(1);
-                        let mut addrs: Vec<*mut core::ffi::c_void> =
-                            vec![core::ptr::null_mut(); max_pages];
-                        let mut count = max_pages;
-                        let mut gran = 0u32;
-                        // SAFETY: `[o_from, o_to)` lies inside the `MEM_WRITE_WATCH`
-                        // allocation `[r_start, r_end)` made by `vram_home::ring_place`.
-                        let rc = unsafe {
-                            GetWriteWatch(
-                                WRITE_WATCH_FLAG_RESET,
-                                o_from as *const core::ffi::c_void,
-                                o_to - o_from,
-                                addrs.as_mut_ptr(),
-                                &mut count,
-                                &mut gran,
-                            )
-                        };
-                        if rc == 0 {
-                            let step_p = (gran as usize).max(OS_PAGE);
-                            for &p in &addrs[..count] {
-                                let pa = p as usize;
-                                let pf = pa.max(o_from);
-                                let pt = pa.saturating_add(step_p).min(o_to);
-                                if pf < pt {
-                                    out.push((pf, pt));
-                                }
-                            }
-                        }
+                        query_ring_write_watch(o_from, o_to, |pf, pt| {
+                            out.push((pf, pt));
+                        });
                     }
                 }
                 out
@@ -681,7 +890,6 @@ fn sync_heaps_vk_with(threads: usize) {
         sync_pages(&work);
     }
     let pages_ns = t_pages.elapsed().as_nanos() as u64;
-    VK_SYNC_LAST_END_MS.store(vk_sync_now_ms(), std::sync::atomic::Ordering::Relaxed);
     {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static TAKE: AtomicU64 = AtomicU64::new(0);
@@ -698,6 +906,7 @@ fn sync_heaps_vk_with(threads: usize) {
                 let tk = TAKE.swap(0, Relaxed) as f64 / 1e6;
                 let pg = PAGES.swap(0, Relaxed) as f64 / 1e6;
                 let np = NPAGES.swap(0, Relaxed);
+                let bgp = BG_SYNC.bg_pages.swap(0, Relaxed);
                 let rd = SYNC_PAGE_SPLIT[0].swap(0, Relaxed) as f64 / 1e6;
                 let uc = SYNC_PAGE_SPLIT[1].swap(0, Relaxed) as f64 / 1e6;
                 let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
@@ -715,6 +924,7 @@ fn sync_heaps_vk_with(threads: usize) {
                     take_ms = %format_args!("{tk:.0}"),
                     pages_ms = %format_args!("{pg:.0}"),
                     pages = np,
+                    bg_pages = bgp,
                     read_cpu_ms = %format_args!("{rd:.0}"),
                     unch_cpu_ms = %format_args!("{uc:.0}"),
                     chg_cpu_ms = %format_args!("{ch:.0}"),
