@@ -31,6 +31,70 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::platform;
 
+/// Copies `len` bytes out of BAR (write-combined card) memory with
+/// streaming loads (MOVNTDQA), four threads from 8 MiB up, as D3D12's
+/// `vram_home::copy_from`. Plain loads of the mapping run ~44 MB/s on the
+/// 5070 Ti, streaming ones ~150 MB/s a thread (main 12-04,
+/// `vk_gpu_bar_read_speed`).
+///
+/// # Safety
+/// `len` bytes readable at `src` and writable at `dst`, not overlapping.
+pub unsafe fn read_bar(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn stream(s: usize, d: usize, n: usize) {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_stream_load_si128};
+        let _ = _mm_loadu_si128;
+        let mut i = 0;
+        while i + 64 <= n {
+            // SAFETY: the caller's; `s` is 16-aligned (the head was split off).
+            unsafe {
+                let p = (s + i) as *mut __m128i;
+                let q = (d + i) as *mut __m128i;
+                let a = _mm_stream_load_si128(p);
+                let b = _mm_stream_load_si128(p.add(1));
+                let c = _mm_stream_load_si128(p.add(2));
+                let e = _mm_stream_load_si128(p.add(3));
+                _mm_storeu_si128(q, a);
+                _mm_storeu_si128(q.add(1), b);
+                _mm_storeu_si128(q.add(2), c);
+                _mm_storeu_si128(q.add(3), e);
+            }
+            i += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn stream(s: usize, d: usize, n: usize) {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, n) };
+    }
+    if len == 0 {
+        return;
+    }
+    let head = ((16 - (src as usize & 15)) & 15).min(len);
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+    let body = (len - head) & !63;
+    let (s, d) = (src as usize + head, dst as usize + head);
+    const SPLIT: usize = 8 << 20;
+    if body >= SPLIT {
+        let part = (body / 4) & !63;
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let n = if t == 3 { body - 3 * part } else { part };
+                let (s, d) = (s + t * part, d + t * part);
+                // SAFETY: disjoint parts of the caller's ranges.
+                scope.spawn(move || unsafe { stream(s, d, n) });
+            }
+        });
+    } else if body > 0 {
+        // SAFETY: as above.
+        unsafe { stream(s, d, body) };
+    }
+    let done = head + body;
+    // SAFETY: the caller's: the tail.
+    unsafe { std::ptr::copy_nonoverlapping(src.add(done), dst.add(done), len - done) };
+}
+
 /// Address space left free in the squeeze while the memory is made (Q1).
 pub const SQUEEZE_SPARE: u64 = 512 << 20;
 /// Smallest arena that places reliably (Q1).
@@ -542,6 +606,79 @@ mod tests {
             VirtualFree(p, 0, MEM_RELEASE);
             p as u64
         }
+    }
+
+    /// Main 12-04: CPU read speed of a placed BarArena against an ordinary
+    /// mapped ReBAR buffer (plain copy and MOVNTDQA streaming loads). M20c
+    /// measured 3-11 MB/s on a placed arena; D3D12's GPU_UPLOAD mapping
+    /// reads ~6.5 GB/s streaming. Run by name; prints, asserts nothing.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore]
+    fn vk_gpu_bar_read_speed() {
+        use std::arch::x86_64::{__m128i, _mm_store_si128, _mm_stream_load_si128};
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        const N: usize = 16 << 20;
+        let mut out = vec![0u8; N + 64];
+        let o = (out.as_mut_ptr() as usize + 63) & !63;
+        let time = |what: &str, src: *const u8| {
+            for pass in 0..2 {
+                let t = std::time::Instant::now();
+                // SAFETY: `src` has N readable bytes; `o` N writable.
+                unsafe { std::ptr::copy_nonoverlapping(src, o as *mut u8, N) };
+                let plain = t.elapsed();
+                let t = std::time::Instant::now();
+                // SAFETY: as above, 16-byte aligned (both are 64-aligned).
+                unsafe {
+                    let mut i = 0;
+                    while i < N {
+                        let s = src.add(i) as *mut __m128i;
+                        let dd = (o + i) as *mut __m128i;
+                        let a = _mm_stream_load_si128(s);
+                        let b = _mm_stream_load_si128(s.add(1));
+                        let c = _mm_stream_load_si128(s.add(2));
+                        let e = _mm_stream_load_si128(s.add(3));
+                        _mm_store_si128(dd, a);
+                        _mm_store_si128(dd.add(1), b);
+                        _mm_store_si128(dd.add(2), c);
+                        _mm_store_si128(dd.add(3), e);
+                        i += 64;
+                    }
+                }
+                let stream = t.elapsed();
+                let mbs = |t: std::time::Duration| (N as f64 / 1e6) / t.as_secs_f64();
+                eprintln!(
+                    "{what} pass {pass}: plain {:.0} MB/s, streaming {:.0} MB/s",
+                    mbs(plain),
+                    mbs(stream)
+                );
+            }
+        };
+        // An ordinary mapped ReBAR buffer.
+        let rebar = d
+            .buffer(
+                N as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        time("ordinary ReBAR buffer", rebar.mapped);
+        // A placed arena, as class C makes them.
+        let stall = BarArena::warm(d).unwrap();
+        eprintln!("first-squeeze warm: {stall:?}");
+        let len = 64u64 << 20;
+        let at = hole(len as usize);
+        let b = BarArena::place(d, ArenaId(7), at, len, 3).unwrap();
+        time("placed BarArena", at as *const u8);
+        // Host memory for scale.
+        let host = vec![1u8; N + 64];
+        let h = (host.as_ptr() as usize + 63) & !63;
+        time("host RAM", h as *const u8);
+        b.destroy(d);
+        d.free(&rebar);
     }
 
     #[test]

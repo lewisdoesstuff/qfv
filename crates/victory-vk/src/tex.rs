@@ -709,6 +709,9 @@ fn sub_of(t: &Texture, src: &Source, shape: &Shape, index: u32) -> Result<Sub> {
 /// `address..address + len` is readable in this process (class A or C
 /// memory: title memory is mapped at its own addresses) for as long as the
 /// slice is used, and nothing writes it meanwhile.
+/// Bytes of class C texture sources copied out of the BAR in bulk.
+pub static BAR_READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 unsafe fn title_bytes<'a>(address: u64, len: u64) -> &'a [u8] {
     // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts(address as usize as *const u8, len as usize) }
@@ -971,8 +974,27 @@ pub fn record_upload_ring(
             }
             detile_all(&shape, scratch, &jobs, &staged)
         })
+    } else if engine.home_class(src.address) == Some(victory_mem::Class::CardArena) {
+        // Class C: card memory seen through the BAR. Scattered CPU loads
+        // there run far below 44 MB/s (main 12-04, run 1295: the submit
+        // thread sat in `detile` over a class C source until the title's
+        // heartbeat fired). Copy the bytes out in bulk with streaming loads
+        // first, then detile from RAM.
+        with_scratch(size as usize, |scratch| {
+            // SAFETY: class C title memory at its own address, `size` bytes
+            // of the texture it is; `scratch` is `size` bytes.
+            unsafe {
+                crate::mem::bar::read_bar(
+                    scratch.as_mut_ptr(),
+                    src.address as usize as *const u8,
+                    size as usize,
+                )
+            };
+            BAR_READ_BYTES.fetch_add(size, Ordering::Relaxed);
+            detile_all(&shape, scratch, &jobs, &staged)
+        })
     } else {
-        // SAFETY: class A or C title memory at its own address (the
+        // SAFETY: class A title memory at its own address (the
         // module's contract), `size` bytes of the texture it is.
         let tiled = unsafe { title_bytes(src.address, size) };
         detile_all(&shape, tiled, &jobs, &staged)
