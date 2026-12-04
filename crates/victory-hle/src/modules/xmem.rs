@@ -167,11 +167,22 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            tracing::info!(
+                at = format_args!("{:#x}", base as usize),
+                size,
+                mb = size >> 20,
+                protect = format_args!("{asked_protect:#x}"),
+                "xmem: placeholder split"
+            );
             // Stage 1's P-C (`VICTORY_RING_HOME`): the title's 0x8404 ring,
             // split off a placeholder, becomes an arena shared with the card
             // at its address.
             if ring::ring_split(asked_protect, size) {
                 ring::carve_ring(base as usize, size, asked_protect);
+            } else if ring::wc_split(base as usize, asked_protect, size) {
+                ring::carve_wc_bar(base as usize, size, asked_protect);
+            } else if ring::cached_split(base as usize, asked_protect, size) {
+                ring::carve_cached_inplace(base as usize, size, asked_protect);
             }
             // Part of a placeholder the title split: it stays one.
             return base;

@@ -89,6 +89,70 @@ pub(super) fn ring_split(protect: u32, size: usize) -> bool {
     victory_gpu::ring_home_on() && protect == RING_PROTECT && size >= LEAST && size % PAGE == 0
 }
 
+/// Wave 42: whether a 32-bit placeholder split is a write-combined (`0x2404`)
+/// GPU buffer range suitable for direct Class C `BarArena` placement under Vulkan.
+/// Excludes `0x2004` (CPU-cached garlic), which would crawl at ~44 MB/s on CPU reads
+/// if placed in write-combined BAR memory.
+pub(super) fn wc_split(base: usize, protect: u32, size: usize) -> bool {
+    const WC_PROTECT: u32 = 0x2404;
+    const MIN_BAR: usize = 32 << 20;
+    std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
+        && std::env::var("VICTORY_VK_RING_BAR").as_deref() != Ok("0")
+        && protect == WC_PROTECT
+        && (base as u64) < (4u64 << 30)
+        && size >= MIN_BAR
+        && size <= MOST
+        && size % PAGE == 0
+}
+
+/// Wave 42: place a write-combined (`0x2404`) placeholder split directly as a
+/// Class C `BarArena` (896 GB/s GDDR7 ReBAR VRAM).
+pub(super) fn carve_wc_bar(base: usize, size: usize, protect: u32) {
+    if victory_gpu::ring_home_inside(base, size) {
+        return;
+    }
+    let mut physical = Changing::new();
+    carve_once(
+        &mut physical,
+        base,
+        size,
+        base + size,
+        protect,
+        &mut victory_gpu::ring_home_place_bar,
+    );
+}
+
+/// Wave 43: whether a 32-bit placeholder split is the CPU-cached (`0x2004`)
+/// garlic split suitable for opt-in Class A `InPlace` (`VICTORY_VK_RING_CACHED=1`).
+pub(super) fn cached_split(base: usize, protect: u32, size: usize) -> bool {
+    const CACHED_PROTECT: u32 = 0x2004;
+    const MIN_CACHED: usize = 32 << 20;
+    std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
+        && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1")
+        && protect == CACHED_PROTECT
+        && (base as u64) < (4u64 << 30)
+        && size >= MIN_CACHED
+        && size <= MOST
+        && size % PAGE == 0
+}
+
+/// Wave 43: place the CPU-cached (`0x2004`) placeholder split as Class A `InPlace`
+/// (cached PC RAM, avoiding both Class B write-fault/hash storms and WC BAR read stalls).
+pub(super) fn carve_cached_inplace(base: usize, size: usize, protect: u32) {
+    if victory_gpu::ring_home_inside(base, size) {
+        return;
+    }
+    let mut physical = Changing::new();
+    carve_once(
+        &mut physical,
+        base,
+        size,
+        base + size,
+        protect,
+        &mut victory_gpu::ring_home_place_cached,
+    );
+}
+
 /// The title's placeholder reservations as xmem made them: start -> end.
 static RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
@@ -182,10 +246,10 @@ pub(super) fn carve_with(
         return; // a split inside an arena made already: bookkeeping only
     }
     let mut physical = Changing::new();
-    // Wave 40: under Vulkan, home only the 27 MiB `0x8404` split (the dynamic
-    // descriptor heap) in `MEM_WRITE_WATCH` PC RAM and leave the 147 MiB of
-    // GPU-read/write buffers behind it in GDDR7 VRAM (unless
-    // `VICTORY_VK_RING_HOME_FULL=1`).
+    // Wave 40/42: under Vulkan, home only the 27 MiB `0x8404` split (the dynamic
+    // descriptor heap) in `MEM_WRITE_WATCH` PC RAM; the `0x2404` write-combined
+    // split is homed separately via `carve_wc_bar` as a Class C `BarArena`,
+    // leaving `0x2004` (CPU-cached garlic) in cached CPU memory.
     let split_only = std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
         && std::env::var("VICTORY_VK_RING_HOME_FULL").as_deref() != Ok("1");
     let end = if split_only {

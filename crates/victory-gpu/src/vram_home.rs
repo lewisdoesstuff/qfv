@@ -699,6 +699,67 @@ pub fn ring_place(at: usize, size: usize) -> bool {
 
 /// Wave 37: Vulkan Class A ring bounds `[at, len]` (zero when not placed).
 static VK_RING: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// Wave 41: Vulkan Class C `BarArena` ring-tail bounds `[at, len]` (zero when not placed).
+static VK_RING_BAR: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// Wave 43: Vulkan Class A `InPlace` cached-garlic (`0x2004`) split bounds `[at, len]`.
+static VK_RING_CACHED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Wave 43: place the `0x2004` CPU-cached garlic split `[at, at + size)` as a
+/// Class A `InPlace` (`VK_EXT_external_memory_host`, cached PC RAM) arena under Vulkan.
+/// Opt-in (`VICTORY_VK_RING_CACHED=1`) because the GPU reads `0x2004` heavily enough
+/// that PCIe reads stall `pres_khr_ms` (run 1394).
+pub fn ring_place_cached(at: usize, size: usize) -> bool {
+    #[cfg(feature = "vk")]
+    if crate::vk_arenas::active()
+        && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1")
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: `xmem::ring::carve_once` just released the placeholder over `[at, at + size)`.
+        let got = unsafe {
+            VirtualAlloc(
+                at as *const std::ffi::c_void,
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if got as usize != at {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                size,
+                error = %std::io::Error::last_os_error(),
+                "vk ring cached (0x2004): VirtualAlloc at exact address failed"
+            );
+            return false;
+        }
+        VK_RING_CACHED[0].store(at, Relaxed);
+        VK_RING_CACHED[1].store(size, Relaxed);
+        crate::vk_arenas::global().on_ring_placed(at, size);
+        return true;
+    }
+    let _ = (at, size);
+    false
+}
+
+/// Wave 41: place the `0x8404` ring tail `[at, at + size)` as a Class C `BarArena`
+/// (GDDR7 ReBAR VRAM) under Vulkan.
+pub fn ring_place_bar(at: usize, size: usize) -> bool {
+    #[cfg(feature = "vk")]
+    if crate::vk_arenas::active()
+        && crate::vk_arenas::class_c_on()
+        && std::env::var("VICTORY_VK_RING_BAR").as_deref() != Ok("0")
+    {
+        if crate::vk_arenas::place_ring_bar(at, size) {
+            VK_RING_BAR[0].store(at, Relaxed);
+            VK_RING_BAR[1].store(size, Relaxed);
+            return true;
+        }
+    }
+    let _ = (at, size);
+    false
+}
 
 /// Wave 39: `(start, end)` of the Vulkan Class A `MEM_WRITE_WATCH` ring, if placed.
 pub(crate) fn vk_ring_bounds() -> Option<(usize, usize)> {
@@ -748,6 +809,20 @@ pub fn ring_inside(at: usize, len: usize) -> bool {
     if vlen != 0 {
         let from = VK_RING[0].load(Relaxed);
         if at < from + vlen && from < at.saturating_add(len) {
+            return true;
+        }
+    }
+    let blen = VK_RING_BAR[1].load(Relaxed);
+    if blen != 0 {
+        let from = VK_RING_BAR[0].load(Relaxed);
+        if at < from + blen && from < at.saturating_add(len) {
+            return true;
+        }
+    }
+    let clen = VK_RING_CACHED[1].load(Relaxed);
+    if clen != 0 {
+        let from = VK_RING_CACHED[0].load(Relaxed);
+        if at < from + clen && from < at.saturating_add(len) {
             return true;
         }
     }

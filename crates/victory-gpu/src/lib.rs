@@ -382,7 +382,8 @@ pub mod limiter;
 pub use vram_home::{
     class_c as vram_home_class_c, query as vram_home_query, reserve as vram_home_reserve,
     ring_home_pretend, ring_inside as ring_home_inside, ring_on as ring_home_on,
-    ring_place as ring_home_place,
+    ring_place as ring_home_place, ring_place_bar as ring_home_place_bar,
+    ring_place_cached as ring_home_place_cached,
 };
 #[cfg(feature = "diagnostics")]
 mod r1probe;

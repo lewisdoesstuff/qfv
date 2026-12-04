@@ -792,6 +792,115 @@ impl Arenas {
         );
     }
 
+    /// Wave 41: place the 147 MiB tail of the `0x8404` reservation (`[at, at + len)`)
+    /// directly as a Class C `BarArena` (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+    /// GDDR7 ReBAR VRAM), carving it out of its parent `Placeholder` reservation.
+    /// Returns `true` on success; on refusal, nothing in `self` is modified and the
+    /// caller puts the placeholder back.
+    pub(crate) fn place_ring_bar(&self, at: u64, len: u64) -> bool {
+        if len < MIN_PLACED {
+            return false;
+        }
+        let card = {
+            let st = self.lock();
+            match st.card.clone() {
+                Some(c) => c,
+                None => {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        mb = len >> 20,
+                        "vk arenas: ring tail BarArena skipped (card not attached yet)"
+                    );
+                    return false;
+                }
+            }
+        };
+        let id = self.lock().ids.next();
+        let made = match card.place_bar(id, at, len) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    mb = len >> 20,
+                    "vk arenas: ring tail BarArena refused: {e}"
+                );
+                return false;
+            }
+        };
+        let end = at + len;
+        let mut st = self.lock();
+        let mut leftovers: Vec<(u64, u64, u32, u32)> = Vec::new();
+        for (&s, rec) in st.reservations.range(..end) {
+            let rec_end = rec.end();
+            if rec_end <= at {
+                continue;
+            }
+            if is_placeholder(rec.r.kind) {
+                if s < at {
+                    leftovers.push((s, at - s, rec.r.protect, rec.r.kind));
+                }
+                if rec_end > end {
+                    leftovers.push((end, rec_end - end, rec.r.protect, rec.r.kind));
+                }
+            }
+        }
+        st.remove_overlapping(at, end);
+        for (l_at, l_len, l_prot, l_kind) in leftovers {
+            st.reservations.insert(
+                l_at,
+                Rec {
+                    r: Reservation {
+                        at: l_at,
+                        len: l_len,
+                        protect: l_prot,
+                        kind: l_kind,
+                        committed: Vec::new(),
+                    },
+                    bind: Bind::None,
+                },
+            );
+            st.home(l_at);
+        }
+        card.add_arena(id, made.vk);
+        let home = Home {
+            class: Class::CardArena,
+            kind: Kind::CardMapped,
+            arena: id,
+            offset: 0,
+        };
+        card.engine().edit_ranges(|t| {
+            t.insert(Range::new(at, len), home)
+                .expect("non-overlapping ring tail bar range");
+        });
+        st.reservations.insert(
+            at,
+            Rec {
+                r: Reservation {
+                    at,
+                    len,
+                    protect: PLACED_PROTECT,
+                    kind: PLACED_KIND,
+                    committed: vec![Range::new(at, len)],
+                },
+                bind: Bind::ClassC {
+                    arena: id,
+                    handle: made.handle,
+                    home_len: len,
+                    confirmed: true,
+                },
+            },
+        );
+        st.counters.bar_arenas += 1;
+        st.counters.bar_bytes += len;
+        st.counters.class_c_placed += 1;
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            mb = len >> 20,
+            "vk arenas: 0x8404 ring tail homed as Class C BarArena (GDDR7 ReBAR, VICTORY_VK_RING_BAR=1)"
+        );
+        true
+    }
+
     /// A reservation `[at, at + len)` with the title's `protect` and `kind`.
     /// Recorded always (replacing what was recorded at its addresses). With
     /// a card: overlapping homes are removed first (reuse is free; a class C
@@ -1326,6 +1435,17 @@ pub fn place_class_c(size: usize, lowest: usize, highest: usize) -> Option<usize
         let _ = crate::backend::vk();
     }
     global().reserve_class_c(class_c_on(), size, lowest, highest)
+}
+
+/// Wave 41: place the `0x8404` ring tail `[at, at + len)` directly as a Class C
+/// `BarArena` (GDDR7 ReBAR VRAM).
+pub fn place_ring_bar(at: usize, len: usize) -> bool {
+    register();
+    if !class_c_on() {
+        return false;
+    }
+    let _ = crate::backend::vk();
+    global().place_ring_bar(at as u64, len as u64)
 }
 
 /// Call site (xmem: `VirtualAlloc2` returned null for a placeholder).
