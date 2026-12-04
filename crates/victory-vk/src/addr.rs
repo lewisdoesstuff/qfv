@@ -24,10 +24,10 @@
 //!
 //! Package: WP-02 (CPU only, t3-OK).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
+use victory_mem::fxhash::FxHashMap;
 use victory_mem::{ArenaId, Range, RangeTable};
 
 use crate::error::Result;
@@ -73,8 +73,9 @@ pub struct AddrTable {
     /// The engine's range snapshot (shared, never edited here).
     ranges: Arc<RangeTable>,
     /// Vulkan objects by arena; copied on write when an arena is added or
-    /// removed, so clones stay cheap and lookups never allocate.
-    arenas: Arc<HashMap<ArenaId, ArenaVk>>,
+    /// removed, so clones stay cheap and lookups never allocate (Wave 11:
+    /// FxHashMap instead of SipHash on the 4M+/10s descriptor sync path).
+    arenas: Arc<FxHashMap<ArenaId, ArenaVk>>,
 }
 
 impl AddrTable {
@@ -82,7 +83,7 @@ impl AddrTable {
     pub fn new(ranges: std::sync::Arc<victory_mem::RangeTable>) -> AddrTable {
         AddrTable {
             ranges,
-            arenas: Arc::new(HashMap::new()),
+            arenas: Arc::new(FxHashMap::default()),
         }
     }
 

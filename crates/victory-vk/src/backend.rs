@@ -470,7 +470,10 @@ impl Backend {
         };
         let h = self.submit.handle();
         while f.frames.len() >= 2 {
-            if !h.wait_epoch(f.frames[0], FLIP_WAIT_NS)? {
+            let tw = std::time::Instant::now();
+            let passed = h.wait_epoch(f.frames[0], FLIP_WAIT_NS)?;
+            crate::submit::add_present_wait_ns(tw.elapsed().as_nanos() as u64);
+            if !passed {
                 return Ok(Presented::Skipped("frame N-2 did not pass"));
             }
             f.frames.pop_front();

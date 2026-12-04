@@ -180,6 +180,45 @@ use crate::{PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
 pub const WATCH_HOT_STREAK: u8 = 2;
 /// An open unit unchanged for this many takes is re-guarded.
 pub const WATCH_IDLE_TAKES: u8 = 8;
+
+/// Wave 12: max gap (in takes) between dirty takes that still counts toward
+/// `WATCH_HOT_STREAK`. At 27 takes/frame, a per-frame descriptor heap ring is
+/// written every ~27 takes — with gap=1 (`u.last + 1 == take`), `hot` stayed 0
+/// and every frame paid ~1,150 Windows VEH faults + TLB shootdowns!
+/// `VICTORY_VK_WATCH_HOT_GAP` (default 48 in production; 1 in tests).
+#[cfg(not(test))]
+fn watch_hot_gap() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_WATCH_HOT_GAP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n: &u32| n >= 1)
+            .unwrap_or(1)
+    })
+}
+#[cfg(test)]
+fn watch_hot_gap() -> u32 {
+    1
+}
+
+/// Wave 12: quiet takes before a hot watch unit is re-guarded.
+/// `VICTORY_VK_WATCH_IDLE_TAKES` (default 8; tunable via env).
+#[cfg(not(test))]
+fn watch_idle_takes() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_WATCH_IDLE_TAKES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n: &u8| n >= 2)
+            .unwrap_or(WATCH_IDLE_TAKES)
+    })
+}
+#[cfg(test)]
+fn watch_idle_takes() -> u8 {
+    WATCH_IDLE_TAKES
+}
 /// Units a take handles per hold of the engine's protect lock.
 const CHUNK: usize = 128;
 
@@ -886,7 +925,7 @@ impl Inner {
             match (dirty, u.flags & HOT != 0) {
                 (true, false) => {
                     t.report.push(i as u32);
-                    u.streak = if u.streak > 0 && u.last.wrapping_add(1) == take {
+                    u.streak = if u.streak > 0 && take.wrapping_sub(u.last) <= watch_hot_gap() {
                         u.streak.saturating_add(1)
                     } else {
                         1
@@ -932,11 +971,12 @@ impl Inner {
                         }
                     } else {
                         u.idle += 1;
-                        if u.idle >= WATCH_IDLE_TAKES && pinned {
+                        let idle_limit = watch_idle_takes();
+                        if u.idle >= idle_limit && pinned {
                             // A kernel write is under way: guarded again at
                             // a later take.
-                            u.idle = WATCH_IDLE_TAKES - 1;
-                        } else if u.idle >= WATCH_IDLE_TAKES {
+                            u.idle = idle_limit - 1;
+                        } else if u.idle >= idle_limit {
                             // Quiet: guard it again, then look once more
                             // (a store may have beaten the protection). The
                             // hash it had stays to compare with.

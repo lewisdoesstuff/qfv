@@ -1235,6 +1235,20 @@ impl Heap {
     /// Returns the title range the slot held before. `Exhausted` past the
     /// end.
     pub fn write_null(&self, slot: u32, kind: NullKind) -> Result<Option<victory_mem::Range>> {
+        self.write_null_fast(slot, kind, true, true)
+    }
+
+    /// Wave 11: fast path for descriptor sync where the caller already knows
+    /// whether the slot held an image (`was_image`) or a pinned Class B title
+    /// range (`had_title`), avoiding touches to two 16 MiB shadow arrays on
+    /// the ~2.5M null/not-ours slots per 10 s.
+    pub fn write_null_fast(
+        &self,
+        slot: u32,
+        kind: NullKind,
+        was_image: bool,
+        had_title: bool,
+    ) -> Result<Option<victory_mem::Range>> {
         self.check(slot)?;
         let kind = if kind == NullKind::Uniform && cbv_ssbo() {
             NullKind::Storage
@@ -1242,14 +1256,19 @@ impl Heap {
             kind
         };
         self.store(slot, &self.nulls[kind.index()]);
-        let image = match kind {
-            NullKind::StorageImage => NullKind::StorageImage,
-            _ => NullKind::SampledImage,
-        };
-        if self.image.is_some() {
+        if was_image && self.image.is_some() {
+            let image = match kind {
+                NullKind::StorageImage => NullKind::StorageImage,
+                _ => NullKind::SampledImage,
+            };
             self.store_image(slot, &self.nulls[image.index()]);
         }
-        Ok(self.swap_title(slot, None))
+        let old = if had_title {
+            self.swap_title(slot, None)
+        } else {
+            None
+        };
+        Ok(old)
     }
 
     /// The title copied `count` records from `src` to `dst`: copy the slots

@@ -427,8 +427,13 @@ pub struct SubmitDeps {
 }
 
 /// Sub-phase ns totals (10 s): `[on_release_hook, vk_queue_submit2, mem_after,
-/// present, wait_semaphores]`.
-static SUBMIT_SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// present, bg_wait_semaphores, present_wait_epoch]`.
+static SUBMIT_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Records main-thread `wait_epoch` time inside `Backend::present`.
+pub(crate) fn add_present_wait_ns(ns: u64) {
+    SUBMIT_SUB_NS[5].fetch_add(ns, Ordering::Relaxed);
+}
 
 fn maybe_log_submit_sub() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -441,12 +446,14 @@ fn maybe_log_submit_sub() {
             let a = SUBMIT_SUB_NS[2].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let p = SUBMIT_SUB_NS[3].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let w = SUBMIT_SUB_NS[4].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let pw = SUBMIT_SUB_NS[5].swap(0, Ordering::Relaxed) as f64 / 1e6;
             tracing::info!(
                 hook_ms = %format_args!("{h:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
                 after_ms = %format_args!("{a:.0}"),
                 present_ms = %format_args!("{p:.0}"),
-                wait_ms = %format_args!("{w:.0}"),
+                present_wait_ms = %format_args!("{pw:.0}"),
+                bg_wait_ms = %format_args!("{w:.0}"),
                 "vk submit split outside release_before (10 s totals)"
             );
         }

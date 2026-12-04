@@ -94,6 +94,11 @@ pub struct SamplerDesc {
 /// Shards of the view map (hits take one shard's read lock).
 const SHARDS: usize = 16;
 
+/// Wave 11: shards of the reverse index (`slot & (INDEX_SHARDS - 1)`), so
+/// parallel `sync_pages` threads calling `note_slot` / `slot_cleared` don't
+/// serialize on one global mutex.
+const INDEX_SHARDS: usize = 16;
+
 /// One live view: its handle, its descriptor bytes and the frame it was last
 /// used in (an atomic, so a hit needs only the shard's read lock).
 struct Entry {
@@ -137,8 +142,8 @@ impl Index {
 pub struct ViewCache {
     /// Views, sharded by key hash.
     shards: Box<[RwLock<victory_mem::fxhash::FxHashMap<ViewDesc, Entry>>]>,
-    /// Reverse index (image → slots).
-    index: Mutex<Index>,
+    /// Reverse index (image → slots), sharded by `slot & (INDEX_SHARDS - 1)`.
+    index: Box<[Mutex<Index>]>,
     /// Samplers by content (made once per distinct description).
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
     /// The device's function table, kept for the retire closures (set when
@@ -156,7 +161,9 @@ impl ViewCache {
     pub fn new() -> ViewCache {
         ViewCache {
             shards: (0..SHARDS).map(|_| RwLock::new(Default::default())).collect(),
-            index: Mutex::new(Index::default()),
+            index: (0..INDEX_SHARDS)
+                .map(|_| Mutex::new(Index::default()))
+                .collect(),
             samplers: Mutex::new(HashMap::new()),
             dev: OnceLock::new(),
         }
@@ -227,7 +234,9 @@ impl ViewCache {
     /// (the reverse index; `kind` is the null it gets if the image goes).
     /// A slot names one thing: noting it again moves it.
     pub fn note_slot(&self, image: vk::Image, slot: u32, kind: NullKind) {
-        let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ix = self.index[(slot as usize) & (INDEX_SHARDS - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(old) = ix.by_slot.insert(slot, image) {
             if old != image {
                 if let Some(m) = ix.by_image.get_mut(&old) {
@@ -244,7 +253,9 @@ impl ViewCache {
     /// `slot` was overwritten with something that is not a view of an image
     /// (a buffer record, a null, a copy): it leaves the reverse index.
     pub fn slot_cleared(&self, slot: u32) {
-        let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ix = self.index[(slot as usize) & (INDEX_SHARDS - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         ix.clear_slot(slot);
     }
 
@@ -378,10 +389,12 @@ impl ViewCache {
     ) -> Vec<(u32, NullKind)> {
         let mut slots = Vec::new();
         {
-            let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
             let distinct: HashSet<vk::Image> = images.into_iter().collect();
-            for img in distinct {
-                slots.extend(ix.take_image(img));
+            for shard in self.index.iter() {
+                let mut ix = shard.lock().unwrap_or_else(|e| e.into_inner());
+                for &img in &distinct {
+                    slots.extend(ix.take_image(img));
+                }
             }
         }
         if !views.is_empty() {

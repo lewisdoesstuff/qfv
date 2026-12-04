@@ -420,12 +420,16 @@ pub(crate) fn heap_gone(at: usize) {
 /// cache's index let go of them, so a later retire cannot null what another
 /// heap writes there.
 fn release_slots() {
-    let gone = std::mem::take(&mut *rev());
-    if gone.by_slot.is_empty() {
+    let mut gone = Vec::new();
+    for s in rev_shards() {
+        let map = std::mem::take(&mut *s.lock().unwrap_or_else(|e| e.into_inner()));
+        gone.extend(map.by_slot);
+    }
+    if gone.is_empty() {
         return;
     }
     let Some(b) = active() else { return };
-    for (slot, n) in gone.by_slot {
+    for (slot, n) in gone {
         let _ = b.heap.write_null(slot, image_kind(n.unordered));
         b.views.slot_cleared(slot);
     }
@@ -1108,12 +1112,16 @@ fn count_tex(which: usize, n: u64) {
 /// The texture counters now.
 pub(crate) fn tex_counts() -> TexCounts {
     let c = |i: usize| TEX[i].load(Relaxed);
+    let mapped: u64 = rev_shards()
+        .iter()
+        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).by_slot.len() as u64)
+        .sum();
     TexCounts {
         views: c(T_VIEWS),
         unsupported: c(T_UNSUPPORTED),
         repoints: c(T_REPOINTS),
         repointed_slots: c(T_REPOINTED),
-        mapped: rev().by_slot.len() as u64,
+        mapped,
         pruned: c(T_PRUNED),
     }
 }
@@ -1642,11 +1650,70 @@ enum IndexOp {
     Clear(u32),
 }
 
-fn rev() -> MutexGuard<'static, Rev> {
-    static REV: OnceLock<Mutex<Rev>> = OnceLock::new();
-    REV.get_or_init(Mutex::default)
+/// Wave 11: 16-way sharded reverse map (`slot & (REV_SHARDS - 1)`), eliminating
+/// global mutex contention across the 4 parallel `sync_pages` worker threads in
+/// `texture_view` and `leave_image`. Cold multi-shard operations lock shards in
+/// ascending order `0..REV_SHARDS`.
+const REV_SHARDS: usize = 16;
+
+fn rev_shards() -> &'static [Mutex<Rev>; REV_SHARDS] {
+    static REV: OnceLock<[Mutex<Rev>; REV_SHARDS]> = OnceLock::new();
+    REV.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+}
+
+#[inline]
+fn rev_slot(slot: u32) -> MutexGuard<'static, Rev> {
+    rev_shards()[(slot as usize) & (REV_SHARDS - 1)]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+fn rev_all() -> [MutexGuard<'static, Rev>; REV_SHARDS] {
+    let shards = rev_shards();
+    std::array::from_fn(|i| shards[i].lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Copies `count` slots from `from` to `to` across the sharded reverse map
+/// (locking all shards in ascending order).
+fn copy_sharded(
+    shards: &mut [MutexGuard<'static, Rev>; REV_SHARDS],
+    to: u32,
+    from: u32,
+    count: u32,
+) -> (Vec<IndexOp>, Vec<(TexKey, u64)>) {
+    let sources: Vec<Option<Named>> = (0..count)
+        .map(|i| {
+            let src = from + i;
+            shards[(src as usize) & (REV_SHARDS - 1)]
+                .by_slot
+                .get(&src)
+                .cloned()
+        })
+        .collect();
+    let mut effects = Vec::new();
+    let mut named = Vec::new();
+    for (i, source) in sources.into_iter().enumerate() {
+        let dst = to + i as u32;
+        let sh = &mut shards[(dst as usize) & (REV_SHARDS - 1)];
+        match source {
+            Some(n) => {
+                effects.push(match n.image {
+                    Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
+                    None => IndexOp::Clear(dst),
+                });
+                let (key, id) = (n.key, n.texture_id);
+                if sh.set(dst, n) {
+                    named.push((key, id));
+                }
+            }
+            None => {
+                if sh.remove(dst).is_some() {
+                    effects.push(IndexOp::Clear(dst));
+                }
+            }
+        }
+    }
+    (effects, named)
 }
 
 fn image_kind(unordered: bool) -> NullKind {
@@ -1667,7 +1734,7 @@ fn is_image_kind(k: NullKind) -> bool {
 /// only for a slot whose kind says it held one.
 fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     if before.is_some_and(is_image_kind) {
-        let mut rev = rev();
+        let mut rev = rev_slot(slot);
         rev.remove(slot);
         b.views.slot_cleared(slot);
     }
@@ -1874,7 +1941,7 @@ pub(crate) fn texture_text(t: &VkTexture) -> String {
 /// What view-heap slot `slot` holds, in words (the r1l picture log), the
 /// source address of its texture (0: none) and the texture if it lives.
 pub(crate) fn slot_text(slot: u32) -> (String, u64, Option<std::sync::Arc<VkTexture>>) {
-    let named = rev()
+    let named = rev_slot(slot)
         .by_slot
         .get(&slot)
         .map(|n| (n.key, n.texture_id, n.unordered, n.image));
@@ -2056,7 +2123,7 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
     });
     let mut old = None;
     let (filled, adopt, named, need_prune) = {
-        let mut rev = rev();
+        let mut rev = rev_slot(slot);
         let filled = match (&texture, &pre) {
             (Some(t), Some((base_img, res))) if t.texture().image == *base_img => {
                 let kind = image_kind(unordered);
@@ -2111,7 +2178,7 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
         let adopt = matches!(filled, Fill::Image(_))
             && source.as_ref().is_some_and(|s| rev.has_pending(&s.key));
         if rev.prune_at == 0 {
-            rev.prune_at = 4096;
+            rev.prune_at = 512;
         }
         let need_prune = rev.by_slot.len() >= rev.prune_at;
         (filled, adopt, named, need_prune)
@@ -2133,7 +2200,7 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
         repoint(s.key, t);
     }
     if need_prune {
-        prune();
+        prune_shard((slot as usize) & (REV_SHARDS - 1));
     }
     matches!(filled, Fill::Image(_))
 }
@@ -2150,18 +2217,16 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let mut old = Vec::new();
     let mut rewritten = 0u64;
     let mut moved = false;
-    {
-        let mut rev = rev();
+    for s in rev_shards() {
+        let mut rev = s.lock().unwrap_or_else(|e| e.into_inner());
         let slots = rev.slots_of(&key);
         if slots.is_empty() {
-            return;
+            continue;
         }
-        // The key is `t`'s from here (its slots are not another texture's).
         if let Some(ent) = rev.by_key.get_mut(&key) {
-            // WP-M28: slots written for want of a texture (id 0), or for
-            // another one, move to `t`: a naming. A swap of the same texture
-            // is not.
-            moved = ent.id != t.id();
+            if ent.id != t.id() {
+                moved = true;
+            }
             ent.id = t.id();
         }
         for slot in slots {
@@ -2189,6 +2254,9 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
             rewritten += 1;
         }
     }
+    if rewritten == 0 {
+        return;
+    }
     // WP-M28: after the reverse map's lock.
     if moved {
         crate::vk_tex::on_named(key, t.id());
@@ -2202,10 +2270,20 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
 
 /// WP-M25 (read only; the card-budget audit's question "does any heap slot
 /// still name this texture?"): for each `(key, texture id)`, the number of
-/// slots that name it now (0: none). One lock of the reverse map for the
-/// whole slice, so a caller asks in chunks.
+/// slots that name it now (0: none). One lock per shard for the whole slice.
 pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
-    rev().counts(keys)
+    let mut totals = vec![0u32; keys.len()];
+    for s in rev_shards() {
+        let rev = s.lock().unwrap_or_else(|e| e.into_inner());
+        for (dst, (key, id)) in totals.iter_mut().zip(keys) {
+            *dst += rev
+                .by_key
+                .get(key)
+                .filter(|e| e.id == 0 || e.id == *id)
+                .map_or(0, |e| e.slots.len() as u32);
+        }
+    }
+    totals
 }
 
 /// The texture of `key` was released (`Drop for Resource`, step 3 of
@@ -2214,30 +2292,22 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
 /// address is reused) never adopts them, and a swap's `repoint` of the key
 /// finds nothing. The slots themselves are nulled by the texture's retire.
 pub(crate) fn forget_key(key: TexKey) {
-    let dropped = rev().drop_key(&key);
+    let mut dropped = 0usize;
+    for s in rev_shards() {
+        dropped += s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drop_key(&key);
+    }
     count_tex(T_PRUNED, dropped as u64);
 }
 
-/// Sweeps the reverse map of the slots of released textures when it has
-/// doubled since the last sweep: a texture the title released has its slots
-/// nulled by its retire, and nothing else says so here.
-fn prune_if_large() {
-    {
-        let mut rev = rev();
-        if rev.prune_at == 0 {
-            rev.prune_at = 4096;
-        }
-        if rev.by_slot.len() < rev.prune_at {
-            return;
-        }
-    }
-    prune();
-}
-
-/// The sweep: every key whose texture is not the live one of that key any
-/// more loses its slots.
-fn prune() {
-    let keys: Vec<(TexKey, u64)> = rev()
+/// Sweeps one shard of the reverse map of slots of released textures.
+fn prune_shard(shard: usize) {
+    let s = &rev_shards()[shard];
+    let keys: Vec<(TexKey, u64)> = s
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .by_key
         .iter()
         .filter(|(_, e)| e.id != 0)
@@ -2248,14 +2318,14 @@ fn prune() {
         .into_iter()
         .filter(|(k, id)| table.lookup(k).is_none_or(|t| t.id() != *id))
         .collect();
-    let mut rev = rev();
+    let mut rev = s.lock().unwrap_or_else(|e| e.into_inner());
     let mut dropped = 0;
     for (k, id) in dead {
         if rev.by_key.get(&k).is_some_and(|e| e.id == id) {
             dropped += rev.drop_key(&k);
         }
     }
-    rev.prune_at = (rev.by_slot.len() * 2).max(4096);
+    rev.prune_at = (rev.by_slot.len() * 2).max(512);
     count_tex(T_PRUNED, dropped as u64);
 }
 
@@ -2289,7 +2359,12 @@ fn write_view(
         // reads a null of the kind it held; one that held nothing is left.
         if let Some(kind) = before {
             leave_image(b, index, before);
-            put_null(b, index, kind);
+            if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
+                if let Some(old) = old {
+                    b.engine.unpin(old);
+                }
+                count(NULLS, 1);
+            }
             if is_buffer_view(kind) {
                 b.strides.clear(index);
             }
@@ -2297,7 +2372,7 @@ fn write_view(
                 let _ = b.heap.write_texel(&b.dev, index, None);
             }
             // Wave 8: mark slot cleared so subsequent non-view writes don't
-            // re-run `leave_image` (global `rev()` + `ViewCache::index` locks)
+            // re-run `leave_image` (sharded `rev` + `ViewCache::index` locks)
             // and `put_null` over and over.
             kind_cell.store(0, Relaxed);
         }
@@ -2521,7 +2596,7 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         let named = |slot: usize| kind_from(t.kinds[slot].load(Relaxed)).is_some_and(is_image_kind);
         named(first + i) || named(second + i)
     });
-    let mut texture_map = names_image.then(rev);
+    let mut texture_map = names_image.then(rev_all);
     let Ok(old) = b.heap.copy_slots(to, from, count_) else {
         return false;
     };
@@ -2536,8 +2611,8 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     }
     b.strides.copy_slots(to, from, count_);
     let mut named = Vec::new();
-    if let Some(map) = texture_map.as_mut() {
-        let (ops, first_named) = map.copy(to, from, count_);
+    if let Some(shards) = texture_map.as_mut() {
+        let (ops, first_named) = copy_sharded(shards, to, from, count_);
         named = first_named;
         for op in ops {
             match op {
