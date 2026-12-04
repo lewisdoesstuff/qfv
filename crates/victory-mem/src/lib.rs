@@ -51,6 +51,7 @@
 pub mod budget;
 pub mod copy;
 pub mod engine;
+pub mod fxhash;
 pub mod guard;
 pub mod log;
 pub mod own;

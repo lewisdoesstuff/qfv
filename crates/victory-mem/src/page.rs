@@ -71,7 +71,7 @@
 
 #[cfg(not(loom))]
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Deref;
 #[cfg(not(loom))]
 use std::ptr::NonNull;
@@ -831,7 +831,7 @@ impl PageTable {
         let mut inner = self.lock();
         inner.frame = frame;
         let mut out = NewlyNamed::default();
-        let mut seen: HashSet<PhysPage> = HashSet::new();
+        let mut seen: HashSet<PhysPage> = HashSet::default();
         for (sw, sum) in self.summary.iter().enumerate() {
             // Summary first, then the words it names (no lost bit).
             let mut s = sum.swap(0, Ordering::AcqRel);

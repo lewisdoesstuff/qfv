@@ -43,7 +43,7 @@
 //! that is already tracked starts it over (nothing present, nothing
 //! resident).
 
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap as HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 

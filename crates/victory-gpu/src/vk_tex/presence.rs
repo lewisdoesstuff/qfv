@@ -116,7 +116,9 @@ impl Textures {
     pub(super) fn forget_presence(&self, id: TextureId) {
         let mut r = lock(&self.resid);
         r.recompute.remove(&id);
-        r.presence_grow.retain(|&g| g != id);
+        if r.presence_set.remove(&id) {
+            r.presence_grow.retain(|&g| g != id);
+        }
         r.shrink_wait.remove(&id);
     }
 
@@ -214,7 +216,7 @@ impl Textures {
                 // (`after < held` with `after == before`) grows back when it
                 // is used, through the stamp gate, never because its pages
                 // were looked at again.
-                if after < before && !r.presence_grow.contains(&id) {
+                if after < before && r.presence_set.insert(id) {
                     r.presence_grow.push(id);
                     self.counts.presence_grows_queued.fetch_add(1, Relaxed);
                 }
@@ -292,22 +294,49 @@ impl Textures {
         budget: StepBudget,
         rep: &mut StepReport,
     ) {
+        // main 12-04 (WPR run 1297: residency ~20% of the process CPU): with
+        // no room under the budget, nothing here can start, and walking a
+        // backlog of 10k (two locks per entry) on every title entry was the
+        // cost (191M deferred grows in one run). The list stays as it is.
+        if *room == 0 {
+            self.counts.grows_deferred_headroom.fetch_add(1, Relaxed);
+            let backlog = lock(&self.resid).presence_grow.len();
+            if backlog > 0 {
+                self.counts.presence_backlog_steps.fetch_add(1, Relaxed);
+                self.log_backlog(card, backlog);
+            }
+            return;
+        }
         let list = std::mem::take(&mut lock(&self.resid).presence_grow);
         let mut keep = Vec::new();
-        for id in list {
-            let Some(vk) = self.by_id(id) else { continue };
+        let mut dropped = Vec::new();
+        // Misses for room before the rest is kept unlooked-at.
+        let mut misses = 0u32;
+        let mut it = list.into_iter();
+        for id in it.by_ref() {
+            if !may(*done) || misses >= NO_ROOM_MISSES {
+                keep.push(id);
+                break;
+            }
+            let Some(vk) = self.by_id(id) else {
+                dropped.push(id);
+                continue;
+            };
             if vk.last().is_some() {
+                dropped.push(id);
                 continue;
             }
             // What the title wants now, not what it wanted when this was
             // queued: unmapped again meanwhile, or already held, drops it.
             let Some(target) = card.policy().target(id) else {
+                dropped.push(id);
                 continue;
             };
             if target >= vk.first_level() {
+                dropped.push(id);
                 continue;
             }
-            if !may(*done) || self.has_pending(id) {
+            if self.has_pending(id) {
                 keep.push(id);
                 continue;
             }
@@ -315,25 +344,36 @@ impl Textures {
                 Grow::Started(Started::Yes) => {
                     rep.grows += 1;
                     *done += 1;
+                    dropped.push(id);
                 }
                 Grow::Started(Started::Failed) => {
                     rep.failed += 1;
                     *done += 1;
+                    dropped.push(id);
                 }
-                Grow::Started(Started::Refused) => rep.refused += 1,
-                Grow::Started(Started::Skipped) => {}
-                Grow::Started(Started::Waits) | Grow::Cap | Grow::NoRoom => keep.push(id),
+                Grow::Started(Started::Refused) => {
+                    rep.refused += 1;
+                    dropped.push(id);
+                }
+                Grow::Started(Started::Skipped) => dropped.push(id),
+                Grow::NoRoom => {
+                    misses += 1;
+                    keep.push(id);
+                }
+                Grow::Started(Started::Waits) | Grow::Cap => keep.push(id),
             }
         }
+        keep.extend(it);
         let backlog = {
             let mut r = lock(&self.resid);
             // New ones queued meanwhile (a hook cannot, but another thread's
             // step can) go behind what waited.
+            // (`presence_set` dedupes the pushes: `newer` and `keep` are
+            // disjoint.)
             let newer = std::mem::take(&mut r.presence_grow);
-            for id in newer {
-                if !keep.contains(&id) {
-                    keep.push(id);
-                }
+            keep.extend(newer);
+            for id in &dropped {
+                r.presence_set.remove(id);
             }
             r.presence_grow = keep;
             r.presence_grow.len()
@@ -455,6 +495,10 @@ impl Textures {
         lock(&self.resid).recompute.len()
     }
 }
+
+/// A presence-grow walk stops looking after this many grows found no room
+/// (main 12-04): the rest wait, unlooked-at, for the next step.
+const NO_ROOM_MISSES: u32 = 16;
 
 /// How long after a pressure shrink finished its bytes are still counted as
 /// freed: the old image retires at `last`, a frame or two, but the arena may

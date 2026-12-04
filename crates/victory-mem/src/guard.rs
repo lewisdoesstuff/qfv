@@ -79,8 +79,13 @@ pub const UNIT: u32 = 0x1000;
 /// Units per 64 KiB physical page.
 pub const UNITS: u32 = (crate::PAGE as u32) / UNIT;
 /// A unit faulting in this many of the last [`HOT_WINDOW`] submissions is hot.
-pub const HOT_HITS: u32 = 3;
-pub const HOT_WINDOW: u32 = 4;
+/// 2 of 6 since main 12-04 (run 1298: 78% of ~2,900 faults a frame were
+/// repeats under 3 of 4): a buffer the title writes every second or third
+/// frame (double- and triple-buffered rings) was never hot and faulted
+/// forever. A hot unit costs a hash per push; a fault costs ~15-30 us on a
+/// title thread.
+pub const HOT_HITS: u32 = 2;
+pub const HOT_WINDOW: u32 = 6;
 /// A hot unit is re-armed once in this many submissions.
 pub const HOT_RECHECK: u32 = 64;
 
@@ -1606,17 +1611,33 @@ mod tests {
     fn faults_spread_over_many_submissions_are_not_hot() {
         let g = GuardTable::new();
         g.after_push(&[pg(1)], &[]);
-        // One fault in every second submission: two of the last four.
+        // One fault every HOT_WINDOW submissions: never two in the window.
         for _ in 0..40 {
             g.on_touch(pg(1), 0, true);
             let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
             assert_eq!(ops.len(), 1);
             assert!(hot.is_empty());
-            let (ops, hot) = g.after_push(&[], &[]);
-            assert!(ops.is_empty() && hot.is_empty());
+            for _ in 1..HOT_WINDOW {
+                let (ops, hot) = g.after_push(&[], &[]);
+                assert!(ops.is_empty() && hot.is_empty());
+            }
         }
         assert_eq!(g.counters().hot_units, 0);
         assert_eq!(g.counters().write_faults, 40);
+    }
+
+    #[test]
+    fn a_unit_written_every_second_submission_turns_hot() {
+        // main 12-04 (run 1298): a double-buffered ring's unit.
+        let g = GuardTable::new();
+        g.after_push(&[pg(1)], &[]);
+        g.on_touch(pg(1), 0, true);
+        g.after_push(&[], &[unit_run(1, 0)]);
+        g.after_push(&[], &[]);
+        g.on_touch(pg(1), 0, true);
+        let (_, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        assert!(!hot.is_empty());
+        assert_eq!(g.counters().hot_units, 1);
     }
 
     #[test]

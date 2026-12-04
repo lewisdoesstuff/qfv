@@ -195,6 +195,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
@@ -1328,7 +1329,7 @@ struct Table {
     slots: HashMap<TexKey, Slot>,
     /// The release hook's lookup. Weak: a texture whose last Arc dropped is
     /// simply not found.
-    by_id: HashMap<TextureId, Weak<VkTexture>>,
+    by_id: victory_mem::fxhash::FxHashMap<TextureId, Weak<VkTexture>>,
     /// Subresources `record_upload` did not do (card-owned or unmapped pages,
     /// a full ring): the hook adds them to its next call's work. An entry
     /// goes when its texture is released. Ordered by id (WP-M23b): the hook
@@ -1667,6 +1668,8 @@ pub(crate) const GROW_WINDOW: u32 = 8;
 /// Frames a texture must have been unused before a shrink may take its
 /// levels (`pick_evictions`' `min_age`).
 pub(crate) const EVICT_MIN_AGE: u32 = 120;
+/// The pressure shrink picks its evictions at most this often (main 12-04).
+pub(crate) const EVICT_PICK_MS: u64 = 50;
 
 /// A swap in flight. The entry is made *before* phase 1 (with `new: None`) so
 /// a release-hook call that lands while phase 1 is running is in its window.
@@ -1708,6 +1711,13 @@ struct Resid {
     recompute: BTreeSet<TextureId>,
     /// Presence grows: the title mapped finer levels, oldest first.
     presence_grow: Vec<TextureId>,
+    /// The ids in `presence_grow` (its dedupe; main 12-04).
+    presence_set: HashSet<TextureId>,
+    /// When the last pressure pick that started nothing was made (`now_ms`;
+    /// 0: none pending).
+    evict_pick_ms: u64,
+    /// Picked pressure shrinks not started yet (texture, to, freed).
+    evict_queue: std::collections::VecDeque<(TextureId, u32, u64)>,
     /// Presence shrinks waiting out the hysteresis, by texture.
     shrink_wait: HashMap<TextureId, presence::ShrinkWait>,
     /// Superseded textures no slot names, to shrink to their coarsest level
@@ -2814,8 +2824,9 @@ impl Textures {
             );
         }
 
-        // 2. Grow: the recorder's candidates, through the policy.
-        if may(done) {
+        // 2. Grow: the recorder's candidates, through the policy. With no
+        // room none can start: the set stays as it is (main 12-04).
+        if may(done) && room > 0 {
             let cands: Vec<TextureId> = std::mem::take(&mut lock(&self.resid).grow);
             if !cands.is_empty() {
                 let now = card.policy().clock();
@@ -2823,8 +2834,9 @@ impl Textures {
                     card.policy()
                         .to_grow_among(now.wrapping_sub(GROW_WINDOW), cands.len(), &cands);
                 // Not a hit (not fresh, nothing to gain): out of the set.
+                let hit: HashSet<TextureId> = hits.iter().map(|h| h.0).collect();
                 for id in &cands {
-                    if !hits.iter().any(|h| h.0 == *id) {
+                    if !hit.contains(id) {
                         self.clear_queued(*id);
                     }
                 }
@@ -2931,37 +2943,76 @@ impl Textures {
                 // reading has not seen their bytes go), already free theirs.
                 let covered = self.covered_pressure(card);
                 let want = pressure.saturating_sub(covered);
-                if want > 0 {
+                // main 12-04 (WPR runs 1298/1299): picking walks and sorts
+                // every texture, and a step starts at most `max_items`
+                // swaps. The picked list is kept (`evict_queue`) and used up
+                // over the next steps; a new pick is made when it is empty,
+                // and a pick that started nothing is not repeated for
+                // EVICT_PICK_MS (the reading it answers is up to 250 ms old).
+                let now_ms = card.now_ms();
+                let (mut q, due) = {
+                    let mut r = lock(&self.resid);
+                    let due = r.evict_pick_ms == 0
+                        || now_ms.wrapping_sub(r.evict_pick_ms) >= EVICT_PICK_MS;
+                    (std::mem::take(&mut r.evict_queue), due)
+                };
+                if want == 0 {
+                    q.clear();
+                }
+                let mut picked = false;
+                if want > 0 && q.is_empty() && due {
+                    picked = true;
                     let now = card.policy().clock();
                     // One swap per texture: to the coarsest level named.
-                    let mut groups: Vec<(TextureId, u32, u64)> = Vec::new();
+                    let mut at: HashMap<TextureId, usize> = HashMap::new();
                     for ev in card.policy().pick_evictions(now, EVICT_MIN_AGE, want) {
-                        match groups.iter_mut().find(|g| g.0 == ev.texture) {
-                            Some(g) => {
+                        match at.get(&ev.texture) {
+                            Some(&i) => {
+                                let g: &mut (TextureId, u32, u64) = &mut q[i];
                                 g.1 = g.1.max(ev.new_first);
                                 g.2 += ev.freed;
                             }
-                            None => groups.push((ev.texture, ev.new_first, ev.freed)),
-                        }
-                    }
-                    for (id, to, freed) in groups {
-                        if !may(done) {
-                            break;
-                        }
-                        match self.start_swap(card, id, to, freed) {
-                            Started::Yes => {
-                                rep.shrinks += 1;
-                                done += 1;
+                            None => {
+                                at.insert(ev.texture, q.len());
+                                q.push_back((ev.texture, ev.new_first, ev.freed));
                             }
-                            Started::Failed => {
-                                rep.failed += 1;
-                                done += 1;
-                            }
-                            Started::Refused => rep.refused += 1,
-                            Started::Skipped | Started::Waits => {}
                         }
                     }
                 }
+                let mut started = false;
+                let mut left = want;
+                let mut waits = Vec::new();
+                while left > 0 {
+                    if !may(done) {
+                        break;
+                    }
+                    let Some((id, to, freed)) = q.pop_front() else { break };
+                    match self.start_swap(card, id, to, freed) {
+                        Started::Yes => {
+                            rep.shrinks += 1;
+                            done += 1;
+                            started = true;
+                            left = left.saturating_sub(freed);
+                        }
+                        Started::Failed => {
+                            rep.failed += 1;
+                            done += 1;
+                            started = true;
+                        }
+                        Started::Refused => rep.refused += 1,
+                        // The prelude has its creation transition: next step.
+                        Started::Waits => waits.push((id, to, freed)),
+                        Started::Skipped => {}
+                    }
+                }
+                for w in waits.into_iter().rev() {
+                    q.push_front(w);
+                }
+                let mut r = lock(&self.resid);
+                if picked {
+                    r.evict_pick_ms = if started { 0 } else { now_ms.max(1) };
+                }
+                r.evict_queue = q;
             }
         }
         // The images this step replaced retire now unless a list holds them.
