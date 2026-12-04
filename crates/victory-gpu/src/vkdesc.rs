@@ -1375,8 +1375,9 @@ struct KeySlots {
 /// that name no texture (buffers, nulls without a key) are in neither map.
 #[derive(Default)]
 struct Rev {
-    by_slot: HashMap<u32, Named>,
-    by_key: HashMap<TexKey, KeySlots>,
+    // FxHash (main 12-04, WPR 1320: SipHash on the mirror path).
+    by_slot: victory_mem::fxhash::FxHashMap<u32, Named>,
+    by_key: victory_mem::fxhash::FxHashMap<TexKey, KeySlots>,
     /// The size at which the next sweep of released textures runs.
     prune_at: usize,
 }

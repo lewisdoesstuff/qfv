@@ -569,9 +569,13 @@ impl MemRelease {
         frame: u32,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
+        let _t = Meter(&BEFORE_NS, std::time::Instant::now());
         let engine = &*self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
-        let plan = engine.begin_submission(frame, &named);
+        let plan = {
+            let _t = Meter(&BEGIN_NS, std::time::Instant::now());
+            engine.begin_submission(frame, &named)
+        };
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.
         let pool_free = lock_pool(&self.sparse).bytes().1;
@@ -1048,6 +1052,21 @@ impl MemRelease {
                 }),
             );
         }
+    }
+}
+
+/// Nanoseconds in `MemRelease::before` and in its `begin_submission` (main
+/// 12-04: victory-gpu's ECL meter reads them).
+pub static BEFORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BEGIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds the time since its start to its counter when dropped.
+struct Meter(&'static std::sync::atomic::AtomicU64, std::time::Instant);
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.0
+            .fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

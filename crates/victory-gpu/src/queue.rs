@@ -1473,6 +1473,8 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    #[cfg(all(windows, feature = "vk"))]
+    let t_entry = std::time::Instant::now();
     // Under vk a title-thread entry point: retire the textures that died.
     #[cfg(all(windows, feature = "vk"))]
     crate::vk_tex::title_entry();
@@ -1482,6 +1484,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if crate::vk_tex::active() {
         crate::vk_heap::harvest_writes();
     }
+    #[cfg(all(windows, feature = "vk"))]
+    let entry_ns = t_entry.elapsed().as_nanos() as u64;
     // Under vk, before the relay, the deferred lists and the host: the
     // lists' recordings go to the submitter (P5).
     #[cfg(feature = "vk")]
@@ -1493,8 +1497,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // host does this in its submission, which vk never reaches (run 1119:
         // the CPU watch faulted 9,696 times and was never taken).
         #[cfg(windows)]
+        let t_sync = std::time::Instant::now();
+        #[cfg(windows)]
         crate::descriptor::sync_heaps();
+        #[cfg(windows)]
+        let sync_ns = t_sync.elapsed().as_nanos() as u64;
+        let t_submit = std::time::Instant::now();
         crate::vkq::execute_on(vk, count, lists);
+        #[cfg(windows)]
+        ecl_meter::add(entry_ns, sync_ns, t_submit.elapsed().as_nanos() as u64);
         return;
     }
     #[cfg(windows)]
@@ -2554,5 +2565,63 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+}
+
+/// Main 12-04: wall ms per frame inside `ExecuteCommandLists` under vk
+/// (title entry and residency, descriptor sync, submission with
+/// `MemRelease::before` and its `begin_submission`), logged every 10 s.
+#[cfg(all(windows, feature = "vk"))]
+mod ecl_meter {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[derive(Default)]
+    struct M {
+        calls: u64,
+        entry: u64,
+        sync: u64,
+        submit: u64,
+        since: Option<(std::time::Instant, u64, u64, u64)>,
+    }
+
+    static M_: Mutex<M> = Mutex::new(M {
+        calls: 0,
+        entry: 0,
+        sync: 0,
+        submit: 0,
+        since: None,
+    });
+
+    pub(super) fn add(entry: u64, sync: u64, submit: u64) {
+        let mut m = M_.lock().unwrap_or_else(|e| e.into_inner());
+        m.calls += 1;
+        m.entry += entry;
+        m.sync += sync;
+        m.submit += submit;
+        let frame = crate::frame::current();
+        let before = victory_vk::mem::release::BEFORE_NS.load(Relaxed);
+        let begin = victory_vk::mem::release::BEGIN_NS.load(Relaxed);
+        let Some((t0, f0, b0, g0)) = m.since else {
+            m.since = Some((std::time::Instant::now(), frame, before, begin));
+            return;
+        };
+        if t0.elapsed().as_secs() < 10 {
+            return;
+        }
+        let frames = frame.saturating_sub(f0).max(1) as f64;
+        let per = |ns: u64| ns as f64 / 1e6 / frames;
+        tracing::info!(
+            frames = frames as u64,
+            calls_per_frame = format!("{:.1}", m.calls as f64 / frames),
+            entry_ms = format!("{:.1}", per(m.entry)),
+            sync_ms = format!("{:.1}", per(m.sync)),
+            submit_ms = format!("{:.1}", per(m.submit)),
+            release_before_ms = format!("{:.1}", per(before - b0)),
+            begin_submission_ms = format!("{:.1}", per(begin - g0)),
+            "vk ECL meter: wall ms per frame inside ExecuteCommandLists"
+        );
+        *m = M::default();
+        m.since = Some((std::time::Instant::now(), frame, before, begin));
     }
 }

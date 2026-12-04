@@ -26,7 +26,6 @@
 //! - Descriptor bytes are `vkGetDescriptorEXT` of the view in `GENERAL`
 //!   (sampled or storage image, by [`ViewDesc::storage`]).
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -106,8 +105,8 @@ struct Entry {
 /// Reverse index: image → {slot: kind}, and slot → image.
 #[derive(Default)]
 struct Index {
-    by_image: HashMap<vk::Image, HashMap<u32, NullKind>>,
-    by_slot: HashMap<u32, vk::Image>,
+    by_image: victory_mem::fxhash::FxHashMap<vk::Image, victory_mem::fxhash::FxHashMap<u32, NullKind>>,
+    by_slot: victory_mem::fxhash::FxHashMap<u32, vk::Image>,
 }
 
 impl Index {
@@ -137,7 +136,7 @@ impl Index {
 
 pub struct ViewCache {
     /// Views, sharded by key hash.
-    shards: Box<[RwLock<HashMap<ViewDesc, Entry>>]>,
+    shards: Box<[RwLock<victory_mem::fxhash::FxHashMap<ViewDesc, Entry>>]>,
     /// Reverse index (image → slots).
     index: Mutex<Index>,
     /// Samplers by content (made once per distinct description).
@@ -156,15 +155,15 @@ const _: fn() = || {
 impl ViewCache {
     pub fn new() -> ViewCache {
         ViewCache {
-            shards: (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            shards: (0..SHARDS).map(|_| RwLock::new(Default::default())).collect(),
             index: Mutex::new(Index::default()),
             samplers: Mutex::new(HashMap::new()),
             dev: OnceLock::new(),
         }
     }
 
-    fn shard(&self, key: &ViewDesc) -> &RwLock<HashMap<ViewDesc, Entry>> {
-        let mut h = DefaultHasher::new();
+    fn shard(&self, key: &ViewDesc) -> &RwLock<victory_mem::fxhash::FxHashMap<ViewDesc, Entry>> {
+        let mut h = victory_mem::fxhash::FxHasher::default();
         key.hash(&mut h);
         &self.shards[(h.finish() as usize) % SHARDS]
     }
