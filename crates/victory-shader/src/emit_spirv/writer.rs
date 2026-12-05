@@ -969,6 +969,10 @@ impl SpirvWriter {
                 &[ptr_ty, id, storage_class],
             );
         }
+        // SPIR-V 1.4+ requires every statically referenced module-scope OpVariable
+        // (Input, Output, Uniform, UniformConstant, StorageBuffer, PushConstant,
+        // Workgroup, Private) to be listed in OpEntryPoint's interface.
+        self.add_interface(id);
         id
     }
 

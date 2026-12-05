@@ -390,13 +390,14 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
         }
     }
 
-    // 4. Emit reached blocks in order, recording any unresolved forward-ref phi operands
-    //    (e.g. loop back-edges referencing `dx.op.*` calls in later blocks) to patch in pass 2.
+    // 4. Emit reached blocks in RPO (reverse post-order) so every dominator is
+    //    always emitted before any block it dominates, recording unresolved
+    //    forward-ref phi operands (e.g. loop back-edges referencing `dx.op.*`
+    //    calls in later blocks) to patch in pass 2.
+    let rpo = compute_rpo(shader, &reached);
     let mut phi_patches: Vec<(usize, V)> = Vec::new();
-    for (b_idx, block) in shader.m.blocks.iter().enumerate() {
-        if !reached[b_idx] {
-            continue;
-        }
+    for &b_idx in &rpo {
+        let block = &shader.m.blocks[b_idx];
         let label_id = ctx.block_labels[b_idx];
         ctx.w.label(label_id);
 
@@ -437,6 +438,38 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
     }
 
     Ok(ctx.w.finish())
+}
+
+/// Computes reverse post-order of reached blocks starting from `shader.entry`.
+fn compute_rpo(shader: &Shader, reached: &[bool]) -> Vec<usize> {
+    let n = shader.m.blocks.len();
+    let mut post = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let entry = shader.entry;
+    if entry < n && reached[entry] {
+        let mut stack = vec![(entry, 0usize)];
+        seen[entry] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            let succs: &[usize] = match shader.m.blocks[b].term {
+                Some(Term::Br(t)) => &[t],
+                Some(Term::CondBr(_, t, f)) => &[t, f],
+                _ => &[],
+            };
+            if let Some(&s) = succs.get(k) {
+                if s < n && reached[s] && !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+    post
 }
 
 fn dominates(idoms: &[usize], a: usize, mut b: usize) -> bool {

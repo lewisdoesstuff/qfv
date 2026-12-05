@@ -230,6 +230,8 @@ fn emit_bin(
             Bin::Add => spv::OP_F_ADD,
             Bin::Sub => spv::OP_F_SUB,
             Bin::Mul => spv::OP_F_MUL,
+            Bin::SDiv | Bin::UDiv => spv::OP_F_DIV,
+            Bin::URem => spv::OP_F_REM,
             _ => return Err(format!("float binary op {bin:?} is not supported")),
         },
         // SPIR-V forbids OpBitwise* on OpTypeBool.
