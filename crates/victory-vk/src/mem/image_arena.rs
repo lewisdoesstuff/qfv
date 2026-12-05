@@ -266,37 +266,45 @@ impl ImageArena {
             self.block_bytes
         };
         self.say_shape();
-        // The fullest block of this type and class that fits (first fit by
-        // index with VICTORY_VK_ARENA_FIT=first: every class is 0 then).
-        let mut order: Vec<usize> = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.as_ref().is_some_and(|b| {
-                    !b.dedicated
-                        && b.ty == ty
-                        && (b.class == class
-                            || (b.used == 0 && b.bytes == target_block_bytes))
-                })
-            })
-            .filter(|(i, _)| !self.draining.contains(&(*i as u32)))
-            .map(|(i, _)| i)
-            .collect();
-        if !first_fit() {
-            order.sort_by_key(|&i| {
-                std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.used))
+        // Single-pass zero-alloc selection: pick the fullest non-draining block
+        // of this type and class that fits (or first-fit by index when
+        // VICTORY_VK_ARENA_FIT=first). Falls back to an empty warm block of
+        // `target_block_bytes` if no partially-filled block fits.
+        let use_first = first_fit();
+        let mut best: Option<(usize, u64)> = None;
+        for (i, s) in self.blocks.iter().enumerate() {
+            let Some(b) = s.as_ref() else { continue };
+            if b.dedicated || b.ty != ty || b.bytes - b.used < size {
+                continue;
+            }
+            if b.class != class && !(b.used == 0 && b.bytes == target_block_bytes) {
+                continue;
+            }
+            if !use_first && best.is_some_and(|(_, used)| b.used <= used) {
+                continue;
+            }
+            if !self.draining.is_empty() && self.draining.contains(&(i as u32)) {
+                continue;
+            }
+            let fits = b.free.iter().any(|&(off, len)| {
+                let at = off.div_ceil(align) * align;
+                at + size <= off + len
             });
+            if fits {
+                best = Some((i, b.used));
+                if use_first {
+                    break;
+                }
+            }
         }
         let mut found = None;
-        for bi in order {
+        if let Some((bi, _)) = best {
             if let Some(b) = self.blocks[bi].as_mut()
                 && let Some(offset) = take_range(&mut b.free, size, align)
             {
                 // An empty block (the warm spare) joins this class.
                 b.class = class;
                 found = Some((bi, offset));
-                break;
             }
         }
         let (bi, offset) = match found {

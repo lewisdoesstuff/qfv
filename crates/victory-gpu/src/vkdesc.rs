@@ -447,6 +447,9 @@ fn release_slots() {
             &mut *s.lock().unwrap_or_else(|e| e.into_inner()),
             Rev::sharded(),
         );
+        for k in map.by_key.keys() {
+            KEY_REFS[key_ref_bucket(k)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
         gone.extend(map.by_slot);
     }
     if gone.is_empty() {
@@ -2010,8 +2013,9 @@ impl Rev {
         // Wave 49: single `by_key.entry(n.key)` lookup for both `first` check
         // and insertion (eliminates hashing the 72-byte `TexKey` twice).
         let ent = self.by_key.entry(n.key).or_default();
+        let was_absent = ent.slots.is_empty();
         let first = n.texture_id != 0
-            && !((ent.id == 0 || ent.id == n.texture_id) && !ent.slots.is_empty());
+            && !((ent.id == 0 || ent.id == n.texture_id) && !was_absent);
         if n.texture_id != 0 {
             if ent.id != 0 && ent.id != n.texture_id {
                 // Another texture of this key: the slots of the one that went
@@ -2025,6 +2029,9 @@ impl Rev {
             ent.id = n.texture_id;
         }
         ent.slots.insert(slot);
+        if was_absent {
+            KEY_REFS[key_ref_bucket(&n.key)].fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         ent.pending += u32::from(n.image.is_none());
         slot_tex(slot, n.texture_id);
         self.by_slot.insert(slot, n);
@@ -2040,6 +2047,7 @@ impl Rev {
             ent.pending = ent.pending.saturating_sub(u32::from(n.image.is_none()));
             if ent.slots.is_empty() {
                 self.by_key.remove(&n.key);
+                KEY_REFS[key_ref_bucket(&n.key)].fetch_sub(1, std::sync::atomic::Ordering::Release);
             }
         }
         Some(n)
@@ -2116,6 +2124,7 @@ impl Rev {
         let Some(ent) = self.by_key.remove(key) else {
             return Vec::new();
         };
+        KEY_REFS[key_ref_bucket(key)].fetch_sub(1, std::sync::atomic::Ordering::Release);
         let mut out = Vec::with_capacity(ent.slots.len());
         ent.slots.for_each(|s| {
             if let Some(n) = self.by_slot.remove(&s) {
@@ -2139,6 +2148,22 @@ enum IndexOp {
     Note(vk::Image, u32, NullKind),
     /// The slot names no image.
     Clear(u32),
+}
+
+/// Lock-free per-key-bucket count of shards whose `by_key` currently holds a
+/// key hashing to that bucket. Lets `repoint` and `forget_key` skip locking all
+/// 64 reverse-map shards for the 95%+ of shrunk/superseded textures that have
+/// zero descriptor heap slots naming them.
+const KEY_REF_BUCKETS: usize = 4096;
+static KEY_REFS: [std::sync::atomic::AtomicU32; KEY_REF_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; KEY_REF_BUCKETS];
+
+#[inline]
+fn key_ref_bucket(key: &TexKey) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = victory_mem::fxhash::FxHasher::default();
+    key.hash(&mut h);
+    (h.finish() as usize) & (KEY_REF_BUCKETS - 1)
 }
 
 /// Wave 11 + Wave 26 + Wave 52: 64-way page-aligned sharded reverse map
@@ -2755,6 +2780,9 @@ fn texture_view_fast(
 /// alive; it takes no lock but the reverse map's.
 pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let Some(b) = active() else { return };
+    if KEY_REFS[key_ref_bucket(&key)].load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut old = Vec::new();
     let mut rewritten = 0u64;
     let mut moved = false;
@@ -2841,6 +2869,9 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
 /// `copy_views` cannot copy a dying image's descriptor into another slot
 /// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`).
 pub(crate) fn forget_key(key: TexKey) {
+    if KEY_REFS[key_ref_bucket(&key)].load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let b = active();
     let mut dropped = 0usize;
     let mut unpin = Vec::new();
