@@ -2866,8 +2866,11 @@ fn bda_cbv_words(address: u64, size: u32) -> Option<(u32, [u32; 2])> {
     if address >> 47 != 0 {
         return None;
     }
+    // BDA CBV loads check `byte_offset + 16 <= size` for a whole 4-dword row;
+    // round exact sub-16 KiB console CBV sizes up to 16 bytes so a partial
+    // final row is never zeroed.
     let size = if size < 1 << 14 {
-        size
+        (size.saturating_add(15) & !15).min(1 << 14)
     } else {
         (size.saturating_add(255) & !255).min(0x3FFF << 8)
     };
@@ -3083,11 +3086,20 @@ fn write_view(
                 buffer_kind(shape, writable)
             };
             let mut pinned = false;
-            if let (Some(bda), true) = (
-                b.bda.as_ref(),
-                len > 0 && address >> 40 == 0 && stride < 1 << 24,
-            ) {
-                if let Some(class) = bda_publish(b, bda, snap.as_deref_mut(), address, len, len) {
+            if let Some(bda) = b.bda.as_ref()
+                && len > 0
+            {
+                if address >> 40 != 0 || stride >= 1 << 24 {
+                    static WARNED_UNENC: AtomicBool = AtomicBool::new(false);
+                    once(&WARNED_UNENC, || {
+                        tracing::warn!(
+                            address = format_args!("{address:#x}"),
+                            len = format_args!("{len:#x}"),
+                            stride,
+                            "vk: BDA buffer record skipped (address >= 1 TiB or stride >= 16 MiB)"
+                        );
+                    });
+                } else if let Some(class) = bda_publish(b, bda, snap.as_deref_mut(), address, len, len) {
                     rec = bda_buffer_record(index, address, len, stride);
                     if matches!(shape, Shape::Storage) && class != victory_mem::Class::Section {
                         // The card reads the record: no descriptor, no pin.

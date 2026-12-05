@@ -422,29 +422,43 @@ impl BdaState {
             .extend(gone);
     }
 
-    /// Arena `id` has an object again (a grown import, same id and homes):
-    /// the pages `arena_removed` cleared point at it where `table` says.
-    pub fn arena_added(&self, id: ArenaId, table: &AddrTable) {
-        let pages = self
-            .repair
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        let Some(pages) = pages else { return };
+    /// Arena `id` has an object (a grown import or a replacement arena):
+    /// repair any previously-cleared pages that now resolve in `table`.
+    pub fn arena_added(&self, _id: ArenaId, table: &AddrTable) {
+        let mut repair_map = self.repair.lock().unwrap_or_else(|e| e.into_inner());
+        if repair_map.is_empty() {
+            return;
+        }
+        let mut all_pages = Vec::new();
+        for pages in repair_map.values_mut() {
+            all_pages.append(pages);
+        }
+        repair_map.clear();
+        drop(repair_map);
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut repaired = 0u64;
-        for p in pages {
-            let p = p as usize;
-            let Some((card, class)) = table.page_card((p as u64) << PAGE_SHIFT) else {
+        let mut still_missing = Vec::new();
+        for p in all_pages {
+            let p_idx = p as usize;
+            let Some((card, class)) = table.page_card((p_idx as u64) << PAGE_SHIFT) else {
+                still_missing.push(p);
                 continue;
             };
-            self.page_shadow[p].store(card, Relaxed);
-            // SAFETY: `p` is below `PAGE_ENTRIES` (it was published).
-            unsafe { self.entry_ptr(p).write(card) };
-            self.set_bit(p, class != victory_mem::Class::Section);
+            self.page_shadow[p_idx].store(card, Relaxed);
+            // SAFETY: `p_idx` is below `PAGE_ENTRIES` (it was published).
+            unsafe { self.entry_ptr(p_idx).write(card) };
+            self.set_bit(p_idx, class != victory_mem::Class::Section);
             repaired += 1;
         }
         self.repaired_n.fetch_add(repaired, Relaxed);
+        if !still_missing.is_empty() {
+            self.repair
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(_id)
+                .or_default()
+                .extend(still_missing);
+        }
     }
 
     /// The entry of page `p` as the card sees it (tests, diagnostics).
