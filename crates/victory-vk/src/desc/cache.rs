@@ -212,14 +212,15 @@ impl Index {
     /// Removes `slot` from whichever image names it.
     #[inline]
     fn clear_slot(&mut self, slot: u32) {
+        use std::collections::hash_map::Entry;
         let idx = Self::slot_idx(slot);
         let Some(entry) = self.by_slot.get_mut(idx).and_then(Option::take) else {
             return;
         };
         let (image, _) = entry;
-        if let Some(m) = self.by_image.get_mut(&image) {
-            if m.remove(slot) {
-                self.by_image.remove(&image);
+        if let Entry::Occupied(mut e) = self.by_image.entry(image) {
+            if e.get_mut().remove(slot) {
+                e.remove();
             }
         }
     }
@@ -346,9 +347,11 @@ impl ViewCache {
                 return;
             }
             if old_img != image {
-                if let Some(m) = ix.by_image.get_mut(&old_img) {
-                    if m.remove(slot) {
-                        ix.by_image.remove(&old_img);
+                if let std::collections::hash_map::Entry::Occupied(mut e) =
+                    ix.by_image.entry(old_img)
+                {
+                    if e.get_mut().remove(slot) {
+                        e.remove();
                     }
                 }
             }

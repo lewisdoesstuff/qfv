@@ -352,6 +352,109 @@ struct BackedInfo {
 ///   the zero page);
 /// - `sections[s]` holds the pages of section `s` that have an alias or a
 ///   backing (no empty sets).
+/// Inline single-VA set so 99%+ of `bound_rev` and `aliases` entries avoid
+/// heap-allocating a `Vec<u64>` (eliminates cross-thread alloc/free and an L3
+/// pointer-chase miss on every `Inner::bind` / `map` / `unmap`).
+#[derive(Clone, Debug)]
+enum VaSet {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl VaSet {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            VaSet::One(va) => std::slice::from_ref(va),
+            VaSet::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            VaSet::One(_) => 1,
+            VaSet::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn to_vec(&self) -> Vec<u64> {
+        match self {
+            VaSet::One(va) => vec![*va],
+            VaSet::Many(v) => v.clone(),
+        }
+    }
+
+    #[inline]
+    fn insert_sorted(&mut self, va: u64) {
+        match self {
+            VaSet::One(cur) => {
+                if *cur == va {
+                    return;
+                }
+                let (a, b) = if *cur < va { (*cur, va) } else { (va, *cur) };
+                *self = VaSet::Many(vec![a, b]);
+            }
+            VaSet::Many(v) => {
+                if let Err(at) = v.binary_search(&va) {
+                    v.insert(at, va);
+                }
+            }
+        }
+    }
+
+    /// Removes `va` from a sorted set. Returns `true` if the set is now empty.
+    #[inline]
+    fn remove_sorted(&mut self, va: u64) -> bool {
+        match self {
+            VaSet::One(cur) => *cur == va,
+            VaSet::Many(v) => {
+                if let Ok(at) = v.binary_search(&va) {
+                    v.remove(at);
+                }
+                if v.len() == 1 {
+                    let only = v[0];
+                    *self = VaSet::One(only);
+                    false
+                } else {
+                    v.is_empty()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_unsorted(&mut self, va: u64) {
+        match self {
+            VaSet::One(cur) => {
+                *self = VaSet::Many(vec![*cur, va]);
+            }
+            VaSet::Many(v) => v.push(va),
+        }
+    }
+
+    /// Removes `va` from an unsorted set. Returns `true` if the set is now empty.
+    #[inline]
+    fn swap_remove(&mut self, va: u64) -> bool {
+        match self {
+            VaSet::One(cur) => *cur == va,
+            VaSet::Many(v) => {
+                if let Some(at) = v.iter().position(|&x| x == va) {
+                    v.swap_remove(at);
+                }
+                if v.len() == 1 {
+                    let only = v[0];
+                    *self = VaSet::One(only);
+                    false
+                } else {
+                    v.is_empty()
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     /// The frame of the latest take (stamps `set_backing`).
@@ -366,10 +469,10 @@ struct Inner {
     seen: HashSet<PhysPage>,
     /// Virtual pages with an entry in `map`.
     mapped: u64,
-    aliases: HashMap<PhysPage, Vec<u64>>,
+    aliases: HashMap<PhysPage, VaSet>,
     backed: HashMap<PhysPage, BackedInfo>,
     bound: HashMap<u64, Backing>,
-    bound_rev: HashMap<Backing, Vec<u64>>,
+    bound_rev: HashMap<Backing, VaSet>,
     sections: HashMap<SectionId, HashSet<u32>>,
     binds: Vec<Bind>,
     /// The page each live backing belongs to.
@@ -437,9 +540,12 @@ impl Inner {
     }
 
     fn add_alias(&mut self, phys: PhysPage, va: u64) {
-        let v = self.aliases.entry(phys).or_default();
-        if let Err(at) = v.binary_search(&va) {
-            v.insert(at, va);
+        use std::collections::hash_map::Entry;
+        match self.aliases.entry(phys) {
+            Entry::Occupied(mut e) => e.get_mut().insert_sorted(va),
+            Entry::Vacant(e) => {
+                e.insert(VaSet::One(va));
+            }
         }
         self.sections
             .entry(phys.section)
@@ -448,41 +554,48 @@ impl Inner {
     }
 
     fn remove_alias(&mut self, phys: PhysPage, va: u64) {
-        let Some(v) = self.aliases.get_mut(&phys) else {
-            return;
-        };
-        if let Ok(at) = v.binary_search(&va) {
-            v.remove(at);
-        }
-        if v.is_empty() {
-            self.aliases.remove(&phys);
-            self.fix_member(phys);
+        use std::collections::hash_map::Entry;
+        if let Entry::Occupied(mut e) = self.aliases.entry(phys) {
+            if e.get_mut().remove_sorted(va) {
+                e.remove();
+                self.fix_member(phys);
+            }
         }
     }
 
     /// Queues "bind `va` to `to`" unless it is bound so already.
-    fn bind(&mut self, va: u64, to: Option<Backing>) {
-        let cur = self.bound.get(&va).copied();
-        if cur == to {
-            return;
-        }
+    /// Returns the previous backing bound at `va`.
+    fn bind(&mut self, va: u64, to: Option<Backing>) -> Option<Backing> {
+        use std::collections::hash_map::Entry;
+        let cur = match (self.bound.entry(va), to) {
+            (Entry::Occupied(mut e), Some(b)) => {
+                let old = *e.get();
+                if old == b {
+                    return Some(old);
+                }
+                e.insert(b);
+                Some(old)
+            }
+            (Entry::Occupied(e), None) => Some(e.remove()),
+            (Entry::Vacant(e), Some(b)) => {
+                e.insert(b);
+                None
+            }
+            (Entry::Vacant(_), None) => return None,
+        };
         if let Some(old) = cur {
-            if let Some(v) = self.bound_rev.get_mut(&old) {
-                if let Some(at) = v.iter().position(|&x| x == va) {
-                    v.swap_remove(at);
-                }
-                if v.is_empty() {
-                    self.bound_rev.remove(&old);
+            if let Entry::Occupied(mut e) = self.bound_rev.entry(old) {
+                if e.get_mut().swap_remove(va) {
+                    e.remove();
                 }
             }
         }
-        match to {
-            Some(b) => {
-                self.bound.insert(va, b);
-                self.bound_rev.entry(b).or_default().push(va);
-            }
-            None => {
-                self.bound.remove(&va);
+        if let Some(b) = to {
+            match self.bound_rev.entry(b) {
+                Entry::Occupied(mut e) => e.get_mut().push_unsorted(va),
+                Entry::Vacant(e) => {
+                    e.insert(VaSet::One(va));
+                }
             }
         }
         if va >= self.park_base {
@@ -498,6 +611,7 @@ impl Inner {
             }
         }
         self.binds.push(Bind { va, to });
+        cur
     }
 
     /// Forgets `phys`'s backing and zero-binds every virtual page bound to
@@ -505,14 +619,19 @@ impl Inner {
     fn forget_backing(&mut self, phys: PhysPage) -> Option<Backing> {
         let info = self.backed.remove(&phys)?;
         self.page_of.remove(&info.backing);
-        let mut vas = self
-            .bound_rev
-            .get(&info.backing)
-            .cloned()
-            .unwrap_or_default();
-        vas.sort_unstable();
-        for va in vas {
-            self.bind(va, None);
+        match self.bound_rev.get(&info.backing) {
+            Some(VaSet::One(va)) => {
+                let va = *va;
+                self.bind(va, None);
+            }
+            Some(VaSet::Many(v)) => {
+                let mut vas = v.clone();
+                vas.sort_unstable();
+                for va in vas {
+                    self.bind(va, None);
+                }
+            }
+            None => {}
         }
         self.fix_member(phys);
         Some(info.backing)
@@ -729,8 +848,7 @@ impl PageTable {
         }
         inner.add_alias(phys, va);
         let to = inner.backed.get(&phys).map(|b| b.backing);
-        let was = inner.bound.get(&va).copied();
-        inner.bind(va, to);
+        let was = inner.bind(va, to);
         // The binding `va` had (the page shown there, or a ghost left by an
         // unmap) may have been its backing's last bound address: park it at
         // a parking page in the same batch, so it keeps a target (WP-M13).
@@ -971,7 +1089,7 @@ impl PageTable {
     /// backing is about to go).
     fn undo_aliases(&self, inner: &Inner, phys: PhysPage) {
         if let Some(vas) = inner.aliases.get(&phys) {
-            for &va in vas {
+            for &va in vas.as_slice() {
                 if let Some(i) = self.index(va) {
                     self.undo(i);
                 }
@@ -994,7 +1112,11 @@ impl PageTable {
     /// (WP-M13).
     pub fn set_backing(&self, phys: PhysPage, b: Backing) -> bool {
         let mut inner = self.lock();
-        let mut vas = inner.aliases.get(&phys).cloned().unwrap_or_default();
+        let mut vas = inner
+            .aliases
+            .get(&phys)
+            .map(VaSet::to_vec)
+            .unwrap_or_default();
         if vas.is_empty() && !inner.backed.contains_key(&phys) {
             return false;
         }
@@ -1004,7 +1126,7 @@ impl PageTable {
         if let Some(prev) = prev.filter(|p| p.backing != b) {
             inner.page_of.remove(&prev.backing);
             if let Some(stale) = inner.bound_rev.get(&prev.backing) {
-                vas.extend(stale);
+                vas.extend_from_slice(stale.as_slice());
             }
             vas.sort_unstable();
             vas.dedup();
@@ -1042,7 +1164,7 @@ impl PageTable {
         let mut inner = self.lock();
         let b = inner.backed.get(&phys)?.backing;
         let park = inner.parked.get(&b).copied()?;
-        if inner.bound_rev.get(&b).map(Vec::as_slice) != Some(&[park][..]) {
+        if inner.bound_rev.get(&b).map(VaSet::as_slice) != Some(&[park][..]) {
             return None;
         }
         self.undo_aliases(&inner, phys);
@@ -1155,7 +1277,11 @@ impl PageTable {
 
     /// Every virtual page `phys` shows at now, ascending.
     pub fn aliases(&self, phys: PhysPage) -> Vec<u64> {
-        self.lock().aliases.get(&phys).cloned().unwrap_or_default()
+        self.lock()
+            .aliases
+            .get(&phys)
+            .map(VaSet::to_vec)
+            .unwrap_or_default()
     }
 
     /// Batched `(is_backed, aliases)` lookup for `pages` under **one** lock
@@ -1168,7 +1294,7 @@ impl PageTable {
             .map(|(p, &want)| {
                 let backed = inner.backed.contains_key(p);
                 let aliases = if want {
-                    inner.aliases.get(p).cloned().unwrap_or_default()
+                    inner.aliases.get(p).map(VaSet::to_vec).unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -1219,7 +1345,7 @@ impl PageTable {
                 let pinned = inner
                     .aliases
                     .get(phys)
-                    .is_some_and(|vas| vas.iter().any(|&va| self.pinned(va)));
+                    .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
                 (!pinned).then_some((age, *phys))
             })
             .collect();
@@ -1242,7 +1368,8 @@ impl PageTable {
                 continue;
             }
             let needed = inner.aliases.get(&phys).is_some_and(|vas| {
-                vas.iter()
+                vas.as_slice()
+                    .iter()
                     .any(|&va| self.pinned(va) || self.index(va).is_some_and(|i| self.is_named(i)))
             });
             if needed {
@@ -1272,7 +1399,7 @@ impl PageTable {
         for page in pages {
             let phys = PhysPage { section: s, page };
             if let Some(vas) = inner.aliases.remove(&phys) {
-                for va in vas {
+                for &va in vas.as_slice() {
                     if let Some(i) = self.index(va) {
                         self.note_change(i);
                         self.map[i].store(0, Ordering::Release);
