@@ -2914,7 +2914,7 @@ fn bda_cbv_words(address: u64, size: u32) -> Option<(u32, [u32; 2])> {
 fn bda_publish(
     b: &Backend,
     bda: &victory_vk::bda::BdaState,
-    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
     address: u64,
     len: u64,
     span: u64,
@@ -2922,15 +2922,74 @@ fn bda_publish(
     if bda.pages_ready(address, span) {
         return Some(victory_mem::Class::InPlace);
     }
-    let Some((card, class)) = resolve_with(b, snap, address, len) else {
-        bda_publish_failed(address, len, span, "title range does not resolve");
-        return None;
-    };
-    let published = bda.publish(address, span, card, class == victory_mem::Class::Section);
-    if !published {
-        bda_publish_failed(address, len, span, "span past the page table");
+    if let Some((card, class)) = resolve_with(b, snap.as_deref_mut(), address, len) {
+        let published = bda.publish(address, span, card, class == victory_mem::Class::Section);
+        if !published {
+            bda_publish_failed(address, len, span, "span past the page table");
+        }
+        return published.then_some(class);
     }
-    published.then_some(class)
+    // Cross-home fallback: a buffer view spanning adjacent arenas (such as the
+    // title's 174 MiB whole-ring view across split 0x8404 / 0x2404 / 0x2004
+    // arenas under VICTORY_VK_RING_HOME_FULL=0) fails single-home `resolve`
+    // with `Miss::Straddles`, yet the GPU BDA page table translates every 64 KiB
+    // page independently. Walk home-by-home via open resolves and publish each
+    // contiguous piece.
+    let end = address.checked_add(len)?;
+    let span_end = address.checked_add(span).unwrap_or(end);
+    let mut local_snap;
+    let s: &mut std::sync::Arc<victory_vk::addr::AddrTable> = match snap {
+        Some(s) => s,
+        None => {
+            local_snap = b.addr();
+            &mut local_snap
+        }
+    };
+    let mut cur = address;
+    let mut any_section = false;
+    let mut pieces = 0u32;
+    while cur < end {
+        let Ok(r) = b.resolve(s, cur, None) else {
+            bda_publish_failed(address, len, span, "title range does not resolve");
+            return None;
+        };
+        if r.room == 0 {
+            bda_publish_failed(address, len, span, "title range zero room");
+            return None;
+        }
+        let chunk = r.room.min(end - cur);
+        let next = cur + chunk;
+        // Extend the final piece up to `span_end` if room allows (16B CBV pad).
+        let chunk_span = if next >= end && span_end > next {
+            r.room.min(span_end - cur)
+        } else {
+            chunk
+        };
+        if !bda.publish(cur, chunk_span, r.address, r.class == victory_mem::Class::Section) {
+            bda_publish_failed(address, len, span, "span past the page table");
+            return None;
+        }
+        any_section |= r.class == victory_mem::Class::Section;
+        cur = next;
+        pieces += 1;
+    }
+    static LOGGED_CROSS: AtomicBool = AtomicBool::new(false);
+    if pieces > 1 {
+        once(&LOGGED_CROSS, || {
+            tracing::info!(
+                address = format_args!("{address:#x}"),
+                len = format_args!("{len:#x}"),
+                pieces,
+                any_section,
+                "vk: BDA cross-home publish succeeded (split ring / multi-arena buffer view)"
+            );
+        });
+    }
+    Some(if any_section {
+        victory_mem::Class::Section
+    } else {
+        victory_mem::Class::InPlace
+    })
 }
 
 /// `bda_publish` returned `None` for a non-zero address (the view then falls
