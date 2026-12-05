@@ -56,6 +56,9 @@ pub struct Backend {
     /// Every card-handed address goes through it: the arena glue's
     /// unbound hook (lazy class A) and the miss counters (Q5).
     pub resolver: crate::addr::Resolver,
+    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): the record mirror, page
+    /// table and sinks the translated shaders decode records through.
+    pub bda: Option<crate::bda::BdaState>,
     pub heap: Heap,
     pub samplers: SamplerHeap,
     pub strides: StridesTable,
@@ -291,6 +294,11 @@ impl Backend {
         }
         let dev =
             Arc::new(Device::new(crate::device::Options { heap: false }).map_err(Error::Other)?);
+        let bda = if crate::bda::enabled() {
+            Some(crate::bda::BdaState::new(&dev)?)
+        } else {
+            None
+        };
         let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
         let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
             crate::mem::sparse::POOL_BASE,
@@ -362,6 +370,7 @@ impl Backend {
             engine,
             addr: std::sync::RwLock::new(Arc::new(addr)),
             resolver: crate::addr::Resolver::default(),
+            bda,
             heap,
             samplers,
             strides,
@@ -397,7 +406,13 @@ impl Backend {
         let mut w = self.addr.write().unwrap_or_else(|e| e.into_inner());
         let mut t = AddrTable::clone(&w);
         t.add_arena(id, vk);
-        *w = Arc::new(t);
+        let t = Arc::new(t);
+        *w = t.clone();
+        drop(w);
+        // Pages a removed arena of this id left behind point at the new object.
+        if let Some(bda) = &self.bda {
+            bda.arena_added(id, &t);
+        }
     }
 
     /// Forgets an arena's Vulkan object. The glue takes its homes out of the
@@ -410,6 +425,9 @@ impl Backend {
         *w = Arc::new(t);
         drop(w);
         if let Some(vk) = gone {
+            if let Some(bda) = &self.bda {
+                bda.arena_removed(id, vk.address, vk.address.saturating_add(vk.size));
+            }
             say_arena("forgotten", id, &vk);
             self.say_stale_slots(id);
         }

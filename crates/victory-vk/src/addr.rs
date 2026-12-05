@@ -222,6 +222,28 @@ impl AddrTable {
         Ok((res, r.start, valid_hi, base_card))
     }
 
+    /// Stage 4A Phase 2 (`bda`): the card address the first byte of the
+    /// 64 KiB title page at `page_start` would have (wrapping where the page
+    /// starts before its home: only bytes inside the home are ever read), and
+    /// the home's class. The home is the one of the page's first byte, else
+    /// of its last; `None` if neither has a home with a Vulkan object that
+    /// covers the byte.
+    pub fn page_card(&self, page_start: u64) -> Option<(u64, victory_mem::Class)> {
+        for probe in [page_start, page_start.checked_add(0xFFFF)?] {
+            let Some((r, home)) = self.ranges.lookup(probe) else {
+                continue;
+            };
+            let arena = self.arenas.get(&home.arena)?;
+            let offset = home.offset.checked_add(probe - r.start)?;
+            if offset >= arena.size {
+                return None;
+            }
+            let at = arena.address.checked_add(offset)?;
+            return Some((at.wrapping_sub(probe - page_start), home.class));
+        }
+        None
+    }
+
     /// Translates a root view / descriptor address whose length the title
     /// did not give (D3D12 root views have none): the room to the end of
     /// its home or of the arena's object, whichever comes first, is the

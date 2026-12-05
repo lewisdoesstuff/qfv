@@ -209,6 +209,10 @@ pub struct StagePush {
     /// bits cleared): the recorder writes its descriptor at set 2 binding
     /// `base / 8 + i` instead of reading the push slot (which stays).
     pub bounded: u32,
+    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): byte offset (from the
+    /// start of the push block) of the 8-byte record-header address the
+    /// recorder writes; 0 = none (the offset is never 0: words precede it).
+    pub header: u16,
 }
 
 /// A program ready to bind.
@@ -339,11 +343,17 @@ impl Layouts {
             ) else {
                 return Err(Error::Other(format!("the {stage:?} part is too large")));
             };
+            let header = match root.bda_header_at() {
+                Some(at) => u16::try_from(start + at)
+                    .map_err(|_| Error::Other(format!("the {stage:?} header is too far")))?,
+                None => 0,
+            };
             push[i] = StagePush {
                 base,
                 root_views,
                 user_words,
                 bounded: root.bounded_views(),
+                header,
             };
             spans[i] = Some((start, end));
             total = total.max(end);
@@ -1775,7 +1785,8 @@ mod tests {
                 base: 0,
                 root_views: 0,
                 user_words: 2,
-                bounded: 0
+                bounded: 0,
+                header: 0,
             }
         );
         assert_eq!(
@@ -1784,7 +1795,8 @@ mod tests {
                 base: 16,
                 root_views: 0,
                 user_words: 4,
-                bounded: 0
+                bounded: 0,
+                header: 0,
             }
         );
         assert_eq!(push[Stage::Compute as usize], StagePush::default());
@@ -1804,7 +1816,8 @@ mod tests {
                 base: 32,
                 root_views: 1,
                 user_words: 1,
-                bounded: 0
+                bounded: 0,
+                header: 0,
             }
         );
         assert_eq!(total, 32 + 8 + 4 + 4);
@@ -1869,7 +1882,8 @@ mod tests {
                 base: 0,
                 root_views: 1,
                 user_words: 2,
-                bounded: 0
+                bounded: 0,
+                header: 0,
             }
         );
         assert_eq!(pool.get(t).unwrap().unwrap(), p, "get gives what wait gave");

@@ -44,21 +44,25 @@
 //! One `u64` push constant, **appended after the stage's existing push words**
 //! (root-view addresses, user data, static-sampler word: nothing shifts), at
 //! the first even word at or after their end ([`bda_header_push_word`]). It is
-//! the device address of a 16-byte header the host keeps for the process:
+//! the device address of a 32-byte header the host keeps for the process
+//! (`victory-vk` `bda.rs`, [`HEADER_BYTES`]):
 //!
 //! ```text
 //! +0  u64 heap_base_bda   device address of slot 0 of the view heap's records;
 //!                         the 2^21 slots (64 MiB) after it must be readable and
-//!                         CONTIGUOUS (one Class A/C arena, or the host's record
-//!                         mirror); slots past the title's heap read zeros
+//!                         CONTIGUOUS (the host's record mirror); slots past the
+//!                         title's heap read zeros
 //! +8  u64 page_table_bda  u64[2^21]: title_page (= title address >> 16) ->
 //!                         device address of that 64 KiB page, 0 = unmapped
+//! +16 u64 sink_read_bda   4 KiB of zeros: every invalid load reads here
+//! +24 u64 sink_write_bda  4 KiB of scratch (8-aligned): every invalid store
+//!                         and atomic lands here
 //! ```
 //!
 //! Push constants rather than a specialization constant, so pipeline caches
 //! stay valid across runs (device addresses differ per run), and rather than a
 //! root SRV (`t255` is bound only on shaders that index the heap). The host
-//! writes the 8 bytes once per command buffer; `push_words()` must grow by
+//! writes the 8 bytes with every push block; `push_words()` grows by
 //! `header_word + 2 - existing_end` when `layout.bda_records` is set.
 //!
 //! # Safety contract
@@ -67,18 +71,22 @@
 //! the title page index is below 2^21, and its page-table entry is non-zero.
 //! Invalid loads yield 0, invalid stores are dropped, invalid atomics do
 //! nothing and yield 0. No path dereferences an address that was not in
-//! range of a mapped page. Addresses are rounded down to a dword, so an
-//! aligned dword access never straddles a 64 KiB page (multi-dword accesses
-//! that would straddle one are invalid; see [`emit_bda_heap_load_dwords`]).
+//! range of a mapped page. Addresses are rounded down to a dword (a qword for
+//! 64-bit atomics).
 //!
-//! The guard is a structured `OpSelectionMerge` diamond that splits the
-//! current SPIR-V block; `ctx.cur_label` is moved to the merge block. Do not
-//! call these from a block that is a loop *header* (its `OpLoopMerge` would
-//! land in the merge block); loop-header heap reads need the branch-free
-//! "sink page" variant (`select(valid, bda, sink_bda)`), noted in the wiring
-//! plan.
+//! # No control flow (the sink pages)
+//!
+//! Every access is **branch-free**: the device address is
+//! `select(valid, host_bda, sink_bda)` and the load, store or atomic is
+//! issued unconditionally, so a loop-header block, a discard split or a
+//! non-uniform lane is never a problem (no `OpSelectionMerge`, no extra block,
+//! `ctx.cur_label` never moves). A multi-dword access resolves **each dword on
+//! its own** (page 0 and page 1 are looked up once, a dword past the end of
+//! page 0 reads page 1), so a 4-aligned vector load that straddles a 64 KiB
+//! title page is exact, and a vector that is only partly in range reads its
+//! in-range dwords and zeros the rest, as a robust storage buffer does.
 
-// Not called until the `dx.op` handlers are wired (integration step).
+// Not every helper is called by every wiring step.
 #![allow(dead_code)]
 
 use super::EmitCtx;
@@ -101,6 +109,10 @@ pub(crate) const CONSTANT_ADDRESS_BITS: u32 = 47;
 pub(crate) const PAGE_SHIFT: u32 = 16;
 /// Entries of the page table (2^21 pages = 128 GiB of title address space).
 pub(crate) const PAGE_TABLE_ENTRIES: u64 = 1 << 21;
+/// Bytes of the header the push pointer names (four `u64`s).
+pub(crate) const HEADER_BYTES: u32 = 32;
+/// Most dwords one access resolves at once (a vec4 of 64-bit elements).
+pub(crate) const MAX_WORDS: u32 = 8;
 
 // ---------------------------------------------------------------------------------------
 // the pure decode (what the emitted code computes; also the host's reference)
@@ -176,6 +188,30 @@ pub(crate) fn resolve_host(
     Some(host + low)
 }
 
+/// Dword `k` of an access starting at `byte_offset` of `view`, as
+/// [`emit_resolve_words`] computes it: bounds per dword, and a dword past the
+/// end of page 0 in page 1's entry (`page(p)` is the page table).
+#[cfg(test)]
+pub(crate) fn resolve_word_host(
+    view: Option<Decoded>,
+    byte_offset: u32,
+    k: u32,
+    page: impl Fn(u64) -> u64,
+) -> Option<u64> {
+    let d = view?;
+    if u64::from(byte_offset) + u64::from(4 * k) + 4 > u64::from(d.size) {
+        return None;
+    }
+    let eff = d.addr + u64::from(byte_offset);
+    let low = (eff & 0xFFFC) + u64::from(4 * k);
+    let p = (eff >> PAGE_SHIFT) + u64::from(low >> PAGE_SHIFT);
+    if p >= PAGE_TABLE_ENTRIES {
+        return None;
+    }
+    let host = page(p);
+    (host != 0).then(|| host + (low & 0xFFFF))
+}
+
 // ---------------------------------------------------------------------------------------
 // small emit helpers
 // ---------------------------------------------------------------------------------------
@@ -249,20 +285,52 @@ pub(crate) fn bda_header_push_word(ctx: &EmitCtx<'_>) -> u32 {
     (end + 1) & !1
 }
 
-/// `(heap_base_bda, page_table_bda)` as `u64` ids, read from the header the
-/// push constants point to. Two dependent but uniform, always-cached loads.
-pub(crate) fn emit_load_bda_header(ctx: &mut EmitCtx<'_>) -> Result<(u32, u32), String> {
+/// The four `u64` ids of the header the push constants point to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BdaHeader {
+    /// Device address of heap slot 0's record.
+    pub heap_base: u32,
+    /// Device address of the `u64[2^21]` page table.
+    pub page_table: u32,
+    /// Device address of 4 KiB of zeros (invalid loads read here).
+    pub sink_read: u32,
+    /// Device address of 4 KiB of scratch (invalid stores and atomics land here).
+    pub sink_write: u32,
+}
+
+/// The header, read from the pointer in the push constants: four uniform,
+/// always-cached `u64` loads (dead ones go with the shader's own dead code).
+/// One set per SPIR-V block (`EmitCtx::bda_hdr`), so a block with many heap
+/// accesses loads it once; a later block loads it again (dominance).
+pub(crate) fn emit_load_bda_header(ctx: &mut EmitCtx<'_>) -> Result<BdaHeader, String> {
+    if let Some((label, h)) = ctx.bda_hdr {
+        if label == ctx.cur_label {
+            return Ok(h);
+        }
+    }
     let word = bda_header_push_word(ctx);
     if word + 2 > 64 {
         return Err("bda_records: no push words left for the header pointer".into());
     }
     let hdr = ctx.load_push_u64(word * 4);
     let u64_ty = ctx.w.ty_u64();
-    let heap = load_u64_at(ctx, hdr);
-    let c8 = ctx.w.const_u64(8);
-    let pt_addr = ctx.w.emit_res(spv::OP_I_ADD, u64_ty, &[hdr, c8]);
-    let table = load_u64_at(ctx, pt_addr);
-    Ok((heap, table))
+    let at = |ctx: &mut EmitCtx<'_>, off: u64| {
+        let a = if off == 0 {
+            hdr
+        } else {
+            let c = ctx.w.const_u64(off);
+            ctx.w.emit_res(spv::OP_I_ADD, u64_ty, &[hdr, c])
+        };
+        load_u64_at(ctx, a)
+    };
+    let h = BdaHeader {
+        heap_base: at(ctx, 0),
+        page_table: at(ctx, 8),
+        sink_read: at(ctx, 16),
+        sink_write: at(ctx, 24),
+    };
+    ctx.bda_hdr = Some((ctx.cur_label, h));
+    Ok(h)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -365,8 +433,7 @@ pub(crate) struct Resolved {
     pub host_bda: u32,
 }
 
-/// `view` + `byte_offset` through the page table: bounds, title page, host
-/// address. `access_bytes` is the constant size of the access (4 per dword).
+/// Where a whole-access (aligned span) lands.
 pub(crate) fn emit_resolve_access(
     ctx: &mut EmitCtx<'_>,
     page_table_bda: u32,
@@ -374,6 +441,24 @@ pub(crate) fn emit_resolve_access(
     byte_offset_u32: u32,
     access_bytes: u32,
 ) -> Resolved {
+    emit_resolve_access_aligned(ctx, page_table_bda, view, byte_offset_u32, access_bytes, 4)
+}
+
+/// `view` + `byte_offset` through the page table: bounds, title page, host
+/// address. `access_bytes` is the constant size of the access (4 per dword);
+/// `align` (4 or 8) is what the offset in the page is rounded down to (8 for a
+/// 64-bit atomic). A span over 4 bytes must not leave its page, so use this
+/// for 16-byte rows (a CBV's) and 8-aligned qwords; the per-dword
+/// [`emit_resolve_words`] is for everything else.
+pub(crate) fn emit_resolve_access_aligned(
+    ctx: &mut EmitCtx<'_>,
+    page_table_bda: u32,
+    view: DecodedIds,
+    byte_offset_u32: u32,
+    access_bytes: u32,
+    align: u32,
+) -> Resolved {
+    debug_assert!(align == 4 || align == 8);
     let (t64, tb) = (ctx.w.ty_u64(), ctx.w.ty_bool());
     let off64 = zext64(ctx, byte_offset_u32);
     let size64 = zext64(ctx, view.size);
@@ -393,8 +478,8 @@ pub(crate) fn emit_resolve_access(
     let entry = bin(ctx, spv::OP_I_ADD, t64, page_table_bda, byte);
     let host_page = load_u64_at(ctx, entry);
     let mapped = bin(ctx, spv::OP_I_NOT_EQUAL, tb, host_page, zero64);
-    // Dword-aligned offset in the page; a multi-dword access must not leave it.
-    let m = ctx.w.const_u64(0xFFFC);
+    // Aligned offset in the page; a multi-dword access must not leave it.
+    let m = ctx.w.const_u64(if align == 8 { 0xFFF8 } else { 0xFFFC });
     let low = bin(ctx, spv::OP_BITWISE_AND, t64, eff, m);
     let host_bda = bin(ctx, spv::OP_I_ADD, t64, host_page, low);
     let mut valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, page_ok);
@@ -409,132 +494,213 @@ pub(crate) fn emit_resolve_access(
     Resolved { valid, host_bda }
 }
 
-// ---------------------------------------------------------------------------------------
-// guarded accesses
-// ---------------------------------------------------------------------------------------
-
-/// Runs `body` only where `valid`, in a structured `then` block, and joins the
-/// `u32` it returns with 0 by an `OpPhi` (or just joins, for `None`). Moves
-/// `ctx.cur_label` to the merge block.
-fn guarded(
-    ctx: &mut EmitCtx<'_>,
-    valid: u32,
-    body: impl FnOnce(&mut EmitCtx<'_>) -> Option<u32>,
-) -> Option<u32> {
-    let from = ctx.cur_label;
-    let (then, merge) = (ctx.w.alloc_id(), ctx.w.alloc_id());
-    ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[merge, 0]);
-    ctx.w
-        .emit_void(spv::OP_BRANCH_CONDITIONAL, &[valid, then, merge]);
-    ctx.w.label(then);
-    ctx.cur_label = then;
-    let v = body(ctx);
-    let then_end = ctx.cur_label;
-    ctx.w.emit_void(spv::OP_BRANCH, &[merge]);
-    ctx.w.label(merge);
-    ctx.cur_label = merge;
-    v.map(|v| {
-        let t32 = ctx.w.ty_u32();
-        let zero = ctx.w.const_u32(0);
-        ctx.w.emit_res(spv::OP_PHI, t32, &[v, then_end, zero, from])
-    })
+/// One dword of a multi-dword access.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WordAt {
+    /// `bool`: the dword is in range and its page is mapped.
+    pub valid: u32,
+    /// `u64` device address (meaningful only where `valid`).
+    pub addr: u32,
 }
 
-/// Resolves slot `slot`'s access at `byte_offset` of `access_bytes`.
+/// `nwords` (1..=[`MAX_WORDS`]) consecutive dwords from `byte_offset` of
+/// `view`, each resolved on its own: bounds per dword, and a dword past the
+/// end of its title page reads the *next* page's entry (looked up once, with
+/// the first's). Where `nwords == 1` this is [`emit_resolve_access`] for 4
+/// bytes. Exactly [`resolve_word_host`] on the host.
+pub(crate) fn emit_resolve_words(
+    ctx: &mut EmitCtx<'_>,
+    page_table_bda: u32,
+    view: DecodedIds,
+    byte_offset_u32: u32,
+    nwords: u32,
+) -> Vec<WordAt> {
+    debug_assert!((1..=MAX_WORDS).contains(&nwords));
+    if nwords == 1 {
+        let r = emit_resolve_access(ctx, page_table_bda, view, byte_offset_u32, 4);
+        return vec![WordAt {
+            valid: r.valid,
+            addr: r.host_bda,
+        }];
+    }
+    let (t64, tb) = (ctx.w.ty_u64(), ctx.w.ty_bool());
+    let off64 = zext64(ctx, byte_offset_u32);
+    let size64 = zext64(ctx, view.size);
+    let eff = bin(ctx, spv::OP_I_ADD, t64, view.addr, off64);
+    let s16 = ctx.w.const_u64(u64::from(PAGE_SHIFT));
+    let page0 = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t64, eff, s16);
+    let one = ctx.w.const_u64(1);
+    let page1 = bin(ctx, spv::OP_I_ADD, t64, page0, one);
+    let limit = ctx.w.const_u64(PAGE_TABLE_ENTRIES);
+    let zero64 = ctx.w.const_u64(0);
+    let c8 = ctx.w.const_u64(8);
+    // (host page address, page index in the table, mapped) of one page.
+    let page_of = |ctx: &mut EmitCtx<'_>, page: u32| {
+        let ok = bin(ctx, spv::OP_U_LESS_THAN, tb, page, limit);
+        let idx = ctx.w.emit_res(spv::OP_SELECT, t64, &[ok, page, zero64]);
+        let byte = bin(ctx, spv::OP_I_MUL, t64, idx, c8);
+        let entry = bin(ctx, spv::OP_I_ADD, t64, page_table_bda, byte);
+        let host = load_u64_at(ctx, entry);
+        let mapped = bin(ctx, spv::OP_I_NOT_EQUAL, tb, host, zero64);
+        let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, ok, mapped);
+        (host, valid)
+    };
+    let (host0, ok0) = page_of(ctx, page0);
+    let (host1, ok1) = page_of(ctx, page1);
+    let m = ctx.w.const_u64(0xFFFC);
+    let low = bin(ctx, spv::OP_BITWISE_AND, t64, eff, m);
+    // Page 0 reads at `host0 + low + 4k`; the dwords past its end at
+    // `host1 + (low + 4k - 64 KiB)`.
+    let host0_low = bin(ctx, spv::OP_I_ADD, t64, host0, low);
+    let back = ctx.w.const_u64(0u64.wrapping_sub(1 << PAGE_SHIFT));
+    let low_back = bin(ctx, spv::OP_I_ADD, t64, low, back);
+    let host1_low = bin(ctx, spv::OP_I_ADD, t64, host1, low_back);
+    let page_end = ctx.w.const_u64(1 << PAGE_SHIFT);
+    let mut out = Vec::with_capacity(nwords as usize);
+    for k in 0..nwords {
+        let c4k = ctx.w.const_u64(u64::from(4 * k));
+        let c4k4 = ctx.w.const_u64(u64::from(4 * k + 4));
+        let end = bin(ctx, spv::OP_I_ADD, t64, off64, c4k4);
+        let in_bounds = bin(ctx, spv::OP_U_LESS_THAN_EQUAL, tb, end, size64);
+        let lowk = bin(ctx, spv::OP_I_ADD, t64, low, c4k);
+        let in0 = bin(ctx, spv::OP_U_LESS_THAN, tb, lowk, page_end);
+        let a0 = bin(ctx, spv::OP_I_ADD, t64, host0_low, c4k);
+        let a1 = bin(ctx, spv::OP_I_ADD, t64, host1_low, c4k);
+        let addr = ctx.w.emit_res(spv::OP_SELECT, t64, &[in0, a0, a1]);
+        let page_valid = ctx.w.emit_res(spv::OP_SELECT, tb, &[in0, ok0, ok1]);
+        let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, page_valid);
+        out.push(WordAt { valid, addr });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// branch-free accesses
+// ---------------------------------------------------------------------------------------
+
+/// `select(valid, addr, sink)`: the device address an access really uses.
+fn pick(ctx: &mut EmitCtx<'_>, valid: u32, addr: u32, sink: u32) -> u32 {
+    let t64 = ctx.w.ty_u64();
+    ctx.w.emit_res(spv::OP_SELECT, t64, &[valid, addr, sink])
+}
+
+/// `u32` load at `addr` (4-aligned).
+fn load_u32_at(ctx: &mut EmitCtx<'_>, addr: u32) -> u32 {
+    let ptr = psb_ptr(ctx, addr, false);
+    let t32 = ctx.w.ty_u32();
+    ctx.w
+        .emit_res(spv::OP_LOAD, t32, &[ptr, spv::MEM_OP_ALIGNED, 4])
+}
+
+/// Resolves slot `slot`'s span of `access_bytes` (a 16-byte-aligned row).
 fn resolve_slot(
     ctx: &mut EmitCtx<'_>,
-    heap_base_bda: u32,
-    page_table_bda: u32,
+    hdr: &BdaHeader,
     slot: u32,
     byte_offset: u32,
     access_bytes: u32,
     is_cbv: bool,
 ) -> Resolved {
-    let view = emit_decode_heap_record(ctx, heap_base_bda, slot, is_cbv);
-    emit_resolve_access(ctx, page_table_bda, view, byte_offset, access_bytes)
+    let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, is_cbv);
+    emit_resolve_access(ctx, hdr.page_table, view, byte_offset, access_bytes)
 }
 
 /// `count` (1..=4) consecutive dwords at `byte_offset` of the view at `slot`,
-/// resolved once; each is 0 where the access is invalid. `byte_offset` is
-/// rounded down to a dword. Use it for 16-byte-aligned vector loads; for
-/// anything else call [`emit_bda_heap_load_u32`] per dword (a multi-dword
-/// access that would straddle a 64 KiB page is invalid here).
+/// resolved as one span (one page-table load); each is 0 where the access is
+/// invalid. `byte_offset` is rounded down to a dword and the span must lie in
+/// one 64 KiB title page (a 16-byte row at a 16-aligned offset always does): for
+/// anything else use [`emit_bda_heap_load_words`].
 pub(crate) fn emit_bda_heap_load_dwords(
     ctx: &mut EmitCtx<'_>,
-    heap_base_bda: u32,
-    page_table_bda: u32,
+    hdr: &BdaHeader,
     slot: u32,
     byte_offset: u32,
     count: u32,
     is_cbv: bool,
 ) -> Vec<u32> {
     debug_assert!((1..=4).contains(&count));
-    let r = resolve_slot(
-        ctx,
-        heap_base_bda,
-        page_table_bda,
-        slot,
-        byte_offset,
-        4 * count,
-        is_cbv,
-    );
-    let (t32, t64) = (ctx.w.ty_u32(), ctx.w.ty_u64());
-    let mut out = Vec::with_capacity(count as usize);
-    // One diamond per dword keeps every phi trivial; the resolve above is shared.
-    for k in 0..count {
-        let host = r.host_bda;
-        let v = guarded(ctx, r.valid, |ctx| {
-            let off = ctx.w.const_u64(u64::from(4 * k));
-            let a = ctx.w.emit_res(spv::OP_I_ADD, t64, &[host, off]);
-            let ptr = psb_ptr(ctx, a, false);
-            Some(
-                ctx.w
-                    .emit_res(spv::OP_LOAD, t32, &[ptr, spv::MEM_OP_ALIGNED, 4]),
-            )
-        });
-        out.push(v.unwrap_or(0));
-    }
-    out
+    let r = resolve_slot(ctx, hdr, slot, byte_offset, 4 * count, is_cbv);
+    let t64 = ctx.w.ty_u64();
+    let base = pick(ctx, r.valid, r.host_bda, hdr.sink_read);
+    (0..count)
+        .map(|k| {
+            let a = if k == 0 {
+                base
+            } else {
+                let off = ctx.w.const_u64(u64::from(4 * k));
+                ctx.w.emit_res(spv::OP_I_ADD, t64, &[base, off])
+            };
+            load_u32_at(ctx, a)
+        })
+        .collect()
+}
+
+/// `nwords` (1..=[`MAX_WORDS`]) dwords from `byte_offset` of the buffer view at
+/// `slot`, each exact ([`emit_resolve_words`]); 0 where invalid.
+pub(crate) fn emit_bda_heap_load_words(
+    ctx: &mut EmitCtx<'_>,
+    hdr: &BdaHeader,
+    slot: u32,
+    byte_offset: u32,
+    nwords: u32,
+) -> Vec<u32> {
+    let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
+    let words = emit_resolve_words(ctx, hdr.page_table, view, byte_offset, nwords);
+    words
+        .into_iter()
+        .map(|w| {
+            let a = pick(ctx, w.valid, w.addr, hdr.sink_read);
+            load_u32_at(ctx, a)
+        })
+        .collect()
 }
 
 /// `u32` load at `byte_offset` of the buffer (or CBV) view at heap slot `slot`;
-/// 0 where invalid. See the module docs for the header ids.
+/// 0 where invalid.
 pub(crate) fn emit_bda_heap_load_u32(
     ctx: &mut EmitCtx<'_>,
-    heap_base_bda: u32,
-    page_table_bda: u32,
+    hdr: &BdaHeader,
     slot: u32,
     byte_offset: u32,
     is_cbv: bool,
 ) -> u32 {
-    emit_bda_heap_load_dwords(
-        ctx,
-        heap_base_bda,
-        page_table_bda,
-        slot,
-        byte_offset,
-        1,
-        is_cbv,
-    )[0]
+    emit_bda_heap_load_dwords(ctx, hdr, slot, byte_offset, 1, is_cbv)[0]
+}
+
+/// Stores `values` (`(dword index from byte_offset, value id)`) into the
+/// (writable) buffer view at `slot`; a dword out of range or in an unmapped
+/// page is dropped (it lands on the sink page). A CBV is never stored to.
+pub(crate) fn emit_bda_heap_store_words(
+    ctx: &mut EmitCtx<'_>,
+    hdr: &BdaHeader,
+    slot: u32,
+    byte_offset: u32,
+    values: &[(u32, u32)],
+) {
+    let Some(&(last, _)) = values.iter().max_by_key(|(i, _)| *i) else {
+        return;
+    };
+    let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
+    let words = emit_resolve_words(ctx, hdr.page_table, view, byte_offset, last + 1);
+    for &(i, value) in values {
+        let w = words[i as usize];
+        let a = pick(ctx, w.valid, w.addr, hdr.sink_write);
+        let ptr = psb_ptr(ctx, a, false);
+        ctx.w
+            .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, 4]);
+    }
 }
 
 /// `u32` store at `byte_offset` of the (writable) buffer view at `slot`;
 /// dropped where invalid. A CBV is never stored to.
 pub(crate) fn emit_bda_heap_store_u32(
     ctx: &mut EmitCtx<'_>,
-    heap_base_bda: u32,
-    page_table_bda: u32,
+    hdr: &BdaHeader,
     slot: u32,
     byte_offset: u32,
     value: u32,
 ) {
-    let r = resolve_slot(ctx, heap_base_bda, page_table_bda, slot, byte_offset, 4, false);
-    guarded(ctx, r.valid, |ctx| {
-        let ptr = psb_ptr(ctx, r.host_bda, false);
-        ctx.w
-            .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, 4]);
-        None
-    });
+    emit_bda_heap_store_words(ctx, hdr, slot, byte_offset, &[(0, value)]);
 }
 
 /// A 32-bit integer atomic (`dx.op.atomicBinOp`'s codes).
@@ -583,53 +749,103 @@ impl BdaAtomic {
     }
 }
 
-/// `op` on the dword at `byte_offset` of the view at `slot`; returns the old
-/// value, or 0 (and does nothing) where invalid.
+/// Resolves the one dword (or, `wide`, the 8-aligned qword) an atomic works on
+/// and returns `(valid, sink-selected pointer)`.
+fn atomic_ptr(
+    ctx: &mut EmitCtx<'_>,
+    hdr: &BdaHeader,
+    slot: u32,
+    byte_offset: u32,
+    wide: bool,
+) -> (u32, u32) {
+    let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
+    let r = if wide {
+        emit_resolve_access_aligned(ctx, hdr.page_table, view, byte_offset, 8, 8)
+    } else {
+        emit_resolve_access(ctx, hdr.page_table, view, byte_offset, 4)
+    };
+    let a = pick(ctx, r.valid, r.host_bda, hdr.sink_write);
+    (r.valid, psb_ptr(ctx, a, wide))
+}
+
+/// `valid ? old : 0` (an atomic that did not run yields 0).
+fn zero_if_invalid(ctx: &mut EmitCtx<'_>, valid: u32, old: u32, wide: bool) -> u32 {
+    let ty = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
+    let zero = if wide {
+        ctx.w.const_u64(0)
+    } else {
+        ctx.w.const_u32(0)
+    };
+    ctx.w.emit_res(spv::OP_SELECT, ty, &[valid, old, zero])
+}
+
+/// `op` on the dword (`wide`: the qword, 64-bit `value`) at `byte_offset` of
+/// the view at `slot`; returns the old value, or 0 where invalid (the atomic
+/// then runs on the sink page, which nothing reads).
+pub(crate) fn emit_bda_heap_atomic(
+    ctx: &mut EmitCtx<'_>,
+    hdr: &BdaHeader,
+    slot: u32,
+    byte_offset: u32,
+    op: BdaAtomic,
+    value: u32,
+    wide: bool,
+) -> u32 {
+    let (valid, ptr) = atomic_ptr(ctx, hdr, slot, byte_offset, wide);
+    let ty = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
+    let scope = ctx.w.const_u32(spv::SCOPE_DEVICE);
+    let sem = ctx.w.const_u32(spv::MEM_SEM_NONE);
+    let old = ctx.w.emit_res(op.opcode(), ty, &[ptr, scope, sem, value]);
+    zero_if_invalid(ctx, valid, old, wide)
+}
+
+/// [`emit_bda_heap_atomic`] on a dword.
 pub(crate) fn emit_bda_heap_atomic_u32(
     ctx: &mut EmitCtx<'_>,
-    heap_base_bda: u32,
-    page_table_bda: u32,
+    hdr: &BdaHeader,
     slot: u32,
     byte_offset: u32,
     op: BdaAtomic,
     value: u32,
 ) -> u32 {
-    let r = resolve_slot(ctx, heap_base_bda, page_table_bda, slot, byte_offset, 4, false);
-    guarded(ctx, r.valid, |ctx| {
-        let t32 = ctx.w.ty_u32();
-        let ptr = psb_ptr(ctx, r.host_bda, false);
-        let scope = ctx.w.const_u32(spv::SCOPE_DEVICE);
-        let sem = ctx.w.const_u32(spv::MEM_SEM_NONE);
-        Some(ctx.w.emit_res(op.opcode(), t32, &[ptr, scope, sem, value]))
-    })
-    .unwrap_or(0)
+    emit_bda_heap_atomic(ctx, hdr, slot, byte_offset, op, value, false)
 }
 
-/// `atomicCompareExchange` on the dword at `byte_offset` of the view at
-/// `slot`; returns the old value, or 0 (and does nothing) where invalid.
+/// `atomicCompareExchange` on the dword (`wide`: qword) at `byte_offset` of the
+/// view at `slot`; returns the old value, or 0 where invalid.
+pub(crate) fn emit_bda_heap_cmpxchg(
+    ctx: &mut EmitCtx<'_>,
+    hdr: &BdaHeader,
+    slot: u32,
+    byte_offset: u32,
+    compare: u32,
+    new: u32,
+    wide: bool,
+) -> u32 {
+    let (valid, ptr) = atomic_ptr(ctx, hdr, slot, byte_offset, wide);
+    let ty = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
+    let scope = ctx.w.const_u32(spv::SCOPE_DEVICE);
+    let sem = ctx.w.const_u32(spv::MEM_SEM_NONE);
+    let old = ctx.w.emit_res(
+        spv::OP_ATOMIC_COMPARE_EXCHANGE,
+        ty,
+        &[ptr, scope, sem, sem, new, compare],
+    );
+    zero_if_invalid(ctx, valid, old, wide)
+}
+
+/// [`emit_bda_heap_cmpxchg`] on a dword.
 pub(crate) fn emit_bda_heap_cmpxchg_u32(
     ctx: &mut EmitCtx<'_>,
-    heap_base_bda: u32,
-    page_table_bda: u32,
+    hdr: &BdaHeader,
     slot: u32,
     byte_offset: u32,
     compare: u32,
     new: u32,
 ) -> u32 {
-    let r = resolve_slot(ctx, heap_base_bda, page_table_bda, slot, byte_offset, 4, false);
-    guarded(ctx, r.valid, |ctx| {
-        let t32 = ctx.w.ty_u32();
-        let ptr = psb_ptr(ctx, r.host_bda, false);
-        let scope = ctx.w.const_u32(spv::SCOPE_DEVICE);
-        let sem = ctx.w.const_u32(spv::MEM_SEM_NONE);
-        Some(ctx.w.emit_res(
-            spv::OP_ATOMIC_COMPARE_EXCHANGE,
-            t32,
-            &[ptr, scope, sem, sem, new, compare],
-        ))
-    })
-    .unwrap_or(0)
+    emit_bda_heap_cmpxchg(ctx, hdr, slot, byte_offset, compare, new, false)
 }
+
 
 // ---------------------------------------------------------------------------------------
 // tests
@@ -764,9 +980,35 @@ mod tests {
         let far = Decoded { addr: 1 << 37, ..view };
         assert_eq!(resolve_host(Some(far), 0, 4, |_| 1), None);
         assert_eq!(resolve_host(None, 0, 4, table), None);
-        // A vec4 that would straddle a page is invalid; an aligned one is not.
+        // A whole 16-byte span that would straddle a page is invalid (rows are
+        // 16-aligned, so it never does); a vec4 read dword by dword is exact:
+        // two dwords in page 0x10, two in page 0x11.
         let near = Decoded { addr: 0x10_FFF8, size: 64, stride: 0 };
         assert_eq!(resolve_host(Some(near), 0, 16, table), None);
         assert_eq!(resolve_host(Some(near), 0, 4, table), Some(0xAAAA_0000_FFF8));
+        let words: Vec<_> = (0..4).map(|k| resolve_word_host(Some(near), 0, k, table)).collect();
+        assert_eq!(
+            words,
+            [
+                Some(0xAAAA_0000_FFF8),
+                Some(0xAAAA_0000_FFFC),
+                Some(0xBBBB_0000_0000),
+                Some(0xBBBB_0000_0004)
+            ]
+        );
+        // A vector only partly in range: the in-range dwords are read.
+        let short = Decoded { size: 8, ..near };
+        assert!(resolve_word_host(Some(short), 0, 1, table).is_some());
+        assert_eq!(resolve_word_host(Some(short), 0, 2, table), None);
+        // The second page unmapped: only that page's dwords are invalid.
+        let one_page = |p: u64| if p == 0x10 { 0xAAAA_0000_0000 } else { 0 };
+        assert!(resolve_word_host(Some(near), 0, 1, one_page).is_some());
+        assert_eq!(resolve_word_host(Some(near), 0, 2, one_page), None);
+    }
+
+    #[test]
+    fn header_is_four_qwords() {
+        assert_eq!(HEADER_BYTES, 32);
+        assert!(MAX_WORDS >= 8, "a vec4 of 64-bit elements");
     }
 }

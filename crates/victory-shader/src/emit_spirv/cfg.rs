@@ -36,7 +36,18 @@
 //!    to the innermost enclosing loop's `M` or `C` are left alone (legal
 //!    break / continue). Anything else (two different outside targets, an
 //!    escape next to a join) is an unstructured selection: `Err`, and the
-//!    caller falls back exactly as it did before.
+//!    caller falls back exactly as it did before. Before giving up on a
+//!    selection with several outside targets, two rewrites are tried:
+//!    * tail duplication: an escape target whose whole tail is small, acyclic
+//!      and ends in `ret` (or in the loop's break / continue) is copied per
+//!      escaping source, so the copy is an ordinary dominated arm;
+//!    * a funnel: ALL forward edges into the escape targets (not just the
+//!      ones from this selection) go to one new block `F` that holds a
+//!      selector `OpPhi` and the same `CondBr` cascade a multi-exit loop gets.
+//!      The targets are then only reachable through the cascade, so the
+//!      cascade is itself a normal selection and this selection has the single
+//!      outside target `F`. Rejected (and rolled back) when it would create a
+//!      cycle, or when a target is a loop header / merge / continue block.
 //! 4. [`Work::validate`] re-derives every construct from the final CFG
 //!    (dominance based, independent of how the merges were chosen) and
 //!    checks single entry, exits only to merge / break / continue, unique
@@ -314,7 +325,16 @@ struct Work {
     /// Copy shared pure `ret` blocks per predecessor before structurizing.
     dup_returns: bool,
     clones: Vec<(u32, u32)>,
+    /// Funnels built so far (bounded, see `MAX_FUNNELS`).
+    funnels: usize,
 }
+
+/// Tail duplication: at most this many blocks / instructions per copy.
+const MAX_TAIL_BLOCKS: usize = 8;
+const MAX_TAIL_INSTS: usize = 16;
+/// Funnels per shader; every funnel strictly moves the dispatch downwards,
+/// the bound only guards against pathological graphs.
+const MAX_FUNNELS: usize = 32;
 
 impl Work {
     fn new(
@@ -342,6 +362,7 @@ impl Work {
             unreachable_merges: Vec::new(),
             dup_returns: false,
             clones: Vec::new(),
+            funnels: 0,
         }
     }
 
@@ -681,8 +702,26 @@ impl Work {
                     && !self.is_cont_cond(b)
             )
             .collect();
-        for s in todo {
-            self.structurize_selection(s)?;
+        // Headers are taken in the current reverse post-order (dominators
+        // first); tail copies and funnels add new headers while it runs.
+        let mut pending: Vec<usize> = todo;
+        let mut rounds = 0usize;
+        while !pending.is_empty() {
+            rounds += 1;
+            if rounds > 200_000 {
+                return Err("selection worklist did not converge".into());
+            }
+            let an = self.analyze();
+            let key = |b: usize| if b < an.n && an.reached[b] { an.rpo_num[b] } else { usize::MAX };
+            let mut best = 0usize;
+            for (i, &b) in pending.iter().enumerate() {
+                if key(b) < key(pending[best]) {
+                    best = i;
+                }
+            }
+            let s = pending.remove(best);
+            let extra = self.structurize_selection(s)?;
+            pending.extend(extra);
         }
 
         let order = self.compute_order();
@@ -1143,12 +1182,15 @@ impl Work {
         true
     }
 
-    fn structurize_selection(&mut self, s: usize) -> Result<(), String> {
+    /// Gives selection header `s` its merge block. Returns the new `CondBr`
+    /// blocks (tail copies, funnel dispatch) that need a merge as well.
+    fn structurize_selection(&mut self, s: usize) -> Result<Vec<usize>, String> {
         let an = self.analyze();
         if !an.reached[s] || self.sel.contains_key(&s) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let lc = self.loop_ctx(&an, s);
+        let lcs = lc.as_ref().map(|l| (l.merge, l.cont));
         let n = an.n;
         // The region: what the selection owns. The loop's continue block is
         // never part of it (an edge to it is a `continue`, even when this
@@ -1206,6 +1248,9 @@ impl Work {
                     return Err(format!("selection join {j} of header {s} is a loop merge or continue block"));
                 }
                 if let Some(&(u, z)) = escapes.iter().find(|(u, _)| !an.dom(j, *u)) {
+                    if let Some(h) = self.dup_tails(&r, &escapes, lcs) {
+                        return self.restructure(s, h);
+                    }
                     return Err(format!("unstructured selection exit {u} -> {z} from header {s}"));
                 }
                 let ps: Vec<usize> = an.preds[j].iter().copied().filter(|&p| !an.dom(j, p)).collect();
@@ -1234,6 +1279,12 @@ impl Work {
                         self.interpose(&us, zs[0])
                     }
                     _ => {
+                        if let Some(h) = self.dup_tails(&r, &escapes, lcs) {
+                            return self.restructure(s, h);
+                        }
+                        if let Some(h) = self.funnel(&an, &zs)? {
+                            return self.restructure(s, h);
+                        }
                         return Err(format!(
                             "unstructured selection at header {s}: exits to blocks {zs:?}"
                         ));
@@ -1242,7 +1293,330 @@ impl Work {
             }
         };
         self.sel.insert(s, t);
-        Ok(())
+        Ok(Vec::new())
+    }
+
+    /// Runs `structurize_selection(s)` again after a rewrite and adds the new
+    /// headers `first` to its result.
+    fn restructure(&mut self, s: usize, mut first: Vec<usize>) -> Result<Vec<usize>, String> {
+        let mut more = self.structurize_selection(s)?;
+        first.append(&mut more);
+        Ok(first)
+    }
+
+    /// Blocks whose role is fixed (entry, loop header / merge / continue,
+    /// selection header / merge, unreachable merge): never copied, never
+    /// funnelled.
+    fn is_taken(&self, b: usize) -> bool {
+        b == self.entry
+            || self.sel.contains_key(&b)
+            || self.sel.values().any(|&t| t == b)
+            || self.unreachable_merges.contains(&b)
+            || self.loops.iter().any(|l| l.header == b || l.merge == b || l.cont == b)
+    }
+
+    // ---- multi-exit selections: tail duplication ----
+
+    /// The blocks reachable from `z`, stopping at the loop's break / continue
+    /// targets, when they form a small acyclic tail that only ends in `ret` or
+    /// in those targets and holds no block with a fixed role.
+    fn tail_closure(&self, r: &[bool], z: usize, lcs: Option<(usize, usize)>) -> Option<Vec<usize>> {
+        let legal = |x: usize| lcs.is_some_and(|(m, c)| x == m || x == c);
+        let mut set: Vec<usize> = vec![z];
+        let mut i = 0;
+        while i < set.len() {
+            let b = set[i];
+            i += 1;
+            if self.is_taken(b) || r.get(b).copied().unwrap_or(false) {
+                return None;
+            }
+            for &x in succs(self.blocks[b].term).as_slice() {
+                if legal(x) || set.contains(&x) {
+                    continue;
+                }
+                set.push(x);
+                if set.len() > MAX_TAIL_BLOCKS {
+                    return None;
+                }
+            }
+        }
+        let insts: usize = set.iter().map(|&b| self.blocks[b].phis.len() + self.blocks[b].body.len()).sum();
+        if insts > MAX_TAIL_INSTS {
+            return None;
+        }
+        // Acyclic: peel blocks without remaining in-tail predecessors.
+        let mut indeg: HashMap<usize, usize> = HashMap::new();
+        for &b in &set {
+            for &x in succs(self.blocks[b].term).as_slice() {
+                if set.contains(&x) {
+                    *indeg.entry(x).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut ready: Vec<usize> = set.iter().copied().filter(|b| !indeg.contains_key(b)).collect();
+        let mut peeled = 0usize;
+        while let Some(b) = ready.pop() {
+            peeled += 1;
+            for &x in succs(self.blocks[b].term).as_slice() {
+                if let Some(d) = indeg.get_mut(&x) {
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.push(x);
+                    }
+                }
+            }
+        }
+        if peeled != set.len() {
+            return None;
+        }
+        Some(set)
+    }
+
+    /// Whether every value defined in the tail is only used inside it (or by
+    /// the phis of its break / continue targets, which get an entry per copy).
+    fn tail_is_local(&self, tail: &[usize]) -> bool {
+        let mut defs: HashSet<u32> = HashSet::new();
+        for &b in tail {
+            defs.extend(self.blocks[b].phis.iter().copied());
+            defs.extend(self.blocks[b].body.iter().copied());
+        }
+        if defs.is_empty() {
+            return true;
+        }
+        for b in 0..self.blocks.len() {
+            if tail.contains(&b) {
+                continue;
+            }
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(ents) = &self.insts[p as usize].op {
+                    for &(v, pb) in ents {
+                        if let V::Inst(d) = v {
+                            if defs.contains(&d) && !tail.contains(&pb) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut bad = false;
+            for &i in &self.blocks[b].body {
+                for_each_use(&self.insts[i as usize].op, &mut |v| {
+                    if let V::Inst(d) = v {
+                        bad |= defs.contains(&d);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(d), _, _)) = self.blocks[b].term {
+                bad |= defs.contains(&d);
+            }
+            if bad {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Option 1: for every escape target with a small terminal tail, one copy
+    /// of the tail per escaping source `u` (so the copy is dominated by the
+    /// selection header). `None` when nothing was copied; otherwise the new
+    /// `CondBr` blocks.
+    fn dup_tails(
+        &mut self,
+        r: &[bool],
+        escapes: &[(usize, usize)],
+        lcs: Option<(usize, usize)>,
+    ) -> Option<Vec<usize>> {
+        let mut targets: Vec<usize> = Vec::new();
+        for &(_, z) in escapes {
+            if !targets.contains(&z) {
+                targets.push(z);
+            }
+        }
+        let mut headers: Vec<usize> = Vec::new();
+        let mut any = false;
+        for z in targets {
+            let Some(tail) = self.tail_closure(r, z, lcs) else { continue };
+            if !self.tail_is_local(&tail) {
+                continue;
+            }
+            let mut us: Vec<usize> = Vec::new();
+            for &(u, zz) in escapes {
+                if zz == z && !us.contains(&u) {
+                    us.push(u);
+                }
+            }
+            for u in us {
+                self.clone_tail(&tail, z, u, &mut headers);
+                any = true;
+            }
+        }
+        any.then_some(headers)
+    }
+
+    /// Copies `tail` (rooted at `z`) once and sends the edge `u -> z` to the
+    /// copy. Phis of the root keep only the entry for `u`; the targets the tail
+    /// leaves to (break / continue) get a phi entry for each copied block.
+    fn clone_tail(&mut self, tail: &[usize], z: usize, u: usize, headers: &mut Vec<usize>) {
+        let mut bmap: HashMap<usize, usize> = HashMap::new();
+        for &w in tail {
+            let nb = self.new_block(None);
+            bmap.insert(w, nb);
+        }
+        let mut vmap: HashMap<u32, u32> = HashMap::new();
+        let mut fresh: Vec<(u32, usize)> = Vec::new();
+        for &w in tail {
+            let nb = bmap[&w];
+            for ph in self.blocks[w].phis.clone() {
+                let Inst { ty, op } = self.insts[ph as usize].clone();
+                let ni = self.insts.len() as u32;
+                self.insts.push(Inst { ty, op });
+                self.blocks[nb].phis.push(ni);
+                vmap.insert(ph, ni);
+                fresh.push((ni, w));
+                self.clones.push((ni, ph));
+            }
+            for i in self.blocks[w].body.clone() {
+                let Inst { ty, op } = self.insts[i as usize].clone();
+                let ni = self.insts.len() as u32;
+                self.insts.push(Inst { ty, op });
+                self.blocks[nb].body.push(ni);
+                vmap.insert(i, ni);
+                fresh.push((ni, w));
+                self.clones.push((ni, i));
+            }
+        }
+        let mapv = |vmap: &HashMap<u32, u32>, v: V| -> V {
+            match v {
+                V::Inst(d) => vmap.get(&d).map_or(v, |&n| V::Inst(n)),
+                _ => v,
+            }
+        };
+        for (ni, w) in fresh {
+            let mut op = self.insts[ni as usize].op.clone();
+            match &mut op {
+                Op::Phi(ents) => {
+                    let old = std::mem::take(ents);
+                    for (v, pb) in old {
+                        if w == z {
+                            if pb == u {
+                                ents.push((mapv(&vmap, v), u));
+                            }
+                        } else if let Some(&nb) = bmap.get(&pb) {
+                            ents.push((mapv(&vmap, v), nb));
+                        }
+                    }
+                }
+                _ => map_operands(&mut op, &mut |v| mapv(&vmap, v)),
+            }
+            self.insts[ni as usize].op = op;
+        }
+        for &w in tail {
+            let nb = bmap[&w];
+            let mapb = |x: usize| bmap.get(&x).copied().unwrap_or(x);
+            let term = match self.blocks[w].term {
+                Some(Term::Br(t)) => Some(Term::Br(mapb(t))),
+                Some(Term::CondBr(c, t, f)) => {
+                    headers.push(nb);
+                    Some(Term::CondBr(mapv(&vmap, c), mapb(t), mapb(f)))
+                }
+                other => other,
+            };
+            self.blocks[nb].term = term;
+            // The break / continue targets gain the copy as a predecessor.
+            for x in succs(self.blocks[w].term).as_slice().to_vec() {
+                if bmap.contains_key(&x) {
+                    continue;
+                }
+                for p in self.blocks[x].phis.clone() {
+                    let mut ents = self.phi_entries(p);
+                    if let Some(&(v, _)) = ents.iter().find(|(_, pb)| *pb == w) {
+                        ents.push((mapv(&vmap, v), nb));
+                        self.set_phi_entries(p, ents);
+                    }
+                }
+            }
+        }
+        let nz = bmap[&z];
+        self.set_succ(u, z, nz);
+        for p in self.blocks[z].phis.clone() {
+            let kept: Vec<(V, usize)> = self.phi_entries(p).into_iter().filter(|(_, pb)| *pb != u).collect();
+            self.set_phi_entries(p, kept);
+        }
+    }
+
+    // ---- multi-exit selections: funnel ----
+
+    fn back_edge_count(&self, an: &An) -> usize {
+        an.rpo
+            .iter()
+            .map(|&u| succs(self.blocks[u].term).as_slice().iter().filter(|&&z| an.dom(z, u)).count())
+            .sum()
+    }
+
+    /// Option 2: sends every forward edge into the escape targets `zs` (from
+    /// anywhere, not only from the selection) to one new block `F` that
+    /// selects the target with a selector phi and a `CondBr` cascade (the same
+    /// `build_exit_dispatch` a multi-exit loop uses). The targets are then
+    /// entered only through the cascade, which is an ordinary selection, and
+    /// the selection that had several exits has the single exit `F`.
+    ///
+    /// `Ok(None)` (everything rolled back) when a target has a fixed role, when
+    /// the result would contain a new cycle, or when the dispatch can't be built.
+    fn funnel(&mut self, an: &An, zs: &[usize]) -> Result<Option<Vec<usize>>, String> {
+        if self.funnels >= MAX_FUNNELS || zs.len() < 2 {
+            return Ok(None);
+        }
+        let mut targets: Vec<usize> = zs.to_vec();
+        targets.sort_by_key(|&z| an.rpo_num[z]);
+        targets.dedup();
+        if targets.len() < 2 {
+            return Ok(None);
+        }
+        for &z in &targets {
+            if !an.reached[z] || self.is_taken(z) {
+                return Ok(None);
+            }
+        }
+        let mut exits: Vec<(usize, usize)> = Vec::new();
+        for &z in &targets {
+            for &p in &an.preds[z] {
+                if !an.dom(z, p) {
+                    exits.push((p, z));
+                }
+            }
+        }
+        if exits.len() < 2 {
+            return Ok(None);
+        }
+        let before = self.back_edge_count(an);
+        let snap = (
+            self.blocks.clone(),
+            self.insts.clone(),
+            self.consts.clone(),
+            self.types.clone(),
+            self.const_ids.clone(),
+        );
+        let mut cascade: Vec<usize> = Vec::new();
+        let built = self.build_exit_dispatch(&exits, &targets, &mut cascade);
+        let good = match &built {
+            Ok(_) => {
+                let an2 = self.analyze();
+                self.check_reducible(&an2).is_ok() && self.back_edge_count(&an2) == before
+            }
+            Err(_) => false,
+        };
+        let Ok(m) = built else {
+            (self.blocks, self.insts, self.consts, self.types, self.const_ids) = snap;
+            return Ok(None);
+        };
+        if !good {
+            (self.blocks, self.insts, self.consts, self.types, self.const_ids) = snap;
+            return Ok(None);
+        }
+        self.funnels += 1;
+        let mut headers = vec![m];
+        headers.extend(cascade);
+        Ok(Some(headers))
     }
 
     // ---- order ----
@@ -1831,8 +2205,9 @@ mod tests {
             }
             for (p, v) in newv {
                 vals.insert(p, v);
-                if (p as usize) < limit {
-                    trace.push((p, v));
+                let tp = rename.get(&p).copied().unwrap_or(p);
+                if (tp as usize) < limit {
+                    trace.push((tp, v));
                 }
             }
             for &i in &blk.body {
@@ -2022,6 +2397,86 @@ mod tests {
             assert!(succs(sc.blocks[b].term).as_slice().contains(&m));
         }
         assert!(sc.sel_merges[m].is_some(), "the dispatch is a selection");
+    }
+
+    /// Number of reachable predecessors of `b` in the structured CFG.
+    fn pred_count(sc: &StructuredCfg, b: usize) -> usize {
+        sc.rpo
+            .iter()
+            .filter(|&&u| sc.blocks[u].term.is_some() && succs(sc.blocks[u].term).as_slice().contains(&b))
+            .count()
+    }
+
+    /// `&&` / `||` style early exits: the selection at block 1 leaves through
+    /// two blocks (4, 5) that the other arm of block 0 also enters, and their
+    /// tails are not small / acyclic (a loop), so they can't be copied. All
+    /// forward edges into 4 and 5 go through one funnel instead.
+    ///
+    /// ```text
+    /// 0: c ? 1 : 2     1: c ? 3 : 5     3: c ? 4 : 5     2: c ? 4 : 5
+    /// 4 -> 6, 5 -> 6, 6 -> 7, 7: c ? 7 : 8 (self loop), 8: ret
+    /// ```
+    #[test]
+    fn multi_exit_selection_with_shared_targets_gets_a_funnel() {
+        let c = V::Const(0);
+        let mut blocks = plain(vec![
+            Some(Term::CondBr(c, 1, 2)),
+            Some(Term::CondBr(c, 3, 5)),
+            Some(Term::CondBr(c, 4, 5)),
+            Some(Term::CondBr(c, 4, 5)),
+            Some(Term::Br(6)),
+            Some(Term::Br(6)),
+            Some(Term::Br(7)),
+            Some(Term::CondBr(c, 7, 8)),
+            Some(Term::Ret),
+        ]);
+        // Block 4 is entered from 3 and 2, block 5 from 1, 3 and 2.
+        let types = vec![TypeDef::Int(32), TypeDef::Int(1)];
+        let consts = vec![
+            (Ty(1), Const::Int(1)),
+            (Ty(0), Const::Int(10)),
+            (Ty(0), Const::Int(20)),
+            (Ty(0), Const::Int(30)),
+        ];
+        let insts = vec![
+            Inst { ty: Ty(0), op: Op::Phi(vec![(V::Const(1), 3), (V::Const(2), 2)]) },
+            Inst { ty: Ty(0), op: Op::Phi(vec![(V::Const(1), 1), (V::Const(2), 3), (V::Const(3), 2)]) },
+        ];
+        blocks[4].phis.push(0);
+        blocks[5].phis.push(1);
+        let sc = structurize_parts(blocks, insts, consts, types, 0).unwrap();
+        eprintln!("{}", show(&sc));
+        check_structure(&sc).unwrap();
+        // 4 and 5 are only reachable from the dispatch now.
+        assert_eq!(pred_count(&sc, 4), 1, "{}", show(&sc));
+        assert_eq!(pred_count(&sc, 5), 1, "{}", show(&sc));
+        for h in [0usize, 1, 2, 3] {
+            assert!(sc.sel_merges[h].is_some(), "block {h} has no merge");
+        }
+    }
+
+    /// Three outside targets, all small `ret` tails: every escaping source gets
+    /// its own copy, no funnel is needed.
+    #[test]
+    fn multi_exit_selection_with_small_terminal_tails_is_copied() {
+        let c = V::Const(0);
+        let blocks = plain(vec![
+            Some(Term::CondBr(c, 1, 2)), // 0
+            Some(Term::CondBr(c, 3, 5)), // 1: exits to 5 and (via 3) to 4, 6
+            Some(Term::CondBr(c, 4, 7)), // 2
+            Some(Term::CondBr(c, 4, 6)), // 3
+            Some(Term::Ret),             // 4
+            Some(Term::Ret),             // 5
+            Some(Term::Ret),             // 6
+            Some(Term::CondBr(c, 5, 6)), // 7
+        ]);
+        let types = vec![TypeDef::Int(32), TypeDef::Int(1)];
+        let consts = vec![(Ty(1), Const::Int(1))];
+        let sc = structurize_parts(blocks, vec![], consts, types, 0).unwrap();
+        eprintln!("{}", show(&sc));
+        check_structure(&sc).unwrap();
+        // block 1's region is closed: the copies of the tails are inside it
+        assert!(sc.sel_merges[1].is_some() && sc.sel_merges[3].is_some());
     }
 
     #[test]

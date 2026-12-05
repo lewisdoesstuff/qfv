@@ -167,7 +167,21 @@ impl RootLayout {
     /// Bytes of this stage's part of the push block (from `push_base`):
     /// addresses, user data, then the static base word if any.
     pub fn push_bytes(&self) -> u32 {
-        self.root_views.len() as u32 * 8 + self.root_constant_words() * 4
+        match self.bda_header_at() {
+            // The header pointer follows (8 bytes, 8-aligned).
+            Some(at) => at + 8,
+            None => self.root_views.len() as u32 * 8 + self.root_constant_words() * 4,
+        }
+    }
+
+    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): byte offset from
+    /// `push_base` of the 8-byte device address of the record header, on the
+    /// first 8-aligned byte after the stage's words (as `victory-shader`'s
+    /// `bda_header_push_word` counts it); `None` when the mode is off.
+    pub fn bda_header_at(&self) -> Option<u32> {
+        crate::bda::enabled().then(|| {
+            (self.root_views.len() as u32 * 8 + self.root_constant_words() * 4).next_multiple_of(8)
+        })
     }
 
     /// The root constants dxil-spirv is told about: the user data, plus the
@@ -217,6 +231,11 @@ impl RootLayout {
             put(slot);
         }
         put(*bounded);
+        if crate::bda::enabled() {
+            // Stage 4A Phase 2: heap buffers/CBVs decode records on the card
+            // and the push block carries the header pointer.
+            out.extend_from_slice(b"bda-rec-v1");
+        }
         out
     }
 }

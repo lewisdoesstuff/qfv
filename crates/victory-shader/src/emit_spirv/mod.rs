@@ -129,6 +129,9 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) bda_u32_ptr_ty: Option<u32>,
     /// PhysicalStorageBuffer pointer to `Block { u64 }`.
     pub(crate) bda_u64_ptr_ty: Option<u32>,
+    /// Stage 4A Phase 2: the BDA record header's `u64` ids, loaded in the
+    /// block labelled `.0` (`bda_records::emit_load_bda_header`).
+    pub(crate) bda_hdr: Option<(u32, bda_records::BdaHeader)>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -255,7 +258,13 @@ impl<'a> EmitCtx<'a> {
     pub(crate) fn push_words(&self) -> u32 {
         let base = self.layout.push_base / 4 + self.layout.root_views.len() as u32 * 2;
         let extra = u32::from(!self.layout.static_samplers.is_empty());
-        (base + self.layout.user_data_words + extra).clamp(1, 64)
+        let words = base + self.layout.user_data_words + extra;
+        if self.layout.bda_records {
+            // The header pointer (`u64`) sits after the stage's words, on an
+            // even word (the host's `RootLayout::push_bytes` counts the same).
+            return (bda_records::bda_header_push_word(self) + 2).clamp(1, 64);
+        }
+        words.clamp(1, 64)
     }
 
     /// Ensures the PushConstant `{ [u32; N] }` block variable exists (sized to
@@ -366,6 +375,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         builtin_vars: HashMap::new(),
         bda_u32_ptr_ty: None,
         bda_u64_ptr_ty: None,
+        bda_hdr: None,
     };
 
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).

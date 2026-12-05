@@ -124,9 +124,14 @@ pub(crate) struct Counts {
     pub not_ours: u64,
     /// r1v: typed views written to the texel array (binding 1).
     pub texels: u64,
+    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): storage-buffer and
+    /// constant-buffer views whose descriptor-set write was skipped (the
+    /// card decodes their mirrored records).
+    pub bda_skipped_buffers: u64,
+    pub bda_skipped_cbvs: u64,
 }
 
-const N: usize = 17;
+const N: usize = 19;
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 const WRITTEN: usize = 0;
 const NULLS: usize = 1;
@@ -145,6 +150,8 @@ const UNKNOWN_SHAPES: usize = 13;
 const OTHER_KINDS: usize = 14;
 const NOT_OURS: usize = 15;
 const TEXELS: usize = 16;
+const BDA_SKIPPED_BUFFERS: usize = 17;
+const BDA_SKIPPED_CBVS: usize = 18;
 
 fn count(which: usize, n: u64) {
     thread_local! {
@@ -188,6 +195,8 @@ pub(crate) fn counts() -> Counts {
         other_kinds: c(OTHER_KINDS),
         not_ours: c(NOT_OURS),
         texels: c(TEXELS),
+        bda_skipped_buffers: c(BDA_SKIPPED_BUFFERS),
+        bda_skipped_cbvs: c(BDA_SKIPPED_CBVS),
     }
 }
 
@@ -427,6 +436,11 @@ pub(crate) fn heap_gone(at: usize) {
 /// cache's index let go of them, so a later retire cannot null what another
 /// heap writes there.
 fn release_slots() {
+    // Stage 4A Phase 2: the heap's records went with it (a new heap writes
+    // its own); the slots' HAS_REC flags stay, a zero store over zero is free.
+    if let Some(bda) = active().and_then(|b| b.bda.as_ref()) {
+        bda.reset_records();
+    }
     let mut gone = Vec::new();
     for s in rev_shards() {
         let map = std::mem::replace(
@@ -467,6 +481,10 @@ const HAS_TITLE: u8 = 0x40;
 /// the ~95% of changed slots that are not texel buffers).
 const HAS_TEXEL: u8 = 0x80;
 
+/// Bit 5 of `Table::kinds[slot]`: the slot's record in the BDA mirror is not
+/// zero (Stage 4A Phase 2: slots that never had one skip the mirror's compare).
+const HAS_REC: u8 = 0x20;
+
 fn code(k: NullKind) -> u8 {
     match k {
         NullKind::SampledImage => 1,
@@ -479,7 +497,7 @@ fn code(k: NullKind) -> u8 {
 }
 
 fn kind_from(code: u8) -> Option<NullKind> {
-    Some(match code & !(HAS_TEXEL | HAS_TITLE) {
+    Some(match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC) {
         1 => NullKind::SampledImage,
         2 => NullKind::StorageImage,
         3 => NullKind::UniformTexel,
@@ -2815,6 +2833,83 @@ fn prune_shard(shard: usize) {
     count_tex(T_PRUNED, dropped as u64);
 }
 
+// ---- Stage 4A Phase 2: records on the card ------------------------------
+
+/// The record of a buffer view for the BDA mirror: `descriptor::record`'s
+/// inline layout (dwords 4-7: address low, address bits 32..40 and stride,
+/// bytes, the check of dwords 0-2), over a tag, slot and generation of its
+/// own (the card reads only dwords 4-7 of a buffer record).
+fn bda_buffer_record(index: u32, address: u64, len: u64, stride: u32) -> [u32; 8] {
+    let (tag, i, generation) = (crate::descriptor::VIEW_TAG, index, 1u32);
+    [
+        tag,
+        i,
+        generation,
+        0,
+        address as u32,
+        (address >> 32) as u32 & 0xFF | stride << 8,
+        len.min(u64::from(u32::MAX)) as u32,
+        victory_shader::emit::record_buffer_check(tag, i, generation),
+    ]
+}
+
+/// The words that name a constant buffer view of `size` bytes at `address`
+/// whole (`descriptor::constant_words`), and the size they name: a size of
+/// 16 KiB or more that is no multiple of 256 is rounded up to one (D3D12
+/// constant buffers are at most 64 KiB, and the card reads only what the
+/// shader declares), then cut to the 15-bit code. `None` past 47 address bits.
+fn bda_cbv_words(address: u64, size: u32) -> Option<(u32, [u32; 2])> {
+    if address >> 47 != 0 {
+        return None;
+    }
+    let size = if size < 1 << 14 {
+        size
+    } else {
+        (size.saturating_add(255) & !255).min(0x3FFF << 8)
+    };
+    let code = if size < 1 << 14 {
+        u64::from(size)
+    } else {
+        1 << 14 | u64::from(size >> 8)
+    };
+    let payload = code << 47 | address;
+    Some((size, [payload as u32, 1 << 30 | (payload >> 32) as u32]))
+}
+
+/// Makes the title range `[address, address + span)` readable through the
+/// page table; `len` (at most `span`) is the view's own length, what must
+/// resolve. The class of its home, `None` if it does not resolve or does not
+/// fit the table. Pages already published (class A or C) take no resolve.
+fn bda_publish(
+    b: &Backend,
+    bda: &victory_vk::bda::BdaState,
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    address: u64,
+    len: u64,
+    span: u64,
+) -> Option<victory_mem::Class> {
+    if bda.pages_ready(address, span) {
+        return Some(victory_mem::Class::InPlace);
+    }
+    let (card, class) = resolve_with(b, snap, address, len)?;
+    bda
+        .publish(address, span, card, class == victory_mem::Class::Section)
+        .then_some(class)
+}
+
+/// A view whose descriptor the card does not read any more: the slot lets go
+/// of the descriptor (and the class B range) it held before.
+fn bda_release_slot(b: &Backend, index: u32, kind: NullKind, was_image: bool, had_title: bool) {
+    if !(was_image || had_title) {
+        return;
+    }
+    if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
+        if let Some(old) = old {
+            b.engine.unpin(old);
+        }
+    }
+}
+
 /// A view record `view` (none: the record names no live view) of the view
 /// heap's slot `index`.
 /// Returns bucket index for `VIEW_SPLIT`: 0=cbv, 1=buf, 2=tex, 3=null/other.
@@ -2836,6 +2931,7 @@ fn write_view(
     let before = kind_from(before_raw);
     let had_texel = before_raw & HAS_TEXEL != 0;
     let had_title = before_raw & HAS_TITLE != 0;
+    let had_rec = before_raw & HAS_REC != 0;
     let was_image = before.is_some_and(is_image_kind);
     // r1v: binding 1 (the texel array) follows every write of the slot: a
     // typed view's texel descriptor, else a texel null.
@@ -2857,6 +2953,11 @@ fn write_view(
             }
             if texel_array && had_texel {
                 let _ = b.heap.write_texel(&b.dev, index, None);
+            }
+            if had_rec {
+                if let Some(bda) = &b.bda {
+                    bda.clear_record(index);
+                }
             }
             // Wave 8: mark slot cleared so subsequent non-view writes don't
             // re-run `leave_image` (sharded `rev` + `ViewCache::index` locks)
@@ -2881,10 +2982,40 @@ fn write_view(
     }
     // The kind the slot holds afterwards, its strides entry if it is a
     // buffer view, and whether it pinned a Class B title range.
+    // Stage 4A Phase 2: the record the card decodes for this slot (zero: none).
+    let mut rec = [0u32; 8];
     let (now, strides, now_has_title) = match planned {
         Plan::Cbv { address, size } => {
             let len = u64::from(size);
             let mut pinned = false;
+            if let (Some(bda), true, Some((span, words))) =
+                (b.bda.as_ref(), len > 0, bda_cbv_words(address, size))
+            {
+                match bda_publish(b, bda, snap.as_deref_mut(), address, len, u64::from(span)) {
+                    Some(class) => {
+                        rec = [crate::descriptor::VIEW_TAG, words[0], words[1], 0, 0, 0, 0, 0];
+                        if class != victory_mem::Class::Section {
+                            // The card reads the record: no descriptor, no pin.
+                            bda_release_slot(b, index, NullKind::Uniform, was_image, had_title);
+                            count(BDA_SKIPPED_CBVS, 1);
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            once(&SAID, || {
+                                tracing::info!("vk: BDA records: the first constant buffer view's descriptor skipped")
+                            });
+                            kind_cell.store(code(NullKind::Uniform) | HAS_REC, Relaxed);
+                            bda.store_record(index, &rec);
+                            if before.is_some_and(is_buffer_view) {
+                                b.strides.clear(index);
+                            }
+                            if texel_array && had_texel {
+                                let _ = b.heap.write_texel(&b.dev, index, None);
+                            }
+                            return 0;
+                        }
+                    }
+                    None => {}
+                }
+            }
             let wrote = len > 0
                 && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|(card_addr, class)| {
                     let desc = BufferDesc::Cbv {
@@ -2918,6 +3049,32 @@ fn write_view(
                 buffer_kind(shape, writable)
             };
             let mut pinned = false;
+            if let (Some(bda), true) = (
+                b.bda.as_ref(),
+                len > 0 && address >> 40 == 0 && stride < 1 << 24,
+            ) {
+                if let Some(class) = bda_publish(b, bda, snap.as_deref_mut(), address, len, len) {
+                    rec = bda_buffer_record(index, address, len, stride);
+                    if matches!(shape, Shape::Storage) && class != victory_mem::Class::Section {
+                        // The card reads the record: no descriptor, no pin.
+                        bda_release_slot(b, index, kind, was_image, had_title);
+                        count(BDA_SKIPPED_BUFFERS, 1);
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        once(&SAID, || {
+                            tracing::info!("vk: BDA records: the first buffer view's descriptor skipped")
+                        });
+                        kind_cell.store(code(kind) | HAS_REC, Relaxed);
+                        bda.store_record(index, &rec);
+                        if before.is_some_and(is_buffer_view) {
+                            b.strides.clear(index);
+                        }
+                        if texel_array && had_texel {
+                            let _ = b.heap.write_texel(&b.dev, index, None);
+                        }
+                        return 1;
+                    }
+                }
+            }
             let wrote = len > 0
                 && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|(card_addr, class)| {
                     let desc = match shape {
@@ -3004,7 +3161,17 @@ fn write_view(
     } else {
         false
     };
-    let flags = (if has_texel { HAS_TEXEL } else { 0 }) | (if now_has_title { HAS_TITLE } else { 0 });
+    // Stage 4A Phase 2: a record the card decodes (class B and typed views,
+    // which keep their descriptors too), or the zero one over a stale record.
+    let has_rec = rec != [0; 8];
+    if has_rec || had_rec {
+        if let Some(bda) = &b.bda {
+            bda.store_record(index, &rec);
+        }
+    }
+    let flags = (if has_texel { HAS_TEXEL } else { 0 })
+        | (if now_has_title { HAS_TITLE } else { 0 })
+        | (if has_rec { HAS_REC } else { 0 });
     kind_cell.store(code(now) | flags, Relaxed);
     match strides {
         Some((stride, address)) if is_buffer_view(now) => b.strides.set(index, stride, address),
@@ -3109,6 +3276,11 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let Ok(old) = b.heap.copy_slots(to, from, count_) else {
         return false;
     };
+    // Stage 4A Phase 2: the records the card decodes follow (their flags
+    // follow below, with the kinds).
+    if let Some(bda) = &b.bda {
+        bda.copy_records(to, from, count_);
+    }
     let mut named = Vec::new();
     if let Some(shards) = texture_map.as_mut() {
         let (ops, first_named) = copy_sharded(shards, to, from, count_);

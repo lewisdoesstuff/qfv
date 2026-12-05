@@ -766,6 +766,35 @@ fn direct_spirv_on() -> bool {
     })
 }
 
+/// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): heap buffer and CBV
+/// accesses decode the 32-byte descriptor records on the card (64-bit BDA,
+/// the page table `victory-vk::bda` keeps), and `vkdesc` skips their CPU
+/// descriptor-set writes. Needs the direct SPIR-V path and inline buffer
+/// records; without them the switch is off (said once).
+pub(crate) fn bda_records_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = matches!(
+            std::env::var("VICTORY_VK_BDA_RECORDS")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "yes" | "on")
+        );
+        if !asked {
+            return false;
+        }
+        let ok = direct_spirv_on() && victory_shader::emit::record_buffers_on();
+        if !ok {
+            tracing::warn!(
+                "vk: VICTORY_VK_BDA_RECORDS=1 needs VICTORY_VK_DIRECT_SPIRV=1 and \
+                 VICTORY_RECORD_BUFFERS=1: BDA records stay off"
+            );
+        }
+        ok
+    })
+}
+
 static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
 static DIRECT_SPIRV_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
@@ -789,7 +818,7 @@ fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvL
         push_base: root.push_base,
         static_samplers: root.static_samplers.clone(),
         bounded: root.bounded,
-        bda_records: false,
+        bda_records: bda_records_on(),
     }
 }
 
@@ -819,9 +848,26 @@ fn convert_with_container(
     // device-derived target (none in the backend yet).
     let target = TARGET.get_or_init(Target::default);
     let direct = direct_spirv_on() && container.is_some();
+    let bda = bda_records_on();
+    if bda && !direct {
+        // The descriptor-set path no longer has the heap's buffers and CBVs
+        // (`vkdesc` skips them): only the direct emitter decodes records.
+        return Err(format!(
+            "{stage:?}: BDA records (VICTORY_VK_BDA_RECORDS) need the direct SPIR-V path, \
+             and this program has no container"
+        ));
+    }
     static REV: OnceLock<String> = OnceLock::new();
     static REV_DIRECT: OnceLock<String> = OnceLock::new();
-    let rev = if direct {
+    static REV_BDA: OnceLock<String> = OnceLock::new();
+    let rev = if bda {
+        REV_BDA.get_or_init(|| {
+            format!(
+                "{CONVERTER_REV} {} direct-spv-v6 bda-rec-v1",
+                victory_vk::shader::dxil::extra_options_key()
+            )
+        })
+    } else if direct {
         REV_DIRECT.get_or_init(|| {
             format!(
                 "{CONVERTER_REV} {} direct-spv-v6",
@@ -867,6 +913,14 @@ fn convert_with_container(
                 }
                 Err(e) => {
                     let fb = DIRECT_SPIRV_FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
+                    if bda {
+                        // dxil-spirv would read the heap's buffer descriptors,
+                        // which BDA mode never writes: refuse the pipeline.
+                        tracing::warn!(?stage, fallback = fb, err = %e, "vk: direct SPIR-V failed in BDA mode: pipeline refused");
+                        return Err(format!(
+                            "{stage:?}: direct SPIR-V failed in BDA records mode: {e}"
+                        ));
+                    }
                     if fb <= 25 {
                         tracing::info!(?stage, fallback = fb, err = %e, "vk: direct SPIR-V fallback to dxil-spirv");
                     }
@@ -2399,7 +2453,8 @@ mod tests {
                 base: 0,
                 root_views: 1,
                 user_words: 4,
-                bounded: 1
+                bounded: 1,
+                header: 0,
             }
         );
         // 8 (the address) + 16 (user data) + 4 (the static base word), rounded to 16.

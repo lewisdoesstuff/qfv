@@ -105,6 +105,9 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
         // r1x (run 1150): a stall with no device loss names its threads.
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::hang::start();
+        // Stage 4A Phase 2: before `Backend::new` (makes the record buffers)
+        // and the first translation (the push blocks and cache keys differ).
+        victory_vk::bda::set_enabled(crate::vkpipe::bda_records_on());
         let cfg = victory_vk::backend::Config {
             vvl: std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"),
             // The title's own heap size (one host slot per title slot) and

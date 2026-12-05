@@ -1459,7 +1459,7 @@ fn corpus_check_eaaf3a4f() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
-            bda_records: false,
+            bda_records: true,
         };
         let (words, wave) = match super::translate_spirv(&bytes, &layout) {
             Ok(r) => r,
@@ -1537,7 +1537,7 @@ fn corpus_sweep_200() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
-            bda_records: false,
+            bda_records: true,
         };
         match super::translate_spirv(&bytes, &layout) {
             Ok((words, _)) => match validate_spirv_structure(&words) {

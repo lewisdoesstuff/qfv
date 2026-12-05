@@ -24,6 +24,7 @@
 pub mod addr;
 pub mod addr_report;
 pub mod backend;
+pub mod bda;
 pub mod desc;
 pub mod device;
 pub mod error;
