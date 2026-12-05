@@ -65,6 +65,10 @@ fn buf_err(e: String) -> Error {
 pub static MISALIGNED_SSBO: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Heap CBV descriptor alignment/size telemetry: `[total, misalign_64, over_64k]`.
+pub static CBV_ALIGN_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// What a buffer descriptor is (no view object; written from an address).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferDesc {
@@ -1196,6 +1200,31 @@ impl Heap {
         let mut tmp = [0u8; 16];
         match *d {
             BufferDesc::Cbv { address, len } if len > 0 && cbv_ssbo() => {
+                thread_local! {
+                    static CBV_LOCAL: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0, 0, 0]) };
+                }
+                let _ = CBV_LOCAL.try_with(|c| {
+                    let mut v = c.get();
+                    v[0] += 1;
+                    if address & 63 != 0 {
+                        v[1] += 1;
+                    }
+                    if len > 65536 {
+                        v[2] += 1;
+                    }
+                    if v[0] >= 256 {
+                        CBV_ALIGN_STATS[0].fetch_add(u64::from(v[0]), std::sync::atomic::Ordering::Relaxed);
+                        if v[1] != 0 {
+                            CBV_ALIGN_STATS[1].fetch_add(u64::from(v[1]), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if v[2] != 0 {
+                            CBV_ALIGN_STATS[2].fetch_add(u64::from(v[2]), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        c.set([0, 0, 0]);
+                    } else {
+                        c.set(v);
+                    }
+                });
                 if let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) {
                     tmp = packed;
                 } else {
