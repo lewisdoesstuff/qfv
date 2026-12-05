@@ -211,6 +211,114 @@ impl HostImport {
     }
 }
 
+/// Bucket 2 (`VICTORY_VK_RING_VRAM=1`): a contiguous `DEVICE_LOCAL` VRAM buffer
+/// shadowing a `MEM_WRITE_WATCH` PC-RAM ring (`host`). The CPU keeps reading and
+/// writing cached PC RAM; before each submission, dirty 4 KiB pages are DMA-copied
+/// from `host.buffer` -> `buffer` (`vkCmdCopyBuffer`), and all GPU views/BDA resolve
+/// to `buffer` / `address` in GDDR7 VRAM.
+pub struct RingVram {
+    pub host: HostImport,
+    pub memory: vk::DeviceMemory,
+    pub buffer: vk::Buffer,
+    pub address: vk::DeviceAddress,
+    pub len: u64,
+}
+
+impl RingVram {
+    pub fn new(
+        dev: &Device,
+        prelude: &crate::sync::Prelude,
+        arena: ArenaId,
+        ptr: *mut u8,
+        len: u64,
+    ) -> Result<RingVram> {
+        let host = HostImport::new(dev, arena, ptr, len)?;
+        let d = &dev.device;
+        let bci = vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(super::TITLE_BUFFER_USAGE);
+        // SAFETY: valid create info.
+        let buffer = match unsafe { d.create_buffer(&bci, None) } {
+            Ok(b) => b,
+            Err(e) => {
+                host.destroy(dev);
+                return Err(Error::Other(format!("ring vram: buffer: {e}")));
+            }
+        };
+        // SAFETY: our buffer.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let Some(ty) = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        else {
+            unsafe { d.destroy_buffer(buffer, None) };
+            host.destroy(dev);
+            return Err(Error::Other(
+                "ring vram: no DEVICE_LOCAL memory type".into(),
+            ));
+        };
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::default()
+            .priority(crate::vram::priority(crate::vram::Site::Bar).unwrap_or(0.5));
+        let mut ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty)
+            .push_next(&mut flags);
+        if crate::vram::priority(crate::vram::Site::Bar).is_some() {
+            ai = ai.push_next(&mut prio);
+        }
+        // SAFETY: valid allocate info.
+        let memory = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { d.destroy_buffer(buffer, None) };
+                host.destroy(dev);
+                return Err(Error::Other(format!("ring vram: allocate: {e}")));
+            }
+        };
+        // SAFETY: fresh buffer and memory.
+        if let Err(e) = unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            host.destroy(dev);
+            return Err(Error::Other(format!("ring vram: bind: {e}")));
+        }
+        // Zero-fill on the card in the very next submission's prelude (which runs
+        // BEFORE `on_release`'s dirty-page DMA copy).
+        prelude.add_buffer_zero(buffer, 0, len);
+        // SAFETY: bound buffer with SHADER_DEVICE_ADDRESS usage.
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        crate::vram::made(crate::vram::Site::Bar, req.size);
+        Ok(RingVram {
+            host,
+            memory,
+            buffer,
+            address,
+            len,
+        })
+    }
+
+    pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
+        let device = dev.device.clone();
+        let (buffer, memory, len) = (self.buffer, self.memory, self.len);
+        self.host.retire(dev, retire, last);
+        retire.after(
+            last,
+            Box::new(move || {
+                // SAFETY: `last` has passed on every queue.
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                crate::vram::freed(crate::vram::Site::Bar, len);
+            }),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ash::vk;

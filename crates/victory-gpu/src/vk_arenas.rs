@@ -141,6 +141,16 @@ pub(crate) trait Card: Send + Sync + 'static {
     /// `BarArena::place` at `at` for `len` bytes (at least `MIN_PLACED`) for
     /// `arena`. Does not register it.
     fn place_bar(&self, arena: ArenaId, at: u64, len: u64) -> Result<Made, String>;
+    /// `RingVram::new` (`VICTORY_VK_RING_VRAM=1`): contiguous `DEVICE_LOCAL`
+    /// shadow buffer + `HostImport` DMA source. Returns `(made_vram, host_buf, vram_buf)`.
+    fn import_ring_vram(
+        &self,
+        _arena: ArenaId,
+        _at: u64,
+        _len: u64,
+    ) -> Result<(Made, ash::vk::Buffer, ash::vk::Buffer), String> {
+        Err("ring_vram unsupported".into())
+    }
     /// `Backend::add_arena` (replaces an earlier object of the same id).
     fn add_arena(&self, arena: ArenaId, vk: ArenaVk);
     /// `Backend::remove_arena`; `Err` if the arena has no object.
@@ -175,6 +185,7 @@ pub(crate) struct BackendCard {
 enum Object {
     Import(victory_vk::mem::host_import::HostImport),
     Bar(victory_vk::mem::bar::BarArena),
+    RingVram(victory_vk::mem::host_import::RingVram),
 }
 
 impl BackendCard {
@@ -238,6 +249,29 @@ impl Card for BackendCard {
         };
         Ok(self.keep(vk, Object::Bar(bar)))
     }
+    fn import_ring_vram(
+        &self,
+        arena: ArenaId,
+        at: u64,
+        len: u64,
+    ) -> Result<(Made, ash::vk::Buffer, ash::vk::Buffer), String> {
+        let rv = victory_vk::mem::host_import::RingVram::new(
+            &self.backend.dev,
+            &self.backend.prelude,
+            arena,
+            at as usize as *mut u8,
+            len,
+        )
+        .map_err(|e| e.to_string())?;
+        let host_buf = rv.host.buffer;
+        let vram_buf = rv.buffer;
+        let vk = ArenaVk {
+            buffer: rv.buffer,
+            address: rv.address,
+            size: len,
+        };
+        Ok((self.keep(vk, Object::RingVram(rv)), host_buf, vram_buf))
+    }
     fn add_arena(&self, arena: ArenaId, vk: ArenaVk) {
         self.backend.add_arena(arena, vk);
     }
@@ -257,6 +291,7 @@ impl Card for BackendCard {
         match obj {
             Some(Object::Import(i)) => i.retire(&self.backend.dev, retire, last),
             Some(Object::Bar(b)) => b.retire(&self.backend.dev, retire, last),
+            Some(Object::RingVram(rv)) => rv.retire(&self.backend.dev, retire, last),
             None => {}
         }
     }
@@ -736,6 +771,94 @@ impl Arenas {
             return;
         }
         let end = at + len;
+        let ring_vram_on = std::env::var("VICTORY_VK_RING_VRAM").is_ok_and(|v| v == "1");
+        if ring_vram_on {
+            let card = self.lock().card.clone();
+            if let Some(card) = card {
+                let id = self.lock().ids.next();
+                match card.import_ring_vram(id, at, len) {
+                    Ok((made, host_buf, vram_buf)) => {
+                        let mut st = self.lock();
+                        let mut leftovers: Vec<(u64, u64, u32, u32)> = Vec::new();
+                        for (&s, rec) in st.reservations.range(..end) {
+                            let rec_end = rec.end();
+                            if rec_end <= at {
+                                continue;
+                            }
+                            if is_placeholder(rec.r.kind) {
+                                if s < at {
+                                    leftovers.push((s, at - s, rec.r.protect, rec.r.kind));
+                                }
+                                if rec_end > end {
+                                    leftovers.push((end, rec_end - end, rec.r.protect, rec.r.kind));
+                                }
+                            }
+                        }
+                        st.remove_overlapping(at, end);
+                        for (l_at, l_len, l_prot, l_kind) in leftovers {
+                            st.reservations.insert(
+                                l_at,
+                                Rec {
+                                    r: Reservation {
+                                        at: l_at,
+                                        len: l_len,
+                                        protect: l_prot,
+                                        kind: l_kind,
+                                        committed: Vec::new(),
+                                    },
+                                    bind: Bind::None,
+                                },
+                            );
+                            st.home(l_at);
+                        }
+                        card.add_arena(id, made.vk);
+                        let home = Home {
+                            class: Class::InPlace,
+                            kind: Kind::PcCached,
+                            arena: id,
+                            offset: 0,
+                        };
+                        card.engine().edit_ranges(|t| {
+                            t.insert(Range::new(at, len), home)
+                                .expect("non-overlapping ring vram range");
+                        });
+                        st.reservations.insert(
+                            at,
+                            Rec {
+                                r: Reservation {
+                                    at,
+                                    len,
+                                    protect: 0x04, // PAGE_READWRITE
+                                    kind: MEM_COMMIT,
+                                    committed: vec![Range::new(at, len)],
+                                },
+                                bind: Bind::ClassC {
+                                    arena: id,
+                                    handle: made.handle,
+                                    home_len: len,
+                                    confirmed: true,
+                                },
+                            },
+                        );
+                        let _ = RING_VRAM_DMA.set((host_buf, vram_buf, len));
+                        tracing::info!(
+                            at = format_args!("{at:#x}"),
+                            mb = len >> 20,
+                            "vk arenas: 0x8404 ring homed as contiguous DEVICE_LOCAL VRAM shadow (VICTORY_VK_RING_VRAM=1)"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            at = format_args!("{at:#x}"),
+                            mb = len >> 20,
+                            error = %e,
+                            "vk arenas: VICTORY_VK_RING_VRAM=1 failed, falling back to Class A HostImport"
+                        );
+                    }
+                }
+            }
+        }
         let mut st = self.lock();
         // Capture any prefix/suffix of overlapping placeholder reservations
         // before removing them.
@@ -1372,6 +1495,94 @@ impl Arenas {
 }
 
 /// The process-global instance, made on first use.
+/// Active `VICTORY_VK_RING_VRAM=1` DMA pair: `(host_import_buf, vram_shadow_buf, len)`.
+static RING_VRAM_DMA: OnceLock<(ash::vk::Buffer, ash::vk::Buffer, u64)> = OnceLock::new();
+
+/// Records dirty-page `vkCmdCopyBuffer` syncs from the `MEM_WRITE_WATCH` host
+/// ring into the contiguous `DEVICE_LOCAL` VRAM ring shadow (`VICTORY_VK_RING_VRAM=1`).
+/// Called from `Textures::on_release` inside the submission's prelude command buffer.
+pub(crate) fn sync_ring_vram(
+    d: &ash::Device,
+    cb: ash::vk::CommandBuffer,
+    p: &mut victory_vk::mem::release::Prepared,
+) {
+    let Some(&(host_buf, vram_buf, len)) = RING_VRAM_DMA.get() else {
+        return;
+    };
+    #[cfg(windows)]
+    let spans = crate::vram_home::take_vk_ring_vram_dirty_spans();
+    #[cfg(not(windows))]
+    let spans: Vec<(u64, u64)> = Vec::new();
+    if spans.is_empty() {
+        return;
+    }
+    let mut total_bytes = 0u64;
+    let mut regions = Vec::with_capacity(spans.len());
+    for (off, sz) in spans {
+        if off >= len {
+            continue;
+        }
+        let sz = sz.min(len - off);
+        if sz == 0 {
+            continue;
+        }
+        total_bytes += sz;
+        regions.push(ash::vk::BufferCopy {
+            src_offset: off,
+            dst_offset: off,
+            size: sz,
+        });
+    }
+    if regions.is_empty() {
+        return;
+    }
+    use ash::vk;
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    // SAFETY: `cb` is recording; both buffers live for the process lifetime.
+    unsafe {
+        d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        d.cmd_copy_buffer(cb, host_buf, vram_buf, &regions);
+        d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+    }
+    p.wrote = true;
+
+    static SUBS: AtomicU64 = AtomicU64::new(0);
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    SUBS.fetch_add(1, Relaxed);
+    COPIES.fetch_add(regions.len() as u64, Relaxed);
+    BYTES.fetch_add(total_bytes, Relaxed);
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let prev = LAST_MS.load(Relaxed);
+    if now_ms.saturating_sub(prev) >= 10_000
+        && LAST_MS
+            .compare_exchange(prev, now_ms, Relaxed, Relaxed)
+            .is_ok()
+    {
+        let subs = SUBS.swap(0, Relaxed);
+        let copies = COPIES.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed);
+        tracing::info!(
+            subs,
+            copies,
+            mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+            avg_kb = if subs > 0 { (bytes / subs) >> 10 } else { 0 },
+            "vk ring_vram DMA sync (10 s)"
+        );
+    }
+}
+
 pub(crate) fn global() -> &'static Arc<Arenas> {
     static GLOBAL: OnceLock<Arc<Arenas>> = OnceLock::new();
     GLOBAL.get_or_init(|| Arc::new(Arenas::new()))

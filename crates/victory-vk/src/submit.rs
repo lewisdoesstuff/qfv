@@ -1051,7 +1051,7 @@ impl Shared {
             if let Some(h) = self.on_release.get() {
                 let before = p.uploads.len();
                 h(d, pre, &mut p);
-                prep_wrote |= p.uploads.len() != before || !p.dirty_textures.is_empty();
+                prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             binds_at = p.binds_at;

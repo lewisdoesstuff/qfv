@@ -639,44 +639,8 @@ fn take_ring_write_watch_pages() -> Vec<SyncPage> {
 }
 
 #[cfg(all(windows, feature = "vk"))]
-fn query_ring_write_watch(o_from: usize, o_to: usize, mut on_range: impl FnMut(usize, usize)) {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    const OS_PAGE: usize = 4096;
-    let max_pages = (o_to - o_from).div_ceil(OS_PAGE).max(1);
-    thread_local! {
-        static WW_BUF: std::cell::RefCell<Vec<*mut core::ffi::c_void>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    WW_BUF.with(|cell| {
-        let mut addrs = cell.borrow_mut();
-        if addrs.len() < max_pages {
-            addrs.resize(max_pages, core::ptr::null_mut());
-        }
-        let mut count = max_pages;
-        let mut gran = 0u32;
-        // SAFETY: `[o_from, o_to)` lies inside the `MEM_WRITE_WATCH` allocation.
-        let rc = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                o_from as *const core::ffi::c_void,
-                o_to - o_from,
-                addrs.as_mut_ptr(),
-                &mut count,
-                &mut gran,
-            )
-        };
-        if rc == 0 {
-            let step_p = (gran as usize).max(OS_PAGE);
-            for &p in &addrs[..count] {
-                let pa = p as usize;
-                let pf = pa.max(o_from);
-                let pt = pa.saturating_add(step_p).min(o_to);
-                if pf < pt {
-                    on_range(pf, pt);
-                }
-            }
-        }
-    });
+fn query_ring_write_watch(o_from: usize, o_to: usize, on_range: impl FnMut(usize, usize)) {
+    crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, on_range);
 }
 
 #[cfg(all(windows, feature = "vk"))]

@@ -123,6 +123,9 @@ pub struct Prepared {
     /// records into this release (`tex::record_upload`); `after` commits
     /// them at the release epoch with the rest.
     pub uploads: Vec<crate::mem::staging::Ticket>,
+    /// Set by `ReleaseHook` when it records non-upload GPU writes (e.g.
+    /// `VICTORY_VK_RING_VRAM=1` dirty-page DMA copies) into the prelude CB.
+    pub wrote: bool,
     /// A handle copy of the device, for the retire closures `after` makes.
     device: ash::Device,
     /// The sparse pool's buffer (the copies' destination).
@@ -1170,6 +1173,7 @@ impl MemRelease {
             dirty_textures: plan.dirty_textures,
             counters,
             uploads: Vec::new(),
+            wrote: false,
             device: dev.device.clone(),
             pool: pool_buffer,
             copies: sink.copies,
@@ -1194,7 +1198,7 @@ impl MemRelease {
     /// zero fills) or the hook added uploads: then lists on the other
     /// queues read what this release wrote (Neon 12-03, bug B).
     pub fn writes_anything(&self, p: &Prepared) -> bool {
-        !p.copies.is_empty() || !p.zeros.is_empty() || !p.uploads.is_empty()
+        !p.copies.is_empty() || !p.zeros.is_empty() || !p.uploads.is_empty() || p.wrote
     }
 
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {

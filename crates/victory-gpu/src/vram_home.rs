@@ -679,6 +679,7 @@ pub fn ring_place(at: usize, size: usize) -> bool {
         VK_RING[1].store(size, Relaxed);
         RLO.fetch_min(at, Relaxed);
         RHI.fetch_max(at + size, Relaxed);
+        init_vk_ring_dirty_hub(at, size);
         crate::vk_arenas::global().on_ring_placed(at, size);
         return true;
     }
@@ -769,6 +770,198 @@ pub(crate) fn vk_ring_bounds() -> Option<(usize, usize)> {
     }
     let at = VK_RING[0].load(Relaxed);
     Some((at, at.saturating_add(len)))
+}
+
+/// Shared `GetWriteWatch` dirty-page hub for the Vulkan `MEM_WRITE_WATCH` ring.
+/// Both `descriptor.rs` (descriptor-heap overlap sync) and `vk_arenas::sync_ring_vram`
+/// (contiguous VRAM shadow DMA sync) drain OS dirty bits through this hub so neither
+/// consumer ever steals `WRITE_WATCH_FLAG_RESET` dirty bits from the other.
+#[cfg(all(windows, feature = "vk"))]
+struct RingDirtyHub {
+    base: usize,
+    len: usize,
+    pages: usize,
+    desc_dirty: Vec<u64>,
+    vram_dirty: Vec<u64>,
+    ww_buf: Vec<usize>,
+}
+
+#[cfg(all(windows, feature = "vk"))]
+static VK_RING_DIRTY_HUB: std::sync::Mutex<Option<RingDirtyHub>> = std::sync::Mutex::new(None);
+
+#[cfg(all(windows, feature = "vk"))]
+const RING_OS_PAGE: usize = 4096;
+
+#[cfg(all(windows, feature = "vk"))]
+fn init_vk_ring_dirty_hub(at: usize, size: usize) {
+    let pages = size.div_ceil(RING_OS_PAGE);
+    let words = pages.div_ceil(64);
+    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(RingDirtyHub {
+        base: at,
+        len: size,
+        pages,
+        desc_dirty: vec![0u64; words],
+        vram_dirty: vec![0u64; words],
+        ww_buf: vec![0usize; pages.max(1)],
+    });
+}
+
+#[cfg(all(windows, feature = "vk"))]
+impl RingDirtyHub {
+    fn drain_os(&mut self) {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+        let mut count = self.ww_buf.len();
+        let mut gran = 0u32;
+        // SAFETY: `[self.base, self.base + self.len)` is our `MEM_WRITE_WATCH` ring;
+        // `ww_buf` has `pages` slots of `usize` (same layout as `*mut c_void`).
+        let rc = unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                self.base as *const core::ffi::c_void,
+                self.len,
+                self.ww_buf.as_mut_ptr() as *mut *mut core::ffi::c_void,
+                &mut count,
+                &mut gran,
+            )
+        };
+        if rc != 0 || count == 0 {
+            return;
+        }
+        let step_pages = (gran as usize).max(RING_OS_PAGE) / RING_OS_PAGE;
+        for &pa in &self.ww_buf[..count] {
+            if pa < self.base {
+                continue;
+            }
+            let p0 = (pa - self.base) / RING_OS_PAGE;
+            let p1 = (p0 + step_pages).min(self.pages);
+            for p in p0..p1 {
+                let w = p >> 6;
+                let bit = 1u64 << (p & 63);
+                self.desc_dirty[w] |= bit;
+                self.vram_dirty[w] |= bit;
+            }
+        }
+    }
+}
+
+/// Drains OS write-watch bits and reports dirty ranges overlapping `[o_from, o_to)`
+/// to `descriptor.rs`, clearing only `desc_dirty` for those pages (leaving `vram_dirty` intact).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn query_vk_ring_desc_dirty(
+    o_from: usize,
+    o_to: usize,
+    mut on_range: impl FnMut(usize, usize),
+) {
+    if o_from >= o_to {
+        return;
+    }
+    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hub) = g.as_mut() else {
+        return;
+    };
+    hub.drain_os();
+    let f = o_from.max(hub.base);
+    let t = o_to.min(hub.base.saturating_add(hub.len));
+    if f >= t {
+        return;
+    }
+    let p_start = (f - hub.base) / RING_OS_PAGE;
+    let p_end = (t - hub.base).div_ceil(RING_OS_PAGE).min(hub.pages);
+    let w_start = p_start >> 6;
+    let w_end = p_end.div_ceil(64);
+    for w in w_start..w_end {
+        let mut mask = !0u64;
+        if w == w_start {
+            mask &= !0u64 << (p_start & 63);
+        }
+        if w + 1 == w_end && (p_end & 63) != 0 {
+            mask &= (1u64 << (p_end & 63)) - 1;
+        }
+        let mut bits = hub.desc_dirty[w] & mask;
+        if bits == 0 {
+            continue;
+        }
+        hub.desc_dirty[w] &= !bits;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let p = (w << 6) + b;
+            let pa = hub.base + p * RING_OS_PAGE;
+            let pf = pa.max(f);
+            let pt = (pa + RING_OS_PAGE).min(t);
+            if pf < pt {
+                on_range(pf, pt);
+            }
+        }
+    }
+}
+
+/// Drains OS write-watch bits and returns coalesced `(offset_from_ring_base, byte_len)`
+/// dirty spans for the contiguous VRAM ring shadow, clearing `vram_dirty` (leaving `desc_dirty` intact).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
+    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hub) = g.as_mut() else {
+        return Vec::new();
+    };
+    hub.drain_os();
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+    for (w, slot) in hub.vram_dirty.iter_mut().enumerate() {
+        let mut bits = *slot;
+        if bits == 0 {
+            if let Some(s) = run_start.take() {
+                spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+            }
+            continue;
+        }
+        *slot = 0;
+        // Fast path: all 64 pages in this word are dirty.
+        if bits == !0u64 {
+            let p0 = w << 6;
+            let p1 = (p0 + 64).min(hub.pages);
+            match run_start {
+                Some(_) if run_end == p0 => run_end = p1,
+                Some(s) => {
+                    spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+                    run_start = Some(p0);
+                    run_end = p1;
+                }
+                None => {
+                    run_start = Some(p0);
+                    run_end = p1;
+                }
+            }
+            continue;
+        }
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let p = (w << 6) + b;
+            if p >= hub.pages {
+                break;
+            }
+            match run_start {
+                Some(_) if run_end == p => run_end = p + 1,
+                Some(s) => {
+                    spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+                    run_start = Some(p);
+                    run_end = p + 1;
+                }
+                None => {
+                    run_start = Some(p);
+                    run_end = p + 1;
+                }
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+    }
+    spans
 }
 
 /// Tests of the runtime's side (`victory-hle`'s xmem): plain memory

@@ -2874,6 +2874,7 @@ impl Textures {
             device: Some(d),
             cb,
         };
+        crate::vk_arenas::sync_ring_vram(d, cb, p);
         self.on_release_with(&rec, &p.dirty_textures, &mut p.uploads);
     }
 
