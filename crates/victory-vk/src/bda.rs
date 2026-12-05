@@ -29,9 +29,17 @@
 //! `VICTORY_VK_BDA_HOST=1` forces system memory). The CPU keeps shadows of the
 //! records and the page table, so nothing is ever *read* back through the BAR.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+thread_local! {
+    static RECORDS_LOCAL: Cell<u32> = const { Cell::new(0) };
+}
 
 use ash::vk;
 use victory_mem::ArenaId;
@@ -110,7 +118,7 @@ pub struct BdaState {
     /// Bit `p` = page `p` is published (class A or C, entry valid).
     published: Box<[AtomicU64]>,
     /// One more than the highest slot stored (so a reset zeroes only that).
-    high_water: AtomicU32,
+    high_water: CacheAligned<AtomicU32>,
     /// Serializes publishing and clearing (a page's entry and its bit).
     lock: Mutex<()>,
     /// Pages cleared by `arena_removed`, by arena, until it is added again.
@@ -120,7 +128,7 @@ pub struct BdaState {
     conflicts_n: AtomicU64,
     cleared_n: AtomicU64,
     repaired_n: AtomicU64,
-    records_n: AtomicU64,
+    records_n: CacheAligned<AtomicU64>,
 }
 
 // SAFETY: the mapped buffers are written through the atomics' discipline
@@ -192,7 +200,7 @@ impl BdaState {
             page_shadow: zeroed_atomics(PAGE_ENTRIES),
             shadow: zeroed_atomics(RECORD_SLOTS * 2),
             published: zeroed_atomics(PAGE_ENTRIES / 64),
-            high_water: AtomicU32::new(0),
+            high_water: CacheAligned(AtomicU32::new(0)),
             lock: Mutex::new(()),
             repair: Mutex::new(HashMap::new()),
             published_n: AtomicU64::new(0),
@@ -200,7 +208,7 @@ impl BdaState {
             conflicts_n: AtomicU64::new(0),
             cleared_n: AtomicU64::new(0),
             repaired_n: AtomicU64::new(0),
-            records_n: AtomicU64::new(0),
+            records_n: CacheAligned(AtomicU64::new(0)),
         })
     }
 
@@ -211,7 +219,7 @@ impl BdaState {
             conflicts: self.conflicts_n.load(Relaxed),
             cleared: self.cleared_n.load(Relaxed),
             repaired: self.repaired_n.load(Relaxed),
-            records: self.records_n.load(Relaxed),
+            records: self.records_n.0.load(Relaxed),
         }
     }
 
@@ -243,10 +251,18 @@ impl BdaState {
         self.shadow[base + 1].store(q[1], Relaxed);
         // SAFETY: slot `i`'s 16 bytes of the mirror's mapping.
         unsafe { std::ptr::copy_nonoverlapping(q.as_ptr(), self.mirror_qword(base), 2) };
-        self.records_n.fetch_add(1, Relaxed);
+        RECORDS_LOCAL.with(|c| {
+            let n = c.get() + 1;
+            if n >= 256 {
+                c.set(0);
+                self.records_n.0.fetch_add(u64::from(n), Relaxed);
+            } else {
+                c.set(n);
+            }
+        });
         let next = slot + 1;
-        if next > self.high_water.load(Relaxed) {
-            self.high_water.fetch_max(next, Relaxed);
+        if next > self.high_water.0.load(Relaxed) {
+            self.high_water.0.fetch_max(next, Relaxed);
         }
     }
 
@@ -267,21 +283,26 @@ impl BdaState {
         let n = count * 2;
         let one = |k: usize| {
             let v = self.shadow[s + k].load(Relaxed);
-            self.shadow[d + k].store(v, Relaxed);
-            // SAFETY: inside the mirror (`count` was cut to it).
-            unsafe { self.mirror_qword(d + k).write(v) };
+            if self.shadow[d + k].load(Relaxed) != v {
+                self.shadow[d + k].store(v, Relaxed);
+                // SAFETY: inside the mirror (`count` was cut to it).
+                unsafe { self.mirror_qword(d + k).write(v) };
+            }
         };
         if dst < src {
             (0..n).for_each(one);
         } else {
             (0..n).rev().for_each(one);
         }
-        self.high_water.fetch_max(dst + count as u32, Relaxed);
+        let next = dst + count as u32;
+        if next > self.high_water.0.load(Relaxed) {
+            self.high_water.0.fetch_max(next, Relaxed);
+        }
     }
 
     /// Every record zero again (the title's heap went, or a new one was made).
     pub fn reset_records(&self) {
-        let hw = self.high_water.swap(0, Relaxed) as usize;
+        let hw = self.high_water.0.swap(0, Relaxed) as usize;
         if hw == 0 {
             return;
         }

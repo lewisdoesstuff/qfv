@@ -254,7 +254,7 @@ pub(crate) fn unwritten_why(index: u32, record: &[u8]) -> &'static str {
 
 /// Runs `say` the first time `flag` is seen unset.
 fn once(flag: &AtomicBool, say: impl FnOnce()) {
-    if !flag.swap(true, Relaxed) {
+    if !flag.load(Relaxed) && !flag.swap(true, Relaxed) {
         say();
     }
 }
