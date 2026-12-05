@@ -383,7 +383,7 @@ fn ssbo_block(ctx: &mut EmitCtx<'_>, wide: bool) -> u32 {
 }
 
 /// Bounded root-view SSBO at set 2 `binding` (`wide`: its `u64[]` view, for 64-bit atomics).
-fn ensure_bounded_var(ctx: &mut EmitCtx<'_>, binding: u32, wide: bool) -> u32 {
+fn ensure_bounded_var(ctx: &mut EmitCtx<'_>, binding: u32, wide: bool, read_only: bool) -> u32 {
     let key = binding + if wide { WIDE_VIEW } else { 0 };
     if let Some(&v) = ctx.bounded_vars.get(&key) {
         return v;
@@ -395,6 +395,9 @@ fn ensure_bounded_var(ctx: &mut EmitCtx<'_>, binding: u32, wide: bool) -> u32 {
         .decorate(var, spv::DEC_DESCRIPTOR_SET, &[ROOT_VIEW_SET]);
     ctx.w.decorate(var, spv::DEC_BINDING, &[binding]);
     ctx.w.decorate(var, DEC_ALIASED, &[]);
+    if read_only {
+        ctx.w.decorate(var, spv::DEC_NON_WRITABLE, &[]);
+    }
     ctx.bounded_vars.insert(key, var);
     var
 }
@@ -677,13 +680,12 @@ fn cbuffer_load_legacy(
                 }
             };
             let addr = bda_addr(ctx, base, row16);
+            let v = bda_records::load_uvec4_at(ctx, addr, 4);
+            let u32_ty = ctx.w.ty_u32();
             for (k, w) in words.iter_mut().enumerate() {
-                let a = bda_addr_const(ctx, addr, 4 * k as u32);
-                let ptr = bda_ptr(ctx, a, false);
-                let u32_ty = ctx.w.ty_u32();
                 *w = ctx
                     .w
-                    .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4]);
+                    .emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[v, k as u32]);
             }
         }
         // Stage 4A Phase 2: the CBV's record is decoded on the card and the
@@ -851,6 +853,7 @@ fn begin_access(
     let shift = if wide { 3 } else { 2 };
     match *handle {
         HandleKind::RootView {
+            kind,
             bounded: true,
             push_slot,
             ..
@@ -861,7 +864,7 @@ fn begin_access(
                     "`{fname}`: bounded root view binding {binding} is past the set"
                 ));
             }
-            let var = ensure_bounded_var(ctx, binding, wide);
+            let var = ensure_bounded_var(ctx, binding, wide, kind == SpirvRootViewKind::Srv);
             let c = ctx.w.const_u32(shift);
             let widx0 = ctx
                 .w
@@ -1073,12 +1076,32 @@ fn buffer_load(
         // Stage 4A Phase 2: the dwords through the slot's record, each exact
         // (0 where out of range or unmapped), one record decode for all.
         if mask != 0 {
-            let comps = 32 - mask.leading_zeros();
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            let words = bda_records::emit_bda_heap_load_words(ctx, &hdr, slot, byte, comps * wpe);
-            for c in 0..comps {
+            let first_comp = mask.trailing_zeros();
+            let last_comp = 31 - mask.leading_zeros();
+            let span_comps = last_comp - first_comp + 1;
+            let start_byte = iadd_const(ctx, byte, first_comp * wpe * 4);
+            let mut word_mask = 0u32;
+            for c in first_comp..=last_comp {
                 if mask >> c & 1 != 0 {
-                    let w = &words[(c * wpe) as usize..((c + 1) * wpe) as usize];
+                    let rel = (c - first_comp) * wpe;
+                    for k in 0..wpe {
+                        word_mask |= 1u32 << (rel + k);
+                    }
+                }
+            }
+            let hdr = bda_records::emit_load_bda_header(ctx)?;
+            let words = bda_records::emit_bda_heap_load_words_masked(
+                ctx,
+                &hdr,
+                slot,
+                start_byte,
+                span_comps * wpe,
+                word_mask,
+            );
+            for c in first_comp..=last_comp {
+                if mask >> c & 1 != 0 {
+                    let rel = ((c - first_comp) * wpe) as usize;
+                    let w = &words[rel..rel + wpe as usize];
                     parts[c as usize] = pack_elem(ctx, elem, w);
                 }
             }
@@ -1157,8 +1180,15 @@ fn buffer_store(
             }
         }
         if !dwords.is_empty() {
+            let first = dwords.iter().map(|&(i, _)| i).min().unwrap_or(0);
+            let start_byte = iadd_const(ctx, byte, first * 4);
+            if first > 0 {
+                for (i, _) in &mut dwords {
+                    *i -= first;
+                }
+            }
             let hdr = bda_records::emit_load_bda_header(ctx)?;
-            bda_records::emit_bda_heap_store_words(ctx, &hdr, slot, byte, &dwords);
+            bda_records::emit_bda_heap_store_words(ctx, &hdr, slot, start_byte, &dwords);
         }
         return Ok(());
     }
@@ -1324,12 +1354,13 @@ fn buffer_get_dimensions(
     let zero = ctx.w.const_u32(0);
     let len = match handle {
         HandleKind::RootView {
+            kind,
             bounded: true,
             push_slot,
             ..
         } => {
             let binding = ctx.layout.push_base / 8 + push_slot;
-            let var = ensure_bounded_var(ctx, binding, false);
+            let var = ensure_bounded_var(ctx, binding, false, kind == SpirvRootViewKind::Srv);
             let dwords = ctx.w.emit_res(OP_ARRAY_LENGTH, u32_ty, &[var, 0]);
             let c4 = ctx.w.const_u32(4);
             ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[dwords, c4])

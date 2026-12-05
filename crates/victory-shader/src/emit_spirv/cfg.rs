@@ -114,6 +114,11 @@ pub(crate) struct StructuredCfg {
     /// Block / instruction counts before the structurizer ran.
     pub(crate) orig_blocks: usize,
     pub(crate) orig_insts: usize,
+    /// Dominator-tree Euler-tour timestamps (`dom_reached[a] && dom_reached[b]
+    /// && dom_tin[a] <= dom_tin[b] && dom_tin[b] <= dom_tout[a]`).
+    pub(crate) dom_reached: Vec<bool>,
+    pub(crate) dom_tin: Vec<usize>,
+    pub(crate) dom_tout: Vec<usize>,
 }
 
 impl StructuredCfg {
@@ -803,6 +808,9 @@ impl Work {
             clones: self.clones,
             orig_blocks: self.orig_blocks,
             orig_insts: self.orig_insts,
+            dom_reached: an.reached,
+            dom_tin: an.tin,
+            dom_tout: an.tout,
         }
     }
 
@@ -1314,7 +1322,11 @@ impl Work {
                     return Err(format!("unstructured selection exit {u} -> {z} from header {s}"));
                 }
                 let ps: Vec<usize> = an.preds[j].iter().copied().filter(|&p| !an.dom(j, p)).collect();
-                self.interpose(&ps, j)
+                if j != s && !self.is_taken(j) && ps.iter().all(|&p| r[p]) {
+                    j
+                } else {
+                    self.interpose(&ps, j)
+                }
             }
             None => {
                 let mut zs: Vec<usize> = Vec::new();

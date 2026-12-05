@@ -106,6 +106,12 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) block_labels: Vec<u32>,
     /// Current active SPIR-V block label (updated by synthetic blocks like `discard`).
     pub(crate) cur_label: u32,
+    /// Current `bitcode::Block` index being emitted (for dominator-scoped CSE).
+    pub(crate) cur_blk: usize,
+    /// Dominator-tree Euler-tour timestamps from `StructuredCfg`.
+    pub(crate) dom_reached: Vec<bool>,
+    pub(crate) dom_tin: Vec<usize>,
+    pub(crate) dom_tout: Vec<usize>,
     /// Maps `bitcode::V` -> SPIR-V result ID.
     pub(crate) vals: HashMap<V, u32>,
     /// Maps `dx.types.Handle` SSA value -> `HandleKind`.
@@ -116,6 +122,10 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) ty_cache: HashMap<Ty, u32>,
     /// Push constant block variable (`struct { [u32; 64] }`, 256 bytes).
     pub(crate) push_var: Option<u32>,
+    /// Cached `load_push_u32(word_idx)` IDs hoisted into `fn_prologue`.
+    pub(crate) push_u32_cache: HashMap<u32, u32>,
+    /// Cached `load_push_u64(byte_offset)` IDs hoisted into `fn_prologue`.
+    pub(crate) push_u64_cache: HashMap<u32, u32>,
     /// Bounded root-view SSBO variables keyed by binding index (0..32) in set 2.
     pub(crate) bounded_vars: HashMap<u32, u32>,
     /// Mutable heap SSBO runtime array (set 0 binding 0).
@@ -145,9 +155,15 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) bda_u32_ptr_ty: Option<u32>,
     /// PhysicalStorageBuffer pointer to `Block { u64 }`.
     pub(crate) bda_u64_ptr_ty: Option<u32>,
-    /// Stage 4A Phase 2: the BDA record header's `u64` ids, loaded in the
-    /// block labelled `.0` (`bda_records::emit_load_bda_header`).
-    pub(crate) bda_hdr: Option<(u32, bda_records::BdaHeader)>,
+    /// PhysicalStorageBuffer pointer to `Block { uvec4 }`.
+    pub(crate) bda_uvec4_ptr_ty: Option<u32>,
+    /// Stage 4A Phase 2: the BDA record header's `u64` ids, hoisted once into
+    /// `fn_prologue` (`bda_records::emit_load_bda_header`).
+    pub(crate) bda_hdr: Option<bda_records::BdaHeader>,
+    /// Dominator-scoped CSE for decoded BDA heap records keyed by `slot_u32` ID.
+    pub(crate) bda_decoded: HashMap<u32, Vec<(usize, bda_records::DecodedIds)>>,
+    /// Dominator-scoped CSE for BDA page-table lookups keyed by `page_u64` ID.
+    pub(crate) bda_pages: HashMap<u32, Vec<(usize, (u32, u32))>>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -302,31 +318,68 @@ impl<'a> EmitCtx<'a> {
         var
     }
 
+    /// True iff bitcode block `a` dominates bitcode block `b`.
+    #[inline]
+    pub(crate) fn dominates(&self, a: usize, b: usize) -> bool {
+        a == b
+            || (a < self.dom_reached.len()
+                && b < self.dom_reached.len()
+                && self.dom_reached[a]
+                && self.dom_reached[b]
+                && self.dom_tin[a] <= self.dom_tin[b]
+                && self.dom_tin[b] <= self.dom_tout[a])
+    }
+
+    /// Runs `f` with SPIR-V emission redirected to `main`'s entry-block prologue
+    /// (re-entrant; dominates the whole shader).
+    pub(crate) fn in_prologue<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let entered = self.w.enter_prologue();
+        let r = f(self);
+        self.w.leave_prologue(entered);
+        r
+    }
+
     /// Loads a `u32` word at `word_idx` (0..63) from the PushConstant block.
+    /// Hoisted once into `main`'s entry-block prologue and cached shader-wide.
     pub(crate) fn load_push_u32(&mut self, word_idx: u32) -> u32 {
-        let var = self.ensure_push_var();
-        let u32_ty = self.w.ty_u32();
-        let ptr_ty = self.w.ty_ptr(spv::SC_PUSH_CONSTANT, u32_ty);
-        let zero = self.w.const_u32(0);
-        let idx = self.w.const_u32(word_idx);
-        let ptr = self
-            .w
-            .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, zero, idx]);
-        self.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr])
+        if let Some(&id) = self.push_u32_cache.get(&word_idx) {
+            return id;
+        }
+        let id = self.in_prologue(|ctx| {
+            let var = ctx.ensure_push_var();
+            let u32_ty = ctx.w.ty_u32();
+            let ptr_ty = ctx.w.ty_ptr(spv::SC_PUSH_CONSTANT, u32_ty);
+            let zero = ctx.w.const_u32(0);
+            let idx = ctx.w.const_u32(word_idx);
+            let ptr = ctx
+                .w
+                .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, zero, idx]);
+            ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr])
+        });
+        self.push_u32_cache.insert(word_idx, id);
+        id
     }
 
     /// Loads a `u64` device address at `byte_offset` (multiple of 8) from PushConstants.
+    /// Hoisted once into `main`'s entry-block prologue and cached shader-wide.
     pub(crate) fn load_push_u64(&mut self, byte_offset: u32) -> u32 {
-        let lo = self.load_push_u32(byte_offset / 4);
-        let hi = self.load_push_u32(byte_offset / 4 + 1);
-        let u64_ty = self.w.ty_u64();
-        let lo64 = self.w.emit_res(spv::OP_U_CONVERT, u64_ty, &[lo]);
-        let hi64 = self.w.emit_res(spv::OP_U_CONVERT, u64_ty, &[hi]);
-        let c32 = self.w.const_u64(32);
-        let hi_sh = self
-            .w
-            .emit_res(spv::OP_SHIFT_LEFT_LOGICAL, u64_ty, &[hi64, c32]);
-        self.w.emit_res(spv::OP_BITWISE_OR, u64_ty, &[lo64, hi_sh])
+        if let Some(&id) = self.push_u64_cache.get(&byte_offset) {
+            return id;
+        }
+        let id = self.in_prologue(|ctx| {
+            let lo = ctx.load_push_u32(byte_offset / 4);
+            let hi = ctx.load_push_u32(byte_offset / 4 + 1);
+            let u64_ty = ctx.w.ty_u64();
+            let lo64 = ctx.w.emit_res(spv::OP_U_CONVERT, u64_ty, &[lo]);
+            let hi64 = ctx.w.emit_res(spv::OP_U_CONVERT, u64_ty, &[hi]);
+            let c32 = ctx.w.const_u64(32);
+            let hi_sh = ctx
+                .w
+                .emit_res(spv::OP_SHIFT_LEFT_LOGICAL, u64_ty, &[hi64, c32]);
+            ctx.w.emit_res(spv::OP_BITWISE_OR, u64_ty, &[lo64, hi_sh])
+        });
+        self.push_u64_cache.insert(byte_offset, id);
+        id
     }
 
     /// Ensures `PhysicalStorageBuffer64` is enabled and returns `ptr PhysicalStorageBuffer Block{ u32 }`.
@@ -358,6 +411,22 @@ impl<'a> EmitCtx<'a> {
         self.bda_u64_ptr_ty = Some(ptr_ty);
         ptr_ty
     }
+
+    /// Ensures `PhysicalStorageBuffer64` is enabled and returns `ptr PhysicalStorageBuffer Block{ uvec4 }`.
+    pub(crate) fn ensure_bda_uvec4_ptr_ty(&mut self) -> u32 {
+        if let Some(ty) = self.bda_uvec4_ptr_ty {
+            return ty;
+        }
+        self.w.enable_physical_storage_buffer();
+        let u32_ty = self.w.ty_u32();
+        let v4_ty = self.w.ty_vec(u32_ty, 4);
+        let blk_ty = self.w.ty_struct(&[v4_ty]);
+        self.w.decorate(blk_ty, spv::DEC_BLOCK, &[]);
+        self.w.member_decorate(blk_ty, 0, spv::DEC_OFFSET, &[0]);
+        let ptr_ty = self.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, blk_ty);
+        self.bda_uvec4_ptr_ty = Some(ptr_ty);
+        ptr_ty
+    }
 }
 
 /// Emits SPIR-V 1.6 words directly from a cleaned-up `Shader`.
@@ -375,11 +444,17 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         w,
         block_labels,
         cur_label: 0,
+        cur_blk: sc.entry,
+        dom_reached: sc.dom_reached,
+        dom_tin: sc.dom_tin,
+        dom_tout: sc.dom_tout,
         vals: HashMap::new(),
         handles: HashMap::new(),
         globals: HashMap::new(),
         ty_cache: HashMap::new(),
         push_var: None,
+        push_u32_cache: HashMap::new(),
+        push_u64_cache: HashMap::new(),
         bounded_vars: HashMap::new(),
         heap_ssbo_var: None,
         heap_ubo_var: None,
@@ -394,7 +469,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         builtin_vars: HashMap::new(),
         bda_u32_ptr_ty: None,
         bda_u64_ptr_ty: None,
+        bda_uvec4_ptr_ty: None,
         bda_hdr: None,
+        bda_decoded: HashMap::new(),
+        bda_pages: HashMap::new(),
     };
 
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).
@@ -421,6 +499,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         let label_id = ctx.block_labels[b_idx];
         ctx.w.label(label_id);
         ctx.cur_label = label_id;
+        ctx.cur_blk = b_idx;
 
         for &phi_idx in &block.phis {
             emit_phi_patchable(

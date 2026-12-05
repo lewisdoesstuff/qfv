@@ -46,8 +46,8 @@ pub const PAGE_SHIFT: u32 = 16;
 pub const PAGE_ENTRIES: usize = 1 << 23;
 /// Slots of the record mirror (the GPU masks a slot into them).
 pub const RECORD_SLOTS: usize = 1 << 21;
-/// Bytes of a record.
-pub const RECORD_BYTES: usize = 32;
+/// Bytes of a host mirror record (`[addr_lo, addr_hi, size, stride]`).
+pub const RECORD_BYTES: usize = 16;
 /// Bytes of the header (four `u64`s).
 pub const HEADER_BYTES: u64 = 32;
 /// Bytes of each sink page.
@@ -99,13 +99,13 @@ pub struct BdaState {
     dev: Arc<Device>,
     /// `u64[2^23]` page table (host-visible).
     table: Buf,
-    /// `2^21` records of 32 bytes (host-visible).
+    /// `2^21` records of 16 bytes (host-visible).
     mirror: Buf,
     /// The header and both sinks.
     meta: Buf,
     /// CPU shadow of the page table (8 bytes per page).
     page_shadow: Box<[AtomicU64]>,
-    /// CPU shadow of the records (four `u64` per slot).
+    /// CPU shadow of the records (two `u64` per slot).
     shadow: Box<[AtomicU64]>,
     /// Bit `p` = page `p` is published (class A or C, entry valid).
     published: Box<[AtomicU64]>,
@@ -182,7 +182,7 @@ impl BdaState {
             header = format_args!("{:#x}", meta.address),
             mirror = format_args!("{:#x}", mirror.address),
             table = format_args!("{:#x}", table.address),
-            "vk: BDA records (VICTORY_VK_BDA_RECORDS): 64 MiB record mirror, 16 MiB page table"
+            "vk: BDA records (VICTORY_VK_BDA_RECORDS): 32 MiB record mirror, 64 MiB page table"
         );
         Ok(BdaState {
             dev: dev.clone(),
@@ -190,7 +190,7 @@ impl BdaState {
             mirror,
             meta,
             page_shadow: zeroed_atomics(PAGE_ENTRIES),
-            shadow: zeroed_atomics(RECORD_SLOTS * 4),
+            shadow: zeroed_atomics(RECORD_SLOTS * 2),
             published: zeroed_atomics(PAGE_ENTRIES / 64),
             high_water: AtomicU32::new(0),
             lock: Mutex::new(()),
@@ -218,28 +218,32 @@ impl BdaState {
     // ---- the records ------------------------------------------------------
 
     fn mirror_qword(&self, i: usize) -> *mut u64 {
-        // SAFETY: `i` is below `RECORD_SLOTS * 4` (callers check the slot);
-        // the mapping is `RECORD_SLOTS * 32` bytes and page aligned.
+        // SAFETY: `i` is below `RECORD_SLOTS * 2` (callers check the slot);
+        // the mapping is `RECORD_SLOTS * 16` bytes and page aligned.
         unsafe { self.mirror.mapped.cast::<u64>().add(i) }
     }
 
-    /// Slot `slot`'s record, if it changed: the shadow and the mirror (one
-    /// 32-byte store). A slot past the mirror is ignored.
-    pub fn store_record(&self, slot: u32, rec: &[u32; 8]) {
+    /// Slot `slot`'s 16-byte unified record (`[addr_lo, addr_hi, size, stride]`),
+    /// if it changed: the shadow and the mirror (one 16-byte store). A slot past
+    /// the mirror is ignored.
+    pub fn store_record(&self, slot: u32, rec: &[u32; 4]) {
         let i = slot as usize;
         if i >= RECORD_SLOTS {
             return;
         }
-        let q: [u64; 4] = std::array::from_fn(|k| u64::from(rec[2 * k]) | u64::from(rec[2 * k + 1]) << 32);
-        let base = i * 4;
-        if (0..4).all(|k| self.shadow[base + k].load(Relaxed) == q[k]) {
+        let q: [u64; 2] = [
+            u64::from(rec[0]) | u64::from(rec[1]) << 32,
+            u64::from(rec[2]) | u64::from(rec[3]) << 32,
+        ];
+        let base = i * 2;
+        if self.shadow[base].load(Relaxed) == q[0] && self.shadow[base + 1].load(Relaxed) == q[1] {
             return;
         }
-        for (k, v) in q.iter().enumerate() {
-            self.shadow[base + k].store(*v, Relaxed);
-        }
-        // SAFETY: slot `i`'s 32 bytes of the mirror's mapping.
-        unsafe { std::ptr::copy_nonoverlapping(q.as_ptr(), self.mirror_qword(base), 4) };
+        self.shadow[base].store(q[0], Relaxed);
+        self.shadow[base + 1].store(q[1], Relaxed);
+        // SAFETY: slot `i`'s 16 bytes of the mirror's mapping.
+        unsafe { std::ptr::copy_nonoverlapping(q.as_ptr(), self.mirror_qword(base), 2) };
+        self.records_n.fetch_add(1, Relaxed);
         let next = slot + 1;
         if next > self.high_water.load(Relaxed) {
             self.high_water.fetch_max(next, Relaxed);
@@ -248,7 +252,7 @@ impl BdaState {
 
     /// A zero record (decodes to nothing: size 0) in slot `slot`.
     pub fn clear_record(&self, slot: u32) {
-        self.store_record(slot, &[0; 8]);
+        self.store_record(slot, &[0; 4]);
     }
 
     /// `CopyDescriptors` inside the heap: `count` records from `src` to `dst`
@@ -259,8 +263,8 @@ impl BdaState {
         if count == 0 || dst == src {
             return;
         }
-        let (d, s) = (dst as usize * 4, src as usize * 4);
-        let n = count * 4;
+        let (d, s) = (dst as usize * 2, src as usize * 2);
+        let n = count * 2;
         let one = |k: usize| {
             let v = self.shadow[s + k].load(Relaxed);
             self.shadow[d + k].store(v, Relaxed);
@@ -282,7 +286,7 @@ impl BdaState {
             return;
         }
         let hw = hw.min(RECORD_SLOTS);
-        for a in &self.shadow[..hw * 4] {
+        for a in &self.shadow[..hw * 2] {
             a.store(0, Relaxed);
         }
         // SAFETY: the first `hw` records of the mirror's mapping.
@@ -467,18 +471,14 @@ impl BdaState {
     }
 
     /// The record in `slot` as the card sees it (tests, diagnostics).
-    pub fn record(&self, slot: u32) -> [u32; 8] {
+    pub fn record(&self, slot: u32) -> [u32; 4] {
         let i = slot as usize;
         if i >= RECORD_SLOTS {
-            return [0; 8];
+            return [0; 4];
         }
-        let mut out = [0u32; 8];
-        for k in 0..4 {
-            let v = self.shadow[i * 4 + k].load(Relaxed);
-            out[2 * k] = v as u32;
-            out[2 * k + 1] = (v >> 32) as u32;
-        }
-        out
+        let q0 = self.shadow[i * 2].load(Relaxed);
+        let q1 = self.shadow[i * 2 + 1].load(Relaxed);
+        [q0 as u32, (q0 >> 32) as u32, q1 as u32, (q1 >> 32) as u32]
     }
 
     /// The device address of slot 0's record, of the page table and of the
@@ -509,9 +509,9 @@ mod tests {
 
     #[test]
     fn vk_cpu_bda_layout_constants_match_the_shader() {
-        // `emit_spirv/bda_records.rs`: 2^21 slots of 32 bytes, 2^23-entry (64 MiB) table.
+        // `emit_spirv/bda_records.rs`: 2^21 slots of 16 bytes, 2^23-entry (64 MiB) table.
         assert_eq!(PAGE_ENTRIES * 8, 64 << 20);
-        assert_eq!(RECORD_SLOTS * RECORD_BYTES, 64 << 20);
+        assert_eq!(RECORD_SLOTS * RECORD_BYTES, 32 << 20);
         assert_eq!(HEADER_BYTES, 32);
         assert!(SINK_READ_AT >= HEADER_BYTES && SINK_READ_AT % 8 == 0 && SINK_WRITE_AT % 8 == 0);
     }

@@ -2858,53 +2858,18 @@ fn prune_shard(shard: usize) {
 
 // ---- Stage 4A Phase 2: records on the card ------------------------------
 
-/// The record of a buffer view for the BDA mirror: `descriptor::record`'s
-/// inline layout (dwords 4-7: address low, address bits 32..40 and stride,
-/// bytes, the check of dwords 0-2). When the range also fits `bda_cbv_words`,
-/// dwords 1-2 carry the CBV encoding so console shaders that issue a scalar CBV
-/// load (`cbufferLoadLegacy`) against a heap buffer view decode it too, just
-/// like `VICTORY_VK_CBV_SSBO=1` and Xbox RDNA2 `V#` descriptors.
-fn bda_buffer_record(index: u32, address: u64, len: u64, stride: u32) -> [u32; 8] {
-    let tag = crate::descriptor::VIEW_TAG;
-    let clamped = len.min(u64::from(u32::MAX)) as u32;
-    let (d1, d2) = bda_cbv_words(address, clamped)
-        .map_or((index, 1u32), |(_, [w0, w1])| (w0, w1));
+/// Unified 16-byte BDA mirror record (`[addr_lo, addr_hi, size, stride]`).
+/// Both buffer views and CBVs use the same layout so the shader decodes any
+/// heap buffer/CBV slot with a single 128-bit `OpLoad uvec4 Aligned 16`, with
+/// no 40-bit address cap, no 24-bit stride cap, and no Murmur3 check.
+#[inline]
+fn bda_record(address: u64, len: u64, stride: u32) -> [u32; 4] {
     [
-        tag,
-        d1,
-        d2,
-        0,
         address as u32,
-        (address >> 32) as u32 & 0xFF | stride << 8,
-        clamped,
-        victory_shader::emit::record_buffer_check(tag, d1, d2),
+        (address >> 32) as u32,
+        len.min(u64::from(u32::MAX)) as u32,
+        stride,
     ]
-}
-
-/// The words that name a constant buffer view of `size` bytes at `address`
-/// whole (`descriptor::constant_words`), and the size they name: a size of
-/// 16 KiB or more that is no multiple of 256 is rounded up to one (D3D12
-/// constant buffers are at most 64 KiB, and the card reads only what the
-/// shader declares), then cut to the 15-bit code. `None` past 47 address bits.
-fn bda_cbv_words(address: u64, size: u32) -> Option<(u32, [u32; 2])> {
-    if address >> 47 != 0 {
-        return None;
-    }
-    // BDA CBV loads check `byte_offset + 16 <= size` for a whole 4-dword row;
-    // round exact sub-16 KiB console CBV sizes up to 16 bytes so a partial
-    // final row is never zeroed.
-    let size = if size < 1 << 14 {
-        (size.saturating_add(15) & !15).min(1 << 14)
-    } else {
-        (size.saturating_add(255) & !255).min(0x3FFF << 8)
-    };
-    let code = if size < 1 << 14 {
-        u64::from(size)
-    } else {
-        1 << 14 | u64::from(size >> 8)
-    };
-    let payload = code << 47 | address;
-    Some((size, [payload as u32, 1 << 30 | (payload >> 32) as u32]))
 }
 
 /// Makes the title range `[address, address + span)` readable through the
@@ -3102,49 +3067,39 @@ fn write_view(
     }
     // The kind the slot holds afterwards, its strides entry if it is a
     // buffer view, and whether it pinned a Class B title range.
-    // Stage 4A Phase 2: the record the card decodes for this slot (zero: none).
-    let mut rec = [0u32; 8];
+    // Stage 4A Phase 2: the unified 16-byte record the card decodes for this slot (zero: none).
+    let mut rec = [0u32; 4];
     let (now, strides, now_has_title) = match planned {
         Plan::Cbv { address, size } => {
             let len = u64::from(size);
             let mut pinned = false;
-            if let (Some(bda), true, Some((span, words))) =
-                (b.bda.as_ref(), len > 0, bda_cbv_words(address, size))
-            {
-                match bda_publish(b, bda, snap.as_deref_mut(), address, len, u64::from(span)) {
-                    Some(class) => {
-                        let tag = crate::descriptor::VIEW_TAG;
-                        let (d4, d5, d6, d7) = if address >> 40 == 0 {
-                            (
-                                address as u32,
-                                (address >> 32) as u32 & 0xFF,
-                                span,
-                                victory_shader::emit::record_buffer_check(tag, words[0], words[1]),
-                            )
-                        } else {
-                            (0, 0, 0, 0)
-                        };
-                        rec = [tag, words[0], words[1], 0, d4, d5, d6, d7];
-                        if class != victory_mem::Class::Section {
-                            // The card reads the record: no descriptor, no pin.
-                            bda_release_slot(b, index, NullKind::Uniform, was_image, had_title);
-                            count(BDA_SKIPPED_CBVS, 1);
-                            static SAID: AtomicBool = AtomicBool::new(false);
-                            once(&SAID, || {
-                                tracing::info!("vk: BDA records: the first constant buffer view's descriptor skipped")
-                            });
-                            kind_cell.store(code(NullKind::Uniform) | HAS_REC, Relaxed);
-                            bda.store_record(index, &rec);
-                            if had_stride {
-                                b.strides.clear(index);
-                            }
-                            if texel_array && had_texel {
-                                let _ = b.heap.write_texel(&b.dev, index, None);
-                            }
-                            return 0;
+            if let (Some(bda), true) = (b.bda.as_ref(), len > 0) {
+                // BDA CBV loads check `byte_offset + 16 <= size` for a whole 4-dword row;
+                // round console CBV sizes up to a 16-byte row multiple so a partial final
+                // row is never zeroed.
+                let span = size.saturating_add(15) & !15;
+                if let Some(class) =
+                    bda_publish(b, bda, snap.as_deref_mut(), address, len, u64::from(span))
+                {
+                    rec = bda_record(address, u64::from(span), 0);
+                    if class != victory_mem::Class::Section {
+                        // The card reads the record: no descriptor, no pin.
+                        bda_release_slot(b, index, NullKind::Uniform, was_image, had_title);
+                        count(BDA_SKIPPED_CBVS, 1);
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        once(&SAID, || {
+                            tracing::info!("vk: BDA records: the first constant buffer view's descriptor skipped")
+                        });
+                        kind_cell.store(code(NullKind::Uniform) | HAS_REC, Relaxed);
+                        bda.store_record(index, &rec);
+                        if had_stride {
+                            b.strides.clear(index);
                         }
+                        if texel_array && had_texel {
+                            let _ = b.heap.write_texel(&b.dev, index, None);
+                        }
+                        return 0;
                     }
-                    None => {}
                 }
             }
             let wrote = len > 0
@@ -3183,18 +3138,8 @@ fn write_view(
             if let Some(bda) = b.bda.as_ref()
                 && len > 0
             {
-                if address >> 40 != 0 || stride >= 1 << 24 {
-                    static WARNED_UNENC: AtomicBool = AtomicBool::new(false);
-                    once(&WARNED_UNENC, || {
-                        tracing::warn!(
-                            address = format_args!("{address:#x}"),
-                            len = format_args!("{len:#x}"),
-                            stride,
-                            "vk: BDA buffer record skipped (address >= 1 TiB or stride >= 16 MiB)"
-                        );
-                    });
-                } else if let Some(class) = bda_publish(b, bda, snap.as_deref_mut(), address, len, len) {
-                    rec = bda_buffer_record(index, address, len, stride);
+                if let Some(class) = bda_publish(b, bda, snap.as_deref_mut(), address, len, len) {
+                    rec = bda_record(address, len, stride);
                     if matches!(shape, Shape::Storage) && class != victory_mem::Class::Section {
                         // The card reads the record: no descriptor, no pin.
                         bda_release_slot(b, index, kind, was_image, had_title);
@@ -3312,7 +3257,7 @@ fn write_view(
     };
     // Stage 4A Phase 2: a record the card decodes (class B and typed views,
     // which keep their descriptors too), or the zero one over a stale record.
-    let has_rec = rec != [0; 8];
+    let has_rec = rec != [0; 4];
     if has_rec || had_rec {
         if let Some(bda) = &b.bda {
             bda.store_record(index, &rec);

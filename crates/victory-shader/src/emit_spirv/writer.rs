@@ -540,6 +540,11 @@ pub struct SpirvWriter {
     types_globals: Vec<u32>,
     /// Entry block's `Function`-scoped `OpVariable`s (hoisted after first `OpLabel`).
     fn_vars: Vec<u32>,
+    /// Entry-block prologue instructions (hoisted right after `fn_vars`;
+    /// dominates every block in the shader).
+    fn_prologue: Vec<u32>,
+    /// True while `fn_body` is temporarily swapped with `fn_prologue`.
+    in_prologue: bool,
     /// Function body instructions (starting with the entry block's `OpLabel`).
     fn_body: Vec<u32>,
 
@@ -586,6 +591,8 @@ impl SpirvWriter {
             decorations: Vec::new(),
             types_globals: Vec::new(),
             fn_vars: Vec::new(),
+            fn_prologue: Vec::new(),
+            in_prologue: false,
             fn_body: Vec::new(),
             ty_void: None,
             ty_bool: None,
@@ -1086,6 +1093,25 @@ impl SpirvWriter {
 
     // ---- Function Body Instructions ----
 
+    /// Redirects body emission into the entry-block prologue (`fn_prologue`),
+    /// which is spliced right after `fn_vars` in [`Self::finish`] and dominates
+    /// every block in `main`. Re-entrant.
+    pub fn enter_prologue(&mut self) -> bool {
+        if self.in_prologue {
+            return false;
+        }
+        self.in_prologue = true;
+        std::mem::swap(&mut self.fn_body, &mut self.fn_prologue);
+        true
+    }
+
+    pub fn leave_prologue(&mut self, entered: bool) {
+        if entered {
+            std::mem::swap(&mut self.fn_body, &mut self.fn_prologue);
+            self.in_prologue = false;
+        }
+    }
+
     /// Emits an instruction with no result ID into `main`'s body.
     pub fn emit_void(&mut self, opcode: u16, operands: &[u32]) {
         emit_raw(&mut self.fn_body, opcode, operands);
@@ -1205,16 +1231,19 @@ impl SpirvWriter {
             &[void_ty, self.entry_func_id, 0, fn_ty],
         );
 
-        // Splice `fn_vars` right after the first `OpLabel` (2 words: [word_count<<16 | 248, label_id])
+        // Splice `fn_vars` + `fn_prologue` right after the first `OpLabel`
+        // (2 words: [word_count<<16 | 248, label_id]).
         if self.fn_body.len() >= 2 && (self.fn_body[0] & 0xFFFF) == spv::OP_LABEL as u32 {
             out.extend_from_slice(&self.fn_body[..2]);
             out.extend_from_slice(&self.fn_vars);
+            out.extend_from_slice(&self.fn_prologue);
             out.extend_from_slice(&self.fn_body[2..]);
         } else {
             let entry_label = self.next_id;
             out[3] = entry_label + 1;
             emit_raw(&mut out, spv::OP_LABEL, &[entry_label]);
             out.extend_from_slice(&self.fn_vars);
+            out.extend_from_slice(&self.fn_prologue);
             out.extend_from_slice(&self.fn_body);
         }
 

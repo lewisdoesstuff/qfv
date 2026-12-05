@@ -90,21 +90,16 @@
 #![allow(dead_code)]
 
 use super::EmitCtx;
-use super::resources::emit_bda_load_u32;
 use super::writer::spv;
 
 /// Dword 0 of a view record of ours (`vVIE`); `descriptor.rs`'s `VIEW_TAG`.
 pub(crate) const VIEW_TAG: u32 = crate::emit::RECORD_VIEW_TAG;
-/// Bytes per heap slot (`descriptor::increment(0)`).
-pub(crate) const RECORD_BYTES: u32 = 32;
+/// Bytes per host BDA mirror slot (`[addr_lo, addr_hi, size, stride]`, 16-aligned).
+pub(crate) const RECORD_BYTES: u32 = 16;
+/// `log2(RECORD_BYTES)`.
+const RECORD_SHIFT: u32 = 4;
 /// Slots a record read may reach (`SLOT_STRIDES_COUNT`): the slot is masked to it.
 pub(crate) const HEAP_SLOTS: u32 = 1 << 21;
-/// `KIND_SHIFT` of `descriptor.rs`: the kind sits in the top two bits of d2.
-pub(crate) const KIND_SHIFT: u32 = 30;
-/// `CONSTANT`: a constant buffer view named whole in its record.
-pub(crate) const KIND_CONSTANT: u32 = 1;
-/// `CONSTANT_ADDRESS_BITS`: address bits of a CBV record; 15 size bits above.
-pub(crate) const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// Title page size, as a shift (64 KiB).
 pub(crate) const PAGE_SHIFT: u32 = 16;
 /// Entries of the page table (2^23 pages = 512 GiB of title address space).
@@ -129,32 +124,17 @@ pub(crate) struct Decoded {
     pub stride: u32,
 }
 
-/// Decodes the eight dwords of a record as a CBV (`is_cbv`) or a buffer view,
+/// Decodes the four dwords of a host BDA mirror slot (`[addr_lo, addr_hi, size, stride]`),
 /// exactly as [`emit_decode_heap_record`] does on the card. `None` is a record
-/// the card reads as size 0.
-pub(crate) fn decode_record(w: [u32; 8], is_cbv: bool) -> Option<Decoded> {
-    if w[0] != VIEW_TAG {
-        return None;
-    }
-    if is_cbv {
-        if w[2] >> KIND_SHIFT != KIND_CONSTANT {
-            return None;
-        }
-        let code = (w[2] >> 15) & 0x7FFF;
-        let size = if code < 0x4000 { code } else { (code & 0x3FFF) << 8 };
-        return Some(Decoded {
-            addr: u64::from(w[1]) | u64::from(w[2] & 0x7FFF) << 32,
-            size,
-            stride: 0,
-        });
-    }
-    if w[7] != crate::emit::record_buffer_check(w[0], w[1], w[2]) {
+/// with `size == 0` (cleared / null / texture / unmapped).
+pub(crate) fn decode_record(w: [u32; 4]) -> Option<Decoded> {
+    if w[2] == 0 {
         return None;
     }
     Some(Decoded {
-        addr: u64::from(w[4]) | u64::from(w[5] & 0xFF) << 32,
-        size: w[6],
-        stride: w[5] >> 8,
+        addr: u64::from(w[0]) | u64::from(w[1]) << 32,
+        size: w[2],
+        stride: w[3],
     })
 }
 
@@ -247,26 +227,17 @@ fn load_u64_at(ctx: &mut EmitCtx<'_>, addr: u32) -> u32 {
         .emit_res(spv::OP_LOAD, u64_ty, &[ptr, spv::MEM_OP_ALIGNED, 8])
 }
 
-/// `record_buffer_check(d0, d1, d2)` (`emit/shader.rs`): murmur3's finalizer.
-fn emit_record_check(ctx: &mut EmitCtx<'_>, d0: u32, d1: u32, d2: u32) -> u32 {
-    let t = ctx.w.ty_u32();
-    let c = |ctx: &mut EmitCtx<'_>, v: u32| ctx.w.const_u32(v);
-    let (m1, m2) = (c(ctx, 0x9E37_79B1), c(ctx, 0x85EB_CA77));
-    let x1 = bin(ctx, spv::OP_I_MUL, t, d1, m1);
-    let x2 = bin(ctx, spv::OP_I_MUL, t, d2, m2);
-    let h = bin(ctx, spv::OP_I_ADD, t, d0, x1);
-    let h = bin(ctx, spv::OP_I_ADD, t, h, x2);
-    let (s16, s13) = (c(ctx, 16), c(ctx, 13));
-    let hs = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t, h, s16);
-    let h = bin(ctx, spv::OP_BITWISE_XOR, t, h, hs);
-    let m = c(ctx, 0x85EB_CA6B);
-    let h = bin(ctx, spv::OP_I_MUL, t, h, m);
-    let hs = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t, h, s13);
-    let h = bin(ctx, spv::OP_BITWISE_XOR, t, h, hs);
-    let m = c(ctx, 0xC2B2_AE35);
-    let h = bin(ctx, spv::OP_I_MUL, t, h, m);
-    let hs = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t, h, s16);
-    bin(ctx, spv::OP_BITWISE_XOR, t, h, hs)
+/// `uvec4` (128-bit) load at device address `addr` with alignment `align` (4 or 16).
+pub(crate) fn load_uvec4_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32) -> u32 {
+    let blk_ptr_ty = ctx.ensure_bda_uvec4_ptr_ty();
+    let u32_ty = ctx.w.ty_u32();
+    let v4_ty = ctx.w.ty_vec(u32_ty, 4);
+    let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, v4_ty);
+    let blk = ctx.w.emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let zero = ctx.w.const_u32(0);
+    let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
+    ctx.w
+        .emit_res(spv::OP_LOAD, v4_ty, &[ptr, spv::MEM_OP_ALIGNED, align])
 }
 
 // ---------------------------------------------------------------------------------------
@@ -299,37 +270,37 @@ pub(crate) struct BdaHeader {
 }
 
 /// The header, read from the pointer in the push constants: four uniform,
-/// always-cached `u64` loads (dead ones go with the shader's own dead code).
-/// One set per SPIR-V block (`EmitCtx::bda_hdr`), so a block with many heap
-/// accesses loads it once; a later block loads it again (dominance).
+/// always-cached `u64` loads, hoisted ONCE into `main`'s entry-block prologue
+/// (`fn_prologue`) so they dominate the entire shader and are never reloaded
+/// inside loops or per basic block.
 pub(crate) fn emit_load_bda_header(ctx: &mut EmitCtx<'_>) -> Result<BdaHeader, String> {
-    if let Some((label, h)) = ctx.bda_hdr {
-        if label == ctx.cur_label {
-            return Ok(h);
-        }
+    if let Some(h) = ctx.bda_hdr {
+        return Ok(h);
     }
     let word = bda_header_push_word(ctx);
     if word + 2 > 64 {
         return Err("bda_records: no push words left for the header pointer".into());
     }
-    let hdr = ctx.load_push_u64(word * 4);
-    let u64_ty = ctx.w.ty_u64();
-    let at = |ctx: &mut EmitCtx<'_>, off: u64| {
-        let a = if off == 0 {
-            hdr
-        } else {
-            let c = ctx.w.const_u64(off);
-            ctx.w.emit_res(spv::OP_I_ADD, u64_ty, &[hdr, c])
+    let h = ctx.in_prologue(|ctx| {
+        let hdr = ctx.load_push_u64(word * 4);
+        let u64_ty = ctx.w.ty_u64();
+        let at = |ctx: &mut EmitCtx<'_>, off: u64| {
+            let a = if off == 0 {
+                hdr
+            } else {
+                let c = ctx.w.const_u64(off);
+                ctx.w.emit_res(spv::OP_I_ADD, u64_ty, &[hdr, c])
+            };
+            load_u64_at(ctx, a)
         };
-        load_u64_at(ctx, a)
-    };
-    let h = BdaHeader {
-        heap_base: at(ctx, 0),
-        page_table: at(ctx, 8),
-        sink_read: at(ctx, 16),
-        sink_write: at(ctx, 24),
-    };
-    ctx.bda_hdr = Some((ctx.cur_label, h));
+        BdaHeader {
+            heap_base: at(ctx, 0),
+            page_table: at(ctx, 8),
+            sink_read: at(ctx, 16),
+            sink_write: at(ctx, 24),
+        }
+    });
+    ctx.bda_hdr = Some(h);
     Ok(h)
 }
 
@@ -348,80 +319,75 @@ pub(crate) struct DecodedIds {
     pub stride: u32,
 }
 
-/// Loads the record at heap slot `slot` and decodes it ([`decode_record`]).
-/// Only the dwords the kind needs are read (3 for a CBV, 7 for a buffer).
+/// Loads the 16-byte unified host mirror record `[addr_lo, addr_hi, size, stride]`
+/// at heap slot `slot_u32` in a single 128-bit `OpLoad uvec4 Aligned 16`, with
+/// dominator-scoped CSE across the shader (`EmitCtx::bda_decoded`).
 /// `size == 0` is the "does not decode" answer, so `GetDimensions` can use it.
 pub(crate) fn emit_decode_heap_record(
     ctx: &mut EmitCtx<'_>,
     heap_base_bda: u32,
     slot_u32: u32,
-    is_cbv: bool,
+    _is_cbv: bool,
 ) -> DecodedIds {
-    let (t32, t64, tb) = (ctx.w.ty_u32(), ctx.w.ty_u64(), ctx.w.ty_bool());
-    let c = |ctx: &mut EmitCtx<'_>, v: u32| ctx.w.const_u32(v);
-    // The record's address: slot masked into the 2^21 slots the host backs.
-    let mask = c(ctx, HEAP_SLOTS - 1);
+    if let Some(entries) = ctx.bda_decoded.get(&slot_u32) {
+        for &(def_blk, dec) in entries {
+            if ctx.dominates(def_blk, ctx.cur_blk) {
+                return dec;
+            }
+        }
+    }
+    let (t32, t64) = (ctx.w.ty_u32(), ctx.w.ty_u64());
+    let mask = ctx.w.const_u32(HEAP_SLOTS - 1);
     let slot = bin(ctx, spv::OP_BITWISE_AND, t32, slot_u32, mask);
-    let c32 = c(ctx, RECORD_BYTES);
-    let rec_off = bin(ctx, spv::OP_I_MUL, t32, slot, c32);
+    let sh = ctx.w.const_u32(RECORD_SHIFT);
+    let rec_off = bin(ctx, spv::OP_SHIFT_LEFT_LOGICAL, t32, slot, sh);
     let rec_off64 = zext64(ctx, rec_off);
     let rec = bin(ctx, spv::OP_I_ADD, t64, heap_base_bda, rec_off64);
-    let dw = |ctx: &mut EmitCtx<'_>, k: u32| {
-        let off = ctx.w.const_u32(4 * k);
-        emit_bda_load_u32(ctx, rec, off)
-    };
-    let d0 = dw(ctx, 0);
-    let d1 = dw(ctx, 1);
-    let d2 = dw(ctx, 2);
-    let tag = c(ctx, VIEW_TAG);
-    let tag_ok = bin(ctx, spv::OP_I_EQUAL, tb, d0, tag);
-    let zero = c(ctx, 0);
-    let (addr, size, stride, ok);
-    if is_cbv {
-        // `constant_words`: address d1 | (d2 & 0x7FFF) << 32; 15 size bits above.
-        let m15 = c(ctx, 0x7FFF);
-        let hi = bin(ctx, spv::OP_BITWISE_AND, t32, d2, m15);
-        let (lo64, hi64) = (zext64(ctx, d1), zext64(ctx, hi));
-        let s32 = ctx.w.const_u64(32);
-        let hi64 = bin(ctx, spv::OP_SHIFT_LEFT_LOGICAL, t64, hi64, s32);
-        addr = bin(ctx, spv::OP_BITWISE_OR, t64, lo64, hi64);
-        let s15 = c(ctx, 15);
-        let code = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t32, d2, s15);
-        let code = bin(ctx, spv::OP_BITWISE_AND, t32, code, m15);
-        let c4000 = c(ctx, 0x4000);
-        let small = bin(ctx, spv::OP_U_LESS_THAN, tb, code, c4000);
-        let m14 = c(ctx, 0x3FFF);
-        let units = bin(ctx, spv::OP_BITWISE_AND, t32, code, m14);
-        let s8 = c(ctx, 8);
-        let big = bin(ctx, spv::OP_SHIFT_LEFT_LOGICAL, t32, units, s8);
-        let raw = ctx.w.emit_res(spv::OP_SELECT, t32, &[small, code, big]);
-        let s30 = c(ctx, KIND_SHIFT);
-        let kind = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t32, d2, s30);
-        let one = c(ctx, KIND_CONSTANT);
-        let kind_ok = bin(ctx, spv::OP_I_EQUAL, tb, kind, one);
-        ok = bin(ctx, spv::OP_LOGICAL_AND, tb, tag_ok, kind_ok);
-        size = ctx.w.emit_res(spv::OP_SELECT, t32, &[ok, raw, zero]);
-        stride = zero;
-    } else {
-        let d4 = dw(ctx, 4);
-        let d5 = dw(ctx, 5);
-        let d6 = dw(ctx, 6);
-        let d7 = dw(ctx, 7);
-        let check = emit_record_check(ctx, d0, d1, d2);
-        let check_ok = bin(ctx, spv::OP_I_EQUAL, tb, d7, check);
-        ok = bin(ctx, spv::OP_LOGICAL_AND, tb, tag_ok, check_ok);
-        let ff = c(ctx, 0xFF);
-        let hi = bin(ctx, spv::OP_BITWISE_AND, t32, d5, ff);
-        let (lo64, hi64) = (zext64(ctx, d4), zext64(ctx, hi));
-        let s32 = ctx.w.const_u64(32);
-        let hi64 = bin(ctx, spv::OP_SHIFT_LEFT_LOGICAL, t64, hi64, s32);
-        addr = bin(ctx, spv::OP_BITWISE_OR, t64, lo64, hi64);
-        let s8 = c(ctx, 8);
-        let st = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t32, d5, s8);
-        size = ctx.w.emit_res(spv::OP_SELECT, t32, &[ok, d6, zero]);
-        stride = ctx.w.emit_res(spv::OP_SELECT, t32, &[ok, st, zero]);
+    let v = load_uvec4_at(ctx, rec, 16);
+    let d0 = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, t32, &[v, 0]);
+    let d1 = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, t32, &[v, 1]);
+    let size = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, t32, &[v, 2]);
+    let stride = ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, t32, &[v, 3]);
+    let lo64 = zext64(ctx, d0);
+    let hi64 = zext64(ctx, d1);
+    let s32 = ctx.w.const_u64(32);
+    let hi64 = bin(ctx, spv::OP_SHIFT_LEFT_LOGICAL, t64, hi64, s32);
+    let addr = bin(ctx, spv::OP_BITWISE_OR, t64, lo64, hi64);
+    let dec = DecodedIds { addr, size, stride };
+    ctx.bda_decoded
+        .entry(slot_u32)
+        .or_default()
+        .push((ctx.cur_blk, dec));
+    dec
+}
+
+/// Looks up one 64 KiB title page in the flat page table, returning
+/// `(host_page_bda, valid_bool)` with dominator-scoped CSE (`EmitCtx::bda_pages`).
+fn emit_lookup_page(ctx: &mut EmitCtx<'_>, page_table_bda: u32, page_u64: u32) -> (u32, u32) {
+    if let Some(entries) = ctx.bda_pages.get(&page_u64) {
+        for &(def_blk, res) in entries {
+            if ctx.dominates(def_blk, ctx.cur_blk) {
+                return res;
+            }
+        }
     }
-    DecodedIds { addr, size, stride }
+    let (t64, tb) = (ctx.w.ty_u64(), ctx.w.ty_bool());
+    let limit = ctx.w.const_u64(PAGE_TABLE_ENTRIES);
+    let ok = bin(ctx, spv::OP_U_LESS_THAN, tb, page_u64, limit);
+    let zero64 = ctx.w.const_u64(0);
+    let idx = ctx.w.emit_res(spv::OP_SELECT, t64, &[ok, page_u64, zero64]);
+    let c3 = ctx.w.const_u64(3);
+    let byte = bin(ctx, spv::OP_SHIFT_LEFT_LOGICAL, t64, idx, c3);
+    let entry = bin(ctx, spv::OP_I_ADD, t64, page_table_bda, byte);
+    let host = load_u64_at(ctx, entry);
+    let mapped = bin(ctx, spv::OP_I_NOT_EQUAL, tb, host, zero64);
+    let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, ok, mapped);
+    let res = (host, valid);
+    ctx.bda_pages
+        .entry(page_u64)
+        .or_default()
+        .push((ctx.cur_blk, res));
+    res
 }
 
 /// Where an access lands.
@@ -468,22 +434,12 @@ pub(crate) fn emit_resolve_access_aligned(
     let eff = bin(ctx, spv::OP_I_ADD, t64, view.addr, off64);
     let s16 = ctx.w.const_u64(u64::from(PAGE_SHIFT));
     let page = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t64, eff, s16);
-    let limit = ctx.w.const_u64(PAGE_TABLE_ENTRIES);
-    let page_ok = bin(ctx, spv::OP_U_LESS_THAN, tb, page, limit);
-    // Never index past the table: an out-of-range page reads entry 0 (unmapped).
-    let zero64 = ctx.w.const_u64(0);
-    let idx = ctx.w.emit_res(spv::OP_SELECT, t64, &[page_ok, page, zero64]);
-    let c8 = ctx.w.const_u64(8);
-    let byte = bin(ctx, spv::OP_I_MUL, t64, idx, c8);
-    let entry = bin(ctx, spv::OP_I_ADD, t64, page_table_bda, byte);
-    let host_page = load_u64_at(ctx, entry);
-    let mapped = bin(ctx, spv::OP_I_NOT_EQUAL, tb, host_page, zero64);
+    let (host_page, page_valid) = emit_lookup_page(ctx, page_table_bda, page);
     // Aligned offset in the page; a multi-dword access must not leave it.
     let m = ctx.w.const_u64(if align == 8 { 0xFFF8 } else { 0xFFFC });
     let low = bin(ctx, spv::OP_BITWISE_AND, t64, eff, m);
     let host_bda = bin(ctx, spv::OP_I_ADD, t64, host_page, low);
-    let mut valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, page_ok);
-    valid = bin(ctx, spv::OP_LOGICAL_AND, tb, valid, mapped);
+    let mut valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, page_valid);
     if access_bytes > 4 {
         let a = ctx.w.const_u64(u64::from(access_bytes));
         let span = bin(ctx, spv::OP_I_ADD, t64, low, a);
@@ -506,14 +462,16 @@ pub(crate) struct WordAt {
 /// `nwords` (1..=[`MAX_WORDS`]) consecutive dwords from `byte_offset` of
 /// `view`, each resolved on its own: bounds per dword, and a dword past the
 /// end of its title page reads the *next* page's entry (looked up once, with
-/// the first's). Where `nwords == 1` this is [`emit_resolve_access`] for 4
+/// the first's). Only words with `(word_mask >> k) & 1 != 0` emit per-word
+/// address math. Where `nwords == 1` this is [`emit_resolve_access`] for 4
 /// bytes. Exactly [`resolve_word_host`] on the host.
-pub(crate) fn emit_resolve_words(
+pub(crate) fn emit_resolve_words_masked(
     ctx: &mut EmitCtx<'_>,
     page_table_bda: u32,
     view: DecodedIds,
     byte_offset_u32: u32,
     nwords: u32,
+    word_mask: u32,
 ) -> Vec<WordAt> {
     debug_assert!((1..=MAX_WORDS).contains(&nwords));
     if nwords == 1 {
@@ -531,22 +489,8 @@ pub(crate) fn emit_resolve_words(
     let page0 = bin(ctx, spv::OP_SHIFT_RIGHT_LOGICAL, t64, eff, s16);
     let one = ctx.w.const_u64(1);
     let page1 = bin(ctx, spv::OP_I_ADD, t64, page0, one);
-    let limit = ctx.w.const_u64(PAGE_TABLE_ENTRIES);
-    let zero64 = ctx.w.const_u64(0);
-    let c8 = ctx.w.const_u64(8);
-    // (host page address, page index in the table, mapped) of one page.
-    let page_of = |ctx: &mut EmitCtx<'_>, page: u32| {
-        let ok = bin(ctx, spv::OP_U_LESS_THAN, tb, page, limit);
-        let idx = ctx.w.emit_res(spv::OP_SELECT, t64, &[ok, page, zero64]);
-        let byte = bin(ctx, spv::OP_I_MUL, t64, idx, c8);
-        let entry = bin(ctx, spv::OP_I_ADD, t64, page_table_bda, byte);
-        let host = load_u64_at(ctx, entry);
-        let mapped = bin(ctx, spv::OP_I_NOT_EQUAL, tb, host, zero64);
-        let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, ok, mapped);
-        (host, valid)
-    };
-    let (host0, ok0) = page_of(ctx, page0);
-    let (host1, ok1) = page_of(ctx, page1);
+    let (host0, ok0) = emit_lookup_page(ctx, page_table_bda, page0);
+    let (host1, ok1) = emit_lookup_page(ctx, page_table_bda, page1);
     let m = ctx.w.const_u64(0xFFFC);
     let low = bin(ctx, spv::OP_BITWISE_AND, t64, eff, m);
     // Page 0 reads at `host0 + low + 4k`; the dwords past its end at
@@ -558,20 +502,44 @@ pub(crate) fn emit_resolve_words(
     let page_end = ctx.w.const_u64(1 << PAGE_SHIFT);
     let mut out = Vec::with_capacity(nwords as usize);
     for k in 0..nwords {
-        let c4k = ctx.w.const_u64(u64::from(4 * k));
+        if word_mask >> k & 1 == 0 {
+            out.push(WordAt { valid: 0, addr: 0 });
+            continue;
+        }
         let c4k4 = ctx.w.const_u64(u64::from(4 * k + 4));
         let end = bin(ctx, spv::OP_I_ADD, t64, off64, c4k4);
         let in_bounds = bin(ctx, spv::OP_U_LESS_THAN_EQUAL, tb, end, size64);
-        let lowk = bin(ctx, spv::OP_I_ADD, t64, low, c4k);
-        let in0 = bin(ctx, spv::OP_U_LESS_THAN, tb, lowk, page_end);
-        let a0 = bin(ctx, spv::OP_I_ADD, t64, host0_low, c4k);
-        let a1 = bin(ctx, spv::OP_I_ADD, t64, host1_low, c4k);
-        let addr = ctx.w.emit_res(spv::OP_SELECT, t64, &[in0, a0, a1]);
-        let page_valid = ctx.w.emit_res(spv::OP_SELECT, tb, &[in0, ok0, ok1]);
-        let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, page_valid);
-        out.push(WordAt { valid, addr });
+        if k == 0 {
+            // `low = eff & 0xFFFC` is always strictly below 64 KiB (`page_end`),
+            // so dword 0 always lives in page 0.
+            let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, ok0);
+            out.push(WordAt {
+                valid,
+                addr: host0_low,
+            });
+        } else {
+            let c4k = ctx.w.const_u64(u64::from(4 * k));
+            let lowk = bin(ctx, spv::OP_I_ADD, t64, low, c4k);
+            let in0 = bin(ctx, spv::OP_U_LESS_THAN, tb, lowk, page_end);
+            let a0 = bin(ctx, spv::OP_I_ADD, t64, host0_low, c4k);
+            let a1 = bin(ctx, spv::OP_I_ADD, t64, host1_low, c4k);
+            let addr = ctx.w.emit_res(spv::OP_SELECT, t64, &[in0, a0, a1]);
+            let page_valid = ctx.w.emit_res(spv::OP_SELECT, tb, &[in0, ok0, ok1]);
+            let valid = bin(ctx, spv::OP_LOGICAL_AND, tb, in_bounds, page_valid);
+            out.push(WordAt { valid, addr });
+        }
     }
     out
+}
+
+pub(crate) fn emit_resolve_words(
+    ctx: &mut EmitCtx<'_>,
+    page_table_bda: u32,
+    view: DecodedIds,
+    byte_offset_u32: u32,
+    nwords: u32,
+) -> Vec<WordAt> {
+    emit_resolve_words_masked(ctx, page_table_bda, view, byte_offset_u32, nwords, u32::MAX)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -620,8 +588,15 @@ pub(crate) fn emit_bda_heap_load_dwords(
 ) -> Vec<u32> {
     debug_assert!((1..=4).contains(&count));
     let r = resolve_slot(ctx, hdr, slot, byte_offset, 4 * count, is_cbv);
-    let t64 = ctx.w.ty_u64();
     let base = pick(ctx, r.valid, r.host_bda, hdr.sink_read);
+    if count == 4 {
+        let v = load_uvec4_at(ctx, base, 4);
+        let t32 = ctx.w.ty_u32();
+        return (0..4u32)
+            .map(|k| ctx.w.emit_res(spv::OP_COMPOSITE_EXTRACT, t32, &[v, k]))
+            .collect();
+    }
+    let t64 = ctx.w.ty_u64();
     (0..count)
         .map(|k| {
             let a = if k == 0 {
@@ -636,6 +611,32 @@ pub(crate) fn emit_bda_heap_load_dwords(
 }
 
 /// `nwords` (1..=[`MAX_WORDS`]) dwords from `byte_offset` of the buffer view at
+/// `slot`, emitting loads only for bits set in `word_mask`; 0 where invalid.
+pub(crate) fn emit_bda_heap_load_words_masked(
+    ctx: &mut EmitCtx<'_>,
+    hdr: &BdaHeader,
+    slot: u32,
+    byte_offset: u32,
+    nwords: u32,
+    word_mask: u32,
+) -> Vec<u32> {
+    let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
+    let words = emit_resolve_words_masked(ctx, hdr.page_table, view, byte_offset, nwords, word_mask);
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(k, w)| {
+            if word_mask >> k & 1 == 0 {
+                0
+            } else {
+                let a = pick(ctx, w.valid, w.addr, hdr.sink_read);
+                load_u32_at(ctx, a)
+            }
+        })
+        .collect()
+}
+
+/// `nwords` (1..=[`MAX_WORDS`]) dwords from `byte_offset` of the buffer view at
 /// `slot`, each exact ([`emit_resolve_words`]); 0 where invalid.
 pub(crate) fn emit_bda_heap_load_words(
     ctx: &mut EmitCtx<'_>,
@@ -644,15 +645,7 @@ pub(crate) fn emit_bda_heap_load_words(
     byte_offset: u32,
     nwords: u32,
 ) -> Vec<u32> {
-    let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
-    let words = emit_resolve_words(ctx, hdr.page_table, view, byte_offset, nwords);
-    words
-        .into_iter()
-        .map(|w| {
-            let a = pick(ctx, w.valid, w.addr, hdr.sink_read);
-            load_u32_at(ctx, a)
-        })
-        .collect()
+    emit_bda_heap_load_words_masked(ctx, hdr, slot, byte_offset, nwords, u32::MAX)
 }
 
 /// `u32` load at `byte_offset` of the buffer (or CBV) view at heap slot `slot`;
@@ -681,7 +674,11 @@ pub(crate) fn emit_bda_heap_store_words(
         return;
     };
     let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
-    let words = emit_resolve_words(ctx, hdr.page_table, view, byte_offset, last + 1);
+    let mut word_mask = 0u32;
+    for &(i, _) in values {
+        word_mask |= 1u32 << i;
+    }
+    let words = emit_resolve_words_masked(ctx, hdr.page_table, view, byte_offset, last + 1, word_mask);
     for &(i, value) in values {
         let w = words[i as usize];
         let a = pick(ctx, w.valid, w.addr, hdr.sink_write);
@@ -854,108 +851,43 @@ pub(crate) fn emit_bda_heap_cmpxchg_u32(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emit::record_buffer_check;
 
-    // Verbatim from `victory-gpu/src/descriptor.rs` (the host side of the
-    // records; `victory-shader` cannot depend on `victory-gpu`), so a change
-    // of a bit position there fails here.
-    const VIEW_TAG_GPU: u32 = u32::from_le_bytes(*b"vVIE");
-    fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
-        [payload as u32, kind << KIND_SHIFT | (payload >> 32) as u32]
-    }
-    fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
-        if address >> CONSTANT_ADDRESS_BITS != 0 {
-            return None;
-        }
-        let code = if size < 1 << 14 {
-            u64::from(size)
-        } else if size % 256 == 0 && size >> 8 < 1 << 14 {
-            1 << 14 | u64::from(size >> 8)
-        } else {
-            return None;
-        };
-        Some(kind_words(1, code << CONSTANT_ADDRESS_BITS | address))
-    }
-    /// `descriptor::record` with `VICTORY_RECORD_BUFFERS=1`.
-    fn buffer_record(i: u32, g: u32, inline: Option<((u64, u64), u32)>) -> [u32; 8] {
-        let mut w = [VIEW_TAG_GPU, i, g, 0, 0, 0, 0, 0];
-        if let Some(((address, len), stride)) = inline {
-            w[4] = address as u32;
-            w[5] = (address >> 32) as u32 & 0xFF | stride << 8;
-            w[6] = len.min(u64::from(u32::MAX)) as u32;
-            w[7] = record_buffer_check(VIEW_TAG_GPU, i, g);
-        }
-        w
-    }
-    fn cbv_record(address: u64, size: u32) -> Option<[u32; 8]> {
-        let [a, b] = constant_words(address, size)?;
-        Some([VIEW_TAG_GPU, a, b, 0, 0, 0, 0, 0])
+    fn unified_record(addr: u64, size: u32, stride: u32) -> [u32; 4] {
+        [addr as u32, (addr >> 32) as u32, size, stride]
     }
 
     #[test]
     fn tag_and_constants_match_victory_gpu() {
-        assert_eq!(VIEW_TAG, VIEW_TAG_GPU);
-        assert_eq!(RECORD_BYTES, 32);
+        assert_eq!(VIEW_TAG, u32::from_le_bytes(*b"vVIE"));
+        assert_eq!(RECORD_BYTES, 16);
+        assert_eq!(1 << RECORD_SHIFT, RECORD_BYTES);
         assert_eq!(HEAP_SLOTS, crate::emit::SLOT_STRIDES_COUNT);
-        assert_eq!(PAGE_TABLE_ENTRIES * 8, 64 << 20, "64 MiB page table (512 GiB of title address space)");
+        assert_eq!(
+            PAGE_TABLE_ENTRIES * 8,
+            64 << 20,
+            "64 MiB page table (512 GiB of title address space)"
+        );
     }
 
     #[test]
-    fn cbv_records_decode_exactly() {
-        for &(addr, size) in &[
-            (0x2_0000_0000u64, 256u32),
-            (0x35_c754_980, 1),
-            (0x7FFF_FFFF_FFFF, 0x3FFF),
-            (0x1000, 0x4000),
-            (0x1000, 0x4100),
-            (0x1_0000, 0x3F_FF00),
-            (0, 0),
+    fn unified_records_decode_exactly() {
+        for &(addr, size, stride) in &[
+            (0x2_0000_0000u64, 256u32, 0u32),
+            (0x35_c754_980, 4096, 16),
+            (0x7FFF_FFFF_FFFF, 0x3FFF, 0),
+            (0xFF_FFFF_FFF0, u32::MAX, 0xFF_FFFF),
+            (0x1_0000_0000_0000, 64, 128),
         ] {
-            let w = cbv_record(addr, size).expect("nameable");
+            let w = unified_record(addr, size, stride);
             assert_eq!(
-                decode_record(w, true),
-                Some(Decoded { addr, size, stride: 0 }),
-                "{addr:#x} {size}"
+                decode_record(w),
+                Some(Decoded { addr, size, stride }),
+                "{addr:#x} {size} {stride}"
             );
-            // A CBV record is no buffer view.
-            assert_eq!(decode_record(w, false), None);
         }
-        // What `constant_words` refuses stays undecoded (a table entry, kind 0).
-        assert!(cbv_record(1 << 47, 256).is_none());
-        assert!(cbv_record(0x1000, 0x4001).is_none());
-        assert!(cbv_record(0x1000, 4 << 20).is_none());
-        let entry = [VIEW_TAG_GPU, 7, 3, 0, 0, 0, 0, 0];
-        assert_eq!(decode_record(entry, true), None);
-    }
-
-    #[test]
-    fn buffer_records_decode_exactly() {
-        let at = 0x35_c754_980u64; // a 40-bit title address
-        let w = buffer_record(9, 5, Some(((at, 4096), 16)));
-        assert_eq!(
-            decode_record(w, false),
-            Some(Decoded { addr: at, size: 4096, stride: 16 })
-        );
-        // 40-bit top byte, max stride (24 bits), size clamp.
-        let top = 0xFF_FFFF_FFF0u64;
-        let w = buffer_record(1, 1, Some(((top, 1 << 40), 0xFF_FFFF)));
-        assert_eq!(
-            decode_record(w, false),
-            Some(Decoded { addr: top, size: u32::MAX, stride: 0xFF_FFFF })
-        );
-        // No inline half (a view `buffer_range` has none for): reads as null.
-        assert_eq!(decode_record(buffer_record(2, 1, None), false), None);
-        // A stale or foreign upper half, or another view's tag.
-        let mut bad = buffer_record(3, 1, Some(((at, 64), 0)));
-        bad[7] ^= 1;
-        assert_eq!(decode_record(bad, false), None);
-        let mut other = buffer_record(3, 1, Some(((at, 64), 0)));
-        other[0] = 0x1234;
-        assert_eq!(decode_record(other, false), None);
-        // Changing d1 or d2 breaks the check (the upper half belongs to the lower).
-        let mut moved = buffer_record(3, 1, Some(((at, 64), 0)));
-        moved[1] += 1;
-        assert_eq!(decode_record(moved, false), None);
+        // Cleared / null / zero-size records decode to None.
+        assert_eq!(decode_record([0; 4]), None);
+        assert_eq!(decode_record(unified_record(0x1000, 0, 16)), None);
     }
 
     #[test]
