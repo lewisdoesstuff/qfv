@@ -353,7 +353,9 @@ fn heap_image_var(ctx: &mut EmitCtx<'_>, key: ImageTypeKey, image_ty: u32) -> u3
     let ptr_ty = w.ty_ptr(spv::SC_UNIFORM_CONSTANT, arr);
     let var = w.global_var(ptr_ty, spv::SC_UNIFORM_CONSTANT, None);
     w.decorate(var, spv::DEC_DESCRIPTOR_SET, &[HEAP_SET]);
-    w.decorate(var, spv::DEC_BINDING, &[0]);
+    // r1v: typed buffers (Dim::Buffer) live at set 0 binding 1; all images at binding 0.
+    let binding = if key.dim == spv::DIM_BUFFER { 1 } else { 0 };
+    w.decorate(var, spv::DEC_BINDING, &[binding]);
     ctx.heap_image_vars.insert(key, var);
     var
 }

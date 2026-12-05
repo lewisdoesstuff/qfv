@@ -1385,3 +1385,31 @@ fn emit_texture_sample() {
     assert!(has_decoration(&words, DEC_DESCRIPTOR_SET, HEAP_SET), "texture heap is set 0");
     assert!(has_decoration(&words, DEC_DESCRIPTOR_SET, SAMPLER_HEAP_SET), "static sampler is in set 1");
 }
+
+#[test]
+fn vk_gpu_direct_spirv_runs_on_nvidia() {
+    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::testkit::Kit;
+
+    let Some(kit) = Kit::for_test() else {
+        eprintln!("no Vulkan device (set VICTORY_GPU_LOCK=1); skipped");
+        return;
+    };
+    let words = compute_add_buffer(false);
+    let vk_root = RootLayout {
+        user_data_words: 4,
+        root_views: vec![(0, RootViewKind::Srv), (0, RootViewKind::Uav)],
+        push_base: 0,
+        static_samplers: Vec::new(),
+        bounded: 0,
+    };
+    let prog = kit
+        .compute_spirv(&words, &vk_root)
+        .expect("NVIDIA vkCreateComputePipelines failed on direct SPIR-V");
+    let src = vec![10u32, 20, 30, 40];
+    let dst = vec![0u32; 64];
+    let _out = kit
+        .dispatch(&prog, &[], &[src, dst], &[7, 0, 0, 0], [1, 1, 1])
+        .expect("NVIDIA dispatch failed on direct SPIR-V");
+    kit.vvl_check().expect("Vulkan validation error");
+}

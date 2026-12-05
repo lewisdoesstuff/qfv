@@ -450,7 +450,7 @@ pub(crate) fn ensure_heap_ubo_var(ctx: &mut EmitCtx<'_>) -> u32 {
     var
 }
 
-/// Set 0 binding 0 as an array of `texture buffer` images (typed buffers).
+/// Set 0 binding 1 as an array of `texture buffer` images (typed buffers; r1v).
 fn ensure_heap_texel_var(ctx: &mut EmitCtx<'_>, sampled_ty: u32, uav: bool) -> (u32, u32) {
     let key = ImageTypeKey {
         sampled_ty,
@@ -465,7 +465,12 @@ fn ensure_heap_texel_var(ctx: &mut EmitCtx<'_>, sampled_ty: u32, uav: bool) -> (
     if let Some(&v) = ctx.heap_image_vars.get(&key) {
         return (v, img_ty);
     }
-    let var = heap_array_var(ctx, spv::SC_UNIFORM_CONSTANT, img_ty);
+    let arr = ctx.w.ty_runtime_array(img_ty);
+    let ptr = ctx.w.ty_ptr(spv::SC_UNIFORM_CONSTANT, arr);
+    let var = ctx.w.global_var(ptr, spv::SC_UNIFORM_CONSTANT, None);
+    ctx.w.decorate(var, spv::DEC_DESCRIPTOR_SET, &[HEAP_SET]);
+    ctx.w.decorate(var, spv::DEC_BINDING, &[1]);
+    ctx.w.capability(spv::CAP_RUNTIME_DESCRIPTOR_ARRAY);
     ctx.w.capability(if uav {
         CAP_IMAGE_BUFFER
     } else {
