@@ -56,6 +56,9 @@ pub struct Instance {
     pub transform: [[f32; 4]; 3],
     /// 24 bits (`InstanceID` in the console record).
     pub custom_index: u32,
+    /// 24 bits (`InstanceContributionToHitGroupIndex` in the console record;
+    /// the shader reads it as `InstanceContribution`).
+    pub contribution: u32,
     pub mask: u8,
     /// Only the low 8 bits exist in the record
     /// (`TRIANGLE_FACING_CULL_DISABLE` .. `FORCE_NO_OPAQUE`).
@@ -510,13 +513,19 @@ pub fn refit_blas(
 // ---------------------------------------------------------------------------
 // TLAS
 
-/// The Vulkan record of an [`Instance`] (shader binding table offset 0: the
-/// title only queries rays).
+/// The Vulkan record of an [`Instance`] (the shader binding table offset is
+/// the console's instance contribution; the title only queries rays).
 fn instance_record(i: &Instance) -> Result<vk::AccelerationStructureInstanceKHR> {
     if i.custom_index >= 1 << 24 {
         return Err(Error::Other(format!(
             "instance custom index {:#x} does not fit 24 bits",
             i.custom_index
+        )));
+    }
+    if i.contribution >= 1 << 24 {
+        return Err(Error::Other(format!(
+            "instance contribution {:#x} does not fit 24 bits",
+            i.contribution
         )));
     }
     if i.flags.as_raw() > 0xff {
@@ -534,7 +543,7 @@ fn instance_record(i: &Instance) -> Result<vk::AccelerationStructureInstanceKHR>
         transform: vk::TransformMatrixKHR { matrix },
         instance_custom_index_and_mask: vk::Packed24_8::new(i.custom_index, i.mask),
         instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-            0,
+            i.contribution,
             i.flags.as_raw() as u8,
         ),
         acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
@@ -555,7 +564,43 @@ fn record_tlas(
     storage: Option<u64>,
 ) -> Result<()> {
     let n = instances.len();
-    let counts = [n as u32];
+    let records: Vec<_> = instances
+        .iter()
+        .map(instance_record)
+        .collect::<Result<_>>()?;
+    let bytes = (n * size_of::<vk::AccelerationStructureInstanceKHR>()) as u64;
+    let (addr, mapped) = scratch.instances.alloc(dev, bytes, 64)?;
+    if mapped.is_null() {
+        return Err(Error::Other(
+            "instance records: memory not host visible".into(),
+        ));
+    }
+    // SAFETY: `mapped` is `bytes` of host-visible coherent memory of ours,
+    // 64-aligned; the card reads it only after the submit.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            records.as_ptr(),
+            mapped.cast::<vk::AccelerationStructureInstanceKHR>(),
+            n,
+        )
+    };
+    record_tlas_at(dev, f, cb, scratch, addr, n as u32, dst, storage)
+}
+
+/// Records the TLAS build of `n` instance records already at `addr` into
+/// `dst` (storage already checked against `storage` when given).
+#[allow(clippy::too_many_arguments)]
+fn record_tlas_at(
+    dev: &Device,
+    f: &ash::khr::acceleration_structure::Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    addr: vk::DeviceAddress,
+    n: u32,
+    dst: vk::AccelerationStructureKHR,
+    storage: Option<u64>,
+) -> Result<()> {
+    let counts = [n];
     // The geometry's data address is read by the sizes query's sibling build only;
     // sizes depend on the count.
     let geom_at = |addr: vk::DeviceAddress| {
@@ -586,26 +631,6 @@ fn record_tlas(
             "TLAS storage (instances over its capacity)",
         ));
     }
-    let records: Vec<_> = instances
-        .iter()
-        .map(instance_record)
-        .collect::<Result<_>>()?;
-    let bytes = (n * size_of::<vk::AccelerationStructureInstanceKHR>()) as u64;
-    let (addr, mapped) = scratch.instances.alloc(dev, bytes, 64)?;
-    if mapped.is_null() {
-        return Err(Error::Other(
-            "instance records: memory not host visible".into(),
-        ));
-    }
-    // SAFETY: `mapped` is `bytes` of host-visible coherent memory of ours,
-    // 64-aligned; the card reads it only after the submit.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            records.as_ptr(),
-            mapped.cast::<vk::AccelerationStructureInstanceKHR>(),
-            n,
-        )
-    };
     let at = scratch.scratch(dev, sizes.build_scratch_size)?;
     let geoms = geom_at(addr);
     Job {
@@ -675,6 +700,42 @@ pub fn rebuild_tlas(
     record_tlas(dev, f, cb, scratch, instances, tlas.handle, Some(tlas.size))
 }
 
+/// Like [`rebuild_tlas`], but the `count` [`vk::AccelerationStructureInstanceKHR`]
+/// records are already on the card at `instances_va` (written by an earlier
+/// pass of the same command buffer; the caller's barrier makes them visible to
+/// `ACCELERATION_STRUCTURE_BUILD_KHR`). `instances_va` must be 16-byte aligned.
+/// `storage` must be a top level with room for `count` instances.
+pub fn build_tlas_from_buffer(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    storage: &Accel,
+    instances_va: vk::DeviceAddress,
+    count: u32,
+) -> Result<()> {
+    let f = accel_fns(dev)?;
+    if storage.ty != vk::AccelerationStructureTypeKHR::TOP_LEVEL {
+        return Err(Error::Other(
+            "build_tlas_from_buffer: not a top level".into(),
+        ));
+    }
+    if instances_va & 15 != 0 {
+        return Err(Error::Other(format!(
+            "build_tlas_from_buffer: instance address {instances_va:#x} not 16-byte aligned"
+        )));
+    }
+    record_tlas_at(
+        dev,
+        f,
+        cb,
+        scratch,
+        instances_va,
+        count,
+        storage.handle,
+        Some(storage.size),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +750,7 @@ mod tests {
                 [0.0, 0.0, 3.0, 4.0],
             ],
             custom_index,
+            contribution: 0,
             mask,
             flags: vk::GeometryInstanceFlagsKHR::from_raw(flags),
             blas: 0xabcd_0000_1234_5678,
@@ -723,6 +785,19 @@ mod tests {
         // Fields the record cannot hold are refused, not truncated.
         assert!(instance_record(&inst(1 << 24, 0xff, 0, 0.0)).is_err());
         assert!(instance_record(&inst(0, 0xff, 0x100, 0.0)).is_err());
+    }
+
+    #[test]
+    fn vk_cpu_instance_record_packs_the_contribution_in_the_low_24_bits() {
+        let mut i = inst(5, 0xff, 0x03, 0.0);
+        i.contribution = 0x00fe_dcba;
+        let r = instance_record(&i).unwrap();
+        let w = r.instance_shader_binding_table_record_offset_and_flags;
+        assert_eq!(w.low_24(), 0x00fe_dcba);
+        assert_eq!(w.high_8(), 0x03);
+        assert_eq!(r.instance_custom_index_and_mask.low_24(), 5);
+        i.contribution = 1 << 24;
+        assert!(instance_record(&i).is_err());
     }
 
     #[test]
@@ -838,6 +913,7 @@ mod tests {
                     [0.0, 0.0, 1.0, 0.0],
                 ],
                 custom_index: 100 + i,
+                contribution: 0,
                 mask: 0xff,
                 flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
                 blas: 0,

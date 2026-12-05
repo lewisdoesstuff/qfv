@@ -83,6 +83,11 @@ pub mod spv {
     pub const CAP_INT64_IMAGE_EXT: u32 = 5016;
     pub const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_NV: u32 = 5288;
     pub const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_NV: u32 = 5350;
+    /// `SPV_KHR_ray_query` (`Capability::RayQueryKHR`).
+    pub const CAP_RAY_QUERY_KHR: u32 = 4472;
+    /// The extension `CAP_RAY_QUERY_KHR` needs ([`OP_TYPE_RAY_QUERY_KHR`] and every
+    /// `OP_RAY_QUERY_*`).
+    pub const EXT_RAY_QUERY: &str = "SPV_KHR_ray_query";
 
     // Addressing & Memory Models
     pub const ADDR_LOGICAL: u32 = 0;
@@ -254,6 +259,7 @@ pub mod spv {
     pub const OP_TYPE_INT: u16 = 21;
     pub const OP_TYPE_FLOAT: u16 = 22;
     pub const OP_TYPE_VECTOR: u16 = 23;
+    pub const OP_TYPE_MATRIX: u16 = 24;
     pub const OP_TYPE_IMAGE: u16 = 25;
     pub const OP_TYPE_SAMPLER: u16 = 26;
     pub const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
@@ -437,6 +443,33 @@ pub mod spv {
     pub const OP_GROUP_NON_UNIFORM_QUAD_SWAP_VERTICAL: u16 = 367;
     pub const OP_GROUP_NON_UNIFORM_QUAD_SWAP_DIAGONAL: u16 = 368;
 
+    // SPV_KHR_ray_query (values from the `spirv` crate's autogen tables).
+    pub const OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR: u16 = 4447;
+    pub const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
+    pub const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+    pub const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
+    pub const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4475;
+    pub const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
+    pub const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
+    pub const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+    pub const OP_RAY_QUERY_GET_RAY_T_MIN_KHR: u16 = 6016;
+    pub const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u16 = 6020;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR: u16 = 6021;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR: u16 = 6027;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR: u16 = 6028;
+    pub const OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR: u16 = 6029;
+    pub const OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR: u16 = 6030;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR: u16 = 6031;
+    pub const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
+
     // GLSL.std.450 extended instructions
     pub const GLSL_ROUND: u32 = 1;
     pub const GLSL_ROUND_EVEN: u32 = 2;
@@ -522,6 +555,9 @@ pub struct SpirvWriter {
     ty_image: HashMap<ImageTypeKey, u32>,
     ty_sampler: Option<u32>,
     ty_sampled_image: HashMap<u32, u32>,
+    ty_matrix: HashMap<(u32, u32), u32>,
+    ty_ray_query: Option<u32>,
+    ty_accel: Option<u32>,
 
     const_true: Option<u32>,
     const_false: Option<u32>,
@@ -562,6 +598,9 @@ impl SpirvWriter {
             ty_image: HashMap::new(),
             ty_sampler: None,
             ty_sampled_image: HashMap::new(),
+            ty_matrix: HashMap::new(),
+            ty_ray_query: None,
+            ty_accel: None,
             const_true: None,
             const_false: None,
             const_u32: HashMap::new(),
@@ -732,6 +771,51 @@ impl SpirvWriter {
             &[id, elem, count],
         );
         self.ty_vec.insert((elem, count), id);
+        id
+    }
+
+    /// `OpTypeMatrix` of `cols` columns of the vector type `col_ty`.
+    pub fn ty_matrix(&mut self, col_ty: u32, cols: u32) -> u32 {
+        if let Some(&id) = self.ty_matrix.get(&(col_ty, cols)) {
+            return id;
+        }
+        let id = self.alloc_id();
+        emit_raw(
+            &mut self.types_globals,
+            spv::OP_TYPE_MATRIX,
+            &[id, col_ty, cols],
+        );
+        self.ty_matrix.insert((col_ty, cols), id);
+        id
+    }
+
+    /// `OpTypeRayQueryKHR`; declares the capability and extension it needs.
+    pub fn ty_ray_query(&mut self) -> u32 {
+        self.capability(spv::CAP_RAY_QUERY_KHR);
+        self.extension(spv::EXT_RAY_QUERY);
+        if let Some(id) = self.ty_ray_query {
+            return id;
+        }
+        let id = self.alloc_id();
+        emit_raw(&mut self.types_globals, spv::OP_TYPE_RAY_QUERY_KHR, &[id]);
+        self.ty_ray_query = Some(id);
+        id
+    }
+
+    /// `OpTypeAccelerationStructureKHR`; declares the capability and extension it needs.
+    pub fn ty_accel_struct(&mut self) -> u32 {
+        self.capability(spv::CAP_RAY_QUERY_KHR);
+        self.extension(spv::EXT_RAY_QUERY);
+        if let Some(id) = self.ty_accel {
+            return id;
+        }
+        let id = self.alloc_id();
+        emit_raw(
+            &mut self.types_globals,
+            spv::OP_TYPE_ACCELERATION_STRUCTURE_KHR,
+            &[id],
+        );
+        self.ty_accel = Some(id);
         id
     }
 

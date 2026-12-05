@@ -11,6 +11,7 @@
 pub mod alu;
 pub mod bda_records;
 mod cfg;
+pub mod rayquery;
 pub mod resources;
 pub mod stages;
 pub mod textures;
@@ -125,6 +126,10 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) heap_image_vars: HashMap<ImageTypeKey, u32>,
     /// Sampler heap runtime array (set 1 binding 0).
     pub(crate) sampler_heap_var: Option<u32>,
+    /// Acceleration-structure runtime array of the view heap (set 0 binding 0).
+    pub(crate) heap_accel_var: Option<u32>,
+    /// `allocateRayQuery` result -> (query variable, the `RayQuery<flags>` template flags).
+    pub(crate) ray_queries: HashMap<V, (u32, u32)>,
     /// Stage input variables keyed by `shader.inputs` index.
     pub(crate) input_vars: HashMap<u32, u32>,
     /// Pixel inputs (`shader.inputs` indices) read by `attributeAtVertex`:
@@ -380,6 +385,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         heap_ubo_var: None,
         heap_image_vars: HashMap::new(),
         sampler_heap_var: None,
+        heap_accel_var: None,
+        ray_queries: HashMap::new(),
         input_vars: HashMap::new(),
         per_vertex_inputs: Default::default(),
         output_vars: HashMap::new(),
@@ -616,7 +623,7 @@ fn emit_inst(ctx: &mut EmitCtx<'_>, inst_idx: u32) -> Result<(), String> {
     }
 }
 
-/// Dispatches `dx.op.*` calls to `resources`, `textures`, `stages`, or `alu`.
+/// Dispatches `dx.op.*` calls to `resources`, `rayquery`, `textures`, `stages`, or `alu`.
 fn emit_dx_call(
     ctx: &mut EmitCtx<'_>,
     inst_v: V,
@@ -630,6 +637,9 @@ fn emit_dx_call(
         .ok_or_else(|| format!("dx.op call `{fname}` missing constant opcode arg"))?;
 
     if let Some(r) = resources::try_emit_dx_op(ctx, inst_v, fname, opcode, ret_ty, args)? {
+        return Ok(r);
+    }
+    if let Some(r) = rayquery::try_emit_dx_op(ctx, inst_v, fname, opcode, args)? {
         return Ok(r);
     }
     if let Some(r) = textures::try_emit_dx_op(ctx, fname, opcode, ret_ty, args)? {
