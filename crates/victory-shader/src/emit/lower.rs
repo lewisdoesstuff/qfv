@@ -2920,7 +2920,7 @@ impl<'a> Lower<'a> {
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
-        let dxil = if crate::emit_spirv::maybe_capture_spirv(&self.s) {
+        let dxil = if crate::emit_spirv::maybe_capture_spirv(&mut self.s) {
             Vec::new()
         } else {
             self.s.finish()

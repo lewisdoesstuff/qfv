@@ -39,6 +39,7 @@ pub mod gpu_detile;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use ash::vk;
 use victory_formats::texture as formats;
@@ -71,6 +72,87 @@ pub fn not_done_counts() -> (u64, u64) {
         NOT_DONE_CARD_OWNED.load(Ordering::Relaxed),
         NOT_DONE_UNMAPPED.load(Ordering::Relaxed),
     )
+}
+
+/// `VICTORY_VK_GPU_DETILE` (`1`, `true`, `yes` or `on`; off when unset): Stage
+/// 4B, detile the larger subresources of [`record_upload`] on the GPU
+/// ([`gpu_detile`]) instead of on the CPU. Off by default, so a run A/Bs
+/// cleanly: `GPU_DETILE_SUBS` / `GPU_DETILE_BYTES` ([`gpu_detile_counts`])
+/// say whether it fired.
+pub fn gpu_detile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_GPU_DETILE").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    })
+}
+
+/// Smaller subresources stay on the CPU path: a compute dispatch (and its
+/// second ring piece) costs more than detiling a few KiB.
+const GPU_DETILE_MIN_BYTES: u64 = 16 * 1024;
+
+/// Subresources and linear (detiled) bytes [`record_upload`] has detiled on
+/// the GPU, since the process began.
+pub static GPU_DETILE_SUBS: AtomicU64 = AtomicU64::new(0);
+pub static GPU_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// `(subresources, bytes)` detiled on the GPU since the process began.
+pub fn gpu_detile_counts() -> (u64, u64) {
+    (
+        GPU_DETILE_SUBS.load(Ordering::Relaxed),
+        GPU_DETILE_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// The detile pipeline per device (by handle), made on first use with the
+/// gate on. `None`: its creation failed (said once; every upload then stays
+/// on the CPU). The staging slabs have device addresses but no
+/// `STORAGE_BUFFER` usage, so this is the device-address program
+/// ([`GpuDetiler::new_bda`]): no descriptor sets, nothing to ring.
+static DETILERS: Mutex<Vec<(u64, Option<&'static gpu_detile::GpuDetiler>)>> =
+    Mutex::new(Vec::new());
+
+fn detiler_for(d: &ash::Device) -> Option<&'static gpu_detile::GpuDetiler> {
+    let key = vk::Handle::as_raw(d.handle());
+    let mut all = DETILERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, made)) = all.iter().find(|(k, _)| *k == key) {
+        return *made;
+    }
+    let made = match gpu_detile::GpuDetiler::new_bda(d) {
+        Ok(g) => Some(&*Box::leak(Box::new(g))),
+        Err(e) => {
+            eprintln!("victory-vk: GPU detile pipeline failed ({e}); uploads detile on the CPU");
+            None
+        }
+    };
+    all.push((key, made));
+    made
+}
+
+/// Destroys `d`'s detile pipeline, if one was made. Call it before the
+/// device is destroyed (a new device with a reused handle would otherwise
+/// find the dead pipeline).
+///
+/// # Safety
+/// No pending work uses the pipeline.
+pub unsafe fn destroy_gpu_detiler(d: &ash::Device) {
+    let key = vk::Handle::as_raw(d.handle());
+    let mut all = DETILERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(at) = all.iter().position(|(k, _)| *k == key) else {
+        return;
+    };
+    if let (_, Some(g)) = all.swap_remove(at) {
+        // SAFETY: made by `Box::leak` in `detiler_for` and unreachable now
+        // (removed above); no pending work, per the contract.
+        unsafe {
+            g.destroy(d);
+            drop(Box::from_raw(std::ptr::from_ref(g).cast_mut()));
+        }
+    }
 }
 
 /// A texture source inside the page table's window with no home (a released
@@ -968,6 +1050,88 @@ struct Job {
     pieces: Vec<Piece>,
 }
 
+/// A job the GPU detiles (Stage 4B): the title's raw tiled bytes of the
+/// subresource go into this ring piece, the dispatch writes the linear rows
+/// into the job's `staged` piece, which the image copy then reads as before.
+struct GpuSrc {
+    /// The raw bytes (`bytes` of them, the piece is `bytes` rounded up to 4).
+    src: Staged,
+    bytes: usize,
+    params: gpu_detile::GpuDetileParams,
+    /// Texture-relative offset of the first raw byte (`range.start -
+    /// Source::address`): the shader addresses the texture from its byte 0.
+    delta: u64,
+}
+
+impl GpuSrc {
+    /// The raw piece as the slice the title's bytes are copied into.
+    ///
+    /// # Safety
+    /// Nothing else touches the piece (it is ours until its ticket is
+    /// committed and its epoch passes).
+    unsafe fn raw<'a>(&self) -> &'a mut [u8] {
+        // SAFETY: `src` is a ring piece of at least `bytes` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.src.ptr, self.bytes) }
+    }
+}
+
+/// Whether `job` is detiled on the GPU, and if so its raw ring piece. `None`
+/// (the CPU path): too small, a layout or pitch the shader cannot address, a
+/// title range that is not the whole span the shader reads (it is not
+/// robust), or no ring room for the second piece.
+fn gpu_source(
+    ring: &crate::mem::staging::StagingRing,
+    shape: &Shape,
+    src_address: u64,
+    job: &Job,
+) -> Option<GpuSrc> {
+    let sub = &job.sub;
+    let layout = &shape.layout;
+    if sub.bytes() < GPU_DETILE_MIN_BYTES
+        || sub.depth != 1
+        || sub.row_bytes % 4 != 0
+        || !gpu_detile::can_gpu_detile(layout)
+    {
+        return None;
+    }
+    // Rows land tight in the piece (`row_bytes` apart, as the copy reads them).
+    let params = gpu_detile::GpuDetileParams::for_layout(
+        layout,
+        sub.mip,
+        sub.layer,
+        0,
+        0,
+        u32::try_from(sub.row_bytes).ok()?,
+    )?;
+    let delta = sub.range.start.checked_sub(src_address)?;
+    let bytes = sub.range.end.checked_sub(sub.range.start)?;
+    let starts_at =
+        u64::from(params.array_slice) * u64::from(params.slice_size) + u64::from(params.mip_offset);
+    if u64::from(params.width) * u64::from(params.bpp) != sub.row_bytes
+        || u64::from(params.height) != sub.rows
+        || delta % 4 != 0
+        || delta != starts_at
+        || bytes < params.read_span()
+    {
+        return None;
+    }
+    let src = ring
+        .take(Direction::Up, bytes.next_multiple_of(4), STAGE_ALIGN)
+        .ok()?;
+    Some(GpuSrc {
+        src,
+        bytes: bytes as usize,
+        params,
+        delta,
+    })
+}
+
+/// Gives back the ring space of a call that failed before recording.
+fn cancel_gpu(ring: &crate::mem::staging::StagingRing, gpu: &[Option<GpuSrc>]) {
+    let tickets: Vec<Ticket> = gpu.iter().flatten().map(|g| g.src.ticket).collect();
+    ring.cancel(&tickets);
+}
+
 /// Detiles `subresources` of `t` from title memory into the staging ring and
 /// records the copies into `cb`. An `Exhausted` ring returns the
 /// subresources not done, for the next submission.
@@ -1077,40 +1241,66 @@ pub fn record_upload_ring(
         jobs.push(Job { index, sub, pieces });
     }
 
-    // Ring space, in order, until it runs out.
+    // Ring space, in order, until it runs out. A job the GPU detiles
+    // (`VICTORY_VK_GPU_DETILE`, Stage 4B) also takes a second piece for the
+    // raw tiled bytes; `staged[i]` stays the linear piece the image copy
+    // reads, whichever side detiled it.
+    let detiler = if gpu_detile_on() { detiler_for(d) } else { None };
     let mut staged: Vec<Staged> = Vec::with_capacity(jobs.len());
+    let mut gpu: Vec<Option<GpuSrc>> = Vec::with_capacity(jobs.len());
     let mut ring_full = false;
     for job in &jobs {
         match ring.take(Direction::Up, job.sub.bytes(), STAGE_ALIGN) {
-            Ok(s) => staged.push(s),
+            Ok(s) => {
+                staged.push(s);
+                gpu.push(detiler.and_then(|_| gpu_source(ring, &shape, src.address, job)));
+            }
             Err(Error::Exhausted(_)) => {
                 ring_full = true;
                 break;
             }
             Err(e) => {
                 cancel(ring, &staged);
+                cancel_gpu(ring, &gpu);
                 return Err(e);
             }
         }
     }
     jobs.truncate(staged.len());
+    let any_cpu = gpu.iter().any(Option::is_none);
 
-    // The title's bytes, detiled straight into the slabs.
+    // The title's bytes: detiled straight into the slabs on the CPU, or
+    // copied raw into the GPU jobs' source pieces.
     let size = shape.layout.size;
     let detiled = if class_b {
         let mine: Vec<&Piece> = jobs.iter().flat_map(|j| j.pieces.iter()).collect();
         let (vas, pages) = distinct_pages(&mine);
-        with_scratch(size as usize, |scratch| {
+        // Only the CPU jobs need the whole-texture scratch.
+        with_scratch(if any_cpu { size as usize } else { 0 }, |scratch| {
             let mut whole = true;
             engine.with_page_bytes(&pages, &mut |ptrs| {
-                whole = move_pieces(ptrs, &vas, &mine, src.address, scratch, false);
+                for (job, g) in jobs.iter().zip(&gpu) {
+                    let refs: Vec<&Piece> = job.pieces.iter().collect();
+                    whole &= match g {
+                        // SAFETY: the piece is ours (`GpuSrc::raw`).
+                        Some(g) => move_pieces(
+                            ptrs,
+                            &vas,
+                            &refs,
+                            job.sub.range.start,
+                            unsafe { g.raw() },
+                            false,
+                        ),
+                        None => move_pieces(ptrs, &vas, &refs, src.address, scratch, false),
+                    };
+                }
             });
             if !whole {
                 return Err(Error::Other(
                     "a title page vanished during an upload".into(),
                 ));
             }
-            detile_all(&shape, scratch, &jobs, &staged)
+            detile_all(&shape, scratch, &jobs, &staged, &gpu)
         })
     } else if engine.home_class(src.address) == Some(victory_mem::Class::CardArena) {
         // Class C: card memory seen through the BAR. Scattered CPU loads
@@ -1118,28 +1308,108 @@ pub fn record_upload_ring(
         // thread sat in `detile` over a class C source until the title's
         // heartbeat fired). Copy the bytes out in bulk with streaming loads
         // first, then detile from RAM.
-        with_scratch(size as usize, |scratch| {
-            // SAFETY: class C title memory at its own address, `size` bytes
-            // of the texture it is; `scratch` is `size` bytes.
-            unsafe {
-                crate::mem::bar::read_bar(
-                    scratch.as_mut_ptr(),
-                    src.address as usize as *const u8,
-                    size as usize,
-                )
-            };
-            BAR_READ_BYTES.fetch_add(size, Ordering::Relaxed);
-            detile_all(&shape, scratch, &jobs, &staged)
+        for (job, g) in jobs.iter().zip(&gpu) {
+            if let Some(g) = g {
+                // SAFETY: class C title memory at its own address, the
+                // subresource's `bytes`; the piece is ours and at least
+                // that long.
+                unsafe {
+                    crate::mem::bar::read_bar(
+                        g.src.ptr,
+                        job.sub.range.start as usize as *const u8,
+                        g.bytes,
+                    )
+                };
+                BAR_READ_BYTES.fetch_add(g.bytes as u64, Ordering::Relaxed);
+            }
+        }
+        with_scratch(if any_cpu { size as usize } else { 0 }, |scratch| {
+            if any_cpu {
+                // SAFETY: class C title memory at its own address, `size`
+                // bytes of the texture it is; `scratch` is `size` bytes.
+                unsafe {
+                    crate::mem::bar::read_bar(
+                        scratch.as_mut_ptr(),
+                        src.address as usize as *const u8,
+                        size as usize,
+                    )
+                };
+                BAR_READ_BYTES.fetch_add(size, Ordering::Relaxed);
+            }
+            detile_all(&shape, scratch, &jobs, &staged, &gpu)
         })
     } else {
-        // SAFETY: class A title memory at its own address (the
-        // module's contract), `size` bytes of the texture it is.
-        let tiled = unsafe { title_bytes(src.address, size) };
-        detile_all(&shape, tiled, &jobs, &staged)
+        for (job, g) in jobs.iter().zip(&gpu) {
+            if let Some(g) = g {
+                // SAFETY: class A title memory at its own address (the
+                // module's contract), the subresource's `bytes`; the piece is
+                // ours and at least that long; different allocations.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        job.sub.range.start as usize as *const u8,
+                        g.src.ptr,
+                        g.bytes,
+                    )
+                };
+            }
+        }
+        if any_cpu {
+            // SAFETY: class A title memory at its own address (the
+            // module's contract), `size` bytes of the texture it is.
+            let tiled = unsafe { title_bytes(src.address, size) };
+            detile_all(&shape, tiled, &jobs, &staged, &gpu)
+        } else {
+            Ok(())
+        }
     };
     if let Err(e) = detiled {
         cancel(ring, &staged);
+        cancel_gpu(ring, &gpu);
         return Err(e);
+    }
+
+    // The GPU jobs: one dispatch each (raw piece -> linear piece), then one
+    // barrier, compute writes -> the image copies' reads. The source pieces
+    // were written by the host before the submission (visible without a
+    // barrier). Runs on the release's prelude command buffer, which is on the
+    // device's one universal queue family (`Device::new` makes one pool), so
+    // compute is allowed.
+    if let Some(det) = detiler.filter(|_| gpu.iter().any(Option::is_some)) {
+        let address = |b: vk::Buffer| {
+            // SAFETY: a staging slab, made with `SHADER_DEVICE_ADDRESS`.
+            unsafe {
+                d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b))
+            }
+        };
+        let mut bytes = 0u64;
+        let mut subs = 0u64;
+        for (job, (s, g)) in jobs.iter().zip(staged.iter().zip(&gpu)) {
+            let Some(g) = g else { continue };
+            // Texture byte 0 sits `delta` before the raw piece's first byte.
+            let from = (address(g.src.buffer) + g.src.offset).wrapping_sub(g.delta);
+            let to = address(s.buffer) + s.offset;
+            // SAFETY: recording into `cb` outside a pass; both pieces are in
+            // slabs that live until the submission's epoch passes (their
+            // tickets go to the caller); the raw piece holds the span the
+            // shader reads (`gpu_source`), the linear piece the rows it writes.
+            unsafe { det.dispatch_bda(d, cb, &g.params, from, to) };
+            bytes += job.sub.bytes();
+            subs += 1;
+        }
+        let compute_done = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+        // SAFETY: recording into `cb`.
+        unsafe {
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().memory_barriers(&compute_done),
+            )
+        };
+        GPU_DETILE_SUBS.fetch_add(subs, Ordering::Relaxed);
+        GPU_DETILE_BYTES.fetch_add(bytes, Ordering::Relaxed);
     }
 
     // One barrier before the copies, the copies (one call per run of pieces
@@ -1191,6 +1461,7 @@ pub fn record_upload_ring(
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier))
         };
         tickets.extend(staged.iter().map(|s| s.ticket));
+        tickets.extend(gpu.iter().flatten().map(|g| g.src.ticket));
     }
 
     let done: HashSet<u32> = jobs.iter().map(|j| j.index).collect();
@@ -1241,9 +1512,21 @@ fn cancel(ring: &crate::mem::staging::StagingRing, staged: &[Staged]) {
 }
 
 /// Detiles each job's subresource from `tiled` (the whole texture, as the
-/// layout reads it) into its staged piece.
-fn detile_all(shape: &Shape, tiled: &[u8], jobs: &[Job], staged: &[Staged]) -> Result<()> {
-    for (job, s) in jobs.iter().zip(staged) {
+/// layout reads it) into its staged piece. A job in `gpu` is left for the
+/// GPU.
+fn detile_all(
+    shape: &Shape,
+    tiled: &[u8],
+    jobs: &[Job],
+    staged: &[Staged],
+    gpu: &[Option<GpuSrc>],
+) -> Result<()> {
+    for ((job, s), _) in jobs
+        .iter()
+        .zip(staged)
+        .zip(gpu)
+        .filter(|(_, g)| g.is_none())
+    {
         let sub = &job.sub;
         // SAFETY: `s` is a ring piece of `sub.bytes()` bytes that nothing
         // else touches until its ticket is committed and its epoch passes.

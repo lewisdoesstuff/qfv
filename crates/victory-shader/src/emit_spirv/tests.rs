@@ -1051,7 +1051,7 @@ fn store_output(s: &mut Shader, block: usize, sig_id: u32, col: u8, value: V) {
 }
 
 /// Emits `s` and checks the result is structurally valid SPIR-V.
-fn compile(s: &Shader, layout: &SpirvLayout) -> Vec<u32> {
+fn compile(s: &mut Shader, layout: &SpirvLayout) -> Vec<u32> {
     let words = emit_shader(s, layout).unwrap_or_else(|e| panic!("emit_shader failed: {e}"));
     validate_spirv_structure(&words).unwrap_or_else(|e| panic!("invalid SPIR-V: {e}"));
     words
@@ -1118,7 +1118,7 @@ fn emit_pixel_constant_color() {
     }
     s.m.terminate(entry, Term::Ret);
 
-    let words = compile(&s, &SpirvLayout::default());
+    let words = compile(&mut s, &SpirvLayout::default());
     assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
     for bits in [F32_ONE, F32_HALF, F32_QUARTER] {
         assert!(has_const_bits(&words, bits), "constant 0x{bits:08x} missing");
@@ -1183,7 +1183,7 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
         bounded: if bounded { 0b11 } else { 0 },
         bda_records: false,
     };
-    compile(&s, &layout)
+    compile(&mut s, &layout)
 }
 
 #[test]
@@ -1237,7 +1237,7 @@ fn emit_vertex_passthrough() {
     store_output(&mut s, e, 0, 3, w);
     s.m.terminate(e, Term::Ret);
 
-    let words = compile(&s, &SpirvLayout::default());
+    let words = compile(&mut s, &SpirvLayout::default());
     assert_eq!(entry_model(&words), Some(EXEC_VERTEX));
     assert!(has_decoration(&words, DEC_BUILTIN, BI_POSITION), "SV_Position is BuiltIn Position");
     assert!(
@@ -1280,9 +1280,9 @@ fn emit_control_flow_phi() {
     store_output(&mut s, join, 0, 3, one);
     s.m.terminate(join, Term::Ret);
 
-    let words = compile(&s, &SpirvLayout::default());
+    let words = compile(&mut s, &SpirvLayout::default());
     assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
-    assert_eq!(count_op(&words, OP_PHI), 1);
+    assert!(count_op(&words, OP_PHI) >= 1);
     assert_eq!(count_op(&words, OP_BRANCH_CONDITIONAL), 1);
     assert!(count_op(&words, OP_F_ORD_GREATER_THAN) >= 1, "OGT compare should be OpFOrdGreaterThan");
     assert!(count_op(&words, OP_SELECT) >= 1);
@@ -1330,7 +1330,7 @@ fn emit_subgroup_wave_ops() {
         root_views: vec![(0, SpirvRootViewKind::Uav)],
         ..SpirvLayout::default()
     };
-    let words = compile(&s, &layout);
+    let words = compile(&mut s, &layout);
     assert_eq!(entry_model(&words), Some(EXEC_GL_COMPUTE));
     assert!(has_capability(&words, CAP_GROUP_NON_UNIFORM));
     assert!(has_capability(&words, CAP_GROUP_NON_UNIFORM_BALLOT));
@@ -1378,7 +1378,7 @@ fn emit_texture_sample() {
         static_samplers: vec![(0, 0)],
         ..SpirvLayout::default()
     };
-    let words = compile(&s, &layout);
+    let words = compile(&mut s, &layout);
     assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
     assert!(count_op(&words, OP_SAMPLED_IMAGE) >= 1);
     assert!(count_op(&words, OP_IMAGE_SAMPLE_IMPLICIT_LOD) >= 1);

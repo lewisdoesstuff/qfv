@@ -59,6 +59,10 @@ use crate::error::{Error, Result};
 /// Push-constant bytes of [`GpuDetileParams`].
 pub const PUSH_BYTES: u32 = 64;
 const PUSH_WORDS: usize = 16;
+/// The device-address variant ([`GpuDetiler::new_bda`]) appends two 64-bit
+/// buffer addresses (source, destination; low word first) to the block.
+pub const PUSH_BYTES_BDA: u32 = 80;
+const PUSH_WORDS_BDA: usize = 20;
 /// The 5-bit pattern code of an address bit no coordinate uses.
 const NONE: u32 = 31;
 /// Swizzle modes from here on are the XOR (`_T`, `_X`) ones
@@ -253,6 +257,19 @@ impl GpuDetileParams {
         [words.div_ceil(GROUP), self.height.div_ceil(GROUP)]
     }
 
+    /// Upper bound of the source bytes the dispatch reads, counted from
+    /// `array_slice * slice_size + mip_offset` of the texture (whole blocks:
+    /// the block rows the mip and its tail offset touch, `tiled_pitch_blocks`
+    /// blocks each). The shader is not robust: a caller that uploads only part
+    /// of the texture keeps at least this much.
+    pub fn read_span(&self) -> u64 {
+        let bh_log2 = (self.geometry >> 4) & 15;
+        let tail_y = (self.geometry >> 16) & 255;
+        let block_log2 = (self.geometry >> 24) & 31;
+        let rows = u64::from(self.height + tail_y).div_ceil(1 << bh_log2);
+        (rows * u64::from(self.tiled_pitch_blocks)) << block_log2
+    }
+
     /// The push-constant words in shader order.
     pub fn words(&self) -> [u32; PUSH_WORDS] {
         [
@@ -283,6 +300,27 @@ impl GpuDetileParams {
         }
         out
     }
+
+    /// The push block of the device-address program: [`words`] then the
+    /// addresses of byte 0 of the tiled source (texture-relative offsets are
+    /// added to it, so it may point before the buffer the bytes sit in, as
+    /// long as every byte the shader reads is inside it) and of row 0 of the
+    /// destination. Both are 4-byte aligned.
+    ///
+    /// [`words`]: GpuDetileParams::words
+    pub fn to_bytes_bda(&self, src_address: u64, dst_address: u64) -> [u8; PUSH_BYTES_BDA as usize] {
+        let mut out = [0u8; PUSH_BYTES_BDA as usize];
+        let tail = [
+            src_address as u32,
+            (src_address >> 32) as u32,
+            dst_address as u32,
+            (dst_address >> 32) as u32,
+        ];
+        for (chunk, w) in out.chunks_exact_mut(4).zip(self.words().into_iter().chain(tail)) {
+            chunk.copy_from_slice(&w.to_ne_bytes());
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +340,9 @@ struct Spv {
     p_pc_u32: u32,
     pc_var: u32,
     p_sb_u32: u32,
+    /// Device-address variant: the buffers are `PhysicalStorageBuffer`
+    /// pointers built from push constants (loads and stores say `Aligned 4`).
+    bda: bool,
 }
 
 fn op(to: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
@@ -415,6 +456,25 @@ impl Spv {
         r
     }
 
+    /// A word of the source buffer (`Aligned 4` through a device address).
+    fn load_buf(&mut self, ptr: u32) -> u32 {
+        if !self.bda {
+            return self.load(self.t_u32, ptr);
+        }
+        let r = self.id();
+        op(&mut self.code, 61, &[self.t_u32, r, ptr, 2, 4]);
+        r
+    }
+
+    /// Stores a word to the destination buffer.
+    fn store_buf(&mut self, ptr: u32, value: u32) {
+        if self.bda {
+            op(&mut self.code, 62, &[ptr, value, 2, 4]);
+        } else {
+            op(&mut self.code, 62, &[ptr, value]);
+        }
+    }
+
     /// Push constant word `i`.
     fn push(&mut self, i: u32) -> u32 {
         let k = self.k(i);
@@ -472,6 +532,22 @@ impl Spv {
 /// Invocation `(gx, gy)` writes word `gx` of row `gy`. Capabilities: `Shader`
 /// only (no 8/16-bit storage, no int64, no ExtInst).
 pub fn build_detile_spirv() -> Vec<u32> {
+    build_spirv(false)
+}
+
+/// The same program reading and writing through buffer device addresses
+/// (`PhysicalStorageBuffer64`, capability `PhysicalStorageBufferAddresses`,
+/// core in Vulkan 1.2 with `bufferDeviceAddress`; no `Int64`): no
+/// descriptors, and the push block is [`PUSH_BYTES_BDA`] bytes: the 16
+/// words of [`GpuDetileParams`], then the source and destination addresses
+/// as two words each (see [`GpuDetileParams::to_bytes_bda`]). The pointers
+/// are `OpBitcast` from `uvec2`. For staging slabs, which have
+/// `SHADER_DEVICE_ADDRESS` but not `STORAGE_BUFFER`.
+pub fn build_detile_bda_spirv() -> Vec<u32> {
+    build_spirv(true)
+}
+
+fn build_spirv(bda: bool) -> Vec<u32> {
     let mut s = Spv {
         next: 1,
         annotations: vec![],
@@ -483,7 +559,12 @@ pub fn build_detile_spirv() -> Vec<u32> {
         p_pc_u32: 0,
         pc_var: 0,
         p_sb_u32: 0,
+        bda,
     };
+    // Storage class of the two buffers: StorageBuffer (12) or
+    // PhysicalStorageBuffer (5349).
+    let sb_class = if bda { 5349 } else { 12 };
+    let push_words = if bda { PUSH_WORDS_BDA } else { PUSH_WORDS };
     // Types and variables.
     let t_void = s.id();
     op(&mut s.globals, 19, &[t_void]);
@@ -506,18 +587,30 @@ pub fn build_detile_spirv() -> Vec<u32> {
     let t_dst = s.id();
     op(&mut s.globals, 30, &[t_dst, t_rt]);
     let p_src = s.id();
-    op(&mut s.globals, 32, &[p_src, 12, t_src]);
+    op(&mut s.globals, 32, &[p_src, sb_class, t_src]);
     let p_dst = s.id();
-    op(&mut s.globals, 32, &[p_dst, 12, t_dst]);
-    let src_var = s.id();
-    op(&mut s.globals, 59, &[p_src, src_var, 12]);
-    let dst_var = s.id();
-    op(&mut s.globals, 59, &[p_dst, dst_var, 12]);
+    op(&mut s.globals, 32, &[p_dst, sb_class, t_dst]);
+    // Descriptor program: the two buffers are variables. Address program:
+    // `src_var` / `dst_var` are set to the pointer values built in `main`.
+    let (mut src_var, mut dst_var) = (0, 0);
+    if !bda {
+        src_var = s.id();
+        op(&mut s.globals, 59, &[p_src, src_var, 12]);
+        dst_var = s.id();
+        op(&mut s.globals, 59, &[p_dst, dst_var, 12]);
+    }
+    let t_uv2 = if bda {
+        let id = s.id();
+        op(&mut s.globals, 23, &[id, s.t_u32, 2]);
+        id
+    } else {
+        0
+    };
     s.p_sb_u32 = s.id();
-    op(&mut s.globals, 32, &[s.p_sb_u32, 12, s.t_u32]);
+    op(&mut s.globals, 32, &[s.p_sb_u32, sb_class, s.t_u32]);
     let t_pc = s.id();
     let mut members = vec![t_pc];
-    members.extend(std::iter::repeat_n(s.t_u32, PUSH_WORDS));
+    members.extend(std::iter::repeat_n(s.t_u32, push_words));
     op(&mut s.globals, 30, &members);
     let p_pc = s.id();
     op(&mut s.globals, 32, &[p_pc, 9, t_pc]);
@@ -537,12 +630,14 @@ pub fn build_detile_spirv() -> Vec<u32> {
     op(a, 72, &[t_src, 0, 24]); // member 0 NonWritable
     op(a, 71, &[t_dst, 2]);
     op(a, 72, &[t_dst, 0, 35, 0]);
-    op(a, 71, &[src_var, 34, 0]); // DescriptorSet 0
-    op(a, 71, &[src_var, 33, 0]); // Binding 0
-    op(a, 71, &[dst_var, 34, 0]);
-    op(a, 71, &[dst_var, 33, 1]);
+    if !bda {
+        op(a, 71, &[src_var, 34, 0]); // DescriptorSet 0
+        op(a, 71, &[src_var, 33, 0]); // Binding 0
+        op(a, 71, &[dst_var, 34, 0]);
+        op(a, 71, &[dst_var, 33, 1]);
+    }
     op(a, 71, &[t_pc, 2]);
-    for i in 0..PUSH_WORDS as u32 {
+    for i in 0..push_words as u32 {
         op(a, 72, &[t_pc, i, 35, 4 * i]);
     }
 
@@ -570,6 +665,19 @@ pub fn build_detile_spirv() -> Vec<u32> {
     let pitch_blocks = s.push(11);
     let geometry = s.push(12);
     let pat = [s.push(13), s.push(14), s.push(15)];
+    if bda {
+        // The two buffer pointers: `OpBitcast` of the address's two words.
+        let ptr_of = |s: &mut Spv, lo: u32, ty: u32| {
+            let (lo, hi) = (s.push(lo), s.push(lo + 1));
+            let pair = s.id();
+            op(&mut s.code, 80, &[t_uv2, pair, lo, hi]); // OpCompositeConstruct
+            let ptr = s.id();
+            op(&mut s.code, 124, &[ty, ptr, pair]); // OpBitcast
+            ptr
+        };
+        src_var = ptr_of(&mut s, 16, p_src);
+        dst_var = ptr_of(&mut s, 18, p_dst);
+    }
 
     let v = s.load(t_v3, gid_var);
     let (gx, gy) = (s.id(), s.id());
@@ -675,7 +783,7 @@ pub fn build_detile_spirv() -> Vec<u32> {
     let word = s.shr_k(byte, 2);
     let word = s.add(word, word_in_element);
     let ptr = s.word_ptr(src_var, word);
-    let w = s.load(s.t_u32, ptr);
+    let w = s.load_buf(ptr);
     let low = s.and_k(byte, 3);
     let shift = s.shl(low, k3);
     let w = s.shr(w, shift);
@@ -700,7 +808,7 @@ pub fn build_detile_spirv() -> Vec<u32> {
     let row_word = s.shr_k(row_at, 2);
     let out = s.add(row_word, gx);
     let ptr = s.word_ptr(dst_var, out);
-    op(&mut s.code, 62, &[ptr, acc]);
+    s.store_buf(ptr, acc);
     s.branch(exit);
     s.label(exit);
     op(&mut s.code, 253, &[]);
@@ -708,13 +816,20 @@ pub fn build_detile_spirv() -> Vec<u32> {
 
     let mut out = vec![0x0723_0203, 0x0001_0600, 0, s.next, 0];
     op(&mut out, 17, &[1]); // Capability Shader
-    op(&mut out, 14, &[0, 1]); // Logical GLSL450
-    // EntryPoint GLCompute %main "main" + every global it uses.
-    op(
-        &mut out,
-        15,
-        &[5, main, 0x6e69_616d, 0, gid_var, src_var, dst_var, s.pc_var],
-    );
+    if bda {
+        op(&mut out, 17, &[5347]); // Capability PhysicalStorageBufferAddresses
+        op(&mut out, 14, &[5348, 1]); // PhysicalStorageBuffer64 GLSL450
+    } else {
+        op(&mut out, 14, &[0, 1]); // Logical GLSL450
+    }
+    // EntryPoint GLCompute %main "main" + every global variable it uses
+    // (the buffers are variables only in the descriptor program).
+    let mut entry = vec![5, main, 0x6e69_616d, 0, gid_var];
+    if !bda {
+        entry.extend([src_var, dst_var]);
+    }
+    entry.push(s.pc_var);
+    op(&mut out, 15, &entry);
     op(&mut out, 16, &[main, 17, GROUP, GROUP, 1]); // LocalSize
     out.extend_from_slice(&s.annotations);
     out.extend_from_slice(&s.globals);
@@ -736,7 +851,20 @@ pub struct GpuDetiler {
 }
 
 impl GpuDetiler {
+    /// The descriptor-set program (two storage buffers in set 0).
     pub fn new(device: &ash::Device) -> Result<GpuDetiler> {
+        Self::build(device, false)
+    }
+
+    /// The device-address program ([`build_detile_bda_spirv`]): no
+    /// descriptors (`set_layout` is null), an [`PUSH_BYTES_BDA`]-byte push
+    /// block. Needs `bufferDeviceAddress` (the device always has it); use
+    /// [`GpuDetiler::dispatch_bda`].
+    pub fn new_bda(device: &ash::Device) -> Result<GpuDetiler> {
+        Self::build(device, true)
+    }
+
+    fn build(device: &ash::Device, bda: bool) -> Result<GpuDetiler> {
         let binding = |i: u32| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(i)
@@ -747,26 +875,27 @@ impl GpuDetiler {
         let bindings = [binding(0), binding(1)];
         // SAFETY: valid create infos; every object made here is destroyed on
         // the error paths or by `destroy`.
-        let set_layout = unsafe {
-            device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )
+        let set_layout = if bda {
+            Ok(vk::DescriptorSetLayout::null())
+        } else {
+            unsafe {
+                device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+            }
         }
         .map_err(|r| Error::vk("vkCreateDescriptorSetLayout", r))?;
         let sets = [set_layout];
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(PUSH_BYTES)];
+            .size(if bda { PUSH_BYTES_BDA } else { PUSH_BYTES })];
+        let mut lci = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push);
+        if !bda {
+            lci = lci.set_layouts(&sets);
+        }
         // SAFETY: as above.
-        let layout = unsafe {
-            device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&sets)
-                    .push_constant_ranges(&push),
-                None,
-            )
-        };
+        let layout = unsafe { device.create_pipeline_layout(&lci, None) };
         let layout = match layout {
             Ok(l) => l,
             Err(r) => {
@@ -775,7 +904,11 @@ impl GpuDetiler {
                 return Err(Error::vk("vkCreatePipelineLayout", r));
             }
         };
-        let code = build_detile_spirv();
+        let code = if bda {
+            build_detile_bda_spirv()
+        } else {
+            build_detile_spirv()
+        };
         // SAFETY: the words are a complete SPIR-V module (`build_detile_spirv`).
         let module = unsafe {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
@@ -887,6 +1020,44 @@ impl GpuDetiler {
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 &p.to_bytes(),
+            );
+            device.cmd_dispatch(cb, gx, gy, 1);
+        }
+    }
+
+    /// [`dispatch`] for a pipeline made by [`GpuDetiler::new_bda`]: bind,
+    /// push the params and the two buffer addresses, dispatch. The caller
+    /// orders the source's availability before and the destination's
+    /// visibility after (compute -> transfer or the next reader).
+    ///
+    /// # Safety
+    /// `cb` is recording; `src_address` (byte 0 of the texture: texture-
+    /// relative offsets are added to it) and `dst_address` (row 0) are
+    /// 4-byte aligned device addresses of buffers with
+    /// `SHADER_DEVICE_ADDRESS` that stay alive until the work retires, and
+    /// every byte the shader reads (the texture's bytes of `p`) and writes
+    /// (`height` rows of `pitch_bytes`, the last one `width * bpp` rounded up
+    /// to 4) is inside them (the shader is not robust).
+    ///
+    /// [`dispatch`]: GpuDetiler::dispatch
+    pub unsafe fn dispatch_bda(
+        &self,
+        device: &ash::Device,
+        cb: vk::CommandBuffer,
+        p: &GpuDetileParams,
+        src_address: u64,
+        dst_address: u64,
+    ) {
+        let [gx, gy] = p.groups();
+        // SAFETY: per the contract above.
+        unsafe {
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            device.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &p.to_bytes_bda(src_address, dst_address),
             );
             device.cmd_dispatch(cb, gx, gy, 1);
         }
@@ -1157,7 +1328,23 @@ mod tests {
 
     #[test]
     fn spirv_has_a_valid_header_and_structure() {
-        let w = build_detile_spirv();
+        check_spirv(&build_detile_spirv(), 1);
+        // The device-address program adds PhysicalStorageBufferAddresses.
+        check_spirv(&build_detile_bda_spirv(), 2);
+    }
+
+    #[test]
+    fn bda_push_block_appends_the_addresses() {
+        let layout = make_layout(formats::Swizzle::SW_4KB_D, 40, 9, 1, 1, 8);
+        let p = GpuDetileParams::for_layout(&layout, 0, 0, 0, 0, 320).unwrap();
+        let b = p.to_bytes_bda(0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00);
+        assert_eq!(&b[..64], &p.to_bytes()[..]);
+        let word = |i: usize| u32::from_ne_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!([word(16), word(17)], [0x5566_7788, 0x1122_3344]);
+        assert_eq!([word(18), word(19)], [0xDDEE_FF00, 0x99AA_BBCC]);
+    }
+
+    fn check_spirv(w: &[u32], want_caps: usize) {
         assert_eq!(w[0], 0x0723_0203, "magic");
         assert_eq!(w[1], 0x0001_0600, "SPIR-V 1.6");
         assert_eq!(w[4], 0, "schema");
@@ -1175,7 +1362,9 @@ mod tests {
                 // Result ids sit first (types, constants, variables) or
                 // second (everything with a result type).
                 19..=21 | 23 | 29 | 30 | 32 | 33 => max_result = max_result.max(w[at + 1]),
-                43 | 54 | 59 | 61 | 65 | 81 | 128..=200 => max_result = max_result.max(w[at + 2]),
+                43 | 54 | 59 | 61 | 65 | 80 | 81 | 124 | 128..=200 => {
+                    max_result = max_result.max(w[at + 2])
+                }
                 _ => {}
             }
             last = opcode;
@@ -1183,7 +1372,7 @@ mod tests {
         }
         assert_eq!(at, w.len(), "instruction stream ends on a word boundary");
         assert_eq!(last, 56, "ends with OpFunctionEnd");
-        assert_eq!((caps, entries, local_size), (1, 1, true));
+        assert_eq!((caps, entries, local_size), (want_caps, 1, true));
         assert!(max_result < bound, "ids {max_result} below the bound {bound}");
     }
 
