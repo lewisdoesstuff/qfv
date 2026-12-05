@@ -437,7 +437,14 @@ impl CmdArena {
         let align = align.max(1);
         let (ring, at) = loop {
             let Some(r) = self.rv_rings.get_mut(self.rv_at) else {
-                self.rv_rings.push(RvRing::new(dev, size)?);
+                // Double each overflow ring up to 2 MiB so heavy arenas don't
+                // accumulate dozens of tiny 64 KiB allocations.
+                let want = self
+                    .rv_rings
+                    .last()
+                    .map_or(size, |prev| (prev.buf.size / 2).max(size))
+                    .min(512 << 10);
+                self.rv_rings.push(RvRing::new(dev, want)?);
                 continue;
             };
             let at = r.used.next_multiple_of(align);
@@ -624,6 +631,15 @@ impl CmdArenaPool {
                     a.ring_at = 0;
                     a.table_rows = 0;
                     // The previous list has run: its set-2 records are free.
+                    // Keep only the largest ring so arenas don't hoard stacks
+                    // of superseded 64 KiB rings across the run.
+                    if a.rv_rings.len() > 1 {
+                        let keep = a.rv_rings.pop().unwrap();
+                        for r in a.rv_rings.drain(..) {
+                            dev.free(&r.buf);
+                        }
+                        a.rv_rings.push(keep);
+                    }
                     for r in &mut a.rv_rings {
                         r.used = 0;
                     }

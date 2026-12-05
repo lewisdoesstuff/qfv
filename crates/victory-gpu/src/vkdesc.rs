@@ -485,6 +485,10 @@ const HAS_TEXEL: u8 = 0x80;
 /// zero (Stage 4A Phase 2: slots that never had one skip the mirror's compare).
 const HAS_REC: u8 = 0x20;
 
+/// Bit 4 of `Table::kinds[slot]`: `b.strides` holds a non-zero stride/address
+/// entry for this slot (skips WC `b.strides.clear` writes on BDA-skipped slots).
+const HAS_STRIDE: u8 = 0x10;
+
 fn code(k: NullKind) -> u8 {
     match k {
         NullKind::SampledImage => 1,
@@ -497,7 +501,7 @@ fn code(k: NullKind) -> u8 {
 }
 
 fn kind_from(code: u8) -> Option<NullKind> {
-    Some(match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC) {
+    Some(match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC | HAS_STRIDE) {
         1 => NullKind::SampledImage,
         2 => NullKind::StorageImage,
         3 => NullKind::UniformTexel,
@@ -2932,6 +2936,7 @@ fn write_view(
     let had_texel = before_raw & HAS_TEXEL != 0;
     let had_title = before_raw & HAS_TITLE != 0;
     let had_rec = before_raw & HAS_REC != 0;
+    let had_stride = before_raw & HAS_STRIDE != 0;
     let was_image = before.is_some_and(is_image_kind);
     // r1v: binding 1 (the texel array) follows every write of the slot: a
     // typed view's texel descriptor, else a texel null.
@@ -2948,7 +2953,7 @@ fn write_view(
                 }
                 count(NULLS, 1);
             }
-            if is_buffer_view(kind) {
+            if had_stride {
                 b.strides.clear(index);
             }
             if texel_array && had_texel {
@@ -3004,7 +3009,7 @@ fn write_view(
                             });
                             kind_cell.store(code(NullKind::Uniform) | HAS_REC, Relaxed);
                             bda.store_record(index, &rec);
-                            if before.is_some_and(is_buffer_view) {
+                            if had_stride {
                                 b.strides.clear(index);
                             }
                             if texel_array && had_texel {
@@ -3065,7 +3070,7 @@ fn write_view(
                         });
                         kind_cell.store(code(kind) | HAS_REC, Relaxed);
                         bda.store_record(index, &rec);
-                        if before.is_some_and(is_buffer_view) {
+                        if had_stride {
                             b.strides.clear(index);
                         }
                         if texel_array && had_texel {
@@ -3169,15 +3174,23 @@ fn write_view(
             bda.store_record(index, &rec);
         }
     }
+    let has_stride = match strides {
+        Some((stride, address)) if is_buffer_view(now) => {
+            b.strides.set(index, stride, address);
+            true
+        }
+        _ => {
+            if had_stride {
+                b.strides.clear(index);
+            }
+            false
+        }
+    };
     let flags = (if has_texel { HAS_TEXEL } else { 0 })
         | (if now_has_title { HAS_TITLE } else { 0 })
-        | (if has_rec { HAS_REC } else { 0 });
+        | (if has_rec { HAS_REC } else { 0 })
+        | (if has_stride { HAS_STRIDE } else { 0 });
     kind_cell.store(code(now) | flags, Relaxed);
-    match strides {
-        Some((stride, address)) if is_buffer_view(now) => b.strides.set(index, stride, address),
-        _ if before.is_some_and(is_buffer_view) => b.strides.clear(index),
-        _ => {}
-    }
     bucket
 }
 

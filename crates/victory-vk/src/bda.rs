@@ -240,8 +240,10 @@ impl BdaState {
         }
         // SAFETY: slot `i`'s 32 bytes of the mirror's mapping.
         unsafe { std::ptr::copy_nonoverlapping(q.as_ptr(), self.mirror_qword(base), 4) };
-        self.high_water.fetch_max(slot + 1, Relaxed);
-        self.records_n.fetch_add(1, Relaxed);
+        let next = slot + 1;
+        if next > self.high_water.load(Relaxed) {
+            self.high_water.fetch_max(next, Relaxed);
+        }
     }
 
     /// A zero record (decodes to nothing: size 0) in slot `slot`.
@@ -339,6 +341,24 @@ impl BdaState {
         let Some((first, last)) = Self::span(address, len) else {
             return false;
         };
+        // Lock-free fast path: if every page already holds `entry` and the
+        // expected published bit (especially hot for Class B `section == true`
+        // views where `pages_ready` returns false), skip the global mutex and
+        // WC writes completely.
+        let want_pub = u64::from(!section);
+        let mut all_match = true;
+        for p in first..=last {
+            let entry = card.wrapping_add(((p as u64) << PAGE_SHIFT).wrapping_sub(address));
+            if self.page_shadow[p].load(Relaxed) != entry
+                || ((self.published[p / 64].load(Relaxed) >> (p % 64)) & 1) != want_pub
+            {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return true;
+        }
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let (mut fresh, mut conflicts) = (0u64, 0u64);
         for p in first..=last {
