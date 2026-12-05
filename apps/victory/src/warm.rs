@@ -68,6 +68,11 @@ pub fn run(o: Options) -> Result<()> {
         // SAFETY: set before any thread of ours reads the environment (the
         // backend is chosen on its first use, below).
         unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
+        if std::env::var_os("VICTORY_VK_MONOLITHIC").is_none() {
+            // SAFETY: as above; monolithic warm avoids GPL library retention
+            // in VRAM and makes all warmed graphics pipelines LRU-evictable.
+            unsafe { std::env::set_var("VICTORY_VK_MONOLITHIC", "1") };
+        }
         if let Some(j) = o.jobs {
             // SAFETY: as above.
             unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", j.to_string()) };

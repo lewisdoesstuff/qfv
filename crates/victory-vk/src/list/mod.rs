@@ -1307,6 +1307,15 @@ pub struct Recorder {
     pass_area: vk::Rect2D,
     pass_layers: u32,
     open_queries: u32,
+    /// Deferred memory barrier coalesced across back-to-back `barrier()` /
+    /// `full_barrier()` / post-op barriers and flushed once before the next
+    /// GPU command outside a render pass.
+    pending_barrier: Option<(
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+    )>,
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
 }
@@ -1389,6 +1398,7 @@ impl Recorder {
             pass_area: vk::Rect2D::default(),
             pass_layers: 1,
             open_queries: 0,
+            pending_barrier: None,
             fail: None,
         })
         .map(|mut r: Recorder| {
@@ -1469,11 +1479,50 @@ impl Recorder {
         }
     }
 
+    /// Merges a pipeline memory barrier into `self.pending_barrier` so
+    /// back-to-back barriers coalesce into one `vkCmdPipelineBarrier2`.
+    #[inline]
+    fn queue_barrier(
+        &mut self,
+        ss: vk::PipelineStageFlags2,
+        sa: vk::AccessFlags2,
+        ds: vk::PipelineStageFlags2,
+        da: vk::AccessFlags2,
+    ) {
+        self.pending_barrier = Some(match self.pending_barrier {
+            Some((pss, psa, pds, pda)) => (pss | ss, psa | sa, pds | ds, pda | da),
+            None => (ss, sa, ds, da),
+        });
+    }
+
+    /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass).
+    #[inline]
+    fn flush_barrier(&mut self) {
+        let Some((ss, sa, ds, da)) = self.pending_barrier.take() else {
+            return;
+        };
+        debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(ds)
+            .dst_access_mask(da)];
+        // SAFETY: `self.cb` is recording outside a render pass.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&mb),
+            );
+        }
+        self.tracker.recorded += 1;
+    }
+
     /// Begins the pass over the shadowed targets (`LOAD`) unless one is open.
     fn ensure_pass(&mut self) {
         if self.pass_open {
             return;
         }
+        self.flush_barrier();
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -1766,6 +1815,7 @@ impl Recorder {
             return false;
         };
         self.end_pass();
+        self.flush_barrier();
         self.bind_pipeline(CMP, &p);
         if !self.root_views_ready(CMP, &p) || !self.bind_heaps(CMP, &p) {
             return false;
@@ -2023,17 +2073,22 @@ impl Recorder {
             .regions(&region);
         // SAFETY: recording outside a pass; the image rests in GENERAL and is
         // held by the list, the buffer is the caller's until the list has run.
+        self.queue_barrier(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
+        self.flush_barrier();
         unsafe {
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&all),
-            );
             self.dev.cmd_copy_image_to_buffer2(self.cb, &info);
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&all),
-            );
         }
+        self.queue_barrier(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
         true
     }
 
@@ -2398,28 +2453,18 @@ impl Recorder {
         };
         if at == indirect::ClampAt::Inline {
             self.end_pass();
+            // The clamp reads what the writers before it wrote (the title's
+            // own barrier only reaches the indirect stage).
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            self.queue_barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, S::COMPUTE_SHADER, A::SHADER_READ);
+            self.flush_barrier();
             let clamp = match self.pool.clamp(dev) {
                 Ok(c) => c,
                 Err(e) => {
                     self.fail = Some(e);
                     return;
                 }
-            };
-            // The clamp reads what the writers before it wrote (the title's
-            // own barrier only reaches the indirect stage).
-            use vk::AccessFlags2 as A;
-            use vk::PipelineStageFlags2 as S;
-            let before = [vk::MemoryBarrier2::default()
-                .src_stage_mask(S::ALL_COMMANDS)
-                .src_access_mask(A::MEMORY_WRITE)
-                .dst_stage_mask(S::COMPUTE_SHADER)
-                .dst_access_mask(A::SHADER_READ)];
-            // SAFETY: recording outside a pass.
-            unsafe {
-                self.dev.cmd_pipeline_barrier2(
-                    self.cb,
-                    &vk::DependencyInfo::default().memory_barriers(&before),
-                )
             };
             clamp.record_inline(&self.dev, self.cb, &entry);
             // The clamp bound its own compute pipeline and pushed its own
@@ -2512,6 +2557,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::CopyBuffer, dst.1);
         let region = [vk::BufferCopy2::default()
             .src_offset(src.1)
@@ -2532,6 +2578,7 @@ impl Recorder {
             self.may_write = true;
         }
         self.end_pass();
+        self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::CopyImage, 0);
         let info = vk::CopyImageInfo2::default()
             .src_image(src)
@@ -2554,6 +2601,7 @@ impl Recorder {
             self.may_write = true;
         }
         self.end_pass();
+        self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::BufferToImage, 0);
         let info = vk::CopyBufferToImageInfo2::default()
             .src_buffer(src)
@@ -2573,6 +2621,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::ImageToBuffer, 0);
         let info = vk::CopyImageToBufferInfo2::default()
             .src_image(src)
@@ -2590,6 +2639,7 @@ impl Recorder {
             self.may_write = true;
         }
         self.end_pass();
+        self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::Resolve, 0);
         let info = vk::ResolveImageInfo2::default()
             .src_image(src)
@@ -2641,28 +2691,26 @@ impl Recorder {
         let value = vk::ClearColorValue {
             uint32: [value, 0, 0, 0],
         };
-        let before = [all(
+        let rw = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+        self.queue_barrier(
             vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
             vk::PipelineStageFlags2::CLEAR,
-        )];
-        let after = [all(
-            vk::PipelineStageFlags2::CLEAR,
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-        )];
+            rw,
+        );
+        self.flush_barrier();
         // SAFETY: recording outside a pass; the image is live for the list
         // and rests in GENERAL.
         unsafe {
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&before),
-            );
             self.dev
                 .cmd_clear_color_image(self.cb, image, vk::ImageLayout::GENERAL, &value, &[range]);
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&after),
-            );
         }
+        self.queue_barrier(
+            vk::PipelineStageFlags2::CLEAR,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            rw,
+        );
     }
 
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
@@ -2689,6 +2737,7 @@ impl Recorder {
             return;
         }
         self.end_pass();
+        self.flush_barrier();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -2772,6 +2821,7 @@ impl Recorder {
             return;
         }
         self.end_pass();
+        self.flush_barrier();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
@@ -2812,16 +2862,12 @@ impl Recorder {
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        let all = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::ALL_COMMANDS)
-            .src_access_mask(A::MEMORY_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
-        // SAFETY: recording outside a pass.
-        unsafe {
-            self.dev
-                .cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&all))
-        };
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
     }
 
     /// Main 12-04: converts `pairs` pairs of 16-bit unorm depths at `half`
@@ -2844,6 +2890,7 @@ impl Recorder {
         };
         self.may_write = true;
         self.end_pass();
+        self.flush_barrier();
         let groups = pairs.div_ceil(64).max(1);
         let (x, y) = (groups.min(65_535), groups.div_ceil(65_535));
         let mut push = [0u8; DEPTH24_PUSH as usize];
@@ -2874,9 +2921,9 @@ impl Recorder {
     pub fn barrier(&mut self, b: &[ConsoleBarrier]) {
         live!(self);
         // A read-to-read barrier records nothing: the pass stays open.
-        if Tracker::dependency(b).is_some() {
+        if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
             self.end_pass();
-            self.tracker.barrier(&self.dev, self.cb, b);
+            self.queue_barrier(ss, sa, ds, da);
         }
     }
 
@@ -2895,34 +2942,23 @@ impl Recorder {
         // after it.
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        let before = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::ALL_COMMANDS)
-            .src_access_mask(A::MEMORY_WRITE)
-            .dst_stage_mask(S::COMPUTE_SHADER)
-            .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE)];
-        // Also to the host: the submitter's watcher reads written values in
-        // memory to release held waits (submit.rs).
-        let after = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::COMPUTE_SHADER)
-            .src_access_mask(A::SHADER_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS | S::HOST)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ)];
-        // SAFETY: recording outside a pass.
-        unsafe {
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&before),
-            )
-        };
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ | A::SHADER_WRITE,
+        );
+        self.flush_barrier();
         self.writer
             .record(&self.dev, self.cb, w.gpu, w.value, w.wide);
-        // SAFETY: recording outside a pass.
-        unsafe {
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&after),
-            )
-        };
+        // Also to the host: the submitter's watcher reads written values in
+        // memory to release held waits (submit.rs).
+        self.queue_barrier(
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::ALL_COMMANDS | S::HOST,
+            A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
+        );
         // The helper bound its compute pipeline and layout and pushed its own
         // block: the title's compute state and push constants are gone.
         self.st.pipe_dirty[CMP] = true;
@@ -2955,31 +2991,20 @@ impl Recorder {
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        let before = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::ALL_COMMANDS)
-            .src_access_mask(A::MEMORY_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
-        // SAFETY: recording outside a pass.
-        unsafe {
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&before),
-            )
-        };
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
+        self.flush_barrier();
         let out = f(self.cb);
-        let after = [vk::MemoryBarrier2::default()
-            .src_stage_mask(S::ALL_COMMANDS)
-            .src_access_mask(A::MEMORY_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
-        // SAFETY: recording outside a pass.
-        unsafe {
-            self.dev.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().memory_barriers(&after),
-            )
-        };
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
         // `f` may have bound its own compute pipeline, layout and push block.
         self.st.pipe_dirty[CMP] = true;
         self.st.heap_layout[CMP] = None;
@@ -3006,6 +3031,7 @@ impl Recorder {
             }
         };
         self.crumb_op(crate::sync::CrumbOp::Timestamp, dst.1);
+        self.flush_barrier();
         // SAFETY: recording outside a pass; the pool is the arena's, the slot
         // is used once in this recording, and `dst` has 8 bytes.
         unsafe {
@@ -3040,6 +3066,7 @@ impl Recorder {
     /// Ends the open pass and command buffer; the segment goes to the list.
     fn close_segment(&mut self) -> Result<()> {
         self.end_pass();
+        self.flush_barrier();
         self.card_mark(card_time::END);
         // SAFETY: `cb` is recording and no pass is open.
         let ended = unsafe { self.dev.end_command_buffer(self.cb) }
@@ -3076,6 +3103,8 @@ impl Recorder {
         // The draws that follow are in the pass: begin the query in it too.
         if !self.st.colors.is_empty() || self.st.depth.is_some() {
             self.ensure_pass();
+        } else {
+            self.flush_barrier();
         }
         let flags = if precise && self.precise_ok && heap.kind == crate::query::QueryKind::Occlusion
         {
