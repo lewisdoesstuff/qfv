@@ -127,6 +127,10 @@ pub(crate) fn try_emit_dx_op(
             need(7)?;
             buffer_atomic(ctx, fname, ret_ty, args, true)
         }
+        72 if is_op(fname, "getDimensions") => {
+            need(2)?;
+            buffer_get_dimensions(ctx, fname, ret_ty, args)
+        }
         _ => Ok(None),
     }
 }
@@ -408,12 +412,15 @@ fn heap_array_var(
     var
 }
 
+const HEAP_SSBO_BLK: u32 = 0xFFFF_0020;
+
 /// Set 0 binding 0 as `Block { u32[] }[]` storage buffers (raw / structured views).
 pub(crate) fn ensure_heap_ssbo_var(ctx: &mut EmitCtx<'_>) -> u32 {
     if let Some(v) = ctx.heap_ssbo_var {
         return v;
     }
     let blk = ssbo_block(ctx, false);
+    ctx.bounded_vars.insert(HEAP_SSBO_BLK, blk);
     let var = heap_array_var(ctx, spv::SC_STORAGE_BUFFER, blk);
     ctx.w.decorate(var, DEC_ALIASED, &[]);
     ctx.heap_ssbo_var = Some(var);
@@ -615,16 +622,17 @@ fn cbuffer_load_legacy(
     match handle {
         HandleKind::UserData => {
             let base = ctx.layout.push_base / 4 + ctx.layout.root_views.len() as u32 * 2;
+            let limit = ctx.push_words();
             match row_const {
                 Some(row) => {
                     let first = base.saturating_add(row.saturating_mul(4));
-                    if first.saturating_add(4) > 64 {
-                        return Err(format!(
-                            "`{fname}`: user-data row {row} is past the push block"
-                        ));
-                    }
                     for (k, w) in words.iter_mut().enumerate() {
-                        *w = ctx.load_push_u32(first + k as u32);
+                        let idx = first.saturating_add(k as u32);
+                        *w = if idx < limit {
+                            ctx.load_push_u32(idx)
+                        } else {
+                            ctx.w.const_u32(0)
+                        };
                     }
                 }
                 None => {
@@ -633,13 +641,13 @@ fn cbuffer_load_legacy(
                     let c4 = ctx.w.const_u32(4);
                     let r4 = ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[row, c4]);
                     let first = iadd_const(ctx, r4, base);
-                    let c60 = ctx.w.const_u32(60);
-                    let first = ctx
-                        .w
-                        .glsl_op(u32_ty, spv::GLSL_U_MIN, &[first, c60]);
+                    let max_idx = ctx.w.const_u32(limit.saturating_sub(1));
                     for (k, w) in words.iter_mut().enumerate() {
                         let idx = iadd_const(ctx, first, k as u32);
-                        *w = load_push_dyn(ctx, idx);
+                        let clamped = ctx
+                            .w
+                            .glsl_op(u32_ty, spv::GLSL_U_MIN, &[idx, max_idx]);
+                        *w = load_push_dyn(ctx, clamped);
                     }
                 }
             }
@@ -1145,4 +1153,80 @@ fn buffer_atomic(
     };
     mark_nu(ctx, id, nu);
     Ok(Some(Some(id)))
+}
+
+fn buffer_get_dimensions(
+    ctx: &mut EmitCtx<'_>,
+    fname: &str,
+    ret_ty: Ty,
+    args: &[V],
+) -> Result<Option<Option<u32>>, String> {
+    let handle = lookup_handle(ctx, args[1], fname)?;
+    let (stride, is_buf) = match &handle {
+        HandleKind::HeapView { props, .. } => {
+            let kind = props.map_or(11, |p| p.0 & 0xFF);
+            if (1..=10).contains(&kind) {
+                return Ok(None);
+            }
+            let s = if kind == 12 {
+                props.map_or(4, |p| p.1.max(4))
+            } else {
+                1
+            };
+            (s, true)
+        }
+        HandleKind::RootView { .. } => (1, true),
+        _ => (1, false),
+    };
+    if !is_buf {
+        return Ok(None);
+    }
+    const OP_ARRAY_LENGTH: u16 = 268;
+    let u32_ty = ctx.w.ty_u32();
+    let zero = ctx.w.const_u32(0);
+    let len = match handle {
+        HandleKind::RootView {
+            bounded: true,
+            push_slot,
+            ..
+        } => {
+            let binding = ctx.layout.push_base / 8 + push_slot;
+            let var = ensure_bounded_var(ctx, binding, false);
+            let dwords = ctx.w.emit_res(OP_ARRAY_LENGTH, u32_ty, &[var, 0]);
+            let c4 = ctx.w.const_u32(4);
+            ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[dwords, c4])
+        }
+        HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } => {
+            let heap = ensure_heap_ssbo_var(ctx);
+            let blk = ctx.bounded_vars[&HEAP_SSBO_BLK];
+            let blk_ptr_ty = ctx.w.ty_ptr(spv::SC_STORAGE_BUFFER, blk);
+            if non_uniform {
+                ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);
+                ctx.w.capability(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM);
+            }
+            let blk_ptr = ctx
+                .w
+                .emit_res(spv::OP_ACCESS_CHAIN, blk_ptr_ty, &[heap, index_spv]);
+            mark_nu(ctx, blk_ptr, non_uniform);
+            let dwords = ctx.w.emit_res(OP_ARRAY_LENGTH, u32_ty, &[blk_ptr, 0]);
+            let c4 = ctx.w.const_u32(4);
+            let bytes = ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[dwords, c4]);
+            if stride > 1 {
+                let sc = ctx.w.const_u32(stride);
+                ctx.w.emit_res(spv::OP_U_DIV, u32_ty, &[bytes, sc])
+            } else {
+                bytes
+            }
+        }
+        _ => zero,
+    };
+    let st_ty = ctx.spv_ty(ret_ty)?;
+    let out = ctx
+        .w
+        .emit_res(spv::OP_COMPOSITE_CONSTRUCT, st_ty, &[len, zero, zero, zero]);
+    Ok(Some(Some(out)))
 }

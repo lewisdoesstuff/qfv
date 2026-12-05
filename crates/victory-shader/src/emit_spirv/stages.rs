@@ -763,6 +763,7 @@ fn discard(ctx: &mut EmitCtx<'_>, args: &[V]) -> Result<(), String> {
             ctx.w.emit_void(spv::OP_DEMOTE_TO_HELPER_INVOCATION, &[]);
             ctx.w.emit_void(spv::OP_BRANCH, &[merge]);
             ctx.w.label(merge);
+            ctx.cur_label = merge;
         }
     }
     Ok(())

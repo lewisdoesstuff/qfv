@@ -93,6 +93,8 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) w: SpirvWriter,
     /// Pre-allocated `OpLabel` ID for each `bitcode::Block`.
     pub(crate) block_labels: Vec<u32>,
+    /// Current active SPIR-V block label (updated by synthetic blocks like `discard`).
+    pub(crate) cur_label: u32,
     /// Maps `bitcode::V` -> SPIR-V result ID.
     pub(crate) vals: HashMap<V, u32>,
     /// Maps `dx.types.Handle` SSA value -> `HandleKind`.
@@ -247,13 +249,22 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
-    /// Ensures the 256-byte PushConstant `{ [u32; 64] }` block variable exists.
+    /// Exact number of `u32` words in this stage's push constant range.
+    pub(crate) fn push_words(&self) -> u32 {
+        let base = self.layout.push_base / 4 + self.layout.root_views.len() as u32 * 2;
+        let extra = u32::from(!self.layout.static_samplers.is_empty());
+        (base + self.layout.user_data_words + extra).clamp(1, 64)
+    }
+
+    /// Ensures the PushConstant `{ [u32; N] }` block variable exists (sized to
+    /// the stage's exact `VkPushConstantRange` so VVL accepts it).
     pub(crate) fn ensure_push_var(&mut self) -> u32 {
         if let Some(id) = self.push_var {
             return id;
         }
+        let n = self.push_words();
         let u32_ty = self.w.ty_u32();
-        let arr_ty = self.w.ty_array(u32_ty, 64);
+        let arr_ty = self.w.ty_array(u32_ty, n);
         self.w.decorate(arr_ty, spv::DEC_ARRAY_STRIDE, &[4]);
         let st_ty = self.w.ty_struct(&[arr_ty]);
         self.w.decorate(st_ty, spv::DEC_BLOCK, &[]);
@@ -335,6 +346,7 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
         layout,
         w,
         block_labels,
+        cur_label: 0,
         vals: HashMap::new(),
         handles: HashMap::new(),
         globals: HashMap::new(),
@@ -363,6 +375,7 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
     let idoms = shader.m.idoms();
     let pdoms = compute_post_idoms(shader, &reached);
     let mut loop_latches: Vec<Vec<usize>> = vec![Vec::new(); shader.m.blocks.len()];
+    let mut is_latch: Vec<bool> = vec![false; shader.m.blocks.len()];
     for (b, blk) in shader.m.blocks.iter().enumerate() {
         if !reached[b] {
             continue;
@@ -375,7 +388,76 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
         for &s in succs {
             if reached[s] && dominates(&idoms, s, b) {
                 loop_latches[s].push(b);
+                is_latch[b] = true;
             }
+        }
+    }
+
+    // Precompute merge targets and allocate trampoline labels when two headers
+    // would otherwise share the same merge block (forbidden in SPIR-V).
+    let n_blocks = shader.m.blocks.len();
+    let mut loop_merges: Vec<Option<(usize, usize)>> = vec![None; n_blocks];
+    let mut sel_merges: Vec<Option<usize>> = vec![None; n_blocks];
+    // Extra trampoline blocks to emit at the end: (tramp_label, orig_merge_blk, redirected_preds)
+    let mut trampolines: Vec<(u32, usize, Vec<usize>)> = Vec::new();
+    // Per-block override: when block `b` branches to `orig_target`, jump to `new_label` instead.
+    let mut branch_overrides: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut used_merges: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    let rpo = compute_rpo(shader, &reached);
+    for &b_idx in &rpo {
+        if !loop_latches[b_idx].is_empty() {
+            let cont = *loop_latches[b_idx].last().unwrap();
+            let in_loop = compute_loop_body(b_idx, &loop_latches[b_idx], shader, &reached);
+            if let Some(m) = find_loop_merge(b_idx, cont, &in_loop, &pdoms, &idoms, shader, &reached)
+            {
+                used_merges.insert(m);
+                loop_merges[b_idx] = Some((m, cont));
+            }
+        } else if !is_latch[b_idx]
+            && matches!(shader.m.blocks[b_idx].term, Some(Term::CondBr(_, _, _)))
+        {
+            let m = pdoms[b_idx];
+            if m != usize::MAX && m != b_idx && m < ctx.block_labels.len() {
+                if used_merges.insert(m) {
+                    sel_merges[b_idx] = Some(m);
+                } else {
+                    // Inner selection shares an outer merge block `m`: insert a
+                    // trampoline merge block `tramp_lbl -> block_labels[m]` and
+                    // redirect branches from blocks dominated by `b_idx` that
+                    // target `m` to `tramp_lbl`.
+                    let tramp_lbl = ctx.w.alloc_id();
+                    let mut redirected = Vec::new();
+                    for &u in &rpo {
+                        if dominates(&idoms, b_idx, u) && !branch_overrides.contains_key(&(u, m)) {
+                            let hits_m = match shader.m.blocks[u].term {
+                                Some(Term::Br(t)) => t == m,
+                                Some(Term::CondBr(_, t, f)) => t == m || f == m,
+                                _ => false,
+                            };
+                            if hits_m {
+                                branch_overrides.insert((u, m), tramp_lbl);
+                                redirected.push(u);
+                            }
+                        }
+                    }
+                    if !redirected.is_empty() {
+                        trampolines.push((tramp_lbl, m, redirected));
+                        sel_merges[b_idx] = Some(0x8000_0000 | (tramp_lbl as usize));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-allocate OpPhi IDs inside trampolines for any merge block `m` that has phis.
+    // Key: (tramp_idx, phi_idx) -> tramp_phi_id
+    let mut tramp_phi_ids: HashMap<(usize, u32), u32> = HashMap::new();
+    let mut tramps_for_merge: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ti, &(_, m, _)) in trampolines.iter().enumerate() {
+        tramps_for_merge.entry(m).or_default().push(ti);
+        for &phi_idx in &shader.m.blocks[m].phis {
+            tramp_phi_ids.insert((ti, phi_idx), ctx.w.alloc_id());
         }
     }
 
@@ -392,52 +474,177 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
 
     // 4. Emit reached blocks in RPO (reverse post-order) so every dominator is
     //    always emitted before any block it dominates, recording unresolved
-    //    forward-ref phi operands (e.g. loop back-edges referencing `dx.op.*`
-    //    calls in later blocks) to patch in pass 2.
-    let rpo = compute_rpo(shader, &reached);
+    //    forward-ref phi operands and predecessor labels to patch in pass 2.
     let mut phi_patches: Vec<(usize, V)> = Vec::new();
+    let mut phi_label_patches: Vec<(usize, usize)> = Vec::new();
+    let mut block_end_labels: Vec<u32> = ctx.block_labels.clone();
     for &b_idx in &rpo {
         let block = &shader.m.blocks[b_idx];
         let label_id = ctx.block_labels[b_idx];
         ctx.w.label(label_id);
+        ctx.cur_label = label_id;
 
         for &phi_idx in &block.phis {
-            emit_phi_patchable(&mut ctx, phi_idx, &reached, &mut phi_patches)?;
+            emit_phi_patchable(
+                &mut ctx,
+                b_idx,
+                phi_idx,
+                &reached,
+                &branch_overrides,
+                &tramps_for_merge,
+                &trampolines,
+                &tramp_phi_ids,
+                &mut phi_patches,
+                &mut phi_label_patches,
+            )?;
         }
         for &inst_idx in &block.body {
             emit_inst(&mut ctx, inst_idx)?;
         }
 
         // Structured merge headers required by Vulkan SPIR-V.
-        if !loop_latches[b_idx].is_empty() {
-            let cont = *loop_latches[b_idx].last().unwrap();
-            let merge = find_loop_merge(b_idx, &pdoms, &idoms, shader, &reached);
-            if let Some(m) = merge {
-                let m_lbl = ctx.block_labels[m];
-                let c_lbl = ctx.block_labels[cont];
-                ctx.w.emit_void(spv::OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
-            }
-        } else if let Some(Term::CondBr(_, _, _)) = block.term {
-            let m = pdoms[b_idx];
-            if m != usize::MAX && m != b_idx && m < ctx.block_labels.len() {
-                let m_lbl = ctx.block_labels[m];
-                ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[m_lbl, 0]);
-            }
+        if let Some((m, cont)) = loop_merges[b_idx] {
+            let m_lbl = ctx.block_labels[m];
+            let c_lbl = ctx.block_labels[cont];
+            ctx.w.emit_void(spv::OP_LOOP_MERGE, &[m_lbl, c_lbl, 0]);
+        } else if let Some(m_enc) = sel_merges[b_idx] {
+            let m_lbl = if m_enc & 0x8000_0000 != 0 {
+                (m_enc & 0x7FFF_FFFF) as u32
+            } else {
+                ctx.block_labels[m_enc]
+            };
+            ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[m_lbl, 0]);
         }
 
+        block_end_labels[b_idx] = ctx.cur_label;
+
         match block.term {
-            Some(term) => alu::emit_term(&mut ctx, term)?,
+            Some(Term::Br(t)) => {
+                let lbl = branch_overrides
+                    .get(&(b_idx, t))
+                    .copied()
+                    .unwrap_or(ctx.block_labels[t]);
+                ctx.w.emit_void(spv::OP_BRANCH, &[lbl]);
+            }
+            Some(Term::CondBr(cond, t, f)) => {
+                let c = ctx.val(cond)?;
+                let tl = branch_overrides
+                    .get(&(b_idx, t))
+                    .copied()
+                    .unwrap_or(ctx.block_labels[t]);
+                let fl = branch_overrides
+                    .get(&(b_idx, f))
+                    .copied()
+                    .unwrap_or(ctx.block_labels[f]);
+                ctx.w.emit_void(spv::OP_BRANCH_CONDITIONAL, &[c, tl, fl]);
+            }
+            Some(Term::Ret) => ctx.w.emit_void(spv::OP_RETURN, &[]),
             None => ctx.w.emit_void(spv::OP_UNREACHABLE, &[]),
         }
     }
 
-    // 5. Patch forward-referenced OpPhi operands now that every block & dx.op has been emitted.
+    // Emit any shared-merge trampoline blocks (with forwarding OpPhis if `m` has phis).
+    for (ti, (tramp_lbl, m, redirected)) in trampolines.iter().enumerate() {
+        ctx.w.label(*tramp_lbl);
+        for &phi_idx in &shader.m.blocks[*m].phis {
+            let inst = ctx.shader.m.insts[phi_idx as usize].clone();
+            if let Op::Phi(incoming) = inst.op {
+                let tramp_phi_id = tramp_phi_ids[&(ti, phi_idx)];
+                let is_handle = matches!(
+                    ctx.shader.m.types.get(inst.ty.0 as usize),
+                    Some(TypeDef::Struct(Some(name), _)) if name == "dx.types.Handle"
+                );
+                let result_ty = ctx.spv_ty(inst.ty)?;
+                let mut ops = Vec::with_capacity(redirected.len() * 2);
+                let mut local_patches = Vec::new();
+                let mut local_lbl_patches = Vec::new();
+                for (val, pred_blk) in incoming {
+                    if !redirected.contains(&pred_blk) {
+                        continue;
+                    }
+                    let val_id = if is_handle {
+                        ctx.w.const_u32(0)
+                    } else if let Some(&id) = ctx.vals.get(&val) {
+                        id
+                    } else if matches!(val, V::Inst(_)) {
+                        local_patches.push((ops.len(), val));
+                        0
+                    } else {
+                        ctx.val(val)?
+                    };
+                    ops.push(val_id);
+                    local_lbl_patches.push((ops.len(), pred_blk));
+                    ops.push(block_end_labels[pred_blk]);
+                }
+                let base = ctx.w.fn_body_len() + 3;
+                ctx.w.emit_res_id(spv::OP_PHI, result_ty, tramp_phi_id, &ops);
+                for (rel, v) in local_patches {
+                    phi_patches.push((base + rel, v));
+                }
+                for (rel, pb) in local_lbl_patches {
+                    phi_label_patches.push((base + rel, pb));
+                }
+            }
+        }
+        ctx.w.emit_void(spv::OP_BRANCH, &[ctx.block_labels[*m]]);
+    }
+
+    // 5. Patch forward-referenced OpPhi operands & end-of-block labels (after discard splits).
     for (word_idx, v) in phi_patches {
         let resolved = ctx.val(v)?;
         ctx.w.patch_fn_body_word(word_idx, resolved);
     }
+    for (word_idx, pred_blk) in phi_label_patches {
+        ctx.w.patch_fn_body_word(word_idx, block_end_labels[pred_blk]);
+    }
 
     Ok(ctx.w.finish())
+}
+
+/// Computes the set of blocks belonging to the natural loop headed by `header`.
+fn compute_loop_body(
+    header: usize,
+    latches: &[usize],
+    shader: &Shader,
+    reached: &[bool],
+) -> Vec<bool> {
+    let n = shader.m.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, blk) in shader.m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        match blk.term {
+            Some(Term::Br(t)) if reached[t] => preds[t].push(b),
+            Some(Term::CondBr(_, t, f)) => {
+                if reached[t] {
+                    preds[t].push(b);
+                }
+                if reached[f] && f != t {
+                    preds[f].push(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut in_loop = vec![false; n];
+    in_loop[header] = true;
+    let mut stack = Vec::new();
+    for &l in latches {
+        if !in_loop[l] {
+            in_loop[l] = true;
+            stack.push(l);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        for &p in &preds[u] {
+            if !in_loop[p] {
+                in_loop[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    in_loop
 }
 
 /// Computes reverse post-order of reached blocks starting from `shader.entry`.
@@ -586,18 +793,30 @@ fn compute_post_idoms(shader: &Shader, reached: &[bool]) -> Vec<usize> {
 
 fn find_loop_merge(
     header: usize,
+    cont: usize,
+    in_loop: &[bool],
     pdoms: &[usize],
     idoms: &[usize],
     shader: &Shader,
     reached: &[bool],
 ) -> Option<usize> {
+    // Walk up post-dominator chain from header until we exit the loop body.
     let mut m = pdoms[header];
-    if m != usize::MAX && m != header {
-        return Some(m);
+    let mut guard = 0;
+    while m != usize::MAX && guard < shader.m.blocks.len() {
+        if m != header && m != cont && !in_loop[m] {
+            return Some(m);
+        }
+        let next = pdoms[m];
+        if next == m {
+            break;
+        }
+        m = next;
+        guard += 1;
     }
-    // Fallback: pick first successor of a loop block not dominated by header
+    // Fallback: pick first successor of a loop block not in the loop body.
     for (b, blk) in shader.m.blocks.iter().enumerate() {
-        if !reached[b] || !dominates(idoms, header, b) {
+        if !reached[b] || !in_loop[b] {
             continue;
         }
         let succs: &[usize] = match blk.term {
@@ -606,9 +825,8 @@ fn find_loop_merge(
             _ => &[],
         };
         for &s in succs {
-            if reached[s] && !dominates(idoms, header, s) {
-                m = s;
-                return Some(m);
+            if reached[s] && !in_loop[s] && !dominates(idoms, header, s) {
+                return Some(s);
             }
         }
     }
@@ -616,12 +834,19 @@ fn find_loop_merge(
 }
 
 /// Emits `OpPhi`, deferring unresolved `V::Inst` operands (e.g. loop back-edges
-/// referencing `dx.op.*` calls in later blocks) to pass-2 patching.
+/// referencing `dx.op.*` calls in later blocks) and predecessor end-labels to pass-2 patching.
+#[allow(clippy::too_many_arguments)]
 fn emit_phi_patchable(
     ctx: &mut EmitCtx<'_>,
+    cur_blk: usize,
     phi_idx: u32,
     reached: &[bool],
+    branch_overrides: &HashMap<(usize, usize), u32>,
+    tramps_for_merge: &HashMap<usize, Vec<usize>>,
+    trampolines: &[(u32, usize, Vec<usize>)],
+    tramp_phi_ids: &HashMap<(usize, u32), u32>,
     patches: &mut Vec<(usize, V)>,
+    label_patches: &mut Vec<(usize, usize)>,
 ) -> Result<(), String> {
     let inst = ctx.shader.m.insts[phi_idx as usize].clone();
     let Op::Phi(incoming) = inst.op else {
@@ -635,8 +860,14 @@ fn emit_phi_patchable(
     let result_ty = ctx.spv_ty(inst.ty)?;
     let mut ops = Vec::with_capacity(incoming.len() * 2);
     let mut local_patches = Vec::new();
+    let mut local_lbl_patches = Vec::new();
     for (val, pred_blk) in incoming {
         if !reached[pred_blk] {
+            continue;
+        }
+        // Skip predecessors whose edge to `cur_blk` was routed through a trampoline;
+        // the trampoline itself provides one combined incoming pair below.
+        if branch_overrides.contains_key(&(pred_blk, cur_blk)) {
             continue;
         }
         let pred_lbl = ctx.block_labels[pred_blk];
@@ -651,13 +882,25 @@ fn emit_phi_patchable(
             ctx.val(val)?
         };
         ops.push(val_id);
+        local_lbl_patches.push((ops.len(), pred_blk));
         ops.push(pred_lbl);
+    }
+    if let Some(t_indices) = tramps_for_merge.get(&cur_blk) {
+        for &ti in t_indices {
+            let tramp_lbl = trampolines[ti].0;
+            let tramp_phi_id = tramp_phi_ids[&(ti, phi_idx)];
+            ops.push(tramp_phi_id);
+            ops.push(tramp_lbl);
+        }
     }
     // Instruction layout in fn_body: [header, result_ty, result_id, ops[0], ops[1], ...]
     let base = ctx.w.fn_body_len() + 3;
     ctx.w.emit_res_id(spv::OP_PHI, result_ty, result_id, &ops);
     for (rel, v) in local_patches {
         patches.push((base + rel, v));
+    }
+    for (rel, pb) in local_lbl_patches {
+        label_patches.push((base + rel, pb));
     }
     Ok(())
 }

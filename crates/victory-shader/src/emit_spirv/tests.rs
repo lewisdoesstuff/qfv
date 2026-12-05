@@ -1413,3 +1413,142 @@ fn vk_gpu_direct_spirv_runs_on_nvidia() {
         .expect("NVIDIA dispatch failed on direct SPIR-V");
     kit.vvl_check().expect("Vulkan validation error");
 }
+
+#[test]
+#[ignore]
+fn corpus_check_eaaf3a4f() {
+    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::testkit::Kit;
+
+    let path = "D:/victory-data/cache/pipelines/containers/eaaf3a4f6c87b080.cdxil";
+    let bytes = std::fs::read(path).expect("read eaaf3a4f6c87b080.cdxil");
+    let host = crate::emit::translate(&bytes).expect("DXIL translate failed");
+    let vk_root = RootLayout::for_title(
+        &host.root_cbvs,
+        &host.root_srvs,
+        &host.root_uavs,
+        host.user_data_dwords(),
+        false,
+    );
+    let layout = SpirvLayout {
+        user_data_words: vk_root.user_data_words,
+        root_views: vk_root
+            .root_views
+            .iter()
+            .map(|&(r, k)| {
+                (
+                    r,
+                    match k {
+                        RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                        RootViewKind::Srv => SpirvRootViewKind::Srv,
+                        RootViewKind::Uav => SpirvRootViewKind::Uav,
+                    },
+                )
+            })
+            .collect(),
+        push_base: 0,
+        static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
+        bounded: vk_root.bounded,
+        bda_records: false,
+    };
+    let (words, wave) = super::translate_spirv(&bytes, &layout).expect("translate_spirv failed");
+    eprintln!(
+        "eaaf3a4f6c87b080: words={} wave={wave:?} root_views={:?} bounded={:#x}",
+        words.len(),
+        vk_root.root_views,
+        vk_root.bounded
+    );
+    if let Err(e) = validate_spirv_structure(&words) {
+        panic!("validate_spirv_structure failed: {e}");
+    }
+    eprintln!("validate_spirv_structure: OK!");
+    if let Some(kit) = Kit::for_test() {
+        kit.compute_spirv(&words, &vk_root)
+            .expect("NVIDIA compute_spirv failed");
+        kit.vvl_check().expect("VVL error");
+        eprintln!("NVIDIA compute_spirv + VVL: OK!");
+    }
+}
+
+#[test]
+#[ignore]
+fn corpus_sweep_200() {
+    use std::collections::BTreeMap;
+    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+
+    let dir = "D:/victory-data/cache/pipelines/containers";
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .expect("read containers dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cdxil"))
+        .collect();
+    entries.sort();
+    let limit = entries.len().min(50);
+    let mut ok = 0usize;
+    let mut translate_skip = 0usize;
+    let mut emit_errs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut val_errs: BTreeMap<String, usize> = BTreeMap::new();
+
+    for path in entries.into_iter().take(limit) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(host) = crate::emit::translate(&bytes) else {
+            translate_skip += 1;
+            continue;
+        };
+        let vk_root = RootLayout::for_title(
+            &host.root_cbvs,
+            &host.root_srvs,
+            &host.root_uavs,
+            host.user_data_dwords(),
+            true,
+        );
+        let layout = SpirvLayout {
+            user_data_words: vk_root.user_data_words,
+            root_views: vk_root
+                .root_views
+                .iter()
+                .map(|&(r, k)| {
+                    (
+                        r,
+                        match k {
+                            RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                            RootViewKind::Srv => SpirvRootViewKind::Srv,
+                            RootViewKind::Uav => SpirvRootViewKind::Uav,
+                        },
+                    )
+                })
+                .collect(),
+            push_base: 0,
+            static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
+            bounded: vk_root.bounded,
+            bda_records: false,
+        };
+        match super::translate_spirv(&bytes, &layout) {
+            Ok((words, _)) => match validate_spirv_structure(&words) {
+                Ok(()) => ok += 1,
+                Err(e) => {
+                    let key = e.chars().take(80).collect::<String>();
+                    *val_errs.entry(key).or_default() += 1;
+                }
+            },
+            Err(e) => {
+                let key = e.chars().take(80).collect::<String>();
+                *emit_errs.entry(key).or_default() += 1;
+            }
+        }
+    }
+    for (k, v) in emit_errs.iter().take(15) {
+        eprintln!("  EMIT ERR x{v}: {k}");
+    }
+    for (k, v) in val_errs.iter().take(15) {
+        eprintln!("  VAL  ERR x{v}: {k}");
+    }
+    eprintln!(
+        "CORPUS SWEEP ({limit} shaders): ok={ok} translate_skip={translate_skip} emit_err={} val_err={}",
+        emit_errs.values().sum::<usize>(),
+        val_errs.values().sum::<usize>()
+    );
+}
