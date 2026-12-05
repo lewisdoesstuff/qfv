@@ -164,6 +164,18 @@ impl Kit {
         }
     }
 
+    /// Creates and destroys a `VkShaderModule` for `words`, returning any VVL
+    /// (`spirv-val`) error reported for that shader stage (VS/PS/CS/GS/MS).
+    pub fn validate_spirv_module(&self, words: &[u32]) -> Result<(), String> {
+        let ci = vk::ShaderModuleCreateInfo::default().code(words);
+        let res = unsafe { self.dev.device.create_shader_module(&ci, None) };
+        if let Ok(m) = res {
+            unsafe { self.dev.device.destroy_shader_module(m, None) };
+        }
+        self.vvl_check()?;
+        res.map(|_| ()).map_err(|e| format!("vkCreateShaderModule: {e:?}"))
+    }
+
     /// The card and dxil-spirv. Refuses outside gpu-test.sh.
     pub fn new() -> Result<Kit, String> {
         if !std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1") {

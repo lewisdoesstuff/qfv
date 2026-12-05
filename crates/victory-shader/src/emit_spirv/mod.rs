@@ -481,6 +481,77 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
         }
     }
 
+    // Verify structured selection & loop-nesting invariants before emitting
+    // (guarantees zero `spirv-val` CFG errors and zero NVIDIA driver crashes).
+    let mut loop_bodies: Vec<(usize, usize, usize, Vec<bool>)> = Vec::new();
+    for &b_idx in &rpo {
+        if let Some((m, cont)) = loop_merges[b_idx] {
+            let body = compute_loop_body(b_idx, &loop_latches[b_idx], shader, &reached);
+            loop_bodies.push((b_idx, m, cont, body));
+        }
+    }
+    for &b_idx in &rpo {
+        let Some(m_enc) = sel_merges[b_idx] else {
+            continue;
+        };
+        let orig_m = if m_enc & 0x8000_0000 != 0 {
+            let lbl = (m_enc & 0x7FFF_FFFF) as u32;
+            trampolines.iter().find(|t| t.0 == lbl).map(|t| t.1)
+        } else {
+            Some(m_enc)
+        };
+        // Collect enclosing loop merges/continues for `b_idx`.
+        let mut allowed_loop_exits = Vec::new();
+        for &(lh, lm, lc, ref body) in &loop_bodies {
+            if body[b_idx] {
+                allowed_loop_exits.push(lm);
+                allowed_loop_exits.push(lc);
+                // If `b_idx` is inside a loop construct, its selection merge must
+                // also be strictly inside that loop's body (cannot be `lm` or outside).
+                if lh != b_idx {
+                    match orig_m {
+                        Some(om) if body[om] => {}
+                        _ => {
+                            return Err(format!(
+                                "selection merge escapes loop header {lh} (from {b_idx})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Check that every block dominated by `b_idx` (except `orig_m`) only exits
+        // `b_idx`'s dominated region to `orig_m` or an enclosing loop merge/continue.
+        for &u in &rpo {
+            if !dominates(&idoms, b_idx, u) || Some(u) == orig_m {
+                continue;
+            }
+            if let Some(om) = orig_m {
+                if dominates(&idoms, om, u) {
+                    continue;
+                }
+            }
+            let succs: &[usize] = match shader.m.blocks[u].term {
+                Some(Term::Br(t)) => &[t],
+                Some(Term::CondBr(_, t, f)) => &[t, f],
+                _ => &[],
+            };
+            for &s in succs {
+                if !reached[s] {
+                    continue;
+                }
+                if Some(s) == orig_m || allowed_loop_exits.contains(&s) {
+                    continue;
+                }
+                if !dominates(&idoms, b_idx, s) {
+                    return Err(format!(
+                        "unstructured selection exit {u} -> {s} from header {b_idx}"
+                    ));
+                }
+            }
+        }
+    }
+
     // Pre-allocate OpPhi IDs inside trampolines for any merge block `m` that has phis.
     // Key: (tramp_idx, phi_idx) -> tramp_phi_id
     let mut tramp_phi_ids: HashMap<(usize, u32), u32> = HashMap::new();

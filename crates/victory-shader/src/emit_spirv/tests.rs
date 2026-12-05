@@ -1421,9 +1421,12 @@ fn corpus_check_eaaf3a4f() {
     use victory_vk::testkit::Kit;
 
     let hashes = [
-        "5c10a56026ce13dd",
-        "a2d880ad5dea1f45",
-        "b7a7fb5ba5934a89",
+        "5f534ee8ed14f12f",
+        "01cceb8d45b52bf8",
+        "9873da147d397d5d",
+        "899f64092bf8442a",
+        "c2000f6516dcdc3f",
+        "726205f726e842e7",
     ];
     let kit = Kit::for_test();
     for h in hashes {
@@ -1482,7 +1485,9 @@ fn corpus_check_eaaf3a4f() {
 fn corpus_sweep_200() {
     use std::collections::BTreeMap;
     use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::testkit::Kit;
 
+    let kit = Kit::for_test();
     let dir = "D:/victory-data/cache/pipelines/containers";
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .expect("read containers dir")
@@ -1491,11 +1496,12 @@ fn corpus_sweep_200() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cdxil"))
         .collect();
     entries.sort();
-    let limit = entries.len().min(50);
+    let limit = entries.len().min(300);
     let mut ok = 0usize;
     let mut translate_skip = 0usize;
     let mut emit_errs: BTreeMap<String, usize> = BTreeMap::new();
     let mut val_errs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut vvl_errs: BTreeMap<String, usize> = BTreeMap::new();
 
     for path in entries.into_iter().take(limit) {
         let Ok(bytes) = std::fs::read(&path) else {
@@ -1535,7 +1541,22 @@ fn corpus_sweep_200() {
         };
         match super::translate_spirv(&bytes, &layout) {
             Ok((words, _)) => match validate_spirv_structure(&words) {
-                Ok(()) => ok += 1,
+                Ok(()) => {
+                    if let Some(kit) = kit {
+                        if let Err(e) = kit.validate_spirv_module(&words) {
+                            let msg = e
+                                .lines()
+                                .find(|l| !l.contains("validation error") && !l.contains("vkCreateShaderModule") && !l.trim().is_empty())
+                                .unwrap_or(&e)
+                                .chars()
+                                .take(100)
+                                .collect::<String>();
+                            *vvl_errs.entry(format!("{:?}: {msg}", host.stage)).or_default() += 1;
+                            continue;
+                        }
+                    }
+                    ok += 1;
+                }
                 Err(e) => {
                     let key = e.chars().take(80).collect::<String>();
                     *val_errs.entry(key).or_default() += 1;
@@ -1547,15 +1568,19 @@ fn corpus_sweep_200() {
             }
         }
     }
-    for (k, v) in emit_errs.iter().take(15) {
+    for (k, v) in emit_errs.iter().take(10) {
         eprintln!("  EMIT ERR x{v}: {k}");
     }
-    for (k, v) in val_errs.iter().take(15) {
+    for (k, v) in val_errs.iter().take(10) {
         eprintln!("  VAL  ERR x{v}: {k}");
     }
+    for (k, v) in vvl_errs.iter().take(25) {
+        eprintln!("  VVL  ERR x{v}: {k}");
+    }
     eprintln!(
-        "CORPUS SWEEP ({limit} shaders): ok={ok} translate_skip={translate_skip} emit_err={} val_err={}",
+        "CORPUS VVL SWEEP ({limit} shaders): ok={ok} skip={translate_skip} emit_err={} val_err={} vvl_err={}",
         emit_errs.values().sum::<usize>(),
-        val_errs.values().sum::<usize>()
+        val_errs.values().sum::<usize>(),
+        vvl_errs.values().sum::<usize>()
     );
 }

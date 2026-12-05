@@ -194,8 +194,8 @@ pub mod spv {
     pub const BI_FRAG_STENCIL_REF_EXT: u32 = 5014;
     pub const BI_BARY_COORD_KHR: u32 = 5286;
     pub const BI_BARY_COORD_NO_PERSP_KHR: u32 = 5287;
-    pub const BI_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5295;
-    pub const BI_PRIMITIVE_LINE_INDICES_EXT: u32 = 5294;
+    pub const BI_PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
+    pub const BI_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
     pub const BI_CULL_PRIMITIVE_EXT: u32 = 5299;
 
     // Scopes & Memory Semantics

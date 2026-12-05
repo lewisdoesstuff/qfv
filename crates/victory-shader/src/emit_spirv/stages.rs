@@ -979,8 +979,7 @@ fn wave_op(
             } else {
                 spv::GROUP_OP_EXCLUSIVE_SCAN
             };
-            let g = ctx.w.const_u32(group);
-            Ok(ctx.w.emit_res(op, t, &[scope, g, x]))
+            Ok(ctx.w.emit_res(op, t, &[scope, group, x]))
         }
         // WaveActiveBit (and, or, xor)
         120 => {
@@ -993,8 +992,7 @@ fn wave_op(
                 2 => spv::OP_GROUP_NON_UNIFORM_BITWISE_XOR,
                 k => return Err(format!("unsupported wave bit op {k}")),
             };
-            let g = ctx.w.const_u32(spv::GROUP_OP_REDUCE);
-            Ok(ctx.w.emit_res(op, t, &[scope, g, x]))
+            Ok(ctx.w.emit_res(op, t, &[scope, spv::GROUP_OP_REDUCE, x]))
         }
         // QuadReadLaneAt
         122 => {
@@ -1048,11 +1046,10 @@ fn wave_op(
             } else {
                 spv::GROUP_OP_EXCLUSIVE_SCAN
             };
-            let g = ctx.w.const_u32(group);
             Ok(ctx.w.emit_res(
                 spv::OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
                 u,
-                &[scope, g, ballot],
+                &[scope, group, ballot],
             ))
         }
         _ => Err(format!("unsupported wave op `{fname}` ({opcode})")),
