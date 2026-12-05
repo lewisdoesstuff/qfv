@@ -128,6 +128,7 @@ mod reg {
     pub const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
 
     pub const CAP_SHADER: u32 = 1;
+    pub const CAP_DRAW_PARAMETERS: u32 = 4427;
     pub const CAP_FLOAT64: u32 = 10;
     pub const CAP_FLOAT16: u32 = 9;
     pub const CAP_INT64: u32 = 11;
@@ -153,11 +154,14 @@ mod reg {
 
     pub const DEC_BLOCK: u32 = 2;
     pub const DEC_BUILTIN: u32 = 11;
+    pub const DEC_INVARIANT: u32 = 18;
     pub const DEC_DESCRIPTOR_SET: u32 = 34;
 
     pub const BI_POSITION: u32 = 0;
     pub const BI_VERTEX_ID: u32 = 5;
     pub const BI_VERTEX_INDEX: u32 = 42;
+    pub const BI_INSTANCE_INDEX: u32 = 43;
+    pub const BI_BASE_INSTANCE: u32 = 4425;
 }
 use reg::*;
 
@@ -1005,6 +1009,7 @@ fn validator_checks_declared_capabilities() {
 
 const KIND_ARBITRARY: u8 = 0;
 const KIND_VERTEX_ID: u8 = 1;
+const KIND_INSTANCE_ID: u8 = 2;
 const KIND_POSITION: u8 = 3;
 const KIND_TARGET: u8 = 16;
 const COMP_I32: u8 = 4;
@@ -1592,4 +1597,50 @@ fn corpus_sweep_200() {
         val_errs.values().sum::<usize>(),
         vvl_errs.values().sum::<usize>()
     );
+}
+
+/// `dxil-spirv` option 19: the clip position is `Invariant`, so a depth
+/// prepass and the main pass agree. `SV_InstanceID` excludes the base
+/// instance (`InstanceIndex - BaseInstance`), as D3D12's does.
+#[test]
+fn emit_vertex_invariant_position_and_instance_id_base() {
+    let mut s = Shader::new(false);
+    s.inputs.push(sig("POSITION", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.inputs.push(sig("SV_InstanceID", 1, KIND_INSTANCE_ID, COMP_I32, 1, 0b1));
+    s.outputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    let e = s.entry;
+    let (f32t, i32t) = (s.t.f32, s.t.i32);
+    let mut p = Vec::new();
+    for col in 0..4u8 {
+        p.push(load_input(&mut s, e, f32t, 0, col));
+    }
+    let iid = load_input(&mut s, e, i32t, 1, 0);
+    let iid_f = s.m.cast(e, Cast::SiToFp, iid, f32t);
+    let w = s.m.bin(e, Bin::Add, p[3], iid_f);
+    for col in 0..3u8 {
+        store_output(&mut s, e, 0, col, p[col as usize]);
+    }
+    store_output(&mut s, e, 0, 3, w);
+    s.m.terminate(e, Term::Ret);
+
+    let words = compile(&mut s, &SpirvLayout::default());
+    let insts = insts_of(&words);
+    // OpDecorate <var> Invariant (no operand), on the Position output only.
+    let invariant: Vec<u32> = insts
+        .iter()
+        .filter(|i| i.op == OP_DECORATE && i.words.get(2) == Some(&DEC_INVARIANT))
+        .map(|i| i.words[1])
+        .collect();
+    assert_eq!(invariant.len(), 1, "exactly the Position output is Invariant");
+    let pos_var = insts
+        .iter()
+        .find(|i| i.op == OP_DECORATE && i.words.get(2) == Some(&DEC_BUILTIN) && i.words.get(3) == Some(&BI_POSITION))
+        .map(|i| i.words[1])
+        .expect("BuiltIn Position variable");
+    assert_eq!(invariant[0], pos_var);
+    // BaseInstance is read and subtracted from InstanceIndex.
+    assert!(has_decoration(&words, DEC_BUILTIN, BI_INSTANCE_INDEX));
+    assert!(has_decoration(&words, DEC_BUILTIN, BI_BASE_INSTANCE));
+    assert!(has_capability(&words, CAP_DRAW_PARAMETERS));
+    assert!(count_op(&words, OP_I_SUB) >= 1, "SV_InstanceID = InstanceIndex - BaseInstance");
 }

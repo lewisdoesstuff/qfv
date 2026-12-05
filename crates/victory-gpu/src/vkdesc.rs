@@ -2895,10 +2895,39 @@ fn bda_publish(
     if bda.pages_ready(address, span) {
         return Some(victory_mem::Class::InPlace);
     }
-    let (card, class) = resolve_with(b, snap, address, len)?;
-    bda
-        .publish(address, span, card, class == victory_mem::Class::Section)
-        .then_some(class)
+    let Some((card, class)) = resolve_with(b, snap, address, len) else {
+        bda_publish_failed(address, len, span, "title range does not resolve");
+        return None;
+    };
+    let published = bda.publish(address, span, card, class == victory_mem::Class::Section);
+    if !published {
+        bda_publish_failed(address, len, span, "span past the page table");
+    }
+    published.then_some(class)
+}
+
+/// `bda_publish` returned `None` for a non-zero address (the view then falls
+/// back to a descriptor, or reads zeros): counted, and logged the first time
+/// per 4 GiB address band and then every 4096th failure.
+static BDA_PUBLISH_FAILS: AtomicU64 = AtomicU64::new(0);
+static BDA_PUBLISH_BANDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn bda_publish_failed(address: u64, len: u64, span: u64, reason: &str) {
+    if address == 0 {
+        return;
+    }
+    let n = BDA_PUBLISH_FAILS.fetch_add(1, Relaxed) + 1;
+    let band = address >> 32;
+    let slot = band.min(255) as usize;
+    let bit = 1u64 << (slot % 64);
+    let first = BDA_PUBLISH_BANDS[slot / 64].fetch_or(bit, Relaxed) & bit == 0;
+    if first || n % 4096 == 0 {
+        tracing::warn!(
+            "vk: BDA publish failed ({reason}): address {address:#x} band {band:#x} len {len:#x} span {span:#x} \
+             (failure #{n}; table covers {:#x} bytes)",
+            (victory_vk::bda::PAGE_ENTRIES as u64) << victory_vk::bda::PAGE_SHIFT
+        );
+    }
 }
 
 /// A view whose descriptor the card does not read any more: the slot lets go

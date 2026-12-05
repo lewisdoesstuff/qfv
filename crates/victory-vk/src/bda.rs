@@ -4,7 +4,7 @@
 //! Translated shaders read a heap buffer or constant buffer view by loading
 //! the view's 32-byte record from [`BdaState`]'s **record mirror** (slot `i`
 //! at `mirror + 32 * i`), turning the title address in it into a card address
-//! through the **page table** (`u64[2^21]`, title page = address `>> 16` ->
+//! through the **page table** (`u64[2^23]`, title page = address `>> 16` ->
 //! the card address of that 64 KiB page, 0 = unmapped), and loading, storing
 //! or doing an atomic through that. No `VkDescriptorSet` slot is written for
 //! such a view: `victory-gpu`'s `vkdesc` keeps the mirror (one 32-byte store per
@@ -42,8 +42,8 @@ use crate::error::{Error, Result};
 
 /// Title page size, as a shift (64 KiB).
 pub const PAGE_SHIFT: u32 = 16;
-/// Entries of the page table (2^21 pages = 128 GiB of title address space).
-pub const PAGE_ENTRIES: usize = 1 << 21;
+/// Entries of the page table (2^23 pages = 512 GiB of title address space).
+pub const PAGE_ENTRIES: usize = 1 << 23;
 /// Slots of the record mirror (the GPU masks a slot into them).
 pub const RECORD_SLOTS: usize = 1 << 21;
 /// Bytes of a record.
@@ -97,7 +97,7 @@ pub struct BdaStats {
 
 pub struct BdaState {
     dev: Arc<Device>,
-    /// `u64[2^21]` page table (host-visible).
+    /// `u64[2^23]` page table (host-visible).
     table: Buf,
     /// `2^21` records of 32 bytes (host-visible).
     mirror: Buf,
@@ -495,8 +495,8 @@ mod tests {
 
     #[test]
     fn vk_cpu_bda_layout_constants_match_the_shader() {
-        // `emit_spirv/bda_records.rs`: 2^21 slots of 32 bytes, 16 MiB table.
-        assert_eq!(PAGE_ENTRIES * 8, 16 << 20);
+        // `emit_spirv/bda_records.rs`: 2^21 slots of 32 bytes, 2^23-entry (64 MiB) table.
+        assert_eq!(PAGE_ENTRIES * 8, 64 << 20);
         assert_eq!(RECORD_SLOTS * RECORD_BYTES, 64 << 20);
         assert_eq!(HEADER_BYTES, 32);
         assert!(SINK_READ_AT >= HEADER_BYTES && SINK_READ_AT % 8 == 0 && SINK_WRITE_AT % 8 == 0);
@@ -508,7 +508,11 @@ mod tests {
         assert_eq!(BdaState::span(0x1_FFFF, 2), Some((1, 2)));
         assert_eq!(BdaState::span(0x1_0000, 0x1_0000), Some((1, 1)));
         assert_eq!(BdaState::span(0x1_0000, 0), None);
-        assert_eq!(BdaState::span(1 << 37, 1), None, "past 128 GiB");
+        // the title's heaps at 0x20_0000_0000 and 0x28_0000_0000 fit the 512 GiB table
+        assert_eq!(BdaState::span(0x20_0000_0000, 1), Some((0x20_0000_0000 >> 16, 0x20_0000_0000 >> 16)));
+        assert!(BdaState::span(0x28_0000_0000, 0x1000_0000).is_some());
+        assert_eq!(BdaState::span((1 << 39) - 1, 1), Some((PAGE_ENTRIES - 1, PAGE_ENTRIES - 1)));
+        assert_eq!(BdaState::span(1 << 39, 1), None, "past 512 GiB");
         assert_eq!(BdaState::span(u64::MAX, 2), None, "no overflow");
     }
 }

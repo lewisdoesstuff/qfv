@@ -222,6 +222,7 @@ fn builtin_requirements(ctx: &mut EmitCtx<'_>, builtin: u32) {
         // (a fragment shader reads it by the geometry capability)
         spv::BI_PRIMITIVE_ID if ctx.shader.pixel => ctx.w.capability(spv::CAP_GEOMETRY),
         spv::BI_SAMPLE_ID => ctx.w.capability(spv::CAP_SAMPLE_RATE_SHADING),
+        spv::BI_BASE_INSTANCE => ctx.w.capability(spv::CAP_DRAW_PARAMETERS),
         spv::BI_BARY_COORD_KHR | spv::BI_BARY_COORD_NO_PERSP_KHR => {
             ctx.w.capability(spv::CAP_FRAGMENT_BARYCENTRIC_KHR);
             ctx.w.extension("SPV_KHR_fragment_shader_barycentric");
@@ -283,6 +284,11 @@ fn new_builtin_var(
     let var = ctx.w.global_var(ptr, sc, None);
     ctx.w.add_interface(var);
     ctx.w.decorate(var, spv::DEC_BUILTIN, &[builtin]);
+    // `dxil-spirv` option 19 (Invariant Position): the depth prepass and the
+    // main pass must compute the same clip position bit for bit.
+    if sc == spv::SC_OUTPUT && builtin == spv::BI_POSITION {
+        ctx.w.decorate(var, spv::DEC_INVARIANT, &[]);
+    }
     // Vulkan: an integer fragment input is Flat, built-ins too.
     if sc == spv::SC_INPUT && ctx.shader.pixel && el.scalar == Scalar::U32 {
         ctx.w.decorate(var, spv::DEC_FLAT, &[]);
@@ -589,6 +595,11 @@ fn elem_ptr(
     Ok((ptr, info))
 }
 
+/// Whether `info` is the `SV_InstanceID` input (`InstanceIndex`).
+fn dir_is_instance_id(info: &Elem) -> bool {
+    info.builtin == Some(spv::BI_INSTANCE_INDEX)
+}
+
 fn load_input(ctx: &mut EmitCtx<'_>, ret_ty: Ty, args: &[V]) -> Result<Option<u32>, String> {
     let id = const_arg(ctx, args, 1, "loadInput element")?;
     let c = const_arg(ctx, args, 3, "loadInput column")?;
@@ -598,7 +609,15 @@ fn load_input(ctx: &mut EmitCtx<'_>, ret_ty: Ty, args: &[V]) -> Result<Option<u3
     };
     let (ptr, info) = elem_ptr(ctx, Dir::In, id, c, outer)?;
     let sty = scalar_spv(ctx, info.scalar);
-    let loaded = ctx.w.emit_res(spv::OP_LOAD, sty, &[ptr]);
+    let mut loaded = ctx.w.emit_res(spv::OP_LOAD, sty, &[ptr]);
+    if dir_is_instance_id(&info) {
+        // D3D12 `SV_InstanceID` excludes `StartInstanceLocation`; Vulkan's
+        // `InstanceIndex` includes `firstInstance`.
+        let base_var = builtin_input(ctx, spv::BI_BASE_INSTANCE, Scalar::U32, 1, None);
+        let u32_ty = scalar_spv(ctx, Scalar::U32);
+        let base = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[base_var]);
+        loaded = ctx.w.emit_res(spv::OP_I_SUB, u32_ty, &[loaded, base]);
+    }
     let to = scalar_of_ty(ctx, ret_ty);
     // (front-facing as an integer is D3D's all ones)
     Ok(Some(convert(ctx, loaded, info.scalar, to, u32::MAX)))

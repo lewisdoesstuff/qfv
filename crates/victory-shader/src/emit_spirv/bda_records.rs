@@ -52,7 +52,7 @@
 //!                         the 2^21 slots (64 MiB) after it must be readable and
 //!                         CONTIGUOUS (the host's record mirror); slots past the
 //!                         title's heap read zeros
-//! +8  u64 page_table_bda  u64[2^21]: title_page (= title address >> 16) ->
+//! +8  u64 page_table_bda  u64[2^23]: title_page (= title address >> 16) ->
 //!                         device address of that 64 KiB page, 0 = unmapped
 //! +16 u64 sink_read_bda   4 KiB of zeros: every invalid load reads here
 //! +24 u64 sink_write_bda  4 KiB of scratch (8-aligned): every invalid store
@@ -68,7 +68,7 @@
 //! # Safety contract
 //!
 //! An access is *valid* iff the record decodes, `byte_offset + access <= size`,
-//! the title page index is below 2^21, and its page-table entry is non-zero.
+//! the title page index is below 2^23, and its page-table entry is non-zero.
 //! Invalid loads yield 0, invalid stores are dropped, invalid atomics do
 //! nothing and yield 0. No path dereferences an address that was not in
 //! range of a mapped page. Addresses are rounded down to a dword (a qword for
@@ -107,8 +107,8 @@ pub(crate) const KIND_CONSTANT: u32 = 1;
 pub(crate) const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// Title page size, as a shift (64 KiB).
 pub(crate) const PAGE_SHIFT: u32 = 16;
-/// Entries of the page table (2^21 pages = 128 GiB of title address space).
-pub(crate) const PAGE_TABLE_ENTRIES: u64 = 1 << 21;
+/// Entries of the page table (2^23 pages = 512 GiB of title address space).
+pub(crate) const PAGE_TABLE_ENTRIES: u64 = 1 << 23;
 /// Bytes of the header the push pointer names (four `u64`s).
 pub(crate) const HEADER_BYTES: u32 = 32;
 /// Most dwords one access resolves at once (a vec4 of 64-bit elements).
@@ -290,7 +290,7 @@ pub(crate) fn bda_header_push_word(ctx: &EmitCtx<'_>) -> u32 {
 pub(crate) struct BdaHeader {
     /// Device address of heap slot 0's record.
     pub heap_base: u32,
-    /// Device address of the `u64[2^21]` page table.
+    /// Device address of the `u64[2^23]` page table.
     pub page_table: u32,
     /// Device address of 4 KiB of zeros (invalid loads read here).
     pub sink_read: u32,
@@ -897,7 +897,7 @@ mod tests {
         assert_eq!(VIEW_TAG, VIEW_TAG_GPU);
         assert_eq!(RECORD_BYTES, 32);
         assert_eq!(HEAP_SLOTS, crate::emit::SLOT_STRIDES_COUNT);
-        assert_eq!(PAGE_TABLE_ENTRIES * 8, 16 << 20, "16 MiB page table");
+        assert_eq!(PAGE_TABLE_ENTRIES * 8, 64 << 20, "64 MiB page table (512 GiB of title address space)");
     }
 
     #[test]
@@ -977,7 +977,11 @@ mod tests {
         // Unmapped page, size 0, page index past the table.
         assert_eq!(resolve_host(Some(Decoded { addr: 0x12_0000, ..view }), 0, 4, table), None);
         assert_eq!(resolve_host(Some(Decoded { size: 0, ..view }), 0, 4, table), None);
-        let far = Decoded { addr: 1 << 37, ..view };
+        // (the title's heaps at 0x20_0000_0000 and 0x28_0000_0000 are inside the 512 GiB table)
+        for inside in [0x20_0000_0000u64, 0x28_0000_0000] {
+            assert!(resolve_host(Some(Decoded { addr: inside, ..view }), 0, 4, |_| 1).is_some());
+        }
+        let far = Decoded { addr: 1 << 39, ..view };
         assert_eq!(resolve_host(Some(far), 0, 4, |_| 1), None);
         assert_eq!(resolve_host(None, 0, 4, table), None);
         // A whole 16-byte span that would straddle a page is invalid (rows are

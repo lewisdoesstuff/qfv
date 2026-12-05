@@ -56,6 +56,8 @@ pub mod spv {
     pub const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
     pub const CAP_SHADER_LAYER: u32 = 69;
     pub const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
+    /// `DrawParameters` (core in SPIR-V 1.3): `BaseInstance` / `BaseVertex` / `DrawIndex`.
+    pub const CAP_DRAW_PARAMETERS: u32 = 4427;
     pub const CAP_SUBGROUP_SIZE_CONTROL: u32 = 4421; // Vulkan 1.3 / SPIR-V 1.6 (no cap needed, ExecutionMode)
     pub const CAP_INT16: u32 = 22;
     pub const CAP_INT8: u32 = 39;
@@ -157,6 +159,7 @@ pub mod spv {
     pub const DEC_BUILTIN: u32 = 11;
     pub const DEC_NO_PERSPECTIVE: u32 = 13;
     pub const DEC_FLAT: u32 = 14;
+    pub const DEC_INVARIANT: u32 = 18;
     pub const DEC_CENTROID: u32 = 16;
     pub const DEC_SAMPLE: u32 = 17;
     pub const DEC_NON_WRITABLE: u32 = 24;
@@ -197,6 +200,7 @@ pub mod spv {
     pub const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
     pub const BI_VERTEX_INDEX: u32 = 42;
     pub const BI_INSTANCE_INDEX: u32 = 43;
+    pub const BI_BASE_INSTANCE: u32 = 4425;
     pub const BI_FRAG_STENCIL_REF_EXT: u32 = 5014;
     pub const BI_BARY_COORD_KHR: u32 = 5286;
     pub const BI_BARY_COORD_NO_PERSP_KHR: u32 = 5287;
