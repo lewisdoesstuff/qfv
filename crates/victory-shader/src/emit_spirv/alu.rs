@@ -197,11 +197,23 @@ pub(crate) fn emit_op(
             let rty = ctx.spv_ty(ret_ty)?;
             emit_into(ctx, me, spv::OP_COMPOSITE_EXTRACT, rty, &[agg, *idx])
         }
-        Op::Gep(_pointee, ptr, indices) => emit_gep(ctx, me, *ptr, indices, ret_ty)?,
+        Op::Gep(_pointee, ptr, indices) => {
+            if let V::Global(g_idx) = *ptr
+                && ctx.split_globals.contains_key(&g_idx)
+            {
+                ctx.split_geps.insert(V::Inst(inst_idx), (g_idx, indices[1]));
+                return Ok(None);
+            }
+            emit_gep(ctx, me, *ptr, indices, ret_ty)?
+        }
         Op::Load(ptr) => {
-            let p = ctx.val(*ptr)?;
-            let rty = ctx.spv_ty(ret_ty)?;
-            emit_into(ctx, me, spv::OP_LOAD, rty, &[p])
+            if let Some(&(g_idx, idx_v)) = ctx.split_geps.get(ptr) {
+                emit_split_global_load(ctx, me, g_idx, idx_v)?
+            } else {
+                let p = ctx.val(*ptr)?;
+                let rty = ctx.spv_ty(ret_ty)?;
+                emit_into(ctx, me, spv::OP_LOAD, rty, &[p])
+            }
         }
         Op::Store(ptr, val) => {
             let p = ctx.val(*ptr)?;
@@ -423,6 +435,64 @@ fn emit_gep(
         ops.push(ctx.val(i)?);
     }
     Ok(emit_into(ctx, inst, spv::OP_ACCESS_CHAIN, rty, &ops))
+}
+
+/// Loads element `idx_v` from a chunked read-only `Private` constant array
+/// (`SplitGlobal`), clamping every chunk index in-bounds and selecting across
+/// the `<= 4096`-element chunks.
+fn emit_split_global_load(
+    ctx: &mut EmitCtx<'_>,
+    inst: Option<u32>,
+    g_idx: u32,
+    idx_v: V,
+) -> Result<u32, String> {
+    let sg = &ctx.split_globals[&g_idx];
+    let elem_ty = sg.elem_spv_ty;
+    let elem_ptr_ty = sg.elem_ptr_ty;
+    let chunk_elems = sg.chunk_elems;
+    let total_elems = sg.total_elems;
+    let vars = sg.vars.clone();
+
+    let raw_idx = ctx.val(idx_v)?;
+    let u32_ty = ctx.w.ty_u32();
+    let idx_spv_ty = ctx.spv_ty(ctx.val_ty(idx_v))?;
+    let idx_u32 = if idx_spv_ty == u32_ty {
+        raw_idx
+    } else {
+        ctx.w.emit_res(spv::OP_BITCAST, u32_ty, &[raw_idx])
+    };
+    let bool_ty = ctx.w.ty_bool();
+    let c0 = ctx.w.const_u32(0);
+    let c_chunk = ctx.w.const_u32(chunk_elems);
+
+    // Chunk 0: in-bounds when idx < chunk_elems.
+    let in0 = ctx.w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[idx_u32, c_chunk]);
+    let i0 = ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[in0, idx_u32, c0]);
+    let p0 = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, elem_ptr_ty, &[vars[0], i0]);
+    let mut acc = ctx.w.emit_res(spv::OP_LOAD, elem_ty, &[p0]);
+
+    let k = vars.len();
+    for (j, &var_id) in vars.iter().enumerate().skip(1) {
+        let base = (j as u32) * chunk_elems;
+        let len_j = (total_elems - base).min(chunk_elems);
+        let c_base = ctx.w.const_u32(base);
+        let c_len_j = ctx.w.const_u32(len_j);
+        let sub = ctx.w.emit_res(spv::OP_I_SUB, u32_ty, &[idx_u32, c_base]);
+        let ge = ctx
+            .w
+            .emit_res(spv::OP_U_GREATER_THAN_EQUAL, bool_ty, &[idx_u32, c_base]);
+        let lt = ctx.w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[sub, c_len_j]);
+        let in_j = ctx.w.emit_res(spv::OP_LOGICAL_AND, bool_ty, &[ge, lt]);
+        let ij = ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[in_j, sub, c0]);
+        let pj = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, elem_ptr_ty, &[var_id, ij]);
+        let vj = ctx.w.emit_res(spv::OP_LOAD, elem_ty, &[pj]);
+        acc = if j + 1 == k {
+            emit_into(ctx, inst, spv::OP_SELECT, elem_ty, &[in_j, vj, acc])
+        } else {
+            ctx.w.emit_res(spv::OP_SELECT, elem_ty, &[in_j, vj, acc])
+        };
+    }
+    Ok(acc)
 }
 
 /// Atomic scope: workgroup for LDS (`addrspace 3`), device for everything else

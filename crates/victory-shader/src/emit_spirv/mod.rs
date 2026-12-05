@@ -97,6 +97,18 @@ pub(crate) enum HandleKind {
     },
 }
 
+/// A read-only `Private` constant array global (> 16 KiB / 4096 elements) split
+/// into `<= 4096`-element `Private` `OpVariable` chunks so NVIDIA's Vulkan
+/// SPIR-V compiler promotes every chunk to constant memory (`0 B` local memory)
+/// instead of emitting a per-thread 16+ KiB `STL` copy to GDDR7 DRAM at entry.
+pub(crate) struct SplitGlobal {
+    pub(crate) elem_spv_ty: u32,
+    pub(crate) elem_ptr_ty: u32,
+    pub(crate) chunk_elems: u32,
+    pub(crate) total_elems: u32,
+    pub(crate) vars: Vec<u32>,
+}
+
 /// Shared emission context passed to `alu`, `resources`, `textures`, and `stages`.
 pub(crate) struct EmitCtx<'a> {
     pub(crate) shader: &'a Shader,
@@ -118,6 +130,10 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) handles: HashMap<V, HandleKind>,
     /// Maps `bitcode::Global` index -> SPIR-V `OpVariable` ID.
     pub(crate) globals: HashMap<u32, u32>,
+    /// Read-only `Private` constant array globals split into `<= 4096`-elem chunks.
+    pub(crate) split_globals: HashMap<u32, SplitGlobal>,
+    /// Deferred GEP into a `split_globals` entry: `V::Inst(gep) -> (global_idx, elem_idx_v)`.
+    pub(crate) split_geps: HashMap<V, (u32, V)>,
     /// Cached `bitcode::Ty` -> SPIR-V type ID.
     pub(crate) ty_cache: HashMap<Ty, u32>,
     /// Push constant block variable (`struct { [u32; 64] }`, 256 bytes).
@@ -451,6 +467,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         vals: HashMap::new(),
         handles: HashMap::new(),
         globals: HashMap::new(),
+        split_globals: HashMap::new(),
+        split_geps: HashMap::new(),
         ty_cache: HashMap::new(),
         push_var: None,
         push_u32_cache: HashMap::new(),
@@ -658,12 +676,156 @@ pub fn translate_spirv(
     })
 }
 
+/// Approximate byte size of an element type for constant-array chunk sizing
+/// (NVIDIA's SPIR-V constant-bank promotion cliff is 16 KiB / 4096 dwords).
+fn elem_byte_size(types: &[TypeDef], ty: Ty) -> Option<u32> {
+    match types.get(ty.0 as usize)? {
+        TypeDef::Int(bits) => Some(((*bits).max(8) as u32).div_ceil(8)),
+        TypeDef::Float => Some(4),
+        _ => None,
+    }
+}
+
+/// Returns true iff `V::Global(g_idx)` is ONLY used via 2-index GEPs
+/// `gep [N x T], %g, 0, %i` whose results are ONLY used by `Op::Load`.
+fn global_is_readonly_direct_gep(ctx: &EmitCtx<'_>, g_idx: u32) -> bool {
+    let target = V::Global(g_idx);
+    let mut gep_insts = std::collections::HashSet::new();
+    let visit_non_gep = |v: V| -> bool { v != target };
+    for (i, inst) in ctx.shader.m.insts.iter().enumerate() {
+        match &inst.op {
+            Op::Gep(_, ptr, indices) if *ptr == target => {
+                if indices.len() != 2 || ctx.const_u32_val(indices[0]) != Some(0) {
+                    return false;
+                }
+                if indices[1] == target {
+                    return false;
+                }
+                gep_insts.insert(V::Inst(i as u32));
+            }
+            Op::Gep(_, ptr, indices) => {
+                if *ptr == target || indices.iter().any(|&v| v == target) {
+                    return false;
+                }
+            }
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+                if !visit_non_gep(*a) || !visit_non_gep(*b) {
+                    return false;
+                }
+            }
+            Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => {
+                if !visit_non_gep(*a) {
+                    return false;
+                }
+            }
+            Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                if !visit_non_gep(*a) || !visit_non_gep(*b) || !visit_non_gep(*c) {
+                    return false;
+                }
+            }
+            Op::Call(_, args) => {
+                if args.iter().any(|&v| v == target) {
+                    return false;
+                }
+            }
+            Op::Phi(entries) => {
+                if entries.iter().any(|&(v, _)| v == target) {
+                    return false;
+                }
+            }
+        }
+    }
+    if gep_insts.is_empty() {
+        return false;
+    }
+    // Now verify every use of every GEP into `g_idx` is ONLY `Op::Load(gep_v)`.
+    for inst in &ctx.shader.m.insts {
+        match &inst.op {
+            Op::Load(p) if gep_insts.contains(p) => {}
+            Op::Gep(_, ptr, indices) => {
+                if gep_insts.contains(ptr) || indices.iter().any(|v| gep_insts.contains(v)) {
+                    return false;
+                }
+            }
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+                if gep_insts.contains(a) || gep_insts.contains(b) {
+                    return false;
+                }
+            }
+            Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => {
+                if gep_insts.contains(a) {
+                    return false;
+                }
+            }
+            Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                if gep_insts.contains(a) || gep_insts.contains(b) || gep_insts.contains(c) {
+                    return false;
+                }
+            }
+            Op::Call(_, args) => {
+                if args.iter().any(|v| gep_insts.contains(v)) {
+                    return false;
+                }
+            }
+            Op::Phi(entries) => {
+                if entries.iter().any(|(v, _)| gep_insts.contains(v)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn emit_globals(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
+    const MAX_CONST_BANK_BYTES: u32 = 16 * 1024;
     for (idx, g) in ctx.shader.m.globals.iter().enumerate() {
         let sc = match g.space {
             3 => spv::SC_WORKGROUP,
             _ => spv::SC_PRIVATE,
         };
+        // Split large read-only `Private` constant arrays (> 16 KiB / 4096 dwords)
+        // into <= 16 KiB chunks so NVIDIA's SPIR-V compiler promotes every chunk
+        // to constant memory instead of spilling 16+ KiB/thread to local DRAM.
+        if sc == spv::SC_PRIVATE
+            && let TypeDef::Array(total_len, elem_ty) = ctx.shader.m.types[g.ty.0 as usize]
+            && let Some(eb) = elem_byte_size(&ctx.shader.m.types, elem_ty)
+            && let Some(init_ci) = g.init
+        {
+            let chunk_elems = (MAX_CONST_BANK_BYTES / eb).min(4096).max(1);
+            if total_len > chunk_elems
+                && let Const::Aggregate(elems) = &ctx.shader.m.consts[init_ci as usize].1
+                && elems.len() == total_len as usize
+                && global_is_readonly_direct_gep(ctx, idx as u32)
+            {
+                let elem_spv_ty = ctx.spv_ty(elem_ty)?;
+                let elem_ptr_ty = ctx.w.ty_ptr(spv::SC_PRIVATE, elem_spv_ty);
+                let elems_cloned = elems.clone();
+                let mut vars = Vec::new();
+                for chunk in elems_cloned.chunks(chunk_elems as usize) {
+                    let arr_ty = ctx.w.ty_array(elem_spv_ty, chunk.len() as u32);
+                    let ptr_ty = ctx.w.ty_ptr(spv::SC_PRIVATE, arr_ty);
+                    let mut ids = Vec::with_capacity(chunk.len());
+                    for &ci in chunk {
+                        ids.push(ctx.val(V::Const(ci))?);
+                    }
+                    let init_id = ctx.w.const_composite(arr_ty, &ids);
+                    let var_id = ctx.w.global_var(ptr_ty, spv::SC_PRIVATE, Some(init_id));
+                    vars.push(var_id);
+                }
+                ctx.split_globals.insert(
+                    idx as u32,
+                    SplitGlobal {
+                        elem_spv_ty,
+                        elem_ptr_ty,
+                        chunk_elems,
+                        total_elems: total_len,
+                        vars,
+                    },
+                );
+                continue;
+            }
+        }
         let pointee_ty = ctx.spv_ty(g.ty)?;
         let ptr_ty = ctx.w.ty_ptr(sc, pointee_ty);
         let init = match g.init {

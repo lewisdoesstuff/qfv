@@ -536,6 +536,9 @@ pub struct Device {
     /// the recorder marks every draw and dispatch and a device loss reports
     /// the last ones each queue reached (`sync::report_fault`).
     pub crumbs: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// `VICTORY_VK_PIPE_STATS=1`: `VK_KHR_pipeline_executable_properties`
+    /// loader for dumping compiler register/spill/shared-memory stats.
+    pub pipe_exec: Option<ash::khr::pipeline_executable_properties::Device>,
 }
 
 /// The fixed device extension set (M0): the plan's list plus what the title's
@@ -779,6 +782,14 @@ impl Device {
         if memreport {
             enabled.push("VK_EXT_device_memory_report".into());
         }
+        let pipe_stats = std::env::var("VICTORY_VK_PIPE_STATS").is_ok_and(|v| v == "1")
+            && has("VK_KHR_pipeline_executable_properties");
+        if pipe_stats {
+            enabled.push("VK_KHR_pipeline_executable_properties".into());
+        }
+        let mut pipe_stats_feat =
+            vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                .pipeline_executable_info(true);
         let names: Vec<CString> = enabled
             .iter()
             .map(|n| CString::new(n.as_str()).unwrap())
@@ -839,6 +850,11 @@ impl Device {
                 "victory-vk: VICTORY_VK_ADDR_REPORT=1 but the device has no VK_EXT_device_address_binding_report"
             );
         }
+        if pipe_stats {
+            pipe_stats_feat.p_next = dci.p_next as *mut c_void;
+            dci.p_next = (&raw const pipe_stats_feat).cast();
+            eprintln!("victory-vk: pipeline executable properties on (VICTORY_VK_PIPE_STATS=1)");
+        }
         // SAFETY: valid create info; the feature chain lives in `feats`, the
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
@@ -865,6 +881,8 @@ impl Device {
         if crumbs.is_some() {
             eprintln!("victory-vk: breadcrumbs on (a checkpoint per draw and dispatch)");
         }
+        let pipe_exec = on("VK_KHR_pipeline_executable_properties")
+            .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
         crate::sync::set_fault_source(crate::sync::FaultSource {
             device: device.clone(),
             fault: (on("VK_EXT_device_fault") && feats.fault.device_fault != 0)
@@ -903,6 +921,7 @@ impl Device {
             accel,
             host_mem,
             crumbs,
+            pipe_exec,
         })
     }
 
