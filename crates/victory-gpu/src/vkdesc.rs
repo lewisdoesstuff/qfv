@@ -554,7 +554,16 @@ pub(crate) enum Plan {
     /// title's location is a console BVH we do not build, so the slot gets
     /// a null acceleration structure and every ray misses, as on D3D12 with
     /// ray tracing off (main 12-03, run 1254: the GI chain came out black).
-    Accel,
+    /// With `VICTORY_VK_HW_RT=1` ([`crate::vkrt`]): the console structure's
+    /// address the title's description holds (`tlas_view_va`; 0: none), whose
+    /// host structure the slot names.
+    Accel(u64),
+}
+
+/// The console structure's address in a ray-tracing structure's view
+/// description (words 4 and 5: the `Location`), 0 when it holds none.
+fn tlas_view_va(d: &[u32; 10]) -> u64 {
+    u64::from(d[4]) | u64::from(d[5]) << 32
 }
 
 /// `VICTORY_VK_NULL_ACCEL=0`: the old null sampled image instead.
@@ -649,8 +658,8 @@ pub(crate) fn plan(view: &View, buffer_base: impl Fn(usize) -> Option<u64>) -> P
     const BUFFER: u32 = 1;
     const ACCEL: u32 = 11;
     if let View::Shader(_, Some(d)) = view {
-        if d[1] == ACCEL && null_accel() {
-            return Plan::Accel;
+        if d[1] == ACCEL && (null_accel() || crate::vkrt::requested()) {
+            return Plan::Accel(tlas_view_va(d));
         }
     }
     match view {
@@ -3180,8 +3189,19 @@ fn write_view(
             }
             (kind, None, false)
         }
-        Plan::Accel => {
-            if b.heap.write_accel(&b.dev, index, 0).is_ok() {
+        Plan::Accel(console_va) => {
+            // `VICTORY_VK_HW_RT=1`: the host structure built for the console
+            // one (the empty one until it is; 0 with the manager off, a null
+            // structure as before). The slot is written again at each build.
+            let host_va = if crate::vkrt::requested() {
+                crate::vkrt::tlas_for_slot(console_va, index)
+            } else {
+                0
+            };
+            if let Ok(old) = b.heap.write_accel(&b.dev, index, host_va) {
+                if let Some(old) = old {
+                    b.engine.unpin(old);
+                }
                 if ACCEL_VIEWS[0].fetch_add(1, Relaxed).is_power_of_two() {
                     tracing::info!(
                         written = ACCEL_VIEWS[0].load(Relaxed),

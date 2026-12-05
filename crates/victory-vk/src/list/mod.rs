@@ -2935,6 +2935,57 @@ impl Recorder {
         ));
     }
 
+    /// The frontend's own commands at this place of the title's order
+    /// (`VICTORY_VK_HW_RT=1`: the ray-tracing structure builds and the TLAS
+    /// instance remap, step 5c/d). An open render pass is ended (and later
+    /// begun again with `LOAD`); `f` records into the command buffer, outside
+    /// a pass, and returns whatever the frontend wants back. It is
+    /// responsible for the barriers around its work: this one only orders
+    /// every earlier write before it and its own writes before everything
+    /// after (a global barrier each side, the structure builds read and write
+    /// anywhere). The title's compute pipeline, push block and heap layout
+    /// are taken as gone (`f` may bind a compute pipeline and push).
+    /// `None`: the recording had failed, `f` did not run.
+    pub fn external<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
+        if self.fail.is_some() {
+            return None;
+        }
+        self.may_write = true;
+        self.end_pass();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        // SAFETY: recording outside a pass.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&before),
+            )
+        };
+        let out = f(self.cb);
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        // SAFETY: recording outside a pass.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&after),
+            )
+        };
+        // `f` may have bound its own compute pipeline, layout and push block.
+        self.st.pipe_dirty[CMP] = true;
+        self.st.heap_layout[CMP] = None;
+        self.st.push_owner = None;
+        Some(out)
+    }
+
     /// The card's timestamp (64-bit) into `dst` (the frontend resolved the
     /// title address): a timestamp query then a copy of its result.
     pub fn write_timestamp(&mut self, dst: (vk::Buffer, u64)) {

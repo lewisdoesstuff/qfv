@@ -595,6 +595,11 @@ pub(crate) fn host_views(host: &HostShader, memory: bool) -> Result<(), Skip> {
             if slot < HOST_SLOTS || slot == SLOT_STRIDES {
                 continue;
             }
+            // `VICTORY_VK_HW_RT=1`: a lifted traversal loop's top-level
+            // structure (`bind_stage` gives it).
+            if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
+                continue;
+            }
             // vk-lead 12-03: the memory path's directory and faults, when
             // `vk_mempath` gives them.
             if memory
@@ -747,6 +752,10 @@ pub(crate) struct Side {
     last_gfx_bind: Option<(usize, u64, u64)>,
     last_vb_bound: Option<(u32, u64)>,
     last_ib_bound: Option<u64>,
+    /// `VICTORY_VK_HW_RT=1`: the scratch and the structures this recording's
+    /// ray-tracing builds use (`crate::vkrt`); at Close it goes with the
+    /// `Executable`, which keeps it until the list has run its last time.
+    rt: Option<Arc<crate::vkrt::RtKeep>>,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -777,6 +786,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         last_gfx_bind: None,
         last_vb_bound: None,
         last_ib_bound: None,
+        rt: None,
     };
     side.begin();
     Some(side)
@@ -841,6 +851,31 @@ impl Side {
         drop(std::mem::replace(&mut self.phase, Phase::Submitted));
         // An open recording's: nothing will use the textures it named.
         self.holds.clear();
+        // Nor the structures its builds made (a closed recording's went with
+        // its `Executable`).
+        self.rt = None;
+    }
+
+    /// A ray-tracing structure call of the title (`crate::vkrt`,
+    /// `VICTORY_VK_HW_RT=1`) at this place of the recording: the builds and
+    /// copies are recorded in title order, and what they make is kept by this
+    /// recording until its list has run.
+    pub(crate) fn record_rt_op(&mut self, op: crate::vkrt::VkRtOp) {
+        let Side {
+            b,
+            snap,
+            phase,
+            rt,
+            failed,
+            ..
+        } = self;
+        let Phase::Open(rec) = phase else {
+            return;
+        };
+        if failed.is_some() {
+            return;
+        }
+        crate::vkrt::record(*b, snap, rec, rt, op);
     }
 
     /// `Reset[X]`: the old recording is dropped, a new one begins with
@@ -884,7 +919,10 @@ impl Side {
                 count(C::Recorded, 1);
                 let holds: Arc<[Held]> = std::mem::take(&mut self.holds).into();
                 self.closed = holds.clone();
-                Phase::Closed(self.b.submit.executable(r, Some(Box::new(holds))))
+                // The ray-tracing builds' scratch and structures live as long
+                // as the textures: until the last execution has run.
+                let rt = self.rt.take();
+                Phase::Closed(self.b.submit.executable(r, Some(Box::new((holds, rt)))))
             }
             Err(e) => {
                 tracing::error!(error = %e, "vk: a list recording cannot finish");
@@ -2981,6 +3019,15 @@ impl Args<'_> {
                         );
                         continue;
                     }
+                }
+                if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
+                    // A root SRV of a lifted ray query is the structure's
+                    // device address itself (in the push block). The console
+                    // structure a slot names comes from the translator's
+                    // `ray_queries.tlas_srvs`, which this tree does not have
+                    // yet: until then the empty structure (rays miss).
+                    rec.set_root_view(self.bind, stage, index, crate::vkrt::tlas_address(0));
+                    continue;
                 }
                 if slot >= HOST_SLOTS {
                     // The strides table (`host_views` let nothing else by).

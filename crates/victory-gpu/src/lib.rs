@@ -579,6 +579,10 @@ mod vkq;
 #[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vkpipe;
+// Step 5c/d/e/f (`VICTORY_VK_HW_RT=1`): the title's ray-tracing structure
+// builder on the Vulkan RT cores. Always built: `victory-hle`'s `xboxbvh`
+// forwards to it; without the `vk` feature (or backend) it does nothing.
+pub mod vkrt;
 // `VICTORY_T2_CENSUS` (diagnostics): T2's census of tables, kinds and writers.
 #[cfg(all(windows, feature = "diagnostics"))]
 mod t2census;

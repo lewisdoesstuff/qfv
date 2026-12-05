@@ -38,6 +38,7 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
+pub mod xboxbvh;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
@@ -72,6 +73,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Vulkan RT cores (`VICTORY_VK_HW_RT=1`, step 5c/d/e/f): the title's
+    // `XboxBvhBuilder.dll` is ours, its structures are built by the card.
+    if victory_gpu::vkrt::requested() {
+        all.push(xboxbvh::module());
+    }
     // `VICTORY_TITLE_AFFINITY=ignore` only (PR #3635): unset, these imports
     // stay the host's.
     #[cfg(windows)]

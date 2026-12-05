@@ -229,12 +229,31 @@ impl BuildScratch {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 16 << 20,
             ),
+            // `STORAGE_BUFFER` too: step 5b's remap pass writes the remapped
+            // instance records here and reads its table from here
+            // ([`BuildScratch::stage`]).
             instances: Pool::new(
-                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 1 << 20,
             ),
         }
+    }
+
+    /// A block of `size` bytes at a device address multiple of `align`, in
+    /// host-visible coherent memory the card reads (and the remap pass
+    /// writes) until this scratch is [`reset`](BuildScratch::reset): the
+    /// remap table and the remapped instance records of one TLAS build. The
+    /// mapping is where the host writes its half. Each call is a block of its
+    /// own, so builds recorded into one command buffer never share one.
+    pub fn stage(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        align: u64,
+    ) -> Result<(vk::DeviceAddress, *mut u8)> {
+        self.instances.alloc(dev, size, align.max(16))
     }
 
     /// Every block is free again. Only after the command buffers that used
@@ -641,6 +660,63 @@ fn record_tlas_at(
     }
     .record(f, cb, dst, at);
     Ok(())
+}
+
+/// What a structure takes of the card (the prebuild info the title asks
+/// for): bytes of storage and of builder scratch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sizes {
+    pub structure: u64,
+    pub build_scratch: u64,
+    pub update_scratch: u64,
+}
+
+impl From<vk::AccelerationStructureBuildSizesInfoKHR<'_>> for Sizes {
+    fn from(s: vk::AccelerationStructureBuildSizesInfoKHR<'_>) -> Sizes {
+        Sizes {
+            structure: s.acceleration_structure_size,
+            build_scratch: s.build_scratch_size,
+            update_scratch: s.update_scratch_size,
+        }
+    }
+}
+
+/// The sizes of a BLAS over `geometry` (only counts, formats and index use
+/// matter; the addresses may be 0).
+pub fn blas_sizes(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
+    let f = accel_fns(dev)?;
+    let (geoms, counts) = triangle_geometries(geometry);
+    Ok(Job {
+        ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+        flags: BLAS_FLAGS,
+        mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+        geoms: &geoms,
+        counts: &counts,
+        src: vk::AccelerationStructureKHR::null(),
+    }
+    .sizes(f)
+    .into())
+}
+
+/// The sizes of a TLAS of `instances` instances.
+pub fn tlas_sizes(dev: &Device, instances: u32) -> Result<Sizes> {
+    let f = accel_fns(dev)?;
+    let counts = [instances];
+    let geoms = [vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+        .geometry(vk::AccelerationStructureGeometryDataKHR {
+            instances: vk::AccelerationStructureGeometryInstancesDataKHR::default(),
+        })];
+    Ok(Job {
+        ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+        flags: TLAS_FLAGS,
+        mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+        geoms: &geoms,
+        counts: &counts,
+        src: vk::AccelerationStructureKHR::null(),
+    }
+    .sizes(f)
+    .into())
 }
 
 /// A TLAS with storage for up to `max_instances`, not yet built: the
