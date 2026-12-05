@@ -1420,16 +1420,24 @@ impl Heap {
             let hi = self.shadow[a + 1].load(Ordering::Relaxed);
             let start = self.titles[a].load(Ordering::Relaxed);
             let end = self.titles[a + 1].load(Ordering::Relaxed);
-            self.shadow[b].store(lo, Ordering::Relaxed);
-            self.shadow[b + 1].store(hi, Ordering::Relaxed);
-            self.store_heap(d, lo, hi);
+            if self.shadow[b].load(Ordering::Relaxed) != lo
+                || self.shadow[b + 1].load(Ordering::Relaxed) != hi
+            {
+                self.shadow[b].store(lo, Ordering::Relaxed);
+                self.shadow[b + 1].store(hi, Ordering::Relaxed);
+                self.store_heap(d, lo, hi);
+            }
             // r1v: the texel array's slot goes with it.
             if let Some((base, stride)) = self.texel {
                 let lo = self.texel_shadow[a].load(Ordering::Relaxed);
                 let hi = self.texel_shadow[a + 1].load(Ordering::Relaxed);
-                self.texel_shadow[b].store(lo, Ordering::Relaxed);
-                self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
-                self.store_texel_heap(base, stride, d, lo, hi);
+                if self.texel_shadow[b].load(Ordering::Relaxed) != lo
+                    || self.texel_shadow[b + 1].load(Ordering::Relaxed) != hi
+                {
+                    self.texel_shadow[b].store(lo, Ordering::Relaxed);
+                    self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
+                    self.store_texel_heap(base, stride, d, lo, hi);
+                }
             }
             // r1w: and the image array's (serialized via `store_image` so
             // `image_shadow` and `buf.mapped` never diverge, and unchanged
@@ -1442,12 +1450,16 @@ impl Heap {
                 tmp[8..].copy_from_slice(&hi.to_le_bytes());
                 self.store_image(d, &tmp);
             }
-            let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
-            let old_start = self.titles[b].swap(start, Ordering::Relaxed);
-            (old_end != 0).then_some(victory_mem::Range {
-                start: old_start,
-                end: old_end,
-            })
+            if end != 0 || self.titles[b + 1].load(Ordering::Relaxed) != 0 {
+                let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
+                let old_start = self.titles[b].swap(start, Ordering::Relaxed);
+                (old_end != 0).then_some(victory_mem::Range {
+                    start: old_start,
+                    end: old_end,
+                })
+            } else {
+                None
+            }
         };
         if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
             // Forward is safe: a slot is read before the run reaches it.
@@ -1857,14 +1869,15 @@ pub const STRIDES_BYTES: u64 = ADDRESSES_AT + (STRIDES_COUNT as u64) * 8;
 
 impl StridesTable {
     pub fn new(dev: &Device) -> Result<StridesTable> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // Prefer HOST_CACHED so `copy_slots` and unchanged-skip in `set` read
+        // from CPU L1/L2/L3 cache instead of uncached write-combined BAR memory.
         let buf = dev
-            .buffer(
-                STRIDES_BYTES,
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
+            .buffer(STRIDES_BYTES, usage, host | vk::MemoryPropertyFlags::HOST_CACHED)
+            .or_else(|_| dev.buffer(STRIDES_BYTES, usage, host))
             .map_err(buf_err)?;
         // Every allocation is zero-filled before first use.
         // SAFETY: mapped, `STRIDES_BYTES` bytes, ours.
@@ -1906,9 +1919,14 @@ impl StridesTable {
         if slot >= STRIDES_COUNT {
             return;
         }
-        self.stride_word(slot).store(stride, Ordering::Relaxed);
-        self.address_word(slot)
-            .store(title_address, Ordering::Relaxed);
+        let sw = self.stride_word(slot);
+        if sw.load(Ordering::Relaxed) != stride {
+            sw.store(stride, Ordering::Relaxed);
+        }
+        let aw = self.address_word(slot);
+        if aw.load(Ordering::Relaxed) != title_address {
+            aw.store(title_address, Ordering::Relaxed);
+        }
     }
 
     /// A slot that is no longer a buffer reads 0 stride, 0 address.
@@ -1921,16 +1939,21 @@ impl StridesTable {
         // Whatever fits in the table (a title slot is below it).
         let room = STRIDES_COUNT - dst.max(src).min(STRIDES_COUNT);
         let count = count.min(room);
+        if count == 0 || dst == src {
+            return;
+        }
         let one = |i: u32| {
             let (d, s) = (dst + i, src + i);
-            self.stride_word(d).store(
-                self.stride_word(s).load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.address_word(d).store(
-                self.address_word(s).load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            let sv = self.stride_word(s).load(Ordering::Relaxed);
+            let dw = self.stride_word(d);
+            if dw.load(Ordering::Relaxed) != sv {
+                dw.store(sv, Ordering::Relaxed);
+            }
+            let av = self.address_word(s).load(Ordering::Relaxed);
+            let daw = self.address_word(d);
+            if daw.load(Ordering::Relaxed) != av {
+                daw.store(av, Ordering::Relaxed);
+            }
         };
         if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
             (0..count).for_each(one);

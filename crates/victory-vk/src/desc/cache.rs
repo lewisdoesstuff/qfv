@@ -289,7 +289,9 @@ impl ViewCache {
         let hit = {
             let s = shard.read().unwrap_or_else(|e| e.into_inner());
             s.views.get(key).map(|e| {
-                e.stamp.store(frame, Ordering::Relaxed);
+                if e.stamp.load(Ordering::Relaxed) != frame {
+                    e.stamp.store(frame, Ordering::Relaxed);
+                }
                 (e.view, e.bytes)
             })
         };

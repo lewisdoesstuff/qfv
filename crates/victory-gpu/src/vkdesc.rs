@@ -3175,10 +3175,10 @@ fn write_view(
                         once(&SAID, || {
                             tracing::info!("vk: BDA records: the first constant buffer view's descriptor skipped")
                         });
-                        kind_cell.store(
-                            code(NullKind::Uniform) | HAS_REC,
-                            std::sync::atomic::Ordering::Release,
-                        );
+                        let new_raw = code(NullKind::Uniform) | HAS_REC;
+                        if before_raw != new_raw {
+                            kind_cell.store(new_raw, std::sync::atomic::Ordering::Release);
+                        }
                         bda.store_record(index, &rec);
                         if had_stride {
                             b.strides.clear(index);
@@ -3236,10 +3236,10 @@ fn write_view(
                         once(&SAID, || {
                             tracing::info!("vk: BDA records: the first buffer view's descriptor skipped")
                         });
-                        kind_cell.store(
-                            code(kind) | HAS_REC | HAS_STRIDE,
-                            std::sync::atomic::Ordering::Release,
-                        );
+                        let new_raw = code(kind) | HAS_REC | HAS_STRIDE;
+                        if before_raw != new_raw {
+                            kind_cell.store(new_raw, std::sync::atomic::Ordering::Release);
+                        }
                         bda.store_record(index, &rec);
                         b.strides.set(index, stride, address);
                         if texel_array && had_texel {
