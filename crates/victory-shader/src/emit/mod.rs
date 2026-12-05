@@ -130,6 +130,8 @@ mod raw_cbv_tests;
 mod record_buffers_tests;
 mod record_map;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod record_views_tests;
 mod rect;
 mod review;
@@ -192,7 +194,8 @@ pub use shader::{
     RECORD_WINDOW_BYTES, RECORD_WINDOW_END_SLACK, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
     RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS,
     ROOT_SRV0, RecordRoute, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
+    SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TLAS_BASE,
+    SLOT_TLAS_MAX, SLOT_VIEW_AT,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, memory_view_limit, record_buffer_check, record_buffer_pages,
     record_buffer_route, record_buffer_windowed, record_window_bytes, set_memory_view_limit,
@@ -253,6 +256,143 @@ pub fn group_sync() -> u8 {
             _ => 2,
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hardware ray tracing (off by default): the console's traversal loops of
+/// the title's ray-tracing compute programs (`image_bvh64_intersect_ray`,
+/// `image_bvh_intersect_ray` pairs) are lifted to DXR 1.1 `RayQuery` where
+/// every value they leave behind is accounted for (`lower/rayquery.rs`); a
+/// loop that is not keeps the software traversal (`intersect.rs`), which then
+/// always misses ([`lower::intersect::bvh_miss`]: the title's builder is
+/// replaced, so the console structures are never written).
+///
+/// On with `VICTORY_HW_RT=1` (sandbar hwrt-direct's switch, the D3D12 host
+/// there) or with `VICTORY_VK_HW_RT=1` and `VICTORY_BACKEND=vk` (what
+/// `victory-gpu`'s `vkrt::requested` reads, less the build's `vk` feature).
+/// Read once. Part of the translation: [`translation_settings`] keys on it,
+/// only when on (the keys and the DXIL of every program are unchanged off).
+/// (Ported from sandbar hwrt-direct 1f07fbe34; Leslie-d-a/VIctory-NVIDIA-HWRT
+/// 570a7f7c/61e389e0; original by dakisback2 85b0b11b, ecc49d5b and 72f8316a.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let one = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+        one("VICTORY_HW_RT")
+            || (one("VICTORY_VK_HW_RT")
+                && std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic, sandbar 7bbd5e56b; unset or any other
+/// value: the loops are lifted): with [`hw_rt`], no traversal loop is lifted
+/// to `RayQuery`, so every ray takes the software walk's forced miss, while
+/// the host keeps everything else of the hardware path (the HLE builder,
+/// the structure builds, the instances' remap). It tells a device loss in the
+/// structure building from one in the lifted traversal. The loops are still
+/// found and counted (`lifted 0 of N`, reason `VICTORY_HW_RT_LIFT=0`). Part of
+/// the translation when [`hw_rt`] is on.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`]
+/// ([`ray_queries`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// [`SLOT_TLAS_BASE`]`..=`[`SLOT_TLAS_MAX`] (also in the program's
+    /// `HostShader::root_srvs`). The host binds there the host structure of
+    /// the console structure whose address is in the descriptor at dword
+    /// `table_dword` of the table of root parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
+thread_local! {
+    /// The ray queries of the program [`emit`] lowered last on this thread
+    /// (with [`hw_rt`]), for [`translate`] to record.
+    static LAST_RAY_QUERIES: std::cell::RefCell<RayQueries> =
+        const { std::cell::RefCell::new(RayQueries { tlas_srvs: Vec::new(), found: [0; 2], lifted: [0; 2], why: None }) };
+}
+
+/// The ray queries of each console container [`translate`] translated with
+/// [`hw_rt`] in this process, by the container's MD5.
+fn ray_query_book() -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 16], RayQueries>> {
+    static BOOK: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<[u8; 16], RayQueries>>,
+    > = std::sync::OnceLock::new();
+    BOOK.get_or_init(Default::default)
+}
+
+/// The ray queries of the compute program of console `container` with
+/// [`hw_rt`] (empty with it off, and for programs without traversal loops):
+/// which root SRV [`SLOT_TLAS_BASE`]`..` holds which console structure
+/// ([`RayQueries::tlas_srvs`]), and how many loops were lifted.
+///
+/// Kept beside [`HostShader`], not in it: a field there would change the
+/// struct the shader cache (`victory-shader-abi`) and `victory-gpu` build.
+/// Every [`translate`] (and so `emit_spirv::translate_spirv`) records them; a
+/// container not translated in this process (a shader-cache hit) is
+/// translated once here to learn them. The answer is the same for the same
+/// container and switches; ask once per pipeline, not per dispatch.
+pub fn ray_queries(container: &[u8]) -> RayQueries {
+    if !hw_rt() {
+        return RayQueries::default();
+    }
+    let key = container::hash(container);
+    let book = ray_query_book();
+    if let Some(q) = book.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return q.clone();
+    }
+    match translate(container) {
+        Ok(_) => book
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => RayQueries::default(),
+    }
 }
 
 /// The `VICTORY_*` switches, read while translating, that change what is
@@ -438,6 +578,11 @@ pub fn translation_settings() -> String {
         // host's keys are unchanged.
         0 => String::new(),
         m => format!(" memory-limit={m}"),
+    } + match (hw_rt(), hw_rt_lift()) {
+        // Hardware ray tracing: only when on, so every other key is unchanged.
+        (false, _) => "",
+        (true, true) => " hw-rt=1",
+        (true, false) => " hw-rt=1 hw-rt-lift=0",
     }
 }
 
@@ -619,6 +764,24 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    if !hw_rt() {
+        return translate_budgeted(container);
+    }
+    // With hardware ray tracing: what became of the program's ray queries,
+    // for [`ray_queries`] (the last program lowered is the one returned).
+    LAST_RAY_QUERIES.take();
+    let out = translate_budgeted(container);
+    let rq = LAST_RAY_QUERIES.take();
+    if out.is_ok() {
+        ray_query_book()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(container::hash(container), rq);
+    }
+    out
+}
+
+fn translate_budgeted(container: &[u8]) -> Result<HostShader, ShaderError> {
     within_root_budget(translate_unbudgeted(container)?, || {
         translate_unbudgeted(container)
     })
@@ -1449,6 +1612,12 @@ fn emit_program(
         record_srvs: l.record_srvs,
         half_views: l.half_views,
     };
+    if hw_rt() {
+        LAST_RAY_QUERIES.set(RayQueries {
+            tlas_srvs: l.tlas_srvs,
+            ..l.ray_queries
+        });
+    }
     Ok((shader, wave_size))
 }
 
@@ -1661,12 +1830,21 @@ mod tests {
             "VICTORY_GROUP_SYNC",
             "VICTORY_DXIL_OPT",
             "VICTORY_SHADER_OPT",
+            // Hardware ray tracing (`hw_rt`, `hw_rt_lift`): ` hw-rt=1` and
+            // ` hw-rt-lift=0` when on (the backend only as part of the gate).
+            "VICTORY_HW_RT",
+            "VICTORY_VK_HW_RT",
+            "VICTORY_BACKEND",
+            "VICTORY_HW_RT_LIFT",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
             // A diagnostic print of why a descriptor read stops translation.
             "VICTORY_DESC_WHY",
             "VICTORY_WAVE_WHY",
+            // Why a traversal loop is not lifted (`rayquery.rs`), printed.
+            "VICTORY_HW_RT_WHY",
+            "VICTORY_CFG_DUMP_DIR",
             "VICTORY_SHADER_CENSUS",
             "VICTORY_WARP",
             // Set by `tools/runq/gpu-test.sh`; the test build's host gate (`host.rs`) reads it.
@@ -1686,6 +1864,8 @@ mod tests {
             "VICTORY_RB_DUMP_IN",
             "VICTORY_RB_DUMP_OUT",
             "VICTORY_D1_SAMPLE",
+            // The ignored `rayquery_tests.rs` count over a local shader cache.
+            "VICTORY_KNOWN_SHADERS",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {

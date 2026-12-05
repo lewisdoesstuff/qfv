@@ -579,7 +579,21 @@ impl<'a> Lower<'a> {
 /// shader cache keys on it).
 pub(crate) fn bvh_miss() -> bool {
     #[cfg(test)]
-    if let Some(on) = TEST_MISS.with(std::cell::Cell::get) {
+    let test = TEST_MISS.with(std::cell::Cell::get);
+    #[cfg(test)]
+    if test == Some(true) {
+        return true;
+    }
+    // With hardware ray tracing (`emit::hw_rt`, sandbar 41c11df75) the
+    // title's builder is ours and never runs: the console-format structures
+    // are never written, and a loop left unlifted that walked them would read
+    // memory nobody filled (garbage nodes, a walk that may not end: a device
+    // loss). So it always misses, whatever `VICTORY_BVH_MISS` says.
+    if crate::emit::hw_rt() {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(on) = test {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
