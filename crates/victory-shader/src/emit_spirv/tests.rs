@@ -88,6 +88,7 @@ mod reg {
     pub const OP_F_SUB: u16 = 131;
     pub const OP_I_MUL: u16 = 132;
     pub const OP_F_MUL: u16 = 133;
+    pub const OP_F_DIV: u16 = 136;
     pub const OP_DOT: u16 = 148;
     pub const OP_LOGICAL_AND: u16 = 167;
     pub const OP_LOGICAL_NOT: u16 = 168;
@@ -118,8 +119,10 @@ mod reg {
     pub const OP_RETURN: u16 = 253;
     pub const OP_RETURN_VALUE: u16 = 254;
     pub const OP_UNREACHABLE: u16 = 255;
+    pub const OP_GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
     pub const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
     pub const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+    pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
     pub const OP_EXECUTION_MODE_ID: u16 = 331;
     pub const OP_DECORATE_ID: u16 = 332;
     pub const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
@@ -161,6 +164,7 @@ mod reg {
     pub const CAP_INT8: u32 = 39;
     pub const CAP_GROUP_NON_UNIFORM: u32 = 61;
     pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+    pub const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
     pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
     pub const ADDR_LOGICAL: u32 = 0;
@@ -184,8 +188,10 @@ mod reg {
 
     pub const BI_POSITION: u32 = 0;
     pub const BI_VERTEX_ID: u32 = 5;
+    pub const BI_FRAG_COORD: u32 = 15;
     pub const BI_VERTEX_INDEX: u32 = 42;
     pub const BI_INSTANCE_INDEX: u32 = 43;
+    pub const BI_BASE_VERTEX: u32 = 4424;
     pub const BI_BASE_INSTANCE: u32 = 4425;
 }
 use reg::*;
@@ -1754,6 +1760,126 @@ fn emit_vertex_invariant_position_and_instance_id_base() {
     assert!(has_decoration(&words, DEC_BUILTIN, BI_BASE_INSTANCE));
     assert!(has_capability(&words, CAP_DRAW_PARAMETERS));
     assert!(count_op(&words, OP_I_SUB) >= 1, "SV_InstanceID = InstanceIndex - BaseInstance");
+}
+
+/// `SV_VertexID` excludes `BaseVertex` (`VertexIndex - BaseVertex`), matching
+/// D3D12 / `dxil-spirv`.
+#[test]
+fn emit_vertex_id_subtracts_base_vertex() {
+    let mut s = Shader::new(false);
+    s.inputs.push(sig("SV_VertexID", 0, KIND_VERTEX_ID, COMP_I32, 1, 0b1));
+    s.outputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    let e = s.entry;
+    let (f32t, i32t) = (s.t.f32, s.t.i32);
+    let vid = load_input(&mut s, e, i32t, 0, 0);
+    let vid_f = s.m.cast(e, Cast::SiToFp, vid, f32t);
+    let zero = s.m.f32(0.0f32.to_bits());
+    let one = s.m.f32(1.0f32.to_bits());
+    store_output(&mut s, e, 0, 0, vid_f);
+    store_output(&mut s, e, 0, 1, zero);
+    store_output(&mut s, e, 0, 2, zero);
+    store_output(&mut s, e, 0, 3, one);
+    s.m.terminate(e, Term::Ret);
+
+    let words = compile(&mut s, &SpirvLayout::default());
+    assert!(has_decoration(&words, DEC_BUILTIN, BI_VERTEX_INDEX));
+    assert!(has_decoration(&words, DEC_BUILTIN, BI_BASE_VERTEX));
+    assert!(has_capability(&words, CAP_DRAW_PARAMETERS));
+    assert!(count_op(&words, OP_I_SUB) >= 1, "SV_VertexID = VertexIndex - BaseVertex");
+}
+
+/// Pixel `SV_Position.w` is clip-space `w` (`1.0 / gl_FragCoord.w`), matching
+/// D3D12 / `dxil-spirv`.
+#[test]
+fn emit_pixel_sv_position_w_inverts_frag_coord_w() {
+    let mut s = Shader::new(true);
+    s.inputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    let e = s.entry;
+    let f32t = s.t.f32;
+    let x = load_input(&mut s, e, f32t, 0, 0);
+    let w = load_input(&mut s, e, f32t, 0, 3);
+    store_output(&mut s, e, 0, 0, x);
+    store_output(&mut s, e, 0, 1, x);
+    store_output(&mut s, e, 0, 2, x);
+    store_output(&mut s, e, 0, 3, w);
+    s.m.terminate(e, Term::Ret);
+
+    let words = compile(&mut s, &SpirvLayout::default());
+    assert!(has_decoration(&words, DEC_BUILTIN, BI_FRAG_COORD));
+    assert!(count_op(&words, OP_F_DIV) >= 1, "SV_Position.w = 1.0 / FragCoord.w");
+}
+
+/// `FirstbitHi` / `FirstbitSHi` return bit index from MSB (`31 - Find*Msb`,
+/// `-1` when input is `0` / `-1`), and `Saturate`/`FMax`/`FMin` use NaN-ignoring
+/// `NClamp`/`NMax`/`NMin`, matching D3D12 / `dxil-spirv`.
+#[test]
+fn emit_firstbit_hi_and_nan_ignoring_min_max_clamp() {
+    let mut s = Shader::new(true);
+    s.inputs.push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    let e = s.entry;
+    let (f32t, i32t) = (s.t.f32, s.t.i32);
+    let a = load_input(&mut s, e, f32t, 0, 0);
+    let b = load_input(&mut s, e, f32t, 0, 1);
+    let ai = s.m.cast(e, Cast::Bitcast, a, i32t);
+    let bi = s.m.cast(e, Cast::Bitcast, b, i32t);
+    let fb_u = s.op(e, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[ai]);
+    let fb_s = s.op(e, "unaryBits.i32", Attr::ReadNone, i32t, 34, &[bi]);
+    let fb_sum = s.m.bin(e, Bin::Add, fb_u, fb_s);
+    let fb_f = s.m.cast(e, Cast::Bitcast, fb_sum, f32t);
+    let sat = s.op(e, "unary.f32", Attr::ReadNone, f32t, 7, &[a]);
+    let mx = s.op(e, "binary.f32", Attr::ReadNone, f32t, 35, &[a, b]);
+    let mn = s.op(e, "binary.f32", Attr::ReadNone, f32t, 36, &[a, b]);
+    store_output(&mut s, e, 0, 0, fb_f);
+    store_output(&mut s, e, 0, 1, sat);
+    store_output(&mut s, e, 0, 2, mx);
+    store_output(&mut s, e, 0, 3, mn);
+    s.m.terminate(e, Term::Ret);
+
+    let words = compile(&mut s, &SpirvLayout::default());
+    let ext_ops: Vec<u32> = insts_of(&words)
+        .iter()
+        .filter(|i| i.op == OP_EXT_INST)
+        .map(|i| i.words[4])
+        .collect();
+    assert!(ext_ops.contains(&75), "FindUMsb (75)");
+    assert!(ext_ops.contains(&74), "FindSMsb (74)");
+    assert!(count_op(&words, OP_I_SUB) >= 2, "31 - msb for both FirstbitHi/SHi");
+    assert!(count_op(&words, OP_SELECT) >= 2, "-1 select for both FirstbitHi/SHi");
+    assert!(ext_ops.contains(&81), "NClamp (81) for Saturate");
+    assert!(ext_ops.contains(&80), "NMax (80) for FMax");
+    assert!(ext_ops.contains(&79), "NMin (79) for FMin");
+    assert!(!ext_ops.contains(&43), "no FClamp (43)");
+    assert!(!ext_ops.contains(&40), "no FMax (40)");
+    assert!(!ext_ops.contains(&37), "no FMin (37)");
+}
+
+/// `WaveReadLaneAt` uses `OpGroupNonUniformShuffle` for a dynamic lane index
+/// and `OpGroupNonUniformBroadcast` for a constant lane index.
+#[test]
+fn emit_wave_read_lane_at_shuffle_and_broadcast() {
+    let mut s = Shader::new(true);
+    s.inputs.push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    let e = s.entry;
+    let (f32t, i32t) = (s.t.f32, s.t.i32);
+    let a = load_input(&mut s, e, f32t, 0, 0);
+    let b = load_input(&mut s, e, f32t, 0, 1);
+    let dyn_lane = s.m.cast(e, Cast::FpToUi, b, i32t);
+    let const_lane = s.m.i32(3);
+    let shuf = s.op(e, "waveReadLaneAt.f32", Attr::ReadNone, f32t, 117, &[a, dyn_lane]);
+    let bcast = s.op(e, "waveReadLaneAt.f32", Attr::ReadNone, f32t, 117, &[a, const_lane]);
+    store_output(&mut s, e, 0, 0, shuf);
+    store_output(&mut s, e, 0, 1, bcast);
+    store_output(&mut s, e, 0, 2, a);
+    store_output(&mut s, e, 0, 3, b);
+    s.m.terminate(e, Term::Ret);
+
+    let words = compile(&mut s, &SpirvLayout::default());
+    assert!(has_capability(&words, CAP_GROUP_NON_UNIFORM_SHUFFLE));
+    assert_eq!(count_op(&words, OP_GROUP_NON_UNIFORM_SHUFFLE), 1);
+    assert_eq!(count_op(&words, OP_GROUP_NON_UNIFORM_BROADCAST), 1);
 }
 
 // ---- Ray queries (SPV_KHR_ray_query) ----

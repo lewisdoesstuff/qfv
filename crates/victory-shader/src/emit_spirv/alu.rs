@@ -555,7 +555,7 @@ fn dx_unary(
         7 => {
             let lo = float_const(ctx, x_ty, 0.0);
             let hi = float_const(ctx, x_ty, 1.0);
-            emit_glsl(ctx, None, rty, spv::GLSL_F_CLAMP, &[x, lo, hi])
+            emit_glsl(ctx, None, rty, spv::GLSL_N_CLAMP, &[x, lo, hi])
         }
         12 => emit_glsl(ctx, None, rty, spv::GLSL_COS, &[x]),
         13 => emit_glsl(ctx, None, rty, spv::GLSL_SIN, &[x]),
@@ -583,6 +583,8 @@ fn dx_unary(
 }
 
 /// `dx.op.unaryBits`: Countbits and the three FirstBit forms (-1 for no set bit).
+/// DXIL `FirstbitHi` (33) and `FirstbitSHi` (34) count from the MSB (`31 - msb`,
+/// `-1` when none), whereas GLSL.std.450 `FindUMsb` / `FindSMsb` count from the LSB.
 fn dx_unary_bits(
     ctx: &mut EmitCtx<'_>,
     fname: &str,
@@ -595,8 +597,20 @@ fn dx_unary_bits(
     Ok(match opcode {
         31 => emit_into(ctx, None, spv::OP_BIT_COUNT, rty, &[x]),
         32 => emit_glsl(ctx, None, rty, spv::GLSL_FIND_I_LSB, &[x]),
-        33 => emit_glsl(ctx, None, rty, spv::GLSL_FIND_U_MSB, &[x]),
-        34 => emit_glsl(ctx, None, rty, spv::GLSL_FIND_S_MSB, &[x]),
+        33 | 34 => {
+            let ext = if opcode == 33 {
+                spv::GLSL_FIND_U_MSB
+            } else {
+                spv::GLSL_FIND_S_MSB
+            };
+            let msb = emit_glsl(ctx, None, rty, ext, &[x]);
+            let bool_ty = ctx.w.ty_bool();
+            let neg1 = int_const(ctx, ret, u64::MAX)?;
+            let c31 = int_const(ctx, ret, 31)?;
+            let none = ctx.w.emit_res(spv::OP_I_EQUAL, bool_ty, &[msb, neg1]);
+            let from_top = ctx.w.emit_res(spv::OP_I_SUB, rty, &[c31, msb]);
+            ctx.w.emit_res(spv::OP_SELECT, rty, &[none, neg1, from_top])
+        }
         _ => return Err(format!("{fname}: unaryBits opcode {opcode} is not handled")),
     })
 }
@@ -613,8 +627,8 @@ fn dx_binary(
     let (x, y) = (ctx.val(ops[0])?, ctx.val(ops[1])?);
     let rty = ctx.spv_ty(ret)?;
     let ext = match opcode {
-        35 => spv::GLSL_F_MAX,
-        36 => spv::GLSL_F_MIN,
+        35 => spv::GLSL_N_MAX,
+        36 => spv::GLSL_N_MIN,
         37 => spv::GLSL_S_MAX,
         38 => spv::GLSL_S_MIN,
         39 => spv::GLSL_U_MAX,

@@ -877,14 +877,14 @@ fn convert_with_container(
     let rev = if bda {
         REV_BDA.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v9 bda-rec-v1",
+                "{CONVERTER_REV} {} direct-spv-v10 bda-rec-v1",
                 victory_vk::shader::dxil::extra_options_key()
             )
         })
     } else if direct {
         REV_DIRECT.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v9",
+                "{CONVERTER_REV} {} direct-spv-v10",
                 victory_vk::shader::dxil::extra_options_key()
             )
         })

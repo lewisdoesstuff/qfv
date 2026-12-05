@@ -222,7 +222,7 @@ fn builtin_requirements(ctx: &mut EmitCtx<'_>, builtin: u32) {
         // (a fragment shader reads it by the geometry capability)
         spv::BI_PRIMITIVE_ID if ctx.shader.pixel => ctx.w.capability(spv::CAP_GEOMETRY),
         spv::BI_SAMPLE_ID => ctx.w.capability(spv::CAP_SAMPLE_RATE_SHADING),
-        spv::BI_BASE_INSTANCE => ctx.w.capability(spv::CAP_DRAW_PARAMETERS),
+        spv::BI_BASE_VERTEX | spv::BI_BASE_INSTANCE => ctx.w.capability(spv::CAP_DRAW_PARAMETERS),
         spv::BI_BARY_COORD_KHR | spv::BI_BARY_COORD_NO_PERSP_KHR => {
             ctx.w.capability(spv::CAP_FRAGMENT_BARYCENTRIC_KHR);
             ctx.w.extension("SPV_KHR_fragment_shader_barycentric");
@@ -610,13 +610,25 @@ fn load_input(ctx: &mut EmitCtx<'_>, ret_ty: Ty, args: &[V]) -> Result<Option<u3
     let (ptr, info) = elem_ptr(ctx, Dir::In, id, c, outer)?;
     let sty = scalar_spv(ctx, info.scalar);
     let mut loaded = ctx.w.emit_res(spv::OP_LOAD, sty, &[ptr]);
-    if dir_is_instance_id(&info) {
+    if info.builtin == Some(spv::BI_VERTEX_INDEX) {
+        // D3D12 `SV_VertexID` excludes `StartVertexLocation`/`BaseVertexLocation`;
+        // Vulkan's `VertexIndex` includes `BaseVertex`.
+        let base_var = builtin_input(ctx, spv::BI_BASE_VERTEX, Scalar::U32, 1, None);
+        let u32_ty = scalar_spv(ctx, Scalar::U32);
+        let base = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[base_var]);
+        loaded = ctx.w.emit_res(spv::OP_I_SUB, u32_ty, &[loaded, base]);
+    } else if dir_is_instance_id(&info) {
         // D3D12 `SV_InstanceID` excludes `StartInstanceLocation`; Vulkan's
         // `InstanceIndex` includes `firstInstance`.
         let base_var = builtin_input(ctx, spv::BI_BASE_INSTANCE, Scalar::U32, 1, None);
         let u32_ty = scalar_spv(ctx, Scalar::U32);
         let base = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[base_var]);
         loaded = ctx.w.emit_res(spv::OP_I_SUB, u32_ty, &[loaded, base]);
+    } else if info.builtin == Some(spv::BI_FRAG_COORD) && c == 3 {
+        // Vulkan's `FragCoord.w` is `1/w`, whereas DXIL's pixel `SV_Position.w` is `w`.
+        let f32_ty = scalar_spv(ctx, Scalar::F32);
+        let one = ctx.w.const_f32(1.0f32.to_bits());
+        loaded = ctx.w.emit_res(spv::OP_F_DIV, f32_ty, &[one, loaded]);
     }
     let to = scalar_of_ty(ctx, ret_ty);
     // (front-facing as an integer is D3D's all ones)
@@ -1011,14 +1023,23 @@ fn wave_op(
             let st = ctx.spv_ty(ret_ty)?;
             Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, st, &lanes))
         }
-        // WaveReadLaneAt
+        // WaveReadLaneAt: Broadcast requires a dynamically uniform lane; a
+        // non-constant lane index may vary per invocation and must use Shuffle.
         117 => {
-            ctx.w.capability(spv::CAP_GROUP_NON_UNIFORM_BALLOT);
             let (t, x) = (ctx.spv_ty(ret_ty)?, arg_id(ctx, args, 1, "value")?);
-            let lane = arg_id(ctx, args, 2, "lane")?;
-            Ok(ctx
-                .w
-                .emit_res(spv::OP_GROUP_NON_UNIFORM_BROADCAST, t, &[scope, x, lane]))
+            if let Some(k) = args.get(2).and_then(|&v| ctx.const_u32_val(v)) {
+                ctx.w.capability(spv::CAP_GROUP_NON_UNIFORM_BALLOT);
+                let lane = ctx.w.const_u32(k);
+                Ok(ctx
+                    .w
+                    .emit_res(spv::OP_GROUP_NON_UNIFORM_BROADCAST, t, &[scope, x, lane]))
+            } else {
+                ctx.w.capability(spv::CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let lane = arg_id(ctx, args, 2, "lane")?;
+                Ok(ctx
+                    .w
+                    .emit_res(spv::OP_GROUP_NON_UNIFORM_SHUFFLE, t, &[scope, x, lane]))
+            }
         }
         // WaveReadLaneFirst
         118 => {

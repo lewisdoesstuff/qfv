@@ -643,12 +643,22 @@ fn buffer_plan_as(base: u64, words: &[u32; 10], unordered: bool, typed_raw: bool
             }
         }
     };
+    // Match D3D12 `descriptor::host::view_stride`: non-zero stride tells
+    // `lower.rs` (`slot_stride`, e.g. `BatchCullMeshlets`) that this heap slot
+    // holds a buffer view (raw = 1, typed = element bytes) rather than a CBV (0).
+    let stride = if bv.stride > 0 {
+        bv.stride
+    } else if bv.raw {
+        1
+    } else {
+        crate::resource::element(bv.format).map_or(0, |(bytes, _)| bytes as u32)
+    };
     Plan::Buffer {
         address,
         len,
         shape,
         writable: unordered,
-        stride: bv.stride,
+        stride,
     }
 }
 
@@ -2850,19 +2860,24 @@ fn prune_shard(shard: usize) {
 
 /// The record of a buffer view for the BDA mirror: `descriptor::record`'s
 /// inline layout (dwords 4-7: address low, address bits 32..40 and stride,
-/// bytes, the check of dwords 0-2), over a tag, slot and generation of its
-/// own (the card reads only dwords 4-7 of a buffer record).
+/// bytes, the check of dwords 0-2). When the range also fits `bda_cbv_words`,
+/// dwords 1-2 carry the CBV encoding so console shaders that issue a scalar CBV
+/// load (`cbufferLoadLegacy`) against a heap buffer view decode it too, just
+/// like `VICTORY_VK_CBV_SSBO=1` and Xbox RDNA2 `V#` descriptors.
 fn bda_buffer_record(index: u32, address: u64, len: u64, stride: u32) -> [u32; 8] {
-    let (tag, i, generation) = (crate::descriptor::VIEW_TAG, index, 1u32);
+    let tag = crate::descriptor::VIEW_TAG;
+    let clamped = len.min(u64::from(u32::MAX)) as u32;
+    let (d1, d2) = bda_cbv_words(address, clamped)
+        .map_or((index, 1u32), |(_, [w0, w1])| (w0, w1));
     [
         tag,
-        i,
-        generation,
+        d1,
+        d2,
         0,
         address as u32,
         (address >> 32) as u32 & 0xFF | stride << 8,
-        len.min(u64::from(u32::MAX)) as u32,
-        victory_shader::emit::record_buffer_check(tag, i, generation),
+        clamped,
+        victory_shader::emit::record_buffer_check(tag, d1, d2),
     ]
 }
 
@@ -3039,7 +3054,18 @@ fn write_view(
             {
                 match bda_publish(b, bda, snap.as_deref_mut(), address, len, u64::from(span)) {
                     Some(class) => {
-                        rec = [crate::descriptor::VIEW_TAG, words[0], words[1], 0, 0, 0, 0, 0];
+                        let tag = crate::descriptor::VIEW_TAG;
+                        let (d4, d5, d6, d7) = if address >> 40 == 0 {
+                            (
+                                address as u32,
+                                (address >> 32) as u32 & 0xFF,
+                                span,
+                                victory_shader::emit::record_buffer_check(tag, words[0], words[1]),
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        rec = [tag, words[0], words[1], 0, d4, d5, d6, d7];
                         if class != victory_mem::Class::Section {
                             // The card reads the record: no descriptor, no pin.
                             bda_release_slot(b, index, NullKind::Uniform, was_image, had_title);
@@ -3118,11 +3144,9 @@ fn write_view(
                         once(&SAID, || {
                             tracing::info!("vk: BDA records: the first buffer view's descriptor skipped")
                         });
-                        kind_cell.store(code(kind) | HAS_REC, Relaxed);
+                        kind_cell.store(code(kind) | HAS_REC | HAS_STRIDE, Relaxed);
                         bda.store_record(index, &rec);
-                        if had_stride {
-                            b.strides.clear(index);
-                        }
+                        b.strides.set(index, stride, address);
                         if texel_array && had_texel {
                             let _ = b.heap.write_texel(&b.dev, index, None);
                         }

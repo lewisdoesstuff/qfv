@@ -205,6 +205,7 @@ pub mod spv {
     pub const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
     pub const BI_VERTEX_INDEX: u32 = 42;
     pub const BI_INSTANCE_INDEX: u32 = 43;
+    pub const BI_BASE_VERTEX: u32 = 4424;
     pub const BI_BASE_INSTANCE: u32 = 4425;
     pub const BI_FRAG_STENCIL_REF_EXT: u32 = 5014;
     pub const BI_BARY_COORD_KHR: u32 = 5286;

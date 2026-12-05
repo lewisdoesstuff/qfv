@@ -209,10 +209,17 @@ pub struct StagePush {
     /// bits cleared): the recorder writes its descriptor at set 2 binding
     /// `base / 8 + i` instead of reading the push slot (which stays).
     pub bounded: u32,
-    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): byte offset (from the
-    /// start of the push block) of the 8-byte record-header address the
-    /// recorder writes; 0 = none (the offset is never 0: words precede it).
+    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): `offset + 1` where
+    /// `offset` is the byte offset (from the start of the push block) of the
+    /// 8-byte record-header address the recorder writes; `0` = none.
     pub header: u16,
+}
+
+impl StagePush {
+    /// Byte offset of the BDA record-header pointer in the push block, if any.
+    pub fn header_offset(self) -> Option<usize> {
+        self.header.checked_sub(1).map(usize::from)
+    }
 }
 
 /// A program ready to bind.
@@ -344,7 +351,7 @@ impl Layouts {
                 return Err(Error::Other(format!("the {stage:?} part is too large")));
             };
             let header = match root.bda_header_at() {
-                Some(at) => u16::try_from(start + at)
+                Some(at) => u16::try_from(start + at + 1)
                     .map_err(|_| Error::Other(format!("the {stage:?} header is too far")))?,
                 None => 0,
             };

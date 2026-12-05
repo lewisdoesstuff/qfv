@@ -1642,8 +1642,9 @@ impl Recorder {
                 block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
             }
             // Stage 4A Phase 2: the record header's device address.
-            let at = usize::from(sp.header);
-            if at != 0 && at + 8 <= size {
+            if let Some(at) = sp.header_offset()
+                && at + 8 <= size
+            {
                 block[at..at + 8].copy_from_slice(&crate::bda::header_address().to_le_bytes());
             }
         }
