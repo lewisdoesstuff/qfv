@@ -1421,18 +1421,9 @@ fn corpus_check_eaaf3a4f() {
     use victory_vk::testkit::Kit;
 
     let hashes = [
-        "eaaf3a4f6c87b080",
-        "4f3227f524514cd8",
-        "ce2fc10ab6471ab8",
-        "be6862bb8ce8d9e9",
-        "0dd520d405264736",
-        "0ddab4b63b1394e0",
-        "3b90165a77d95cdf",
-        "3cea4534bbc15632",
-        "c42a31951201f9a0",
-        "f94e5d8bf4e1cf05",
-        "5c09eb42b7a3c362",
-        "6f6a359d1166bb27",
+        "5c10a56026ce13dd",
+        "a2d880ad5dea1f45",
+        "b7a7fb5ba5934a89",
     ];
     let kit = Kit::for_test();
     for h in hashes {

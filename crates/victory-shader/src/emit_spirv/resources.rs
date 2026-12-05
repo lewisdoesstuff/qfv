@@ -1181,7 +1181,7 @@ fn buffer_get_dimensions(
     if !is_buf {
         return Ok(None);
     }
-    const OP_ARRAY_LENGTH: u16 = 268;
+    const OP_ARRAY_LENGTH: u16 = 68;
     let u32_ty = ctx.w.ty_u32();
     let zero = ctx.w.const_u32(0);
     let len = match handle {

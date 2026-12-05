@@ -824,7 +824,7 @@ fn convert_with_container(
     let rev = if direct {
         REV_DIRECT.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v4",
+                "{CONVERTER_REV} {} direct-spv-v5",
                 victory_vk::shader::dxil::extra_options_key()
             )
         })
