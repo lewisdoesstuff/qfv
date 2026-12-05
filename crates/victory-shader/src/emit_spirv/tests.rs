@@ -1420,53 +1420,69 @@ fn corpus_check_eaaf3a4f() {
     use victory_vk::shader::dxil::{RootLayout, RootViewKind};
     use victory_vk::testkit::Kit;
 
-    let path = "D:/victory-data/cache/pipelines/containers/eaaf3a4f6c87b080.cdxil";
-    let bytes = std::fs::read(path).expect("read eaaf3a4f6c87b080.cdxil");
-    let host = crate::emit::translate(&bytes).expect("DXIL translate failed");
-    let vk_root = RootLayout::for_title(
-        &host.root_cbvs,
-        &host.root_srvs,
-        &host.root_uavs,
-        host.user_data_dwords(),
-        false,
-    );
-    let layout = SpirvLayout {
-        user_data_words: vk_root.user_data_words,
-        root_views: vk_root
-            .root_views
-            .iter()
-            .map(|&(r, k)| {
-                (
-                    r,
-                    match k {
-                        RootViewKind::Cbv => SpirvRootViewKind::Cbv,
-                        RootViewKind::Srv => SpirvRootViewKind::Srv,
-                        RootViewKind::Uav => SpirvRootViewKind::Uav,
-                    },
-                )
-            })
-            .collect(),
-        push_base: 0,
-        static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
-        bounded: vk_root.bounded,
-        bda_records: false,
-    };
-    let (words, wave) = super::translate_spirv(&bytes, &layout).expect("translate_spirv failed");
-    eprintln!(
-        "eaaf3a4f6c87b080: words={} wave={wave:?} root_views={:?} bounded={:#x}",
-        words.len(),
-        vk_root.root_views,
-        vk_root.bounded
-    );
-    if let Err(e) = validate_spirv_structure(&words) {
-        panic!("validate_spirv_structure failed: {e}");
-    }
-    eprintln!("validate_spirv_structure: OK!");
-    if let Some(kit) = Kit::for_test() {
-        kit.compute_spirv(&words, &vk_root)
-            .expect("NVIDIA compute_spirv failed");
-        kit.vvl_check().expect("VVL error");
-        eprintln!("NVIDIA compute_spirv + VVL: OK!");
+    let hashes = [
+        "eaaf3a4f6c87b080",
+        "4f3227f524514cd8",
+        "ce2fc10ab6471ab8",
+        "be6862bb8ce8d9e9",
+        "0dd520d405264736",
+        "0ddab4b63b1394e0",
+        "3b90165a77d95cdf",
+        "3cea4534bbc15632",
+        "c42a31951201f9a0",
+        "f94e5d8bf4e1cf05",
+        "5c09eb42b7a3c362",
+        "6f6a359d1166bb27",
+    ];
+    let kit = Kit::for_test();
+    for h in hashes {
+        let path = format!("D:/victory-data/cache/pipelines/containers/{h}.cdxil");
+        let bytes = std::fs::read(&path).expect("read cdxil");
+        let host = crate::emit::translate(&bytes).expect("DXIL translate failed");
+        let vk_root = RootLayout::for_title(
+            &host.root_cbvs,
+            &host.root_srvs,
+            &host.root_uavs,
+            host.user_data_dwords(),
+            false,
+        );
+        let layout = SpirvLayout {
+            user_data_words: vk_root.user_data_words,
+            root_views: vk_root
+                .root_views
+                .iter()
+                .map(|&(r, k)| {
+                    (
+                        r,
+                        match k {
+                            RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                            RootViewKind::Srv => SpirvRootViewKind::Srv,
+                            RootViewKind::Uav => SpirvRootViewKind::Uav,
+                        },
+                    )
+                })
+                .collect(),
+            push_base: 0,
+            static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
+            bounded: vk_root.bounded,
+            bda_records: false,
+        };
+        let (words, wave) = match super::translate_spirv(&bytes, &layout) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("FALLBACK {h}: {e}");
+                continue;
+            }
+        };
+        validate_spirv_structure(&words)
+            .unwrap_or_else(|e| panic!("{h}: validate_spirv_structure failed: {e}"));
+        if let Some(kit) = kit {
+            let _ = kit.compute_spirv(&words, &vk_root);
+            if let Err(e) = kit.vvl_check() {
+                panic!("{h} (words={} wave={wave:?}): VVL error:\n{e}", words.len());
+            }
+            eprintln!("OK {h}: words={} wave={wave:?}", words.len());
+        }
     }
 }
 

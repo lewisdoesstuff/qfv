@@ -398,8 +398,10 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
     let n_blocks = shader.m.blocks.len();
     let mut loop_merges: Vec<Option<(usize, usize)>> = vec![None; n_blocks];
     let mut sel_merges: Vec<Option<usize>> = vec![None; n_blocks];
-    // Extra trampoline blocks to emit at the end: (tramp_label, orig_merge_blk, redirected_preds)
+    // Extra trampoline blocks to emit before their merge block: (tramp_label, orig_merge_blk, redirected_preds)
     let mut trampolines: Vec<(u32, usize, Vec<usize>)> = Vec::new();
+    // Synthetic unreachable merge blocks (when both arms of an if/else return).
+    let mut unreachable_merges: Vec<u32> = Vec::new();
     // Per-block override: when block `b` branches to `orig_target`, jump to `new_label` instead.
     let mut branch_overrides: HashMap<(usize, usize), u32> = HashMap::new();
     let mut used_merges: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -411,6 +413,27 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
             let in_loop = compute_loop_body(b_idx, &loop_latches[b_idx], shader, &reached);
             if let Some(m) = find_loop_merge(b_idx, cont, &in_loop, &pdoms, &idoms, shader, &reached)
             {
+                // Verify every loop exit goes to `m` (SPIR-V structured CFG requires
+                // a single loop merge target; multi-exit loops need exit-dispatch).
+                let mut multi_exit = false;
+                for (u, blk) in shader.m.blocks.iter().enumerate() {
+                    if !reached[u] || !in_loop[u] {
+                        continue;
+                    }
+                    let succs: &[usize] = match blk.term {
+                        Some(Term::Br(t)) => &[t],
+                        Some(Term::CondBr(_, t, f)) => &[t, f],
+                        _ => &[],
+                    };
+                    for &s in succs {
+                        if reached[s] && !in_loop[s] && s != m {
+                            multi_exit = true;
+                        }
+                    }
+                }
+                if multi_exit {
+                    return Err(format!("multi-exit loop at header block {b_idx}"));
+                }
                 used_merges.insert(m);
                 loop_merges[b_idx] = Some((m, cont));
             }
@@ -444,8 +467,16 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
                     if !redirected.is_empty() {
                         trampolines.push((tramp_lbl, m, redirected));
                         sel_merges[b_idx] = Some(0x8000_0000 | (tramp_lbl as usize));
+                    } else {
+                        unreachable_merges.push(tramp_lbl);
+                        sel_merges[b_idx] = Some(0x8000_0000 | (tramp_lbl as usize));
                     }
                 }
+            } else {
+                // Both arms return (ipdom == virtual exit): use a synthetic OpUnreachable merge block.
+                let m_lbl = ctx.w.alloc_id();
+                unreachable_merges.push(m_lbl);
+                sel_merges[b_idx] = Some(0x8000_0000 | (m_lbl as usize));
             }
         }
     }
@@ -479,6 +510,57 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
     let mut phi_label_patches: Vec<(usize, usize)> = Vec::new();
     let mut block_end_labels: Vec<u32> = ctx.block_labels.clone();
     for &b_idx in &rpo {
+        // Emit any shared-merge trampolines targeting `b_idx` IMMEDIATELY BEFORE
+        // `b_idx` so `tramp_lbl -> block_labels[b_idx]` is always a forward edge
+        // (never a SPIR-V back-edge!).
+        if let Some(t_indices) = tramps_for_merge.get(&b_idx) {
+            for &ti in t_indices {
+                let (tramp_lbl, m, ref redirected) = trampolines[ti];
+                ctx.w.label(tramp_lbl);
+                for &phi_idx in &shader.m.blocks[m].phis {
+                    let inst = ctx.shader.m.insts[phi_idx as usize].clone();
+                    if let Op::Phi(incoming) = inst.op {
+                        let tramp_phi_id = tramp_phi_ids[&(ti, phi_idx)];
+                        let is_handle = matches!(
+                            ctx.shader.m.types.get(inst.ty.0 as usize),
+                            Some(TypeDef::Struct(Some(name), _)) if name == "dx.types.Handle"
+                        );
+                        let result_ty = ctx.spv_ty(inst.ty)?;
+                        let mut ops = Vec::with_capacity(redirected.len() * 2);
+                        let mut local_patches = Vec::new();
+                        let mut local_lbl_patches = Vec::new();
+                        for (val, pred_blk) in incoming {
+                            if !redirected.contains(&pred_blk) {
+                                continue;
+                            }
+                            let val_id = if is_handle {
+                                ctx.w.const_u32(0)
+                            } else if let Some(&id) = ctx.vals.get(&val) {
+                                id
+                            } else if matches!(val, V::Inst(_)) {
+                                local_patches.push((ops.len(), val));
+                                0
+                            } else {
+                                ctx.val(val)?
+                            };
+                            ops.push(val_id);
+                            local_lbl_patches.push((ops.len(), pred_blk));
+                            ops.push(ctx.block_labels[pred_blk]);
+                        }
+                        let base = ctx.w.fn_body_len() + 3;
+                        ctx.w.emit_res_id(spv::OP_PHI, result_ty, tramp_phi_id, &ops);
+                        for (rel, v) in local_patches {
+                            phi_patches.push((base + rel, v));
+                        }
+                        for (rel, pb) in local_lbl_patches {
+                            phi_label_patches.push((base + rel, pb));
+                        }
+                    }
+                }
+                ctx.w.emit_void(spv::OP_BRANCH, &[ctx.block_labels[m]]);
+            }
+        }
+
         let block = &shader.m.blocks[b_idx];
         let label_id = ctx.block_labels[b_idx];
         ctx.w.label(label_id);
@@ -543,50 +625,10 @@ pub(crate) fn emit_shader(shader: &Shader, layout: &SpirvLayout) -> Result<Vec<u
         }
     }
 
-    // Emit any shared-merge trampoline blocks (with forwarding OpPhis if `m` has phis).
-    for (ti, (tramp_lbl, m, redirected)) in trampolines.iter().enumerate() {
-        ctx.w.label(*tramp_lbl);
-        for &phi_idx in &shader.m.blocks[*m].phis {
-            let inst = ctx.shader.m.insts[phi_idx as usize].clone();
-            if let Op::Phi(incoming) = inst.op {
-                let tramp_phi_id = tramp_phi_ids[&(ti, phi_idx)];
-                let is_handle = matches!(
-                    ctx.shader.m.types.get(inst.ty.0 as usize),
-                    Some(TypeDef::Struct(Some(name), _)) if name == "dx.types.Handle"
-                );
-                let result_ty = ctx.spv_ty(inst.ty)?;
-                let mut ops = Vec::with_capacity(redirected.len() * 2);
-                let mut local_patches = Vec::new();
-                let mut local_lbl_patches = Vec::new();
-                for (val, pred_blk) in incoming {
-                    if !redirected.contains(&pred_blk) {
-                        continue;
-                    }
-                    let val_id = if is_handle {
-                        ctx.w.const_u32(0)
-                    } else if let Some(&id) = ctx.vals.get(&val) {
-                        id
-                    } else if matches!(val, V::Inst(_)) {
-                        local_patches.push((ops.len(), val));
-                        0
-                    } else {
-                        ctx.val(val)?
-                    };
-                    ops.push(val_id);
-                    local_lbl_patches.push((ops.len(), pred_blk));
-                    ops.push(block_end_labels[pred_blk]);
-                }
-                let base = ctx.w.fn_body_len() + 3;
-                ctx.w.emit_res_id(spv::OP_PHI, result_ty, tramp_phi_id, &ops);
-                for (rel, v) in local_patches {
-                    phi_patches.push((base + rel, v));
-                }
-                for (rel, pb) in local_lbl_patches {
-                    phi_label_patches.push((base + rel, pb));
-                }
-            }
-        }
-        ctx.w.emit_void(spv::OP_BRANCH, &[ctx.block_labels[*m]]);
+    // Emit any synthetic unreachable merge blocks (for if/else where both arms return).
+    for m_lbl in unreachable_merges {
+        ctx.w.label(m_lbl);
+        ctx.w.emit_void(spv::OP_UNREACHABLE, &[]);
     }
 
     // 5. Patch forward-referenced OpPhi operands & end-of-block labels (after discard splits).
@@ -796,10 +838,22 @@ fn find_loop_merge(
     cont: usize,
     in_loop: &[bool],
     pdoms: &[usize],
-    idoms: &[usize],
+    _idoms: &[usize],
     shader: &Shader,
     reached: &[bool],
 ) -> Option<usize> {
+    // SPIR-V structured CFG rule: if the continue target (`cont`) exits the loop,
+    // it MUST branch directly to the loop's Merge block. Check `cont` first!
+    let cont_succs: &[usize] = match shader.m.blocks[cont].term {
+        Some(Term::Br(t)) => &[t],
+        Some(Term::CondBr(_, t, f)) => &[t, f],
+        _ => &[],
+    };
+    for &s in cont_succs {
+        if reached[s] && !in_loop[s] {
+            return Some(s);
+        }
+    }
     // Walk up post-dominator chain from header until we exit the loop body.
     let mut m = pdoms[header];
     let mut guard = 0;
@@ -825,7 +879,7 @@ fn find_loop_merge(
             _ => &[],
         };
         for &s in succs {
-            if reached[s] && !in_loop[s] && !dominates(idoms, header, s) {
+            if reached[s] && !in_loop[s] {
                 return Some(s);
             }
         }
