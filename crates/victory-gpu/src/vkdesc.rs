@@ -2744,8 +2744,12 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let mut old = Vec::new();
     let mut rewritten = 0u64;
     let mut moved = false;
-    for s in rev_shards() {
-        let mut rev = s.lock().unwrap_or_else(|e| e.into_inner());
+    // Hold all reverse-map shards in canonical order so a concurrent
+    // `copy_slots(to, from)` cannot copy an old descriptor from a higher
+    // shard into a lower shard that `repoint` already visited (runs
+    // 1319/1320/1323/1463 `VK_ERROR_DEVICE_LOST` on freed ImageArena blocks).
+    let mut all_shards = rev_masked(u64::MAX);
+    for rev in all_shards.iter_mut().flatten() {
         let slots = rev.slots_of(&key);
         if slots.is_empty() {
             continue;
@@ -2781,6 +2785,7 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
             rewritten += 1;
         }
     }
+    drop(all_shards);
     if rewritten == 0 {
         return;
     }
@@ -3353,13 +3358,10 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // with it: only the touched shards are held across the copy (Wave 26).
     let t = table(false);
     let (n, first, second) = (count_ as usize, from as usize, to as usize);
-    let names_image = (0..n).any(|i| {
-        let named = |slot: usize| kind_from(t.slots[slot].kind.load(Relaxed)).is_some_and(is_image_kind);
-        named(first + i) || named(second + i)
-    });
-    let shard_mask = if !names_image {
-        0u64
-    } else if n >= (REV_SHARDS << REV_PAGE_SHIFT) {
+    // Always lock the reverse-map shards covering `from` and `to` so a
+    // concurrent `write_view` or `repoint` cannot race on `t.slots[..].kind`
+    // and leave an untracked image descriptor in `to`.
+    let shard_mask = if n >= (REV_SHARDS << REV_PAGE_SHIFT) {
         u64::MAX
     } else {
         let mut m = 0u64;

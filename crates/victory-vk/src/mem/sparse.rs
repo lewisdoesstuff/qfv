@@ -54,8 +54,9 @@ pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
 pub const PARK_SIZE: u64 = victory_mem::page::PARK_PAGES * PAGE;
 /// The sparse buffer's size: the pool and the parking pages.
 const BUFFER_SIZE: u64 = POOL_SIZE + PARK_SIZE;
-/// Backings per block of device-local memory (64 MiB).
-pub const BLOCK_PAGES: u32 = 1024;
+/// Backings per block of device-local memory (16 MiB: 4× finer than 64 MiB so
+/// cold blocks empty completely and `vkFreeMemory` back to WDDM).
+pub const BLOCK_PAGES: u32 = 256;
 
 /// The pre-touch region: one page in every 2 MiB.
 const REGION: u64 = 2 << 20;
@@ -87,9 +88,14 @@ pub struct SparsePool {
     /// One 64 KiB allocation of zeros: what every unbacked page shows.
     zero: vk::DeviceMemory,
     /// 64 MiB blocks of device-local memory; `Backing::block` indexes this.
-    blocks: Vec<vk::DeviceMemory>,
-    /// Backings free to hand out; the last is the most recently reclaimed.
-    free: Vec<Backing>,
+    /// `None` when a completely-empty block was freed back to the driver and
+    /// its slot is waiting for reuse.
+    blocks: Vec<Option<vk::DeviceMemory>>,
+    /// Free page indices per block (parallel to `blocks`), so `back` can pack
+    /// into the most-occupied block and empty blocks can be detected in O(1).
+    free_by_block: Vec<Vec<u32>>,
+    /// Total free backings across all blocks (`sum(free_by_block[i].len())`).
+    free_count: usize,
     /// Which pool pages are bound to which backing (as of the binds queued so
     /// far): what copies may target, and what makes a bind a remap.
     bound: Bound,
@@ -396,7 +402,8 @@ impl SparsePool {
             memory_type,
             zero,
             blocks: Vec::new(),
-            free: Vec::new(),
+            free_by_block: Vec::new(),
+            free_count: 0,
             bound: Bound::default(),
             queue: BindQueue::default(),
             remap: false,
@@ -477,27 +484,53 @@ impl SparsePool {
         Ok(())
     }
 
+    /// Picks the most-occupied block that still has a free page (smallest
+    /// non-zero `free_by_block[i].len()`), packing allocations into already
+    /// busy blocks so cold blocks drain completely and can be `vkFreeMemory`'d.
+    fn pop_free(&mut self) -> Option<Backing> {
+        let block = self
+            .free_by_block
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| self.blocks[i].is_some() && !v.is_empty())
+            .min_by_key(|&(_, v)| v.len())
+            .map(|(i, _)| i)?;
+        let page = self.free_by_block[block].pop()?;
+        self.free_count -= 1;
+        Some(Backing {
+            block: block as u32,
+            page,
+        })
+    }
+
+    fn push_free(&mut self, b: Backing) {
+        self.free_by_block[b.block as usize].push(b.page);
+        self.free_count += 1;
+    }
+
     /// A backing for each of `pages` (the engine's `plan.back`), in order:
-    /// reclaimed backings first (the most recently reclaimed first), then
-    /// new ones from blocks allocated as needed. Queues no binds.
+    /// reclaimed backings from the busiest block first, then new ones from
+    /// blocks allocated as needed. Queues no binds.
     pub fn back(&mut self, dev: &Device, pages: &[PhysPage]) -> Result<Vec<(PhysPage, Backing)>> {
         let mut out: Vec<(PhysPage, Backing)> = Vec::with_capacity(pages.len());
         for &p in pages {
-            if self.free.is_empty() {
+            if self.free_count == 0 {
                 if let Err(e) = self.new_block(dev) {
-                    // Hand back what this call took, most recent last.
-                    self.free.extend(out.iter().rev().map(|&(_, b)| b));
+                    // Hand back what this call took.
+                    for &(_, b) in out.iter().rev() {
+                        self.push_free(b);
+                    }
                     return Err(e);
                 }
             }
-            let b = self.free.pop().expect("a block was just added");
+            let b = self.pop_free().expect("a block was just added");
             out.push((p, b));
         }
         Ok(out)
     }
 
-    /// One more 64 MiB block, its backings pushed so that page 0 comes out
-    /// first.
+    /// One more 64 MiB block (reusing a freed slot if any), its backings
+    /// pushed so that page 0 comes out first.
     fn new_block(&mut self, dev: &Device) -> Result<()> {
         let memory = allocate(
             dev,
@@ -505,11 +538,16 @@ impl SparsePool {
             BLOCK_BYTES,
             "vkAllocateMemory (sparse block)",
         )?;
-        let block = self.blocks.len() as u32;
         crate::vram::made(crate::vram::Site::Sparse, BLOCK_BYTES);
-        self.blocks.push(memory);
-        self.free
-            .extend((0..BLOCK_PAGES).rev().map(|page| Backing { block, page }));
+        let pages: Vec<u32> = (0..BLOCK_PAGES).rev().collect();
+        if let Some(slot) = self.blocks.iter().position(|b| b.is_none()) {
+            self.blocks[slot] = Some(memory);
+            self.free_by_block[slot] = pages;
+        } else {
+            self.blocks.push(Some(memory));
+            self.free_by_block.push(pages);
+        }
+        self.free_count += BLOCK_PAGES as usize;
         Ok(())
     }
 
@@ -528,7 +566,10 @@ impl SparsePool {
                 self.remap = true;
             }
             let (memory, memory_offset) = match b.to {
-                Some(to) => (self.blocks[to.block as usize], u64::from(to.page) * PAGE),
+                Some(to) => (
+                    self.blocks[to.block as usize].expect("sparse bind to freed block"),
+                    u64::from(to.page) * PAGE,
+                ),
                 None => (self.zero, 0),
             };
             self.queue.set(off, memory, memory_offset);
@@ -555,14 +596,11 @@ impl SparsePool {
         !self.queue.is_empty()
     }
 
-    /// (bytes of device memory the pool holds in blocks, of those the bytes in
-    /// backings free to hand out): WP-M23's card-budget line. Blocks are
-    /// never given back, so the first only grows.
+    /// (bytes of device memory the pool holds in live blocks, of those the
+    /// bytes in backings free to hand out): WP-M23's card-budget line.
     pub fn bytes(&self) -> (u64, u64) {
-        (
-            self.blocks.len() as u64 * BLOCK_BYTES,
-            self.free.len() as u64 * PAGE,
-        )
+        let live = self.blocks.iter().filter(|b| b.is_some()).count() as u64;
+        (live * BLOCK_BYTES, self.free_count as u64 * PAGE)
     }
 
     /// Returns `backings` to the free list at once. The caller defers it:
@@ -570,7 +608,54 @@ impl SparsePool {
     /// zero binds went out in that release, and that epoch covers every
     /// queue's in-flight readers, vk-lead 12-02).
     pub fn reclaim(&mut self, backings: &[Backing]) {
-        self.free.extend_from_slice(backings);
+        for &b in backings {
+            self.push_free(b);
+        }
+    }
+
+    /// Returns `backings` to the free list and immediately `vkFreeMemory`s
+    /// any completely-empty 64 MiB block (keeping at least 16 MiB of free
+    /// cushion so single-page churn never thrashes `vkAllocateMemory`).
+    /// `VICTORY_VK_SPARSE_FREE_BLOCKS=0` disables freeing blocks.
+    pub fn reclaim_and_free(&mut self, device: &ash::Device, backings: &[Backing]) -> u64 {
+        self.reclaim(backings);
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_SPARSE_FREE_BLOCKS").map_or(true, |v| v.trim() != "0")
+        }) {
+            return 0;
+        }
+        // Keep >= 256 free pages (16 MiB) after freeing a 64 MiB block.
+        const CUSHION: usize = 256;
+        let mut freed_blocks = 0u64;
+        for i in 0..self.blocks.len() {
+            if self.free_count < BLOCK_PAGES as usize + CUSHION {
+                break;
+            }
+            if self.blocks[i].is_some() && self.free_by_block[i].len() == BLOCK_PAGES as usize {
+                let mem = self.blocks[i].take().unwrap();
+                self.free_by_block[i].clear();
+                self.free_by_block[i].shrink_to_fit();
+                self.free_count -= BLOCK_PAGES as usize;
+                // SAFETY: all 1024 pages of block `i` are in `free_by_block`,
+                // meaning every alias was zero-bound and its release epoch has
+                // retired on the card before `reclaim_and_free` ran.
+                unsafe { device.free_memory(mem, None) };
+                crate::vram::freed(crate::vram::Site::Sparse, BLOCK_BYTES);
+                freed_blocks += 1;
+            }
+        }
+        if freed_blocks > 0 {
+            let (live_bytes, free_bytes) = self.bytes();
+            tracing::info!(
+                blocks_freed = freed_blocks,
+                mb_freed = (freed_blocks * BLOCK_BYTES) >> 20,
+                sparse_mb = live_bytes >> 20,
+                free_mb = free_bytes >> 20,
+                "vk: freed empty sparse 64 MiB blocks"
+            );
+        }
+        freed_blocks * BLOCK_BYTES
     }
 
     /// Sends the queued binds in one `vkQueueBindSparse` on `slot.queue`
@@ -638,12 +723,14 @@ impl SparsePool {
         // SAFETY: ours, and idle (callers wait before destroying).
         unsafe {
             dev.device.destroy_buffer(self.buffer, None);
-            for &m in &self.blocks {
-                dev.device.free_memory(m, None);
+            for m in self.blocks.iter().flatten() {
+                dev.device.free_memory(*m, None);
             }
             dev.device.free_memory(self.zero, None);
         }
         self.blocks.clear();
+        self.free_by_block.clear();
+        self.free_count = 0;
     }
 }
 
@@ -763,8 +850,9 @@ mod tests {
             address: 0,
             memory_type: 0,
             zero: vk::DeviceMemory::null(),
-            blocks: vec![vk::DeviceMemory::null(); 3],
-            free: vec![Backing { block: 0, page: 1 }; 5],
+            blocks: vec![Some(vk::DeviceMemory::null()); 3],
+            free_by_block: vec![vec![1, 2, 3, 4, 5], Vec::new(), Vec::new()],
+            free_count: 5,
             bound: Bound::default(),
             queue: BindQueue::default(),
             remap: false,

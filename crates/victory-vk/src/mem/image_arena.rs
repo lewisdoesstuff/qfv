@@ -49,16 +49,25 @@ fn first_fit() -> bool {
     *F.get_or_init(|| std::env::var("VICTORY_VK_ARENA_FIT").as_deref() == Ok("first"))
 }
 
-/// 0: under 1 MiB, 1: under 16 MiB, 2: larger.
+/// Size classes (with `VICTORY_VK_ARENA_FIT=first`, every place is class 0):
+/// - 0: tiny / mip-tails (`<= 128 KiB`) — permanent, never shrink, packed
+///   together so they never pin shrinkable blocks alive.
+/// - 1: shrinkable small (`128 KiB..1 MiB`) — when residency shrinks these to
+///   `<= 128 KiB` mip-tails, the new tails land in class 0 and class-1 blocks
+///   empty completely and return to WDDM.
+/// - 2: mid (`1 MiB..16 MiB`)
+/// - 3: big (`>= 16 MiB`)
 fn class_of(size: u64) -> u8 {
     if first_fit() {
         0
-    } else if size < (1 << 20) {
+    } else if size <= (128 << 10) {
         0
-    } else if size < (16 << 20) {
+    } else if size < (1 << 20) {
         1
-    } else {
+    } else if size < (16 << 20) {
         2
+    } else {
+        3
     }
 }
 
@@ -238,7 +247,7 @@ impl ImageArena {
                 dedicated: true,
                 free: Vec::new(),
                 used: size,
-                class: 2,
+                class: 3,
             });
             self.driver_bytes += size;
             self.in_use += size;
@@ -251,7 +260,7 @@ impl ImageArena {
             });
         }
         let class = class_of(size);
-        let target_block_bytes = if class == 0 && !first_fit() {
+        let target_block_bytes = if (class == 0 || class == 1) && !first_fit() {
             small_block_bytes(self.block_bytes)
         } else {
             self.block_bytes
@@ -420,13 +429,13 @@ impl ImageArena {
         }
         self.said = Some(now);
         let mut by_fill = [0u32; 5];
-        let mut per_class = [(0u32, 0u64); 3];
+        let mut per_class = [(0u32, 0u64); 4];
         let mut largest_hole = 0u64;
         let mut free = 0u64;
         for b in self.blocks.iter().flatten().filter(|b| !b.dedicated) {
             let f = (b.used * 4 / b.bytes.max(1)).min(4) as usize;
             by_fill[f] += 1;
-            let c = &mut per_class[b.class as usize];
+            let c = &mut per_class[(b.class as usize).min(3)];
             c.0 += 1;
             c.1 += b.used;
             for &(_, l) in &b.free {
@@ -445,9 +454,10 @@ impl ImageArena {
             blocks_50_75 = by_fill[2],
             blocks_75_100 = by_fill[3] + by_fill[4],
             dedicated,
-            class_small = ?per_class[0],
-            class_mid = ?per_class[1],
-            class_big = ?per_class[2],
+            class_tiny = ?per_class[0],
+            class_small = ?per_class[1],
+            class_mid = ?per_class[2],
+            class_big = ?per_class[3],
             first_fit = first_fit(),
             alias_pool_mb = (self.alias.blocks.len() as u64 * ALIAS_BLOCK_BYTES) >> 20,
             alias_placed_mb = self.alias.placed_bytes >> 20,

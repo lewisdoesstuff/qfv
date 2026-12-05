@@ -30,11 +30,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use ash::vk;
+use ash::vk::{self, Handle};
 
 use super::cache::Cache;
 use super::dxil::{RootLayout, Spirv, Stage};
@@ -400,14 +401,79 @@ const CHUNKS: usize = 4096;
 /// The ticket of a request the table had no room for (`get` says so).
 const NO_ROOM: u64 = u64::MAX;
 
-/// One ticket's results. A compute pipeline and a graphics pipeline's
-/// fast-linked one go in `fast`; the optimised link, when made, goes in
-/// `opt` and `get` prefers it. The fast pipeline stays alive until `destroy`:
-/// a recording may still hold it.
+/// Immutable metadata for a ticket's live `VkPipeline` (stored once so
+/// `live_opt` can be evicted and recreated lock-free via `AtomicU64`).
+#[derive(Clone, Copy)]
+struct PipeMeta {
+    layout: vk::PipelineLayout,
+    bind_point: vk::PipelineBindPoint,
+    optimised: bool,
+    push: [StagePush; 6],
+    push_bytes: u32,
+    robust: bool,
+    strip_cut: bool,
+}
+
+impl PipeMeta {
+    fn from_pipeline(p: &Pipeline) -> Self {
+        Self {
+            layout: p.layout,
+            bind_point: p.bind_point,
+            optimised: p.optimised,
+            push: p.push,
+            push_bytes: p.push_bytes,
+            robust: p.robust,
+            strip_cut: p.strip_cut,
+        }
+    }
+
+    fn with_handle(self, pipeline: vk::Pipeline) -> Pipeline {
+        Pipeline {
+            pipeline,
+            layout: self.layout,
+            bind_point: self.bind_point,
+            optimised: self.optimised,
+            push: self.push,
+            push_bytes: self.push_bytes,
+            robust: self.robust,
+            strip_cut: self.strip_cut,
+        }
+    }
+}
+
+/// Spec retained for evictable pipelines (compute or monolithic graphics) so
+/// an evicted cold pipeline can be recreated from `VkPipelineCache` in <0.2 ms.
+#[derive(Clone)]
+enum RecreateSpec {
+    Compute(CsJob),
+    MonolithicGfx(GfxJob),
+}
+
+/// One ticket's results. A graphics pipeline's fast-linked one (or a compile
+/// error) goes in `fast`; compute pipelines and optimised/monolithic graphics
+/// pipelines go in `live_opt` + `opt_meta`, which supports lock-free `get`
+/// and safe LRU eviction for compute and monolithic graphics pipelines.
 #[derive(Default)]
 struct Slot {
     fast: OnceLock<Result<Pipeline>>,
-    opt: OnceLock<Pipeline>,
+    opt_meta: OnceLock<PipeMeta>,
+    /// Raw `vk::Pipeline` handle of the live compute / opt / monolithic
+    /// pipeline (`0` if not yet built or currently evicted).
+    live_opt: AtomicU64,
+    /// Last presented frame that bound/retrieved this slot.
+    last_used: AtomicU64,
+    /// True for compute and monolithic graphics pipelines (no GPL library
+    /// dependency, safe to evict and recreate from `VkPipelineCache`).
+    evictable: AtomicBool,
+    /// True while `live_opt` is evicted (`0`) and awaiting on-demand recreate.
+    evicted: AtomicBool,
+    /// Prevents duplicate urgent recreate jobs when multiple threads call `get`.
+    recreating: AtomicBool,
+    /// Spec used to recreate an evicted pipeline from `VkPipelineCache`.
+    recreate: OnceLock<RecreateSpec>,
+    /// Set once `fast` was moved into `Shared::retire_fast`, so `teardown`
+    /// never destroys it a second time.
+    fast_retired: AtomicBool,
 }
 
 /// A library made once and shared by every pipeline whose key it fits.
@@ -481,6 +547,7 @@ struct Seen {
     compute: HashMap<[u8; 32], u64>,
 }
 
+#[derive(Clone)]
 struct CsJob {
     ticket: u64,
     spirv: Arc<Spirv>,
@@ -489,6 +556,7 @@ struct CsJob {
     layout: vk::PipelineLayout,
 }
 
+#[derive(Clone)]
 struct GfxJob {
     ticket: u64,
     key: GraphicsKey,
@@ -535,6 +603,12 @@ struct Queues {
     urgent: VecDeque<Job>,
     fast: VecDeque<Job>,
     opt: VecDeque<Job>,
+    /// Graphics pipelines currently in flight across `Job::Graphics` and
+    /// `Job::Optimise`. When 0 (and `retire_fast` is empty), no thread or
+    /// fast-linked pipeline can reference any GPL library in `Shared::libs`.
+    gfx_active: usize,
+    /// When `gfx_active` last dropped to 0, to debounce draining `libs`.
+    last_gfx_done: Option<Instant>,
     shutdown: bool,
 }
 
@@ -560,6 +634,17 @@ struct Shared {
     seen: Mutex<Seen>,
     libs: Libs,
     queues: Mutex<Queues>,
+    /// Latest presented frame number, updated by `CompilePool::on_frame`.
+    frame: AtomicU64,
+    /// Superseded `slot.fast` pipelines awaiting deferred `vkDestroyPipeline`:
+    /// `(published_at_frame, handle)`.
+    retire_fast: Mutex<Vec<(u64, vk::Pipeline)>>,
+    /// Running totals for logging (`fast_destroyed`, `libs_destroyed`, `evicted`, `mono_hits`).
+    trimmed_fast: AtomicU64,
+    trimmed_libs: AtomicU64,
+    evicted_total: AtomicU64,
+    mono_hits: AtomicU64,
+    cache_control: bool,
     work: Condvar,
     /// The urgent worker sleeps here ([`CompilePool::hurry`] wakes it).
     urgent_work: Condvar,
@@ -594,11 +679,42 @@ impl Shared {
         self.wake();
     }
 
-    fn publish_optimised(&self, id: u64, p: Pipeline) {
+    fn publish_live(&self, id: u64, p: Pipeline, evictable: Option<RecreateSpec>) {
         if let Some(slot) = self.slot(id) {
-            let _ = slot.opt.set(p);
+            let _ = slot.opt_meta.set(PipeMeta::from_pipeline(&p));
+            if let Some(spec) = evictable {
+                let _ = slot.recreate.set(spec);
+                slot.evictable.store(true, Ordering::Release);
+            }
+            let f = self.frame.load(Ordering::Acquire);
+            slot.last_used.store(f, Ordering::Relaxed);
+            let prev = slot.live_opt.swap(p.pipeline.as_raw(), Ordering::AcqRel);
+            slot.evicted.store(false, Ordering::Release);
+            slot.recreating.store(false, Ordering::Release);
+            if prev != 0 {
+                lock(&self.retire_fast).push((f, vk::Pipeline::from_raw(prev)));
+            }
+            if let Some(Ok(fast_p)) = slot.fast.get()
+                && !slot.fast_retired.swap(true, Ordering::AcqRel)
+            {
+                lock(&self.retire_fast).push((f, fast_p.pipeline));
+            }
         }
         self.wake();
+    }
+
+    fn enqueue_urgent(&self, job: Job) {
+        let mut q = lock(&self.queues);
+        if q.shutdown {
+            return;
+        }
+        if matches!(job, Job::Graphics(_)) {
+            q.gfx_active += 1;
+        }
+        q.urgent.push_back(job);
+        drop(q);
+        self.urgent_work.notify_one();
+        self.work.notify_one();
     }
 
     fn enqueue(&self, job: Job) {
@@ -608,10 +724,37 @@ impl Shared {
         }
         match job {
             Job::Optimise(_) => q.opt.push_back(job),
-            _ => q.fast.push_back(job),
+            Job::Graphics(_) => {
+                q.gfx_active += 1;
+                q.fast.push_back(job);
+            }
+            Job::Compute(_) => q.fast.push_back(job),
         }
         drop(q);
         self.work.notify_one();
+    }
+
+    /// Hands an active graphics ticket from `Job::Graphics` into `Job::Optimise`
+    /// without dropping `gfx_active` in between.
+    fn handoff_to_opt(&self, job: OptJob, guard: GfxActiveGuard<'_>) {
+        let mut q = lock(&self.queues);
+        if q.shutdown {
+            drop(q);
+            drop(guard);
+            return;
+        }
+        q.opt.push_back(Job::Optimise(job));
+        std::mem::forget(guard);
+        drop(q);
+        self.work.notify_one();
+    }
+
+    fn finish_gfx(&self) {
+        let mut q = lock(&self.queues);
+        q.gfx_active = q.gfx_active.saturating_sub(1);
+        if q.gfx_active == 0 {
+            q.last_gfx_done = Some(Instant::now());
+        }
     }
 
     /// The next job for a worker; `urgent_only`: the worker kept for the
@@ -715,6 +858,13 @@ impl CompilePool {
             seen: Mutex::new(Seen::default()),
             libs: Libs::default(),
             queues: Mutex::new(Queues::default()),
+            frame: AtomicU64::new(0),
+            retire_fast: Mutex::new(Vec::new()),
+            trimmed_fast: AtomicU64::new(0),
+            trimmed_libs: AtomicU64::new(0),
+            evicted_total: AtomicU64::new(0),
+            mono_hits: AtomicU64::new(0),
+            cache_control: dev.feats.v13.pipeline_creation_cache_control == vk::TRUE,
             work: Condvar::new(),
             urgent_work: Condvar::new(),
             done: Mutex::new(()),
@@ -858,8 +1008,24 @@ impl CompilePool {
             return Some(Err(Error::Exhausted("pipeline tickets")));
         }
         let slot = self.shared.slot(t.0)?;
-        if let Some(p) = slot.opt.get() {
-            return Some(Ok(*p));
+        let raw = slot.live_opt.load(Ordering::Acquire);
+        if raw != 0 {
+            let f = self.shared.frame.load(Ordering::Relaxed);
+            slot.last_used.store(f, Ordering::Relaxed);
+            if let Some(&meta) = slot.opt_meta.get() {
+                return Some(Ok(meta.with_handle(vk::Pipeline::from_raw(raw))));
+            }
+        }
+        if slot.evicted.load(Ordering::Acquire) {
+            if !slot.recreating.swap(true, Ordering::AcqRel)
+                && let Some(spec) = slot.recreate.get()
+            {
+                match spec.clone() {
+                    RecreateSpec::Compute(j) => self.shared.enqueue_urgent(Job::Compute(j)),
+                    RecreateSpec::MonolithicGfx(j) => self.shared.enqueue_urgent(Job::Graphics(j)),
+                }
+            }
+            return None;
         }
         slot.fast.get().cloned()
     }
@@ -887,6 +1053,145 @@ impl CompilePool {
     pub fn busy(&self) -> usize {
         let q = lock(&self.shared.queues);
         q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize
+    }
+
+    /// Advances the pool's frame clock and destroys superseded `slot.fast`
+    /// pipelines (after `VICTORY_VK_PIPE_RETIRE_FRAMES`, default 30 frames)
+    /// plus idle GPL libraries once all graphics links and fast pipelines
+    /// have retired (`VICTORY_VK_TRIM_PIPELINES=0` disables).
+    pub fn on_frame(&self, frame: u64) {
+        static CFG: OnceLock<(bool, u64)> = OnceLock::new();
+        let &(trim_on, retire_frames) = CFG.get_or_init(|| {
+            let on = std::env::var("VICTORY_VK_TRIM_PIPELINES")
+                .map_or(true, |v| v.trim() != "0");
+            let frames = std::env::var("VICTORY_VK_PIPE_RETIRE_FRAMES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(30);
+            (on, frames)
+        });
+        let sh = &self.shared;
+        sh.frame.store(frame, Ordering::Release);
+        if !trim_on {
+            return;
+        }
+        let mut due_fast = Vec::new();
+        let fast_pending = {
+            let mut rf = lock(&sh.retire_fast);
+            let mut i = 0;
+            while i < rf.len() {
+                if frame >= rf[i].0.saturating_add(retire_frames) {
+                    due_fast.push(rf.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            !rf.is_empty()
+        };
+        for pipe in &due_fast {
+            // SAFETY: `slot.opt` replaced `fast` at least `retire_frames`
+            // presents ago (N-2 paced), so no recording or in-flight GPU work
+            // still references `pipe`.
+            unsafe { sh.device.destroy_pipeline(*pipe, None) };
+        }
+        let mut due_libs = Vec::new();
+        // NVIDIA's nvoglv64.dll crashes in vkCmdBindPipeline if a GPL library
+        // is destroyed while a linked pipeline is still live (run 1459). Keep
+        // library trimming opt-in behind VICTORY_VK_TRIM_GPL_LIBS=1.
+        static TRIM_LIBS: OnceLock<bool> = OnceLock::new();
+        let trim_libs = *TRIM_LIBS.get_or_init(|| {
+            std::env::var("VICTORY_VK_TRIM_GPL_LIBS").is_ok_and(|v| v.trim() == "1")
+        });
+        if trim_libs && !fast_pending {
+            let mut q = lock(&sh.queues);
+            if !q.shutdown
+                && q.gfx_active == 0
+                && q.last_gfx_done
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                for cell in drain_libs(&sh.libs.vertex)
+                    .into_iter()
+                    .chain(drain_libs(&sh.libs.pre))
+                    .chain(drain_libs(&sh.libs.frag))
+                    .chain(drain_libs(&sh.libs.out))
+                {
+                    if let Some(Ok(lib)) = cell.get() {
+                        due_libs.push(*lib);
+                    }
+                }
+                q.last_gfx_done = None;
+            }
+        }
+        for lib in &due_libs {
+            // SAFETY: `gfx_active == 0` under `queues` lock while draining, and
+            // `retire_fast` is empty (all graphics slots use standalone `opt`
+            // pipelines), so nothing holds or links `lib`.
+            unsafe { sh.device.destroy_pipeline(*lib, None) };
+        }
+        // Periodic LRU eviction of cold evictable (compute + monolithic gfx)
+        // pipelines (`VICTORY_VK_PIPE_EVICT_FRAMES`, default 1800; 0 disables).
+        // Evicted handles go into `retire_fast` and are destroyed `retire_frames`
+        // later; if needed again, `get()` recreates them from `VkPipelineCache`.
+        static EVICT_FRAMES: OnceLock<u64> = OnceLock::new();
+        let evict_frames = *EVICT_FRAMES.get_or_init(|| {
+            std::env::var("VICTORY_VK_PIPE_EVICT_FRAMES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1800)
+        });
+        let mut newly_evicted = 0u64;
+        if evict_frames > 0 && frame > 0 && frame % 60 == 0 {
+            let count = sh.next.load(Ordering::Relaxed) as usize;
+            let mut to_retire = Vec::new();
+            for chunk_idx in 0..count.div_ceil(CHUNK) {
+                let Some(chunk) = sh.chunks.get(chunk_idx).and_then(OnceLock::get) else {
+                    break;
+                };
+                let lim = (count - chunk_idx * CHUNK).min(CHUNK);
+                for slot in &chunk[..lim] {
+                    if !slot.evictable.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if slot.live_opt.load(Ordering::Relaxed) == 0 {
+                        continue;
+                    }
+                    let last = slot.last_used.load(Ordering::Relaxed);
+                    if frame >= last.saturating_add(evict_frames) {
+                        let old_raw = slot.live_opt.swap(0, Ordering::AcqRel);
+                        if old_raw != 0 {
+                            slot.evicted.store(true, Ordering::Release);
+                            to_retire.push((frame, vk::Pipeline::from_raw(old_raw)));
+                        }
+                    }
+                }
+            }
+            if !to_retire.is_empty() {
+                newly_evicted = to_retire.len() as u64;
+                lock(&sh.retire_fast).extend(to_retire);
+            }
+        }
+        if !due_fast.is_empty() || !due_libs.is_empty() || newly_evicted > 0 {
+            let tf = sh
+                .trimmed_fast
+                .fetch_add(due_fast.len() as u64, Ordering::Relaxed)
+                + due_fast.len() as u64;
+            let tl = sh
+                .trimmed_libs
+                .fetch_add(due_libs.len() as u64, Ordering::Relaxed)
+                + due_libs.len() as u64;
+            let te = sh.evicted_total.fetch_add(newly_evicted, Ordering::Relaxed) + newly_evicted;
+            tracing::info!(
+                frame,
+                fast = due_fast.len(),
+                libs = due_libs.len(),
+                evicted = newly_evicted,
+                total_fast = tf,
+                total_libs = tl,
+                total_evicted = te,
+                mono_hits = sh.mono_hits.load(Ordering::Relaxed),
+                "vk: trimmed superseded/evicted pipelines"
+            );
+        }
     }
 
     /// Saves the driver's pipeline cache blob now; its bytes.
@@ -959,13 +1264,20 @@ impl Shared {
                     let _ = self.cache.save_pipeline_blob(&blob);
                 }
             }
+            for (_, pipe) in lock(&self.retire_fast).drain(..) {
+                self.device.destroy_pipeline(pipe, None);
+            }
             for chunk in self.chunks.iter().filter_map(OnceLock::get) {
                 for slot in chunk.iter() {
-                    if let Some(Ok(p)) = slot.fast.get() {
+                    if !slot.fast_retired.load(Ordering::Relaxed)
+                        && let Some(Ok(p)) = slot.fast.get()
+                    {
                         self.device.destroy_pipeline(p.pipeline, None);
                     }
-                    if let Some(p) = slot.opt.get() {
-                        self.device.destroy_pipeline(p.pipeline, None);
+                    let raw = slot.live_opt.swap(0, Ordering::Relaxed);
+                    if raw != 0 {
+                        self.device
+                            .destroy_pipeline(vk::Pipeline::from_raw(raw), None);
                     }
                 }
             }
@@ -1073,6 +1385,25 @@ fn save_blob_now_and_then(sh: &Shared) {
     }
 }
 
+/// RAII guard for `Queues::gfx_active`, ensuring errors and panics never
+/// leak the active graphics-compile count.
+struct GfxActiveGuard<'a>(&'a Shared);
+
+impl Drop for GfxActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_gfx();
+    }
+}
+
+/// Whether `VICTORY_VK_MONOLITHIC=1` forces monolithic graphics pipelines
+/// (no GPL libraries, no `RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT`, no `slot.fast`).
+fn force_monolithic() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_MONOLITHIC").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 fn run(sh: &Shared, job: Job) {
     match job {
         Job::Compute(j) => {
@@ -1084,39 +1415,75 @@ fn run(sh: &Shared, job: Job) {
             if ms >= 300 {
                 tracing::warn!(ticket = j.ticket, ms, spirv_words = j.spirv.words.len(), "vk: a compute pipeline took long to make (driver)");
             }
-            sh.publish(j.ticket, r);
-        }
-        Job::Graphics(j) => match build_graphics(sh, &j) {
-            Ok((fast, libs)) => {
-                sh.publish(j.ticket, Ok(fast));
-                sh.enqueue(Job::Optimise(OptJob {
-                    ticket: j.ticket,
-                    libs,
-                    push: j.push,
-                    push_bytes: j.push_bytes,
-                    layout: j.layout,
-                    strip_cut: j.key.strip_cut,
-                }));
+            match r {
+                Ok(p) => sh.publish_live(j.ticket, p, Some(RecreateSpec::Compute(j))),
+                Err(e) => sh.publish(j.ticket, Err(e)),
             }
-            Err(e) => sh.publish(j.ticket, Err(e)),
-        },
-        Job::Optimise(j) => match link(sh, &j.libs, j.layout, true) {
-            Ok(pipeline) => sh.publish_optimised(
-                j.ticket,
-                Pipeline {
-                    pipeline,
-                    layout: j.layout,
-                    bind_point: vk::PipelineBindPoint::GRAPHICS,
-                    optimised: true,
-                    push: j.push,
-                    push_bytes: j.push_bytes,
-                    robust: any_robust(&j.push),
-                    strip_cut: j.strip_cut,
-                },
-            ),
-            // The fast-linked pipeline stays the best one.
-            Err(e) => eprintln!("victory-vk: optimised pipeline link failed: {e}"),
-        },
+        }
+        Job::Graphics(j) => {
+            let guard = GfxActiveGuard(sh);
+            // Fast path (mirrors DXVK / vkd3d-proton): if monolithic is forced
+            // (e.g. `warm --vk`) or `VkPipelineCache` already has a monolithic
+            // hit (`FAIL_ON_PIPELINE_COMPILE_REQUIRED`), skip GPL libraries and
+            // `slot.fast` completely.
+            let mono = if force_monolithic() || !sh.gpl {
+                build_graphics_monolithic(sh, &j, false)
+            } else if sh.cache_control {
+                build_graphics_monolithic(sh, &j, true)
+            } else {
+                Ok(None)
+            };
+            match mono {
+                Ok(Some(p)) => {
+                    sh.mono_hits.fetch_add(1, Ordering::Relaxed);
+                    sh.publish_live(j.ticket, p, Some(RecreateSpec::MonolithicGfx(j)));
+                    return;
+                }
+                Err(e) if force_monolithic() || !sh.gpl => {
+                    sh.publish(j.ticket, Err(e));
+                    return;
+                }
+                Ok(None) | Err(_) => {}
+            }
+            match build_graphics(sh, &j) {
+                Ok((fast, libs)) => {
+                    sh.publish(j.ticket, Ok(fast));
+                    sh.handoff_to_opt(
+                        OptJob {
+                            ticket: j.ticket,
+                            libs,
+                            push: j.push,
+                            push_bytes: j.push_bytes,
+                            layout: j.layout,
+                            strip_cut: j.key.strip_cut,
+                        },
+                        guard,
+                    );
+                }
+                Err(e) => sh.publish(j.ticket, Err(e)),
+            }
+        }
+        Job::Optimise(j) => {
+            let _guard = GfxActiveGuard(sh);
+            match link(sh, &j.libs, j.layout, true) {
+                Ok(pipeline) => sh.publish_live(
+                    j.ticket,
+                    Pipeline {
+                        pipeline,
+                        layout: j.layout,
+                        bind_point: vk::PipelineBindPoint::GRAPHICS,
+                        optimised: true,
+                        push: j.push,
+                        push_bytes: j.push_bytes,
+                        robust: any_robust(&j.push),
+                        strip_cut: j.strip_cut,
+                    },
+                    None,
+                ),
+                // The fast-linked pipeline stays the best one.
+                Err(e) => eprintln!("victory-vk: optimised pipeline link failed: {e}"),
+            }
+        }
     }
 }
 
@@ -1209,6 +1576,231 @@ const LIB_FLAGS: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(
         | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT.as_raw()
         | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw(),
 );
+
+/// Builds a single monolithic graphics pipeline (no GPL libraries, no
+/// `RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT`, no `slot.fast`). When
+/// `fail_on_compile` is true, returns `Ok(None)` on a `VkPipelineCache` miss
+/// (`VK_PIPELINE_COMPILE_REQUIRED`) so runtime can fall back to GPL.
+fn build_graphics_monolithic(
+    sh: &Shared,
+    j: &GfxJob,
+    fail_on_compile: bool,
+) -> Result<Option<Pipeline>> {
+    let key = &j.key;
+    let r = &key.raster;
+    if r.conservative && !sh.conservative {
+        return Err(Error::Unsupported(
+            "conservative rasterization (VK_EXT_conservative_rasterization is not enabled)",
+        ));
+    }
+    let mesh = j.programs.iter().any(|(s, _)| *s == Stage::Mesh);
+    let strides = !key.vertex_input.is_empty();
+    let formats = Formats {
+        colors: key.color_formats.clone(),
+        depth: key.depth_format,
+        stencil: key.stencil_format,
+    };
+
+    // Vertex input + input assembly (non-mesh pipelines only).
+    let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
+    let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = Vec::new();
+    let mut attrs: Vec<vk::VertexInputAttributeDescription> = Vec::new();
+    if !mesh {
+        for a in &key.vertex_input {
+            if !bindings.iter().any(|b| b.binding == a.binding) {
+                bindings.push(vk::VertexInputBindingDescription {
+                    binding: a.binding,
+                    stride: 0,
+                    input_rate: if a.per_instance {
+                        vk::VertexInputRate::INSTANCE
+                    } else {
+                        vk::VertexInputRate::VERTEX
+                    },
+                });
+            }
+            if a.divisor > 1 && !divisors.iter().any(|d| d.binding == a.binding) {
+                divisors.push(vk::VertexInputBindingDivisorDescriptionEXT {
+                    binding: a.binding,
+                    divisor: a.divisor,
+                });
+            }
+            attrs.push(vk::VertexInputAttributeDescription {
+                location: a.location,
+                binding: a.binding,
+                format: a.format,
+                offset: a.offset,
+            });
+        }
+        if !divisors.is_empty() && !sh.divisor {
+            return Err(Error::Unsupported(
+                "an instance step rate above 1 (VK_EXT_vertex_attribute_divisor is not enabled)",
+            ));
+        }
+    }
+    let mut div = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default()
+        .vertex_binding_divisors(&divisors);
+    let mut vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    if !divisors.is_empty() {
+        vi = vi.push_next(&mut div);
+    }
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(key.topology_class)
+        .primitive_restart_enable(false);
+
+    // Shader stages.
+    let mut modules = Modules::new(&sh.device);
+    let mut robs: Vec<_> = j
+        .programs
+        .iter()
+        .map(|(s, _)| robustness(stage_robust(&j.push, *s)))
+        .collect();
+    let mut stages = Vec::with_capacity(j.programs.len());
+    for ((stage, spirv), rob) in j.programs.iter().zip(robs.iter_mut()) {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(stage_flag(*stage))
+                .module(modules.make(spirv)?)
+                .name(c"main")
+                .push_next(rob),
+        );
+    }
+
+    // Rasterization.
+    let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+        .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+    let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(!r.depth_clip)
+        .polygon_mode(if r.fill_wireframe {
+            vk::PolygonMode::LINE
+        } else {
+            vk::PolygonMode::FILL
+        })
+        .cull_mode(r.cull)
+        .front_face(if r.front_ccw {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        } else {
+            vk::FrontFace::CLOCKWISE
+        })
+        .line_width(1.0);
+    if let Some((constant, clamp, slope)) = r.depth_bias {
+        raster = raster
+            .depth_bias_enable(true)
+            .depth_bias_constant_factor(f32::from_bits(constant))
+            .depth_bias_clamp(f32::from_bits(clamp))
+            .depth_bias_slope_factor(f32::from_bits(slope));
+    }
+    if r.conservative {
+        raster = raster.push_next(&mut conservative);
+    }
+
+    // Depth-stencil.
+    let d = &key.depth_stencil;
+    let face = |f: &StencilFace| vk::StencilOpState {
+        fail_op: f.fail,
+        pass_op: f.pass,
+        depth_fail_op: f.depth_fail,
+        compare_op: f.compare,
+        compare_mask: u32::from(d.stencil_read_mask),
+        write_mask: u32::from(d.stencil_write_mask),
+        reference: 0,
+    };
+    let (front, back) = d
+        .stencil
+        .map(|(a, b)| (face(&a), face(&b)))
+        .unwrap_or_default();
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(d.depth_test)
+        .depth_write_enable(d.depth_write)
+        .depth_compare_op(d.depth_compare)
+        .depth_bounds_test_enable(d.depth_bounds_test)
+        .stencil_test_enable(d.stencil.is_some())
+        .front(front)
+        .back(back)
+        .min_depth_bounds(0.0)
+        .max_depth_bounds(1.0);
+
+    // Multisample.
+    let mask = mask_words(key.samples, key.sample_mask);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(key.samples)
+        .sample_mask(
+            &mask[..if key.samples == vk::SampleCountFlags::TYPE_64 {
+                2
+            } else {
+                1
+            }],
+        )
+        .alpha_to_coverage_enable(key.alpha_to_coverage);
+
+    // Color blend.
+    let eff_blend = effective_blend(sh, key);
+    let attachments: Vec<_> = eff_blend
+        .iter()
+        .map(|b| {
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(b.enable)
+                .src_color_blend_factor(b.color.0)
+                .dst_color_blend_factor(b.color.1)
+                .color_blend_op(b.color.2)
+                .src_alpha_blend_factor(b.alpha.0)
+                .dst_alpha_blend_factor(b.alpha.1)
+                .alpha_blend_op(b.alpha.2)
+                .color_write_mask(b.write_mask)
+        })
+        .collect();
+    let logic = eff_blend.iter().find_map(|b| b.logic_op);
+    let blend = vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(logic.is_some())
+        .logic_op(logic.unwrap_or(vk::LogicOp::COPY))
+        .attachments(&attachments);
+
+    let viewport = vk::PipelineViewportStateCreateInfo::default();
+    let states = dynamic_states(strides);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut rendering = rendering_info(&formats);
+    let mut vi_rob = robustness(false);
+    let mut flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    if fail_on_compile {
+        flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+    }
+    let mut ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
+        .stages(&stages)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(j.layout)
+        .push_next(&mut rendering)
+        .push_next(&mut vi_rob);
+    if !mesh {
+        ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
+    }
+    // SAFETY: valid create info whose chained structures outlive the call.
+    let made = unsafe {
+        sh.device
+            .create_graphics_pipelines(sh.vk_cache, std::slice::from_ref(&ci), None)
+    };
+    match made {
+        Ok(v) if v[0] == vk::Pipeline::null() && fail_on_compile => Ok(None),
+        Ok(v) => Ok(Some(Pipeline {
+            pipeline: v[0],
+            layout: j.layout,
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
+            optimised: true,
+            push: j.push,
+            push_bytes: j.push_bytes,
+            robust: any_robust(&j.push),
+            strip_cut: key.strip_cut,
+        })),
+        Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
+        Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines (monolithic)", e)),
+    }
+}
 
 /// The libraries of `j.key` and the fast link of them, plus the libraries
 /// in link order (for the optimising link).

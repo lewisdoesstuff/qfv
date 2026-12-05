@@ -1347,10 +1347,13 @@ impl MemRelease {
         }
         if !p.free.is_empty() {
             let sparse = self.sparse.clone();
+            let device = p.device.clone();
             let backings = p.free;
             retire.after(
                 commit_at,
-                Box::new(move || lock_pool(&sparse).reclaim(&backings)),
+                Box::new(move || {
+                    lock_pool(&sparse).reclaim_and_free(&device, &backings);
+                }),
             );
         }
         if !p.overflow.is_empty() {

@@ -292,14 +292,27 @@ impl Backend {
             // Device::new reads it; the frontend's config and the env agree.
             debug_assert!(std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"));
         }
+        let log_vram = |dev: &Device, step: &'static str| {
+            let b = crate::mem::budget(dev);
+            tracing::info!(
+                step,
+                usage_mb = b.device_usage >> 20,
+                budget_mb = b.device_budget >> 20,
+                ours = %crate::vram::report(),
+                "vk startup vram waterfall"
+            );
+        };
         let dev =
             Arc::new(Device::new(crate::device::Options { heap: false }).map_err(Error::Other)?);
+        log_vram(&dev, "after Device::new");
         let bda = if crate::bda::enabled() {
             Some(crate::bda::BdaState::new(&dev)?)
         } else {
             None
         };
+        log_vram(&dev, "after BdaState::new");
         let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
+        log_vram(&dev, "after SparsePool::new");
         let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
             crate::mem::sparse::POOL_BASE,
             crate::mem::sparse::POOL_SIZE,
@@ -322,8 +335,10 @@ impl Backend {
             samplers.set_layout,
             heap.root_views.set_layout,
         ));
+        log_vram(&dev, "after Heap/Samplers/Strides");
         let cache = Arc::new(Cache::open(&cfg.cache_dir)?);
         let compile = CompilePool::new(&dev, layouts.clone(), cache.clone(), cfg.compile_threads)?;
+        log_vram(&dev, "after CompilePool::new");
         let staging = Arc::new(StagingRing::new(&dev, cfg.staging_slab, cfg.staging_slabs)?);
         let fences = Arc::new(FenceSlab::new(&dev, cfg.fence_slots)?);
         let prelude = Arc::new(Prelude::default());
@@ -691,6 +706,7 @@ impl Backend {
         };
         let e = self.submit.present(QueueKind::Graphics, op, keep)?;
         f.frames.push_back(e);
+        self.compile.on_frame(frame as u64);
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
