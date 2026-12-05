@@ -262,31 +262,26 @@ pub fn run(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
     let mut rep = Report::default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
     rep.records = lines.len();
-    // PSOs by their stages and state: the graphics records of one PSO
-    // (several bound format sets) share its translation.
-    let mut psos: HashMap<String, Arc<crate::vkpipe::VkPso>> = HashMap::new();
-    let mut tickets = Vec::new();
-    let mut shown = Instant::now();
-    for (i, line) in lines.iter().enumerate() {
-        if shown.elapsed() >= Duration::from_secs(2) {
-            progress(i, lines.len(), b.compile.busy());
-            shown = Instant::now();
-        }
+    // Parse all records up front and group graphics records by PSO key so
+    // multiple bound-format variants share one `vkpipe::make` translation,
+    // then translate & submit across multiple worker threads in parallel.
+    enum Work {
+        Compute(Vec<Arc<Shader>>),
+        Graphics {
+            shaders: Vec<Arc<Shader>>,
+            state: PsoState,
+            variants: Vec<(Vec<u32>, u32, u32, bool)>,
+        },
+    }
+    let mut work: Vec<Work> = Vec::new();
+    let mut gfx_idx: HashMap<String, usize> = HashMap::new();
+    for line in &lines {
         let Some(rec) = parse(&containers_dir, line, &mut containers) else {
             rep.broken += 1;
             continue;
         };
         match rec {
-            Record::Compute(shaders) => match crate::vkpipe::make(&shaders, None) {
-                Some(pso) => match pso.compute_ticket() {
-                    Some(t) => {
-                        tickets.push(t);
-                        rep.compute += 1;
-                    }
-                    None => rep.refused += 1,
-                },
-                None => rep.refused += 1,
-            },
+            Record::Compute(shaders) => work.push(Work::Compute(shaders)),
             Record::Graphics {
                 shaders,
                 state,
@@ -296,30 +291,141 @@ pub fn run(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
                 ia_rects,
             } => {
                 let key = line.rsplitn(5, '\t').last().unwrap_or(line).to_owned();
-                let pso = match psos.get(&key) {
-                    Some(p) => p.clone(),
-                    None => match crate::vkpipe::make(&shaders, Some(state)) {
-                        Some(p) => {
-                            let p = Arc::new(p);
-                            psos.insert(key, p.clone());
-                            p
-                        }
-                        None => {
-                            rep.refused += 1;
-                            continue;
-                        }
-                    },
-                };
-                match crate::vkpipe::graphics(&pso, &colors, depth, samples, ia_rects) {
-                    Ok(t) => {
-                        tickets.push(t);
-                        rep.graphics += 1;
+                if let Some(&idx) = gfx_idx.get(&key) {
+                    if let Work::Graphics { variants, .. } = &mut work[idx] {
+                        variants.push((colors, depth, samples, ia_rects));
                     }
-                    Err(_) => rep.refused += 1,
+                } else {
+                    let idx = work.len();
+                    gfx_idx.insert(key, idx);
+                    work.push(Work::Graphics {
+                        shaders,
+                        state,
+                        variants: vec![(colors, depth, samples, ia_rects)],
+                    });
                 }
             }
         }
     }
+    drop(containers);
+    drop(gfx_idx);
+
+    let threads = std::env::var("VICTORY_VK_COMPILE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+        .clamp(1, work.len().max(1));
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let done_records = std::sync::atomic::AtomicUsize::new(0);
+    let compute_n = std::sync::atomic::AtomicUsize::new(0);
+    let graphics_n = std::sync::atomic::AtomicUsize::new(0);
+    let refused_n = std::sync::atomic::AtomicUsize::new(0);
+    let workers_left = std::sync::atomic::AtomicUsize::new(threads);
+    let tickets_m = Mutex::new(Vec::new());
+    let mut shown = Instant::now();
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let work = &work;
+            let next_idx = &next_idx;
+            let done_records = &done_records;
+            let compute_n = &compute_n;
+            let graphics_n = &graphics_n;
+            let refused_n = &refused_n;
+            let workers_left = &workers_left;
+            let tickets_m = &tickets_m;
+            s.spawn(move || {
+                let mut local_tickets = Vec::new();
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = work.get(i) else {
+                        break;
+                    };
+                    match item {
+                        Work::Compute(shaders) => {
+                            match crate::vkpipe::make(shaders, None) {
+                                Some(pso) => match pso.compute_ticket() {
+                                    Some(t) => {
+                                        local_tickets.push(t);
+                                        compute_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    None => {
+                                        refused_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                },
+                                None => {
+                                    refused_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            done_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Work::Graphics {
+                            shaders,
+                            state,
+                            variants,
+                        } => {
+                            match crate::vkpipe::make(shaders, Some(state.clone())) {
+                                Some(pso) => {
+                                    let pso = Arc::new(pso);
+                                    for (colors, depth, samples, ia_rects) in variants {
+                                        match crate::vkpipe::graphics(
+                                            &pso, colors, *depth, *samples, *ia_rects,
+                                        ) {
+                                            Ok(t) => {
+                                                local_tickets.push(t);
+                                                graphics_n.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                            Err(_) => {
+                                                refused_n.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    refused_n.fetch_add(
+                                        variants.len(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
+                            }
+                            done_records.fetch_add(
+                                variants.len(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    }
+                }
+                tickets_m
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(local_tickets);
+                workers_left.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            });
+        }
+        while workers_left.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+            if shown.elapsed() >= Duration::from_secs(2) {
+                progress(
+                    done_records.load(std::sync::atomic::Ordering::Relaxed),
+                    lines.len(),
+                    b.compile.busy(),
+                );
+                shown = Instant::now();
+            }
+        }
+    });
+
+    rep.compute = compute_n.into_inner();
+    rep.graphics = graphics_n.into_inner();
+    rep.refused = refused_n.into_inner();
+    let tickets = tickets_m.into_inner().unwrap_or_else(|e| e.into_inner());
     let total = tickets.len();
     for (i, t) in tickets.into_iter().enumerate() {
         if b.compile.wait(t).is_err() {
