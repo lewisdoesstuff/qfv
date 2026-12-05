@@ -97,7 +97,7 @@ pub(super) fn wc_split(base: usize, protect: u32, size: usize) -> bool {
     const WC_PROTECT: u32 = 0x2404;
     const MIN_BAR: usize = 32 << 20;
     std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
-        && std::env::var("VICTORY_VK_RING_BAR").as_deref() != Ok("0")
+        && std::env::var("VICTORY_VK_RING_BAR").as_deref() == Ok("1")
         && protect == WC_PROTECT
         && (base as u64) < (4u64 << 30)
         && size >= MIN_BAR
@@ -250,8 +250,12 @@ pub(super) fn carve_with(
     // descriptor heap) in `MEM_WRITE_WATCH` PC RAM; the `0x2404` write-combined
     // split is homed separately via `carve_wc_bar` as a Class C `BarArena`,
     // leaving `0x2004` (CPU-cached garlic) in cached CPU memory.
+    // Bisect (runs 1390 vs 1392): splitting the 174 MiB 0x8404/0x2404/0x2004
+    // ring across Class A / Class C BarArena / Class B broke per-draw constants
+    // and made the house/terrain/foliage disappear. Keep the full 174 MiB ring
+    // homed whole by default (`VICTORY_VK_RING_HOME_FULL=0` opts into split).
     let split_only = std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk")
-        && std::env::var("VICTORY_VK_RING_HOME_FULL").as_deref() != Ok("1");
+        && std::env::var("VICTORY_VK_RING_HOME_FULL").as_deref() == Ok("0");
     let end = if split_only {
         base + size
     } else {

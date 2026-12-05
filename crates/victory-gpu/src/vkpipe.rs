@@ -860,7 +860,10 @@ fn convert_with_container(
     let target = TARGET.get_or_init(Target::default);
     let direct = direct_spirv_on() && container.is_some();
     let bda = bda_records_on();
-    if bda && !direct {
+    // Synthesized stages with no console container (such as `rect_list_gs`)
+    // never read descriptor-heap buffers/CBVs, so dxil-spirv is safe for them
+    // even when BDA records mode skips heap buffer descriptors.
+    if bda && !direct && container.is_some() {
         // The descriptor-set path no longer has the heap's buffers and CBVs
         // (`vkdesc` skips them): only the direct emitter decodes records.
         return Err(format!(
