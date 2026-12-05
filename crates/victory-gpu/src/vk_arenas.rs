@@ -1509,10 +1509,12 @@ pub(crate) fn sync_ring_vram(
     let Some(&(host_buf, vram_buf, len)) = RING_VRAM_DMA.get() else {
         return;
     };
+    let t0 = std::time::Instant::now();
     #[cfg(windows)]
     let spans = crate::vram_home::take_vk_ring_vram_dirty_spans();
     #[cfg(not(windows))]
     let spans: Vec<(u64, u64)> = Vec::new();
+    let ww_ns = t0.elapsed().as_nanos() as u64;
     if spans.is_empty() {
         return;
     }
@@ -1558,11 +1560,13 @@ pub(crate) fn sync_ring_vram(
     static SUBS: AtomicU64 = AtomicU64::new(0);
     static COPIES: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
+    static WW_NS: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     SUBS.fetch_add(1, Relaxed);
     COPIES.fetch_add(regions.len() as u64, Relaxed);
     BYTES.fetch_add(total_bytes, Relaxed);
+    WW_NS.fetch_add(ww_ns, Relaxed);
     let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
     let prev = LAST_MS.load(Relaxed);
     if now_ms.saturating_sub(prev) >= 10_000
@@ -1573,11 +1577,13 @@ pub(crate) fn sync_ring_vram(
         let subs = SUBS.swap(0, Relaxed);
         let copies = COPIES.swap(0, Relaxed);
         let bytes = BYTES.swap(0, Relaxed);
+        let ww_ms = WW_NS.swap(0, Relaxed) / 1_000_000;
         tracing::info!(
             subs,
             copies,
             mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
             avg_kb = if subs > 0 { (bytes / subs) >> 10 } else { 0 },
+            ww_ms,
             "vk ring_vram DMA sync (10 s)"
         );
     }

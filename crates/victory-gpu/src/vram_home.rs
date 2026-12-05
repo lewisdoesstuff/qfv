@@ -809,18 +809,27 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
 
 #[cfg(all(windows, feature = "vk"))]
 impl RingDirtyHub {
-    fn drain_os(&mut self) {
+    fn drain_os_range(&mut self, from: usize, to: usize) {
         use windows_sys::Win32::System::Memory::GetWriteWatch;
         const WRITE_WATCH_FLAG_RESET: u32 = 1;
-        let mut count = self.ww_buf.len();
+        let f = (from & !(RING_OS_PAGE - 1)).max(self.base);
+        let t = to
+            .saturating_add(RING_OS_PAGE - 1)
+            .min(self.base.saturating_add(self.len))
+            & !(RING_OS_PAGE - 1);
+        if f >= t {
+            return;
+        }
+        let max_pages = (t - f) / RING_OS_PAGE;
+        let mut count = max_pages.min(self.ww_buf.len());
         let mut gran = 0u32;
-        // SAFETY: `[self.base, self.base + self.len)` is our `MEM_WRITE_WATCH` ring;
+        // SAFETY: `[f, t)` lies inside our `MEM_WRITE_WATCH` ring;
         // `ww_buf` has `pages` slots of `usize` (same layout as `*mut c_void`).
         let rc = unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
-                self.base as *const core::ffi::c_void,
-                self.len,
+                f as *const core::ffi::c_void,
+                t - f,
                 self.ww_buf.as_mut_ptr() as *mut *mut core::ffi::c_void,
                 &mut count,
                 &mut gran,
@@ -844,6 +853,10 @@ impl RingDirtyHub {
             }
         }
     }
+
+    fn drain_os(&mut self) {
+        self.drain_os_range(self.base, self.base.saturating_add(self.len));
+    }
 }
 
 /// Drains OS write-watch bits and reports dirty ranges overlapping `[o_from, o_to)`
@@ -861,7 +874,7 @@ pub(crate) fn query_vk_ring_desc_dirty(
     let Some(hub) = g.as_mut() else {
         return;
     };
-    hub.drain_os();
+    hub.drain_os_range(o_from, o_to);
     let f = o_from.max(hub.base);
     let t = o_to.min(hub.base.saturating_add(hub.len));
     if f >= t {
