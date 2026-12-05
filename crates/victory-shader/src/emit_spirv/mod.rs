@@ -127,6 +127,9 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) sampler_heap_var: Option<u32>,
     /// Stage input variables keyed by `shader.inputs` index.
     pub(crate) input_vars: HashMap<u32, u32>,
+    /// Pixel inputs (`shader.inputs` indices) read by `attributeAtVertex`:
+    /// declared as `PerVertexKHR` arrays of 3 vertices.
+    pub(crate) per_vertex_inputs: std::collections::HashSet<u32>,
     /// Stage output variables keyed by `shader.outputs` index.
     pub(crate) output_vars: HashMap<u32, u32>,
     /// Mesh per-primitive output variables keyed by `shader.prims` index.
@@ -378,6 +381,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         heap_image_vars: HashMap::new(),
         sampler_heap_var: None,
         input_vars: HashMap::new(),
+        per_vertex_inputs: Default::default(),
         output_vars: HashMap::new(),
         prim_output_vars: HashMap::new(),
         builtin_vars: HashMap::new(),

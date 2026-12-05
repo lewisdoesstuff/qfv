@@ -77,6 +77,8 @@ pub mod spv {
     pub const CAP_MESH_SHADING_EXT: u32 = 5283;
     pub const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
     pub const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
+    /// `SPV_EXT_shader_image_int64`: 64-bit integer sampled type / `R64ui`.
+    pub const CAP_INT64_IMAGE_EXT: u32 = 5016;
     pub const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_NV: u32 = 5288;
     pub const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_NV: u32 = 5350;
 
@@ -146,6 +148,7 @@ pub mod spv {
     pub const FMT_R32I: u32 = 24;
     pub const FMT_RGBA32UI: u32 = 30;
     pub const FMT_R32UI: u32 = 33;
+    pub const FMT_R64UI: u32 = 40;
 
     // Decorations
     pub const DEC_BLOCK: u32 = 2;
@@ -166,6 +169,9 @@ pub mod spv {
     pub const DEC_OFFSET: u32 = 35;
     pub const DEC_NON_UNIFORM: u32 = 5300;
     pub const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
+    /// `SPV_KHR_fragment_shader_barycentric`: the input is an array of the
+    /// primitive's vertices' values (no `Flat` / interpolation decorations).
+    pub const DEC_PER_VERTEX_KHR: u32 = 5285;
 
     // BuiltIns
     pub const BI_POSITION: u32 = 0;

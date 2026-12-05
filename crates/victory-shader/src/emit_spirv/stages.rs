@@ -10,7 +10,7 @@
 
 use super::writer::spv;
 use super::EmitCtx;
-use crate::emit::bitcode::{Const, Ty, TypeDef, V};
+use crate::emit::bitcode::{Const, Op, Ty, TypeDef, V};
 use crate::emit::container::SigElement;
 use crate::emit::shader::{flags, Shader};
 
@@ -323,7 +323,13 @@ fn declare_elem(ctx: &mut EmitCtx<'_>, idx: usize, dir: Dir) -> Result<(), Strin
     let e = &list[idx];
     let sc = dir.storage();
     let info = elem_info(ctx, list, idx, dir)?;
-    let outer = outer_len(ctx, e, dir);
+    // (an input read by `attributeAtVertex`: one value per vertex)
+    let per_vertex = dir == Dir::In && ctx.per_vertex_inputs.contains(&(idx as u32));
+    let outer = if per_vertex {
+        Some(3)
+    } else {
+        outer_len(ctx, e, dir)
+    };
     let per_primitive = dir == Dir::Prim;
 
     let var = if let Some(builtin) = info.builtin {
@@ -343,7 +349,12 @@ fn declare_elem(ctx: &mut EmitCtx<'_>, idx: usize, dir: Dir) -> Result<(), Strin
         if e.col != 0 {
             ctx.w.decorate(var, spv::DEC_COMPONENT, &[u32::from(e.col)]);
         }
-        if e.kind == 0 {
+        if per_vertex {
+            // PerVertexKHR excludes Flat / NoPerspective / Centroid / Sample.
+            ctx.w.capability(spv::CAP_FRAGMENT_BARYCENTRIC_KHR);
+            ctx.w.extension("SPV_KHR_fragment_shader_barycentric");
+            ctx.w.decorate(var, spv::DEC_PER_VERTEX_KHR, &[]);
+        } else if e.kind == 0 {
             match dir {
                 Dir::In if shader.pixel => decorate_interp(ctx, var, e.interp, info.scalar, true),
                 // (the producer's decorations match the consumer's)
@@ -441,6 +452,21 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
         _ => {}
     }
 
+    // Pixel inputs read with `attributeAtVertex` (opcode 137).
+    if shader.pixel {
+        for inst in &shader.m.insts {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !shader.m.funcs[*f as usize].name.starts_with("dx.op.attributeAtVertex") {
+                continue;
+            }
+            if let Some(id) = args.get(1).and_then(|&v| ctx.const_u32_val(v)) {
+                let plain = shader.inputs.get(id as usize).is_some_and(|e| e.kind == 0);
+                if plain {
+                    ctx.per_vertex_inputs.insert(id);
+                }
+            }
+        }
+    }
     for i in 0..shader.inputs.len() {
         declare_elem(ctx, i, Dir::In)?;
     }
@@ -532,7 +558,14 @@ fn elem_ptr(
     let info = elem_info(ctx, list, id as usize, dir)?;
     let mut chain = Vec::with_capacity(3);
     chain.push(var);
-    if outer_len(ctx, &list[id as usize], dir).is_some() {
+    if dir == Dir::In && ctx.per_vertex_inputs.contains(&id) {
+        // (a plain `loadInput` / `eval*` reads the provoking vertex, 0)
+        let v = match outer {
+            Some(v) => v,
+            None => ctx.w.const_u32(0),
+        };
+        chain.push(v);
+    } else if outer_len(ctx, &list[id as usize], dir).is_some() {
         chain.push(outer.ok_or("per-vertex/primitive access without its index")?);
     }
     if info.array.is_some() {
@@ -570,6 +603,26 @@ fn load_input(ctx: &mut EmitCtx<'_>, ret_ty: Ty, args: &[V]) -> Result<Option<u3
     Ok(Some(convert(ctx, loaded, info.scalar, to, u32::MAX)))
 }
 
+/// `dx.op.attributeAtVertex` `[137, elem, row, col, vertex]`: the input's
+/// value at vertex `vertex` (`PerVertexKHR` array, indexed by the vertex).
+fn attribute_at_vertex(ctx: &mut EmitCtx<'_>, ret_ty: Ty, args: &[V]) -> Result<u32, String> {
+    let id = const_arg(ctx, args, 1, "attributeAtVertex element")?;
+    let c = const_arg(ctx, args, 3, "attributeAtVertex column")?;
+    if !ctx.per_vertex_inputs.contains(&id) {
+        return Err(format!("attributeAtVertex of element {id}, not a per-vertex input"));
+    }
+    let vertex = *args.get(4).ok_or("attributeAtVertex without a vertex")?;
+    let vertex = match ctx.const_u32_val(vertex) {
+        Some(k) => ctx.w.const_u32(k),
+        None => ctx.val(vertex)?,
+    };
+    let (ptr, info) = elem_ptr(ctx, Dir::In, id, c, Some(vertex))?;
+    let sty = scalar_spv(ctx, info.scalar);
+    let loaded = ctx.w.emit_res(spv::OP_LOAD, sty, &[ptr]);
+    let to = scalar_of_ty(ctx, ret_ty);
+    Ok(convert(ctx, loaded, info.scalar, to, u32::MAX))
+}
+
 fn store_output(ctx: &mut EmitCtx<'_>, dir: Dir, args: &[V]) -> Result<(), String> {
     let id = const_arg(ctx, args, 1, "store element")?;
     let c = const_arg(ctx, args, 3, "store column")?;
@@ -605,6 +658,7 @@ pub(crate) fn try_emit_dx_op(
     let done = Ok(Some(None));
     match opcode {
         4 if fname.starts_with("loadInput") => Ok(Some(load_input(ctx, ret_ty, args)?)),
+        137 if fname.starts_with("attributeAtVertex") => res(attribute_at_vertex(ctx, ret_ty, args)?),
         5 if fname.starts_with("storeOutput") => {
             store_output(ctx, Dir::Out, args)?;
             done

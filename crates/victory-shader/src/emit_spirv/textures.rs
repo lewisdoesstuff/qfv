@@ -374,6 +374,7 @@ fn get_image(
     h: V,
     force_uav: bool,
     atomic: bool,
+    wide: bool,
 ) -> Result<Option<Img>, String> {
     let Some(HandleKind::HeapView {
         index_spv,
@@ -387,7 +388,18 @@ fn get_image(
         return Ok(None);
     };
     let uav = force_uav || p0 & PROPS_UAV != 0;
-    let sampled_ty = sampled_type(ctx, p1 & 0xFF, atomic);
+    // A 64-bit image atomic (`SPV_EXT_shader_image_int64`): the image type
+    // has a 64-bit unsigned sampled type and the `R64ui` format (Vulkan
+    // requires the format for a 64-bit sampled type).
+    let sampled_ty = if wide {
+        ctx.w.capability(spv::CAP_INT64);
+        ctx.w.capability(spv::CAP_INT64_ATOMICS);
+        ctx.w.capability(spv::CAP_INT64_IMAGE_EXT);
+        ctx.w.extension("SPV_EXT_shader_image_int64");
+        ctx.w.ty_u64()
+    } else {
+        sampled_type(ctx, p1 & 0xFF, atomic)
+    };
     let key = ImageTypeKey {
         sampled_ty,
         dim,
@@ -395,7 +407,17 @@ fn get_image(
         arrayed: u32::from(arrayed),
         ms: u32::from(ms),
         sampled: if uav { 2 } else { 1 },
-        format: spv::FMT_UNKNOWN,
+        format: if wide {
+            spv::FMT_R64UI
+        } else if atomic {
+            if sampled_ty == ctx.w.ty_i32() {
+                spv::FMT_R32I
+            } else {
+                spv::FMT_R32UI
+            }
+        } else {
+            spv::FMT_UNKNOWN
+        },
     };
     let image_ty = ctx.w.ty_image(key);
     let var = heap_image_var(ctx, key, image_ty);
@@ -428,7 +450,7 @@ fn get_image(
 }
 
 fn require_image(ctx: &mut EmitCtx<'_>, fname: &str, h: V, force_uav: bool) -> Result<Img, String> {
-    get_image(ctx, h, force_uav, false)?
+    get_image(ctx, h, force_uav, false, false)?
         .ok_or_else(|| format!("dx.op `{fname}`: handle is not a heap texture view"))
 }
 
@@ -909,7 +931,7 @@ fn emit_get_dimensions(
     args: &[V],
 ) -> Result<Option<u32>, String> {
     let h = arg(fname, args, 1)?;
-    let Some(img) = get_image(ctx, h, false, false)? else {
+    let Some(img) = get_image(ctx, h, false, false, false)? else {
         return Ok(None);
     };
     ctx.w.capability(spv::CAP_IMAGE_QUERY);
@@ -1008,19 +1030,21 @@ fn emit_image_atomic(
     args: &[V],
 ) -> Result<Option<u32>, String> {
     let h = arg(fname, args, 1)?;
-    let Some(img) = get_image(ctx, h, true, true)? else {
+    let wide = match ctx.shader.m.types.get(ret_ty.0 as usize) {
+        Some(TypeDef::Int(32)) => false,
+        Some(TypeDef::Int(64)) => true,
+        _ => {
+            return Err(format!(
+                "dx.op `{fname}`: only 32/64-bit image atomics are supported"
+            ));
+        }
+    };
+    let Some(img) = get_image(ctx, h, true, true, wide)? else {
         return Ok(None);
     };
-    if !matches!(
-        ctx.shader.m.types.get(ret_ty.0 as usize),
-        Some(TypeDef::Int(32))
-    ) {
-        return Err(format!(
-            "dx.op `{fname}`: only 32-bit image atomics are supported"
-        ));
-    }
     let sty = img.sampled_ty;
-    let u32t = ctx.w.ty_u32();
+    // (the result is the DXIL return type: u32, or u64 when `wide`)
+    let u32t = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
 
     let (op, coord_start, value, comparand) = if opcode == 78 {
         let code = ctx
