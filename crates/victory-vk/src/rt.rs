@@ -1007,8 +1007,8 @@ mod tests {
         done.unwrap().unwrap();
         assert_eq!(
             results(&out),
-            [MISS, MISS, MISS, (1, T10)],
-            "after the refit only cell 3 (over instance 1's moved triangle) hits"
+            [MISS, MISS, (0, T10), (1, T10)],
+            "after the refit (+2 in Y), instance 0 covers cell 2 (0,2) and instance 1 covers cell 3 (2,2)"
         );
         // The scratch is reused, not grown.
         assert_eq!(scratch.bytes(), (held_scratch, held_inst));
