@@ -878,13 +878,15 @@ fn sync_heaps_vk_with(threads: usize) {
     let t_pages = std::time::Instant::now();
     if threads > 1 && work.len() >= SYNC_SPLIT_MIN {
         let len = work.len();
-        victory_vk::mem::release::run_parallel(threads, |tid, nthreads| {
-            let chunk = len.div_ceil(nthreads);
-            let lo = tid * chunk;
-            if lo < len {
-                let hi = (lo + chunk).min(len);
-                sync_pages(&work[lo..hi]);
+        // A dynamic cursor (chunks of 8 pages, as `drain_bg_batch`): a thread
+        // that draws slow pages doesn't hold the rest up.
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        victory_vk::mem::release::run_parallel(threads, |_tid, _nthreads| loop {
+            let lo = cursor.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+            if lo >= len {
+                break;
             }
+            sync_pages(&work[lo..(lo + 8).min(len)]);
         });
     } else {
         sync_pages(&work);

@@ -864,6 +864,87 @@ fn hoist_mesh_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_HOIST_MESH").as_deref() != Ok("0"))
 }
 
+/// `VICTORY_VK_HOIST_RANGES=0`: every dispatch makes later indirect clamps
+/// inline (the old `may_write` rule); by default only declared GPU writes
+/// that touch the call's args or count pages (and writers that can't be
+/// resolved) do.
+#[inline]
+fn hoist_ranges_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_HOIST_RANGES").as_deref() != Ok("0"))
+}
+
+/// A 1024-bit Bloom filter over the 64 KiB title pages the list has declared
+/// GPU writes to. A false positive only turns a hoisted clamp inline, which
+/// is always safe; there are no false negatives.
+#[derive(Clone)]
+struct WrittenPages {
+    bits: [u64; 16],
+    /// A range too wide to enumerate was declared: everything is "written".
+    all: bool,
+}
+
+impl WrittenPages {
+    const SHIFT: u32 = 16;
+    /// Ranges past this many pages saturate the filter.
+    const MAX_PAGES: u64 = 1024;
+
+    const fn new() -> WrittenPages {
+        WrittenPages {
+            bits: [0; 16],
+            all: false,
+        }
+    }
+
+    #[inline]
+    fn slot(page: u64) -> (usize, u64) {
+        let h = (page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+        (h >> 6, 1u64 << (h & 63))
+    }
+
+    /// The pages `r` covers, or `None` when there are too many to walk.
+    #[inline]
+    fn pages(r: victory_mem::Range) -> Option<std::ops::RangeInclusive<u64>> {
+        if r.end <= r.start {
+            return Some(1..=0);
+        }
+        let (a, b) = (r.start >> Self::SHIFT, (r.end - 1) >> Self::SHIFT);
+        (b - a < Self::MAX_PAGES).then_some(a..=b)
+    }
+
+    fn add(&mut self, r: victory_mem::Range) {
+        if self.all {
+            return;
+        }
+        match Self::pages(r) {
+            None => self.all = true,
+            Some(p) => {
+                for page in p {
+                    let (w, m) = Self::slot(page);
+                    self.bits[w] |= m;
+                }
+            }
+        }
+    }
+
+    /// `r` may touch a declared write (false positives possible).
+    fn may_hit(&self, r: victory_mem::Range) -> bool {
+        if self.all {
+            return true;
+        }
+        let Some(p) = Self::pages(r) else {
+            return true;
+        };
+        for page in p {
+            let (w, m) = Self::slot(page);
+            if self.bits[w] & m != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Clone)]
 struct RvRec {
     /// A record exists (`ring` and `at` are its place).
@@ -1204,6 +1285,11 @@ pub struct Recorder {
     /// The list has recorded something that may write memory (or orders it
     /// after other work) before now: an indirect call's clamp can't be hoisted.
     may_write: bool,
+    /// The 64 KiB pages of the declared GPU writes so far (`note_gpu_write`):
+    /// with `VICTORY_VK_HOIST_RANGES` (default on) a dispatch no longer sets
+    /// `may_write`; an indirect call stays hoisted unless its args or count
+    /// pages may be among these.
+    written: WrittenPages,
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
@@ -1289,6 +1375,7 @@ impl Recorder {
             clamps: Vec::new(),
             dev_ref: DevRef(std::ptr::from_ref(dev)),
             may_write: false,
+            written: WrittenPages::new(),
             gpu_writes: Vec::new(),
             named: Vec::new(),
             staged: Vec::new(),
@@ -1326,7 +1413,22 @@ impl Recorder {
 
     /// The frontend: the list may write title range `r` (also named).
     pub fn note_gpu_write(&mut self, r: victory_mem::Range) {
+        self.written.add(r);
         push_unless_last(&mut self.gpu_writes, r);
+    }
+
+    /// The frontend: something recorded may write memory it could not name
+    /// (a dispatch whose UAVs were not all resolved and claimed): later
+    /// indirect clamps stay inline.
+    pub fn note_unknown_writer(&mut self) {
+        self.may_write = true;
+    }
+
+    /// Whether no declared GPU write so far may touch `r` (title range): an
+    /// indirect call reading `r` can have its clamp hoisted (false negatives
+    /// only cost an inline clamp).
+    pub fn title_range_clear(&self, r: victory_mem::Range) -> bool {
+        !self.written.may_hit(r)
     }
 
     /// [`note_gpu_write`](Self::note_gpu_write), remembering which kind of
@@ -2080,7 +2182,9 @@ impl Recorder {
 
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         live!(self);
-        self.may_write = true;
+        if !hoist_ranges_on() {
+            self.may_write = true;
+        }
         if self.flush_compute() {
             self.crumb();
             // SAFETY: recording outside a pass with the state emitted above.
@@ -2234,7 +2338,9 @@ impl Recorder {
                         };
                     }
                 }
-                self.may_write = true;
+                if !hoist_ranges_on() {
+                    self.may_write = true;
+                }
             }
         }
     }
@@ -2246,6 +2352,7 @@ impl Recorder {
         stride: u32,
         max_count: u32,
         count_at: Option<vk::DeviceAddress>,
+        range_clear: bool,
     ) {
         live!(self);
         if max_count == 0 {
@@ -2271,7 +2378,8 @@ impl Recorder {
                 return;
             }
         };
-        let at = if self.may_write {
+        let inline = self.may_write || (hoist_ranges_on() && !range_clear);
+        let at = if inline {
             CLAMP_DIAG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             indirect::ClampAt::Inline
         } else {
@@ -2392,7 +2500,9 @@ impl Recorder {
                         };
                     }
                 }
-                self.may_write = true;
+                if !hoist_ranges_on() {
+                    self.may_write = true;
+                }
             }
         }
     }
@@ -3029,6 +3139,32 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    #[test]
+    fn vk_cpu_written_pages_see_every_declared_page_and_saturate_when_wide() {
+        use victory_mem::Range;
+        let mut w = WrittenPages::new();
+        assert!(!w.may_hit(Range::new(0x1_0000, 0x100)), "nothing declared");
+        // No false negatives: any byte of a declared range hits.
+        w.add(Range::new(0x40_0000 + 0xff00, 0x200)); // straddles two pages
+        for r in [
+            Range::new(0x40_0000 + 0xff00, 4),
+            Range::new(0x41_0000, 4),
+            Range::new(0x40_0000, 0x2_0000),
+        ] {
+            assert!(w.may_hit(r), "{r:?}");
+        }
+        // A far-away page stays clear (the filter is sparse here).
+        assert!(!w.may_hit(Range::new(0x7000_0000, 16)));
+        // Empty ranges neither add nor hit.
+        let mut e = WrittenPages::new();
+        e.add(Range::new(0x1000, 0));
+        assert!(!e.may_hit(Range::new(0x1000, 4)));
+        // A range over the page cap saturates: everything is "written".
+        let mut a = WrittenPages::new();
+        a.add(Range::new(0, 128 << 20));
+        assert!(a.may_hit(Range::new(0x7000_0000, 16)));
+    }
 
     use super::*;
     use crate::desc::{Heap, SamplerHeap};
@@ -3915,7 +4051,7 @@ mod tests {
             value: 1,
             wide: false,
         });
-        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None);
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None, true);
         let rec = r.finish().unwrap();
         assert_eq!(rec.clamps.len(), 1);
         let e = rec.clamps[0];
@@ -3945,14 +4081,14 @@ mod tests {
         let mut r = w.recorder(dev);
         r.set_pipeline(&count);
         r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
-        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None);
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None, true);
         r.wait_value(ValueWait {
             address: 0x7100,
             comparison: 7,
             reference: 0,
             wide: false,
         });
-        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None);
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None, true);
         let rec = r.finish().unwrap();
         assert_eq!(rec.segments.len(), 2);
         let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
@@ -3998,7 +4134,7 @@ mod tests {
             let mut r = w.recorder(dev);
             r.set_pipeline(&count);
             r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
-            r.indirect(Indirect::Dispatch, args.address, 16, 3, Some(count_at));
+            r.indirect(Indirect::Dispatch, args.address, 16, 3, Some(count_at), true);
             let rec = r.finish().unwrap();
             assert_eq!(rec.clamps[0].at, indirect::ClampAt::Hoisted);
             assert_eq!(rec.clamps[0].count_at, Some(count_at));
@@ -4040,10 +4176,11 @@ mod tests {
             16,
             4,
             Some(args.address + 128),
+            true,
         );
         r.copy_buffer((args.buffer, 1024), (args.buffer, 2048), 16);
         r.set_scissors(&[half((W / 2) as i32)]);
-        r.indirect(Indirect::Draw, args.address + 64, 16, 1, None);
+        r.indirect(Indirect::Draw, args.address + 64, 16, 1, None, true);
         let rec = r.finish().unwrap();
         let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
         assert_eq!(

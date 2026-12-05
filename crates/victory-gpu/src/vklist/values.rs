@@ -533,6 +533,10 @@ pub(crate) struct Call {
     max: u32,
     count_at: Option<vk::DeviceAddress>,
     count_buf: Option<(vk::Buffer, u64)>,
+    /// The title ranges the clamp reads (`VICTORY_VK_HOIST_RANGES`): the
+    /// records, and the count.
+    title_args: Range,
+    title_count: Option<Range>,
 }
 
 impl Call {
@@ -558,7 +562,18 @@ impl Call {
                 self.count_buf,
             );
         } else {
-            rec.indirect(self.kind, self.args, self.stride, self.max, self.count_at);
+            // Hoisted unless a declared GPU write earlier in the list may
+            // touch what the clamp reads (an inline clamp costs a barrier).
+            let clear = rec.title_range_clear(self.title_args)
+                && self.title_count.is_none_or(|c| rec.title_range_clear(c));
+            rec.indirect(
+                self.kind,
+                self.args,
+                self.stride,
+                self.max,
+                self.count_at,
+                clear,
+            );
         }
     }
 }
@@ -820,6 +835,8 @@ impl Side {
                 max,
                 count_at,
                 count_buf,
+                title_args: Range::new(args_at, len),
+                title_count: counted,
             }
         };
         count(C::Indirects, 1);

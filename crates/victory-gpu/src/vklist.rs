@@ -1067,7 +1067,13 @@ impl Side {
         record(rec);
         twins_after(b, rec, &twins);
         ambient_after(rec, &roots[1], shader);
-        claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader));
+        // `VICTORY_VK_HOIST_RANGES`: a dispatch no longer makes later indirect
+        // clamps inline by itself; only one whose writes were not all
+        // declared (a table UAV that did not resolve or was too large to
+        // claim) does.
+        if !claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader)) {
+            rec.note_unknown_writer();
+        }
         if flip::uav_targets_on() {
             note_uav_targets(&roots[1], shader);
         }
@@ -3012,6 +3018,9 @@ impl Args<'_> {
                 rec.note_named_as(*r, "root-window");
                 if t.stores && claim {
                     rec.note_gpu_write_as(*r, "root-window");
+                } else if t.stores {
+                    // Written but not declared: later clamps stay inline.
+                    rec.note_unknown_writer();
                 }
             }
             if t.stores {
@@ -3130,7 +3139,11 @@ impl Args<'_> {
                 }
                 match (known, root_uav_unknown()) {
                     (false, 2) => null(rec),
-                    (false, 1) => rec.set_root_view_range(self.bind, stage, index, at, room),
+                    (false, 1) => {
+                        // Written, not claimed: later clamps stay inline.
+                        rec.note_unknown_writer();
+                        rec.set_root_view_range(self.bind, stage, index, at, room)
+                    }
                     _ => {
                         rec.note_gpu_write_as(Range::new(address, left.min(root_uav_cap())), "root-uav");
                         rec.set_root_view_range(self.bind, stage, index, at, room);
@@ -3236,22 +3249,34 @@ fn table_uav_claim_max() -> u64 {
 /// UAVs, so what shaders wrote through the heap never went back to the
 /// title, and the next upload of that memory put the title's stale bytes
 /// over the card's.
-fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pipeline::Shader>]) {
+///
+/// Returns whether every buffer UAV the programs reach through tables was
+/// declared (`false`: some write could not be named, so a dispatch must be
+/// taken as writing anywhere).
+fn claim_table_uavs(
+    rec: &mut Recorder,
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+) -> bool {
     if !table_uav_claim_on() {
-        return;
+        return false;
     }
+    let mut complete = true;
     static CLAIMS: AtomicU64 = AtomicU64::new(0);
     for shader in shaders {
         let Some(t) = shader.translated() else {
+            complete = false;
             continue;
         };
         for u in t.used.iter().filter(|u| {
             u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
         }) {
             let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                complete = false;
                 continue;
             };
             let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                complete = false;
                 continue;
             };
             if let crate::vkdesc::Plan::Buffer {
@@ -3277,6 +3302,7 @@ fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pi
                             "vk: a table UAV buffer too large to claim as a GPU write (VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB)"
                         );
                     }
+                    complete = false;
                     continue;
                 }
                 rec.note_gpu_write_as(Range::new(address, len), "table-uav");
@@ -3293,6 +3319,7 @@ fn claim_table_uavs(rec: &mut Recorder, roots: &[Root], shaders: &[Arc<crate::pi
             }
         }
     }
+    complete
 }
 
 /// Main 12-04: the depth textures with colour twins (`vk_tex::twin`) that

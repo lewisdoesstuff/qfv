@@ -861,6 +861,14 @@ impl Heap {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
+        // The shadow always holds what the heap does (both start zeroed, and
+        // every write goes through here, `copy` or `store_heap` with it): an
+        // unchanged slot skips the write-combined heap memory.
+        if self.shadow[i].load(Ordering::Relaxed) == lo
+            && self.shadow[i + 1].load(Ordering::Relaxed) == hi
+        {
+            return;
+        }
         self.shadow[i].store(lo, Ordering::Relaxed);
         self.shadow[i + 1].store(hi, Ordering::Relaxed);
         self.store_heap(slot, lo, hi);

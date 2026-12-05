@@ -432,8 +432,11 @@ impl Tracker {
                 ConsoleBarrier::Uav { .. } => (
                     SHADERS | S::CLEAR,
                     A::SHADER_WRITE | A::TRANSFER_WRITE,
-                    SHADERS | S::CLEAR,
-                    A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_WRITE,
+                    SHADERS | S::CLEAR | S::DRAW_INDIRECT,
+                    A::SHADER_READ
+                        | A::SHADER_WRITE
+                        | A::TRANSFER_WRITE
+                        | A::INDIRECT_COMMAND_READ,
                 ),
                 ConsoleBarrier::Aliasing { .. } => (
                     S::ALL_COMMANDS,
