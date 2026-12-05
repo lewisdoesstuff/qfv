@@ -76,8 +76,14 @@ pub fn run(o: Options) -> Result<()> {
             // SAFETY: as above.
             unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", n.to_string()) };
         }
+        let started = std::time::Instant::now();
         let said = victory_gpu::pipeline::warm_vk(&|done, total, busy| {
-            println!("vk warm      {done}/{total} asked or made, pool busy {busy}");
+            let elapsed = started.elapsed().as_secs_f64();
+            let rate = done as f64 / elapsed.max(0.001);
+            let left = total.saturating_sub(done) as f64 / rate.max(1e-9);
+            println!(
+                "vk warm      {done}/{total} asked or made, pool busy {busy} ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
+            );
         })
         .context("victory warm --vk")?;
         println!("vk warm      {said}");

@@ -18,6 +18,9 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // Hold a contiguous placeholder below 4 GiB before loading images/Vulkan so
+    // the title's 185 MiB 32-bit graphics heap never fails with at=0x0.
+    victory_hle::modules::xmem::pre_reserve_low_32bit();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;

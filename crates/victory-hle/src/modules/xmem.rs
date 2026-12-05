@@ -54,6 +54,53 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// Pre-reserved contiguous placeholder below 4 GiB so host/Vulkan init (e.g.
+/// a 700+ MB pipeline cache blob or 2.2 GB ReBAR Class C mapping) cannot
+/// fragment low 4 GiB VA before the title requests its 185 MiB 32-bit heap.
+static LOW_32BIT_RESERVE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Reserves a contiguous placeholder below 4 GiB at process startup (zero
+/// commit / zero RAM), held until an `ADDRESS_32BIT` allocation needs it.
+pub fn pre_reserve_low_32bit() {
+    let mut slot = LOW_32BIT_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    for mb in [256usize, 200] {
+        let size = mb * MIB;
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: u32::MAX as *mut c_void,
+            Alignment: 0,
+        };
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: reserving an unbacked placeholder below 4 GiB; `req` outlives the call.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &raw mut param,
+                1,
+            )
+        };
+        if !at.is_null() {
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                mb,
+                "xmem: pre-reserved low 32-bit VA"
+            );
+            *slot = Some((at as usize, size));
+            return;
+        }
+    }
+    tracing::warn!("xmem: could not pre-reserve low 32-bit VA at startup");
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -238,6 +285,25 @@ fn virtual_alloc(
         };
     if at.is_null() {
         at = allocate(&mut parameter);
+    }
+    // If a 32-bit request failed because host/Vulkan init fragmented the low
+    // 4 GiB VA, release our startup reservation and immediately claim it.
+    if at.is_null() && constrained && (flags & ADDRESS_32BIT != 0) {
+        let mut slot = LOW_32BIT_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((res_base, res_size)) = slot.take() {
+            // SAFETY: `res_base` came from `VirtualAlloc2` in `pre_reserve_low_32bit`.
+            unsafe {
+                VirtualFree(res_base as *mut c_void, 0, MEM_RELEASE);
+            }
+            at = allocate(&mut parameter);
+            tracing::info!(
+                res_base = format_args!("{res_base:#x}"),
+                res_mb = res_size >> 20,
+                at = format_args!("{at:p}"),
+                size,
+                "xmem: handed off pre-reserved low 32-bit VA"
+            );
+        }
     }
     // No room under C4's cap: as asked, and the range stays out of the
     // table (counted by it, as any above its span).
