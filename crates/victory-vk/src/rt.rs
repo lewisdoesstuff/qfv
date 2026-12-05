@@ -35,6 +35,8 @@ use ash::vk;
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 
+pub mod remap;
+
 #[cfg(test)]
 mod rayq_spv;
 
