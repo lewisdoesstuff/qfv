@@ -2111,16 +2111,24 @@ impl Rev {
         (effects, named)
     }
 
-    /// Drops every entry of `key`.
-    fn drop_key(&mut self, key: &TexKey) -> usize {
+    /// Drops every entry of `key`, returning `(slot, unordered)` for each.
+    fn drop_key_slots(&mut self, key: &TexKey) -> Vec<(u32, bool)> {
         let Some(ent) = self.by_key.remove(key) else {
-            return 0;
+            return Vec::new();
         };
+        let mut out = Vec::with_capacity(ent.slots.len());
         ent.slots.for_each(|s| {
-            self.by_slot.remove(&s);
+            if let Some(n) = self.by_slot.remove(&s) {
+                out.push((s, n.unordered));
+            }
             slot_tex(s, 0);
         });
-        ent.slots.len()
+        out
+    }
+
+    /// Drops every entry of `key`.
+    fn drop_key(&mut self, key: &TexKey) -> usize {
+        self.drop_key_slots(key).len()
     }
 }
 
@@ -2701,6 +2709,12 @@ fn texture_view_fast(
                 rev.remove(slot);
             }
         }
+        // Publish the image kind while holding `rev_slot(slot)` so a concurrent
+        // non-image `write_view` on this slot cannot observe `was_image == false`
+        // and leave a live descriptor in binding 2 (`heap.image`).
+        if let Some(meta) = table(false).slots.get(slot as usize) {
+            meta.kind.store(code(image_kind(unordered)), std::sync::atomic::Ordering::Release);
+        }
         // Slots of this texture that waited for it are filled now.
         let adopt = matches!(filled, Fill::Image(_))
             && source.as_ref().is_some_and(|s| rev.has_pending(&s.key));
@@ -2822,14 +2836,32 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
 /// [`crate::vk_tex::Textures::release`]): its slots leave the reverse map at
 /// once, so a texture made later under the same key (the resource object's
 /// address is reused) never adopts them, and a swap's `repoint` of the key
-/// finds nothing. The slots themselves are nulled by the texture's retire.
+/// finds nothing. Every dropped slot is ALSO nulled in `b.heap` and removed
+/// from `b.views`'s index while holding all reverse-map shards so a concurrent
+/// `copy_views` cannot copy a dying image's descriptor into another slot
+/// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`).
 pub(crate) fn forget_key(key: TexKey) {
+    let b = active();
     let mut dropped = 0usize;
-    for s in rev_shards() {
-        dropped += s
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drop_key(&key);
+    let mut unpin = Vec::new();
+    let mut all_shards = rev_masked(u64::MAX);
+    for rev in all_shards.iter_mut().flatten() {
+        let slots = rev.drop_key_slots(&key);
+        dropped += slots.len();
+        if let Some(b) = b {
+            for (slot, unordered) in slots {
+                if let Ok(Some(old)) = b.heap.write_null(slot, image_kind(unordered)) {
+                    unpin.push(old);
+                }
+                b.views.slot_cleared(slot);
+            }
+        }
+    }
+    drop(all_shards);
+    if let Some(b) = b {
+        for r in unpin {
+            b.engine.unpin(r);
+        }
     }
     count_tex(T_PRUNED, dropped as u64);
 }
@@ -2850,14 +2882,31 @@ fn prune_shard(shard: usize) {
         .into_iter()
         .filter(|(k, id)| table.lookup(k).is_none_or(|t| t.id() != *id))
         .collect();
+    let b = active();
+    let mut unpin = Vec::new();
     let mut rev = s.lock().unwrap_or_else(|e| e.into_inner());
     let mut dropped = 0;
     for (k, id) in dead {
         if rev.by_key.get(&k).is_some_and(|e| e.id == id) {
-            dropped += rev.drop_key(&k);
+            let slots = rev.drop_key_slots(&k);
+            dropped += slots.len();
+            if let Some(b) = b {
+                for (slot, unordered) in slots {
+                    if let Ok(Some(old)) = b.heap.write_null(slot, image_kind(unordered)) {
+                        unpin.push(old);
+                    }
+                    b.views.slot_cleared(slot);
+                }
+            }
         }
     }
     rev.prune_at = (rev.by_slot.len() * 2).max(512);
+    drop(rev);
+    if let Some(b) = b {
+        for r in unpin {
+            b.engine.unpin(r);
+        }
+    }
     count_tex(T_PRUNED, dropped as u64);
 }
 
@@ -3016,7 +3065,7 @@ fn write_view(
         return 3;
     };
     let kind_cell = &meta.kind;
-    let before_raw = kind_cell.load(Relaxed);
+    let before_raw = kind_cell.load(std::sync::atomic::Ordering::Acquire);
     let before = kind_from(before_raw);
     let had_texel = before_raw & HAS_TEXEL != 0;
     let had_title = before_raw & HAS_TITLE != 0;
@@ -3052,7 +3101,7 @@ fn write_view(
             // Wave 8: mark slot cleared so subsequent non-view writes don't
             // re-run `leave_image` (sharded `rev` + `ViewCache::index` locks)
             // and `put_null` over and over.
-            kind_cell.store(0, Relaxed);
+            kind_cell.store(0, std::sync::atomic::Ordering::Release);
         }
         return 3;
     };
@@ -3095,7 +3144,10 @@ fn write_view(
                         once(&SAID, || {
                             tracing::info!("vk: BDA records: the first constant buffer view's descriptor skipped")
                         });
-                        kind_cell.store(code(NullKind::Uniform) | HAS_REC, Relaxed);
+                        kind_cell.store(
+                            code(NullKind::Uniform) | HAS_REC,
+                            std::sync::atomic::Ordering::Release,
+                        );
                         bda.store_record(index, &rec);
                         if had_stride {
                             b.strides.clear(index);
@@ -3153,7 +3205,10 @@ fn write_view(
                         once(&SAID, || {
                             tracing::info!("vk: BDA records: the first buffer view's descriptor skipped")
                         });
-                        kind_cell.store(code(kind) | HAS_REC | HAS_STRIDE, Relaxed);
+                        kind_cell.store(
+                            code(kind) | HAS_REC | HAS_STRIDE,
+                            std::sync::atomic::Ordering::Release,
+                        );
                         bda.store_record(index, &rec);
                         b.strides.set(index, stride, address);
                         if texel_array && had_texel {
@@ -3284,7 +3339,7 @@ fn write_view(
         | (if now_has_title { HAS_TITLE } else { 0 })
         | (if has_rec { HAS_REC } else { 0 })
         | (if has_stride { HAS_STRIDE } else { 0 });
-    kind_cell.store(code(now) | flags, Relaxed);
+    kind_cell.store(code(now) | flags, std::sync::atomic::Ordering::Release);
     bucket
 }
 
@@ -3377,24 +3432,59 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         m
     };
     let mut texture_map = (shard_mask != 0).then(|| rev_masked(shard_mask));
-    let Ok(old) = b.heap.copy_slots(to, from, count_) else {
-        return false;
-    };
-    // Stage 4A Phase 2: the records the card decodes follow (their flags
-    // follow below, with the kinds).
-    if let Some(bda) = &b.bda {
-        bda.copy_records(to, from, count_);
-    }
+    // Update the reverse map and ViewCache index BEFORE copying descriptor
+    // bytes in `b.heap`, so a concurrent `forget_image` cannot miss `to`
+    // while `to` already holds the copied image descriptor.
     let mut named = Vec::new();
+    let mut noted_image = vec![false; n];
     if let Some(shards) = texture_map.as_mut() {
         let (ops, first_named) = copy_sharded(shards, to, from, count_);
         named = first_named;
         for op in ops {
             match op {
-                IndexOp::Note(image, slot, kind) => b.views.note_slot(image, slot, kind),
+                IndexOp::Note(image, slot, kind) => {
+                    b.views.note_slot(image, slot, kind);
+                    if slot >= to && (slot - to) < count_ {
+                        noted_image[(slot - to) as usize] = true;
+                    }
+                }
                 IndexOp::Clear(slot) => b.views.slot_cleared(slot),
             }
         }
+    }
+    let Ok(old) = b.heap.copy_slots(to, from, count_) else {
+        return false;
+    };
+    // Ensure no untracked image descriptor is ever propagated in binding 2
+    // (`heap.image`): any destination slot that did not copy a live image
+    // tracked in `rev` must hold the image null in binding 2.
+    for (i, &is_img) in noted_image.iter().enumerate() {
+        if !is_img {
+            b.heap.clear_image_slot(to + i as u32);
+        }
+    }
+    // Stage 4A Phase 2: the records the card decodes follow (their flags
+    // follow below, with the kinds).
+    if let Some(bda) = &b.bda {
+        bda.copy_records(to, from, count_);
+    }
+    // Update the slots' kinds and last seen records while still holding the
+    // reverse-map shards so a concurrent `write_view` cannot see a stale
+    // `was_image == false` after `b.heap.copy_slots` wrote an image into `to`.
+    let saved: Vec<(u8, u64)> = t.slots[first..first + n]
+        .iter()
+        .map(|s| {
+            (
+                s.kind.load(std::sync::atomic::Ordering::Acquire),
+                s.seen.load(Relaxed),
+            )
+        })
+        .collect();
+    for (i, &(k, s)) in saved.iter().enumerate() {
+        t.slots[second + i]
+            .kind
+            .store(k, std::sync::atomic::Ordering::Release);
+        t.slots[second + i].seen.store(s, Relaxed);
     }
     drop(texture_map);
     // The copies name their ranges again; what they replaced is let go of.
@@ -3411,15 +3501,6 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // lock is let go).
     for (key, id) in named {
         crate::vk_tex::on_named(key, id);
-    }
-    // The slots' kinds and last seen records follow (the bytes are the same).
-    let saved: Vec<(u8, u64)> = t.slots[first..first + n]
-        .iter()
-        .map(|s| (s.kind.load(Relaxed), s.seen.load(Relaxed)))
-        .collect();
-    for (i, &(k, s)) in saved.iter().enumerate() {
-        t.slots[second + i].kind.store(k, Relaxed);
-        t.slots[second + i].seen.store(s, Relaxed);
     }
     count(COPIED_SLOTS, u64::from(count_));
     true

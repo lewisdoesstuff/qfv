@@ -299,6 +299,19 @@ impl HeapAddrs {
     }
 }
 
+/// 64-way page-aligned lock shard for binding 2 (`image_shadow` + WC `buf.mapped`)
+/// so concurrent writers to the same slot can never leave `image_shadow == null`
+/// while `buf.mapped` still holds a retired image descriptor.
+const IMAGE_LOCK_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct PaddedLock(Mutex<()>);
+
+#[inline]
+fn image_lock_shard(slot: u32) -> usize {
+    ((slot as usize) >> 7) & (IMAGE_LOCK_SHARDS - 1)
+}
+
 /// The resource heap.
 pub struct Heap {
     pub buffer: vk::Buffer,
@@ -337,6 +350,9 @@ pub struct Heap {
     image: Option<(usize, u64)>,
     /// CPU shadow of binding 2: two words per slot (empty without it).
     image_shadow: Box<[AtomicU64]>,
+    /// Page-aligned shard locks serializing `image_shadow` + WC `buf.mapped`
+    /// writes on binding 2.
+    image_locks: Box<[PaddedLock]>,
     /// Self-verified direct 16-byte descriptor packers for storage/uniform
     /// buffers (skipping `vkGetDescriptorEXT` per slot write).
     fast_storage: Option<FastBufDesc>,
@@ -718,6 +734,9 @@ impl Heap {
             texel_shadow: zeroed_atomics(if with_texel { slots as usize * 2 } else { 0 }),
             image: image_base.map(|t| (t as usize, image_stride)),
             image_shadow: zeroed_atomics(if with_image { slots as usize * 2 } else { 0 }),
+            image_locks: (0..IMAGE_LOCK_SHARDS)
+                .map(|_| PaddedLock(Mutex::new(())))
+                .collect(),
             fast_storage,
             fast_uniform,
         };
@@ -917,7 +936,8 @@ impl Heap {
     }
 
     /// Stores 16 bytes into `slot` of the image array (shadow and heap); a
-    /// heap without one ignores it.
+    /// heap without one ignores it. Serialized per shard so `image_shadow` and
+    /// the write-combined GPU buffer `buf.mapped` can never diverge.
     #[inline]
     fn store_image(&self, slot: u32, bytes: &[u8; 16]) {
         let Some((base, stride)) = self.image else {
@@ -926,14 +946,23 @@ impl Heap {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
+        if self.image_shadow[i].load(Ordering::Acquire) == lo
+            && self.image_shadow[i + 1].load(Ordering::Acquire) == hi
+        {
+            return;
+        }
+        let _g = self.image_locks[image_lock_shard(slot)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.image_shadow[i].load(Ordering::Relaxed) == lo
             && self.image_shadow[i + 1].load(Ordering::Relaxed) == hi
         {
             return;
         }
-        self.image_shadow[i].store(lo, Ordering::Relaxed);
-        self.image_shadow[i + 1].store(hi, Ordering::Relaxed);
         self.store_texel_heap(base, stride, slot, lo, hi);
+        self.image_shadow[i].store(lo, Ordering::Release);
+        self.image_shadow[i + 1].store(hi, Ordering::Release);
     }
 
     /// The image null into `slot` of the image array (a slot that now holds
@@ -943,6 +972,46 @@ impl Heap {
         if self.image.is_some() {
             self.store_image(slot, &self.nulls[NullKind::SampledImage.index()]);
         }
+    }
+
+    /// Ensures `slot` of the image array (binding 2) holds the image null.
+    #[inline]
+    pub fn clear_image_slot(&self, slot: u32) {
+        if slot < self.slots {
+            self.clear_image(slot);
+        }
+    }
+
+    /// Diagnostic (`VICTORY_VK_AUDIT_RETIRE=1`): scans `image_shadow` for any
+    /// slot still matching any descriptor in `targets`, returning matching slots.
+    pub fn find_image_descriptors(&self, targets: &[crate::desc::DescBytes]) -> Vec<u32> {
+        if self.image.is_none() || targets.is_empty() {
+            return Vec::new();
+        }
+        let needles: Vec<(u64, u64)> = targets
+            .iter()
+            .filter_map(|d| {
+                let s = d.as_slice();
+                if s.len() > 16 {
+                    return None;
+                }
+                let mut tmp = [0u8; 16];
+                tmp[..s.len()].copy_from_slice(s);
+                let lo = u64::from_le_bytes(tmp[..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(tmp[8..].try_into().unwrap());
+                Some((lo, hi))
+            })
+            .collect();
+        let mut hits = Vec::new();
+        for slot in 0..self.slots {
+            let i = slot as usize * 2;
+            let lo = self.image_shadow[i].load(Ordering::Relaxed);
+            let hi = self.image_shadow[i + 1].load(Ordering::Relaxed);
+            if needles.iter().any(|&(nlo, nhi)| nlo == lo && nhi == hi) {
+                hits.push(slot);
+            }
+        }
+        hits
     }
 
     /// Whether this heap has the image array ([`IMAGE_BINDING`]).
@@ -1362,13 +1431,16 @@ impl Heap {
                 self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
                 self.store_texel_heap(base, stride, d, lo, hi);
             }
-            // r1w: and the image array's.
-            if let Some((base, stride)) = self.image {
-                let lo = self.image_shadow[a].load(Ordering::Relaxed);
-                let hi = self.image_shadow[a + 1].load(Ordering::Relaxed);
-                self.image_shadow[b].store(lo, Ordering::Relaxed);
-                self.image_shadow[b + 1].store(hi, Ordering::Relaxed);
-                self.store_texel_heap(base, stride, d, lo, hi);
+            // r1w: and the image array's (serialized via `store_image` so
+            // `image_shadow` and `buf.mapped` never diverge, and unchanged
+            // image-null slots skip the WC write).
+            if self.image.is_some() {
+                let lo = self.image_shadow[a].load(Ordering::Acquire);
+                let hi = self.image_shadow[a + 1].load(Ordering::Acquire);
+                let mut tmp = [0u8; 16];
+                tmp[..8].copy_from_slice(&lo.to_le_bytes());
+                tmp[8..].copy_from_slice(&hi.to_le_bytes());
+                self.store_image(d, &tmp);
             }
             let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
             let old_start = self.titles[b].swap(start, Ordering::Relaxed);

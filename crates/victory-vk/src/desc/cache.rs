@@ -384,6 +384,19 @@ impl ViewCache {
         Ok(s)
     }
 
+    /// Diagnostic (`VICTORY_VK_AUDIT_RETIRE=1`): descriptor bytes of all cached
+    /// views currently belonging to `image`.
+    pub fn image_descriptors(&self, image: vk::Image) -> Vec<DescBytes> {
+        let shard = self.shard_for_image(image);
+        let s = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(keys) = s.by_image.get(&image) else {
+            return Vec::new();
+        };
+        keys.iter()
+            .filter_map(|k| s.views.get(k).map(|e| e.bytes))
+            .collect()
+    }
+
     /// `image` is going: returns the heap slots that name it with the null
     /// each needs (the caller writes them *before* anything is destroyed),
     /// and hands its views to the retire queue after `last`.

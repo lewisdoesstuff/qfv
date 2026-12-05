@@ -741,6 +741,11 @@ fn keep_images() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_KEEP_IMAGES").is_ok_and(|v| v == "1"))
 }
 
+fn audit_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_AUDIT_RETIRE").is_ok_and(|v| v == "1"))
+}
+
 pub fn retire_image(
     t: Texture,
     dev: &Device,
@@ -750,11 +755,30 @@ pub fn retire_image(
     retire: &crate::submit::Retire,
     last: victory_mem::GpuEpoch,
 ) {
+    let audit = audit_retire();
+    let audit_descs = if audit {
+        views.image_descriptors(t.image)
+    } else {
+        Vec::new()
+    };
     // The heap slots first: a descriptor must never name an image on its way
     // out. Each gets a null of its own kind (the program would misread another).
     for (slot, kind) in views.forget_image(t.image, retire, last) {
         // A slot the heap no longer has holds nothing of ours: nothing to null.
         let _ = heap.write_null(slot, kind);
+    }
+    if audit && !audit_descs.is_empty() {
+        let stale = heap.find_image_descriptors(&audit_descs);
+        if !stale.is_empty() {
+            eprintln!(
+                "victory-vk: AUDIT_RETIRE stale image descriptors survived forget_image! image={:#x} tex={} slots={stale:?}",
+                vk::Handle::as_raw(t.image),
+                t.id.0,
+            );
+            for &slot in &stale {
+                let _ = heap.write_null(slot, crate::desc::NullKind::SampledImage);
+            }
+        }
     }
     // After the view closures `forget_image` queued (same epoch, pushed
     // first): the image, then its place.
