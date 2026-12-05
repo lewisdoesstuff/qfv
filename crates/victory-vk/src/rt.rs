@@ -2,19 +2,41 @@
 //!
 //! M0 V0.4: TLAS of 2,048 instances 0.118 ms; 5×6,271 0.23 ms; 64×5.4k
 //! BLAS build 0.61 / refit 0.26 ms; ray query correct; three spliced title
-//! programs create VVL-clean. victory-vk-probe's `rt.rs` is the starting
+//! programs create VVL-clean. victory-vk-probe's `rt.rs` was the starting
 //! point.
 //!
 //! The title's console BVH records are decoded by victory-gpu into
 //! [`Geometry`] and [`Instance`] lists; this builds and refits.
 //!
-//! Package: WP-16, **deferred past M2** (vk_gpu; t3-OK). Scratch comes from
-//! the staging/scratch allocator the caller passes; nothing leaks.
+//! Package: WP-16 (vk_gpu; t3-OK).
+//!
+//! # Ownership
+//! - An [`Accel`] owns its storage buffer and handle; [`destroy`] frees both.
+//!   Like every Vulkan object here it must die through the retire queue
+//!   (`submit::Retire::after`) once the card is past its last use; `destroy`
+//!   itself frees at once.
+//! - Builds are recorded into the caller's command buffer and run later. The
+//!   scratch memory and the TLAS instance records they read live in a
+//!   [`BuildScratch`] the caller passes in and keeps alive until the command
+//!   buffer has completed, then [`BuildScratch::reset`]s (keeps its memory for
+//!   the next frame) or [`BuildScratch::destroy`]s. Nothing else is left
+//!   behind: a build that fails after allocating frees what it made.
+//!
+//! # Barriers (caller's)
+//! Builds write acceleration structures and read the vertex / index buffers
+//! and (for a TLAS) the BLAS. Put [`barrier`] between a BLAS build or refit
+//! and the TLAS build that uses it, and between a TLAS build and the first
+//! ray query. Vertex / index data written on the card earlier needs the
+//! caller's own barrier to `ACCELERATION_STRUCTURE_BUILD_KHR` / `SHADER_READ`.
+//! A refit in place must not overlap ray queries still reading the BLAS.
 
 use ash::vk;
 
-use crate::device::Device;
-use crate::error::Result;
+use crate::device::{Buf, Device};
+use crate::error::{Error, Result};
+
+#[cfg(test)]
+mod rayq_spv;
 
 /// One triangle geometry of a BLAS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,47 +54,910 @@ pub struct Geometry {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Instance {
     pub transform: [[f32; 4]; 3],
+    /// 24 bits (`InstanceID` in the console record).
     pub custom_index: u32,
     pub mask: u8,
+    /// Only the low 8 bits exist in the record
+    /// (`TRIANGLE_FACING_CULL_DISABLE` .. `FORCE_NO_OPAQUE`).
     pub flags: vk::GeometryInstanceFlagsKHR,
     pub blas: vk::DeviceAddress,
 }
 
-/// A built acceleration structure and its buffer.
+/// A built acceleration structure and its storage buffer.
 pub struct Accel {
     pub handle: vk::AccelerationStructureKHR,
-    /// The buffer's memory (freed with it, through the retire queue).
-    pub memory: vk::DeviceMemory,
     pub address: vk::DeviceAddress,
-    pub buffer: vk::Buffer,
+    pub ty: vk::AccelerationStructureTypeKHR,
+    /// Bytes of storage.
     pub size: u64,
+    store: Buf,
 }
 
-/// Builds (or, with `refit`, updates) a BLAS on `cb`.
+impl std::fmt::Debug for Accel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accel")
+            .field("ty", &self.ty)
+            .field("address", &format_args!("{:#x}", self.address))
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/// Build flags of every BLAS: the title refits some of them, and
+/// `PREFER_FAST_TRACE` is what V0.4 measured (0.61 ms build / 0.26 ms refit
+/// for 64 × 5.4k triangles).
+const BLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
+    vk::BuildAccelerationStructureFlagsKHR::from_raw(
+        vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE.as_raw()
+            | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE.as_raw(),
+    );
+const TLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
+    vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
+
+/// Whether the device can build and query acceleration structures (the
+/// extensions are on and the card has the features); `false` on a card
+/// without them, where nothing here is called.
+pub fn supported(dev: &Device) -> bool {
+    dev.accel.is_some()
+        && dev.feats.accel.acceleration_structure != 0
+        && dev.feats.ray_query.ray_query != 0
+}
+
+fn accel_fns(dev: &Device) -> Result<&ash::khr::acceleration_structure::Device> {
+    match &dev.accel {
+        Some(a) if dev.feats.accel.acceleration_structure != 0 => Ok(a),
+        _ => Err(Error::Unsupported("VK_KHR_acceleration_structure")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch
+
+/// Start of an `align`ed `size`-byte block at or after offset `off` of a
+/// chunk at `base` of `cap` bytes, and the offset after it.
+fn bump(base: u64, cap: u64, off: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let start = (base + off).checked_next_multiple_of(align)? - base;
+    let end = start.checked_add(size)?;
+    (end <= cap).then_some((start, end))
+}
+
+/// A bump allocator over a list of buffers: each build takes its own block,
+/// so builds recorded into one command buffer never share scratch.
+struct Pool {
+    usage: vk::BufferUsageFlags,
+    want: vk::MemoryPropertyFlags,
+    min_chunk: u64,
+    chunks: Vec<Buf>,
+    /// The chunk being filled and the offset in it.
+    at: usize,
+    off: u64,
+}
+
+impl Pool {
+    fn new(usage: vk::BufferUsageFlags, want: vk::MemoryPropertyFlags, min_chunk: u64) -> Pool {
+        Pool {
+            usage,
+            want,
+            min_chunk,
+            chunks: Vec::new(),
+            at: 0,
+            off: 0,
+        }
+    }
+
+    /// `size` bytes at an address multiple of `align`, and their host
+    /// mapping (null when the memory is not host visible).
+    fn alloc(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        align: u64,
+    ) -> Result<(vk::DeviceAddress, *mut u8)> {
+        let size = size.max(1);
+        loop {
+            let Some(c) = self.chunks.get(self.at) else {
+                let cap = (size + align).max(self.min_chunk);
+                let b = dev
+                    .buffer(cap, self.usage, self.want)
+                    .map_err(Error::Other)?;
+                self.chunks.push(b);
+                self.off = 0;
+                continue;
+            };
+            if let Some((start, end)) = bump(c.address, c.size, self.off, size, align) {
+                self.off = end;
+                let mapped = if c.mapped.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    // SAFETY: inside the chunk's mapping (`start + size <= cap`).
+                    unsafe { c.mapped.add(start as usize) }
+                };
+                return Ok((c.address + start, mapped));
+            }
+            self.at += 1;
+            self.off = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.at = 0;
+        self.off = 0;
+    }
+
+    fn bytes(&self) -> u64 {
+        self.chunks.iter().map(|c| c.size).sum()
+    }
+
+    fn destroy(&mut self, dev: &Device) {
+        for c in self.chunks.drain(..) {
+            dev.free(&c);
+        }
+        self.reset();
+    }
+}
+
+/// Memory the builds of one command buffer need while it runs: scratch for
+/// the builder and the TLAS instance records it reads. One per recording
+/// (or per frame in flight); the caller resets it after the command buffer's
+/// completion.
+pub struct BuildScratch {
+    /// The card's `minAccelerationStructureScratchOffsetAlignment` (at least 256).
+    align: u64,
+    scratch: Pool,
+    instances: Pool,
+}
+
+impl BuildScratch {
+    /// Allocates nothing yet; chunks come with the first builds and stay.
+    pub fn new(dev: &Device) -> BuildScratch {
+        let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+        // SAFETY: plain property query on our physical device.
+        unsafe {
+            dev.instance
+                .get_physical_device_properties2(dev.pdev, &mut p2)
+        };
+        BuildScratch {
+            align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
+            scratch: Pool::new(
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                16 << 20,
+            ),
+            instances: Pool::new(
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                1 << 20,
+            ),
+        }
+    }
+
+    /// Every block is free again. Only after the command buffers that used
+    /// them have completed.
+    pub fn reset(&mut self) {
+        self.scratch.reset();
+        self.instances.reset();
+    }
+
+    /// Bytes held (scratch, instance records).
+    pub fn bytes(&self) -> (u64, u64) {
+        (self.scratch.bytes(), self.instances.bytes())
+    }
+
+    /// Frees every chunk. Only after the card is done with them.
+    pub fn destroy(mut self, dev: &Device) {
+        self.scratch.destroy(dev);
+        self.instances.destroy(dev);
+    }
+
+    fn scratch(&mut self, dev: &Device, size: u64) -> Result<vk::DeviceAddress> {
+        Ok(self.scratch.alloc(dev, size, self.align)?.0)
+    }
+}
+
+impl Drop for BuildScratch {
+    fn drop(&mut self) {
+        if !self.scratch.chunks.is_empty() || !self.instances.chunks.is_empty() {
+            eprintln!(
+                "victory-vk: rt::BuildScratch dropped holding {:?} bytes (call destroy)",
+                self.bytes()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage and recording
+
+fn create(
+    dev: &Device,
+    f: &ash::khr::acceleration_structure::Device,
+    ty: vk::AccelerationStructureTypeKHR,
+    size: u64,
+) -> Result<Accel> {
+    let store = dev
+        .buffer(
+            size,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .map_err(Error::Other)?;
+    let ci = vk::AccelerationStructureCreateInfoKHR::default()
+        .buffer(store.buffer)
+        .size(size)
+        .ty(ty);
+    // SAFETY: valid create info on our buffer.
+    let handle = match unsafe { f.create_acceleration_structure(&ci, None) } {
+        Ok(h) => h,
+        Err(r) => {
+            dev.free(&store);
+            return Err(Error::vk("vkCreateAccelerationStructureKHR", r));
+        }
+    };
+    // SAFETY: ours.
+    let address = unsafe {
+        f.get_acceleration_structure_device_address(
+            &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                .acceleration_structure(handle),
+        )
+    };
+    Ok(Accel {
+        handle,
+        address,
+        ty,
+        size,
+        store,
+    })
+}
+
+/// Frees the structure and its storage. The card must be past its last use
+/// (queue it on `submit::Retire`).
+pub fn destroy(dev: &Device, a: Accel) {
+    if let Some(f) = &dev.accel {
+        // SAFETY: ours, no longer in use (the caller's contract).
+        unsafe { f.destroy_acceleration_structure(a.handle, None) };
+    }
+    dev.free(&a.store);
+}
+
+/// Makes builds and refits before it visible to later builds and to ray
+/// queries after it (any stage).
+pub fn barrier(dev: &Device, cb: vk::CommandBuffer) {
+    let mb = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::ALL_COMMANDS,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+        )];
+    // SAFETY: recording command buffer.
+    unsafe {
+        dev.device
+            .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb))
+    };
+}
+
+/// One recorded build: everything `vkCmdBuildAccelerationStructuresKHR` takes.
+struct Job<'a> {
+    ty: vk::AccelerationStructureTypeKHR,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+    mode: vk::BuildAccelerationStructureModeKHR,
+    geoms: &'a [vk::AccelerationStructureGeometryKHR<'a>],
+    counts: &'a [u32],
+    src: vk::AccelerationStructureKHR,
+}
+
+impl Job<'_> {
+    fn info(&self) -> vk::AccelerationStructureBuildGeometryInfoKHR<'_> {
+        vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(self.ty)
+            .flags(self.flags)
+            .mode(self.mode)
+            .geometries(self.geoms)
+    }
+
+    fn sizes(
+        &self,
+        f: &ash::khr::acceleration_structure::Device,
+    ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        // SAFETY: valid query on valid build info.
+        unsafe {
+            f.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &self.info(),
+                self.counts,
+                &mut sizes,
+            )
+        };
+        sizes
+    }
+
+    /// Records the build into `dst` with scratch at `scratch`.
+    fn record(
+        &self,
+        f: &ash::khr::acceleration_structure::Device,
+        cb: vk::CommandBuffer,
+        dst: vk::AccelerationStructureKHR,
+        scratch: vk::DeviceAddress,
+    ) {
+        let info = self
+            .info()
+            .src_acceleration_structure(self.src)
+            .dst_acceleration_structure(dst)
+            .scratch_data(vk::DeviceOrHostAddressKHR {
+                device_address: scratch,
+            });
+        let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> = self
+            .counts
+            .iter()
+            .map(|&n| vk::AccelerationStructureBuildRangeInfoKHR {
+                primitive_count: n,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            })
+            .collect();
+        // SAFETY: recording; inputs, scratch and destination are ours or the
+        // caller's (the module's contract).
+        unsafe { f.cmd_build_acceleration_structures(cb, &[info], &[&ranges[..]]) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BLAS
+
+fn triangle_geometries(
+    geometry: &[Geometry],
+) -> (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>) {
+    let geoms = geometry
+        .iter()
+        .map(|g| {
+            let (index_type, index_data) = match g.indices {
+                Some((addr, ty)) => (ty, addr),
+                None => (vk::IndexType::NONE_KHR, 0),
+            };
+            vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                .flags(if g.opaque {
+                    vk::GeometryFlagsKHR::OPAQUE
+                } else {
+                    vk::GeometryFlagsKHR::empty()
+                })
+                .geometry(vk::AccelerationStructureGeometryDataKHR {
+                    triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                        .vertex_format(g.vertex_format)
+                        .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                            device_address: g.vertices,
+                        })
+                        .vertex_stride(g.vertex_stride)
+                        .max_vertex(g.max_vertex)
+                        .index_type(index_type)
+                        .index_data(vk::DeviceOrHostAddressConstKHR {
+                            device_address: index_data,
+                        }),
+                })
+        })
+        .collect();
+    (geoms, geometry.iter().map(|g| g.triangles).collect())
+}
+
+/// Records a fresh BLAS build of `geometry` on `cb` and returns the structure
+/// (usable by later work on the same queue after a [`barrier`]). Built with
+/// `ALLOW_UPDATE`, so [`refit_blas`] works on it.
 pub fn build_blas(
     dev: &Device,
     cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
     geometry: &[Geometry],
-    refit: Option<&Accel>,
 ) -> Result<Accel> {
-    todo!("WP-16")
+    let f = accel_fns(dev)?;
+    let (geoms, counts) = triangle_geometries(geometry);
+    let job = Job {
+        ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+        flags: BLAS_FLAGS,
+        mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+        geoms: &geoms,
+        counts: &counts,
+        src: vk::AccelerationStructureKHR::null(),
+    };
+    let sizes = job.sizes(f);
+    let at = scratch.scratch(dev, sizes.build_scratch_size)?;
+    let accel = create(
+        dev,
+        f,
+        vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+        sizes.acceleration_structure_size,
+    )?;
+    job.record(f, cb, accel.handle, at);
+    Ok(accel)
 }
 
-/// Builds a TLAS over `instances` on `cb`.
-pub fn build_tlas(dev: &Device, cb: vk::CommandBuffer, instances: &[Instance]) -> Result<Accel> {
-    todo!("WP-16")
+/// Records an in-place update of `blas` to the vertices `geometry` now
+/// describes. `geometry` must have the shape (geometry count, triangle
+/// counts, formats, index use) the BLAS was built with; only the vertex
+/// positions may have moved. TLASs that use the BLAS need a rebuild after it.
+pub fn refit_blas(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    blas: &Accel,
+    geometry: &[Geometry],
+) -> Result<()> {
+    let f = accel_fns(dev)?;
+    if blas.ty != vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL {
+        return Err(Error::Other("refit_blas: not a bottom level".into()));
+    }
+    let (geoms, counts) = triangle_geometries(geometry);
+    let job = Job {
+        ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+        flags: BLAS_FLAGS,
+        mode: vk::BuildAccelerationStructureModeKHR::UPDATE,
+        geoms: &geoms,
+        counts: &counts,
+        src: blas.handle,
+    };
+    let sizes = job.sizes(f);
+    let at = scratch.scratch(dev, sizes.update_scratch_size)?;
+    job.record(f, cb, blas.handle, at);
+    Ok(())
 }
 
-pub fn destroy(dev: &Device, a: Accel) {
-    todo!("WP-16")
+// ---------------------------------------------------------------------------
+// TLAS
+
+/// The Vulkan record of an [`Instance`] (shader binding table offset 0: the
+/// title only queries rays).
+fn instance_record(i: &Instance) -> Result<vk::AccelerationStructureInstanceKHR> {
+    if i.custom_index >= 1 << 24 {
+        return Err(Error::Other(format!(
+            "instance custom index {:#x} does not fit 24 bits",
+            i.custom_index
+        )));
+    }
+    if i.flags.as_raw() > 0xff {
+        return Err(Error::Other(format!(
+            "instance flags {:#x} do not fit 8 bits",
+            i.flags.as_raw()
+        )));
+    }
+    let t = &i.transform;
+    let mut matrix = [0.0f32; 12];
+    for (row, out) in t.iter().zip(matrix.chunks_exact_mut(4)) {
+        out.copy_from_slice(row);
+    }
+    Ok(vk::AccelerationStructureInstanceKHR {
+        transform: vk::TransformMatrixKHR { matrix },
+        instance_custom_index_and_mask: vk::Packed24_8::new(i.custom_index, i.mask),
+        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+            0,
+            i.flags.as_raw() as u8,
+        ),
+        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+            device_handle: i.blas,
+        },
+    })
+}
+
+/// Writes the instance records into `scratch` and records the TLAS build of
+/// `n` of them into `dst` (storage already checked).
+fn record_tlas(
+    dev: &Device,
+    f: &ash::khr::acceleration_structure::Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    instances: &[Instance],
+    dst: vk::AccelerationStructureKHR,
+    storage: Option<u64>,
+) -> Result<()> {
+    let n = instances.len();
+    let counts = [n as u32];
+    // The geometry's data address is read by the sizes query's sibling build only;
+    // sizes depend on the count.
+    let geom_at = |addr: vk::DeviceAddress| {
+        [vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR {
+                instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                    .array_of_pointers(false)
+                    .data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: addr,
+                    }),
+            })]
+    };
+    let probe = geom_at(0);
+    let job = Job {
+        ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+        flags: TLAS_FLAGS,
+        mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+        geoms: &probe,
+        counts: &counts,
+        src: vk::AccelerationStructureKHR::null(),
+    };
+    let sizes = job.sizes(f);
+    if let Some(cap) = storage
+        && sizes.acceleration_structure_size > cap
+    {
+        return Err(Error::Exhausted(
+            "TLAS storage (instances over its capacity)",
+        ));
+    }
+    let records: Vec<_> = instances
+        .iter()
+        .map(instance_record)
+        .collect::<Result<_>>()?;
+    let bytes = (n * size_of::<vk::AccelerationStructureInstanceKHR>()) as u64;
+    let (addr, mapped) = scratch.instances.alloc(dev, bytes, 64)?;
+    if mapped.is_null() {
+        return Err(Error::Other(
+            "instance records: memory not host visible".into(),
+        ));
+    }
+    // SAFETY: `mapped` is `bytes` of host-visible coherent memory of ours,
+    // 64-aligned; the card reads it only after the submit.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            records.as_ptr(),
+            mapped.cast::<vk::AccelerationStructureInstanceKHR>(),
+            n,
+        )
+    };
+    let at = scratch.scratch(dev, sizes.build_scratch_size)?;
+    let geoms = geom_at(addr);
+    Job {
+        geoms: &geoms,
+        ..job
+    }
+    .record(f, cb, dst, at);
+    Ok(())
+}
+
+/// A TLAS with storage for up to `max_instances`, not yet built: the
+/// per-frame path makes it once and calls [`rebuild_tlas`] every frame.
+pub fn new_tlas(dev: &Device, max_instances: u32) -> Result<Accel> {
+    let f = accel_fns(dev)?;
+    let counts = [max_instances];
+    let geoms = [vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+        .geometry(vk::AccelerationStructureGeometryDataKHR {
+            instances: vk::AccelerationStructureGeometryInstancesDataKHR::default(),
+        })];
+    let job = Job {
+        ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+        flags: TLAS_FLAGS,
+        mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+        geoms: &geoms,
+        counts: &counts,
+        src: vk::AccelerationStructureKHR::null(),
+    };
+    create(
+        dev,
+        f,
+        vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+        job.sizes(f).acceleration_structure_size,
+    )
+}
+
+/// Records a fresh TLAS over `instances` on `cb` and returns it.
+pub fn build_tlas(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    instances: &[Instance],
+) -> Result<Accel> {
+    let f = accel_fns(dev)?;
+    let tlas = new_tlas(dev, instances.len() as u32)?;
+    if let Err(e) = record_tlas(dev, f, cb, scratch, instances, tlas.handle, None) {
+        destroy(dev, tlas);
+        return Err(e);
+    }
+    Ok(tlas)
+}
+
+/// Records a full rebuild of `tlas` (from [`new_tlas`] or an earlier build)
+/// over `instances`. Fails with `Exhausted` if they need more storage than it
+/// has. The previous contents must no longer be in use.
+pub fn rebuild_tlas(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    tlas: &Accel,
+    instances: &[Instance],
+) -> Result<()> {
+    let f = accel_fns(dev)?;
+    if tlas.ty != vk::AccelerationStructureTypeKHR::TOP_LEVEL {
+        return Err(Error::Other("rebuild_tlas: not a top level".into()));
+    }
+    record_tlas(dev, f, cb, scratch, instances, tlas.handle, Some(tlas.size))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::device::bytes_of;
+    use crate::testkit::Kit;
+
+    fn inst(custom_index: u32, mask: u8, flags: u32, x: f32) -> Instance {
+        Instance {
+            transform: [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 2.0, 0.0, 3.0],
+                [0.0, 0.0, 3.0, 4.0],
+            ],
+            custom_index,
+            mask,
+            flags: vk::GeometryInstanceFlagsKHR::from_raw(flags),
+            blas: 0xabcd_0000_1234_5678,
+        }
+    }
+
     #[test]
-    #[ignore = "WP-16: not built yet (vk_gpu; t3-OK)"]
+    fn vk_cpu_instance_record_packs_like_the_console_record() {
+        let r = instance_record(&inst(0x00ab_cdef, 0x5a, 0x05, 7.0)).unwrap();
+        assert_eq!(
+            r.transform.matrix,
+            [1.0, 0.0, 0.0, 7.0, 0.0, 2.0, 0.0, 3.0, 0.0, 0.0, 3.0, 4.0]
+        );
+        assert_eq!(r.instance_custom_index_and_mask.low_24(), 0x00ab_cdef);
+        assert_eq!(r.instance_custom_index_and_mask.high_8(), 0x5a);
+        assert_eq!(
+            r.instance_shader_binding_table_record_offset_and_flags
+                .low_24(),
+            0
+        );
+        assert_eq!(
+            r.instance_shader_binding_table_record_offset_and_flags
+                .high_8(),
+            0x05
+        );
+        // SAFETY: plain-old-data union read of the handle.
+        assert_eq!(
+            unsafe { r.acceleration_structure_reference.device_handle },
+            0xabcd_0000_1234_5678
+        );
+        assert_eq!(size_of::<vk::AccelerationStructureInstanceKHR>(), 64);
+        // Fields the record cannot hold are refused, not truncated.
+        assert!(instance_record(&inst(1 << 24, 0xff, 0, 0.0)).is_err());
+        assert!(instance_record(&inst(0, 0xff, 0x100, 0.0)).is_err());
+    }
+
+    #[test]
+    fn vk_cpu_bump_aligns_and_stops_at_the_end() {
+        // A chunk at 0x1010 of 1,000 bytes.
+        assert_eq!(bump(0x1010, 1000, 0, 100, 256), Some((240, 340)));
+        assert_eq!(bump(0x1010, 1000, 340, 100, 256), Some((496, 596)));
+        assert_eq!(bump(0x1010, 1000, 596, 100, 256), Some((752, 852)));
+        // The next aligned start (1008) leaves no room.
+        assert_eq!(bump(0x1010, 1000, 852, 100, 256), None);
+        assert_eq!(bump(0x1000, 1000, 0, 1000, 256), Some((0, 1000)));
+        assert_eq!(bump(0x1000, 1000, 0, 1001, 256), None);
+        assert_eq!(bump(u64::MAX - 8, 1000, 0, 10, 256), None);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Push {
+        tlas: u64,
+        out: u64,
+        count: u32,
+        side: u32,
+        spacing: f32,
+        pad: u32,
+    }
+
+    const MISS: (u32, u32) = (!0, 0);
+    const T10: u32 = 10.0f32.to_bits();
+
+    /// A ray-query compute pass over `tlas`: rays 0..4 of the 2-wide grid.
+    fn trace(
+        dev: &Device,
+        cb: vk::CommandBuffer,
+        pipe: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        tlas: &Accel,
+        out: &Buf,
+    ) {
+        let pc = Push {
+            tlas: tlas.address,
+            out: out.address,
+            count: 4,
+            side: 2,
+            spacing: 2.0,
+            pad: 0,
+        };
+        // SAFETY: recording; everything is ours.
+        unsafe {
+            dev.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            dev.device.cmd_push_constants(
+                cb,
+                layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytes_of(&pc),
+            );
+            dev.device.cmd_dispatch(cb, 1, 1, 1);
+        }
+        dev.host_read_barrier(cb);
+    }
+
+    fn results(out: &Buf) -> Vec<(u32, u32)> {
+        out.words().chunks_exact(2).map(|w| (w[0], w[1])).collect()
+    }
+
+    /// V0.4's ray-query check through `build_blas` / `build_tlas`: one
+    /// triangle, three instances of it on a 2-unit grid (cells 0, 1, 2 of 4);
+    /// a ray straight down each cell hits its instance at t = 10 and cell 3
+    /// (no instance) misses. Then the triangle is moved by `refit_blas` and the
+    /// TLAS rebuilt in place: only cell 3's ray, now over instance 1's moved
+    /// triangle, hits.
+    #[test]
     fn vk_gpu_ray_query_hits_the_built_triangle() {
-        // WP-16: the probe's V0.4 ray-query check through build_blas/build_tlas.
-        todo!("WP-16")
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            eprintln!("SKIPPED: no ray query on this card");
+            return;
+        }
+        let d = &dev.device;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // The triangle (0,0,0) (1,0,0) (0,1,0) facing +z.
+        let vb = dev
+            .buffer(
+                36,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                host,
+            )
+            .unwrap();
+        let set_y = |dy: f32| {
+            let v = [0.0, dy, 0.0, 1.0, dy, 0.0, 0.0, 1.0 + dy, 0.0f32];
+            for (w, f) in vb.words().iter_mut().zip(v) {
+                *w = f.to_bits();
+            }
+        };
+        set_y(0.0);
+        let geometry = [Geometry {
+            vertices: vb.address,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_vertex: 2,
+            indices: None,
+            triangles: 1,
+            opaque: true,
+        }];
+        let instances: Vec<Instance> = (0..3u32)
+            .map(|i| Instance {
+                transform: [
+                    [1.0, 0.0, 0.0, (i % 2) as f32 * 2.0],
+                    [0.0, 1.0, 0.0, (i / 2) as f32 * 2.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                custom_index: 100 + i,
+                mask: 0xff,
+                flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
+                blas: 0,
+            })
+            .collect();
+        let out = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+
+        // The compute pipeline: push block only, the TLAS by address.
+        let words = rayq_spv::RAYQ_COMP;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let module = dev.shader_module(&bytes).unwrap();
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<Push>() as u32)];
+        // Not robust (D3): the program reads only its push block and the TLAS.
+        let mut rob = crate::shader::pipeline::robustness(false);
+        // SAFETY: valid create infos; `rob` and the module outlive the call.
+        let (layout, pipe) = unsafe {
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                    None,
+                )
+                .unwrap();
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main")
+                        .push_next(&mut rob),
+                )
+                .layout(layout)];
+            let pipe = d
+                .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
+                .map_err(|(_, e)| e)
+                .unwrap()[0];
+            (layout, pipe)
+        };
+
+        let mut scratch = BuildScratch::new(dev);
+        // Frame 1: build everything and trace.
+        let mut built = None;
+        dev.once(|cb| {
+            built = Some((|| -> Result<(Accel, Accel)> {
+                let blas = build_blas(dev, cb, &mut scratch, &geometry)?;
+                barrier(dev, cb);
+                let mut inst = instances.clone();
+                for i in &mut inst {
+                    i.blas = blas.address;
+                }
+                let tlas = build_tlas(dev, cb, &mut scratch, &inst)?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas, &out);
+                Ok((blas, tlas))
+            })());
+        })
+        .unwrap();
+        let (blas, tlas) = built.unwrap().unwrap();
+        assert_eq!(
+            results(&out),
+            [(0, T10), (1, T10), (2, T10), MISS],
+            "the built triangle: cells 0..3 hit instances 0, 1, 2 at t = 10, cell 3 misses"
+        );
+        let (held_scratch, held_inst) = scratch.bytes();
+        assert!(held_scratch > 0 && held_inst > 0);
+        scratch.reset();
+
+        // Frame 2: move the triangle up by 2 (instance 1's now covers cell 3),
+        // refit in place, rebuild the TLAS in place, trace again.
+        set_y(2.0);
+        out.words().fill(0);
+        let mut done = None;
+        dev.once(|cb| {
+            done = Some((|| -> Result<()> {
+                refit_blas(dev, cb, &mut scratch, &blas, &geometry)?;
+                barrier(dev, cb);
+                let mut inst = instances.clone();
+                for i in &mut inst {
+                    i.blas = blas.address;
+                }
+                rebuild_tlas(dev, cb, &mut scratch, &tlas, &inst)?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas, &out);
+                Ok(())
+            })());
+        })
+        .unwrap();
+        done.unwrap().unwrap();
+        assert_eq!(
+            results(&out),
+            [MISS, MISS, MISS, (1, T10)],
+            "after the refit only cell 3 (over instance 1's moved triangle) hits"
+        );
+        // The scratch is reused, not grown.
+        assert_eq!(scratch.bytes(), (held_scratch, held_inst));
+        // A TLAS cannot take more instances than it was made for.
+        let small = new_tlas(dev, 1).unwrap();
+        let many = vec![instances[0]; 4096];
+        let mut over = None;
+        dev.once(|cb| {
+            over = Some(rebuild_tlas(dev, cb, &mut scratch, &small, &many));
+        })
+        .unwrap();
+        assert!(matches!(over.unwrap(), Err(Error::Exhausted(_))));
+
+        destroy(dev, small);
+        destroy(dev, tlas);
+        destroy(dev, blas);
+        scratch.destroy(dev);
+        // SAFETY: the card is idle (`once` waits).
+        unsafe {
+            d.destroy_pipeline(pipe, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_shader_module(module, None);
+        }
+        dev.free(&out);
+        dev.free(&vb);
+        k.vvl_check().unwrap();
     }
 }
