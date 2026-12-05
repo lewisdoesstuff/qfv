@@ -56,6 +56,14 @@ pub struct SpirvLayout {
     pub bounded: u32,
     /// Stage 4A Phase 2: decode buffer/CBV records directly on GPU via 64-bit BDA.
     pub bda_records: bool,
+    /// Set 0 binding for sampled/storage textures (`IMAGE_BINDING = 2` when `image_array()` is on, else 0).
+    pub image_binding: u32,
+    /// Set 0 binding for typed texel buffers (`TEXEL_BINDING = 1` when `texel_array()` is on, else 0).
+    pub texel_binding: u32,
+    /// When true (and `!bda_records`), heap CBVs are read as SSBOs (`VICTORY_VK_CBV_SSBO=1`).
+    pub cbv_ssbo: bool,
+    /// Non-zero clamp ceiling for resource-heap indices (`NULL_VIEW_SLOT = 1_245_184`).
+    pub view_heap_limit: u32,
 }
 
 /// Decoded provenance of a `dx.types.Handle` SSA value.

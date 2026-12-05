@@ -158,16 +158,55 @@ pub(crate) fn structurize_parts(
 ) -> Result<StructuredCfg, String> {
     // First as is. Only when that fails, again with every shared `ret` block
     // (no side effects) copied per predecessor: a returning path then joins
-    // nothing, which removes most "unstructured selection" cases.
-    let first = Work::new(blocks.clone(), insts.clone(), consts.clone(), types.clone(), entry).run();
-    match first {
-        Ok(sc) => Ok(sc),
-        Err(e) => {
-            let mut w = Work::new(blocks, insts, consts, types, entry);
-            w.dup_returns = true;
-            w.run().map_err(|_| e)
+    // nothing, which removes most "unstructured selection" cases. Then twice
+    // more with the ladder (see `Work::ladder`) for selections whose arms
+    // leave through several joins; shaders that structurize without it are
+    // never touched by it.
+    #[allow(unused_mut)]
+    let mut attempts: Vec<(bool, bool)> = vec![(false, false), (true, false), (false, true), (true, true)];
+    // Tests: `CFG_FORCE_LADDER=1` runs the ladder first, to check it on random CFGs.
+    #[cfg(test)]
+    if std::env::var_os("CFG_FORCE_LADDER").is_some() {
+        attempts = vec![(false, true)];
+    }
+    #[cfg(test)]
+    let orig_dump = Work::new(blocks.clone(), insts.clone(), consts.clone(), types.clone(), entry).dump();
+    let mut errs: Vec<String> = Vec::new();
+    for (i, &(dup, ladder)) in attempts.iter().enumerate() {
+        let _ = i;
+        let mut w = Work::new(blocks.clone(), insts.clone(), consts.clone(), types.clone(), entry);
+        w.dup_returns = dup;
+        w.ladder_mode = ladder;
+        match w.run() {
+            Ok(sc) => {
+                #[cfg(test)]
+                if !errs.is_empty() {
+                    dump_failure(&orig_dump, &errs, &format!("attempt {i} OK"));
+                }
+                return Ok(sc);
+            }
+            Err(e) => errs.push(e),
         }
     }
+    #[cfg(test)]
+    dump_failure(&orig_dump, &errs, "all attempts failed");
+    Err(errs.pop().unwrap_or_default())
+}
+
+/// Test builds with `VICTORY_CFG_DUMP_DIR` set write one file per shader that
+/// needed more than the first attempt: the original CFG and each error.
+#[cfg(test)]
+fn dump_failure(orig: &str, errs: &[String], outcome: &str) {
+    let Some(dir) = std::env::var_os("VICTORY_CFG_DUMP_DIR") else {
+        return;
+    };
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut text = format!("ORIG:\n{orig}\nOUTCOME: {outcome}\n");
+    for (i, e) in errs.iter().enumerate() {
+        text += &format!("\nERR {i}:\n{e}\n");
+    }
+    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("fail{n:03}.txt")), text);
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +363,8 @@ struct Work {
     unreachable_merges: Vec<usize>,
     /// Copy shared pure `ret` blocks per predecessor before structurizing.
     dup_returns: bool,
+    /// Use the ladder for selections with several joins (see `Work::ladder`).
+    ladder_mode: bool,
     clones: Vec<(u32, u32)>,
     /// Funnels built so far (bounded, see `MAX_FUNNELS`).
     funnels: usize,
@@ -361,6 +402,7 @@ impl Work {
             sel: HashMap::new(),
             unreachable_merges: Vec::new(),
             dup_returns: false,
+            ladder_mode: false,
             clones: Vec::new(),
             funnels: 0,
         }
@@ -1223,6 +1265,24 @@ impl Work {
         let fwd = |c: usize| an.preds[c].iter().filter(|&&p| !an.dom(c, p)).count();
         let mut jc: Vec<usize> = an.kids[s].iter().copied().filter(|&c| r[c] && fwd(c) >= 2).collect();
         jc.sort_by_key(|&c| an.rpo_num[c]);
+        if self.ladder_mode {
+            let mut zs: Vec<usize> = Vec::new();
+            for &(_, z) in &escapes {
+                if !zs.contains(&z) {
+                    zs.push(z);
+                }
+            }
+            // Several joins, or an exit next to a join: the cases the plain
+            // merge below can't express.
+            let multi = jc.len() >= 2
+                || (jc.len() == 1 && escapes.iter().any(|&(u, _)| !an.dom(jc[0], u)));
+            if multi && zs.len() <= 1 {
+                if let Some(t) = self.ladder(&an, s, &r, &jc, &zs) {
+                    self.sel.insert(s, t);
+                    return Ok(Vec::new());
+                }
+            }
+        }
         let mut j = jc.last().copied();
         if j.is_none() {
             let arms: Vec<usize> = succs(self.blocks[s].term)
@@ -1542,6 +1602,183 @@ impl Work {
             let kept: Vec<(V, usize)> = self.phi_entries(p).into_iter().filter(|(_, pb)| *pb != u).collect();
             self.set_phi_entries(p, kept);
         }
+    }
+
+    // ---- multi-join selections: the ladder ----
+
+    /// Gives selection header `s` one merge block `T` when its arms leave
+    /// through several join blocks `x_0 .. x_{n-1}` (the children of `s` in the
+    /// dominator tree that two arms enter) and at most one outside target `z`
+    /// (the last rung). The edges into the rungs are routed through a ladder
+    ///
+    /// ```text
+    /// B0: sel = phi(..); if sel == 0 { x_0 .. } -> B1
+    /// B1: sel = phi(B0: sel, tails of x_0: j); if sel == 1 { x_1 .. } -> B2
+    /// ..
+    /// B_{n}: -> T -> x_n
+    /// ```
+    ///
+    /// Every edge into a rung `x_i` from outside the construct of an earlier
+    /// rung goes to `B0` with selector `i`; an edge from the tail of rung `x_j`
+    /// goes to `B_{j+1}`. Each guard `B_m` is an ordinary selection whose merge
+    /// is `B_{m+1}`, and every arm of `s` now leaves through `B0` only, so the
+    /// selections nested in the arms see a single outside target. Phis of the
+    /// rungs are forwarded through the ladder, one phi per stage that gets new
+    /// edges. No code is copied.
+    ///
+    /// `None` (nothing changed) when a join has a fixed role, is a loop
+    /// header, or there is more than one outside target. Returns `T`.
+    fn ladder(&mut self, an: &An, s: usize, r: &[bool], joins: &[usize], zs: &[usize]) -> Option<usize> {
+        if zs.len() > 1 {
+            return None;
+        }
+        let mut xs: Vec<usize> = joins.to_vec();
+        xs.sort_by_key(|&c| an.rpo_num[c]);
+        let n_in = xs.len();
+        xs.extend_from_slice(zs);
+        let k = xs.len();
+        if k < 2 || n_in == 0 {
+            return None;
+        }
+        for (i, &x) in xs.iter().enumerate() {
+            let fixed = x == self.entry
+                || self.unreachable_merges.contains(&x)
+                || self.loops.iter().any(|l| l.header == x || l.merge == x || l.cont == x);
+            if !an.reached[x] || fixed || x == s {
+                return None;
+            }
+            if i < n_in && an.preds[x].iter().any(|&p| an.dom(x, p)) {
+                return None;
+            }
+        }
+
+        // The edges to reroute: (source, rung, ladder block it goes to).
+        let mut redirs: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, &x) in xs.iter().enumerate() {
+            for &p in &an.preds[x] {
+                if an.dom(x, p) || (i >= n_in && !r[p]) {
+                    continue;
+                }
+                // The rungs are siblings in the dominator tree: at most one holds `p`.
+                let mut d = 0;
+                for j in 0..n_in.min(i) {
+                    if an.dom(xs[j], p) {
+                        d = j + 1;
+                    }
+                }
+                redirs.push((p, i, d));
+            }
+        }
+        if !redirs.iter().any(|&(_, _, d)| d == 0) {
+            return None;
+        }
+        for &(p, i, _) in &redirs {
+            for &ph in &self.blocks[xs[i]].phis {
+                if !self.phi_entries(ph).iter().any(|e| e.1 == p) {
+                    return None;
+                }
+            }
+        }
+
+        let phis_of: Vec<Vec<u32>> = xs.iter().map(|&x| self.blocks[x].phis.clone()).collect();
+        let ents_of: Vec<Vec<Vec<(V, usize)>>> = phis_of
+            .iter()
+            .map(|ps| ps.iter().map(|&p| self.phi_entries(p)).collect())
+            .collect();
+        let mut gone: Vec<HashSet<usize>> = vec![HashSet::new(); k];
+        let mut per_src: HashMap<usize, usize> = HashMap::new();
+        for &(p, i, _) in &redirs {
+            gone[i].insert(p);
+            *per_src.entry(p).or_insert(0) += 1;
+        }
+
+        let i32t = self.ty_int(32);
+        let i1t = self.ty_int(1);
+        let bl: Vec<usize> = (0..k).map(|_| self.new_block(None)).collect();
+        let t_s = self.new_block(Some(Term::Br(xs[k - 1])));
+
+        // Reroute. A source with two such edges gets an edge block per edge.
+        let mut inc: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); k];
+        for &(p, i, d) in &redirs {
+            let src = if per_src[&p] == 1 {
+                self.set_succ(p, xs[i], bl[d]);
+                p
+            } else {
+                let e = self.new_block(Some(Term::Br(bl[d])));
+                self.set_succ(p, xs[i], e);
+                e
+            };
+            inc[d].push((src, i, p));
+        }
+
+        let mut fv: Vec<Vec<Option<V>>> = phis_of.iter().map(|ps| vec![None; ps.len()]).collect();
+        let mut sel_cur: Option<V> = None;
+        for m in 0..k {
+            let incs = inc[m].clone();
+            if !incs.is_empty() {
+                let mut ents: Vec<(V, usize)> = Vec::new();
+                if m > 0 {
+                    ents.push((sel_cur.unwrap(), bl[m - 1]));
+                }
+                for &(src, i, _) in &incs {
+                    let kc = self.constant(i32t, Const::Int(i as i64));
+                    ents.push((kc, src));
+                }
+                sel_cur = Some(self.new_phi(bl[m], i32t, ents));
+            }
+            for i in m..k {
+                if !incs.iter().any(|&(_, ti, _)| ti == i) {
+                    continue;
+                }
+                for q in 0..phis_of[i].len() {
+                    let ty = self.insts[phis_of[i][q] as usize].ty;
+                    let mut ents: Vec<(V, usize)> = Vec::new();
+                    if m > 0 {
+                        let prev = match fv[i][q] {
+                            Some(v) => v,
+                            None => self.undef(ty),
+                        };
+                        ents.push((prev, bl[m - 1]));
+                    }
+                    for &(src, ti, p) in &incs {
+                        let v = if ti == i {
+                            ents_of[i][q].iter().find(|e| e.1 == p).map(|e| e.0).unwrap()
+                        } else {
+                            self.undef(ty)
+                        };
+                        ents.push((v, src));
+                    }
+                    fv[i][q] = Some(self.new_phi(bl[m], ty, ents));
+                }
+            }
+            if m + 1 < k {
+                let kc = self.constant(i32t, Const::Int(m as i64));
+                let c = self.push_inst(bl[m], i1t, Op::Cmp(pred::EQ, sel_cur.unwrap(), kc));
+                self.blocks[bl[m]].term = Some(Term::CondBr(c, xs[m], bl[m + 1]));
+            } else {
+                self.blocks[bl[m]].term = Some(Term::Br(t_s));
+            }
+        }
+
+        // Each rung is entered from its guard only (the last one from `T`).
+        for i in 0..k {
+            let from = if i + 1 == k { t_s } else { bl[i] };
+            for q in 0..phis_of[i].len() {
+                let ty = self.insts[phis_of[i][q] as usize].ty;
+                let mut kept: Vec<(V, usize)> =
+                    ents_of[i][q].iter().copied().filter(|e| !gone[i].contains(&e.1)).collect();
+                let v = match fv[i][q] {
+                    Some(v) => v,
+                    None => self.undef(ty),
+                };
+                kept.push((v, from));
+                self.set_phi_entries(phis_of[i][q], kept);
+            }
+        }
+        for m in 0..k - 1 {
+            self.sel.insert(bl[m], bl[m + 1]);
+        }
+        Some(t_s)
     }
 
     // ---- multi-exit selections: funnel ----

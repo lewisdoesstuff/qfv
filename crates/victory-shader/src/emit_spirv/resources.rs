@@ -477,7 +477,8 @@ fn ensure_heap_texel_var(ctx: &mut EmitCtx<'_>, sampled_ty: u32, uav: bool) -> (
     let ptr = ctx.w.ty_ptr(spv::SC_UNIFORM_CONSTANT, arr);
     let var = ctx.w.global_var(ptr, spv::SC_UNIFORM_CONSTANT, None);
     ctx.w.decorate(var, spv::DEC_DESCRIPTOR_SET, &[HEAP_SET]);
-    ctx.w.decorate(var, spv::DEC_BINDING, &[1]);
+    ctx.w
+        .decorate(var, spv::DEC_BINDING, &[ctx.layout.texel_binding]);
     ctx.w.capability(spv::CAP_RUNTIME_DESCRIPTOR_ARRAY);
     ctx.w.capability(if uav {
         CAP_IMAGE_BUFFER
@@ -565,8 +566,15 @@ fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Resu
             non_uniform,
         }
     } else {
+        let clamped = if ctx.layout.view_heap_limit != 0 {
+            let u32_ty = ctx.w.ty_u32();
+            let lim = ctx.w.const_u32(ctx.layout.view_heap_limit);
+            ctx.w.glsl_op(u32_ty, spv::GLSL_U_MIN, &[index_spv, lim])
+        } else {
+            index_spv
+        };
         HandleKind::HeapView {
-            index_spv,
+            index_spv: clamped,
             non_uniform,
             props: None,
         }
@@ -693,6 +701,42 @@ fn cbuffer_load_legacy(
             };
             let row = bda_records::emit_bda_heap_load_dwords(ctx, &hdr, index_spv, off, 4, true);
             words.copy_from_slice(&row);
+        }
+        HandleKind::HeapView {
+            index_spv,
+            non_uniform,
+            ..
+        } if ctx.layout.cbv_ssbo => {
+            let var = ensure_heap_ssbo_var(ctx);
+            let u32_ty = ctx.w.ty_u32();
+            let ptr_ty = ctx.w.ty_ptr(spv::SC_STORAGE_BUFFER, u32_ty);
+            let heap_idx = if non_uniform {
+                ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);
+                ctx.w.capability(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM);
+                let c = ctx.w.emit_res(spv::OP_COPY_OBJECT, u32_ty, &[index_spv]);
+                mark_nu(ctx, c, true)
+            } else {
+                index_spv
+            };
+            let zero = ctx.w.const_u32(0);
+            let base = match row_const {
+                Some(row) => ctx.w.const_u32(row.wrapping_mul(4)),
+                None => {
+                    let row = ctx.val(args[2])?;
+                    let c4 = ctx.w.const_u32(4);
+                    ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[row, c4])
+                }
+            };
+            for (k, w) in words.iter_mut().enumerate() {
+                let idx = iadd_const(ctx, base, k as u32);
+                let ptr = ctx
+                    .w
+                    .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, heap_idx, zero, idx]);
+                mark_nu(ctx, ptr, non_uniform);
+                let v = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr]);
+                mark_nu(ctx, v, non_uniform);
+                *w = v;
+            }
         }
         HandleKind::HeapView {
             index_spv,

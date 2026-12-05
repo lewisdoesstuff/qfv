@@ -784,11 +784,10 @@ pub(crate) fn bda_records_on() -> bool {
         if !asked {
             return false;
         }
-        let ok = direct_spirv_on() && victory_shader::emit::record_buffers_on();
+        let ok = direct_spirv_on();
         if !ok {
             tracing::warn!(
-                "vk: VICTORY_VK_BDA_RECORDS=1 needs VICTORY_VK_DIRECT_SPIRV=1 and \
-                 VICTORY_RECORD_BUFFERS=1: BDA records stay off"
+                "vk: VICTORY_VK_BDA_RECORDS=1 needs VICTORY_VK_DIRECT_SPIRV=1: BDA records stay off"
             );
         }
         ok
@@ -819,6 +818,18 @@ fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvL
         static_samplers: root.static_samplers.clone(),
         bounded: root.bounded,
         bda_records: bda_records_on(),
+        image_binding: if victory_vk::desc::image_array() {
+            victory_vk::desc::IMAGE_BINDING
+        } else {
+            0
+        },
+        texel_binding: if victory_vk::desc::texel_array() {
+            victory_vk::desc::TEXEL_BINDING
+        } else {
+            0
+        },
+        cbv_ssbo: victory_vk::desc::cbv_ssbo(),
+        view_heap_limit: victory_vk::desc::NULL_VIEW_SLOT,
     }
 }
 
@@ -863,14 +874,14 @@ fn convert_with_container(
     let rev = if bda {
         REV_BDA.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v6 bda-rec-v1",
+                "{CONVERTER_REV} {} direct-spv-v7 bda-rec-v1",
                 victory_vk::shader::dxil::extra_options_key()
             )
         })
     } else if direct {
         REV_DIRECT.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v6",
+                "{CONVERTER_REV} {} direct-spv-v7",
                 victory_vk::shader::dxil::extra_options_key()
             )
         })

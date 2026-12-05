@@ -1182,6 +1182,7 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
         static_samplers: Vec::new(),
         bounded: if bounded { 0b11 } else { 0 },
         bda_records: false,
+        ..Default::default()
     };
     compile(&mut s, &layout)
 }
@@ -1460,6 +1461,10 @@ fn corpus_check_eaaf3a4f() {
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
             bda_records: true,
+            image_binding: 2,
+            texel_binding: 1,
+            cbv_ssbo: false,
+            view_heap_limit: 1_245_184,
         };
         let (words, wave) = match super::translate_spirv(&bytes, &layout) {
             Ok(r) => r,
@@ -1538,6 +1543,10 @@ fn corpus_sweep_200() {
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
             bda_records: true,
+            image_binding: 2,
+            texel_binding: 1,
+            cbv_ssbo: false,
+            view_heap_limit: 1_245_184,
         };
         match super::translate_spirv(&bytes, &layout) {
             Ok((words, _)) => match validate_spirv_structure(&words) {
