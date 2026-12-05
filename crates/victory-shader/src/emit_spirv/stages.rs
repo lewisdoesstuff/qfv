@@ -456,7 +456,8 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
     if shader.pixel {
         for inst in &shader.m.insts {
             let Op::Call(f, args) = &inst.op else { continue };
-            if !shader.m.funcs[*f as usize].name.starts_with("dx.op.attributeAtVertex") {
+            let Some(func) = shader.m.funcs.get(*f as usize) else { continue };
+            if !func.name.starts_with("dx.op.attributeAtVertex") {
                 continue;
             }
             if let Some(id) = args.get(1).and_then(|&v| ctx.const_u32_val(v)) {
