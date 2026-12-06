@@ -1230,6 +1230,11 @@ pub(crate) struct VkTexture {
     /// last audit pass (`Textures::audit` sets it; the hook counts the marks
     /// and uploads that land on such textures).
     superseded: AtomicBool,
+    /// Superseded AND named by zero descriptor heap slots at the last audit
+    /// pass (cleared immediately on `on_named_with`). Required before
+    /// `pause_source` can silence a texture's watch/guard, because `on_named`
+    /// only fires when a slot transitions 0 -> 1.
+    superseded_unslotted: AtomicBool,
     /// Main 12-03 (`VICTORY_VK_TEX_SHRINK_SUPERSEDED`): shrunk to its
     /// coarsest level as a superseded texture no slot names; no grow until a
     /// slot names it again ([`on_named`]).
@@ -2131,6 +2136,7 @@ impl Textures {
             class,
             uploaded: Mutex::new(BTreeSet::new()),
             superseded: AtomicBool::new(false),
+            superseded_unslotted: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
             sampled_only: tex::residency_eligible(td.usage),
             copy_src: AtomicBool::new(false),
@@ -2214,6 +2220,10 @@ impl Textures {
         }
         if let Some(card) = card {
             read_old(card, &live, &mut items);
+            for (a, it) in live.iter().zip(&items) {
+                a.superseded_unslotted
+                    .store(it.superseded && it.slots == Some(0), Relaxed);
+            }
             let now = card.policy().clock();
             report.sup = audit::tally(&items, now);
             if super_shrink_on() {
@@ -2577,16 +2587,16 @@ impl Textures {
         }
         let was_stale = *stale;
         if !was_stale {
-            // Wave 31: when `VICTORY_VK_STALE_SUPERSEDED=1` (default), any
-            // superseded sampled-only texture goes stale immediately without
-            // locking all 64 `Rev` shards in `slots_naming` (stopping 765 GB
-            // of wasted re-uploads into overwritten textures whose old heap
-            // slots were never cleared). `pause_source` then removes it from
-            // `engine.textures` and `engine.guards` so remaps/writes stop
-            // generating millions of phantom `dirty_textures` marks.
-            if !stale_all_super
-                && !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0])
-            {
+            // Only stale (and `pause_source`) textures that have ZERO live
+            // descriptor heap slots (`superseded_unslotted` from `audit()`,
+            // zero `Rev` shard locks on the hot path). Staling a texture that
+            // a live heap slot still names skips `on_named_with` (which only
+            // fires on 0 -> 1 slot transitions) and causes stale/magenta texels!
+            if stale_all_super {
+                if !t.superseded_unslotted.load(Relaxed) {
+                    return false;
+                }
+            } else if !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0]) {
                 return false;
             }
             *stale = true;
@@ -2649,6 +2659,7 @@ impl Textures {
         if t.key != key {
             return;
         }
+        t.superseded_unslotted.store(false, Relaxed);
         let mut stale = lock(&t.stale);
         if !*stale {
             return;
