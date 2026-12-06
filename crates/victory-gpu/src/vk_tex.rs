@@ -2471,7 +2471,52 @@ impl Textures {
         let mut back: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
         let mut deferred: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
         let mut stopped = false;
+        // Per-FRAME texture upload budget (`VICTORY_VK_TEX_BUDGET_US`, e.g.
+        // 5000 = 5 ms/frame total across all ~23 submissions of a frame; 0 = off).
+        let frame_budget_us: u64 = {
+            static US: OnceLock<u64> = OnceLock::new();
+            *US.get_or_init(|| {
+                std::env::var("VICTORY_VK_TEX_BUDGET_US")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0)
+            })
+        };
+        static BUDGET_FRAME: AtomicU64 = AtomicU64::new(0);
+        static BUDGET_USED_US: AtomicU64 = AtomicU64::new(0);
+        let cur_frame = u64::from(crate::frame::current());
+        let budget_active = frame_budget_us > 0 && cur_frame > 600;
+        let mut frame_started_here = false;
+        if budget_active && BUDGET_FRAME.swap(cur_frame, Relaxed) != cur_frame {
+            BUDGET_USED_US.store(0, Relaxed);
+            frame_started_here = true;
+        }
+        let t_sub = if budget_active {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let used_before = if budget_active {
+            BUDGET_USED_US.load(Relaxed)
+        } else {
+            0
+        };
+        let mut visited_any = false;
+        let over_budget = |visited_any: bool| -> bool {
+            let Some(t) = t_sub else {
+                return false;
+            };
+            // Always allow at least 1 texture per frame for forward progress.
+            if frame_started_here && !visited_any {
+                return false;
+            }
+            used_before + t.elapsed().as_micros() as u64 >= frame_budget_us
+        };
         loop {
+            if over_budget(visited_any) {
+                stopped = true;
+                break;
+            }
             let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
                 break;
             };
@@ -2482,6 +2527,7 @@ impl Textures {
                 dirty: ranges.is_some(),
                 ranges: ranges.unwrap_or_default(),
             };
+            visited_any = true;
             if self.visit(&**card, rec, seq, uploads, item, &mut back) {
                 stopped = true;
                 break;
@@ -2491,6 +2537,9 @@ impl Textures {
             let Some(ranges) = fresh.remove(&id) else {
                 continue; // merged into a pending one above
             };
+            if !stopped && over_budget(visited_any) {
+                stopped = true;
+            }
             if stopped {
                 self.defer(&**card, seq, id, ranges, &mut deferred);
                 continue;
@@ -2501,9 +2550,13 @@ impl Textures {
                 ranges,
                 dirty: true,
             };
+            visited_any = true;
             if self.visit(&**card, rec, seq, uploads, item, &mut back) {
                 stopped = true;
             }
+        }
+        if let Some(t) = t_sub {
+            BUDGET_USED_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         }
         let mut skipped = 0;
         {
