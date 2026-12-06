@@ -648,7 +648,7 @@ pub(crate) use host::RtKeep;
 
 #[cfg(all(windows, feature = "vk"))]
 mod host {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -689,6 +689,10 @@ mod host {
         pub(super) fn address(&self) -> vk::DeviceAddress {
             self.accel.as_ref().map_or(0, |a| a.address)
         }
+
+        pub(super) fn size(&self) -> u64 {
+            self.accel.as_ref().map_or(0, |a| a.size)
+        }
     }
 
     impl Drop for Owned {
@@ -724,9 +728,12 @@ mod host {
 
     impl RtKeep {
         pub(crate) fn new(b: &'static Backend) -> RtKeep {
+            let scratch = manager()
+                .map(|m| m.take_scratch())
+                .unwrap_or_else(|| BuildScratch::new(&b.dev));
             RtKeep {
                 b,
-                scratch: Mutex::new(Some(BuildScratch::new(&b.dev))),
+                scratch: Mutex::new(Some(scratch)),
                 held: Mutex::new(Vec::new()),
             }
         }
@@ -741,8 +748,12 @@ mod host {
                 .take();
             if let Some(s) = s {
                 // The last holder of the recording: the card is done with it
-                // (or never saw it).
-                s.destroy(&self.b.dev);
+                // (or never saw it). Return to the manager's pool if compact.
+                if let Some(m) = manager() {
+                    m.return_scratch(s);
+                } else {
+                    s.destroy(&self.b.dev);
+                }
             }
         }
     }
@@ -812,8 +823,9 @@ mod host {
 
     pub(super) struct VkRtManager {
         b: &'static Backend,
-        /// Console structure address -> host structure.
-        as_map: RwLock<HashMap<u64, Entry>>,
+        /// Console structure address -> host structure (`BTreeMap` for O(log N)
+        /// range eviction in `title_memory_freed`).
+        as_map: RwLock<BTreeMap<u64, Entry>>,
         /// A built TLAS of no instances: what a view of a structure not yet
         /// built names (every ray misses).
         empty_tlas: Arc<Owned>,
@@ -825,6 +837,11 @@ mod host {
         /// read their address from the descriptor heap or push block never hit
         /// use-after-free before being submitted and retired.
         grace: Mutex<std::collections::VecDeque<(u64, Arc<Owned>)>>,
+        /// Reusable completed `BuildScratch` buffers (capped in count and byte
+        /// size so large spike allocations are freed instead of pinned).
+        scratch_pool: Mutex<Vec<BuildScratch>>,
+        /// Frame index of the last periodic VRAM summary log.
+        last_log_frame: AtomicU64,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -901,12 +918,120 @@ mod host {
             }
             Ok(VkRtManager {
                 b,
-                as_map: RwLock::new(HashMap::new()),
+                as_map: RwLock::new(BTreeMap::new()),
                 empty_tlas: Owned::new(b, tlas),
                 remap,
                 slots: Mutex::new(SlotTrack::default()),
                 grace: Mutex::new(std::collections::VecDeque::new()),
+                scratch_pool: Mutex::new(Vec::new()),
+                last_log_frame: AtomicU64::new(0),
             })
+        }
+
+        /// Inserts `accel` at `dest_va`, deferring any previous structure at
+        /// the exact same console address. (We intentionally do NOT evict
+        /// neighbouring VAs using host `accel.size()`, because console RDNA2
+        /// BVHs can be packed tighter than host Vulkan BVHs.)
+        fn insert_entry(&self, dest_va: u64, kind: AsKind, accel: Arc<Owned>) {
+            let old = self
+                .as_map
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(dest_va, Entry { kind, accel });
+            self.defer_old(old);
+        }
+
+        /// Pops a recycled `BuildScratch` from the pool or creates a fresh one.
+        fn take_scratch(&self) -> BuildScratch {
+            let mut pool = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop().unwrap_or_else(|| BuildScratch::new(&self.b.dev))
+        }
+
+        /// Returns a completed `BuildScratch` to the pool if within count and
+        /// byte caps; oversized spike scratches are freed immediately.
+        fn return_scratch(&self, mut s: BuildScratch) {
+            const MAX_POOLED: usize = 4;
+            const MAX_POOLED_BYTES: u64 = 16 << 20;
+            let (dev_b, host_b) = s.bytes();
+            if dev_b + host_b <= MAX_POOLED_BYTES {
+                s.reset();
+                let mut pool = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < MAX_POOLED {
+                    pool.push(s);
+                    return;
+                }
+            }
+            s.destroy(&self.b.dev);
+        }
+
+        /// Periodic VRAM accounting for RT acceleration structures and scratch.
+        fn maybe_log_memory(&self) {
+            const INTERVAL_FRAMES: u64 = 250;
+            let now = crate::frame::current();
+            let last = self.last_log_frame.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < INTERVAL_FRAMES {
+                return;
+            }
+            if self
+                .last_log_frame
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            let (blas_n, blas_mb, blas_uniq_mb, tlas_n, tlas_mb) = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                let (mut bn, mut bb, mut ub, mut tn, mut tb) = (0usize, 0u64, 0u64, 0usize, 0u64);
+                let mut seen = std::collections::HashSet::with_capacity(map.len());
+                for e in map.values() {
+                    match e.kind {
+                        AsKind::Blas => {
+                            bn += 1;
+                            let sz = e.accel.size();
+                            bb += sz;
+                            if seen.insert(Arc::as_ptr(&e.accel) as usize) {
+                                ub += sz;
+                            }
+                        }
+                        AsKind::Tlas => {
+                            tn += 1;
+                            tb += e.accel.size();
+                        }
+                    }
+                }
+                (bn, bb / (1024 * 1024), ub / (1024 * 1024), tn, tb / (1024 * 1024))
+            };
+            let (grace_n, grace_b) = {
+                let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+                (g.len(), g.iter().map(|(_, a)| a.size()).sum::<u64>())
+            };
+            let (pool_n, pool_dev_b, pool_host_b) = {
+                let p = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut db, mut hb) = (0u64, 0u64);
+                for s in p.iter() {
+                    let (d, h) = s.bytes();
+                    db += d;
+                    hb += h;
+                }
+                (p.len(), db, hb)
+            };
+            tracing::info!(
+                frame = now,
+                blas_n,
+                blas_mb,
+                blas_uniq_mb,
+                tlas_n,
+                tlas_mb,
+                grace_n,
+                grace_mb = grace_b / (1024 * 1024),
+                pool_n,
+                pool_dev_mb = pool_dev_b / (1024 * 1024),
+                pool_host_mb = pool_host_b / (1024 * 1024),
+                evicted = STATS[S_EVICT].load(Ordering::Relaxed),
+                blas_builds = STATS[S_BLAS].load(Ordering::Relaxed),
+                tlas_builds = STATS[S_TLAS].load(Ordering::Relaxed),
+                "vk RT: memory"
+            );
         }
 
         // ---- lookups -----------------------------------------------------
@@ -1004,14 +1129,21 @@ mod host {
         }
 
         pub(super) fn title_memory_freed(&self, start: u64, len: u64) {
+            if len == 0 {
+                return;
+            }
             let end = start.saturating_add(len);
+            // O(log N) shared read-lock fast path: most unmaps/remaps do not
+            // overlap any acceleration structure.
+            {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                if map.range(start..end).next().is_none() {
+                    return;
+                }
+            }
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-                let keys: Vec<u64> = map
-                    .keys()
-                    .copied()
-                    .filter(|&va| start <= va && va < end)
-                    .collect();
+                let keys: Vec<u64> = map.range(start..end).map(|(&k, _)| k).collect();
                 keys.into_iter().filter_map(|k| map.remove(&k)).collect()
             };
             let (n, tlas) = (gone.len(), gone.iter().filter(|e| e.kind == AsKind::Tlas).count());
@@ -1039,7 +1171,7 @@ mod host {
                 if geoms.is_empty() {
                     return;
                 }
-                rt::blas_sizes(&self.b.dev, &geoms)
+                rt::blas_sizes_static(&self.b.dev, &geoms)
             };
             let Ok(sizes) = sizes else { return };
             // The title's scratch stays tiny: the host holds its own.
@@ -1097,12 +1229,7 @@ mod host {
             };
             let Some((kind, accel)) = shared else { return };
             let address = accel.address();
-            let old = self
-                .as_map
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(dest, Entry { kind, accel });
-            self.defer_old(old);
+            self.insert_entry(dest, kind, accel);
             if kind == AsKind::Tlas {
                 self.refresh_slots(cb, dest, address);
             }
@@ -1157,7 +1284,7 @@ mod host {
             if inactive > 0 {
                 STATS[S_INACTIVE].fetch_add(inactive, Ordering::Relaxed);
             }
-            let accel = match rt::build_blas(&self.b.dev, cb, scratch, &geoms) {
+            let accel = match rt::build_blas_static(&self.b.dev, cb, scratch, &geoms) {
                 Ok(a) => a,
                 Err(e) => {
                     SKIP_WHY[W_BLAS_ERR].fetch_add(1, Ordering::Relaxed);
@@ -1172,18 +1299,7 @@ mod host {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(owned.clone());
-            let old = self
-                .as_map
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    b.dest_va,
-                    Entry {
-                        kind: AsKind::Blas,
-                        accel: owned,
-                    },
-                );
-            self.defer_old(old);
+            self.insert_entry(b.dest_va, AsKind::Blas, owned);
             done.named.extend(named);
             postbuild(b, size, done);
             count(S_BLAS, "BLAS builds");
@@ -1285,22 +1401,12 @@ mod host {
                 held.extend(refs);
                 held.push(owned.clone());
             }
-            let old = self
-                .as_map
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    b.dest_va,
-                    Entry {
-                        kind: AsKind::Tlas,
-                        accel: owned,
-                    },
-                );
-            self.defer_old(old);
+            self.insert_entry(b.dest_va, AsKind::Tlas, owned);
             self.refresh_slots(cb, b.dest_va, address);
             done.named.push(Range::new(b.instance_descs_va, bytes));
             postbuild(b, size, done);
             count(S_TLAS, "TLAS builds");
+            self.maybe_log_memory();
             true
         }
     }

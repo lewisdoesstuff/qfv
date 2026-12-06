@@ -5881,6 +5881,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
     // `VICTORY_RECORD_TEXTURES`: entries there left null are made again.
     crate::record_textures::remapped(at as u64, len as u64);
+    // `VICTORY_VK_HW_RT`: evict acceleration structures keyed in unmapped/remapped memory.
+    crate::vkrt::title_memory_freed(at as u64, len as u64);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.

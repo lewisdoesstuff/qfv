@@ -96,6 +96,10 @@ const BLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
         vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE.as_raw()
             | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE.as_raw(),
     );
+/// Build flags for non-refitted BLASes: omitting `ALLOW_UPDATE` lets the
+/// driver build tighter, faster-to-trace BVHs (~30-50% less VRAM).
+const BLAS_STATIC_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
+    vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
 const TLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
     vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
 
@@ -227,7 +231,7 @@ impl BuildScratch {
             scratch: Pool::new(
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                16 << 20,
+                2 << 20,
             ),
             // `STORAGE_BUFFER` too: step 5b's remap pass writes the remapped
             // instance records here and reads its table from here
@@ -236,7 +240,7 @@ impl BuildScratch {
                 vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
                     | vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                1 << 20,
+                256 << 10,
             ),
         }
     }
@@ -479,11 +483,32 @@ pub fn build_blas(
     scratch: &mut BuildScratch,
     geometry: &[Geometry],
 ) -> Result<Accel> {
+    build_blas_flags(dev, cb, scratch, geometry, BLAS_FLAGS)
+}
+
+/// Records a fresh BLAS build without `ALLOW_UPDATE` (smaller VRAM footprint
+/// and faster trace when the caller always does full rebuilds).
+pub fn build_blas_static(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    geometry: &[Geometry],
+) -> Result<Accel> {
+    build_blas_flags(dev, cb, scratch, geometry, BLAS_STATIC_FLAGS)
+}
+
+fn build_blas_flags(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    geometry: &[Geometry],
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+) -> Result<Accel> {
     let f = accel_fns(dev)?;
     let (geoms, counts) = triangle_geometries(geometry);
     let job = Job {
         ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
-        flags: BLAS_FLAGS,
+        flags,
         mode: vk::BuildAccelerationStructureModeKHR::BUILD,
         geoms: &geoms,
         counts: &counts,
@@ -684,11 +709,24 @@ impl From<vk::AccelerationStructureBuildSizesInfoKHR<'_>> for Sizes {
 /// The sizes of a BLAS over `geometry` (only counts, formats and index use
 /// matter; the addresses may be 0).
 pub fn blas_sizes(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
+    blas_sizes_flags(dev, geometry, BLAS_FLAGS)
+}
+
+/// The sizes of a non-updatable BLAS over `geometry` (`build_blas_static`).
+pub fn blas_sizes_static(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
+    blas_sizes_flags(dev, geometry, BLAS_STATIC_FLAGS)
+}
+
+fn blas_sizes_flags(
+    dev: &Device,
+    geometry: &[Geometry],
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+) -> Result<Sizes> {
     let f = accel_fns(dev)?;
     let (geoms, counts) = triangle_geometries(geometry);
     Ok(Job {
         ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
-        flags: BLAS_FLAGS,
+        flags,
         mode: vk::BuildAccelerationStructureModeKHR::BUILD,
         geoms: &geoms,
         counts: &counts,
