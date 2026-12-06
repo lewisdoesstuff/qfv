@@ -2370,6 +2370,28 @@ impl Textures {
             .cloned()
     }
 
+    /// If `res` is a live aliased render/depth/UAV target (`ALIAS_BLOCK`),
+    /// returns `(Arc<VkTexture>, vk::Image, vk::ImageAspectFlags)` so aliasing
+    /// and discard barriers can emit `UNDEFINED -> GENERAL` to reset hardware
+    /// DCC metadata on shared physical tiles.
+    pub(crate) fn aliased_target(
+        &self,
+        res: usize,
+    ) -> Option<(Arc<VkTexture>, vk::Image, vk::ImageAspectFlags)> {
+        let vk = self.lookup(&TexKey::Resource(res))?;
+        let snap = vk.texture();
+        if snap.place.block != victory_vk::mem::image_arena::ALIAS_BLOCK {
+            return None;
+        }
+        let aspect = match snap.desc.dxgi {
+            40 | 55 => vk::ImageAspectFlags::DEPTH,
+            20 | 45 => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            _ => vk::ImageAspectFlags::COLOR,
+        };
+        let image = snap.image;
+        Some((vk, image, aspect))
+    }
+
     /// Diagnostics (vk-lead r1l, the green movie): the live textures whose
     /// source starts at `address` (one allocation the title views in several
     /// formats is several textures under vk). The table's lock is let go

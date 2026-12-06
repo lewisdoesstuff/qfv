@@ -882,6 +882,7 @@ impl Side {
             std::slice::from_raw_parts(groups_ptr as *const D3D12_BARRIER_GROUP, groups as usize)
         };
         let mut coarse_n = 0u64;
+        let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
         for g in slice {
             let num = g.NumBarriers as usize;
             if num == 0 {
@@ -913,7 +914,27 @@ impl Side {
             let sample = SAMPLE_LOG.load(std::sync::atomic::Ordering::Relaxed) < 8;
             for i in 0..num {
                 // SAFETY: `i < num`, `base_ptr` points to `num` elements of size `stride`.
-                let hdr = unsafe { &*(base_ptr.add(i * stride) as *const BarrierHeader) };
+                let elem = unsafe { base_ptr.add(i * stride) };
+                let hdr = unsafe { &*(elem as *const BarrierHeader) };
+                if g.Type == D3D12_BARRIER_TYPE_TEXTURE {
+                    // D3D12_TEXTURE_BARRIER layout (after 16B header):
+                    // +16: LayoutBefore (i32, -1 = UNDEFINED), +20: LayoutAfter (i32),
+                    // +24: pResource (*const c_void), +32: Subresources (24B), +56: Flags (u32, bit 0 = DISCARD).
+                    let (layout_before, res_ptr, flags) = unsafe {
+                        let lb = *(elem.add(16) as *const i32);
+                        let rp = *(elem.add(24) as *const usize);
+                        let fl = *(elem.add(56) as *const u32);
+                        (lb, rp, fl)
+                    };
+                    if res_ptr != 0 && (layout_before == -1 || (flags & 1) != 0) {
+                        if let Some((vk, img, aspect)) =
+                            crate::vk_tex::global().aliased_target(res_ptr)
+                        {
+                            o.holds.push(super::Held::new(&vk));
+                            alias_discards.push((img, aspect));
+                        }
+                    }
+                }
                 if sample && i == 0 && SAMPLE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                     tracing::info!(
                         gtype = g.Type.0,
@@ -933,6 +954,9 @@ impl Side {
                     access_after: hdr.access_after,
                 });
             }
+        }
+        if !alias_discards.is_empty() {
+            o.rec.alias_discard_images(&alias_discards);
         }
         let slice_out: &[ConsoleBarrier] = if !overflow.is_empty() {
             &overflow
@@ -1141,6 +1165,7 @@ impl Open<'_> {
     fn barriers(&mut self, barriers: impl Iterator<Item = TitleBarrier>) {
         let mut list = Vec::new();
         let mut buffers = false;
+        let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
         for t in barriers {
             if t.orders_writes_to().is_some()
                 && crate::resource::buffer_bytes(t.first as usize as This).is_some()
@@ -1148,6 +1173,16 @@ impl Open<'_> {
                 buffers = true;
             }
             let d = t.decode();
+            if let Decoded::Aliasing { after, .. } = d {
+                if after != 0 {
+                    if let Some((vk, img, aspect)) =
+                        crate::vk_tex::global().aliased_target(after as usize)
+                    {
+                        self.holds.push(super::Held::new(&vk));
+                        alias_discards.push((img, aspect));
+                    }
+                }
+            }
             match console_barrier(d) {
                 Some(c) => list.push(c),
                 None => {
@@ -1162,6 +1197,9 @@ impl Open<'_> {
         if buffers {
             list.push(UAV);
             count(K::BufferBarriers, 1);
+        }
+        if !alias_discards.is_empty() {
+            self.rec.alias_discard_images(&alias_discards);
         }
         if list.is_empty() {
             return;

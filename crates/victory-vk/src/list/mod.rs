@@ -2976,6 +2976,46 @@ impl Recorder {
         }
     }
 
+    /// Transitions aliased render/depth/UAV targets from `UNDEFINED -> GENERAL`
+    /// so hardware compression (DCC / fast-clear metadata) from a previous
+    /// aliased owner of the same physical tiles is cleanly invalidated.
+    pub fn alias_discard_images(&mut self, imgs: &[(vk::Image, vk::ImageAspectFlags)]) {
+        live!(self);
+        if imgs.is_empty() {
+            return;
+        }
+        self.end_pass();
+        self.flush_barrier();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = imgs
+            .iter()
+            .map(|&(image, aspect_mask)| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(S::ALL_COMMANDS)
+                    .src_access_mask(A::MEMORY_WRITE)
+                    .dst_stage_mask(S::ALL_COMMANDS)
+                    .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask,
+                        base_mip_level: 0,
+                        level_count: vk::REMAINING_MIP_LEVELS,
+                        base_array_layer: 0,
+                        layer_count: vk::REMAINING_ARRAY_LAYERS,
+                    })
+            })
+            .collect();
+        let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+        // SAFETY: `self.cb` is recording outside a render pass and every image
+        // is kept alive by the caller's list holds until submission completes.
+        unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+    }
+
     /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the
     /// work before it (one aligned store by the [`ValueWriter`], visible to
     /// the host); recorded in the segment's `writes`, and its title range
