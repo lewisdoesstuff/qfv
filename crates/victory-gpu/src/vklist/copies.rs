@@ -829,16 +829,122 @@ impl Side {
         }
     }
 
-    /// The enhanced barrier groups (L07): `groups` of them.
-    pub(crate) fn barrier_groups(&mut self, groups: u32) {
+    /// The enhanced barrier groups (L07): decode `D3D12_BARRIER_GROUP` entries
+    /// (global, texture, buffer) into narrowed `ConsoleBarrier::Global`
+    /// dependencies. Falls back to `COARSE` only when `groups_ptr` is null or
+    /// a group has an unknown type.
+    pub(crate) fn barrier_groups(&mut self, groups: u32, groups_ptr: *const u8) {
         if groups == 0 {
             return;
         }
-        if let Some(o) = self.open() {
-            let each = vec![COARSE; groups.min(GROUPS_RECORDED) as usize];
-            o.rec.barrier(&each);
+        let Some(o) = self.open() else {
+            return;
+        };
+        if groups_ptr.is_null() {
+            let n = groups.min(GROUPS_RECORDED) as usize;
+            let each = [COARSE; GROUPS_RECORDED as usize];
+            o.rec.barrier(&each[..n]);
             count(K::Coarse, u64::from(groups));
-            count(K::Barriers, each.len() as u64);
+            count(K::Barriers, n as u64);
+            return;
+        }
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+            D3D12_BARRIER_TYPE_TEXTURE,
+        };
+        // First 4 u32 fields of GLOBAL, TEXTURE, and BUFFER barriers are identical:
+        // SyncBefore, SyncAfter, AccessBefore, AccessAfter.
+        #[repr(C)]
+        struct BarrierHeader {
+            sync_before: u32,
+            sync_after: u32,
+            access_before: u32,
+            access_after: u32,
+        }
+        static SAMPLE_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let mut stack_buf = [COARSE; 32];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<ConsoleBarrier> = Vec::new();
+        let mut push_b = |b: ConsoleBarrier| {
+            if !overflow.is_empty() {
+                overflow.push(b);
+            } else if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = b;
+                stack_len += 1;
+            } else {
+                overflow.reserve(64);
+                overflow.extend_from_slice(&stack_buf);
+                overflow.push(b);
+            }
+        };
+        // SAFETY: title passed `groups` valid `D3D12_BARRIER_GROUP` structs.
+        let slice = unsafe {
+            std::slice::from_raw_parts(groups_ptr as *const D3D12_BARRIER_GROUP, groups as usize)
+        };
+        let mut coarse_n = 0u64;
+        for g in slice {
+            let num = g.NumBarriers as usize;
+            if num == 0 {
+                continue;
+            }
+            let (base_ptr, stride): (*const u8, usize) = match g.Type {
+                D3D12_BARRIER_TYPE_GLOBAL => (
+                    // SAFETY: union variant matches `g.Type`.
+                    unsafe { g.Anonymous.pGlobalBarriers } as *const u8,
+                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER>(),
+                ),
+                D3D12_BARRIER_TYPE_TEXTURE => (
+                    // SAFETY: union variant matches `g.Type`.
+                    unsafe { g.Anonymous.pTextureBarriers } as *const u8,
+                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_BARRIER>(),
+                ),
+                D3D12_BARRIER_TYPE_BUFFER => (
+                    // SAFETY: union variant matches `g.Type`.
+                    unsafe { g.Anonymous.pBufferBarriers } as *const u8,
+                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>(),
+                ),
+                _ => (std::ptr::null(), 0),
+            };
+            if base_ptr.is_null() || stride == 0 {
+                push_b(COARSE);
+                coarse_n += 1;
+                continue;
+            }
+            let sample = SAMPLE_LOG.load(std::sync::atomic::Ordering::Relaxed) < 8;
+            for i in 0..num {
+                // SAFETY: `i < num`, `base_ptr` points to `num` elements of size `stride`.
+                let hdr = unsafe { &*(base_ptr.add(i * stride) as *const BarrierHeader) };
+                if sample && i == 0 && SAMPLE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        gtype = g.Type.0,
+                        num,
+                        stride,
+                        sync_before = format_args!("{:#x}", hdr.sync_before),
+                        sync_after = format_args!("{:#x}", hdr.sync_after),
+                        access_before = format_args!("{:#x}", hdr.access_before),
+                        access_after = format_args!("{:#x}", hdr.access_after),
+                        "vk enhanced barrier sample"
+                    );
+                }
+                push_b(ConsoleBarrier::Global {
+                    sync_before: hdr.sync_before,
+                    sync_after: hdr.sync_after,
+                    access_before: hdr.access_before,
+                    access_after: hdr.access_after,
+                });
+            }
+        }
+        let slice_out: &[ConsoleBarrier] = if !overflow.is_empty() {
+            &overflow
+        } else {
+            &stack_buf[..stack_len]
+        };
+        if !slice_out.is_empty() {
+            o.rec.barrier(slice_out);
+            count(K::Barriers, slice_out.len() as u64);
+        }
+        if coarse_n > 0 {
+            count(K::Coarse, coarse_n);
         }
     }
 

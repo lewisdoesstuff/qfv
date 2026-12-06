@@ -3028,13 +3028,13 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(all(windows, feature = "vk"))]
     if let Some(mut side) = vk_side(this) {
-        side.barrier_groups(count);
+        side.barrier_groups(count, groups);
         return;
     }
-    defer!(this => (); [count, _groups]; []; barrier_groups(this, count, _groups));
+    defer!(this => (); [count, groups]; []; barrier_groups(this, count, groups));
     crate::defer_note!(this, "barrier_groups", [count], []);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]

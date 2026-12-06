@@ -1550,23 +1550,27 @@ pub(crate) fn sync_ring_vram(
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     // SAFETY: `cb` is recording; both buffers live for the process lifetime.
+    let t_cmd = std::time::Instant::now();
     unsafe {
         d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
         d.cmd_copy_buffer(cb, host_buf, vram_buf, &regions);
         d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
     }
+    let cmd_ns = t_cmd.elapsed().as_nanos() as u64;
     p.wrote = true;
 
     static SUBS: AtomicU64 = AtomicU64::new(0);
     static COPIES: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static WW_NS: AtomicU64 = AtomicU64::new(0);
+    static CMD_NS: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     SUBS.fetch_add(1, Relaxed);
     COPIES.fetch_add(regions.len() as u64, Relaxed);
     BYTES.fetch_add(total_bytes, Relaxed);
     WW_NS.fetch_add(ww_ns, Relaxed);
+    CMD_NS.fetch_add(cmd_ns, Relaxed);
     let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
     let prev = LAST_MS.load(Relaxed);
     if now_ms.saturating_sub(prev) >= 10_000
@@ -1578,12 +1582,14 @@ pub(crate) fn sync_ring_vram(
         let copies = COPIES.swap(0, Relaxed);
         let bytes = BYTES.swap(0, Relaxed);
         let ww_ms = WW_NS.swap(0, Relaxed) / 1_000_000;
+        let cmd_ms = CMD_NS.swap(0, Relaxed) / 1_000_000;
         tracing::info!(
             subs,
             copies,
             mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
             avg_kb = if subs > 0 { (bytes / subs) >> 10 } else { 0 },
             ww_ms,
+            cmd_ms,
             "vk ring_vram DMA sync (10 s)"
         );
     }

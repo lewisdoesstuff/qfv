@@ -40,8 +40,48 @@ mod programs;
 #[cfg(test)]
 mod test_shaders;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+/// Bucket 3 GPU drain counters (10 s): `[end_pass, barriers, all_cmd_barriers, full_barriers, write_values]`.
+static DRAIN_COUNTERS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+#[inline]
+fn report_drain_counters() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 10_000
+        && LAST_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let end_pass = DRAIN_COUNTERS[0].swap(0, Ordering::Relaxed);
+        let barriers = DRAIN_COUNTERS[1].swap(0, Ordering::Relaxed);
+        let all_cmd = DRAIN_COUNTERS[2].swap(0, Ordering::Relaxed);
+        let full_b = DRAIN_COUNTERS[3].swap(0, Ordering::Relaxed);
+        let write_val = DRAIN_COUNTERS[4].swap(0, Ordering::Relaxed);
+        tracing::info!(
+            end_pass,
+            barriers,
+            all_cmd,
+            full_b,
+            write_val,
+            "vk Bucket 3 drain counters (10 s)"
+        );
+    }
+}
 
 use ash::vk;
 
@@ -1476,6 +1516,7 @@ impl Recorder {
             // SAFETY: a pass we began on `cb` is open.
             unsafe { self.dev.cmd_end_rendering(self.cb) };
             self.pass_open = false;
+            DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1515,6 +1556,13 @@ impl Recorder {
             );
         }
         self.tracker.recorded += 1;
+        DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+        if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+            || ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+        {
+            DRAIN_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        report_drain_counters();
     }
 
     /// Begins the pass over the shadowed targets (`LOAD`) unless one is open.
@@ -2859,6 +2907,7 @@ impl Recorder {
     /// copies between a depth texture and its colour twin). Ends an open pass.
     pub fn full_barrier(&mut self) {
         live!(self);
+        DRAIN_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -2934,6 +2983,7 @@ impl Recorder {
     /// An open render pass is ended and later begun again with `LOAD`.
     pub fn write_value(&mut self, w: ValueWrite) {
         live!(self);
+        DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
         self.end_pass();
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);

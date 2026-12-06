@@ -452,8 +452,14 @@ impl Tracker {
                 } => {
                     let a0 = access_scope(access_before);
                     let a1 = access_scope(access_after);
-                    // A sync-only barrier (no access) still orders the work.
-                    if sync_before != barrier_sync::NONE && sync_after != barrier_sync::NONE {
+                    // A sync-only barrier (no access on either side) still orders the work.
+                    // A pure read-to-read enhanced barrier (no writes before or after) is a
+                    // no-op, matching `Transition`.
+                    if a0.is_empty()
+                        && a1.is_empty()
+                        && sync_before != barrier_sync::NONE
+                        && sync_after != barrier_sync::NONE
+                    {
                         exec = true;
                     }
                     (
