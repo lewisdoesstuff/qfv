@@ -492,6 +492,10 @@ const HAS_REC: u8 = 0x20;
 /// entry for this slot (skips WC `b.strides.clear` writes on BDA-skipped slots).
 const HAS_STRIDE: u8 = 0x10;
 
+/// Bit 3 of `Table::kinds[slot]`: the slot is registered in `vkrt`'s TLAS
+/// slot-refresh table (`Plan::Accel`), so overwriting it calls `vkrt::forget_slot`.
+const HAS_ACCEL: u8 = 0x08;
+
 fn code(k: NullKind) -> u8 {
     match k {
         NullKind::SampledImage => 1,
@@ -504,7 +508,7 @@ fn code(k: NullKind) -> u8 {
 }
 
 fn kind_from(code: u8) -> Option<NullKind> {
-    Some(match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC | HAS_STRIDE) {
+    Some(match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC | HAS_STRIDE | HAS_ACCEL) {
         1 => NullKind::SampledImage,
         2 => NullKind::StorageImage,
         3 => NullKind::UniformTexel,
@@ -3113,6 +3117,7 @@ fn write_view(
     let had_title = before_raw & HAS_TITLE != 0;
     let had_rec = before_raw & HAS_REC != 0;
     let had_stride = before_raw & HAS_STRIDE != 0;
+    let had_accel = before_raw & HAS_ACCEL != 0;
     let was_image = before.is_some_and(is_image_kind);
     // r1v: binding 1 (the texel array) follows every write of the slot: a
     // typed view's texel descriptor, else a texel null.
@@ -3123,6 +3128,9 @@ fn write_view(
         // reads a null of the kind it held; one that held nothing is left.
         if let Some(kind) = before {
             leave_image(b, index, before);
+            if had_accel {
+                crate::vkrt::forget_slot(index);
+            }
             if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
                 if let Some(old) = old {
                     b.engine.unpin(old);
@@ -3161,10 +3169,14 @@ fn write_view(
     if !matches!(planned, Plan::Texture { .. } | Plan::Sampler) {
         leave_image(b, index, before);
     }
+    if had_accel && !matches!(planned, Plan::Accel(_)) {
+        crate::vkrt::forget_slot(index);
+    }
     // The kind the slot holds afterwards, its strides entry if it is a
     // buffer view, and whether it pinned a Class B title range.
     // Stage 4A Phase 2: the unified 16-byte record the card decodes for this slot (zero: none).
     let mut rec = [0u32; 4];
+    let mut has_accel = false;
     let (now, strides, now_has_title) = match planned {
         Plan::Cbv { address, size } => {
             let len = u64::from(size);
@@ -3324,6 +3336,7 @@ fn write_view(
             // one (the empty one until it is; 0 with the manager off, a null
             // structure as before). The slot is written again at each build.
             let host_va = if crate::vkrt::requested() {
+                has_accel = console_va != 0;
                 crate::vkrt::tlas_for_slot(console_va, index)
             } else {
                 0
@@ -3340,6 +3353,10 @@ fn write_view(
                     );
                 }
             } else {
+                if has_accel {
+                    crate::vkrt::forget_slot(index);
+                    has_accel = false;
+                }
                 ACCEL_VIEWS[1].fetch_add(1, Relaxed);
                 put_null(b, index, NullKind::SampledImage);
             }
@@ -3380,7 +3397,8 @@ fn write_view(
     let flags = (if has_texel { HAS_TEXEL } else { 0 })
         | (if now_has_title { HAS_TITLE } else { 0 })
         | (if has_rec { HAS_REC } else { 0 })
-        | (if has_stride { HAS_STRIDE } else { 0 });
+        | (if has_stride { HAS_STRIDE } else { 0 })
+        | (if has_accel { HAS_ACCEL } else { 0 });
     kind_cell.store(code(now) | flags, std::sync::atomic::Ordering::Release);
     bucket
 }

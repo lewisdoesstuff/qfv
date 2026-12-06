@@ -3034,12 +3034,43 @@ impl Args<'_> {
                     }
                 }
                 if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
-                    // A root SRV of a lifted ray query is the structure's
-                    // device address itself (in the push block). The console
-                    // structure a slot names comes from the translator's
-                    // `ray_queries.tlas_srvs`, which this tree does not have
-                    // yet: until then the empty structure (rays miss).
-                    rec.set_root_view(self.bind, stage, index, crate::vkrt::tlas_address(0));
+                    // A root SRV of a lifted ray query is the host TLAS device
+                    // address in the push block. Resolve the console TLAS VA
+                    // from the descriptor table slot named by `tlas_srvs`.
+                    let console_va = shader
+                        .tlas_srvs()
+                        .iter()
+                        .find(|&&(tlas_slot, _, _)| tlas_slot == slot)
+                        .and_then(|&(_, table_root, table_dword)| {
+                            let Root::Table(table) = *self.roots.get(usize::from(table_root))?
+                            else {
+                                return None;
+                            };
+                            let view = crate::descriptor::view(table + u64::from(table_dword) * 4)?;
+                            match &view {
+                                crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11 => {
+                                    Some(u64::from(d[4]) | (u64::from(d[5]) << 32))
+                                }
+                                other => crate::descriptor::host::buffer_range(other).map(|(a, _)| a),
+                            }
+                        })
+                        .unwrap_or(0);
+                    let host_va = crate::vkrt::tlas_address(console_va);
+                    static LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if console_va != 0 {
+                        let n = LOGGED.fetch_add(1, Relaxed) + 1;
+                        if n.is_power_of_two() && n <= 4096 {
+                            tracing::info!(
+                                count = n,
+                                slot,
+                                console_va = %format_args!("{console_va:#x}"),
+                                host_va = %format_args!("{host_va:#x}"),
+                                shader = %shader.hash,
+                                "vk RT: bound lifted ray-query TLAS root SRV"
+                            );
+                        }
+                    }
+                    rec.set_root_view(self.bind, stage, index, host_va);
                     continue;
                 }
                 if slot >= HOST_SLOTS {

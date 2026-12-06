@@ -74,6 +74,9 @@ pub(crate) struct Shader {
     /// for on first asking.
     #[cfg(windows)]
     resolves_light: OnceLock<bool>,
+    /// Lifted hardware ray-query TLAS root SRVs `(tlas_root_slot, table_root_slot, table_dword)`.
+    #[cfg(windows)]
+    tlas_srvs: OnceLock<Vec<(u8, u8, u32)>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -129,6 +132,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 walks: OnceLock::new(),
                 #[cfg(windows)]
                 resolves_light: OnceLock::new(),
+                #[cfg(windows)]
+                tlas_srvs: OnceLock::new(),
             })
         })
         .clone()
@@ -149,6 +154,13 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// Lifted hardware ray-query TLAS bindings `(tlas_root_slot, table_root_slot, table_dword)`.
+    pub(crate) fn tlas_srvs(&self) -> &[(u8, u8, u32)] {
+        self.tlas_srvs.get_or_init(|| {
+            victory_shader::emit::ray_queries(&self.container).tlas_srvs
+        })
+    }
+
     /// Whether its program is the one that resolves the probes' indirect
     /// light (its name is in the container).
     /// The program's name, if its container holds one (`CS_…`, `PS_…`,

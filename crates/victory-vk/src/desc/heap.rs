@@ -701,7 +701,8 @@ impl Heap {
         let buf = dev
             .buffer(
                 layout_size.max(64),
-                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT,
+                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
+                    | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )
             .map_err(|e| undo(buf_err(e)))?;
@@ -1389,6 +1390,42 @@ impl Heap {
         self.store(slot, &tmp);
         self.clear_image(slot);
         Ok(self.swap_title(slot, None))
+    }
+
+    /// GPU-timeline acceleration structure descriptor write into `slot` via
+    /// `vkCmdUpdateBuffer`. Must be called outside a render pass (e.g. right
+    /// after `rt::barrier` in `build_tlas`) so in-flight GPU work never reads
+    /// an unbuilt TLAS before `vkCmdBuildAccelerationStructuresKHR` completes.
+    pub fn record_write_accel(
+        &self,
+        dev: &Device,
+        cb: vk::CommandBuffer,
+        slot: u32,
+        address: vk::DeviceAddress,
+    ) -> Result<()> {
+        self.check(slot)?;
+        if self.accel_size == 0 {
+            return Err(Error::Unsupported("acceleration structures in the heap"));
+        }
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        let get = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .data(vk::DescriptorDataEXT {
+                acceleration_structure: address,
+            });
+        let mut tmp = [0u8; 16];
+        // SAFETY: valid get info; the slice is the driver's size, at most 16.
+        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.accel_size]) };
+        let offset = self.base as u64 + u64::from(slot) * self.stride;
+        // SAFETY: `self.buffer` has `TRANSFER_DST`, `offset` and `16` are 4-byte aligned,
+        // `cb` is recording outside a render pass.
+        unsafe {
+            dev.device.cmd_update_buffer(cb, self.buffer, offset, &tmp);
+        }
+        Ok(())
     }
 
     /// A null of `kind` into `slot` (the precomputed bytes; no device).

@@ -546,6 +546,16 @@ pub fn tlas_for_slot(console_va: u64, heap_slot: u32) -> u64 {
     0
 }
 
+/// Removes `heap_slot` from the TLAS slot-refresh table when `vkdesc`
+/// overwrites that slot with a non-acceleration-structure descriptor.
+pub fn forget_slot(heap_slot: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(m) = host::manager() {
+        m.forget_slot(heap_slot);
+    }
+    let _ = heap_slot;
+}
+
 /// The host TLAS address of console structure `console_va`: the structure's
 /// if built, else the empty one (every ray misses); 0 when hardware RT is
 /// not active.
@@ -713,6 +723,60 @@ mod host {
         pub postbuild: Vec<(u64, u64)>,
     }
 
+    #[derive(Default)]
+    struct SlotTrack {
+        /// Console TLAS VA -> currently live heap slots naming it.
+        by_va: HashMap<u64, Vec<u32>>,
+        /// Heap slot -> console TLAS VA it currently names.
+        by_slot: HashMap<u32, u64>,
+    }
+
+    impl SlotTrack {
+        fn remove_slot(&mut self, slot: u32) {
+            if let Some(old_va) = self.by_slot.remove(&slot) {
+                if let Some(v) = self.by_va.get_mut(&old_va) {
+                    if let Some(pos) = v.iter().position(|&s| s == slot) {
+                        v.swap_remove(pos);
+                    }
+                    if v.is_empty() {
+                        self.by_va.remove(&old_va);
+                    }
+                }
+            }
+        }
+
+        fn set(&mut self, slot: u32, console_va: u64) {
+            if let Some(&old_va) = self.by_slot.get(&slot) {
+                if old_va == console_va {
+                    return;
+                }
+                self.remove_slot(slot);
+            }
+            if console_va != 0 {
+                self.by_slot.insert(slot, console_va);
+                self.by_va.entry(console_va).or_default().push(slot);
+            }
+        }
+
+        fn evict_range(&mut self, start: u64, end: u64) {
+            let vas: Vec<u64> = self
+                .by_va
+                .keys()
+                .copied()
+                .filter(|&va| start <= va && va < end)
+                .collect();
+            for va in vas {
+                if let Some(slots) = self.by_va.remove(&va) {
+                    for s in slots {
+                        if self.by_slot.get(&s) == Some(&va) {
+                            self.by_slot.remove(&s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) struct VkRtManager {
         b: &'static Backend,
         /// Console structure address -> host structure.
@@ -721,8 +785,13 @@ mod host {
         /// built names (every ray misses).
         empty_tlas: Arc<Owned>,
         remap: RemapPass,
-        /// Heap slots that name a console TLAS, by its address.
-        slots: Mutex<HashMap<u64, Vec<u32>>>,
+        /// Currently live heap slots that name a console TLAS.
+        slots: Mutex<SlotTrack>,
+        /// Replaced or evicted acceleration structures kept alive for a few
+        /// frames so in-flight or concurrently recording command lists that
+        /// read their address from the descriptor heap or push block never hit
+        /// use-after-free before being submitted and retired.
+        grace: Mutex<std::collections::VecDeque<(u64, Arc<Owned>)>>,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -802,7 +871,8 @@ mod host {
                 as_map: RwLock::new(HashMap::new()),
                 empty_tlas: Owned::new(b, tlas),
                 remap,
-                slots: Mutex::new(HashMap::new()),
+                slots: Mutex::new(SlotTrack::default()),
+                grace: Mutex::new(std::collections::VecDeque::new()),
             })
         }
 
@@ -823,31 +893,81 @@ mod host {
         }
 
         pub(super) fn tlas_for_slot(&self, console_va: u64, heap_slot: u32) -> u64 {
-            if console_va != 0 {
+            {
                 let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-                let at = slots.entry(console_va).or_default();
-                if !at.contains(&heap_slot) {
-                    at.push(heap_slot);
-                }
+                slots.set(heap_slot, console_va);
             }
             self.tlas_address(console_va)
         }
 
-        /// The heap slots naming `console_va` are written again (its structure
-        /// changed).
-        fn refresh_slots(&self, console_va: u64, address: vk::DeviceAddress) {
+        pub(super) fn forget_slot(&self, heap_slot: u32) {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove_slot(heap_slot);
+        }
+
+        /// The heap slots naming `console_va` are written on `cb` (GPU timeline,
+        /// after the TLAS build's barrier) so in-flight GPU work never reads an
+        /// unbuilt TLAS.
+        fn refresh_slots(&self, cb: vk::CommandBuffer, console_va: u64, address: vk::DeviceAddress) {
             let slots = self
                 .slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .by_va
                 .get(&console_va)
                 .cloned()
                 .unwrap_or_default();
+            if slots.is_empty() {
+                return;
+            }
+            let mut wrote = false;
             for s in slots {
-                if let Ok(Some(old)) = self.b.heap.write_accel(&self.b.dev, s, address) {
-                    self.b.engine.unpin(old);
+                if self.b.heap.record_write_accel(&self.b.dev, cb, s, address).is_ok() {
+                    wrote = true;
                 }
             }
+            if wrote {
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                            | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT,
+                    )];
+                // SAFETY: `cb` is recording outside a render pass.
+                unsafe {
+                    self.b.dev.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&mb),
+                    );
+                }
+            }
+        }
+
+        /// Keeps a replaced/evicted acceleration structure alive for 6 frames
+        /// before allowing `Owned::drop` to schedule GPU-epoch destruction.
+        fn defer_old(&self, old: Option<Entry>) {
+            const GRACE_FRAMES: u64 = 6;
+            let now = crate::frame::current();
+            let mut expired = Vec::new();
+            {
+                let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = old {
+                    g.push_back((now, e.accel));
+                }
+                while let Some(&(f, _)) = g.front() {
+                    if now.saturating_sub(f) >= GRACE_FRAMES {
+                        if let Some((_, a)) = g.pop_front() {
+                            expired.push(a);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            drop(expired);
         }
 
         pub(super) fn title_memory_freed(&self, start: u64, len: u64) {
@@ -862,12 +982,13 @@ mod host {
                 keys.into_iter().filter_map(|k| map.remove(&k)).collect()
             };
             let (n, tlas) = (gone.len(), gone.iter().filter(|e| e.kind == AsKind::Tlas).count());
-            // The map's holds go (retired after what is submitted).
-            drop(gone);
+            for e in gone {
+                self.defer_old(Some(e));
+            }
             self.slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|&va, _| !(start <= va && va < end));
+                .evict_range(start, end);
             if n > 0 {
                 STATS[S_EVICT].fetch_add(n as u64, Ordering::Relaxed);
                 tracing::debug!(n, tlas, start, len, "vk RT: structures evicted (title memory freed)");
@@ -924,14 +1045,14 @@ mod host {
                         }
                     }
                 }
-                VkRtOp::Copy { dest, src, mode } => self.copy(dest, src, mode),
+                VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
             }
             done
         }
 
         /// A clone or compaction (and a deserialisation of a structure we
         /// hold): the destination names the source's host structure.
-        fn copy(&self, dest: u64, src: u64, mode: u32) {
+        fn copy(&self, cb: vk::CommandBuffer, dest: u64, src: u64, mode: u32) {
             // 0 CLONE, 1 COMPACT, 4 DESERIALIZE: 2 and 3 write console memory
             // we never use.
             if !matches!(mode, 0 | 1 | 4) {
@@ -948,9 +1069,9 @@ mod host {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(dest, Entry { kind, accel });
-            drop(old);
+            self.defer_old(old);
             if kind == AsKind::Tlas {
-                self.refresh_slots(dest, address);
+                self.refresh_slots(cb, dest, address);
             }
             count(S_COPY, "structure copies");
         }
@@ -1021,7 +1142,7 @@ mod host {
                         accel: owned,
                     },
                 );
-            drop(old);
+            self.defer_old(old);
             done.named.extend(named);
             postbuild(b, size, done);
             count(S_BLAS, "BLAS builds");
@@ -1073,6 +1194,20 @@ mod host {
                 };
                 table.write_to(words);
                 let tlas = rt::new_tlas(dev, count_in).map_err(|e| e.to_string())?;
+                // Ensure the title's GPU-written instance descriptors are visible
+                // to the compute remap shader before `remap_and_build_tlas`.
+                let pre = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+                // SAFETY: `cb` is recording outside a render pass.
+                unsafe {
+                    dev.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&pre),
+                    );
+                }
                 if let Err(e) = rt::remap::remap_and_build_tlas(
                     dev,
                     cb,
@@ -1117,8 +1252,8 @@ mod host {
                         accel: owned,
                     },
                 );
-            drop(old);
-            self.refresh_slots(b.dest_va, address);
+            self.defer_old(old);
+            self.refresh_slots(cb, b.dest_va, address);
             done.named.push(Range::new(b.instance_descs_va, bytes));
             postbuild(b, size, done);
             count(S_TLAS, "TLAS builds");
