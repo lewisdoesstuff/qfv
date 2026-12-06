@@ -598,11 +598,44 @@ pub(crate) const S_HIT: usize = 5;
 pub(crate) const S_EMPTY: usize = 6;
 pub(crate) const S_EVICT: usize = 7;
 
+pub(crate) static SKIP_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+pub(crate) const W_BLAS_EMPTY: usize = 0;
+pub(crate) const W_BLAS_INACTIVE: usize = 1;
+pub(crate) const W_BLAS_ERR: usize = 2;
+pub(crate) const W_TLAS_EMPTY: usize = 3;
+pub(crate) const W_TLAS_RESOLVE: usize = 4;
+pub(crate) const W_TLAS_ERR: usize = 5;
+pub(crate) const W_GEOM_AABB: usize = 6;
+pub(crate) const W_GEOM_VFMT16: usize = 7;
+pub(crate) const W_GEOM_VFMT_OTHER: usize = 8;
+pub(crate) const W_GEOM_IFMT53: usize = 9;
+pub(crate) const W_GEOM_IFMT_OTHER: usize = 10;
+pub(crate) const W_GEOM_RESOLVE: usize = 11;
+
 /// Counts one event, and says the first of each power of two.
 fn count(i: usize, what: &str) {
     let n = STATS[i].fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        tracing::info!(count = n, "vk RT: {what}");
+        if i == S_SKIPPED && n >= 128 {
+            tracing::info!(
+                count = n,
+                blas_empty = SKIP_WHY[W_BLAS_EMPTY].load(Ordering::Relaxed),
+                blas_inactive = SKIP_WHY[W_BLAS_INACTIVE].load(Ordering::Relaxed),
+                blas_err = SKIP_WHY[W_BLAS_ERR].load(Ordering::Relaxed),
+                tlas_empty = SKIP_WHY[W_TLAS_EMPTY].load(Ordering::Relaxed),
+                tlas_resolve = SKIP_WHY[W_TLAS_RESOLVE].load(Ordering::Relaxed),
+                tlas_err = SKIP_WHY[W_TLAS_ERR].load(Ordering::Relaxed),
+                geom_aabb = SKIP_WHY[W_GEOM_AABB].load(Ordering::Relaxed),
+                geom_vfmt16 = SKIP_WHY[W_GEOM_VFMT16].load(Ordering::Relaxed),
+                geom_vfmt_other = SKIP_WHY[W_GEOM_VFMT_OTHER].load(Ordering::Relaxed),
+                geom_ifmt53 = SKIP_WHY[W_GEOM_IFMT53].load(Ordering::Relaxed),
+                geom_ifmt_other = SKIP_WHY[W_GEOM_IFMT_OTHER].load(Ordering::Relaxed),
+                geom_resolve = SKIP_WHY[W_GEOM_RESOLVE].load(Ordering::Relaxed),
+                "vk RT: {what}"
+            );
+        } else {
+            tracing::info!(count = n, "vk RT: {what}");
+        }
     }
 }
 
@@ -1086,6 +1119,7 @@ mod host {
             done: &mut Executed,
         ) -> bool {
             if b.dest_va == 0 || b.geometries.is_empty() {
+                SKIP_WHY[W_BLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             let mut named = Vec::new();
@@ -1094,11 +1128,16 @@ mod host {
                 .geometries
                 .iter()
                 .map(|g| {
-                    let r = resolve_geometry(g, |addr, len| {
-                        let r = self.b.resolve(snap, addr, Some(len)).ok()?;
-                        named.push(Range::new(addr, len));
-                        Some(r.address)
-                    });
+                    let r = resolve_geometry_ext(
+                        g,
+                        true,
+                        Some((&self.b.dev, scratch)),
+                        |addr, len| {
+                            let r = self.b.resolve(snap, addr, Some(len)).ok()?;
+                            named.push(Range::new(addr, len));
+                            Some(r.address)
+                        },
+                    );
                     if r.is_none() {
                         inactive += 1;
                     }
@@ -1108,6 +1147,7 @@ mod host {
             // An inactive geometry (no triangles) keeps its place; it needs a
             // valid address to point at: the first real vertex buffer.
             let Some(spare) = geoms.iter().flatten().map(|g| g.vertices).next() else {
+                SKIP_WHY[W_BLAS_INACTIVE].fetch_add(1, Ordering::Relaxed);
                 return false;
             };
             let geoms: Vec<Geometry> = geoms
@@ -1120,6 +1160,7 @@ mod host {
             let accel = match rt::build_blas(&self.b.dev, cb, scratch, &geoms) {
                 Ok(a) => a,
                 Err(e) => {
+                    SKIP_WHY[W_BLAS_ERR].fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %e, dest = %format_args!("{:#x}", b.dest_va), "vk RT: a BLAS build failed");
                     return false;
                 }
@@ -1160,10 +1201,12 @@ mod host {
         ) -> bool {
             let count_in = b.num_descs;
             if b.dest_va == 0 || count_in == 0 || b.instance_descs_va == 0 {
+                SKIP_WHY[W_TLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             let bytes = u64::from(count_in) * 64;
             let Ok(src) = self.b.resolve(snap, b.instance_descs_va, Some(bytes)) else {
+                SKIP_WHY[W_TLAS_RESOLVE].fetch_add(1, Ordering::Relaxed);
                 return false;
             };
             // The console BLAS addresses the manager knows, and the host
@@ -1177,6 +1220,7 @@ mod host {
                     .unzip()
             };
             let Some(table) = remap_table(&entries) else {
+                SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(entries = entries.len(), "vk RT: the BLAS remap table cannot be placed");
                 return false;
             };
@@ -1283,14 +1327,301 @@ mod host {
         }
     }
 
+    /// Readable byte length starting at `addr` (up to `max_bytes`), after
+    /// materializing any soft-view mappings so `VirtualQuery` sees committed
+    /// title memory.
+    fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemBasicInfo {
+            base_address: usize,
+            allocation_base: usize,
+            allocation_protect: u32,
+            partition_id: u16,
+            _pad: u16,
+            region_size: usize,
+            state: u32,
+            protect: u32,
+            ty: u32,
+            _pad2: u32,
+        }
+        unsafe extern "system" {
+            fn VirtualQuery(
+                address: *const std::ffi::c_void,
+                buffer: *mut MemBasicInfo,
+                length: usize,
+            ) -> usize;
+        }
+        const MEM_COMMIT: u32 = 0x1000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_GUARD: u32 = 0x100;
+
+        if addr == 0 || max_bytes == 0 {
+            return 0;
+        }
+        let mut total = 0u64;
+        let mut cur = addr;
+        while total < max_bytes {
+            let mut mbi = MemBasicInfo::default();
+            // SAFETY: plain VirtualQuery into stack struct.
+            let got = unsafe {
+                VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>())
+            };
+            if got == 0 || mbi.state != MEM_COMMIT {
+                break;
+            }
+            let prot = mbi.protect;
+            if (prot & PAGE_NOACCESS) != 0 || (prot & PAGE_GUARD) != 0 {
+                break;
+            }
+            let region_end = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
+            if region_end <= cur {
+                break;
+            }
+            let avail = (region_end - cur).min(max_bytes - total);
+            total += avail;
+            cur += avail;
+        }
+        total
+    }
+
+    fn title_readable(addr: u64, len: u64) -> bool {
+        len > 0 && readable_len(addr, len) >= len
+    }
+
+    /// The bits of `1e10` as an `f32`: components farther than this (or
+    /// non-finite) become NaN so Vulkan AS builds treat the triangle as
+    /// inactive rather than hanging/corrupting BVH bounds.
+    const FAR_BITS: u32 = 0x5015_02F9;
+    const NAN_BITS: u32 = 0x7FC0_0000;
+
+    fn sane_position(p: [f32; 3]) -> [f32; 3] {
+        if p.iter().any(|c| c.to_bits() & 0x7FFF_FFFF > FAR_BITS) {
+            [f32::from_bits(NAN_BITS); 3]
+        } else {
+            p
+        }
+    }
+
+    struct MeshletLayout {
+        ib: u64,
+        num_meshlets: u32,
+        tris: u32,
+        packed_tris_off: u64,
+        vertex_indices_off: u64,
+        max_vi_u16s: u64,
+    }
+
+    fn meshlet_layout(ib_va: u64, icount: u32) -> Option<MeshletLayout> {
+        let ib = ib_va & !3;
+        let req_tris = icount / 3;
+        if ib == 0 || req_tris == 0 || !title_readable(ib, 12) {
+            return None;
+        }
+        // SAFETY: `title_readable(ib, 12)` verified.
+        let (w0, w1) = unsafe {
+            let p = ib as *const u32;
+            (p.read_unaligned(), p.add(1).read_unaligned())
+        };
+        let num_meshlets = w0 & 0x1_FFFF;
+        let num_packed_tris = w1;
+        let tris = req_tris.min(num_packed_tris);
+        if num_meshlets == 0 || tris == 0 {
+            return None;
+        }
+        let packed_tris_off = 12u64.checked_add(u64::from(num_meshlets) * 16)?;
+        let vertex_indices_off = packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)?;
+        if !title_readable(ib, vertex_indices_off) {
+            return None;
+        }
+        let vi_addr = ib.checked_add(vertex_indices_off)?;
+        let max_vi_u16s = readable_len(vi_addr, (0x1_FFFF + 0x7F + 1) * 2) / 2;
+        if max_vi_u16s == 0 {
+            return None;
+        }
+        Some(MeshletLayout {
+            ib,
+            num_meshlets,
+            tris,
+            packed_tris_off,
+            vertex_indices_off,
+            max_vi_u16s,
+        })
+    }
+
+    unsafe fn meshlet_triangle(l: &MeshletLayout, packed: u32) -> Option<[u64; 3]> {
+        let i0_loc = packed & 0x7F;
+        let i1_loc = (packed >> 7) & 0x7F;
+        let i2_loc = (packed >> 14) & 0x7F;
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id >= l.num_meshlets {
+            return None;
+        }
+        let m_off = 12u64 + u64::from(meshlet_id) * 16;
+        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
+        let (m0, m1) = unsafe {
+            let mp = (l.ib + m_off) as *const u32;
+            (mp.read_unaligned(), mp.add(1).read_unaligned())
+        };
+        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+        let max_loc = i0_loc.max(i1_loc).max(i2_loc);
+        if u64::from(base_vi + max_loc) >= l.max_vi_u16s {
+            return None;
+        }
+        Some([
+            u64::from(base_vi + i0_loc),
+            u64::from(base_vi + i1_loc),
+            u64::from(base_vi + i2_loc),
+        ])
+    }
+
+    /// Decodes a title meshlet-compressed index buffer (`IndexFormat == 53`)
+    /// directly into `scratch` as standard `UINT16` indices.
+    fn decode_meshlet_ib(
+        dev: &victory_vk::device::Device,
+        scratch: &mut BuildScratch,
+        ib_va: u64,
+        icount: u32,
+        vertex_count: u32,
+        flip_winding: bool,
+    ) -> Option<(vk::DeviceAddress, u32)> {
+        if vertex_count == 0 {
+            return None;
+        }
+        let l = meshlet_layout(ib_va, icount)?;
+        let bytes = u64::from(l.tris) * 6;
+        let (dst_va, dst_ptr) = scratch.stage(dev, bytes, 16).ok()?;
+        let packed_ptr = (l.ib + l.packed_tris_off) as *const u32;
+        let vi_ptr = (l.ib + l.vertex_indices_off) as *const u16;
+        let out = dst_ptr.cast::<u16>();
+        for t in 0..l.tris as usize {
+            // SAFETY: `meshlet_layout` verified all packed triangles readable.
+            let packed = unsafe { packed_ptr.add(t).read_unaligned() };
+            // SAFETY: `l` is verified readable; `out` has `l.tris * 3` u16s.
+            let (v0, v1, v2) = if let Some(v) = unsafe { meshlet_triangle(&l, packed) } {
+                let (mut a, b, mut c) = unsafe {
+                    (
+                        vi_ptr.add(v[0] as usize).read_unaligned(),
+                        vi_ptr.add(v[1] as usize).read_unaligned(),
+                        vi_ptr.add(v[2] as usize).read_unaligned(),
+                    )
+                };
+                if flip_winding {
+                    std::mem::swap(&mut a, &mut c);
+                }
+                if u32::from(a) < vertex_count
+                    && u32::from(b) < vertex_count
+                    && u32::from(c) < vertex_count
+                {
+                    (a, b, c)
+                } else {
+                    (0, 0, 0)
+                }
+            } else {
+                (0, 0, 0)
+            };
+            // SAFETY: `t * 3 + 2 < l.tris * 3`, host-visible coherent scratch.
+            unsafe {
+                out.add(t * 3).write(v0);
+                out.add(t * 3 + 1).write(v1);
+                out.add(t * 3 + 2).write(v2);
+            }
+        }
+        Some((dst_va, l.tris))
+    }
+
+    /// Decodes a title 24-24-16 quantized vertex buffer (`VertexFormat == 16`,
+    /// 8 bytes/vertex with 32-byte header at `vb_va - 0x20`) directly into
+    /// `scratch` as `R32G32B32_SFLOAT` (`stride = 12`).
+    fn decode_quant24_vb(
+        dev: &victory_vk::device::Device,
+        scratch: &mut BuildScratch,
+        vb_va: u64,
+        vcount: u32,
+        stride: u64,
+    ) -> Option<vk::DeviceAddress> {
+        let actual_stride = (stride & 0x7FFF).max(8);
+        if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
+            return None;
+        }
+        let vbytes = u64::from(vcount.saturating_sub(1))
+            .checked_mul(actual_stride)?
+            .checked_add(8)?;
+        if !title_readable(vb_va, vbytes) {
+            return None;
+        }
+        // SAFETY: `title_readable(vb_va - 0x20, 0x20)` verified.
+        let (bias, swizzle, scale) = unsafe {
+            let h = (vb_va - 0x20) as *const u32;
+            (
+                [
+                    f32::from_bits(h.read_unaligned()),
+                    f32::from_bits(h.add(1).read_unaligned()),
+                    f32::from_bits(h.add(2).read_unaligned()),
+                ],
+                h.add(3).read_unaligned(),
+                [
+                    f32::from_bits(h.add(4).read_unaligned()),
+                    f32::from_bits(h.add(5).read_unaligned()),
+                    f32::from_bits(h.add(6).read_unaligned()),
+                ],
+            )
+        };
+        if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
+            return None;
+        }
+        let bytes = u64::from(vcount) * 12;
+        let (dst_va, dst_ptr) = scratch.stage(dev, bytes, 16).ok()?;
+        let out = dst_ptr.cast::<f32>();
+        for i in 0..vcount as usize {
+            // SAFETY: `title_readable(vb_va, vbytes)` verified.
+            let (w0, w1) = unsafe {
+                let p = (vb_va + (i as u64) * actual_stride) as *const u32;
+                (p.read_unaligned(), p.add(1).read_unaligned())
+            };
+            let q0 = w0 >> 8;
+            let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+            let q2 = w1 >> 16;
+            let a = scale[0].mul_add(q0 as f32, bias[0]);
+            let b = scale[1].mul_add(q1 as f32, bias[1]);
+            let c = scale[2].mul_add(q2 as f32, bias[2]);
+            let pos = sane_position(match swizzle {
+                0 => [c, b, a],
+                1 => [b, c, a],
+                _ => [a, b, c],
+            });
+            // SAFETY: `i * 3 + 2 < vcount * 3`, host-visible coherent scratch.
+            unsafe {
+                out.add(i * 3).write(pos[0]);
+                out.add(i * 3 + 1).write(pos[1]);
+                out.add(i * 3 + 2).write(pos[2]);
+            }
+        }
+        Some(dst_va)
+    }
+
     /// The BLAS geometry of a console one, with `resolve(title address,
     /// bytes)` giving the card address of a buffer; `None`: the geometry
     /// cannot be given (an unsupported format, an empty or unresolved buffer,
     /// procedural primitives) and stays inactive.
     pub(super) fn resolve_geometry(
         g: &OwnedGeometry,
+        resolve: impl FnMut(u64, u64) -> Option<vk::DeviceAddress>,
+    ) -> Option<Geometry> {
+        resolve_geometry_ext(g, false, None, resolve)
+    }
+
+    fn resolve_geometry_ext(
+        g: &OwnedGeometry,
+        record_why: bool,
+        mut decode: Option<(&victory_vk::device::Device, &mut BuildScratch)>,
         mut resolve: impl FnMut(u64, u64) -> Option<vk::DeviceAddress>,
     ) -> Option<Geometry> {
+        let note = |idx: usize| {
+            if record_why {
+                SKIP_WHY[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        };
         let OwnedGeometry::Triangles {
             flags,
             index_format,
@@ -1303,37 +1634,88 @@ mod host {
             ..
         } = *g
         else {
+            note(W_GEOM_AABB);
             return None;
         };
-        let vf = super::vertex_format(console_vfmt)?;
         if vertex_count == 0 || vertex_buffer == 0 {
+            note(W_GEOM_RESOLVE);
             return None;
         }
-        // The title's stride field carries other bits above 15.
-        let stride = (vertex_stride & 0x7FFF).max(vf.bytes);
-        if stride % vf.align != 0 || vertex_buffer % vf.align != 0 {
-            return None;
-        }
-        let vertex_len = u64::from(vertex_count - 1) * stride + vf.bytes;
-        let (indices, triangles) = if index_count > 0 {
-            let (ty, index_bytes) = super::index_type(index_format)?;
-            let n = u64::from(index_count / 3) * 3;
-            if index_buffer == 0 || index_buffer % index_bytes != 0 || n == 0 {
+        // Bit 15 of vertex_stride is the title's winding-flip flag for meshlet IBs.
+        let flip_winding = (vertex_stride & 0x8000) != 0;
+        let (vertices, stride, vk_vfmt) = if console_vfmt == TITLE_QUANT24_VFMT {
+            let Some((dev, scratch)) = decode.as_mut() else {
+                note(W_GEOM_VFMT16);
+                return None;
+            };
+            let Some(addr) = decode_quant24_vb(dev, scratch, vertex_buffer, vertex_count, vertex_stride)
+            else {
+                note(W_GEOM_VFMT16);
+                return None;
+            };
+            (addr, 12u64, vk::Format::R32G32B32_SFLOAT)
+        } else {
+            let Some(vf) = super::vertex_format(console_vfmt) else {
+                note(W_GEOM_VFMT_OTHER);
+                return None;
+            };
+            let stride = (vertex_stride & 0x7FFF).max(vf.bytes);
+            if stride % vf.align != 0 || vertex_buffer % vf.align != 0 {
+                note(W_GEOM_RESOLVE);
                 return None;
             }
-            let at = resolve(index_buffer, n * index_bytes)?;
-            (Some((at, ty)), index_count / 3)
+            let vertex_len = u64::from(vertex_count - 1) * stride + vf.bytes;
+            let Some(addr) = resolve(vertex_buffer, vertex_len) else {
+                note(W_GEOM_RESOLVE);
+                return None;
+            };
+            (addr, stride, vf.format)
+        };
+        let (indices, triangles) = if index_count > 0 {
+            if index_format == TITLE_MESHLET_IFMT {
+                let Some((dev, scratch)) = decode.as_mut() else {
+                    note(W_GEOM_IFMT53);
+                    return None;
+                };
+                let Some((at, tris)) = decode_meshlet_ib(
+                    dev,
+                    scratch,
+                    index_buffer,
+                    index_count,
+                    vertex_count,
+                    flip_winding,
+                ) else {
+                    note(W_GEOM_IFMT53);
+                    return None;
+                };
+                (Some((at, vk::IndexType::UINT16)), tris)
+            } else {
+                let Some((ty, index_bytes)) = super::index_type(index_format) else {
+                    note(W_GEOM_IFMT_OTHER);
+                    return None;
+                };
+                let n = u64::from(index_count / 3) * 3;
+                if index_buffer == 0 || index_buffer % index_bytes != 0 || n == 0 {
+                    note(W_GEOM_RESOLVE);
+                    return None;
+                }
+                let Some(at) = resolve(index_buffer, n * index_bytes) else {
+                    note(W_GEOM_RESOLVE);
+                    return None;
+                };
+                (Some((at, ty)), index_count / 3)
+            }
         } else {
             (None, vertex_count / 3)
         };
         if triangles == 0 {
+            note(W_GEOM_RESOLVE);
             return None;
         }
-        let vertices = resolve(vertex_buffer, vertex_len)?;
         Some(Geometry {
             vertices,
             vertex_stride: stride,
-            vertex_format: vf.format,
+            vertex_format: vk_vfmt,
             max_vertex: vertex_count - 1,
             indices,
             triangles,
@@ -1346,7 +1728,51 @@ mod host {
     fn shape_geometries(geometries: &[OwnedGeometry]) -> Vec<Geometry> {
         let shaped: Vec<Option<Geometry>> = geometries
             .iter()
-            .map(|g| resolve_geometry(g, |_, _| Some(0x1000)))
+            .map(|g| {
+                let OwnedGeometry::Triangles {
+                    flags,
+                    index_format,
+                    vertex_format: console_vfmt,
+                    index_count,
+                    vertex_count,
+                    vertex_stride,
+                    ..
+                } = *g
+                else {
+                    return None;
+                };
+                if vertex_count == 0 {
+                    return None;
+                }
+                let (stride, vk_vfmt) = if console_vfmt == TITLE_QUANT24_VFMT {
+                    (12u64, vk::Format::R32G32B32_SFLOAT)
+                } else {
+                    let vf = super::vertex_format(console_vfmt)?;
+                    ((vertex_stride & 0x7FFF).max(vf.bytes), vf.format)
+                };
+                let (indices, triangles) = if index_count > 0 {
+                    let ty = if index_format == TITLE_MESHLET_IFMT {
+                        vk::IndexType::UINT16
+                    } else {
+                        super::index_type(index_format)?.0
+                    };
+                    (Some((0x1000, ty)), index_count / 3)
+                } else {
+                    (None, vertex_count / 3)
+                };
+                if triangles == 0 {
+                    return None;
+                }
+                Some(Geometry {
+                    vertices: 0x1000,
+                    vertex_stride: stride,
+                    vertex_format: vk_vfmt,
+                    max_vertex: vertex_count - 1,
+                    indices,
+                    triangles,
+                    opaque: flags & 1 != 0,
+                })
+            })
             .collect();
         if shaped.iter().all(Option::is_none) {
             return Vec::new();

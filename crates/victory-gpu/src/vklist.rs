@@ -2787,7 +2787,11 @@ fn target_view(
     let own =
         crate::vk_tex::image_dxgi(plain.flags, victory_decode::format::pc_format(plain.format));
     let w = words.unwrap_or([own, if depth { 3 } else { 4 }, 0, 0, 0, 0]);
-    let dxgi = crate::vkdesc::view_dxgi(own, w[0]);
+    let dxgi = if w[0] == 0 {
+        own
+    } else {
+        victory_decode::format::pc_format(w[0])
+    };
     let info = victory_vk::fmt::from_dxgi(dxgi).ok_or(TargetErr::Format)?;
     if !renderable(b, info.vk, depth) {
         static LOGGED: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());

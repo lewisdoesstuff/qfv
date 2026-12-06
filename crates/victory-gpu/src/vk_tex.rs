@@ -412,12 +412,8 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
     // unordered access is made in the D3D12 path's stand-in (`STAND_INS`:
     // 86/115 -> 28 RGBA8, 67 -> 10 RGBA16F); its views name it too
     // (`vkdesc::view_dxgi`). `VICTORY_VK_STAND_INS=0`: off.
-    if flags & 5 != 0 && stand_ins_on() {
-        match dxgi {
-            86 | 115 => return 28,
-            67 => return 10,
-            _ => {}
-        }
+    if flags & 4 != 0 && matches!(dxgi, 86 | 115) && stand_ins_on() {
+        return 28;
     }
     if flags & 2 == 0 || !on {
         return dxgi;
