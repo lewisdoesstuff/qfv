@@ -1126,11 +1126,14 @@ fn conversion_depth_stencil_has_no_source_planes() {
 }
 
 #[test]
-fn conversion_3d_thick_has_no_source_slabs_and_a_single_slab_has() {
-    // 64^3 RGBA8 in 64 KiB blocks: four slabs, a mip is not one byte range.
+fn conversion_3d_thick_and_single_slab_both_have_sources() {
+    // 64^3 RGBA8 in 64 KiB blocks: four slabs; subresource 0 spans all four slabs.
     let (td, why) = texture_desc(&volume(64, 64, 1, 9), A).unwrap();
-    assert_eq!(why, Some(NoSource::Slabs));
-    assert!(td.source.is_none());
+    assert_eq!(why, None);
+    let src = td.source.expect("multi-slab 3-D texture must have a source");
+    assert_eq!(src.subresources.len(), 1);
+    assert_eq!(src.subresources[0].0, 0);
+    assert!(src.subresources[0].1 >= 64 * 64 * 64 * 4);
     assert_eq!(td.image_type, vk::ImageType::TYPE_3D);
     assert_eq!(td.layers, 1, "a 3-D image has no layers");
     assert_eq!(

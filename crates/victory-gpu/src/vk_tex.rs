@@ -362,8 +362,6 @@ pub(crate) fn texture_desc(
         Some(NoSource::NotAddressable)
     } else if s.planes > 1 {
         Some(NoSource::Planes)
-    } else if s.slabs > 1 {
-        Some(NoSource::Slabs)
     } else {
         None
     };
@@ -410,12 +408,16 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
     // Main 12-03 (Neon's review; run 1231: the sun's tiled cascade shadow
     // mask, 2560x1440 B5G5R5A1, is written as unordered access, and NVIDIA
     // has no storage for A1R5G5B5: every write dropped, all shadowed): a
-    // 16-bit colour texture the card writes as unordered access is made in
-    // the D3D12 path's stand-in, RGBA8 (`victory_decode::format::STAND_INS`);
-    // its views name it too (`vkdesc::view_dxgi`). `VICTORY_VK_STAND_INS=0`:
-    // off.
-    if flags & 4 != 0 && matches!(dxgi, 86 | 115) && stand_ins_on() {
-        return 28;
+    // 16-bit colour or R9G9B9E5 texture the card renders to or writes as
+    // unordered access is made in the D3D12 path's stand-in (`STAND_INS`:
+    // 86/115 -> 28 RGBA8, 67 -> 10 RGBA16F); its views name it too
+    // (`vkdesc::view_dxgi`). `VICTORY_VK_STAND_INS=0`: off.
+    if flags & 5 != 0 && stand_ins_on() {
+        match dxgi {
+            86 | 115 => return 28,
+            67 => return 10,
+            _ => {}
+        }
     }
     if flags & 2 == 0 || !on {
         return dxgi;

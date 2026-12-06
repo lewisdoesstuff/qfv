@@ -1409,9 +1409,12 @@ pub(crate) fn view_dxgi(image_dxgi: u32, format: u32) -> u32 {
     if format == 0 {
         image_dxgi
     } else if image_dxgi == 28 && matches!(pc_format(format), 86 | 115) {
-        // The RGBA8 stand-in of a 16-bit colour storage texture
+        // The RGBA8 stand-in of a 16-bit colour RT/storage texture
         // (`vk_tex::image_dxgi`): its views name the stand-in.
         28
+    } else if image_dxgi == 10 && pc_format(format) == 67 {
+        // The RGBA16F stand-in of an R9G9B9E5 RT/storage texture.
+        10
     } else {
         pc_format(format)
     }

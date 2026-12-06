@@ -153,7 +153,12 @@ pub fn source_layout(desc: &Desc) -> Option<SourceLayout> {
                 .filter(|&o| o > m.offset)
                 .min()
                 .unwrap_or(plane.slice_size);
-            (m.offset, next - m.offset)
+            if three_d && plane.slices > 1 {
+                let end = u64::from(plane.slices - 1) * plane.slice_size + next;
+                (m.offset, end - m.offset)
+            } else {
+                (m.offset, next - m.offset)
+            }
         })
         .collect();
     let subresources = (0..u64::from(layers))
