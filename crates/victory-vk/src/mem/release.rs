@@ -328,7 +328,7 @@ fn reclaim_cold(
             "vk card memory by allocator"
         );
     }
-    if !cfg.on || pool_free >= (cfg.max_pages as u64 * PAGE) / 2 {
+    if !cfg.on || pool_free >= (cfg.max_pages as u64 * PAGE) * 2 {
         return Vec::new();
     }
     let last = LAST_MS.load(Ordering::Relaxed);

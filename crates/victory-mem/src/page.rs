@@ -1334,24 +1334,51 @@ impl PageTable {
             return Vec::new();
         }
         let inner = self.lock();
-        let mut cold: Vec<(u32, PhysPage)> = inner
-            .backed
-            .iter()
-            .filter_map(|(phys, info)| {
-                let age = now.wrapping_sub(info.stamp);
-                if age <= frames || age >= 0x8000_0000 {
-                    return None;
-                }
-                let pinned = inner
-                    .aliases
-                    .get(phys)
-                    .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
-                (!pinned).then_some((age, *phys))
-            })
-            .collect();
-        cold.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Count total live pages and cold unpinned pages per `Backing::block`
+        // so we prioritize 100%-drainable blocks (where evicting all cold pages
+        // empties the entire Vulkan memory block for `vkFreeMemory`).
+        let mut block_total: HashMap<u32, u32> = HashMap::default();
+        let mut block_cold: HashMap<u32, u32> = HashMap::default();
+        let mut cold: Vec<(u32, u32, PhysPage)> = Vec::new();
+        for (phys, info) in &inner.backed {
+            let blk = info.backing.block;
+            *block_total.entry(blk).or_insert(0) += 1;
+            let age = now.wrapping_sub(info.stamp);
+            if age <= frames || age >= 0x8000_0000 {
+                continue;
+            }
+            let pinned = inner
+                .aliases
+                .get(phys)
+                .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
+            if !pinned {
+                *block_cold.entry(blk).or_insert(0) += 1;
+                cold.push((blk, age, *phys));
+            }
+        }
+        // Order:
+        // 1. 100%-drainable blocks first (`total == cold`), smallest live count
+        //    first so one reclaim pass frees the maximum number of whole blocks.
+        // 2. Non-drainable blocks by oldest page age first (classic LRU).
+        cold.sort_unstable_by(|a, b| {
+            let rem_a = block_total[&a.0].saturating_sub(block_cold[&a.0]);
+            let rem_b = block_total[&b.0].saturating_sub(block_cold[&b.0]);
+            let drain_a = rem_a == 0;
+            let drain_b = rem_b == 0;
+            drain_b
+                .cmp(&drain_a)
+                .then_with(|| {
+                    if drain_a {
+                        block_total[&a.0].cmp(&block_total[&b.0]).then(a.0.cmp(&b.0))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then(b.1.cmp(&a.1))
+                .then(a.2.cmp(&b.2))
+        });
         cold.truncate(limit);
-        cold.into_iter().map(|(_, phys)| phys).collect()
+        cold.into_iter().map(|(_, _, phys)| phys).collect()
     }
 
     /// Forgets the backing of `pages` (budget reclaim). Skips pages that

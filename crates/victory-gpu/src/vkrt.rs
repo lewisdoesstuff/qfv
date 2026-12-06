@@ -556,6 +556,17 @@ pub fn forget_slot(heap_slot: u32) {
     let _ = heap_slot;
 }
 
+/// Mirrors a descriptor range copy `[from, from + count) -> [to, to + count)`
+/// in the TLAS slot-refresh table so future GPU-timeline `refresh_slots`
+/// updates reach copied slots too.
+pub fn copy_slots(to: u32, from: u32, count: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(m) = host::manager() {
+        m.copy_slots(to, from, count);
+    }
+    let _ = (to, from, count);
+}
+
 /// The host TLAS address of console structure `console_va`: the structure's
 /// if built, else the empty one (every ray misses); 0 when hardware RT is
 /// not active.
@@ -675,13 +686,23 @@ mod host {
     /// everything submitted so far.
     pub(super) struct Owned {
         accel: Option<Accel>,
+        /// For a TLAS: every BLAS whose device address was in the remap table
+        /// when this TLAS was built. Kept alive until this TLAS itself is
+        /// retired so an infrequently-rebuilt TLAS can never trace into a freed
+        /// BLAS buffer (runs 1567/1569 `CS_RaytracingResolve` UAF).
+        _refs: Vec<Arc<Owned>>,
         b: &'static Backend,
     }
 
     impl Owned {
         fn new(b: &'static Backend, accel: Accel) -> Arc<Owned> {
+            Self::with_refs(b, accel, Vec::new())
+        }
+
+        fn with_refs(b: &'static Backend, accel: Accel, refs: Vec<Arc<Owned>>) -> Arc<Owned> {
             Arc::new(Owned {
                 accel: Some(accel),
+                _refs: refs,
                 b,
             })
         }
@@ -1193,6 +1214,20 @@ mod host {
             slots.remove_slot(heap_slot);
         }
 
+        pub(super) fn copy_slots(&self, to: u32, from: u32, count: u32) {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let src_vas: Vec<Option<u64>> = (0..count)
+                .map(|i| slots.by_slot.get(&(from + i)).copied())
+                .collect();
+            for (i, va) in src_vas.into_iter().enumerate() {
+                let dst = to + i as u32;
+                match va {
+                    Some(v) => slots.set(dst, v),
+                    None => slots.remove_slot(dst),
+                }
+            }
+        }
+
         /// The heap slots naming `console_va` are written on `cb` (GPU timeline,
         /// after the TLAS build's barrier) so in-flight GPU work never reads an
         /// unbuilt TLAS.
@@ -1540,11 +1575,10 @@ mod host {
                 }
             };
             let size = tlas.size;
-            let owned = Owned::new(self.b, tlas);
+            let owned = Owned::with_refs(self.b, tlas, refs);
             let address = owned.address();
             {
                 let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
-                held.extend(refs);
                 held.push(owned.clone());
             }
             if let Some(lt) = liveness_table {

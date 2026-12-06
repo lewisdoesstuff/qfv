@@ -3540,13 +3540,20 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
             )
         })
         .collect();
+    let mut touch_accel = false;
     for (i, &(k, s)) in saved.iter().enumerate() {
-        t.slots[second + i]
+        let prev = t.slots[second + i]
             .kind
-            .store(k, std::sync::atomic::Ordering::Release);
+            .swap(k, std::sync::atomic::Ordering::AcqRel);
+        if (k | prev) & HAS_ACCEL != 0 {
+            touch_accel = true;
+        }
         t.slots[second + i].seen.store(s, Relaxed);
     }
     drop(texture_map);
+    if touch_accel {
+        crate::vkrt::copy_slots(to, from, count_);
+    }
     // The copies name their ranges again; what they replaced is let go of.
     for slot in to..to + count_ {
         if let Some(r) = b.heap.title_of(slot) {

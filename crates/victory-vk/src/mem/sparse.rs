@@ -54,9 +54,9 @@ pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
 pub const PARK_SIZE: u64 = victory_mem::page::PARK_PAGES * PAGE;
 /// The sparse buffer's size: the pool and the parking pages.
 const BUFFER_SIZE: u64 = POOL_SIZE + PARK_SIZE;
-/// Backings per block of device-local memory (16 MiB: 4× finer than 64 MiB so
+/// Backings per block of device-local memory (8 MiB: 8× finer than 64 MiB so
 /// cold blocks empty completely and `vkFreeMemory` back to WDDM).
-pub const BLOCK_PAGES: u32 = 256;
+pub const BLOCK_PAGES: u32 = 128;
 
 /// The pre-touch region: one page in every 2 MiB.
 const REGION: u64 = 2 << 20;
@@ -625,8 +625,8 @@ impl SparsePool {
         }) {
             return 0;
         }
-        // Keep >= 256 free pages (16 MiB) after freeing a 64 MiB block.
-        const CUSHION: usize = 256;
+        // Keep >= 128 free pages (8 MiB) after freeing an empty block.
+        const CUSHION: usize = 128;
         let mut freed_blocks = 0u64;
         for i in 0..self.blocks.len() {
             if self.free_count < BLOCK_PAGES as usize + CUSHION {
