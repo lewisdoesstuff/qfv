@@ -3619,7 +3619,9 @@ fn bake_flush(t: &Textures) {
         rep.grows += r.grows;
         rep.finished += r.finished;
         rep.failed += r.failed;
-        if t.presence_backlog() == 0 && t.pending_swaps() == 0 {
+        if (t.presence_backlog() == 0 && t.pending_swaps() == 0)
+            || (r.grows == 0 && r.finished == 0 && t.pending_swaps() == 0)
+        {
             break;
         }
         if start.elapsed() >= Duration::from_millis(ms) {
