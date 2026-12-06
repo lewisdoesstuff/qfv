@@ -914,6 +914,7 @@ impl Shared {
             std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0")
         });
         let mut hot_flushed_val = [0u64; 3];
+        let mut ring_flushed_q = [false; 3];
         for b in batches {
             if r.is_ok() {
                 let qi = b.qi;
@@ -923,8 +924,12 @@ impl Shared {
                     fv != 0 && v >= fv
                 });
                 let skip_hot = skip_hot_on && (hot_flushed_val[qi] != 0 || wait_flushed);
-                match self.release(st, b, skip_hot) {
+                let skip_ring = ring_flushed_q[qi];
+                match self.release(st, b, skip_hot, skip_ring) {
                     Ok((mut ops, did_mem)) => {
+                        if did_mem {
+                            ring_flushed_q[qi] = true;
+                        }
                         if did_mem && !skip_hot && last_val != 0 {
                             hot_flushed_val[qi] = last_val;
                         }
@@ -976,6 +981,7 @@ impl Shared {
         st: &mut State,
         b: Batch,
         skip_hot: bool,
+        skip_ring: bool,
     ) -> Result<(Vec<(usize, crate::device::present::PresentOp)>, bool)> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1032,6 +1038,8 @@ impl Shared {
                 }
             };
             let mut p = mem.before_opts(dev, &refs, frame, skip_hot, &mut reserve)?;
+            p.skip_ring_sync = skip_ring;
+            p.queue_idx = qi as u8;
             if let Some(v) = p.binds_at {
                 // The bind went to Vulkan inside `before`.
                 sent[2] = v;

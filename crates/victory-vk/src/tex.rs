@@ -1199,16 +1199,74 @@ pub struct Uploaded {
     pub ring_full: bool,
 }
 
-/// [`record_upload`], also saying whether the ring ran out in this call.
-pub fn record_upload_ring(
-    d: &ash::Device,
-    cb: vk::CommandBuffer,
+/// CPU/staging work for one texture's upload, ready to emit into a command
+/// buffer via [`emit_uploads`]. Contains no `vk::CommandBuffer` state and is
+/// `Send`, so multiple textures can be staged and detiled in parallel before
+/// recording a single batched barrier + copy sequence.
+pub struct PreparedUpload {
+    image: vk::Image,
+    format: vk::Format,
+    jobs: Vec<Job>,
+    staged: Vec<Staged>,
+    gpu: Vec<Option<GpuSrc>>,
+    pub not_done: Vec<u32>,
+    pub ring_full: bool,
+    /// `(subresource, blake3_u64)` hashes computed for uploaded jobs when
+    /// re-upload dedup is enabled.
+    pub new_hashes: Vec<(u32, u64)>,
+    /// Source bytes skipped because the subresource's content hash matched
+    /// the previously uploaded bytes.
+    pub hash_skipped_bytes: u64,
+}
+
+impl PreparedUpload {
+    /// Cancels any ring pieces held by this prepared upload if it will not be
+    /// emitted.
+    pub fn cancel(self, ring: &crate::mem::staging::StagingRing) {
+        cancel(ring, &self.staged);
+        cancel_gpu(ring, &self.gpu);
+    }
+
+    /// Result summary matching [`record_upload_ring`].
+    pub fn uploaded(&self) -> Uploaded {
+        Uploaded {
+            not_done: self.not_done.clone(),
+            ring_full: self.ring_full,
+        }
+    }
+}
+
+/// Whether GPU detiling is enabled and its compute pipeline is ready on `d`.
+pub fn gpu_detile_ready(d: &ash::Device) -> bool {
+    gpu_detile_on() && detiler_for(d).is_some()
+}
+
+/// Phase 1 of [`record_upload_ring`]: resolves pages, takes staging ring space,
+/// copies title bytes, and runs CPU detiling (for subresources not handled by
+/// GPU detile). Touches no `vk::CommandBuffer`, so callers may run this in
+/// parallel across distinct textures and then call [`emit_uploads`] once.
+pub fn prepare_upload_ring(
     ring: &crate::mem::staging::StagingRing,
     engine: &victory_mem::Engine,
+    use_gpu_detile: bool,
     t: &Texture,
     subresources: &[u32],
-    tickets: &mut Vec<crate::mem::staging::Ticket>,
-) -> Result<Uploaded> {
+) -> Result<PreparedUpload> {
+    prepare_upload_ring_hashed(ring, engine, use_gpu_detile, t, subresources, None)
+}
+
+/// [`prepare_upload_ring`] with optional re-upload content-hash dedup.
+/// When `prev_hashes` is `Some(slice)`, each candidate subresource is hashed
+/// with `blake3` before taking staging ring space; any subresource whose hash
+/// matches `prev_hashes` is skipped cleanly (0 bytes staged, 0 GPU work).
+pub fn prepare_upload_ring_hashed(
+    ring: &crate::mem::staging::StagingRing,
+    engine: &victory_mem::Engine,
+    use_gpu_detile: bool,
+    t: &Texture,
+    subresources: &[u32],
+    prev_hashes: Option<&[(u32, u64)]>,
+) -> Result<PreparedUpload> {
     let Some(src) = &t.desc.source else {
         return Err(Error::Other(format!(
             "texture {:?} has no title source to upload",
@@ -1224,7 +1282,17 @@ pub fn record_upload_ring(
         .filter(|i| seen.insert(*i) && t.holds(*i))
         .collect();
     if asked.is_empty() {
-        return Ok(Uploaded::default());
+        return Ok(PreparedUpload {
+            image: t.image,
+            format: t.format,
+            jobs: Vec::new(),
+            staged: Vec::new(),
+            gpu: Vec::new(),
+            not_done: Vec::new(),
+            ring_full: false,
+            new_hashes: Vec::new(),
+            hash_skipped_bytes: 0,
+        });
     }
     let shape = shape(t, src)?;
     let class_b = match source_at(engine, src.address) {
@@ -1232,9 +1300,16 @@ pub fn record_upload_ring(
         SourceAt::InPlace => false,
         SourceAt::Homeless => {
             NOT_DONE_HOMELESS.fetch_add(asked.len() as u64, Ordering::Relaxed);
-            return Ok(Uploaded {
+            return Ok(PreparedUpload {
+                image: t.image,
+                format: t.format,
+                jobs: Vec::new(),
+                staged: Vec::new(),
+                gpu: Vec::new(),
                 not_done: asked,
                 ring_full: false,
+                new_hashes: Vec::new(),
+                hash_skipped_bytes: 0,
             });
         }
     };
@@ -1265,11 +1340,100 @@ pub fn record_upload_ring(
         jobs.push(Job { index, sub, pieces });
     }
 
+    // Optional re-upload content-hash dedup: skip unchanged subresources before
+    // allocating staging ring space or doing any GPU work.
+    let mut hash_skipped: HashSet<u32> = HashSet::new();
+    let mut hash_skipped_bytes = 0u64;
+    let mut new_hashes: Vec<(u32, u64)> = Vec::new();
+    let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
+    if let Some(prev) = prev_hashes
+        && !jobs.is_empty()
+        && !is_bar
+    {
+        if class_b {
+            let mine: Vec<&Piece> = jobs.iter().flat_map(|j| j.pieces.iter()).collect();
+            let (vas, pages) = distinct_pages(&mine);
+            let mut digests: Vec<Option<u64>> = vec![None; jobs.len()];
+            engine.with_page_bytes(&pages, &mut |ptrs| {
+                for (ji, job) in jobs.iter().enumerate() {
+                    let mut h = blake3::Hasher::new();
+                    let mut whole = true;
+                    for p in &job.pieces {
+                        let len = p.to - p.from;
+                        let ptr = vas
+                            .binary_search(&p.va)
+                            .ok()
+                            .and_then(|k| ptrs.get(k).copied().flatten());
+                        let Some(ptr) = ptr else {
+                            whole = false;
+                            break;
+                        };
+                        // SAFETY: `PageBytes` keeps `PAGE` bytes readable for this call.
+                        let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr().add(p.from), len) };
+                        h.update(slice);
+                    }
+                    if whole {
+                        let out = h.finalize();
+                        digests[ji] = Some(u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap()));
+                    }
+                }
+            });
+            let mut kept = Vec::with_capacity(jobs.len());
+            for (job, digest) in jobs.into_iter().zip(digests) {
+                if let Some(d) = digest {
+                    if prev.iter().any(|&(idx, old)| idx == job.index && old == d) {
+                        hash_skipped.insert(job.index);
+                        hash_skipped_bytes += job.sub.bytes();
+                        continue;
+                    }
+                    new_hashes.push((job.index, d));
+                }
+                kept.push(job);
+            }
+            jobs = kept;
+        } else {
+            let mut kept = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                let len = (job.sub.range.end - job.sub.range.start) as usize;
+                // SAFETY: class A title memory at its own address.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(job.sub.range.start as usize as *const u8, len)
+                };
+                let out = blake3::hash(slice);
+                let d = u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap());
+                if prev.iter().any(|&(idx, old)| idx == job.index && old == d) {
+                    hash_skipped.insert(job.index);
+                    hash_skipped_bytes += job.sub.bytes();
+                    continue;
+                }
+                new_hashes.push((job.index, d));
+                kept.push(job);
+            }
+            jobs = kept;
+        }
+        if jobs.is_empty() {
+            let not_done = asked
+                .into_iter()
+                .filter(|i| !hash_skipped.contains(i))
+                .collect();
+            return Ok(PreparedUpload {
+                image: t.image,
+                format: t.format,
+                jobs: Vec::new(),
+                staged: Vec::new(),
+                gpu: Vec::new(),
+                not_done,
+                ring_full: false,
+                new_hashes: Vec::new(),
+                hash_skipped_bytes,
+            });
+        }
+    }
+
     // Ring space, in order, until it runs out. A job the GPU detiles
     // (`VICTORY_VK_GPU_DETILE`, Stage 4B) also takes a second piece for the
     // raw tiled bytes; `staged[i]` stays the linear piece the image copy
     // reads, whichever side detiled it.
-    let detiler = if gpu_detile_on() { detiler_for(d) } else { None };
     let mut staged: Vec<Staged> = Vec::with_capacity(jobs.len());
     let mut gpu: Vec<Option<GpuSrc>> = Vec::with_capacity(jobs.len());
     let mut ring_full = false;
@@ -1277,7 +1441,11 @@ pub fn record_upload_ring(
         match ring.take(Direction::Up, job.sub.bytes(), STAGE_ALIGN) {
             Ok(s) => {
                 staged.push(s);
-                gpu.push(detiler.and_then(|_| gpu_source(ring, &shape, src.address, job)));
+                gpu.push(if use_gpu_detile {
+                    gpu_source(ring, &shape, src.address, job)
+                } else {
+                    None
+                });
             }
             Err(Error::Exhausted(_)) => {
                 ring_full = true;
@@ -1392,13 +1560,39 @@ pub fn record_upload_ring(
         return Err(e);
     }
 
-    // The GPU jobs: one dispatch each (raw piece -> linear piece), then one
-    // barrier, compute writes -> the image copies' reads. The source pieces
-    // were written by the host before the submission (visible without a
-    // barrier). Runs on the release's prelude command buffer, which is on the
-    // device's one universal queue family (`Device::new` makes one pool), so
-    // compute is allowed.
-    if let Some(det) = detiler.filter(|_| gpu.iter().any(Option::is_some)) {
+    let done: HashSet<u32> = jobs.iter().map(|j| j.index).collect();
+    // Only return hashes for jobs that actually fit in the staging ring.
+    new_hashes.retain(|(idx, _)| done.contains(idx));
+    let not_done = asked
+        .into_iter()
+        .filter(|i| !done.contains(i) && !hash_skipped.contains(i))
+        .collect();
+    Ok(PreparedUpload {
+        image: t.image,
+        format: t.format,
+        jobs,
+        staged,
+        gpu,
+        not_done,
+        ring_full,
+        new_hashes,
+        hash_skipped_bytes,
+    })
+}
+
+/// Phase 2 of [`record_upload_ring`]: records all GPU detile dispatches (with
+/// one compute→copy barrier), one pre-copy barrier, all `cmd_copy_buffer_to_image2`
+/// calls, and one post-copy barrier for a batch of distinct textures.
+pub fn emit_uploads(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    batch: &[PreparedUpload],
+    tickets: &mut Vec<crate::mem::staging::Ticket>,
+) {
+    let any_gpu = batch.iter().any(|p| p.gpu.iter().any(Option::is_some));
+    if any_gpu
+        && let Some(det) = if gpu_detile_on() { detiler_for(d) } else { None }
+    {
         let address = |b: vk::Buffer| {
             // SAFETY: a staging slab, made with `SHADER_DEVICE_ADDRESS`.
             unsafe {
@@ -1407,18 +1601,19 @@ pub fn record_upload_ring(
         };
         let mut bytes = 0u64;
         let mut subs = 0u64;
-        for (job, (s, g)) in jobs.iter().zip(staged.iter().zip(&gpu)) {
-            let Some(g) = g else { continue };
-            // Texture byte 0 sits `delta` before the raw piece's first byte.
-            let from = (address(g.src.buffer) + g.src.offset).wrapping_sub(g.delta);
-            let to = address(s.buffer) + s.offset;
-            // SAFETY: recording into `cb` outside a pass; both pieces are in
-            // slabs that live until the submission's epoch passes (their
-            // tickets go to the caller); the raw piece holds the span the
-            // shader reads (`gpu_source`), the linear piece the rows it writes.
-            unsafe { det.dispatch_bda(d, cb, &g.params, from, to) };
-            bytes += job.sub.bytes();
-            subs += 1;
+        for p in batch {
+            for (job, (s, g)) in p.jobs.iter().zip(p.staged.iter().zip(&p.gpu)) {
+                let Some(g) = g else { continue };
+                let from = (address(g.src.buffer) + g.src.offset).wrapping_sub(g.delta);
+                let to = address(s.buffer) + s.offset;
+                // SAFETY: recording into `cb` outside a pass; both pieces are in
+                // slabs that live until the submission's epoch passes (their
+                // tickets go to the caller); the raw piece holds the span the
+                // shader reads (`gpu_source`), the linear piece the rows it writes.
+                unsafe { det.dispatch_bda(d, cb, &g.params, from, to) };
+                bytes += job.sub.bytes();
+                subs += 1;
+            }
         }
         let compute_done = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1436,14 +1631,11 @@ pub fn record_upload_ring(
         GPU_DETILE_BYTES.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    // One barrier before the copies, the copies (one call per run of pieces
-    // of one slab), then one barrier after.
-    if !staged.is_empty() {
+    let any_staged = batch.iter().any(|p| !p.staged.is_empty());
+    if any_staged {
         // Write-after-read: earlier work on this queue may still be sampling
-        // the image the copies overwrite, and submission order alone doesn't
-        // wait for it. A texture-only release has no other barrier before
-        // this point (the release's own leading barrier exists only when it
-        // has copies of its own; vk-lead, WP-11 review).
+        // the images the copies overwrite, and submission order alone doesn't
+        // wait for it.
         let before = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -1453,27 +1645,34 @@ pub fn record_upload_ring(
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before))
         };
-        let aspect = image_aspect(t.format);
-        let mut k = 0;
-        while k < staged.len() {
-            let buffer = staged[k].buffer;
-            let mut j = k;
-            while j < staged.len() && staged[j].buffer == buffer {
-                j += 1;
+        for p in batch {
+            if p.staged.is_empty() {
+                continue;
             }
-            let regions: Vec<_> = (k..j)
-                .map(|x| jobs[x].sub.region(staged[x].offset, aspect))
-                .collect();
-            let info = vk::CopyBufferToImageInfo2::default()
-                .src_buffer(buffer)
-                .dst_image(t.image)
-                .dst_image_layout(vk::ImageLayout::GENERAL)
-                .regions(&regions);
-            // SAFETY: `cb` is recording outside a pass (the caller's
-            // contract); the slab and the image are alive until the submission
-            // that carries the tickets has run.
-            unsafe { d.cmd_copy_buffer_to_image2(cb, &info) };
-            k = j;
+            let aspect = image_aspect(p.format);
+            let mut k = 0;
+            while k < p.staged.len() {
+                let buffer = p.staged[k].buffer;
+                let mut j = k;
+                while j < p.staged.len() && p.staged[j].buffer == buffer {
+                    j += 1;
+                }
+                let regions: Vec<_> = (k..j)
+                    .map(|x| p.jobs[x].sub.region(p.staged[x].offset, aspect))
+                    .collect();
+                let info = vk::CopyBufferToImageInfo2::default()
+                    .src_buffer(buffer)
+                    .dst_image(p.image)
+                    .dst_image_layout(vk::ImageLayout::GENERAL)
+                    .regions(&regions);
+                // SAFETY: `cb` is recording outside a pass (the caller's
+                // contract); the slab and the image are alive until the submission
+                // that carries the tickets has run.
+                unsafe { d.cmd_copy_buffer_to_image2(cb, &info) };
+                k = j;
+            }
+            tickets.extend(p.staged.iter().map(|s| s.ticket));
+            tickets.extend(p.gpu.iter().flatten().map(|g| g.src.ticket));
         }
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
@@ -1484,15 +1683,22 @@ pub fn record_upload_ring(
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier))
         };
-        tickets.extend(staged.iter().map(|s| s.ticket));
-        tickets.extend(gpu.iter().flatten().map(|g| g.src.ticket));
     }
+}
 
-    let done: HashSet<u32> = jobs.iter().map(|j| j.index).collect();
-    Ok(Uploaded {
-        not_done: asked.into_iter().filter(|i| !done.contains(i)).collect(),
-        ring_full,
-    })
+/// [`record_upload`], also saying whether the ring ran out in this call.
+pub fn record_upload_ring(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    ring: &crate::mem::staging::StagingRing,
+    engine: &victory_mem::Engine,
+    t: &Texture,
+    subresources: &[u32],
+    tickets: &mut Vec<crate::mem::staging::Ticket>,
+) -> Result<Uploaded> {
+    let prepared = prepare_upload_ring(ring, engine, gpu_detile_ready(d), t, subresources)?;
+    emit_uploads(d, cb, std::slice::from_ref(&prepared), tickets);
+    Ok(prepared.uploaded())
 }
 
 /// Which of `subresources` (title numbering) of `t` have a 64 KiB page of their

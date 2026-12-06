@@ -548,6 +548,34 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         subresources: &[u32],
         tickets: &mut Vec<Ticket>,
     ) -> Result<tex::Uploaded, String>;
+    /// Whether this card supports two-phase parallel/batched texture uploads
+    /// (`prepare_upload` + `emit_uploads`). Fake test cards leave this false.
+    fn supports_batch_upload(&self) -> bool {
+        false
+    }
+    /// Whether GPU detiling is enabled and ready on `rec`'s device.
+    fn gpu_detile_ready(&self, _rec: &Rec<'_>) -> bool {
+        false
+    }
+    /// Phase 1 of a batched upload: CPU/staging prep without touching `cb`.
+    fn prepare_upload(
+        &self,
+        _t: &tex::Texture,
+        _subresources: &[u32],
+        _use_gpu_detile: bool,
+        _prev_hashes: Option<&[(u32, u64)]>,
+    ) -> Result<tex::PreparedUpload, String> {
+        Err("batched upload not supported on this card".into())
+    }
+    /// Phase 2 of a batched upload: emit all GPU detiles + copies with one
+    /// set of barriers for the whole batch.
+    fn emit_uploads(
+        &self,
+        _rec: &Rec<'_>,
+        _batch: &[tex::PreparedUpload],
+        _tickets: &mut Vec<Ticket>,
+    ) {
+    }
     /// `submit.handle().submitted()`: takes the submitter's lock.
     fn submitted(&self) -> GpuEpoch;
     /// Whether `image`'s creation transition is still queued in the prelude
@@ -893,6 +921,40 @@ impl TexCard for BackendTexCard {
         tex::record_upload_ring(d, rec.cb, &b.staging, &b.engine, t, subresources, tickets)
             .map_err(|e| e.to_string())
     }
+    fn supports_batch_upload(&self) -> bool {
+        true
+    }
+    fn gpu_detile_ready(&self, rec: &Rec<'_>) -> bool {
+        rec.device.is_some_and(tex::gpu_detile_ready)
+    }
+    fn prepare_upload(
+        &self,
+        t: &tex::Texture,
+        subresources: &[u32],
+        use_gpu_detile: bool,
+        prev_hashes: Option<&[(u32, u64)]>,
+    ) -> Result<tex::PreparedUpload, String> {
+        let b = self.backend;
+        tex::prepare_upload_ring_hashed(
+            &b.staging,
+            &b.engine,
+            use_gpu_detile,
+            t,
+            subresources,
+            prev_hashes,
+        )
+        .map_err(|e| e.to_string())
+    }
+    fn emit_uploads(
+        &self,
+        rec: &Rec<'_>,
+        batch: &[tex::PreparedUpload],
+        tickets: &mut Vec<Ticket>,
+    ) {
+        if let Some(d) = rec.device {
+            tex::emit_uploads(d, rec.cb, batch, tickets);
+        }
+    }
     fn submitted(&self) -> GpuEpoch {
         self.backend.submit.handle().submitted()
     }
@@ -1226,6 +1288,22 @@ pub(crate) struct VkTexture {
     /// WP-M20a: the subresources the hook has uploaded (to tell a first
     /// upload from a re-upload). A leaf lock, taken under the submitter's.
     uploaded: Mutex<BTreeSet<u32>>,
+    /// True once at least one subresource has been uploaded; enables re-upload
+    /// content-hash dedup (`VICTORY_VK_TEX_HASH_REUP`, default on) without
+    /// adding any hashing overhead to first-time streaming uploads.
+    has_uploaded: AtomicBool,
+    /// Number of times this texture has been re-uploaded after its first
+    /// upload; once `>= 4`, hot `sampled_only` textures coalesce same-frame
+    /// re-uploads (`VICTORY_VK_TEX_COALESCE_FRAME=1`) to avoid mid-frame
+    /// write-guard fault storms and 3x/frame uploads (e.g. Bink video planes).
+    reup_count: AtomicU32,
+    /// Frame index when this texture last uploaded bytes.
+    last_upload_frame: AtomicU32,
+    /// Set when a same-frame re-upload was deferred without calling
+    /// `rearm_source`, so the next frame's upload re-arms BEFORE reading bytes.
+    needs_rearm: AtomicBool,
+    /// Last-uploaded `blake3` u64 digest per subresource for re-upload dedup.
+    sub_hashes: Mutex<Vec<(u32, u64)>>,
     /// WP-M25: a newer live texture's source overlapped this one's at the
     /// last audit pass (`Textures::audit` sets it; the hook counts the marks
     /// and uploads that land on such textures).
@@ -1460,6 +1538,130 @@ struct Work {
     subs: BTreeSet<u32>,
     ranges: Vec<Range>,
     dirty: bool,
+}
+
+/// One re-armed texture ready for parallel CPU/staging prep and batched GPU emit.
+struct BatchItem {
+    id: TextureId,
+    t: Arc<VkTexture>,
+    cur: Arc<TexImage>,
+    subs: Vec<u32>,
+    prev_hashes: Option<Vec<(u32, u64)>>,
+}
+
+struct TexHookStats {
+    calls: AtomicU64,
+    batches: AtomicU64,
+    items: AtomicU64,
+    collect_ns: AtomicU64,
+    prep_ns: AtomicU64,
+    emit_ns: AtomicU64,
+    post_ns: AtomicU64,
+    bytes: AtomicU64,
+    reup_bytes: AtomicU64,
+    super_bytes: AtomicU64,
+    hash_skip_bytes: AtomicU64,
+    last_ms: AtomicU64,
+    hot: OnceLock<Mutex<HashMap<u32, (u64, u32, u32, u32, u32, u32, bool, bool, bool)>>>,
+}
+
+static TEX_HOOK_STATS: TexHookStats = TexHookStats {
+    calls: AtomicU64::new(0),
+    batches: AtomicU64::new(0),
+    items: AtomicU64::new(0),
+    collect_ns: AtomicU64::new(0),
+    prep_ns: AtomicU64::new(0),
+    emit_ns: AtomicU64::new(0),
+    post_ns: AtomicU64::new(0),
+    bytes: AtomicU64::new(0),
+    reup_bytes: AtomicU64::new(0),
+    super_bytes: AtomicU64::new(0),
+    hash_skip_bytes: AtomicU64::new(0),
+    last_ms: AtomicU64::new(0),
+    hot: OnceLock::new(),
+};
+
+impl TexHookStats {
+    fn record_tex(&self, t: &VkTexture, cur: &TexImage, bytes: u64) {
+        let map = self.hot.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut g = lock(map);
+        let e = g.entry(t.texture_id().0).or_insert((
+            0,
+            0,
+            cur.desc.extent.width,
+            cur.desc.extent.height,
+            cur.desc.mips,
+            cur.desc.dxgi,
+            t.sampled_only,
+            t.superseded(),
+            t.superseded_unslotted.load(Relaxed),
+        ));
+        e.0 += bytes;
+        e.1 += 1;
+        e.7 = t.superseded();
+        e.8 = t.superseded_unslotted.load(Relaxed);
+    }
+
+    fn maybe_report(&self) {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let prev = self.last_ms.load(Relaxed);
+        if now.saturating_sub(prev) < 10_000 {
+            return;
+        }
+        if self
+            .last_ms
+            .compare_exchange(prev, now, Relaxed, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let calls = self.calls.swap(0, Relaxed);
+        let batches = self.batches.swap(0, Relaxed);
+        let items = self.items.swap(0, Relaxed);
+        let col = self.collect_ns.swap(0, Relaxed) / 1_000_000;
+        let prep = self.prep_ns.swap(0, Relaxed) / 1_000_000;
+        let emit = self.emit_ns.swap(0, Relaxed) / 1_000_000;
+        let post = self.post_ns.swap(0, Relaxed) / 1_000_000;
+        let mb = self.bytes.swap(0, Relaxed) >> 20;
+        let reup_mb = self.reup_bytes.swap(0, Relaxed) >> 20;
+        let sup_mb = self.super_bytes.swap(0, Relaxed) >> 20;
+        let hash_skip_mb = self.hash_skip_bytes.swap(0, Relaxed) >> 20;
+        let mut top: Vec<(u32, (u64, u32, u32, u32, u32, u32, bool, bool, bool))> = self
+            .hot
+            .get()
+            .map(|m| lock(m).drain().collect())
+            .unwrap_or_default();
+        top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let top_str: Vec<String> = top
+            .into_iter()
+            .take(6)
+            .map(|(id, (b, cnt, w, h, m, dxgi, so, sup, unsl))| {
+                format!(
+                    "#{id}:{}MB({cnt}x,{w}x{h}m{m}f{dxgi},so={},sup={},unsl={})",
+                    b >> 20,
+                    u8::from(so),
+                    u8::from(sup),
+                    u8::from(unsl),
+                )
+            })
+            .collect();
+        tracing::info!(
+            calls,
+            batches,
+            items,
+            collect_ms = col,
+            prep_ms = prep,
+            emit_ms = emit,
+            post_ms = post,
+            mb,
+            reup_mb,
+            sup_mb,
+            hash_skip_mb,
+            top = %top_str.join(" "),
+            "vk tex_hook 10s split"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -2135,6 +2337,11 @@ impl Textures {
             dead: self.dead.clone(),
             class,
             uploaded: Mutex::new(BTreeSet::new()),
+            has_uploaded: AtomicBool::new(false),
+            reup_count: AtomicU32::new(0),
+            last_upload_frame: AtomicU32::new(u32::MAX),
+            needs_rearm: AtomicBool::new(false),
+            sub_hashes: Mutex::new(Vec::new()),
             superseded: AtomicBool::new(false),
             superseded_unslotted: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
@@ -2220,11 +2427,32 @@ impl Textures {
         }
         if let Some(card) = card {
             read_old(card, &live, &mut items);
-            for (a, it) in live.iter().zip(&items) {
-                a.superseded_unslotted
-                    .store(it.superseded && it.slots == Some(0), Relaxed);
-            }
             let now = card.policy().clock();
+            let cold_super_on = {
+                static ON: OnceLock<bool> = OnceLock::new();
+                *ON.get_or_init(|| {
+                    std::env::var("VICTORY_VK_STALE_COLD_SUPERSEDED").map_or(true, |v| v != "0")
+                })
+            };
+            let cold_super_frames: u32 = {
+                static N: OnceLock<u32> = OnceLock::new();
+                *N.get_or_init(|| {
+                    std::env::var("VICTORY_VK_STALE_COLD_FRAMES")
+                        .ok()
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(15)
+                })
+            };
+            for (a, it) in live.iter().zip(&items) {
+                let cold_super = cold_super_on
+                    && it.superseded
+                    && it.last_use.is_none_or(|l| {
+                        let age = now.wrapping_sub(l);
+                        age >= cold_super_frames && age <= i32::MAX as u32
+                    });
+                a.superseded_unslotted
+                    .store(it.superseded && (it.slots == Some(0) || cold_super), Relaxed);
+            }
             report.sup = audit::tally(&items, now);
             if super_shrink_on() {
                 let min_age = super_shrink_frames();
@@ -2512,48 +2740,121 @@ impl Textures {
             }
             used_before + t.elapsed().as_micros() as u64 >= frame_budget_us
         };
-        loop {
-            if over_budget(visited_any) {
-                stopped = true;
-                break;
-            }
-            let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
-                break;
-            };
-            let ranges = fresh.remove(&id);
-            let item = Work {
-                id,
-                subs,
-                dirty: ranges.is_some(),
-                ranges: ranges.unwrap_or_default(),
-            };
-            visited_any = true;
-            if self.visit(&**card, rec, seq, uploads, item, &mut back) {
-                stopped = true;
-                break;
-            }
-        }
-        for id in fresh_order {
-            let Some(ranges) = fresh.remove(&id) else {
-                continue; // merged into a pending one above
-            };
-            if !stopped && over_budget(visited_any) {
-                stopped = true;
+        let tex_par_on = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_TEX_PAR").as_deref() == Ok("1")
+            })
+        };
+        let use_batch = card.supports_batch_upload() && tex_par_on && !budget_active;
+        if use_batch {
+            const BATCH_MAX: usize = 64;
+            let mut fresh_iter = fresh_order.into_iter().peekable();
+            TEX_HOOK_STATS.calls.fetch_add(1, Relaxed);
+            while !stopped {
+                let t_col = std::time::Instant::now();
+                let mut batch: Vec<BatchItem> = Vec::new();
+                while batch.len() < BATCH_MAX {
+                    let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
+                        break;
+                    };
+                    let ranges = fresh.remove(&id);
+                    let item = Work {
+                        id,
+                        subs,
+                        dirty: ranges.is_some(),
+                        ranges: ranges.unwrap_or_default(),
+                    };
+                    if let Some(b) = self.prepare_batch_item(&**card, seq, item) {
+                        batch.push(b);
+                    }
+                }
+                while batch.len() < BATCH_MAX {
+                    let Some(id) = fresh_iter.next() else {
+                        break;
+                    };
+                    let Some(ranges) = fresh.remove(&id) else {
+                        continue; // merged into a pending one above
+                    };
+                    let item = Work {
+                        id,
+                        subs: BTreeSet::new(),
+                        ranges,
+                        dirty: true,
+                    };
+                    if let Some(b) = self.prepare_batch_item(&**card, seq, item) {
+                        batch.push(b);
+                    }
+                }
+                TEX_HOOK_STATS
+                    .collect_ns
+                    .fetch_add(t_col.elapsed().as_nanos() as u64, Relaxed);
+                if batch.is_empty() {
+                    break;
+                }
+                if self.run_batch(&**card, rec, uploads, batch, &mut back) {
+                    stopped = true;
+                }
             }
             if stopped {
-                self.defer(&**card, seq, id, ranges, &mut deferred);
-                continue;
+                for id in fresh_iter {
+                    let Some(ranges) = fresh.remove(&id) else {
+                        continue;
+                    };
+                    self.defer(&**card, seq, id, ranges, &mut deferred);
+                }
             }
-            let item = Work {
-                id,
-                subs: BTreeSet::new(),
-                ranges,
-                dirty: true,
-            };
-            visited_any = true;
-            if self.visit(&**card, rec, seq, uploads, item, &mut back) {
-                stopped = true;
+            TEX_HOOK_STATS.maybe_report();
+        } else {
+            let t_ser = std::time::Instant::now();
+            TEX_HOOK_STATS.calls.fetch_add(1, Relaxed);
+            loop {
+                if over_budget(visited_any) {
+                    stopped = true;
+                    break;
+                }
+                let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
+                    break;
+                };
+                let ranges = fresh.remove(&id);
+                let item = Work {
+                    id,
+                    subs,
+                    dirty: ranges.is_some(),
+                    ranges: ranges.unwrap_or_default(),
+                };
+                visited_any = true;
+                if self.visit(&**card, rec, seq, uploads, item, &mut back) {
+                    stopped = true;
+                    break;
+                }
             }
+            for id in fresh_order {
+                let Some(ranges) = fresh.remove(&id) else {
+                    continue; // merged into a pending one above
+                };
+                if !stopped && over_budget(visited_any) {
+                    stopped = true;
+                }
+                if stopped {
+                    self.defer(&**card, seq, id, ranges, &mut deferred);
+                    continue;
+                }
+                let item = Work {
+                    id,
+                    subs: BTreeSet::new(),
+                    ranges,
+                    dirty: true,
+                };
+                visited_any = true;
+                if self.visit(&**card, rec, seq, uploads, item, &mut back) {
+                    stopped = true;
+                }
+            }
+            TEX_HOOK_STATS
+                .emit_ns
+                .fetch_add(t_ser.elapsed().as_nanos() as u64, Relaxed);
+            TEX_HOOK_STATS.maybe_report();
         }
         if let Some(t) = t_sub {
             BUDGET_USED_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
@@ -2646,7 +2947,13 @@ impl Textures {
             // a live heap slot still names skips `on_named_with` (which only
             // fires on 0 -> 1 slot transitions) and causes stale/magenta texels!
             if stale_all_super {
-                if !t.superseded_unslotted.load(Relaxed) {
+                let hot_super = {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| {
+                        std::env::var("VICTORY_VK_STALE_HOT_SUPERSEDED").as_deref() != Ok("0")
+                    })
+                } && t.reup_count.load(Relaxed) >= 2;
+                if !t.superseded_unslotted.load(Relaxed) && !hot_super {
                     return false;
                 }
             } else if !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0]) {
@@ -2826,12 +3133,43 @@ impl Textures {
             // title's later stores to it are not seen until a slot names it
             // again (`on_named_with` queues all of it). What this call popped
             // (`item.subs`) and the dirty ranges are dropped with it.
-            if item.dirty {
-                self.count_mark(&t);
-                if self.stale_on.load(Relaxed)
-                    && self.go_stale(card, &t, &item.subs, &item.ranges, false)
+            let coalesce_on = {
+                static ON: OnceLock<bool> = OnceLock::new();
+                *ON.get_or_init(|| {
+                    std::env::var("VICTORY_VK_TEX_COALESCE_FRAME").map_or(true, |v| v != "0")
+                })
+            };
+            let cur_frame = crate::frame::current() as u32;
+            if coalesce_on
+                && t.sampled_only
+                && !t.copy_src.load(Relaxed)
+                && t.reup_count.load(Relaxed) >= 4
+                && t.last_upload_frame.load(Relaxed) == cur_frame
+            {
+                let mut subs = item.subs;
                 {
-                    return false;
+                    let shape = t.texture();
+                    for r in item.ranges {
+                        subs.extend(tex::dirty_subresources(&shape, r));
+                    }
+                }
+                if !subs.is_empty() {
+                    back.entry(item.id).or_default().extend(subs);
+                }
+                if item.dirty {
+                    t.needs_rearm.store(true, Relaxed);
+                }
+                return false;
+            }
+            let rearm_deferred = t.needs_rearm.swap(false, Relaxed);
+            if item.dirty || rearm_deferred {
+                if item.dirty {
+                    self.count_mark(&t);
+                    if self.stale_on.load(Relaxed)
+                        && self.go_stale(card, &t, &item.subs, &item.ranges, false)
+                    {
+                        return false;
+                    }
                 }
                 card.rearm_source(item.id);
                 self.counts.src_rearms.fetch_add(1, Relaxed);
@@ -2843,7 +3181,7 @@ impl Textures {
                 // a re-upload from it on a CPU store nearby put stale bytes
                 // over the card's. The card's writes win: no re-upload.
                 // `VICTORY_VK_KEEP_CARD_WRITTEN=0`: as before.
-                if keep_card_written() && card_wrote(&t) {
+                if item.dirty && keep_card_written() && card_wrote(&t) {
                     let n = CARD_WRITTEN_SKIPS.fetch_add(1, Relaxed) + 1;
                     if n.is_power_of_two() {
                         tracing::info!(
@@ -2892,25 +3230,40 @@ impl Textures {
                     {
                         let k = t.class.index();
                         let mut seen = lock(&t.uploaded);
-                        let (mut done, mut bytes) = (0u64, 0u64);
+                        let (mut done, mut bytes, mut reup_bytes) = (0u64, 0u64, 0u64);
                         for &s in subs.iter().filter(|s| !rest.contains(s)) {
-                            if seen.insert(s) {
-                                self.counts.class_uploads[k].fetch_add(1, Relaxed);
-                            } else {
-                                self.counts.class_reuploads[k].fetch_add(1, Relaxed);
-                            }
-                            done += 1;
-                            bytes += cur
+                            let sb = cur
                                 .desc
                                 .source
                                 .as_ref()
                                 .and_then(|src| src.subresources.get(s as usize))
                                 .map_or(0, |sub| sub.1);
+                            if seen.insert(s) {
+                                self.counts.class_uploads[k].fetch_add(1, Relaxed);
+                            } else {
+                                self.counts.class_reuploads[k].fetch_add(1, Relaxed);
+                                reup_bytes += sb;
+                            }
+                            done += 1;
+                            bytes += sb;
                         }
                         // WP-M25: what was uploaded, and the part that went to
                         // a texture a newer one has superseded.
                         self.counts.done_subs.fetch_add(done, Relaxed);
                         self.counts.done_src_bytes.fetch_add(bytes, Relaxed);
+                        if bytes > 0 {
+                            t.last_upload_frame.store(cur_frame, Relaxed);
+                            if reup_bytes > 0 {
+                                t.reup_count.fetch_add(1, Relaxed);
+                                TEX_HOOK_STATS.reup_bytes.fetch_add(reup_bytes, Relaxed);
+                            }
+                            TEX_HOOK_STATS.items.fetch_add(1, Relaxed);
+                            TEX_HOOK_STATS.bytes.fetch_add(bytes, Relaxed);
+                            if t.superseded() {
+                                TEX_HOOK_STATS.super_bytes.fetch_add(bytes, Relaxed);
+                            }
+                            TEX_HOOK_STATS.record_tex(&t, &cur, bytes);
+                        }
                         if t.superseded() {
                             self.counts.done_subs_superseded.fetch_add(done, Relaxed);
                             self.counts
@@ -2954,6 +3307,280 @@ impl Textures {
             }
             ring_full
         }
+    }
+
+    /// Collects and re-arms one texture for parallel batch staging.
+    fn prepare_batch_item(
+        &self,
+        card: &dyn TexCard,
+        seq: u64,
+        item: Work,
+    ) -> Option<BatchItem> {
+        let Some(t) = self.by_id(item.id) else {
+            if item.dirty {
+                self.counts.hook_skips.fetch_add(1, Relaxed);
+            }
+            return None;
+        };
+        if item.dirty {
+            self.count_mark(&t);
+            if self.stale_on.load(Relaxed)
+                && self.go_stale(card, &t, &item.subs, &item.ranges, false)
+            {
+                return None;
+            }
+            card.rearm_source(item.id);
+            self.counts.src_rearms.fetch_add(1, Relaxed);
+            if keep_card_written() && card_wrote(&t) {
+                let n = CARD_WRITTEN_SKIPS.fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        count = n,
+                        id = item.id.0,
+                        sampled_only = t.sampled_only,
+                        writes = ?crate::vklist::flip::writes_of(t.id),
+                        "vk: a dirty re-upload over bytes the card wrote, skipped"
+                    );
+                }
+                return None;
+            }
+        }
+        let mut subs = item.subs;
+        {
+            let shape = t.texture();
+            for r in item.ranges {
+                subs.extend(tex::dirty_subresources(&shape, r));
+            }
+        }
+        if subs.is_empty() {
+            return None;
+        }
+        let subs: Vec<u32> = subs.into_iter().collect();
+        self.note_window(item.id, seq, &subs);
+        let cur = t.texture();
+        let hash_reup_on = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_TEX_HASH_REUP").as_deref() == Ok("1")
+            })
+        };
+        let prev_hashes = if hash_reup_on && t.has_uploaded.load(Relaxed) {
+            Some(lock(&t.sub_hashes).clone())
+        } else {
+            None
+        };
+        Some(BatchItem {
+            id: item.id,
+            t,
+            cur,
+            subs,
+            prev_hashes,
+        })
+    }
+
+    /// Stages a batch of distinct textures in parallel via `run_parallel`, then
+    /// emits all GPU detiles and `vkCmdCopyBufferToImage2` calls with one set
+    /// of barriers for the whole batch. Returns true if the staging ring filled.
+    fn run_batch(
+        &self,
+        card: &dyn TexCard,
+        rec: &Rec<'_>,
+        uploads: &mut Vec<Ticket>,
+        batch: Vec<BatchItem>,
+        back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+    ) -> bool {
+        let n = batch.len();
+        let use_gpu_detile = card.gpu_detile_ready(rec);
+        let max_threads: usize = {
+            static N: OnceLock<usize> = OnceLock::new();
+            *N.get_or_init(|| {
+                std::env::var("VICTORY_VK_TEX_PAR_THREADS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(6)
+            })
+        };
+        let threads = n.min(max_threads.max(1));
+        let slots: Vec<Mutex<Option<Result<tex::PreparedUpload, String>>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let ring_full = AtomicBool::new(false);
+
+        let t_prep = std::time::Instant::now();
+        if threads > 1 {
+            victory_vk::mem::release::run_parallel(threads, |_, _| {
+                loop {
+                    if ring_full.load(Relaxed) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let res = card.prepare_upload(
+                        &batch[i].cur,
+                        &batch[i].subs,
+                        use_gpu_detile,
+                        batch[i].prev_hashes.as_deref(),
+                    );
+                    if matches!(&res, Ok(p) if p.ring_full) {
+                        ring_full.store(true, Relaxed);
+                    }
+                    *lock(&slots[i]) = Some(res);
+                }
+            });
+        } else {
+            for i in 0..n {
+                if ring_full.load(Relaxed) {
+                    break;
+                }
+                let res = card.prepare_upload(
+                    &batch[i].cur,
+                    &batch[i].subs,
+                    use_gpu_detile,
+                    batch[i].prev_hashes.as_deref(),
+                );
+                if matches!(&res, Ok(p) if p.ring_full) {
+                    ring_full.store(true, Relaxed);
+                }
+                *lock(&slots[i]) = Some(res);
+            }
+        }
+        TEX_HOOK_STATS
+            .prep_ns
+            .fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
+        TEX_HOOK_STATS.batches.fetch_add(1, Relaxed);
+        TEX_HOOK_STATS.items.fetch_add(n as u64, Relaxed);
+
+        let mut ready: Vec<tex::PreparedUpload> = Vec::with_capacity(n);
+        let mut outcomes: Vec<Option<Result<(tex::Uploaded, Vec<(u32, u64)>, u64), String>>> =
+            Vec::with_capacity(n);
+        for slot in slots {
+            match slot
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                None => outcomes.push(None),
+                Some(Ok(mut p)) => {
+                    let up = p.uploaded();
+                    let new_h = std::mem::take(&mut p.new_hashes);
+                    let skipped_b = p.hash_skipped_bytes;
+                    outcomes.push(Some(Ok((up, new_h, skipped_b))));
+                    ready.push(p);
+                }
+                Some(Err(e)) => outcomes.push(Some(Err(e))),
+            }
+        }
+
+        let t_emit = std::time::Instant::now();
+        if !ready.is_empty() {
+            card.emit_uploads(rec, &ready, uploads);
+        }
+        TEX_HOOK_STATS
+            .emit_ns
+            .fetch_add(t_emit.elapsed().as_nanos() as u64, Relaxed);
+
+        let t_post = std::time::Instant::now();
+        for (entry, outcome) in batch.into_iter().zip(outcomes) {
+            match outcome {
+                None => {
+                    // Not started because another worker hit `ring_full`.
+                    back.entry(entry.id).or_default().extend(entry.subs);
+                }
+                Some(Ok((
+                    tex::Uploaded {
+                        not_done: rest, ..
+                    },
+                    new_hashes,
+                    hash_skipped_b,
+                ))) => {
+                    if hash_skipped_b > 0 {
+                        TEX_HOOK_STATS
+                            .hash_skip_bytes
+                            .fetch_add(hash_skipped_b, Relaxed);
+                    }
+                    if !new_hashes.is_empty() {
+                        let mut sh = lock(&entry.t.sub_hashes);
+                        for (idx, digest) in new_hashes {
+                            if let Some(slot) = sh.iter_mut().find(|(s, _)| *s == idx) {
+                                slot.1 = digest;
+                            } else {
+                                sh.push((idx, digest));
+                            }
+                        }
+                    }
+                    self.counts.hook_uploads.fetch_add(1, Relaxed);
+                    let entry_bytes: u64;
+                    let mut entry_reup_bytes = 0u64;
+                    {
+                        let k = entry.t.class.index();
+                        let mut seen = lock(&entry.t.uploaded);
+                        let (mut done, mut bytes) = (0u64, 0u64);
+                        for &s in entry.subs.iter().filter(|s| !rest.contains(s)) {
+                            let sub_b = entry
+                                .cur
+                                .desc
+                                .source
+                                .as_ref()
+                                .and_then(|src| src.subresources.get(s as usize))
+                                .map_or(0, |sub| sub.1);
+                            if seen.insert(s) {
+                                self.counts.class_uploads[k].fetch_add(1, Relaxed);
+                            } else {
+                                self.counts.class_reuploads[k].fetch_add(1, Relaxed);
+                                entry_reup_bytes += sub_b;
+                            }
+                            done += 1;
+                            bytes += sub_b;
+                        }
+                        if done > 0 {
+                            entry.t.has_uploaded.store(true, Relaxed);
+                        }
+                        entry_bytes = bytes.saturating_sub(hash_skipped_b);
+                        self.counts.done_subs.fetch_add(done, Relaxed);
+                        self.counts.done_src_bytes.fetch_add(entry_bytes, Relaxed);
+                        if entry.t.superseded() {
+                            self.counts.done_subs_superseded.fetch_add(done, Relaxed);
+                            self.counts
+                                .done_src_bytes_superseded
+                                .fetch_add(entry_bytes, Relaxed);
+                            TEX_HOOK_STATS.super_bytes.fetch_add(entry_bytes, Relaxed);
+                        }
+                    }
+                    if entry_bytes > 0 {
+                        TEX_HOOK_STATS.bytes.fetch_add(entry_bytes, Relaxed);
+                        TEX_HOOK_STATS
+                            .reup_bytes
+                            .fetch_add(entry_reup_bytes.saturating_sub(hash_skipped_b), Relaxed);
+                        TEX_HOOK_STATS.record_tex(&entry.t, &entry.cur, entry_bytes);
+                    }
+                    if !rest.is_empty() {
+                        self.counts
+                            .hook_not_done
+                            .fetch_add(rest.len() as u64, Relaxed);
+                        let unmapped = card.unmapped(&entry.cur, &rest);
+                        let rest: Vec<u32> =
+                            rest.into_iter().filter(|s| !unmapped.contains(s)).collect();
+                        if !unmapped.is_empty() {
+                            self.counts
+                                .dropped_unmapped
+                                .fetch_add(unmapped.len() as u64, Relaxed);
+                        }
+                        if !rest.is_empty() {
+                            back.entry(entry.id).or_default().extend(rest);
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    self.counts.hook_errors.fetch_add(1, Relaxed);
+                    tracing::warn!(texture = entry.id.0, error = %e, "vk texture upload failed");
+                }
+            }
+        }
+        TEX_HOOK_STATS
+            .post_ns
+            .fetch_add(t_post.elapsed().as_nanos() as u64, Relaxed);
+        ring_full.load(Relaxed)
     }
 
     /// The `ReleaseHook` (`submit::ReleaseHook`): `Prepared::dirty_textures`

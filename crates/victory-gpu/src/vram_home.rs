@@ -784,6 +784,11 @@ struct RingDirtyHub {
     desc_dirty: Vec<u64>,
     vram_dirty: Vec<u64>,
     ww_buf: Vec<usize>,
+    /// Upper bound `[base, desc_drained_end)` most recently drained by
+    /// `query_vk_ring_desc_dirty`, and when it was drained, so an immediately
+    /// following `take_vk_ring_vram_dirty_spans` can skip re-scanning `[0..27 MiB)`.
+    desc_drained_end: usize,
+    desc_drained_at: Option<std::time::Instant>,
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -804,6 +809,8 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
         desc_dirty: vec![0u64; words],
         vram_dirty: vec![0u64; words],
         ww_buf: vec![0usize; pages.max(1)],
+        desc_drained_end: 0,
+        desc_drained_at: None,
     });
 }
 
@@ -875,6 +882,10 @@ pub(crate) fn query_vk_ring_desc_dirty(
         return;
     };
     hub.drain_os_range(o_from, o_to);
+    if o_from <= hub.base && o_to > hub.base {
+        hub.desc_drained_end = o_to.min(hub.base.saturating_add(hub.len)) & !(RING_OS_PAGE - 1);
+        hub.desc_drained_at = Some(std::time::Instant::now());
+    }
     let f = o_from.max(hub.base);
     let t = o_to.min(hub.base.saturating_add(hub.len));
     if f >= t {
@@ -919,7 +930,29 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
     let Some(hub) = g.as_mut() else {
         return Vec::new();
     };
-    hub.drain_os();
+    let skip_desc_ww = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_RING_SKIP_DESC_WW").map_or(true, |v| v != "0")
+        })
+    };
+    let end = hub.base.saturating_add(hub.len);
+    if skip_desc_ww
+        && hub.desc_drained_end > hub.base
+        && hub.desc_drained_end < end
+        && hub
+            .desc_drained_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_micros(250))
+    {
+        let start = hub.desc_drained_end;
+        hub.desc_drained_end = 0;
+        hub.desc_drained_at = None;
+        hub.drain_os_range(start, end);
+    } else {
+        hub.desc_drained_end = 0;
+        hub.desc_drained_at = None;
+        hub.drain_os();
+    }
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut run_end: usize = 0;

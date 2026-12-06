@@ -39,6 +39,29 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Optional frame-rate override (`VICTORY_FPS=<n>`, e.g. `60`, `120`, or
+/// `unlimited`; unset / `0` / `title` keeps the title's requested interval).
+fn fps_override() -> Option<Duration> {
+    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_FPS").ok()?;
+        let s = raw.trim();
+        if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("title") {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("unlimited") || s.eq_ignore_ascii_case("uncapped") {
+            return Some(Duration::from_micros(1));
+        }
+        match s.parse::<u64>() {
+            Ok(fps) if fps > 0 => Some(Duration::from_micros((1_000_000 / fps).max(1))),
+            _ => {
+                tracing::warn!(spec = s, "VICTORY_FPS: expected positive integer or 'unlimited'");
+                None
+            }
+        }
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,11 +72,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    let interval = fps_override().unwrap_or(asked);
+    tracing::info!(?asked, ?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

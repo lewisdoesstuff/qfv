@@ -683,9 +683,19 @@ fn ensure_vk_sync_thread() {
                                     Some(b)
                                 } else {
                                     BG_SYNC.done_cv.notify_all();
+                                    let poll_us: u64 = {
+                                        static US: std::sync::OnceLock<u64> =
+                                            std::sync::OnceLock::new();
+                                        *US.get_or_init(|| {
+                                            std::env::var("VICTORY_VK_SYNC_BG_POLL_US")
+                                                .ok()
+                                                .and_then(|v| v.trim().parse().ok())
+                                                .unwrap_or(1500)
+                                        })
+                                    };
                                     let _ = BG_SYNC
                                         .wake_bg
-                                        .wait_timeout(st, std::time::Duration::from_micros(500));
+                                        .wait_timeout(st, std::time::Duration::from_micros(poll_us));
                                     None
                                 }
                             } else {
@@ -709,9 +719,13 @@ fn ensure_vk_sync_thread() {
 }
 
 #[cfg(all(windows, feature = "vk"))]
+static BG_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk() {
     ensure_vk_sync_thread();
     if vk_sync_bg_threads() > 0 {
+        let t_bg = std::time::Instant::now();
         let active_batch = {
             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
             st.submit_waiting = true;
@@ -745,6 +759,10 @@ fn sync_heaps_vk() {
                 st.batch = None;
             }
         }
+        BG_WAIT_NS.fetch_add(
+            t_bg.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         sync_heaps_vk_with(sync_threads());
         {
             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -871,6 +889,7 @@ fn sync_heaps_vk_with(threads: usize) {
                 *g = Some(now);
                 let tk = TAKE.swap(0, Relaxed) as f64 / 1e6;
                 let pg = PAGES.swap(0, Relaxed) as f64 / 1e6;
+                let bgw = BG_WAIT_NS.swap(0, Relaxed) as f64 / 1e6;
                 let np = NPAGES.swap(0, Relaxed);
                 let bgp = BG_SYNC.bg_pages.swap(0, Relaxed);
                 let rd = SYNC_PAGE_SPLIT[0].swap(0, Relaxed) as f64 / 1e6;
@@ -887,6 +906,7 @@ fn sync_heaps_vk_with(threads: usize) {
                 let flt_w = fs[0] as f64 / 1e6;
                 let flt_f = fs[1] as f64 / 1e6;
                 tracing::info!(
+                    bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
                     pages_ms = %format_args!("{pg:.0}"),
                     pages = np,

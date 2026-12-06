@@ -126,6 +126,14 @@ pub struct Prepared {
     /// Set by `ReleaseHook` when it records non-upload GPU writes (e.g.
     /// `VICTORY_VK_RING_VRAM=1` dirty-page DMA copies) into the prelude CB.
     pub wrote: bool,
+    /// Set by `Submitter::release` when an earlier batch on the **exact same
+    /// queue** in the **exact same `pump_batches()` call** already flushed the
+    /// `0x8404` VRAM ring shadow (submission-ordered on the same queue, so no
+    /// second `GetWriteWatch` is needed for this batch).
+    pub skip_ring_sync: bool,
+    /// Queue index (`0` = graphics, `1` = compute, `2` = transfer) for
+    /// diagnostic counters inside `ReleaseHook`.
+    pub queue_idx: u8,
     /// A handle copy of the device, for the retire closures `after` makes.
     device: ash::Device,
     /// The sparse pool's buffer (the copies' destination).
@@ -600,19 +608,15 @@ struct Sink<'a> {
 }
 
 impl Sink<'_> {
-    /// Copies `src` (staged now) to pool offset `dst`. `budget` is the padded
-    /// size of this piece and every later one of the same step: what a new
-    /// overflow buffer must hold.
-    fn put(&mut self, dst: u64, src: &[u8], budget: u64) {
-        if self.err.is_some() || src.is_empty() {
-            return;
+    /// Reserves `len` bytes of staging (up ring first, overflow buffer on
+    /// refusal) for a copy to pool offset `dst`, returning the writable host
+    /// pointer. `budget` is the padded size of this piece and every later one
+    /// of the same step: what a new overflow buffer must hold.
+    fn reserve(&mut self, dst: u64, len: u64, budget: u64) -> Option<*mut u8> {
+        if self.err.is_some() || len == 0 {
+            return None;
         }
-        let len = src.len() as u64;
         if let Ok(s) = self.ring.take(Direction::Up, len, ALIGN) {
-            // SAFETY: `s.ptr` has `len` writable bytes (a ring piece we alone
-            // hold until its ticket's epoch passes); `src` is a separate
-            // allocation or a title page view, never the ring.
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), s.ptr, src.len()) };
             self.tickets.push(s.ticket);
             self.copies.push(CopyOp {
                 src: s.buffer,
@@ -620,7 +624,7 @@ impl Sink<'_> {
                 dst_offset: dst,
                 len,
             });
-            return;
+            return Some(s.ptr);
         }
         let padded = len.next_multiple_of(ALIGN);
         let fits = matches!(self.spill, Some((i, used)) if used + padded <= self.overflow[i].size);
@@ -654,17 +658,14 @@ impl Sink<'_> {
                         "release: overflow buffer of {} bytes: {e}",
                         budget.max(padded)
                     )));
-                    return;
+                    return None;
                 }
             }
         }
-        let Some((i, used)) = self.spill else { return };
+        let Some((i, used)) = self.spill else { return None };
         let buf = &self.overflow[i];
-        // SAFETY: the buffer is host-visible and mapped for `size` bytes, and
-        // `used + padded <= size` (checked above or by its size).
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), buf.mapped.add(used as usize), src.len())
-        };
+        // SAFETY: `used + padded <= buf.size`.
+        let ptr = unsafe { buf.mapped.add(used as usize) };
         self.copies.push(CopyOp {
             src: buf.buffer,
             src_offset: used,
@@ -673,6 +674,19 @@ impl Sink<'_> {
         });
         self.spill = Some((i, used + padded));
         self.spilled += len;
+        Some(ptr)
+    }
+
+    /// Copies `src` (staged now) to pool offset `dst`. `budget` is the padded
+    /// size of this piece and every later one of the same step: what a new
+    /// overflow buffer must hold.
+    fn put(&mut self, dst: u64, src: &[u8], budget: u64) {
+        let Some(ptr) = self.reserve(dst, src.len() as u64, budget) else {
+            return;
+        };
+        // SAFETY: `ptr` has `src.len()` writable bytes (ring piece or overflow
+        // slice we alone hold); `src` is a separate allocation or title page.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()) };
     }
 
     /// Gives back what a failed `before` took (nothing was recorded yet).
@@ -939,19 +953,61 @@ impl MemRelease {
         let mut copy_ns = 0u64;
         engine.with_page_bytes(&pages, &mut |ptrs| {
             let t_ph = std::time::Instant::now();
-            for (i, &(page, dst)) in fills.iter().enumerate() {
-                let k = pages.binary_search(&page).expect("listed page");
-                match ptrs[k] {
-                    Some(p) => {
-                        // SAFETY: `PageBytes::with` gives `PAGE` readable
-                        // bytes at `p` for the length of this call.
-                        let bytes =
-                            unsafe { std::slice::from_raw_parts(p.as_ptr(), PAGE as usize) };
-                        sink.put(dst, bytes, (fills.len() - i) as u64 * PAGE);
+            if threads > 1 && fills.len() >= 8 {
+                let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(fills.len());
+                for (i, &(page, dst)) in fills.iter().enumerate() {
+                    let k = pages.binary_search(&page).expect("listed page");
+                    match ptrs[k] {
+                        Some(p) => {
+                            if let Some(dst_ptr) =
+                                sink.reserve(dst, PAGE, (fills.len() - i) as u64 * PAGE)
+                            {
+                                jobs.push((p.as_ptr() as usize, dst_ptr as usize));
+                            }
+                        }
+                        None => {
+                            gone[k] = true;
+                            zeros.push(dst);
+                        }
                     }
-                    None => {
-                        gone[k] = true;
-                        zeros.push(dst);
+                }
+                let nf = jobs.len();
+                if nf > 0 {
+                    run_parallel(threads.min(nf), |tid, nthreads| {
+                        let step = nf.div_ceil(nthreads);
+                        let lo = tid * step;
+                        if lo >= nf {
+                            return;
+                        }
+                        let hi = (lo + step).min(nf);
+                        for &(src, dst) in &jobs[lo..hi] {
+                            // SAFETY: each `src` is a pinned `PAGE` title page,
+                            // each `dst` is a disjoint reserved staging slice.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src as *const u8,
+                                    dst as *mut u8,
+                                    PAGE as usize,
+                                );
+                            }
+                        }
+                    });
+                }
+            } else {
+                for (i, &(page, dst)) in fills.iter().enumerate() {
+                    let k = pages.binary_search(&page).expect("listed page");
+                    match ptrs[k] {
+                        Some(p) => {
+                            // SAFETY: `PageBytes::with` gives `PAGE` readable
+                            // bytes at `p` for the length of this call.
+                            let bytes =
+                                unsafe { std::slice::from_raw_parts(p.as_ptr(), PAGE as usize) };
+                            sink.put(dst, bytes, (fills.len() - i) as u64 * PAGE);
+                        }
+                        None => {
+                            gone[k] = true;
+                            zeros.push(dst);
+                        }
                     }
                 }
             }
@@ -1045,24 +1101,69 @@ impl MemRelease {
                     );
                     REL_HASH_STATS[3].fetch_add(counters.pushed_bytes, Ordering::Relaxed);
                     if budget > 0 {
-                        for (i, &changed) in judged.iter().enumerate() {
-                            if !changed {
-                                continue;
+                        if threads > 1 && budget >= 256 * 1024 {
+                            let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
+                            for (i, &changed) in judged.iter().enumerate() {
+                                if !changed {
+                                    continue;
+                                }
+                                let (run, dst) = pushes[i];
+                                let base = raw_ptrs[push_page_idx[i]];
+                                if base != 0 {
+                                    if let Some(dst_ptr) =
+                                        sink.reserve(dst, u64::from(run.len), budget)
+                                    {
+                                        jobs.push((
+                                            base + run.offset as usize,
+                                            dst_ptr as usize,
+                                            run.len as usize,
+                                        ));
+                                    }
+                                }
+                                budget -= u64::from(run.len).next_multiple_of(ALIGN);
                             }
-                            let (run, dst) = pushes[i];
-                            let base = raw_ptrs[push_page_idx[i]];
-                            if base != 0 {
-                                // SAFETY: `base` is valid for `PAGE` bytes for
-                                // this call and `offset + len <= PAGE` was checked.
-                                let bytes = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (base as *const u8).add(run.offset as usize),
-                                        run.len as usize,
-                                    )
-                                };
-                                sink.put(dst, bytes, budget);
+                            let nc = jobs.len();
+                            if nc > 0 {
+                                run_parallel(threads.min(nc), |tid, nthreads| {
+                                    let step = nc.div_ceil(nthreads);
+                                    let lo = tid * step;
+                                    if lo >= nc {
+                                        return;
+                                    }
+                                    let hi = (lo + step).min(nc);
+                                    for &(src, dst, len) in &jobs[lo..hi] {
+                                        // SAFETY: `src` is a pinned title page slice,
+                                        // `dst` is a disjoint reserved staging slice.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                src as *const u8,
+                                                dst as *mut u8,
+                                                len,
+                                            );
+                                        }
+                                    }
+                                });
                             }
-                            budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                        } else {
+                            for (i, &changed) in judged.iter().enumerate() {
+                                if !changed {
+                                    continue;
+                                }
+                                let (run, dst) = pushes[i];
+                                let base = raw_ptrs[push_page_idx[i]];
+                                if base != 0 {
+                                    // SAFETY: `base` is valid for `PAGE` bytes for
+                                    // this call and `offset + len <= PAGE` was checked.
+                                    let bytes = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (base as *const u8).add(run.offset as usize),
+                                            run.len as usize,
+                                        )
+                                    };
+                                    sink.put(dst, bytes, budget);
+                                }
+                                budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                            }
                         }
                     }
                     copy_ns = t_copy.elapsed().as_nanos() as u64;
@@ -1174,6 +1275,8 @@ impl MemRelease {
             counters,
             uploads: Vec::new(),
             wrote: false,
+            skip_ring_sync: false,
+            queue_idx: 0,
             device: dev.device.clone(),
             pool: pool_buffer,
             copies: sink.copies,

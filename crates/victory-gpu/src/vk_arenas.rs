@@ -1509,13 +1509,42 @@ pub(crate) fn sync_ring_vram(
     let Some(&(host_buf, vram_buf, len)) = RING_VRAM_DMA.get() else {
         return;
     };
+    static SUBS: AtomicU64 = AtomicU64::new(0);
+    static EMPTY: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static Q_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static WW_NS: AtomicU64 = AtomicU64::new(0);
+    static CMD_NS: AtomicU64 = AtomicU64::new(0);
+    static MIN_OFF: AtomicU64 = AtomicU64::new(u64::MAX);
+    static MAX_END: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    let coalesce_on = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_RING_COALESCE_BATCH").map_or(true, |v| v != "0")
+        })
+    };
+    if coalesce_on && p.skip_ring_sync {
+        SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
+    if let Some(qc) = Q_CALLS.get(p.queue_idx as usize) {
+        qc.fetch_add(1, Relaxed);
+    }
+
     let t0 = std::time::Instant::now();
     #[cfg(windows)]
     let spans = crate::vram_home::take_vk_ring_vram_dirty_spans();
     #[cfg(not(windows))]
     let spans: Vec<(u64, u64)> = Vec::new();
     let ww_ns = t0.elapsed().as_nanos() as u64;
+    WW_NS.fetch_add(ww_ns, Relaxed);
     if spans.is_empty() {
+        EMPTY.fetch_add(1, Relaxed);
         return;
     }
     let mut total_bytes = 0u64;
@@ -1529,6 +1558,8 @@ pub(crate) fn sync_ring_vram(
             continue;
         }
         total_bytes += sz;
+        MIN_OFF.fetch_min(off, Relaxed);
+        MAX_END.fetch_max(off + sz, Relaxed);
         regions.push(ash::vk::BufferCopy {
             src_offset: off,
             dst_offset: off,
@@ -1559,17 +1590,9 @@ pub(crate) fn sync_ring_vram(
     let cmd_ns = t_cmd.elapsed().as_nanos() as u64;
     p.wrote = true;
 
-    static SUBS: AtomicU64 = AtomicU64::new(0);
-    static COPIES: AtomicU64 = AtomicU64::new(0);
-    static BYTES: AtomicU64 = AtomicU64::new(0);
-    static WW_NS: AtomicU64 = AtomicU64::new(0);
-    static CMD_NS: AtomicU64 = AtomicU64::new(0);
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
     SUBS.fetch_add(1, Relaxed);
     COPIES.fetch_add(regions.len() as u64, Relaxed);
     BYTES.fetch_add(total_bytes, Relaxed);
-    WW_NS.fetch_add(ww_ns, Relaxed);
     CMD_NS.fetch_add(cmd_ns, Relaxed);
     let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
     let prev = LAST_MS.load(Relaxed);
@@ -1579,17 +1602,32 @@ pub(crate) fn sync_ring_vram(
             .is_ok()
     {
         let subs = SUBS.swap(0, Relaxed);
+        let empty = EMPTY.swap(0, Relaxed);
+        let skipped = SKIPPED.swap(0, Relaxed);
+        let q0 = Q_CALLS[0].swap(0, Relaxed);
+        let q1 = Q_CALLS[1].swap(0, Relaxed);
+        let q2 = Q_CALLS[2].swap(0, Relaxed);
         let copies = COPIES.swap(0, Relaxed);
         let bytes = BYTES.swap(0, Relaxed);
         let ww_ms = WW_NS.swap(0, Relaxed) / 1_000_000;
         let cmd_ms = CMD_NS.swap(0, Relaxed) / 1_000_000;
+        let min_o = MIN_OFF.swap(u64::MAX, Relaxed);
+        let max_e = MAX_END.swap(0, Relaxed);
         tracing::info!(
             subs,
+            empty,
+            skipped,
+            q = format_args!("{q0}/{q1}/{q2}"),
             copies,
             mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
             avg_kb = if subs > 0 { (bytes / subs) >> 10 } else { 0 },
             ww_ms,
             cmd_ms,
+            span_mb = format_args!(
+                "{}..{}",
+                if min_o == u64::MAX { 0 } else { min_o >> 20 },
+                max_e >> 20
+            ),
             "vk ring_vram DMA sync (10 s)"
         );
     }

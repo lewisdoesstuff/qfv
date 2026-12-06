@@ -1070,6 +1070,14 @@ pub(crate) fn sync_page_fast(
             unch_n += 1;
             continue;
         }
+        // Fast path: non-view words written over an already-empty slot (common in
+        // the 27 MiB ring-buffer overlap with the descriptor heap) require no
+        // descriptor write, Acquire load, or `write_view` call.
+        if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0 {
+            meta.seen.store(fp, Relaxed);
+            unch_n += 1;
+            continue;
+        }
         chg_n += 1;
         if !is_claimed {
             extra_n += 1;
