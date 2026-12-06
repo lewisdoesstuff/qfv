@@ -597,6 +597,15 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     fn rearm_source(&self, id: TextureId) {
         let _ = id;
     }
+    /// Remove a stale texture from the engine's texture-extent index and write
+    /// guards so remaps and writes to overlapping live textures stop producing
+    /// phantom `dirty_textures` marks.
+    fn pause_source(&self, _id: TextureId) {}
+    /// Re-register a woken stale texture in the engine's texture-extent index
+    /// and write guards.
+    fn resume_source(&self, id: TextureId, _source: &tex::Source) {
+        self.rearm_source(id);
+    }
 
     /// Ends the guard of `id` (`Engine::unguard_texture_source`): at Release
     /// (the title memory may be reused before the deferred retire) and again
@@ -918,6 +927,24 @@ impl TexCard for BackendTexCard {
     }
     fn rearm_source(&self, id: TextureId) {
         self.backend.engine.rearm_texture_source(id);
+    }
+    fn pause_source(&self, id: TextureId) {
+        self.backend.engine.textures.forget(id);
+        self.backend.engine.unguard_texture_source(id);
+    }
+    fn resume_source(&self, id: TextureId, source: &tex::Source) {
+        let start = source.subresources.iter().map(|s| s.0).min();
+        let end = source.subresources.iter().map(|s| s.0 + s.1).max();
+        if let (Some(start), Some(end)) = (start, end) {
+            self.backend.engine.textures.watch(
+                id,
+                Range {
+                    start: source.address + start,
+                    end: source.address + end,
+                },
+            );
+        }
+        self.guard_source(id, source);
     }
     fn unmapped(&self, t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
         tex::unmapped_subresources(&self.backend.engine, t, rest)
@@ -2552,8 +2579,11 @@ impl Textures {
         if !was_stale {
             // Wave 31: when `VICTORY_VK_STALE_SUPERSEDED=1` (default), any
             // superseded sampled-only texture goes stale immediately without
-            // locking all 64 `Rev` shards in `slots_naming` (stopping 276 GB
-            // of wasted re-uploads into overwritten textures).
+            // locking all 64 `Rev` shards in `slots_naming` (stopping 765 GB
+            // of wasted re-uploads into overwritten textures whose old heap
+            // slots were never cleared). `pause_source` then removes it from
+            // `engine.textures` and `engine.guards` so remaps/writes stop
+            // generating millions of phantom `dirty_textures` marks.
             if !stale_all_super
                 && !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0])
             {
@@ -2562,6 +2592,7 @@ impl Textures {
             *stale = true;
             self.counts.went_stale.fetch_add(1, Relaxed);
             self.counts.stale_now.fetch_add(1, Relaxed);
+            card.pause_source(t.texture_id());
         } else if !pending && stale_all_super {
             // Wave 31 fast-path: already stale — skip cloning `subs`, locking
             // `t.texture()` twice, and walking `dirty_subresources` on 10M+
@@ -2626,9 +2657,13 @@ impl Textures {
         self.counts.stale_now.fetch_sub(1, Relaxed);
         self.counts.named_stale.fetch_add(1, Relaxed);
         let tid = t.texture_id();
-        card.rearm_source(tid);
-        let n = t
-            .texture()
+        let cur = t.texture();
+        if let Some(src) = cur.desc.source.as_ref() {
+            card.resume_source(tid, src);
+        } else {
+            card.rearm_source(tid);
+        }
+        let n = cur
             .desc
             .source
             .as_ref()
