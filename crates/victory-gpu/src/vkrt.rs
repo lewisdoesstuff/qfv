@@ -715,6 +715,9 @@ mod host {
     pub(super) struct Entry {
         kind: AsKind,
         accel: Arc<Owned>,
+        /// Last frame this structure was built/copied or stamped as hit by
+        /// `RemapPass` during a TLAS build (updated under shared read lock).
+        last_used: AtomicU64,
     }
 
     /// What one recording keeps for its builds: their scratch and the
@@ -724,6 +727,11 @@ mod host {
         b: &'static Backend,
         scratch: Mutex<Option<BuildScratch>>,
         held: Mutex<Vec<Arc<Owned>>>,
+        /// `(mapped_u64_ptr, u64_word_len)` of host-visible remap tables inside
+        /// `self.scratch` to scan for GPU-stamped bit-63 BLAS liveness hits
+        /// once the command buffer finishes (in `Drop`, before `scratch` is
+        /// reset/returned).
+        liveness_tables: Mutex<Vec<(usize, usize)>>,
     }
 
     impl RtKeep {
@@ -735,12 +743,18 @@ mod host {
                 b,
                 scratch: Mutex::new(Some(scratch)),
                 held: Mutex::new(Vec::new()),
+                liveness_tables: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl Drop for RtKeep {
         fn drop(&mut self) {
+            let tables = std::mem::take(
+                self.liveness_tables
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
             let s = self
                 .scratch
                 .get_mut()
@@ -748,8 +762,12 @@ mod host {
                 .take();
             if let Some(s) = s {
                 // The last holder of the recording: the card is done with it
-                // (or never saw it). Return to the manager's pool if compact.
+                // (or never saw it). Harvest GPU-stamped BLAS liveness while
+                // the scratch mapping is still intact, then return to pool.
                 if let Some(m) = manager() {
+                    if !tables.is_empty() {
+                        m.harvest_liveness(&tables);
+                    }
                     m.return_scratch(s);
                 } else {
                     s.destroy(&self.b.dev);
@@ -842,6 +860,13 @@ mod host {
         scratch_pool: Mutex<Vec<BuildScratch>>,
         /// Frame index of the last periodic VRAM summary log.
         last_log_frame: AtomicU64,
+        /// Frame index of the last TLAS liveness harvest (only evict idle
+        /// BLASes once harvests are actively running).
+        last_harvest_frame: AtomicU64,
+        /// Frame index of the last idle-BLAS LRU sweep.
+        last_sweep_frame: AtomicU64,
+        /// Total BLASes evicted by TLAS liveness LRU.
+        lru_evicted: AtomicU64,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -925,6 +950,9 @@ mod host {
                 grace: Mutex::new(std::collections::VecDeque::new()),
                 scratch_pool: Mutex::new(Vec::new()),
                 last_log_frame: AtomicU64::new(0),
+                last_harvest_frame: AtomicU64::new(0),
+                last_sweep_frame: AtomicU64::new(0),
+                lru_evicted: AtomicU64::new(0),
             })
         }
 
@@ -933,12 +961,113 @@ mod host {
         /// neighbouring VAs using host `accel.size()`, because console RDNA2
         /// BVHs can be packed tighter than host Vulkan BVHs.)
         fn insert_entry(&self, dest_va: u64, kind: AsKind, accel: Arc<Owned>) {
+            let now = crate::frame::current();
             let old = self
                 .as_map
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(dest_va, Entry { kind, accel });
+                .insert(
+                    dest_va,
+                    Entry {
+                        kind,
+                        accel,
+                        last_used: AtomicU64::new(now),
+                    },
+                );
             self.defer_old(old);
+        }
+
+        /// Reads back GPU-stamped bit-63 hits from completed remap tables and
+        /// refreshes `Entry::last_used` under a shared read lock (zero stall).
+        fn harvest_liveness(&self, tables: &[(usize, usize)]) {
+            let now = crate::frame::current();
+            let mut hits = Vec::new();
+            for &(ptr_usize, word_len) in tables {
+                if ptr_usize == 0 || word_len < 2 {
+                    continue;
+                }
+                // SAFETY: `tables` points into `RtKeep`'s host-visible coherent
+                // `BuildScratch::instances` chunk, which is still alive and
+                // whose GPU command buffer has completed before `RtKeep::drop`.
+                let words =
+                    unsafe { std::slice::from_raw_parts(ptr_usize as *const u64, word_len) };
+                for pair in words.chunks_exact(2) {
+                    let console_va = pair[0];
+                    if console_va != 0 && (pair[1] >> 63) != 0 {
+                        hits.push(console_va);
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                for va in hits {
+                    if let Some(e) = map.get(&va) {
+                        e.last_used.store(now, Ordering::Relaxed);
+                    }
+                }
+                self.last_harvest_frame.store(now, Ordering::Relaxed);
+            }
+        }
+
+        /// Periodically evicts BLASes that have not been referenced by any
+        /// TLAS for `BLAS_IDLE_FRAMES` frames (immune to sub-allocator offsets
+        /// and RDNA2-vs-Vulkan BVH size differences).
+        fn maybe_evict_idle(&self) {
+            const SWEEP_INTERVAL: u64 = 120;
+            const BLAS_IDLE_FRAMES: u64 = 600;
+            let now = crate::frame::current();
+            let last_harvest = self.last_harvest_frame.load(Ordering::Relaxed);
+            if last_harvest == 0 || now.saturating_sub(last_harvest) > 120 {
+                return;
+            }
+            let last_sweep = self.last_sweep_frame.load(Ordering::Relaxed);
+            if now.saturating_sub(last_sweep) < SWEEP_INTERVAL {
+                return;
+            }
+            if self
+                .last_sweep_frame
+                .compare_exchange(last_sweep, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            let stale: Vec<u64> = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                map.iter()
+                    .filter(|(_, e)| {
+                        e.kind == AsKind::Blas
+                            && now.saturating_sub(e.last_used.load(Ordering::Relaxed))
+                                >= BLAS_IDLE_FRAMES
+                    })
+                    .map(|(&va, _)| va)
+                    .collect()
+            };
+            if stale.is_empty() {
+                return;
+            }
+            let gone: Vec<Entry> = {
+                let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                stale
+                    .into_iter()
+                    .filter_map(|va| {
+                        // Re-check under write lock in case a concurrent build
+                        // or harvest refreshed this entry.
+                        let still_stale = map.get(&va).is_some_and(|e| {
+                            e.kind == AsKind::Blas
+                                && now.saturating_sub(e.last_used.load(Ordering::Relaxed))
+                                    >= BLAS_IDLE_FRAMES
+                        });
+                        if still_stale { map.remove(&va) } else { None }
+                    })
+                    .collect()
+            };
+            let n = gone.len() as u64;
+            for e in gone {
+                self.defer_old(Some(e));
+            }
+            if n > 0 {
+                self.lru_evicted.fetch_add(n, Ordering::Relaxed);
+            }
         }
 
         /// Pops a recycled `BuildScratch` from the pool or creates a fresh one.
@@ -1028,6 +1157,7 @@ mod host {
                 pool_dev_mb = pool_dev_b / (1024 * 1024),
                 pool_host_mb = pool_host_b / (1024 * 1024),
                 evicted = STATS[S_EVICT].load(Ordering::Relaxed),
+                lru_evicted = self.lru_evicted.load(Ordering::Relaxed),
                 blas_builds = STATS[S_BLAS].load(Ordering::Relaxed),
                 tlas_builds = STATS[S_TLAS].load(Ordering::Relaxed),
                 "vk RT: memory"
@@ -1199,15 +1329,27 @@ mod host {
             };
             match op {
                 VkRtOp::Build(builds) => {
+                    let mut blas_dirty = false;
                     for b in &builds {
                         let ok = if b.is_tlas {
+                            if blas_dirty {
+                                rt::barrier(&self.b.dev, cb);
+                                blas_dirty = false;
+                            }
                             self.build_tlas(snap, cb, scratch, keep, b, &mut done)
                         } else {
-                            self.build_blas(snap, cb, scratch, keep, b, &mut done)
+                            let built = self.build_blas(snap, cb, scratch, keep, b, &mut done);
+                            if built {
+                                blas_dirty = true;
+                            }
+                            built
                         };
                         if !ok {
                             count(S_SKIPPED, "a structure build was skipped");
                         }
+                    }
+                    if blas_dirty {
+                        rt::barrier(&self.b.dev, cb);
                     }
                 }
                 VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
@@ -1292,7 +1434,6 @@ mod host {
                     return false;
                 }
             };
-            rt::barrier(&self.b.dev, cb);
             let size = accel.size;
             let owned = Owned::new(self.b, accel);
             keep.held
@@ -1341,6 +1482,8 @@ mod host {
                 return false;
             };
             let dev = &self.b.dev;
+            let mut liveness_table: Option<(usize, usize)> = None;
+            let sample_liveness = crate::frame::current() % 8 == 0;
             let made = (|| -> Result<Accel, String> {
                 let (table_va, table_at) = scratch
                     .stage(dev, table.bytes(), 16)
@@ -1353,6 +1496,9 @@ mod host {
                     std::slice::from_raw_parts_mut(table_at.cast::<u32>(), table.words().len() * 2)
                 };
                 table.write_to(words);
+                if sample_liveness && !table_at.is_null() {
+                    liveness_table = Some((table_at as usize, table.words().len()));
+                }
                 let tlas = rt::new_tlas(dev, count_in).map_err(|e| e.to_string())?;
                 // Ensure the title's GPU-written instance descriptors are visible
                 // to the compute remap shader before `remap_and_build_tlas`.
@@ -1401,11 +1547,18 @@ mod host {
                 held.extend(refs);
                 held.push(owned.clone());
             }
+            if let Some(lt) = liveness_table {
+                keep.liveness_tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(lt);
+            }
             self.insert_entry(b.dest_va, AsKind::Tlas, owned);
             self.refresh_slots(cb, b.dest_va, address);
             done.named.push(Range::new(b.instance_descs_va, bytes));
             postbuild(b, size, done);
             count(S_TLAS, "TLAS builds");
+            self.maybe_evict_idle();
             self.maybe_log_memory();
             true
         }

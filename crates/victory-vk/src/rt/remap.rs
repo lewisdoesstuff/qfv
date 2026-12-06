@@ -477,6 +477,8 @@ pub fn program() -> Vec<u32> {
     let l_brk = a.id();
     let l_b1 = a.id();
     let l_hit = a.id();
+    let l_mark = a.id();
+    let l_mark_done = a.id();
     let l_b2 = a.id();
     let l_cont = a.id();
     let l_end = a.id();
@@ -584,7 +586,23 @@ pub fn program() -> Vec<u32> {
     a.stmt(OP_BRANCH_CONDITIONAL, &[same, l_hit, l_b2]);
     a.label(l_hit);
     let host_lo = a.load_word(tb, 2);
-    let host_hi = a.load_word(tb, 3);
+    let raw_hi = a.load_word(tb, 3);
+    // Bit 31 of `host_hi` (bit 63 of the 64-bit host device address) is always
+    // 0 on 48-bit GPU virtual addresses. Stamp it on hit so the CPU can
+    // harvest exact TLAS BLAS liveness after command-buffer completion without
+    // extra buffers or stalls.
+    let c_hi_mask = a.c32(0x7FFF_FFFF);
+    let c_used_bit = a.c32(0x8000_0000);
+    let host_hi = a.iop(OP_BITWISE_AND, raw_hi, c_hi_mask);
+    let used_flag = a.iop(OP_BITWISE_AND, raw_hi, c_used_bit);
+    let not_marked = a.lop(OP_I_EQUAL, boolt, used_flag, c0);
+    a.stmt(OP_SELECTION_MERGE, &[l_mark_done, 0]);
+    a.stmt(OP_BRANCH_CONDITIONAL, &[not_marked, l_mark, l_mark_done]);
+    a.label(l_mark);
+    let marked_hi = a.iop(OP_BITWISE_OR, raw_hi, c_used_bit);
+    a.store_word(tb, 3, marked_hi);
+    a.stmt(OP_BRANCH, &[l_mark_done]);
+    a.label(l_mark_done);
     a.stmt(OP_STORE, &[v_hlo, host_lo]);
     a.stmt(OP_STORE, &[v_hhi, host_hi]);
     a.stmt(OP_BRANCH, &[l_end]);
@@ -1034,7 +1052,7 @@ mod tests {
         let count = |op| ops.iter().filter(|(o, _)| *o == op).count();
         assert_eq!(count(OP_FUNCTION), 1);
         assert_eq!(count(OP_LOOP_MERGE), 1);
-        assert_eq!(count(OP_SELECTION_MERGE), 3);
+        assert_eq!(count(OP_SELECTION_MERGE), 4);
         // Every block ends in exactly one terminator: labels == terminators.
         let terminators = count(OP_BRANCH) + count(OP_BRANCH_CONDITIONAL) + count(OP_RETURN);
         assert_eq!(count(OP_LABEL), terminators);

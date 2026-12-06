@@ -3048,7 +3048,9 @@ impl Recorder {
             A::MEMORY_READ | A::MEMORY_WRITE,
         );
         self.flush_barrier();
+        self.card_mark(card_time::RT);
         let out = f(self.cb);
+        self.card_mark(card_time::OWN);
         self.queue_barrier(
             S::ALL_COMMANDS,
             A::MEMORY_WRITE,

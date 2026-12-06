@@ -20,6 +20,8 @@ use std::time::Instant;
 pub(crate) const END: u64 = u64::MAX;
 /// The recorder's own work: barriers, copies, clears, the start of a list.
 pub(crate) const OWN: u64 = u64::MAX - 1;
+/// External RT structure builds (`Recorder::external`, e.g. `vkrt` BLAS/TLAS).
+pub(crate) const RT: u64 = u64::MAX - 2;
 /// Marks per arena between two checkouts; later ones are dropped.
 const PER_ARENA: u32 = 32768;
 
@@ -267,6 +269,7 @@ fn report(b: &mut Books, secs: f64) {
     for (label, ms, calls) in v.iter().take(40) {
         let name = match *label {
             OWN => "(recorder: barriers, copies, clears, list start)".to_string(),
+            RT => "(vkrt: BLAS/TLAS builds)".to_string(),
             0 => "(untagged)".to_string(),
             l => b.names.get(&l).cloned().unwrap_or_default(),
         };
