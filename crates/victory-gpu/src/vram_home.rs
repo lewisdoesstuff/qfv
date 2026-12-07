@@ -790,7 +790,9 @@ struct RingDirtyHub {
     desc_drained_end: usize,
     desc_drained_at: Option<std::time::Instant>,
     /// The hooks' feed (`VICTORY_VK_HEAP_FEED` / `VICTORY_VK_HEAP_CHECK`;
-    /// `crate::heap_feed`), `None` with both off.
+    /// `crate::heap_feed`), `None` with both off. Its cover (`pool`, `ring`
+    /// = this whole ring, or ranges) is what `drain_os_range` need not ask
+    /// the kernel about.
     feed: Option<crate::heap_feed::FeedState>,
     /// `VICTORY_VK_DESC_FEED` / `_CHECK` (victory-mem `desc_feed`): inside
     /// the feed's cover the descriptor sync takes exact ranges (`desc_fed`)

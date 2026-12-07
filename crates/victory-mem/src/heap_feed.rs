@@ -34,6 +34,10 @@
 //!   missed, `(va, len)`. With it on, the kernel is still asked about the
 //!   whole heap, so a miss costs nothing but the report.
 //!
+//! - [`Splits`], [`MissHist`]: the ring's three parts (the 0x8404 pool,
+//!   the 0x2404 and 0x2004 splits) and the check's misses counted by part,
+//!   for `VICTORY_VK_HEAP_FEED_COVER=ring` ([`cover_ring_from_env`]).
+//!
 //! The ring uses `std` atomics, not the crate's loom shim (`crate::sync`):
 //! its layout is shared with machine code (`#[repr(C)]`), which loom's
 //! types cannot have.
@@ -127,6 +131,23 @@ pub fn cover_pool_from_env() -> bool {
 pub fn cover_wants_pool(spec: &str) -> bool {
     spec.split(',')
         .any(|p| p.trim().eq_ignore_ascii_case("pool"))
+}
+
+/// Whether `VICTORY_VK_HEAP_FEED_COVER` names `ring`: the whole graphics
+/// ring (the pool and the title's 0x2404 and 0x2004 splits after it), fed
+/// by the ring hooks as well (victory-loader `heap_feed_hook::KIND_EXIT`,
+/// victory-gpu `writeback`'s write-backs).
+pub fn cover_ring_from_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_HEAP_FEED_COVER").is_ok_and(|s| cover_wants_ring(&s))
+    })
+}
+
+/// Whether a cover spec names `ring` (one of its comma-separated parts).
+pub fn cover_wants_ring(spec: &str) -> bool {
+    spec.split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("ring"))
 }
 
 /// The pool's cover: `[base, base + total)` (the title's pool base and its
@@ -847,6 +868,145 @@ pub fn pool_offset(va: u64, pool: u64, page_size: u64) -> Option<u64> {
     (page_size != 0 && va >= pool).then(|| (va - pool) % page_size)
 }
 
+/// The whole `line`s of `[start, start + len)`, clipped to `within`
+/// (`None` if nothing is left): what a write-back of that range makes
+/// visible to the card on the console.
+pub fn lines_within(start: u64, len: u64, line: u64, within: Range) -> Option<Range> {
+    if len == 0 {
+        return None;
+    }
+    let line = line.max(1);
+    Range {
+        start: start / line * line,
+        end: start
+            .saturating_add(len)
+            .checked_next_multiple_of(line)
+            .unwrap_or(u64::MAX),
+    }
+    .intersect(&within)
+}
+
+// ---- the ring's splits ------------------------------------------------------
+
+/// The ring's three parts as the title cut its reservation: the 0x8404
+/// pool, the 0x2404 split and the 0x2004 split (`[start, end)` each; empty
+/// before the title made them), for the check's report by part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Splits {
+    pub parts: [Range; 3],
+}
+
+impl Default for Splits {
+    fn default() -> Splits {
+        Splits {
+            parts: [Range { start: 0, end: 0 }; 3],
+        }
+    }
+}
+
+impl Splits {
+    /// The names of the parts, then of an address in none of them.
+    pub const NAMES: [&'static str; 4] = ["8404", "2404", "2004", "other"];
+
+    /// The part `va` lies in (3: none).
+    pub fn of(&self, va: u64) -> usize {
+        self.parts
+            .iter()
+            .position(|p| p.start <= va && va < p.end)
+            .unwrap_or(3)
+    }
+
+    /// Bytes of `r` in each part (the last: in none).
+    pub fn bytes(&self, r: Range) -> [u64; 4] {
+        let mut out = [0u64; 4];
+        let mut inside = 0;
+        for (i, p) in self.parts.iter().enumerate() {
+            if let Some(x) = p.intersect(&r) {
+                out[i] = x.len();
+                inside += x.len();
+            }
+        }
+        out[3] = r.len().saturating_sub(inside);
+        out
+    }
+
+    /// The start of the part `va` lies in (0: none).
+    pub fn start_of(&self, va: u64) -> u64 {
+        self.parts.get(self.of(va)).map_or(0, |p| p.start)
+    }
+}
+
+/// The check's misses by part ([`Splits`]): runs, bytes, distinct pages,
+/// and bytes by 64 KiB granule (the top ones name where to look), since the
+/// last [`MissHist::take`].
+#[derive(Default)]
+pub struct MissHist {
+    runs: [u64; 4],
+    bytes: [u64; 4],
+    pages: [std::collections::HashSet<u64>; 4],
+    granules: [std::collections::HashMap<u64, u64>; 4],
+}
+
+/// One part's misses, from [`MissHist::take`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartMisses {
+    pub runs: u64,
+    pub bytes: u64,
+    /// Distinct `page`-sized pages a miss touched.
+    pub pages: u64,
+    /// The granules (start, absolute) with the most missed bytes, most
+    /// first (then lowest address).
+    pub top: Vec<(u64, u64)>,
+}
+
+/// The granule of [`MissHist`].
+pub const MISS_GRANULE: u64 = 64 << 10;
+
+impl MissHist {
+    /// One miss, `page` the pages' size it counts.
+    pub fn add(&mut self, splits: &Splits, r: Range, page: u64) {
+        if r.is_empty() {
+            return;
+        }
+        let page = page.max(1);
+        let part = splits.of(r.start);
+        self.runs[part] += 1;
+        let mut at = r.start;
+        while at < r.end {
+            let part = splits.of(at);
+            let end = r.end.min((at / page + 1) * page);
+            self.bytes[part] += end - at;
+            self.pages[part].insert(at / page);
+            *self.granules[part]
+                .entry(at / MISS_GRANULE * MISS_GRANULE)
+                .or_insert(0) += end - at;
+            at = end;
+        }
+    }
+
+    /// Whether nothing was added since the last take.
+    pub fn is_empty(&self) -> bool {
+        self.runs.iter().all(|&n| n == 0)
+    }
+
+    /// Each part's misses (the `top` most missed granules), emptied.
+    pub fn take(&mut self, top: usize) -> [PartMisses; 4] {
+        std::array::from_fn(|i| {
+            let mut g: Vec<(u64, u64)> = self.granules[i].drain().collect();
+            g.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            g.truncate(top);
+            let out = PartMisses {
+                runs: std::mem::take(&mut self.runs[i]),
+                bytes: std::mem::take(&mut self.bytes[i]),
+                pages: self.pages[i].len() as u64,
+                top: g,
+            };
+            self.pages[i].clear();
+            out
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,5 +1342,103 @@ mod tests {
         assert_eq!(got.raced, vec![r(500, 510)]);
         assert_eq!(got.late, vec![r(10, 20)]);
         assert_eq!(got.unfed, vec![r(900, 901)]);
+    }
+
+    #[test]
+    fn the_ring_cover_is_named_beside_ranges_and_pool() {
+        assert!(cover_wants_ring("ring"));
+        assert!(cover_wants_ring(" RING ,pool"));
+        assert!(cover_wants_ring("0x1000-0x2000,ring"));
+        assert!(!cover_wants_ring("pool"));
+        assert!(!cover_wants_ring("0x1000-0x2000"));
+        // `ring` is not a range: the parser leaves it out.
+        assert_eq!(parse_cover("ring,0x1000-0x2000"), vec![r(0x1000, 0x2000)]);
+        assert!(!cover_wants_pool("ring"));
+    }
+
+    #[test]
+    fn write_backs_announce_whole_lines_inside_the_ring() {
+        let ring = r(0x1000, 0x3000);
+        assert_eq!(lines_within(0x1010, 8, 64, ring), Some(r(0x1000, 0x1040)));
+        assert_eq!(
+            lines_within(0x1030, 0x20, 64, ring),
+            Some(r(0x1000, 0x1080))
+        );
+        assert_eq!(
+            lines_within(0x1040, 0x40, 64, ring),
+            Some(r(0x1040, 0x1080))
+        );
+        // Clipped at the ring's edges; outside or empty: nothing.
+        assert_eq!(lines_within(0xff0, 0x20, 64, ring), Some(r(0x1000, 0x1040)));
+        assert_eq!(
+            lines_within(0x2ff0, 0x100, 64, ring),
+            Some(r(0x2fc0, 0x3000))
+        );
+        assert_eq!(lines_within(0x3000, 0x40, 64, ring), None);
+        assert_eq!(lines_within(0x500, 0x40, 64, ring), None);
+        assert_eq!(lines_within(0x1010, 0, 64, ring), None);
+        assert_eq!(
+            lines_within(u64::MAX - 4, 8, 64, r(0, u64::MAX)).map(|x| x.start),
+            Some(u64::MAX / 64 * 64)
+        );
+    }
+
+    /// The ring as runs 1633/1634 saw it: 27 MiB pool, 47 MiB 0x2404, 100
+    /// MiB 0x2004, back to back.
+    fn splits() -> Splits {
+        const B: u64 = 0x6f72_0000;
+        let (p, a, c) = (0x1b0_0000, 0x2f0_0000, 0x640_0000);
+        Splits {
+            parts: [
+                r(B, B + p),
+                r(B + p, B + p + a),
+                r(B + p + a, B + p + a + c),
+            ],
+        }
+    }
+
+    #[test]
+    fn splits_name_the_part_and_share_out_bytes() {
+        let s = splits();
+        assert_eq!(s.of(0x6f72_0000), 0);
+        assert_eq!(s.of(0x7122_0000 - 1), 0);
+        assert_eq!(s.of(0x7122_0000), 1);
+        assert_eq!(s.of(0x7412_0000), 2);
+        assert_eq!(s.of(0x7a52_0000), 3, "past the ring");
+        assert_eq!(s.of(0x1000), 3);
+        assert_eq!(s.start_of(0x7413_0000), 0x7412_0000);
+        assert_eq!(s.start_of(0x10), 0);
+        // A range across the 0x2404/0x2004 cut and past the ring's end.
+        assert_eq!(
+            s.bytes(r(0x7412_0000 - 0x100, 0x7412_0000 + 0x40)),
+            [0, 0x100, 0x40, 0]
+        );
+        assert_eq!(s.bytes(r(0x7a52_0000 - 8, 0x7a52_0000 + 8)), [0, 0, 8, 8]);
+        assert_eq!(Splits::default().bytes(r(0, 10)), [0, 0, 0, 10]);
+    }
+
+    #[test]
+    fn miss_hist_counts_runs_bytes_pages_and_granules_by_part() {
+        let s = splits();
+        let mut h = MissHist::default();
+        assert!(h.is_empty());
+        let c = 0x7412_0000;
+        // Two runs in one 0x2004 page, one across a page edge, one in the pool.
+        h.add(&s, r(c + 0x10, c + 0x20), 0x1000);
+        h.add(&s, r(c + 0x30, c + 0x38), 0x1000);
+        h.add(&s, r(c + 0x1_0ff0, c + 0x1_1010), 0x1000);
+        h.add(&s, r(0x6f72_0000, 0x6f72_0004), 0x1000);
+        h.add(&s, r(5, 5), 0x1000);
+        assert!(!h.is_empty());
+        let got = h.take(4);
+        assert_eq!(got[0].runs, 1);
+        assert_eq!(got[0].bytes, 4);
+        assert_eq!(got[1], PartMisses::default());
+        assert_eq!(got[2].runs, 3);
+        assert_eq!(got[2].bytes, 0x10 + 8 + 0x20);
+        assert_eq!(got[2].pages, 3, "c, c+0x10000, c+0x11000");
+        assert_eq!(got[2].top, vec![(c + 0x1_0000, 0x20), (c, 0x18)]);
+        assert!(h.is_empty(), "taken");
+        assert_eq!(h.take(4)[2], PartMisses::default());
     }
 }

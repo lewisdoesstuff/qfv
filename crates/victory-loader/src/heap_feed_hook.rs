@@ -1,7 +1,8 @@
-//! The graphics-heap feed's hook (`VICTORY_VK_HEAP_FEED`,
+//! The graphics-heap feed's hooks (`VICTORY_VK_HEAP_FEED`,
 //! `VICTORY_VK_HEAP_CHECK`; victory-mem `heap_feed`, victory-gpu
 //! `heap_feed`): the title's per-context bump allocator tells us every
-//! range it hands out of its GPU page pool.
+//! range it hands out of its GPU page pool, and its frame-ring allocator
+//! every range of the ring's other two parts.
 //!
 //! **The site** (game_scarlett_master.exe 1.0.2.1, image offsets; found
 //! from our own write-site profile, `victory-notes/write-sites/REPORT.md`,
@@ -45,6 +46,14 @@
 //! takes a fresh page through +0x49b0 when that fails (+0x517a4ce), and
 //! bumps again (+0x517a4f6). It hands out the same pool's pages as
 //! [`BUMP`], so it gets the same kind of hook ([`install_bump16`]).
+//!
+//! **The rest of the ring** (`VICTORY_VK_HEAP_FEED_COVER=ring`): the 0x2404
+//! and 0x2004 splits after the pool are handed out by the title's per-kind
+//! frame-ring allocator, whose one exit [`KIND_EXIT`] announces each
+//! allocation ([`install_kind`]). The 0x2004 split is cached memory on the
+//! console, so the title also writes back every line it stores there
+//! (victory-gpu `writeback`, hooked already); with the ring cover those
+//! write-backs feed the ring too.
 //!
 //! **The hook.** The site's first 14 bytes become `jmp [rip+0]; dq stub`.
 //! The stub is the same code with the pool base read through an absolute
@@ -506,6 +515,149 @@ pub unsafe fn install_take(
     done
 }
 
+// ---- the ring's other two parts -----------------------------------------
+
+/// The exit of the title's per-kind frame-ring allocator (+0x31e30), for
+/// `VICTORY_VK_HEAP_FEED_COVER=ring`: the ring's 0x2404 and 0x2004 splits
+/// after the pool (victory-notes `reaudit/limiter-slots-2026-11-30.md` §5,
+/// `reaudit/frame-ring-hook-2026-11-30.md`, and the image's code).
+///
+/// The allocator `(rcx size, dl top-down, r8d alignment index, r9 count,
+/// [rsp+28h] kind)` hands out `size` bytes of kind `k`'s current frame slot
+/// with a lock-free `cmpxchg` on the kind's cursor (`[+0x77ae340 + 8k]`):
+/// kinds 1-3 live in the 0x2004 split, 4-5 in the 0x2404 split, kind 0 in
+/// an allocation of its own (+0xcc8262, outside the ring). Its two callers
+/// are the wrappers +0x4e319c0 (top-down, count 1) and +0x4e333d0
+/// (bottom-up); no other code writes the cursors (the rotation +0x26784b0
+/// and the init +0xcc8170 reset them). Both paths end at +0x320c4 with the
+/// offset in r15d; the function spilled the size at entry (`mov [rsp+20h],
+/// rcx`, +0x31e4f) and reads it back there itself after its calls:
+///
+/// ```text
+/// mov  eax, r15d               ; 44 89 f8
+/// add  rax, [rsi+r12*8]        ; 4a 03 04 e6   (+ the kind's base)
+/// add  rsp, 38h                ; 48 83 c4 38
+/// pop  rbx ; pop rbp ; pop rdi ; 5b 5d 5f
+/// pop  rsi ...                 ; (+0x320d2, the way back)
+/// ```
+///
+/// The 14 bytes become `jmp [rip+0]; dq stub`. The only branch to them
+/// (`je` at +0x31fca) lands on the first; a scan of the image's code for
+/// rel8/rel32 jumps and calls finds none into +0x320c5..+0x320d2. The stub
+/// runs the six instructions, announces `[rax, rax + size)` (size the dword
+/// at `[rsp+20h]`, read before the frame is let go) and jumps back. It
+/// clobbers rdx, r8, r9, r11 and the flags: volatile, and dead at a return
+/// (every path through the function calls out before it); rax, rsi and r12
+/// are kept.
+pub const KIND_EXIT: Site = Site {
+    at: 0x320c4,
+    what: "the title's per-kind frame-ring allocator, 0x2404/0x2004 splits (heap feed)",
+    bytes: &KIND_EXIT_BYTES,
+};
+
+const KIND_EXIT_BYTES: [u8; 14] = [
+    0x44, 0x89, 0xf8, // mov eax, r15d
+    0x4a, 0x03, 0x04, 0xe6, // add rax, [rsi+r12*8]
+    0x48, 0x83, 0xc4, 0x38, // add rsp, 38h
+    0x5b, // pop rbx
+    0x5d, // pop rbp
+    0x5f, // pop rdi
+];
+
+/// [`KIND_EXIT`]'s first two instructions (the address), then its
+/// epilogue's.
+const KIND_RESULT: std::ops::Range<usize> = 0..7;
+const KIND_EPILOGUE: std::ops::Range<usize> = 7..14;
+
+/// The ring's parts as the title's reservation setup (+0x1e86440, called
+/// from +0x5c5ff00) leaves them, image offsets of u64s: the bases of the
+/// 0x8404 pool, the 0x2404 split and the 0x2004 split, back to back...
+pub const SPLIT_BASES: [usize; 3] = [0x75df140, 0x75df148, 0x75df150];
+/// ...and their sizes (the caller's stores at +0x5c5ffd8 and +0x5c5ffdf).
+pub const SPLIT_SIZES: [usize; 3] = [0x75df168, 0x75df170, 0x75df178];
+
+/// The frame ring's tables (image offsets), for the check's report: kind
+/// `k`'s slot `i` base is the u64 at `KIND_SLOT_BASES + 0x18k + 8i`, its
+/// slot count the u32 at `KIND_SLOTS + 4k`, its slot size the u32 at
+/// `KIND_SLOT_SIZE + 4k`, for six kinds.
+pub const KIND_SLOT_BASES: usize = 0x77ae1d0;
+pub const KIND_SLOTS: usize = 0x77ae280;
+pub const KIND_SLOT_SIZE: usize = 0x77ae260;
+pub const KINDS: usize = 6;
+
+/// The blocks the ring's init (+0xcc8170) puts in the splits beside the
+/// kinds' slots: absolute pointers (u64) it stores, image offsets, and a
+/// short name for the report (+0xcc8691, +0xcc88aa, +0xcc8803, +0xcc8859,
+/// +0xcc8883).
+pub const RING_BLOCKS: [(usize, &str); 5] = [
+    (0x77ae2e8, "x2e8"),
+    (0x77ae2f8, "x2f8"),
+    (0x77ae370, "x370"),
+    (0x77ae380, "x380"),
+    (0x77ae390, "x390"),
+];
+
+/// The stub for [`KIND_EXIT`]: the site's work, the announce of `[rax, rax
+/// + size)`, and `jmp back` (+0x320d2).
+pub fn kind_stub_code(head: usize, slots: usize, mask: u32, back: usize) -> Vec<u8> {
+    let b = &KIND_EXIT_BYTES;
+    let mut c = Vec::with_capacity(96);
+    c.extend_from_slice(&b[KIND_RESULT]); // rax = r15d + base[k]
+    c.extend([0x44, 0x8b, 0x44, 0x24, 0x20]); // mov r8d, [rsp+20h] (size)
+    c.extend([0x49, 0x01, 0xc0]); // add r8, rax         (end)
+    c.extend_from_slice(&b[KIND_EPILOGUE]); // add rsp, 38h; pop rbx, rbp, rdi
+    c.extend([0x49, 0xbb]); // mov r11, head
+    c.extend((head as u64).to_le_bytes());
+    c.extend([0xba, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+    c.extend([0xf0, 0x49, 0x0f, 0xc1, 0x13]); // lock xadd [r11], rdx
+    c.extend([0x49, 0x89, 0xd1]); // mov r9, rdx (the ticket)
+    c.extend([0x81, 0xe2]); // and edx, mask
+    c.extend(mask.to_le_bytes());
+    c.extend([0x48, 0xc1, 0xe2, 0x05]); // shl rdx, 5
+    c.extend([0x49, 0xbb]); // mov r11, slots
+    c.extend((slots as u64).to_le_bytes());
+    c.extend([0x49, 0x01, 0xd3]); // add r11, rdx
+    c.extend([0x49, 0x89, 0x03]); // mov [r11], rax       (start)
+    c.extend([0x4d, 0x89, 0x43, 0x08]); // mov [r11+8], r8  (end)
+    c.extend([0x49, 0xff, 0xc1]); // inc r9
+    c.extend([0x4d, 0x89, 0x4b, 0x10]); // mov [r11+16], r9 (seq, last)
+    c.extend(entry_code(back)); // jmp [rip+0]; dq back
+    c
+}
+
+/// Puts [`KIND_EXIT`]'s hook in if its bytes are the ones expected; the
+/// ring as for [`install`].
+///
+/// # Safety
+/// As [`install`].
+#[cfg(windows)]
+pub unsafe fn install_kind(
+    base: usize,
+    size: usize,
+    head: usize,
+    slots: usize,
+    mask: u32,
+) -> Patched {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: the caller's promise.
+    let found = unsafe { crate::resolution::matches(base, size, &KIND_EXIT) };
+    if found != Patched::Done {
+        return found;
+    }
+    let back = base + KIND_EXIT.at + KIND_EXIT.bytes.len();
+    let code = kind_stub_code(head, slots, mask, back);
+    let Some(stub) = executable(&code) else {
+        return Patched::Failed("no executable memory for the stub");
+    };
+    // SAFETY: the caller's promise.
+    let done = unsafe { crate::resolution::write(base, size, &KIND_EXIT, &entry_code(stub)) };
+    if done != Patched::Done {
+        // SAFETY: nothing jumps to it.
+        unsafe { VirtualFree(stub as *mut _, 0, MEM_RELEASE) };
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,6 +999,193 @@ mod tests {
             );
             VirtualFree(base.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn the_kind_exit_is_whole_instructions_and_the_entry_fits() {
+        assert_eq!(entry_code(0x1234_5678_9abc).len(), KIND_EXIT_BYTES.len());
+        assert_eq!(KIND_RESULT.end, KIND_EPILOGUE.start);
+        assert_eq!(KIND_EPILOGUE.end, KIND_EXIT_BYTES.len());
+        assert_eq!(
+            &KIND_EXIT_BYTES[KIND_EPILOGUE],
+            &[0x48, 0x83, 0xc4, 0x38, 0x5b, 0x5d, 0x5f]
+        );
+        let c = kind_stub_code(1, 2, 3, 0xdead_beef);
+        assert_eq!(&c[..7], &KIND_EXIT_BYTES[..7], "the address first");
+        // The size is read before the frame is let go.
+        let size_at = c
+            .windows(5)
+            .position(|w| w == [0x44, 0x8b, 0x44, 0x24, 0x20])
+            .unwrap();
+        let epi_at = c
+            .windows(7)
+            .position(|w| w == &KIND_EXIT_BYTES[KIND_EPILOGUE])
+            .unwrap();
+        assert!(size_at < epi_at);
+        assert_eq!(&c[c.len() - 14..c.len() - 8], &[0xff, 0x25, 0, 0, 0, 0]);
+        assert_eq!(c[c.len() - 8..], 0xdead_beefu64.to_le_bytes());
+        // `seq` is the last store before the way back.
+        assert_eq!(&c[c.len() - 18..c.len() - 14], &[0x4d, 0x89, 0x4b, 0x10]);
+        // The split globals: three bases then the sizes, u64s back to back.
+        assert_eq!(SPLIT_BASES, [0x75df140, 0x75df148, 0x75df150]);
+        assert_eq!(SPLIT_SIZES[0] + 8, SPLIT_SIZES[1]);
+        assert_eq!(SPLIT_SIZES[1] + 8, SPLIT_SIZES[2]);
+    }
+
+    /// `install_kind` on an image copy: a stand-in for the allocator (its
+    /// frame, then the site's bytes, then `ret`) gives the same address and
+    /// keeps rbx, rbp, rdi, rsi and r12 as the title's own bytes do; hooked,
+    /// it also announces `[address, address + size)`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn install_kind_announces_what_the_allocator_returns() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // push rdi; push rbp; push rbx; sub rsp, 38h; mov [rsp+20h], rcx
+        const FRAME: [u8; 13] = [
+            0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0x4c, 0x24, 0x20, 0x90,
+        ];
+        let size = KIND_EXIT.at + 0x1000;
+        // SAFETY: fresh reserved memory; only the site's page committed.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                as *mut u8;
+            assert!(!base.is_null());
+            assert!(
+                !VirtualAlloc(
+                    base.add(KIND_EXIT.at & !0xfff).cast(),
+                    0x2000,
+                    MEM_COMMIT,
+                    PAGE_EXECUTE_READWRITE
+                )
+                .is_null()
+            );
+            let f = base.add(KIND_EXIT.at - FRAME.len());
+            std::ptr::copy_nonoverlapping(FRAME.as_ptr(), f, FRAME.len());
+            let site = base.add(KIND_EXIT.at);
+            std::ptr::copy_nonoverlapping(KIND_EXIT_BYTES.as_ptr(), site, 14);
+            // The way back: `pop rsi` and the rest stand in as a `ret`.
+            site.add(14).write(0xc3);
+            let kind_bases: [u64; 6] = [0, 0x5c0f_0000, 0x5d0f_0000, 0, 0x591f_0000, 0];
+            let call = |sz: u64, off: u64, k: u64| -> (u64, u64) {
+                let out: u64;
+                let rdi_out: u64;
+                std::arch::asm!(
+                    "call {f}",
+                    f = in(reg) f,
+                    inout("rcx") sz => _,
+                    in("r15") off | 0xdead_0000_0000_0000,
+                    in("rsi") kind_bases.as_ptr(),
+                    in("r12") k,
+                    inout("rdi") 0x7777_1234u64 => rdi_out,
+                    out("rax") out, out("rdx") _, out("r8") _, out("r9") _,
+                    out("r10") _, out("r11") _,
+                );
+                (out, rdi_out)
+            };
+            let asks = [(0x50u64, 0x1230u64, 1u64), (0x40, 0x80, 4), (0, 0x100, 2)];
+            let want: Vec<(u64, u64)> = asks.iter().map(|&(s, o, k)| call(s, o, k)).collect();
+            for (i, &(_, o, k)) in asks.iter().enumerate() {
+                assert_eq!(want[i], (kind_bases[k as usize] + o, 0x7777_1234));
+            }
+            let mut head = 0u64;
+            let mut slots = [[0u64; 4]; 4];
+            let done = install_kind(
+                base as usize,
+                size,
+                &raw mut head as usize,
+                slots.as_mut_ptr() as usize,
+                3,
+            );
+            assert_eq!(done, Patched::Done);
+            assert_eq!(&*std::ptr::slice_from_raw_parts(site, 2), &[0xff, 0x25]);
+            for (i, &(sz, o, k)) in asks.iter().enumerate() {
+                assert_eq!(
+                    call(sz, o, k),
+                    want[i],
+                    "ask {i}: the same address, rdi kept"
+                );
+                assert_eq!(head, i as u64 + 1, "ask {i}: one ticket");
+                assert_eq!(
+                    slots[i][..3],
+                    [want[i].0, want[i].0 + sz, i as u64 + 1],
+                    "ask {i}: [address, address + size)"
+                );
+            }
+            assert_eq!(
+                install_kind(base as usize, size, 0, 0, 0),
+                Patched::Differs,
+                "its bytes are ours now"
+            );
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// Every heap-feed site against the title's exe on this PC (its sections
+    /// mapped by hand), and the split globals' stores the report reads:
+    /// `cargo test -p victory-loader heap_feed_hook -- --ignored`, with
+    /// `VICTORY_TITLE_EXE` (default `D:\Games\Title\game_scarlett_master.exe`).
+    /// Reads only; skipped without the exe.
+    #[test]
+    #[ignore = "reads the title's exe from this PC"]
+    fn the_sites_match_the_local_title() {
+        let path = std::env::var("VICTORY_TITLE_EXE")
+            .unwrap_or_else(|_| r"D:\Games\Title\game_scarlett_master.exe".into());
+        let Ok(b) = std::fs::read(&path) else {
+            eprintln!("no {path}: skipped");
+            return;
+        };
+        let u16_at = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+        let pe = u32_at(0x3c);
+        let (n, opt) = (u16_at(pe + 6), pe + 24);
+        let sec = opt + u16_at(pe + 20);
+        let at = |rva: usize| -> &[u8] {
+            for i in 0..n {
+                let s = sec + 40 * i;
+                let (vsize, va, raw_size, raw) = (
+                    u32_at(s + 8),
+                    u32_at(s + 12),
+                    u32_at(s + 16),
+                    u32_at(s + 20),
+                );
+                if va <= rva && rva < va + vsize.max(raw_size) {
+                    return &b[raw + rva - va..];
+                }
+            }
+            panic!("{rva:#x} in no section");
+        };
+        for site in [&BUMP, &BUMP16, &TAKE_GFX, &TAKE_COMPUTE, &KIND_EXIT] {
+            assert_eq!(
+                &at(site.at)[..site.bytes.len()],
+                site.bytes,
+                "{} at {:#x}",
+                site.what,
+                site.at
+            );
+        }
+        // `mov [rip+d], r15 / rbx / rax` at +0x1e86513 / +0x1e86547 /
+        // +0x1e86578 store the three bases; `mov [rip+d], rbx` and
+        // `vmovdqu [rip+d], xmm6` at +0x5c5ffd8 / +0x5c5ffdf the sizes.
+        let rip = |insn: usize, len: usize, disp_at: usize| {
+            let d = i32::from_le_bytes(at(insn)[disp_at..disp_at + 4].try_into().unwrap());
+            (insn + len).wrapping_add_signed(d as isize)
+        };
+        assert_eq!(rip(0x1e86513, 7, 3), SPLIT_BASES[0]);
+        assert_eq!(rip(0x1e86547, 7, 3), SPLIT_BASES[1]);
+        assert_eq!(rip(0x1e86578, 7, 3), SPLIT_BASES[2]);
+        assert_eq!(rip(0x5c5ffd8, 7, 3), SPLIT_SIZES[0]);
+        assert_eq!(
+            rip(0x5c5ffdf, 8, 4),
+            SPLIT_SIZES[1],
+            "the two sizes as one xmm"
+        );
+        // The allocator spills its size where the stub reads it, and the
+        // only `je` to the site lands on its first byte.
+        assert_eq!(&at(0x31e4f)[..5], &[0x48, 0x89, 0x4c, 0x24, 0x20]);
+        assert_eq!(&at(0x31fca)[..2], &[0x0f, 0x84]);
+        assert_eq!(rip(0x31fca, 6, 2), KIND_EXIT.at);
     }
 
     #[test]

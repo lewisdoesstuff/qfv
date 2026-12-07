@@ -30,6 +30,20 @@
 //! made it. Every 10 s line also names what the kernel says was written
 //! outside the cover (`rest_written_mb`, `rest_top` by 1 MiB).
 //!
+//! `VICTORY_VK_HEAP_FEED_COVER=ring` covers the whole ring (174 MiB: the
+//! pool, then the title's 0x2404 and 0x2004 splits). Two more sources feed
+//! it: the exit of the title's per-kind frame-ring allocator (victory-loader
+//! `heap_feed_hook::KIND_EXIT`; kinds 1-3 in the 0x2004 split, 4-5 in the
+//! 0x2404 split), and the title's write-backs of cached memory
+//! (`crate::writeback`'s hook, [`wrote_back`]; the console needs one for
+//! every line the title stores in the 0x2004 split before the card reads
+//! it). The feed trusts the cover only with every pool hook, the frame-ring
+//! hook and all six write-back sites in. The 10 s line splits what was fed,
+//! written (by the kernel's word) and missed by part (`8404`, `2404`, `2004`,
+//! `other`): `missed_by_part` (`runs/pages/KB`) and `missed_top` (the 64 KiB
+//! granules with the most missed bytes, as part + offset, with the frame
+//! ring's block there: kind `k` slot `s`, or one of init's blocks `x…`).
+//!
 //! Turn the feed on only after a check run over the same cover shows zero
 //! `unfed` and `late` misses.
 //!
@@ -44,11 +58,11 @@
 
 #![cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use victory_mem::Range;
 use victory_mem::heap_feed::{
-    self as hf, AgeHist, HeapCheck, Hold, MissSorter, PageAges, TopMisses,
+    self as hf, AgeHist, HeapCheck, Hold, MissHist, MissSorter, PageAges, Splits, TopMisses,
 };
 
 /// Covered stretches shorter than this are asked about anyway.
@@ -151,6 +165,146 @@ fn pool_full() -> (u64, u64, u64) {
     }
 }
 
+// ---- VICTORY_VK_HEAP_FEED_COVER=ring --------------------------------------
+
+/// Whether the ring hooks are wanted: a feed switch on and
+/// `VICTORY_VK_HEAP_FEED_COVER=ring`.
+pub fn ring_wanted() -> bool {
+    hf::hooks_wanted() && hf::cover_ring_from_env()
+}
+
+/// The frame-ring allocator's hook went in.
+static KIND_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// The loader's word on the frame-ring allocator's hook (as [`said`]).
+pub fn said_ring(what: &str, done: &str) {
+    said(what, done);
+    if done.ends_with("Done") {
+        KIND_HOOKED.store(true, Relaxed);
+    }
+}
+
+/// Whether all of the title's write-back sites are hooked (`crate::
+/// writeback`, `VICTORY_CLWB_HOOK`, on by default).
+fn write_backs_hooked() -> bool {
+    #[cfg(windows)]
+    return crate::writeback::all_hooked();
+    #[cfg(not(windows))]
+    return false;
+}
+
+/// The ring's span `[lo, hi)` for [`wrote_back`]; set (and the feed of
+/// write-backs turned on) when the ring's hub takes the feed with the ring
+/// cover.
+static RING_SPAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITE_BACKS_FEED: AtomicBool = AtomicBool::new(false);
+
+/// The cache line the title's write-backs work in.
+const LINE: u64 = 64;
+
+/// The title wrote back `[start, start + len)` (`crate::writeback::note`,
+/// on the title's thread): with the ring cover, the lines of it inside the
+/// ring are announced (one `lock xadd`; never blocks).
+#[inline]
+pub(crate) fn wrote_back(start: usize, len: usize) {
+    if !WRITE_BACKS_FEED.load(Relaxed) || len == 0 {
+        return;
+    }
+    let ring = Range {
+        start: RING_SPAN[0].load(Relaxed),
+        end: RING_SPAN[1].load(Relaxed),
+    };
+    if let Some(r) = hf::lines_within(start as u64, len as u64, LINE, ring) {
+        hf::global().push(r.start, r.end);
+    }
+}
+
+/// The ring's parts' globals (absolute addresses of u64s: three bases, then
+/// three sizes); 0: not known.
+static SPLIT_GLOBALS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
+/// The loader's word on where the title keeps its ring parts' bases and
+/// sizes (absolute addresses; victory-loader `heap_feed_hook::SPLIT_BASES`
+/// / `SPLIT_SIZES`).
+pub fn set_split_globals(bases: [usize; 3], sizes: [usize; 3]) {
+    for (i, a) in bases.into_iter().chain(sizes).enumerate() {
+        SPLIT_GLOBALS[i].store(a, Relaxed);
+    }
+}
+
+/// The ring's parts now (empty ones where not known yet).
+fn splits_now() -> Splits {
+    let g: [usize; 6] = std::array::from_fn(|i| SPLIT_GLOBALS[i].load(Relaxed));
+    let mut s = Splits::default();
+    if g.contains(&0) {
+        return s;
+    }
+    for i in 0..3 {
+        // SAFETY: globals of the title's image, mapped for the process.
+        let (b, n) = unsafe {
+            (
+                (g[i] as *const u64).read_volatile(),
+                (g[3 + i] as *const u64).read_volatile(),
+            )
+        };
+        if b != 0 && n != 0 {
+            s.parts[i] = Range {
+                start: b,
+                end: b.saturating_add(n),
+            };
+        }
+    }
+    s
+}
+
+/// The frame ring's tables (absolute addresses; victory-loader
+/// `heap_feed_hook::KIND_*`, `RING_BLOCKS`), for naming where a miss lies.
+pub struct RingTables {
+    pub slot_bases: usize,
+    pub slots: usize,
+    pub slot_size: usize,
+    pub kinds: usize,
+    pub blocks: Vec<(usize, &'static str)>,
+}
+
+static RING_TABLES: std::sync::OnceLock<RingTables> = std::sync::OnceLock::new();
+
+/// The loader's word on the frame ring's tables.
+pub fn set_ring_tables(t: RingTables) {
+    let _ = RING_TABLES.set(t);
+}
+
+/// The frame ring's block `va` lies in: `k<kind>s<slot>+off`, or the nearest
+/// of init's blocks below it in the same part, `<name>+off`; `-` if none.
+fn ring_block(va: u64, splits: &Splits) -> String {
+    let Some(t) = RING_TABLES.get() else {
+        return "-".into();
+    };
+    // SAFETY: globals of the title's image (the tables' addresses), mapped
+    // for the process; read as the title leaves them (a torn read only
+    // names a block wrongly).
+    let rd64 = |a: usize| unsafe { (a as *const u64).read_volatile() };
+    // SAFETY: as above.
+    let rd32 = |a: usize| unsafe { u64::from((a as *const u32).read_volatile()) };
+    for k in 0..t.kinds {
+        let n = rd32(t.slots + 4 * k).min(3);
+        let size = rd32(t.slot_size + 4 * k);
+        for i in 0..n as usize {
+            let b = rd64(t.slot_bases + 0x18 * k + 8 * i);
+            if b != 0 && b <= va && va < b.saturating_add(size) {
+                return format!("k{k}s{i}+{:#x}", va - b);
+            }
+        }
+    }
+    let part = splits.of(va);
+    t.blocks
+        .iter()
+        .map(|&(a, name)| (rd64(a), name))
+        .filter(|&(b, _)| b != 0 && b <= va && splits.of(b) == part)
+        .max_by_key(|&(b, _)| b)
+        .map_or("-".into(), |(b, name)| format!("{name}+{:#x}", va - b))
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -173,6 +327,15 @@ pub(crate) struct FeedState {
     fixed_cover: Vec<Range>,
     cover_pool: bool,
     pool: Option<Range>,
+    /// `VICTORY_VK_HEAP_FEED_COVER=ring` (the whole ring is in
+    /// `fixed_cover`), the ring's parts as the title left them, and since
+    /// the last report: bytes fed and pages the kernel said were written, by
+    /// part, and the check's late and unfed misses by part.
+    cover_ring: bool,
+    splits: Splits,
+    fed_by_part: [u64; 4],
+    written_by_part: [u64; 4],
+    missed: MissHist,
     /// Pages the kernel says were written outside `cover` (or the learned
     /// region) since the last report, by 1 MiB: what else dirties the ring.
     rest_by_1m: std::collections::HashMap<u64, u64>,
@@ -247,15 +410,21 @@ impl FeedState {
         if !hf::hooks_wanted() {
             return None;
         }
-        let cover: Vec<Range> = hf::cover_from_env()
+        let ring = Range {
+            start: base,
+            end: base + len,
+        };
+        let mut cover: Vec<Range> = hf::cover_from_env()
             .into_iter()
-            .filter_map(|c| {
-                c.intersect(&Range {
-                    start: base,
-                    end: base + len,
-                })
-            })
+            .filter_map(|c| c.intersect(&ring))
             .collect();
+        let cover_ring = hf::cover_ring_from_env();
+        if cover_ring {
+            cover = vec![ring];
+            RING_SPAN[0].store(ring.start, Relaxed);
+            RING_SPAN[1].store(ring.end, Relaxed);
+            WRITE_BACKS_FEED.store(true, Relaxed);
+        }
         let check = hf::check_on().then(|| HeapCheck::new(base, len, OS_PAGE));
         // Also for the descriptor check: its misses say how long ago the
         // feed named their page (run 1632's `page_fed_drains_ago=-1` was
@@ -269,6 +438,7 @@ impl FeedState {
             hold = hf::hold_drains(),
             cover = %show(&cover),
             cover_pool = hf::cover_pool_from_env(),
+            cover_ring,
             "heap feed: ring dirty hub takes the feed"
         );
         Some(FeedState {
@@ -279,6 +449,11 @@ impl FeedState {
             cover,
             cover_pool: hf::cover_pool_from_env(),
             pool: None,
+            cover_ring,
+            splits: Splits::default(),
+            fed_by_part: [0; 4],
+            written_by_part: [0; 4],
+            missed: MissHist::default(),
             rest_by_1m: std::collections::HashMap::new(),
             rest_pages: 0,
             lost_now: false,
@@ -309,15 +484,26 @@ impl FeedState {
         self.check.is_some()
     }
 
+    /// Whether the feed can be trusted for its cover: every hook in, and with
+    /// the ring cover also the frame-ring allocator's and all of the title's
+    /// write-back sites (the 0x2004 split's other writers report through
+    /// them).
+    fn trusted(&self) -> bool {
+        hooked() && (!self.cover_ring || (KIND_HOOKED.load(Relaxed) && write_backs_hooked()))
+    }
+
     /// Step 1 of a drain over `[f, t)`: which parts to ask the kernel about.
     pub(crate) fn plan(&mut self, f: u64, t: u64) -> Plan {
         self.follow_pool();
+        if self.cover_ring || self.check.is_some() {
+            self.splits = splits_now();
+        }
         let within = Range { start: f, end: t };
         // The descriptor verifier needs the kernel's word on the cover too.
         let skip = hf::feed_on()
             && self.check.is_none()
             && !victory_mem::desc_feed::desc_check_on()
-            && hooked()
+            && self.trusted()
             && !self.cover.is_empty();
         let ask = if skip {
             // The held ranges' pages are asked about all the same: a late
@@ -409,7 +595,7 @@ impl FeedState {
             return None;
         }
         self.sort_desc_rest();
-        if lost || !hooked() || self.cover.is_empty() {
+        if lost || !self.trusted() || self.cover.is_empty() {
             // The pages are walked whole; the next drain starts afresh.
             self.desc_before.clear();
             self.desc_inactive += 1;
@@ -478,6 +664,7 @@ impl FeedState {
         };
         for &p in os_pages {
             let va = self.base + p as u64 * OS_PAGE;
+            self.written_by_part[self.splits.of(va)] += OS_PAGE;
             if region.iter().any(|r| r.start <= va && va < r.end) {
                 continue;
             }
@@ -517,6 +704,9 @@ impl FeedState {
             match r.intersect(&ring) {
                 Some(i) => {
                     self.c.fed_bytes += i.len();
+                    for (a, b) in self.fed_by_part.iter_mut().zip(self.splits.bytes(i)) {
+                        *a += b;
+                    }
                     fresh.push(i);
                 }
                 None => self.c.outside += 1,
@@ -614,6 +804,7 @@ impl FeedState {
                     self.unfed_age.add(age);
                     self.top_unfed.add(*m);
                 }
+                self.missed.add(&self.splits, *m, OS_PAGE);
                 if SHOWN.fetch_add(1, Relaxed) < SHOW_MISSES {
                     let n = (m.len() as usize).min(hf::OLD_BYTES);
                     let at = (m.start - self.base) as usize;
@@ -623,6 +814,12 @@ impl FeedState {
                         va = format_args!("{:#x}", m.start),
                         len = m.len(),
                         ring_off = format_args!("{:#x}", m.start - self.base),
+                        part = Splits::NAMES[self.splits.of(m.start)],
+                        part_off = format_args!(
+                            "{:#x}",
+                            m.start - self.splits.start_of(m.start)
+                        ),
+                        block = %ring_block(m.start, &self.splits),
                         off4k = format_args!("{:#05x}", m.start & 0xfff),
                         pool_off = format_args!(
                             "{:#x}",
@@ -709,6 +906,59 @@ impl FeedState {
         let rest_mb = mb(std::mem::take(&mut self.rest_pages) * OS_PAGE);
         let late_age = std::mem::take(&mut self.late_age).show();
         let unfed_age = std::mem::take(&mut self.unfed_age).show();
+        let by_part = |v: [u64; 4]| {
+            Splits::NAMES
+                .iter()
+                .zip(v)
+                .map(|(n, b)| format!("{n}:{}", mb(b)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let fed_by_part = by_part(std::mem::take(&mut self.fed_by_part));
+        let written_by_part = by_part(std::mem::take(&mut self.written_by_part));
+        let parts = Splits::NAMES
+            .iter()
+            .zip(self.splits.parts)
+            .map(|(n, p)| format!("{n}:{:#x}+{:#x}", p.start, p.len()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let missed = self.missed.take(4);
+        let missed_by_part = Splits::NAMES
+            .iter()
+            .zip(&missed)
+            .map(|(n, m)| format!("{n}:{}/{}/{}KB", m.runs, m.pages, m.bytes >> 10))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let missed_top = missed
+            .iter()
+            .flat_map(|m| m.top.iter())
+            .map(|&(g, b)| {
+                let part = self.splits.of(g);
+                format!(
+                    "{}+{:#x}[{}]:{}B",
+                    Splits::NAMES[part],
+                    g - self.splits.start_of(g),
+                    ring_block(g, &self.splits),
+                    b
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if self.cover_ring || self.check.is_some() {
+            tracing::info!(
+                cover_ring = self.cover_ring,
+                trusted = self.trusted(),
+                kind_hooked = KIND_HOOKED.load(Relaxed),
+                write_backs_hooked = write_backs_hooked(),
+                write_backs_fed = WRITE_BACKS_FEED.load(Relaxed),
+                parts = %parts,
+                fed_mb_by_part = %fed_by_part,
+                written_mb_by_part = %written_by_part,
+                missed_by_part = %missed_by_part,
+                missed_top = %missed_top,
+                "heap feed by ring part (10 s; missed = late + unfed as runs/pages/KB, top 64 KiB granules as part+offset[block]:bytes)"
+            );
+        }
         tracing::info!(
             hooked = hooked(),
             drains = c.drains,

@@ -204,6 +204,43 @@ pub fn run(
                 image.base() + victory_loader::heap_feed_hook::PAGE_SIZE,
                 image.base() + victory_loader::heap_feed_hook::POOL_TOTAL,
             );
+            // The ring's parts (the check's report by part) and the frame
+            // ring's tables (where in it a miss lies).
+            {
+                use victory_loader::heap_feed_hook as h;
+                let at = |o: usize| image.base() + o;
+                victory_gpu::heap_feed::set_split_globals(
+                    h::SPLIT_BASES.map(at),
+                    h::SPLIT_SIZES.map(at),
+                );
+                victory_gpu::heap_feed::set_ring_tables(victory_gpu::heap_feed::RingTables {
+                    slot_bases: at(h::KIND_SLOT_BASES),
+                    slots: at(h::KIND_SLOTS),
+                    slot_size: at(h::KIND_SLOT_SIZE),
+                    kinds: h::KINDS,
+                    blocks: h::RING_BLOCKS.iter().map(|&(o, n)| (at(o), n)).collect(),
+                });
+            }
+            // VICTORY_VK_HEAP_FEED_COVER=ring: the frame-ring allocator
+            // announces what it hands out of the 0x2404 and 0x2004 splits
+            // (the title's write-backs feed the ring through the write-back
+            // hook below, VICTORY_CLWB_HOOK).
+            if victory_gpu::heap_feed::ring_wanted() {
+                // SAFETY: as above.
+                let done = unsafe {
+                    victory_loader::heap_feed_hook::install_kind(
+                        image.base(),
+                        size,
+                        head,
+                        slots,
+                        mask,
+                    )
+                };
+                victory_gpu::heap_feed::said_ring(
+                    victory_loader::heap_feed_hook::KIND_EXIT.what,
+                    &format!("{done:?}"),
+                );
+            }
         }
         // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
         if victory_gpu::writeback::on() {

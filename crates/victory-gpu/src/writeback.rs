@@ -324,6 +324,9 @@ mod nested_tests {
 
 /// The title wrote back `[start, start + len)`.
 pub extern "C" fn note(start: usize, len: usize) {
+    // `VICTORY_VK_HEAP_FEED_COVER=ring`: the graphics ring's lines feed
+    // the heap feed (one relaxed load when off).
+    crate::heap_feed::wrote_back(start, len);
     if dirty_on() && len > 0 {
         mark_dirty(start, len);
     }
