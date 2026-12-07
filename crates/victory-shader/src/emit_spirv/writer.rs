@@ -124,6 +124,8 @@ pub mod spv {
     pub const MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
     pub const MODE_DERIVATIVE_GROUP_QUADS_NV: u32 = 5289;
     pub const MODE_DERIVATIVE_GROUP_LINEAR_NV: u32 = 5290;
+    pub const CAP_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
+    pub const MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
 
     // Storage Classes
     pub const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -573,6 +575,7 @@ pub struct SpirvWriter {
     const_f64: HashMap<u64, u32>,
     const_null: HashMap<u32, u32>,
     undefs: HashMap<u32, u32>,
+    signed_zero_inf_nan_32: bool,
 }
 
 impl SpirvWriter {
@@ -617,6 +620,7 @@ impl SpirvWriter {
             const_f64: HashMap::new(),
             const_null: HashMap::new(),
             undefs: HashMap::new(),
+            signed_zero_inf_nan_32: false,
         };
         w.capability(spv::CAP_SHADER);
         w.entry_func_id = w.alloc_id();
@@ -669,6 +673,17 @@ impl SpirvWriter {
         ops.push(mode);
         ops.extend_from_slice(literals);
         emit_raw(&mut self.exec_modes, spv::OP_EXECUTION_MODE, &ops);
+    }
+
+    /// Declares `SignedZeroInfNanPreserve` for 32-bit floats once per module so
+    /// the driver does not fold away `OpIsNan` / `OpIsInf` sanitizers in HDR /
+    /// RTGI / reflection / bloom shaders.
+    pub fn preserve_signed_zero_inf_nan_32(&mut self) {
+        if !self.signed_zero_inf_nan_32 {
+            self.signed_zero_inf_nan_32 = true;
+            self.capability(spv::CAP_SIGNED_ZERO_INF_NAN_PRESERVE);
+            self.exec_mode(spv::MODE_SIGNED_ZERO_INF_NAN_PRESERVE, &[32]);
+        }
     }
 
     pub fn name(&mut self, id: u32, name: &str) {

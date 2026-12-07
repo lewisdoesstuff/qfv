@@ -765,13 +765,13 @@ fn gpu_bcpack() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_GPU_BCPACK").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `VICTORY_VK_GPU_BCPACK_UNPACK=1` (default 0; B2 Phase 2b Stage 1): with
-/// `VICTORY_VK_GPU_BCPACK`, the card unpacks the records too (a second
-/// dispatch in the batch) and hands back the BC blocks, which the worker
-/// copies into the destination: no `bcpack::unpack_records` on the CPU.
-/// Off by default: the unpack dispatch adds ~7 ms to a 32-request batch
-/// (one subgroup a stream, serial over its blocks), where the workers
-/// unpack in parallel.
+/// `VICTORY_VK_GPU_BCPACK_UNPACK=1` (default 0; B2 Phase 2b): with
+/// `VICTORY_VK_GPU_BCPACK`, the card unpacks the records too (beside the
+/// lanes, in the same workgroups) and hands back the BC blocks, which the
+/// worker copies into the destination: no `bcpack::unpack_records` on the
+/// CPU. A 32-request batch of 64 KiB takes ~7.5-8 ms on the card that way,
+/// ~4.7-5.7 ms for the records alone (RTX 5070 Ti), the workers then
+/// unpacking in parallel; off until an A/B says which wins.
 #[cfg(not(test))]
 fn gpu_unpack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -3,7 +3,8 @@
 //! the vk backend's device. The card makes a batch of streams' lane records
 //! (`bcpack::decode_lanes`), and either hands them back for dstorage to turn
 //! into BC blocks on its workers (`bcpack::unpack_records`, Phase 2a), or
-//! unpacks them itself and hands back the BC blocks (Phase 2b Stage 1).
+//! unpacks them itself, in the same workgroups as the lanes, and hands back
+//! the BC blocks (Phase 2b).
 //!
 //! The decoder is made on first use once the vk backend exists (never
 //! making the backend), for the one table set dstorage parses. A batch runs
@@ -75,11 +76,12 @@ mod imp {
 
     use super::BcpackStream;
 
-    /// Stream bytes (input) and records (output) one batch holds at most
-    /// (device-local: the input, the records and the blocks, each this big;
-    /// host: the input and the output).
-    const INPUT_BYTES: u64 = 32 << 20;
-    const OUTPUT_BYTES: u64 = 64 << 20;
+    /// Stream bytes (input) and records or blocks (output) one batch holds
+    /// at most: 48 MiB of the card's memory (the input's copy and the
+    /// slab), and as much host memory (the input and the output). A
+    /// 64 KiB request's stream is ~80-110 KiB and its records 96-128 KiB.
+    const INPUT_BYTES: u64 = 16 << 20;
+    const OUTPUT_BYTES: u64 = 32 << 20;
     /// A batch the card has not finished in this long is given up, and the
     /// card with it (its buffers may still be written).
     const TIMEOUT_NS: u64 = 2_000_000_000;

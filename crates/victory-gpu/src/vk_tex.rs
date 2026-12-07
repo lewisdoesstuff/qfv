@@ -1933,6 +1933,10 @@ pub(crate) struct Textures {
     /// WP-M28: the stale decision runs ([`stale_on`], copied at `new`; the
     /// tests set it).
     stale_on: AtomicBool,
+    /// VRAM-neutral credit (bytes, capped at 8 MiB) earned by cold-texture
+    /// evictions in phase 3 and spent by actively-drawn foreground grows in
+    /// phase 2 when `room == 0`.
+    evict_credit: AtomicU64,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -3820,35 +3824,35 @@ impl Textures {
         };
 
         // 2. Grow: the recorder's candidates, through the policy.
-        // Active-draw grow allowance (`VICTORY_VK_ACTIVE_GROW_PCT`, default 86%,
-        // 0 disables): when `RES_LOW` is below the title's steady working set,
-        // `room` is 0 for most of the run, starving foreground textures (e.g.
-        // player clothing, nearby trees) from ever promoting back to mip 0.
-        // Only textures actively bound in the last `GROW_WINDOW` frames use
-        // this allowance, capped to at most 2 MiB per step when above `RES_LOW`
-        // so it can never burst during world load and overshoot VRAM.
-        let mut active_room = {
+        // VRAM-neutral active-draw grow (`VICTORY_VK_ACTIVE_GROW_PCT`, default
+        // 88%, 0 disables): when `room == 0` (usage >= RES_LOW), actively-drawn
+        // foreground textures (player clothing, nearby trees) may only spend
+        // from `evict_credit` (bytes already freed by cold-texture shrinks in
+        // phase 3, capped at 8 MiB, at most 2 MiB/step) while usage < ceiling.
+        // This guarantees active grows can never burst or creep VRAM upward.
+        let (mut active_room, using_credit) = {
             static ACTIVE_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             let pct = *ACTIVE_PCT.get_or_init(|| {
                 std::env::var("VICTORY_VK_ACTIVE_GROW_PCT")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map(|p| p.min(98))
-                    .unwrap_or(86)
+                    .unwrap_or(88)
             });
-            if pct == 0 {
-                room
+            if room > 0 || pct == 0 {
+                (room, false)
             } else {
                 let rd = card.reading();
-                if rd.budget.device_budget == 0 {
-                    room
+                let cap = (rd.budget.device_budget as f64 * (pct as f64 / 100.0)).round() as u64;
+                if rd.budget.device_budget == 0 || rd.budget.device_usage >= cap {
+                    (0, false)
                 } else {
-                    let cap = (rd.budget.device_budget as f64 * (pct as f64 / 100.0)).round() as u64;
-                    let extra = cap.saturating_sub(rd.budget.device_usage).min(2 << 20);
-                    room.max(extra)
+                    let credit = self.evict_credit.load(Relaxed).min(2 << 20);
+                    (credit, credit > 0)
                 }
             }
         };
+        let spent_before_p2 = spent;
         if may(done) && active_room > 0 {
             let cands: Vec<TextureId> = std::mem::take(&mut lock(&self.resid).grow);
             if !cands.is_empty() {
@@ -3902,6 +3906,14 @@ impl Textures {
                 if !back.is_empty() {
                     lock(&self.resid).grow.extend(back);
                 }
+            }
+        }
+        if using_credit {
+            let used = spent.saturating_sub(spent_before_p2);
+            if used > 0 {
+                let _ = self
+                    .evict_credit
+                    .fetch_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(used)));
             }
         }
 
@@ -4020,6 +4032,12 @@ impl Textures {
                             done += 1;
                             started = true;
                             left = left.saturating_sub(freed);
+                            if freed > 0 {
+                                const MAX_EVICT_CREDIT: u64 = 8 << 20;
+                                let _ = self.evict_credit.fetch_update(Relaxed, Relaxed, |c| {
+                                    Some(c.saturating_add(freed).min(MAX_EVICT_CREDIT))
+                                });
+                            }
                         }
                         Started::Failed => {
                             rep.failed += 1;
