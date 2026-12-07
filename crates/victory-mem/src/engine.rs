@@ -896,12 +896,15 @@ impl Engine {
         self.backed_many(&[(phys, b)]);
     }
 
-    /// Wave 30: batched `backed()` under ONE `carry` lock.
+    /// Wave 30 + Wave 121: batched `backed()` under ONE `carry` lock AND ONE
+    /// `PageTable` lock (`set_backings_many`), avoiding per-page lock churn
+    /// during heavy streaming (`canal-fast` `backed_many`: 539 ms / 10 s).
     pub fn backed_many(&self, entries: &[(PhysPage, Backing)]) {
         if entries.is_empty() {
             return;
         }
         let mut carry = locked(&self.carry);
+        let mut live: Vec<(PhysPage, Backing)> = Vec::with_capacity(entries.len());
         for &(phys, b) in entries {
             if carry.dropped_now.contains(&phys.section)
                 || carry.dropped_prev.contains(&phys.section)
@@ -909,11 +912,16 @@ impl Engine {
                 carry.free.push((phys, b));
                 continue;
             }
-            if !self.pages.set_backing(phys, b) {
-                carry.free.push((phys, b));
-                continue;
-            }
-            carry.backed.push(phys);
+            live.push((phys, b));
+        }
+        if !live.is_empty() {
+            self.pages.set_backings_many(&live, |phys, b, ok| {
+                if ok {
+                    carry.backed.push(phys);
+                } else {
+                    carry.free.push((phys, b));
+                }
+            });
         }
     }
 

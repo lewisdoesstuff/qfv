@@ -1143,6 +1143,52 @@ impl PageTable {
         true
     }
 
+    /// Wave 121: batched `set_backing` under ONE `PageTable` lock and ONE
+    /// `note_parked` refresh, reusing a single `vas` buffer across the batch.
+    /// Calls `on_result(phys, b, ok)` for each entry in order (with the lock
+    /// still held; `on_result` must not re-enter `PageTable`).
+    pub fn set_backings_many(
+        &self,
+        entries: &[(PhysPage, Backing)],
+        mut on_result: impl FnMut(PhysPage, Backing, bool),
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let stamp = inner.frame;
+        let mut vas: Vec<u64> = Vec::new();
+        for &(phys, b) in entries {
+            vas.clear();
+            if let Some(set) = inner.aliases.get(&phys) {
+                vas.extend_from_slice(set.as_slice());
+            }
+            if vas.is_empty() && !inner.backed.contains_key(&phys) {
+                on_result(phys, b, false);
+                continue;
+            }
+            let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
+            inner.page_of.insert(b, phys);
+            if let Some(prev) = prev.filter(|p| p.backing != b) {
+                inner.page_of.remove(&prev.backing);
+                if let Some(stale) = inner.bound_rev.get(&prev.backing) {
+                    vas.extend_from_slice(stale.as_slice());
+                }
+                vas.sort_unstable();
+                vas.dedup();
+            }
+            for &va in &vas {
+                inner.bind(va, Some(b));
+            }
+            if inner.bound_rev.get(&b).is_some_and(|v| v.len() > 1) {
+                inner.unpark(b);
+            }
+            inner.fix_member(phys);
+            on_result(phys, b, true);
+        }
+        self.note_parked(&inner);
+    }
+
     /// The pages whose backing is parked (no title address bound to it), in
     /// no particular order. The engine's give-back pass asks for these each
     /// submission when [`parked_any`](PageTable::parked_any).

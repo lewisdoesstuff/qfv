@@ -3802,9 +3802,11 @@ fn hand_out_resource(
     #[cfg(not(windows))]
     let _ = (state, clear);
     // Under vk the vk texture is made lazily at its first use (see
-    // `vk_tex`), not here; this `Create*` entry point retires what died.
+    // `vk_tex`), not here; this `Create*` entry point retires what died
+    // (Wave 121: `drain_dead_entry()` only — full `residency_step()` runs on
+    // `ExecuteCommandLists` instead of 40+/frame on streaming threads).
     #[cfg(all(windows, feature = "vk"))]
-    crate::vk_tex::title_entry();
+    crate::vk_tex::drain_dead_entry();
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,

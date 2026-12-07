@@ -3258,7 +3258,7 @@ impl Textures {
                 0
             };
             let mut hash_skipped_b = 0u64;
-            let upload_res = if asked_bytes >= (2 << 20) {
+            let upload_res = if asked_bytes >= (4 << 20) {
                 let prev = lock(&t.sub_hashes).clone();
                 match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(&prev)) {
                     Ok(mut prepared) => {
@@ -4351,9 +4351,21 @@ pub fn note_allocate_upload(bytes: u64) {
     global().note_allocate_upload(bytes);
 }
 
+/// Lightweight `Create*` entry point (Wave 121): retires dead textures only,
+/// without running `residency_step()` on high-frequency streaming-thread
+/// `CreatePlacedResource` / `CreateCommittedResource` calls (~42 calls/frame
+/// in `canal-fast`). Full `title_entry()` (including `residency_step()`) still
+/// runs on every `ExecuteCommandLists` (~20×/frame).
+pub fn drain_dead_entry() {
+    if active() {
+        register();
+        global().drain_dead();
+    }
+}
+
 /// Call site: a title-thread entry point with no backend lock held
-/// (`ExecuteCommandLists`, the `Create*` calls). Under vk: retires the
-/// textures whose last Arc has dropped. Nothing under D3D12.
+/// (`ExecuteCommandLists`). Under vk: retires dead textures and advances
+/// residency. Nothing under D3D12.
 pub fn title_entry() {
     if active() {
         static SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
