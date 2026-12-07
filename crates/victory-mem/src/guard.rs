@@ -200,6 +200,14 @@ pub struct GuardCounters {
     /// Units a kernel write filled whole that were not made final because
     /// the page faulted in the hot window (the title stores there).
     pub final_skipped_faulted: u64,
+    /// Final or pending units a write through a view of our own (xmem's
+    /// DirectStorage windows, no guard to fault) was announced over before
+    /// its bytes landed (`Engine::will_write_phys`; run 1626's three
+    /// violations were such writes, told only at their batched notify).
+    pub final_view_ended: u64,
+    /// Units a kernel write filled whole that were not made final because
+    /// another kernel write was still under way on them.
+    pub final_skipped_pinned: u64,
 }
 
 const N: usize = UNITS as usize;
@@ -1289,7 +1297,9 @@ fn run_open_units() -> u32 {
     /// Returns the units marked.
     pub fn mark_final_pending(&self, runs: &[PhysRange]) -> u64 {
         let mut inner = self.lock();
-        let Inner { pages, c, .. } = &mut *inner;
+        let Inner {
+            pages, c, watch, ..
+        } = &mut *inner;
         let mut n = 0;
         for (page, mask) in crate::final_class::whole_units(runs) {
             let Some(g) = pages.get_mut(&page) else {
@@ -1301,10 +1311,18 @@ fn run_open_units() -> u32 {
             // A page the title stored into lately (any unit faulted in the
             // hot window) is not write-once: none of it becomes final.
             let faulted = g.hist.iter().fold(0u16, |a, h| a | h);
-            let m = mask & !g.watched & !g.fin.fin;
+            let mut m = mask & !g.watched & !g.fin.fin;
             if faulted != 0 {
                 c.final_skipped_faulted += u64::from(m.count_ones());
                 continue;
+            }
+            // Units another kernel write is still under way on: their bytes
+            // are not this write's last (that write ends the generation
+            // again when it ends; it marks them itself).
+            let pinned = m & watch.pinned_units(page);
+            if pinned != 0 {
+                c.final_skipped_pinned += u64::from(pinned.count_ones());
+                m &= !pinned;
             }
             g.fin.mark_pending(m);
             n += u64::from(m.count_ones());
@@ -1334,6 +1352,31 @@ fn run_open_units() -> u32 {
         n
     }
 
+    /// A write through a view of our own over `runs` is about to start (no
+    /// guard sees it, and it is recorded only once its bytes are there,
+    /// maybe much later: `VICTORY_VK_DS_BATCH_NOTIFY`). The final
+    /// generation of every unit it touches ends now, before any of its
+    /// bytes change, as a kernel write's does at its open. Returns the units
+    /// that were final or pending.
+    pub fn view_will_write(&self, runs: &[PhysRange]) -> u64 {
+        let mut inner = self.lock();
+        let Inner { pages, c, .. } = &mut *inner;
+        let mut n = 0;
+        for r in runs {
+            let Some(g) = pages.get_mut(&r.page) else {
+                continue;
+            };
+            let m = unit_mask(r.offset, r.len) & (g.fin.fin | g.fin.pending);
+            if m == 0 {
+                continue;
+            }
+            end_final(c, g, m);
+            n += u64::from(m.count_ones());
+        }
+        c.final_view_ended += n;
+        n
+    }
+
     /// A page's units that faulted in the hot window, and its final units
     /// (the verifier's report).
     pub fn final_page_state(&self, page: PhysPage) -> (u16, u16) {
@@ -1347,6 +1390,17 @@ fn run_open_units() -> u32 {
     /// verifier is on).
     pub fn take_finalized(&self) -> Vec<(PhysPage, u16)> {
         std::mem::take(&mut self.lock().finalized)
+    }
+
+    /// The units of each page in a CPU watch or texture-source guard (0:
+    /// none, or not tracked): a title store there faults into the watch,
+    /// with or without card backing.
+    pub fn watched_masks(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| inner.pages.get(p).map_or(0, |g| g.watched))
+            .collect()
     }
 
     /// The final units of each page (0: none, or not tracked).

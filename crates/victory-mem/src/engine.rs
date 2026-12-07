@@ -95,9 +95,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+
+mod tex_bypass;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
+pub use tex_bypass::TexBypassCounters;
 
 pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
@@ -448,6 +451,8 @@ pub struct Engine {
     /// units it filled whole that its source kept from the class.
     final_by_source: [StdAtomicU64; 5],
     final_skipped_source: [StdAtomicU64; 5],
+    /// Roadmap B3's state and counters (`engine/tex_bypass.rs`).
+    tex_bypass: tex_bypass::TexBypass,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -534,6 +539,7 @@ impl Engine {
             final_violations: Mutex::new(Vec::new()),
             final_by_source: Default::default(),
             final_skipped_source: Default::default(),
+            tex_bypass: Default::default(),
         }
     }
 
@@ -606,6 +612,20 @@ impl Engine {
             self.guards.end_final_runs(runs);
         }
         self.log.record_phys(runs, producer)
+    }
+
+    /// A write through a view of our own over `runs` (xmem's DirectStorage
+    /// windows) is about to start; it is recorded with
+    /// [`record_phys`](Engine::record_phys) once its bytes are there. No
+    /// guard sees such a write, so the final generation of its units ends
+    /// here, before their bytes change (`VICTORY_VK_FINAL_CHUNKS`; run 1626:
+    /// three violations from writes told ~50 ms after they landed, two
+    /// verifier rounds). Returns the units that were final or pending.
+    pub fn will_write_phys(&self, runs: &[PhysRange]) -> u64 {
+        if runs.is_empty() || !crate::final_class::final_chunks_on_or_test() {
+            return 0;
+        }
+        self.guards.view_will_write(runs)
     }
 
     /// Maps `phys` at the 64 KiB page `va` (xmem, under its `PHYSICAL`
@@ -869,6 +889,7 @@ impl Engine {
         };
         let t3 = std::time::Instant::now();
         let named = self.pages.take_newly_named(frame);
+        self.note_tex_bypass_backs(&named.back);
         let unmapped_named = self.class_b_pages_among(&named.unmapped_at);
         let t_take = t3.elapsed().as_nanos() as u64;
         // Parked CPU-owned pages lose their backing now; their pushes are
@@ -3162,6 +3183,62 @@ mod tests {
             "{}",
             e.final_sources()
         );
+    }
+
+    /// Run 1626's three violations: a DirectStorage write through xmem's
+    /// view lands over final units, and its record comes only at the
+    /// batched notify (`VICTORY_VK_DS_BATCH_NOTIFY`, up to ~50 ms later:
+    /// two or more verifier rounds). Announced before its bytes land
+    /// (`will_write_phys`), it is no violation; the same write unannounced
+    /// is one (the bug).
+    #[test]
+    fn a_view_write_told_late_is_no_violation_when_announced() {
+        let e = engine();
+        e.set_protector(Box::new(P(Arc::new(Log::default()))));
+        let bytes = Arc::new(Mutex::new(vec![0u8; PAGE as usize]));
+        e.set_page_bytes(Box::new(Host(bytes.clone())));
+        back_page_0(&e);
+        let w = crate::final_class::with_source(crate::final_class::Source::DirectStorage, || {
+            e.kernel_will_write(Range::new(A, 4 * u64::from(UNIT)))
+        });
+        bytes.lock().unwrap()[..0x4000].fill(0x5a);
+        e.kernel_wrote(w);
+        e.mark_final(Range::new(A, 4 * u64::from(UNIT)));
+        e.arm(&e.begin_submission(2, &[]));
+        e.check_final();
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b1111]);
+        // Announced: units 0 and 1 (128 bytes into unit 0 on) leave the
+        // class before the bytes change.
+        let view = [PhysRange {
+            page: pg(0),
+            offset: 0x80,
+            len: 0x2000 - 0x80,
+        }];
+        assert_eq!(e.will_write_phys(&view), 2);
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b1100]);
+        bytes.lock().unwrap()[0x80..0x2000].fill(0x33);
+        // Unannounced (the old path): unit 3 changes the same way.
+        bytes.lock().unwrap()[0x3000..0x4000].fill(0x44);
+        // Rounds pass before the batched notify.
+        for _ in 0..3 {
+            e.check_final();
+        }
+        let (v, _, n) = e.take_final_violations();
+        assert_eq!(n, 1, "only the unannounced unit: {v:?}");
+        assert_eq!((v[0].page, v[0].unit), (pg(0), 3));
+        // The notify, late: nothing final left to end, and the bytes are
+        // pushed.
+        e.record_phys(&view, Producer::DirectStorage);
+        let plan = e.begin_submission(3, &[]);
+        assert!(
+            plan.push
+                .runs
+                .iter()
+                .any(|r| r.page == pg(0) && r.offset <= 0x1000 && 0x1000 < r.offset + r.len),
+            "{:?}",
+            plan.push.runs
+        );
+        assert_eq!(e.guards.counters().final_view_ended, 2);
     }
 
     #[test]

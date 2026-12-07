@@ -651,6 +651,40 @@ pub(super) fn written(pages: &[usize], offset: usize, len: usize) {
     s.engine.record_phys(&runs, Producer::DirectStorage);
 }
 
+/// Bytes `[within, within + len)` of the consecutive slices from `first` on
+/// are about to be written through a view of ours (DirectStorage's): the
+/// engine ends their final generation before the bytes change
+/// (`Engine::will_write_phys`); [`written`] / [`written_slices`] record
+/// them once they are there. A section the engine never heard of has
+/// nothing final.
+pub(super) fn will_write(first: &Slice, within: usize, len: usize) {
+    let Some(s) = state() else {
+        return;
+    };
+    let id = first.section.4.load(Ordering::Acquire);
+    if id == 0 || len == 0 {
+        return;
+    }
+    let Some(end) = within.checked_add(len) else {
+        return;
+    };
+    let runs: Vec<PhysRange> = (within / PAGE..end.div_ceil(PAGE))
+        .map(|k| {
+            let lo = within.max(k * PAGE) - k * PAGE;
+            let hi = end.min((k + 1) * PAGE) - k * PAGE;
+            PhysRange {
+                page: PhysPage {
+                    section: SectionId(id),
+                    page: (first.index + k) as u32,
+                },
+                offset: lo as u32,
+                len: (hi - lo) as u32,
+            }
+        })
+        .collect();
+    s.engine.will_write_phys(&runs);
+}
+
 /// [`written`] for bytes `[lo, hi)` of each page, already looked up (one
 /// record for a whole batch, `super::Written`).
 pub(super) fn written_slices(ranges: &[(Slice, usize, usize)]) {
