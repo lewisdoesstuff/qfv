@@ -183,6 +183,7 @@ pub fn run(
             victory_gpu::heap_feed::set_pool_globals(
                 image.base() + victory_loader::heap_feed_hook::POOL_BASE,
                 image.base() + victory_loader::heap_feed_hook::PAGE_SIZE,
+                image.base() + victory_loader::heap_feed_hook::POOL_TOTAL,
             );
         }
         // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).

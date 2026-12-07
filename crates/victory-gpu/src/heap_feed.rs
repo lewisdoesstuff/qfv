@@ -24,6 +24,12 @@
 //!   see every announcement (the ring lapped: no drain for ~65k
 //!   allocations) asks the kernel about everything.
 //!
+//! `VICTORY_VK_HEAP_FEED_COVER=pool` covers the title's GPU page pool
+//! wherever ASLR put it: `[base, base + total)` from the title's globals
+//! (+0x75df1b8, +0x75df1d0), followed from the first drain after the title
+//! made it. Every 10 s line also names what the kernel says was written
+//! outside the cover (`rest_written_mb`, `rest_top` by 1 MiB).
+//!
 //! Turn the feed on only after a check run over the same cover shows zero
 //! `unfed` and `late` misses.
 //!
@@ -89,28 +95,38 @@ pub fn said(what: &str, done: &str) {
     }
 }
 
-/// The addresses of the title's pool globals (its base pointer and its page
-/// size, a u32), for the misses' pool-page offsets; 0: not known.
-static POOL_GLOBALS: [std::sync::atomic::AtomicUsize; 2] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// The addresses of the title's pool globals (its base pointer, its page
+/// size, a u32, and its pages' total bytes, a u64), for the misses'
+/// pool-page offsets and `VICTORY_VK_HEAP_FEED_COVER=pool`; 0: not known.
+static POOL_GLOBALS: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
 /// The loader's word on where the pool's globals are (absolute addresses).
-pub fn set_pool_globals(pool_base_ptr: usize, page_size_ptr: usize) {
+pub fn set_pool_globals(pool_base_ptr: usize, page_size_ptr: usize, total_ptr: usize) {
     POOL_GLOBALS[0].store(pool_base_ptr, Relaxed);
     POOL_GLOBALS[1].store(page_size_ptr, Relaxed);
+    POOL_GLOBALS[2].store(total_ptr, Relaxed);
 }
 
 /// The pool's base and page size now (`(0, 0)` if not known).
 fn pool_now() -> (u64, u64) {
-    let (b, s) = (POOL_GLOBALS[0].load(Relaxed), POOL_GLOBALS[1].load(Relaxed));
-    if b == 0 || s == 0 {
-        return (0, 0);
+    let p = pool_full();
+    (p.0, p.1)
+}
+
+/// The pool's base, page size and total bytes now (zeros if not known, or
+/// before the title made the pool).
+fn pool_full() -> (u64, u64, u64) {
+    let [b, s, t] = [0, 1, 2].map(|i| POOL_GLOBALS[i].load(Relaxed));
+    if b == 0 || s == 0 || t == 0 {
+        return (0, 0, 0);
     }
-    // SAFETY: two globals of the title's image, mapped for the process.
+    // SAFETY: three globals of the title's image, mapped for the process.
     unsafe {
         (
             (b as *const u64).read_volatile(),
             u64::from((s as *const u32).read_volatile()),
+            (t as *const u64).read_volatile(),
         )
     }
 }
@@ -131,6 +147,16 @@ pub(crate) struct FeedState {
     len: u64,
     hold: Hold,
     cover: Vec<Range>,
+    /// `VICTORY_VK_HEAP_FEED_COVER`'s ranges as given, whether it names
+    /// `pool`, and the pool's range once the title made it (`cover` is their
+    /// union).
+    fixed_cover: Vec<Range>,
+    cover_pool: bool,
+    pool: Option<Range>,
+    /// Pages the kernel says were written outside `cover` (or the learned
+    /// region) since the last report, by 1 MiB: what else dirties the ring.
+    rest_by_1m: std::collections::HashMap<u64, u64>,
+    rest_pages: u64,
     /// The checked region when no cover is given: fed ranges' hull.
     learned: Option<Range>,
     check: Option<HeapCheck>,
@@ -203,13 +229,19 @@ impl FeedState {
             check = hf::check_on(),
             hold = hf::hold_drains(),
             cover = %show(&cover),
+            cover_pool = hf::cover_pool_from_env(),
             "heap feed: ring dirty hub takes the feed"
         );
         Some(FeedState {
             base,
             len,
             hold: Hold::new(hf::hold_drains()),
+            fixed_cover: cover.clone(),
             cover,
+            cover_pool: hf::cover_pool_from_env(),
+            pool: None,
+            rest_by_1m: std::collections::HashMap::new(),
+            rest_pages: 0,
             learned: None,
             check,
             sorter: MissSorter::new(256),
@@ -231,7 +263,8 @@ impl FeedState {
     }
 
     /// Step 1 of a drain over `[f, t)`: which parts to ask the kernel about.
-    pub(crate) fn plan(&self, f: u64, t: u64) -> Plan {
+    pub(crate) fn plan(&mut self, f: u64, t: u64) -> Plan {
+        self.follow_pool();
         let within = Range { start: f, end: t };
         let skip = hf::feed_on() && self.check.is_none() && hooked() && !self.cover.is_empty();
         let ask = if skip {
@@ -241,7 +274,63 @@ impl FeedState {
         };
         Plan {
             ask,
-            keep_os_pages: self.check.is_some(),
+            // Kept always: the pages outside the cover are counted
+            // (`note_rest`), the check compares them all.
+            keep_os_pages: true,
+        }
+    }
+
+    /// `VICTORY_VK_HEAP_FEED_COVER=pool`: the cover follows the title's pool
+    /// (its globals, read at every drain: two loads). Nothing is covered
+    /// before the title made the pool.
+    fn follow_pool(&mut self) {
+        if !self.cover_pool {
+            return;
+        }
+        let (base, _, total) = pool_full();
+        let ring = Range {
+            start: self.base,
+            end: self.base + self.len,
+        };
+        let now = hf::pool_cover(base, total, ring, OS_PAGE);
+        if now == self.pool {
+            return;
+        }
+        if base != 0 && now.is_none() {
+            tracing::warn!(
+                pool = format_args!("{base:#x}+{total:#x}"),
+                ring = %show(&[ring]),
+                "heap feed: the title's pool is not in the ring; COVER=pool covers nothing"
+            );
+        } else {
+            tracing::info!(
+                pool = %now.map_or("none".into(), |p| show(&[p])),
+                was = %self.pool.map_or("none".into(), |p| show(&[p])),
+                "heap feed: cover follows the title's GPU page pool (VICTORY_VK_HEAP_FEED_COVER=pool)"
+            );
+        }
+        self.pool = now;
+        self.cover = self.fixed_cover.clone();
+        self.cover.extend(now);
+        hf::coalesce(&mut self.cover, 0);
+    }
+
+    /// The pages (indices) the kernel said were written at this drain: the
+    /// ones outside the checked or covered region are counted by 1 MiB for
+    /// the 10 s line (`rest_*`: what else of the ring is written).
+    pub(crate) fn note_rest(&mut self, os_pages: &[usize]) {
+        let region: Vec<Range> = if self.cover.is_empty() {
+            self.learned.into_iter().collect()
+        } else {
+            self.cover.clone()
+        };
+        for &p in os_pages {
+            let va = self.base + p as u64 * OS_PAGE;
+            if region.iter().any(|r| r.start <= va && va < r.end) {
+                continue;
+            }
+            self.rest_pages += 1;
+            *self.rest_by_1m.entry(va >> 20).or_insert(0) += 1;
         }
     }
 
@@ -450,6 +539,16 @@ impl FeedState {
             })
             .collect::<Vec<_>>()
             .join(" ");
+        let rest_top = {
+            let mut v: Vec<(u64, u64)> = self.rest_by_1m.drain().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            v.iter()
+                .take(8)
+                .map(|(mb, pages)| format!("{:#x}:{}MB", mb << 20, (pages * OS_PAGE) >> 20))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let rest_mb = mb(std::mem::take(&mut self.rest_pages) * OS_PAGE);
         let late_age = std::mem::take(&mut self.late_age).show();
         let unfed_age = std::mem::take(&mut self.unfed_age).show();
         tracing::info!(
@@ -473,6 +572,8 @@ impl FeedState {
             unfed_kb = c.unfed_bytes >> 10,
             unfed_top = %unfed_top,
             unfed_top5 = %top5,
+            rest_written_mb = %rest_mb,
+            rest_top = %rest_top,
             late_by_fed_age = %late_age,
             unfed_by_fed_age = %unfed_age,
             pool = format_args!("{pool:#x}"),

@@ -239,6 +239,12 @@ const TAKE_BYTES: [u8; 15] = [
 /// The pool's page size (a u32 the pool reads), image offset.
 pub const PAGE_SIZE: usize = 0x75df1cc;
 
+/// The pool's total bytes (a u64: page count times page size), image
+/// offset. The pool's init (+0x247ac20, `(rcx base, edx pages, r8d page
+/// size)`) stores base +0x75df1b8, pages +0x75df1c8, page size +0x75df1cc
+/// and their product here.
+pub const POOL_TOTAL: usize = 0x75df1d0;
+
 /// The fresh-page stub: the site's two instructions, the announce of the
 /// page (page-size global at `page_size`, an absolute address), then a jump
 /// to `back` (the site's end).

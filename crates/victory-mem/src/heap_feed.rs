@@ -69,7 +69,8 @@ fn env_flag(name: &str) -> bool {
 }
 
 /// Drains an announcement is kept for (`VICTORY_VK_HEAP_FEED_HOLD`, default
-/// 4, 1..=64): it is reported at the drain that takes it and the next
+/// 16, 1..=64; run 1626 saw late writes up to 16 drains after the feed named
+/// their page, none past): it is reported at the drain that takes it and the next
 /// `hold - 1`.
 pub fn hold_drains() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -78,20 +79,51 @@ pub fn hold_drains() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=64).contains(n))
-            .unwrap_or(4)
+            .unwrap_or(16)
     })
 }
 
 /// `VICTORY_VK_HEAP_FEED_COVER`: the regions of the heap the feed is
 /// trusted for, as `start-end` pairs of hex addresses separated by commas
-/// (`0x3c290000-0x3e290000,...`). Unset or unparsable: none (the feed only
-/// adds to the write watch, and the check learns a region from the fed
-/// ranges).
+/// (`0x3c290000-0x3e290000,...`), and/or `pool`: the title's GPU page pool,
+/// wherever it was put ([`pool_cover`], read from the title's globals once
+/// it made the pool). Unset or unparsable: none (the feed only adds to the
+/// write watch, and the check learns a region from the fed ranges).
 pub fn cover_from_env() -> Vec<Range> {
     std::env::var("VICTORY_VK_HEAP_FEED_COVER")
         .ok()
         .map(|s| parse_cover(&s))
         .unwrap_or_default()
+}
+
+/// Whether `VICTORY_VK_HEAP_FEED_COVER` names `pool`.
+pub fn cover_pool_from_env() -> bool {
+    std::env::var("VICTORY_VK_HEAP_FEED_COVER").is_ok_and(|s| cover_wants_pool(&s))
+}
+
+/// Whether a cover spec names `pool` (one of its comma-separated parts).
+pub fn cover_wants_pool(spec: &str) -> bool {
+    spec.split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("pool"))
+}
+
+/// The pool's cover: `[base, base + total)` (the title's pool base and its
+/// pages' total bytes), clipped to the ring and shrunk to whole `page`s.
+/// `None` before the title made the pool (zeros) or if it lies outside.
+pub fn pool_cover(base: u64, total: u64, ring: Range, page: u64) -> Option<Range> {
+    if base == 0 || total == 0 {
+        return None;
+    }
+    let r = Range {
+        start: base,
+        end: base.checked_add(total)?,
+    }
+    .intersect(&ring)?;
+    let r = Range {
+        start: r.start.next_multiple_of(page),
+        end: r.end / page * page,
+    };
+    (r.start < r.end).then_some(r)
 }
 
 /// Parses `start-end[,start-end...]` (hex, `0x` optional). A part that does
@@ -1037,6 +1069,27 @@ mod tests {
             vec![r(0x1000, 0x1800), r(0x2000, 0x3000)]
         );
         assert!(parse_cover("").is_empty());
+        assert_eq!(parse_cover("pool, 0x2000-0x3000"), vec![r(0x2000, 0x3000)]);
+        assert!(cover_wants_pool("0x2000-0x3000, Pool"));
+        assert!(!cover_wants_pool("0x2000-0x3000,pools"));
+    }
+
+    #[test]
+    fn the_pool_cover_is_the_pool_in_the_ring() {
+        // Run 1626: pool 0x6de20000, 0xd8 pages of 0x20000; ring 174 MiB.
+        let ring = r(0x6de2_0000, 0x6de2_0000 + 0xae0_0000);
+        assert_eq!(
+            pool_cover(0x6de2_0000, 0xd8 * 0x2_0000, ring, 0x1000),
+            Some(r(0x6de2_0000, 0x6f92_0000))
+        );
+        assert_eq!(pool_cover(0, 0x1000, ring, 0x1000), None, "not made yet");
+        assert_eq!(pool_cover(0x1000, 0x1000, ring, 0x1000), None, "outside");
+        assert_eq!(
+            pool_cover(0x6de1_0800, 0x2_0000, ring, 0x1000),
+            Some(r(0x6de2_0000, 0x6de3_0000)),
+            "clipped, whole pages"
+        );
+        assert_eq!(pool_cover(u64::MAX, 2, ring, 0x1000), None);
     }
 
     /// The verifier: fed writes pass, an unfed write is reported exactly.

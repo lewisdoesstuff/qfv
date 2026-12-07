@@ -860,6 +860,7 @@ impl RingDirtyHub {
             self.ww_range(r.start as usize, r.end as usize, None);
         }
         if plan.keep_os_pages {
+            feed.note_rest(&os);
             // SAFETY: `[base, base + len)` is the ring's own committed
             // `MEM_WRITE_WATCH` allocation, never let go.
             unsafe { feed.check(&os) };
