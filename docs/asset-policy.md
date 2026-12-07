@@ -53,6 +53,20 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 
+## Sharing logs
+
+A log from a run can hold the title's data without looking like data. Before a
+log is shared or stored anywhere, scrub it. Replace with placeholders (such as
+`<title folder>` or `<program>`):
+
+- the Windows user name, the machine name, and folders;
+- the title's folder, file, product and pack names, and its title id;
+- the names that the title asked the network for;
+- the title's own output lines, and its own shader and program names.
+
+Shader and pipeline hashes may stay. A scrubbed log still has to pass the
+repository's size limit, so a long log does not belong in the repository.
+
 ## If something slips through
 
 A follow-up commit is not enough. Rewrite history
