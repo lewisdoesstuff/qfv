@@ -155,6 +155,8 @@ fn report_final_violations(engine: &victory_mem::Engine) {
             final_faults = g.final_faults,
             final_known_ended = g.final_known_ended,
             final_skipped_faulted = g.final_skipped_faulted,
+            final_view_ended = g.final_view_ended,
+            final_skipped_pinned = g.final_skipped_pinned,
             by_source = %engine.final_sources(),
             units_compared = compared,
             violations = total,

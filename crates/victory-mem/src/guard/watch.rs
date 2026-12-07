@@ -473,6 +473,17 @@ pub(super) struct WatchSet {
 }
 
 impl WatchSet {
+    /// The units of `page` a kernel write is under way on now (their bytes
+    /// may still change: never final, `final_class.rs`).
+    pub(super) fn pinned_units(&self, page: PhysPage) -> u16 {
+        if self.pins.is_empty() {
+            return 0;
+        }
+        (0..super::UNITS as u8)
+            .filter(|&u| self.pins.contains_key(&(page, u)))
+            .fold(0, |m, u| m | 1 << u)
+    }
+
     /// A write fault at `offset` of `page` (`armed`: the page's armed units
     /// before the fault opened its own; `card`: the card backs the page).
     /// A CPU watch's unit opens and is dirty. A texture guard marks: the

@@ -1112,6 +1112,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             return false;
         };
         let k = (n * PAGE - within).min(data.len() - done);
+        // No guard sees this write: the engine hears of it before it.
+        engine::will_write(slice, within, k);
         timed(Phase::Copy, k, || {
             view.bytes(within, k).copy_from_slice(&data[done..done + k])
         });
@@ -1147,8 +1149,12 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let view = View::map(slice, *n)?;
+    // The caller writes it with no guard to see it: the engine hears of
+    // the write before it.
+    engine::will_write(slice, offset % PAGE, len);
     Some(PageWindow {
-        view: View::map(slice, *n)?,
+        view,
         within: offset % PAGE,
         len,
     })
@@ -1454,6 +1460,8 @@ pub(crate) fn address_window(at: usize, len: usize) -> Option<(PageWindow, Writt
     let (slice, within) = slice?;
     let n = (within + len).div_ceil(PAGE);
     let view = View::map(&slice, n)?;
+    // As `page_window`: the engine hears of the write before it.
+    engine::will_write(&slice, within, len);
     let mut written = Written::default();
     written.adds = 1;
     for k in 0..n {
