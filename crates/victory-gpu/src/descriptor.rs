@@ -978,6 +978,8 @@ fn sync_heaps_vk_with(threads: usize) {
                 );
                 // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
                 crate::vkdesc::gpu_log_10s();
+                // A6's line (`VICTORY_VK_HW_RT=1`; nothing with it off).
+                crate::vkrt::log_10s();
             }
         }
     }
