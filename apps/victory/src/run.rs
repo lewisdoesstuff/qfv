@@ -218,7 +218,20 @@ pub fn run(
                     slots: at(h::KIND_SLOTS),
                     slot_size: at(h::KIND_SLOT_SIZE),
                     kinds: h::KINDS,
-                    blocks: h::RING_BLOCKS.iter().map(|&(o, n)| (at(o), n)).collect(),
+                    blocks: h::RING_BLOCKS
+                        .iter()
+                        .map(|b| victory_gpu::heap_feed::RingBlockAt {
+                            base: at(b.base),
+                            // 0: init keeps no size.
+                            size: if b.size == 0 { 0 } else { at(b.size) },
+                            size_u64: b.size_u64,
+                            name: b.name,
+                        })
+                        .collect(),
+                    ready: at(h::RING_READY),
+                    objs: at(h::RING_OBJS),
+                    obj_count: at(h::RING_OBJ_COUNT),
+                    obj_fields: h::OBJ_FIELDS,
                 });
             }
             // VICTORY_VK_HEAP_FEED_COVER=ring: the frame-ring allocator
