@@ -1446,6 +1446,10 @@ extern "system" fn release(this: This) -> u32 {
     // Under vk the backend owns the queues: nothing is held here.
     #[cfg(feature = "vk")]
     if queue(this).vk.is_some() {
+        // B1: a queue's last reference: what is parked goes first.
+        if object::last_reference(this) {
+            crate::vkq::coalesce_flush(victory_vk::submit::FlushReason::Release);
+        }
         return object::release_boxed::<Queue>(this);
     }
     // The last reference: submissions made on the queue are in its line
@@ -1484,6 +1488,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         && crate::vkq::async_submit_on()
     {
         crate::vkq::enqueue_execute(vk, count, lists);
+        return;
+    }
+    // B1 (`VICTORY_VK_ECL_COALESCE=1`): the recordings are taken now and
+    // parked; the pipeline below runs once per flush (`vkq::coalesce`,
+    // which also feeds `ecl_meter`, so its calls are then flushes).
+    #[cfg(all(windows, feature = "vk"))]
+    if !this.is_null()
+        && let Some(vk) = &queue(this).vk
+        && crate::vkq::coalesce_on()
+    {
+        crate::vkq::coalesce_execute(vk, count, lists);
         return;
     }
     #[cfg(all(windows, feature = "vk"))]
@@ -2011,6 +2026,12 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     let on_vk = !this.is_null() && queue(this).vk.is_some();
     #[cfg(all(windows, not(feature = "vk")))]
     let on_vk = false;
+    // B1 (`VICTORY_VK_ECL_COALESCE=1`): nothing parked crosses a frame; the
+    // frame's lists go before its present and its counters.
+    #[cfg(all(windows, feature = "vk"))]
+    if on_vk {
+        crate::vkq::coalesce_flush(victory_vk::submit::FlushReason::Present);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     #[cfg(all(windows, feature = "diagnostics"))]

@@ -77,6 +77,10 @@ pub(crate) fn new_fence(initial: u64) -> Result<Option<FenceVk>, HRESULT> {
 impl FenceVk {
     /// `GetCompletedValue`.
     pub(crate) fn value(&self) -> u64 {
+        // B1: a title polling a fence while lists are parked: they go once
+        // they pass the age limit (never blocks; one atomic load otherwise).
+        #[cfg(windows)]
+        coalesce::poll();
         let v = self.slot.value();
         // r1m (run 1127: the title sat at the logo): a fence the title polls
         // over and over without its value moving is said at 4096 polls in a
@@ -124,6 +128,8 @@ impl FenceVk {
         value: u64,
         event: *mut std::ffi::c_void,
     ) -> HRESULT {
+        // B1: the CPU is about to wait: nothing it waits for stays parked.
+        coalesce_flush(victory_vk::submit::FlushReason::CpuWait);
         if !event.is_null() {
             self.b
                 .submit
@@ -251,6 +257,9 @@ pub(crate) fn signal(q: &QueueVk, fence: This, value: u64) -> HRESULT {
         Ok(f) => f,
         Err(hr) => return hr,
     };
+    // B1: the signal comes after every list the title gave before it, on
+    // any queue (a CPU waiter on this fence never waits on parked work).
+    coalesce_flush(victory_vk::submit::FlushReason::Signal);
     #[cfg(windows)]
     if async_submit_on() {
         crate::object::add_ref(fence);
@@ -285,6 +294,9 @@ pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
         Ok(f) => f,
         Err(hr) => return hr,
     };
+    // B1: the wait holds what the queue is given after it, never parked
+    // lists given before it (or another queue's).
+    coalesce_flush(victory_vk::submit::FlushReason::Wait);
     #[cfg(windows)]
     if async_submit_on() {
         let _ = submit_tx().send(VkSubmitJob::Wait {
@@ -480,6 +492,9 @@ pub(crate) fn enqueue_present(graphics: bool, frame: u64, resource: Option<This>
 /// held when the queue holds title work now (lock-free, may be one push or
 /// pump stale). The map itself is the caller's, as on D3D12.
 pub(crate) fn note_page_call(q: &QueueVk, pages: crate::vk_pages::Pages) {
+    // B1: the page table changes at the call; lists given before it go
+    // first, so they are no more exposed to it than without coalescing.
+    coalesce_flush(victory_vk::submit::FlushReason::Pages);
     let held = q.b.submit.handle().held(q.kind);
     crate::vk_pages::note_page_call(q.kind, held, pages);
 }
@@ -512,6 +527,380 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
     crate::vklist::execute(q.b, q.kind, lists);
     #[cfg(not(windows))]
     let _ = (q, lists);
+}
+
+// ---- B1: ECL coalescing (`VICTORY_VK_ECL_COALESCE=1`, default off) -------
+//
+// research-streaming-split-2026-12-07 §2b, roadmap-30fps B1. The title makes
+// ~20 `ExecuteCommandLists` calls a frame and each one ran the whole
+// pipeline (title entry, `sync_heaps`, the submitter's `execute` with its
+// `MemRelease::before` / ring sync / `vkQueueSubmit2` / `after`). With
+// coalescing a call takes its recordings at once (title thread, as the
+// async path does) and parks them; parked calls run the pipeline once,
+// together, in title order, on the first trigger of
+// `victory_vk::submit::EclCoalesce` (another queue's call, `Signal`,
+// `Wait`, `Present`, a page-mapping call, a blocking fence wait, the cap,
+// the age at the next call or fence poll, a queue's last release; in-list
+// value writes per `VICTORY_VK_ECL_COALESCE_WRITES`).
+//
+// Not ASYNC_SUBMIT (1581): nothing runs ahead on another thread and nothing
+// crosses a frame (`Present` flushes). The one extra thread is the stall
+// breaker (`VICTORY_VK_ECL_COALESCE_STALL_MS`, default 20, 0 = none): it
+// sleeps, and runs a flush only when parked lists are that old with no
+// title call having flushed them, so a title thread spinning on memory a
+// parked list would write (no API call to see) waits at most that long.
+// Its count is `stall=` in the 10 s line; it should stay 0.
+//
+// Lock order: `CO` before anything the pipeline takes (the submitter's
+// lock, the descriptor and texture locks). Nothing under those calls back
+// into this module; a nested call on the flushing thread (`IN_FLUSH`)
+// bypasses the parking and never takes `CO` again. Fence polls only
+// `try_lock`.
+
+#[cfg(windows)]
+mod coalesce {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use victory_vk::backend::Backend;
+    use victory_vk::submit::{
+        CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, Executable, FlushReason,
+        QueueKind,
+    };
+
+    use crate::object::This;
+
+    /// One parked call.
+    pub(super) struct Pend {
+        b: &'static Backend,
+        recs: Vec<Executable>,
+        holds: Vec<Arc<[crate::vklist::Held]>>,
+        frame: u32,
+    }
+
+    struct Co {
+        core: EclCoalesce<Pend>,
+        /// ns spent parking calls (take + decide), since the start.
+        park_ns: u64,
+        /// The last 10 s line: when, at which frame, the stats then.
+        line: Option<(Instant, u64, CoalesceStats, u64)>,
+    }
+
+    static CO: Mutex<Option<Co>> = Mutex::new(None);
+    /// Lists parked now, and when the oldest came (ns on `clock`): read
+    /// lock-free by the fence poll and the stall breaker.
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+    static SINCE_NS: AtomicU64 = AtomicU64::new(0);
+    static BREAKER: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        /// This thread runs a flush (holds `CO`).
+        static IN_FLUSH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct Env {
+        on: bool,
+        cfg: CoalesceConfig,
+        stall_ns: u64,
+        idle: bool,
+    }
+
+    fn env_u64(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+    }
+
+    fn env() -> &'static Env {
+        static ENV: OnceLock<Env> = OnceLock::new();
+        ENV.get_or_init(|| {
+            let mut on = std::env::var("VICTORY_VK_ECL_COALESCE").as_deref() == Ok("1");
+            if on && super::async_submit_on() {
+                tracing::warn!(
+                    "vk: VICTORY_VK_ECL_COALESCE=1 is ignored with the async submit thread \
+                     on (set VICTORY_VK_ASYNC_SUBMIT=0)"
+                );
+                on = false;
+            }
+            let stall_ms = env_u64("VICTORY_VK_ECL_COALESCE_STALL_MS", 20);
+            // Without the stall breaker nothing bounds a spin on a parked
+            // write: writes flush at their call then, whatever was asked.
+            let hold_writes = stall_ms > 0
+                && std::env::var("VICTORY_VK_ECL_COALESCE_WRITES").as_deref() != Ok("flush");
+            let cfg = CoalesceConfig {
+                max_lists: env_u64("VICTORY_VK_ECL_COALESCE_MAX", 6) as usize,
+                max_age_ns: env_u64("VICTORY_VK_ECL_COALESCE_AGE_US", 2000) * 1000,
+                hold_writes,
+            };
+            let idle = std::env::var("VICTORY_VK_ECL_COALESCE_IDLE").as_deref() == Ok("1");
+            if on {
+                tracing::info!(
+                    max_lists = cfg.max_lists,
+                    max_age_us = cfg.max_age_ns / 1000,
+                    hold_writes,
+                    stall_ms,
+                    idle,
+                    "vk: ExecuteCommandLists coalescing on (VICTORY_VK_ECL_COALESCE=1)"
+                );
+            }
+            Env {
+                on,
+                cfg,
+                stall_ns: stall_ms * 1_000_000,
+                idle,
+            }
+        })
+    }
+
+    pub(super) fn on() -> bool {
+        env().on
+    }
+
+    fn clock() -> u64 {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    fn lock() -> MutexGuard<'static, Option<Co>> {
+        CO.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn co(g: &mut Option<Co>) -> &mut Co {
+        g.get_or_insert_with(|| Co {
+            core: EclCoalesce::new(env().cfg),
+            park_ns: 0,
+            line: None,
+        })
+    }
+
+    fn kind_of(qi: usize) -> QueueKind {
+        match qi {
+            0 => QueueKind::Graphics,
+            1 => QueueKind::Compute,
+            _ => QueueKind::Transfer,
+        }
+    }
+
+    /// The pipeline the uncoalesced `ExecuteCommandLists` runs per call,
+    /// once for `f`'s calls (under `CO`).
+    fn run(f: CoalesceFlush<Pend>) {
+        let qi = f.qi;
+        let mut it = f.items.into_iter();
+        let Some(first) = it.next() else {
+            return;
+        };
+        let Pend {
+            b,
+            mut recs,
+            mut holds,
+            frame,
+        } = first;
+        for p in it {
+            recs.extend(p.recs);
+            holds.extend(p.holds);
+        }
+        IN_FLUSH.with(|c| c.set(true));
+        let t_entry = Instant::now();
+        crate::vk_tex::title_entry();
+        if crate::vk_tex::active() {
+            crate::vk_heap::harvest_writes();
+        }
+        let entry_ns = t_entry.elapsed().as_nanos() as u64;
+        let t_sync = Instant::now();
+        crate::descriptor::sync_heaps();
+        let sync_ns = t_sync.elapsed().as_nanos() as u64;
+        let t_submit = Instant::now();
+        crate::vklist::execute_taken(b, kind_of(qi), recs, holds, frame);
+        let submit_ns = t_submit.elapsed().as_nanos() as u64;
+        crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
+        IN_FLUSH.with(|c| c.set(false));
+    }
+
+    /// After any change under `CO`: the lock-free mirror and the 10 s line.
+    fn publish(c: &mut Co) {
+        PENDING.store(c.core.pending_lists(), Ordering::Release);
+        SINCE_NS.store(c.core.since_ns().unwrap_or(0), Ordering::Release);
+        let frame = crate::frame::current();
+        let Some((t0, f0, s0, p0)) = c.line else {
+            c.line = Some((Instant::now(), frame, c.core.stats, c.park_ns));
+            return;
+        };
+        if t0.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        let s = c.core.stats;
+        let frames = frame.saturating_sub(f0).max(1) as f64;
+        let calls = s.calls - s0.calls;
+        let flushes = s.flushes - s0.flushes;
+        let reasons: Vec<String> = FlushReason::ALL
+            .iter()
+            .map(|&r| format!("{}={}", r.name(), s.reasons[r as usize] - s0.reasons[r as usize]))
+            .collect();
+        tracing::info!(
+            frames = frames as u64,
+            queued = s.parked - s0.parked,
+            calls,
+            flushes,
+            ratio = format!("{:.2}x", calls as f64 / flushes.max(1) as f64),
+            calls_per_frame = format!("{:.1}", calls as f64 / frames),
+            flushes_per_frame = format!("{:.1}", flushes as f64 / frames),
+            lists_per_flush = format!(
+                "{:.2}",
+                (s.flushed_lists - s0.flushed_lists) as f64 / flushes.max(1) as f64
+            ),
+            park_ms = format!("{:.2}", (c.park_ns - p0) as f64 / 1e6 / frames),
+            reasons = format!("[{}]", reasons.join(" ")),
+            "ecl_coalesce: ExecuteCommandLists calls parked and flushed (10 s; park_ms per frame)"
+        );
+        c.line = Some((Instant::now(), frame, s, c.park_ns));
+    }
+
+    /// The stall breaker: started with the first parked call.
+    fn start_breaker() {
+        let stall = env().stall_ns;
+        if stall == 0 || BREAKER.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tick = Duration::from_nanos((stall / 4).clamp(1_000_000, 10_000_000));
+        let _ = std::thread::Builder::new()
+            .name("vk-ecl-stall".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(tick);
+                    let n = PENDING.load(Ordering::Acquire);
+                    if n == 0 || clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < stall
+                    {
+                        continue;
+                    }
+                    // A title thread holding `CO` is flushing or parking:
+                    // it publishes; look again next tick.
+                    let Ok(mut g) = CO.try_lock() else {
+                        continue;
+                    };
+                    let c = co(&mut g);
+                    if let Some(f) = c.core.flush_if_older(FlushReason::Stall, stall, clock()) {
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::warn!(
+                                lists = f.lists,
+                                queue = f.qi,
+                                stall_ms = stall / 1_000_000,
+                                "vk: parked ExecuteCommandLists flushed by the stall breaker \
+                                 (no title call flushed them; said 8 times)"
+                            );
+                        }
+                        run(f);
+                    }
+                    publish(c);
+                }
+            });
+    }
+
+    /// `ExecuteCommandLists` on `q` with coalescing on: the recordings are
+    /// taken now and parked, or flushed with what is parked.
+    pub(super) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
+        if IN_FLUSH.with(Cell::get) {
+            // A call made by the pipeline itself: as without coalescing.
+            crate::vklist::execute(b, kind, lists);
+            return;
+        }
+        let t = Instant::now();
+        let mut g = lock();
+        let (recs, holds) = crate::vklist::take_for_execute(lists);
+        if recs.is_empty() {
+            return;
+        }
+        let writes = recs
+            .iter()
+            .any(|e| e.rec().segments.iter().any(|s| !s.writes.is_empty()));
+        let n = recs.len();
+        let force = match kind {
+            // The transfer queue never holds title work (submit's rule):
+            // nothing parks there.
+            QueueKind::Transfer => Some(FlushReason::Direct),
+            _ if env().idle && b.submit.handle().queue_idle(kind) => Some(FlushReason::Idle),
+            _ => None,
+        };
+        let pend = Pend {
+            b,
+            recs,
+            holds,
+            frame: crate::frame::current() as u32,
+        };
+        let c = co(&mut g);
+        let flushes = c.core.execute(kind as usize, pend, n, writes, force, clock());
+        c.park_ns += t.elapsed().as_nanos() as u64;
+        for f in flushes {
+            run(f);
+        }
+        publish(c);
+        drop(g);
+        start_breaker();
+    }
+
+    /// Everything parked goes now (`Signal`, `Wait`, `Present`, ...).
+    pub(super) fn flush(reason: FlushReason) {
+        if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
+            return;
+        }
+        let mut g = lock();
+        let c = co(&mut g);
+        if let Some(f) = c.core.flush(reason) {
+            run(f);
+        }
+        publish(c);
+    }
+
+    /// A fence poll: parked lists older than the age limit go, if no other
+    /// thread holds `CO` (never blocks the poll).
+    pub(super) fn poll() {
+        if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
+            return;
+        }
+        let age = env().cfg.max_age_ns;
+        if clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < age {
+            return;
+        }
+        let Ok(mut g) = CO.try_lock() else {
+            return;
+        };
+        let c = co(&mut g);
+        if let Some(f) = c.core.flush_if_older(FlushReason::Poll, age, clock()) {
+            run(f);
+        }
+        publish(c);
+    }
+}
+
+/// B1: whether `ExecuteCommandLists` calls are coalesced
+/// (`VICTORY_VK_ECL_COALESCE=1` and the async submit thread off).
+#[cfg(windows)]
+pub(crate) fn coalesce_on() -> bool {
+    coalesce::on()
+}
+
+/// B1: `ExecuteCommandLists[X]` on `q`, coalesced (see the section notes).
+/// The caller checked [`coalesce_on`].
+#[cfg(windows)]
+pub(crate) fn coalesce_execute(q: &QueueVk, count: u32, lists: *const This) {
+    if !execute(count, lists) || lists.is_null() {
+        return;
+    }
+    // SAFETY: the title passes `count` lists.
+    let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    coalesce::execute(q.b, q.kind, lists);
+}
+
+/// B1: every parked `ExecuteCommandLists` goes to the submitter now, for
+/// `reason` (nothing when nothing is parked: one atomic load).
+pub(crate) fn coalesce_flush(reason: victory_vk::submit::FlushReason) {
+    #[cfg(windows)]
+    coalesce::flush(reason);
+    #[cfg(not(windows))]
+    let _ = reason;
 }
 
 /// Lists counted by [`execute`].

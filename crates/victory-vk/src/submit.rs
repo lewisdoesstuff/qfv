@@ -88,6 +88,11 @@ use crate::error::{Error, Result};
 use crate::list::{CmdArenaPool, Recorded, ValueWait, ValueWriter};
 use crate::mem::release::{MemRelease, Prepared, TransferSlot};
 use crate::submit_core::{Batch, Cond, Core, SegMeta, Work};
+/// B1 (`VICTORY_VK_ECL_COALESCE=1`): the decision half of parking the
+/// title's `ExecuteCommandLists` calls; the glue is `victory-gpu`'s `vkq`.
+pub use crate::submit_core::{
+    CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, FlushReason,
+};
 use crate::sync::Prelude;
 
 /// Which queue (index into [`GpuEpoch`]).
@@ -717,6 +722,9 @@ struct Shared {
     /// Per queue: title items held there (holdback FIFO non-empty), stored
     /// under `st` after every pump; `SubmitHandle::held` reads it lock-free.
     held_now: [AtomicBool; 3],
+    /// Per queue: `State::sent` as of the last pump (stored with
+    /// `held_now`); `SubmitHandle::queue_idle` reads it lock-free.
+    sent_now: [AtomicU64; 3],
     /// Per queue: the highest completed value seen (stored by every
     /// `completed` query; `SubmitHandle::reached` reads it lock-free).
     done: [AtomicU64; 3],
@@ -971,6 +979,7 @@ impl Shared {
     fn publish_held(&self, st: &State) {
         for (qi, f) in self.held_now.iter().enumerate() {
             f.store(st.core.held(qi) > 0, Ordering::Release);
+            self.sent_now[qi].store(st.sent[qi], Ordering::Release);
         }
     }
 
@@ -1545,6 +1554,7 @@ impl Submitter {
                 hook
             },
             held_now: Default::default(),
+            sent_now: Default::default(),
             done: Default::default(),
             scratch: Arc::new(Mutex::new(Vec::new())),
             stop: AtomicBool::new(false),
@@ -1940,6 +1950,22 @@ impl SubmitHandle {
     /// stale.
     pub fn held(&self, queue: QueueKind) -> bool {
         self.sh.held_now[queue as usize].load(Ordering::Acquire)
+    }
+
+    /// Whether `queue` has run everything given to Vulkan on it and holds
+    /// no title work (the card waits for the title there): B1's optional
+    /// idle bypass (`VICTORY_VK_ECL_COALESCE_IDLE=1`). Lock-free: the values
+    /// stored at the last pump and the completed values seen; on a miss one
+    /// `vkGetSemaphoreCounterValue` per queue (never the submitter's lock).
+    /// May be one pump stale either way; a lost device reads as not idle.
+    pub fn queue_idle(&self, queue: QueueKind) -> bool {
+        let qi = queue as usize;
+        if self.sh.held_now[qi].load(Ordering::Acquire) {
+            return false;
+        }
+        let sent = self.sh.sent_now[qi].load(Ordering::Acquire);
+        let seen = |sh: &Shared| sh.done[qi].load(Ordering::Acquire) >= sent;
+        seen(&self.sh) || (self.sh.completed().is_ok() && seen(&self.sh))
     }
 
     /// One card item outside the title's order: `record` fills a command
