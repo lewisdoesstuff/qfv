@@ -855,31 +855,116 @@ impl Deferred {
             .map(|()| n)
             .map_err(|e| request_failed(request, INVALID_DATA, &e.to_string()))
         })?;
-        // `VICTORY_VK_GPU_BCPACK_DIRECT`: the blocks are in title memory and
-        // told; the card's copy is offered to the texture upload that
-        // follows (victory-vk `produced`).
-        if let Card::Blocks(blocks, Some(slot)) = card
-            && copied
-            && let Some(at) = produced_target(request, blocks.len())
-        {
-            let kept = victory_gpu::bcpack_produced(at, blocks.len(), *slot);
-            prof::gpu_produced(kept);
+        // `VICTORY_VK_GPU_BCPACK_DIRECT`: the blocks are in title memory;
+        // the card's copy is offered to the texture upload that follows
+        // (victory-vk `produced`), once the write is told.
+        if let Card::Blocks(blocks, slot) = card {
+            offer(request, blocks.len(), copied, *slot);
         }
         Ok(())
     }
 }
 
-/// Where a request's blocks may be offered to the texture uploads
-/// ([`victory_gpu::bcpack_produced`]): the title address of a plain
-/// destination the blocks fill whole. Physical-page destinations are not
-/// offered: the title addresses showing those pages are the GPU side's to
-/// know (a follow-up: `xmem`'s views would name them).
-fn produced_target(request: &Request, len: usize) -> Option<usize> {
-    (request.options & PAGE_DESTINATION == 0
-        && !request.destination.is_null()
-        && len != 0
-        && len == request.destination_size as usize)
-        .then_some(request.destination as usize)
+/// Where a card-decoded request's blocks may be offered to the texture
+/// uploads ([`victory_gpu::bcpack_produced`]).
+#[derive(Debug, PartialEq, Eq)]
+enum OfferAt {
+    /// A plain destination: its title address.
+    Plain(usize),
+    /// Physical pages: the byte offset in the first page and the page
+    /// numbers the destination spans (copied out of the title's list).
+    Pages(usize, Vec<usize>),
+}
+
+/// [`OfferAt`] for a request whose `len` bytes of blocks were `copied` into
+/// its destination, or why not.
+fn offer_at(request: &Request, len: usize, copied: bool) -> Result<OfferAt, prof::OfferSkip> {
+    use prof::OfferSkip as Skip;
+    if !copied || len == 0 || len != request.destination_size as usize {
+        return Err(Skip::Partial);
+    }
+    if request.destination.is_null() {
+        return Err(Skip::NoVa);
+    }
+    if request.options & PAGE_DESTINATION == 0 {
+        return Ok(OfferAt::Plain(request.destination as usize));
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    // SAFETY: the title passes a page number per 64 KiB of destination
+    // (as `into_destination` reads it), valid until the request completes.
+    let pages = unsafe {
+        std::slice::from_raw_parts(
+            request.destination.cast::<usize>(),
+            (offset + len).div_ceil(PAGE),
+        )
+    };
+    Ok(OfferAt::Pages(offset, pages.to_vec()))
+}
+
+/// Offers a card-decoded request's blocks (`len` bytes, `slot` in the
+/// slab) at every title span showing its destination, counting why not.
+/// After the request's write is told: at once if it was (the plain and
+/// page paths tell before they return), or at the end of its batched
+/// notification (`VICTORY_VK_DS_BATCH_NOTIFY`, which would otherwise
+/// drop the entry as a newer write of the same bytes).
+fn offer(request: &Request, len: usize, copied: bool, slot: Option<victory_gpu::BcpackSlot>) {
+    let Some(slot) = slot else {
+        prof::gpu_offer_skip(prof::OfferSkip::NoSlot);
+        return;
+    };
+    let at = match offer_at(request, len, copied) {
+        Ok(at) => at,
+        Err(why) => {
+            prof::gpu_offer_skip(why);
+            return;
+        }
+    };
+    let make = move || match at {
+        OfferAt::Plain(va) => {
+            if !slot.aligned_for(va) {
+                prof::gpu_offer_skip(prof::OfferSkip::Unaligned);
+                return;
+            }
+            prof::gpu_produced(victory_gpu::bcpack_produced(va, len, slot));
+        }
+        OfferAt::Pages(offset, pages) => {
+            let spans = super::xmem::shown_spans(&pages, offset, len);
+            if spans.is_empty() {
+                prof::gpu_offer_skip(prof::OfferSkip::NoVa);
+                return;
+            }
+            let (mut kept, mut tried) = (false, false);
+            for (va, at, bytes) in spans {
+                let Some(sub) = slot.sub(at, bytes) else {
+                    continue;
+                };
+                if !sub.aligned_for(va) {
+                    continue;
+                }
+                tried = true;
+                kept |= victory_gpu::bcpack_produced(va, bytes, sub);
+            }
+            if !tried {
+                prof::gpu_offer_skip(prof::OfferSkip::Unaligned);
+                return;
+            }
+            prof::gpu_produced(kept);
+            if kept {
+                prof::gpu_produced_pages();
+            }
+        }
+    };
+    let deferred = GATHER.with_borrow_mut(|g| match g.as_mut() {
+        Some(w) => {
+            w.after_notify(Box::new(make));
+            None
+        }
+        None => Some(make),
+    });
+    match deferred {
+        Some(make) => make(),
+        None => prof::gpu_offer_deferred(),
+    }
 }
 
 /// What the card made of a request.
@@ -2591,30 +2676,38 @@ mod tests {
         out
     }
 
-    /// `VICTORY_VK_GPU_BCPACK_DIRECT`: only a plain destination the blocks
-    /// fill whole is offered to the texture uploads, at its title address.
+    /// `VICTORY_VK_GPU_BCPACK_DIRECT`: where a request's blocks are offered
+    /// to the texture uploads, and why not.
     #[test]
-    fn card_blocks_are_offered_for_plain_whole_destinations_only() {
+    fn card_blocks_are_offered_at_plain_and_page_destinations() {
+        use prof::OfferSkip as Skip;
         let mut dest = vec![0u8; 256];
         let at = dest.as_mut_ptr();
         let plain = request(BCPACK, at.cast(), 256, std::ptr::null(), 0, 64);
-        assert_eq!(produced_target(&plain, 256), Some(at as usize));
-        // Short of the destination, or empty: not the bytes the title
-        // range holds.
-        assert_eq!(produced_target(&plain, 128), None);
-        assert_eq!(produced_target(&plain, 0), None);
-        // Physical pages: no title address known here.
-        let pages = request(
+        assert_eq!(offer_at(&plain, 256, true), Ok(OfferAt::Plain(at as usize)));
+        // Short of the destination, empty, or not copied in.
+        assert_eq!(offer_at(&plain, 128, true), Err(Skip::Partial));
+        assert_eq!(offer_at(&plain, 0, true), Err(Skip::Partial));
+        assert_eq!(offer_at(&plain, 256, false), Err(Skip::Partial));
+        let none = request(BCPACK, std::ptr::null_mut(), 256, std::ptr::null(), 0, 64);
+        assert_eq!(offer_at(&none, 256, true), Err(Skip::NoVa));
+        // Physical pages: the page numbers it spans, from its offset.
+        let mut list = [7usize, 9, 11];
+        let mut pages = request(
             BCPACK | PAGE_DESTINATION,
-            at.cast(),
-            256,
+            list.as_mut_ptr().cast(),
+            PAGE + 0x100,
             std::ptr::null(),
             0,
             64,
         );
-        assert_eq!(produced_target(&pages, 256), None);
-        let none = request(BCPACK, std::ptr::null_mut(), 256, std::ptr::null(), 0, 64);
-        assert_eq!(produced_target(&none, 256), None);
+        pages.page_offset = 0xff00;
+        assert_eq!(
+            offer_at(&pages, PAGE + 0x100, true),
+            Ok(OfferAt::Pages(0xff00, vec![7, 9]))
+        );
+        // No slot (the direct path off): counted, nothing offered.
+        offer(&plain, 256, true, None);
     }
 
     #[test]

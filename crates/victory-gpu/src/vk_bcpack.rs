@@ -50,6 +50,27 @@ pub struct BcpackSlot {
     len: u64,
 }
 
+impl BcpackSlot {
+    /// Bytes `[at, at + len)` of the stream's blocks, as a slot of their
+    /// own (a destination shown at several title spans offers each);
+    /// `None` outside the stream or empty.
+    pub fn sub(&self, at: usize, len: usize) -> Option<BcpackSlot> {
+        let (at, len) = (at as u64, len as u64);
+        (len != 0 && at.checked_add(len)? <= self.len).then_some(BcpackSlot {
+            seq: self.seq,
+            offset: self.offset + at,
+            len,
+        })
+    }
+
+    /// Whether title address `va` may show this slot's first byte: the
+    /// detile reads the slab in 4-byte words at the texture's own
+    /// alignment, so both must agree modulo 4.
+    pub fn aligned_for(&self, va: usize) -> bool {
+        (va as u64).wrapping_sub(self.offset) % 4 == 0
+    }
+}
+
 /// `VICTORY_VK_GPU_BCPACK_DIRECT=1` under the vk backend's build: the
 /// batches keep their blocks in the slab for the texture uploads.
 pub fn bcpack_gpu_direct() -> bool {
@@ -176,6 +197,23 @@ pub(crate) fn next_cursor(end: u64, size: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sub_slots_stay_inside_and_keep_alignment() {
+        let s = BcpackSlot {
+            seq: 3,
+            offset: 0x100,
+            len: 0x2_0000,
+        };
+        let t = s.sub(0x1_0000, 0x1_0000).unwrap();
+        assert_eq!((t.seq, t.offset, t.len), (3, 0x1_0100, 0x1_0000));
+        assert_eq!(s.sub(0x1_0000, 0x1_0001), None);
+        assert_eq!(s.sub(0, 0), None);
+        assert_eq!(s.sub(usize::MAX, 2), None);
+        assert!(s.aligned_for(0x7000_0000));
+        assert!(t.aligned_for(0x7000_0004));
+        assert!(!t.aligned_for(0x7000_0002));
+    }
 
     #[test]
     fn the_ring_cursor_aligns_and_wraps() {

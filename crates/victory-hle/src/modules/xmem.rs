@@ -1198,6 +1198,58 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
+/// As [`shown_at`], keeping where each run's bytes are in the write: runs
+/// (title address, offset in the write, bytes), merged only where both the
+/// address and the write's offset go on together, in address order. For an
+/// offer of the write's bytes at each title span showing them
+/// (DirectStorage, `VICTORY_VK_GPU_BCPACK_DIRECT`).
+pub(crate) fn shown_spans(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+) -> Vec<(usize, usize, usize)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+    {
+        let physical = physical();
+        for (i, page) in touched.iter().enumerate() {
+            let Some(addresses) = physical
+                .pages
+                .get(page)
+                .and_then(|slice| physical.shown.get(&slice.key(0)))
+            else {
+                continue;
+            };
+            let lo = if i == 0 { offset % PAGE } else { 0 };
+            let hi = (end - (first + i) * PAGE).min(PAGE);
+            let at_in_write = (first + i) * PAGE + lo - offset;
+            pieces.extend(addresses.iter().map(|&at| (at + lo, at_in_write, hi - lo)));
+        }
+    }
+    merge_spans(pieces)
+}
+
+/// [`shown_spans`]'s merge: sorted by address, a piece joins the run before
+/// it when it starts where that run ends, in the title's addresses and in
+/// the write alike.
+fn merge_spans(mut pieces: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+    pieces.sort_unstable();
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (at, w, bytes) in pieces {
+        match runs.last_mut() {
+            Some((a, rw, n)) if *a + *n == at && *rw + *n == w => *n += bytes,
+            _ => runs.push((at, w, bytes)),
+        }
+    }
+    runs
+}
+
 /// Bytes `[offset, offset + len)` of `pages` have been written through a
 /// view of our own: the GPU side is told at every title address that
 /// shows them (`victory_gpu::title_memory_written`; what it does with it
@@ -1227,11 +1279,22 @@ pub(crate) struct Written {
     pages: BTreeMap<(usize, usize), (Slice, Vec<(u32, u32)>)>,
     /// Requests (or windows) added, for the batch summary.
     adds: u64,
+    /// Run once the writes are told ([`Written::notify`]), in order: what
+    /// must come after the GPU side heard of them (DirectStorage's offers
+    /// of the card's copy, `VICTORY_VK_GPU_BCPACK_DIRECT`, which a later
+    /// notification of the same bytes would drop). Dropped untold, never
+    /// run.
+    after: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Written {
     pub(crate) fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.pages.is_empty() && self.after.is_empty()
+    }
+
+    /// `f` runs at the end of [`Written::notify`].
+    pub(crate) fn after_notify(&mut self, f: Box<dyn FnOnce() + Send>) {
+        self.after.push(f);
     }
 
     /// Requests added, and merged ranges.
@@ -1281,14 +1344,18 @@ impl Written {
     }
 
     /// Adds everything `other` holds.
-    pub(crate) fn merge(&mut self, other: Written) {
+    pub(crate) fn merge(&mut self, mut other: Written) {
         if self.pages.is_empty() {
             let adds = self.adds;
+            let mut after = std::mem::take(&mut self.after);
+            after.append(&mut other.after);
             *self = other;
             self.adds += adds;
+            self.after = after;
             return;
         }
         self.adds += other.adds;
+        self.after.append(&mut other.after);
         for (_, (slice, ranges)) in other.pages {
             for (lo, hi) in ranges {
                 self.add(slice.clone(), lo as usize, hi as usize);
@@ -1301,7 +1368,15 @@ impl Written {
     /// side at every title address that shows the bytes (runs merged
     /// across requests). Takes the page table's lock itself: call without
     /// it.
-    pub(crate) fn notify(self) {
+    pub(crate) fn notify(mut self) {
+        let after = std::mem::take(&mut self.after);
+        self.notify_pages();
+        for f in after {
+            f();
+        }
+    }
+
+    fn notify_pages(self) {
         if self.pages.is_empty() {
             return;
         }
@@ -2025,6 +2100,62 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_spans_merge_only_where_address_and_write_go_on_together() {
+        // A write of three pages; pages 0 and 1 shown back to back at A,
+        // page 2 at B, and page 1 also at C.
+        let (a, b, c) = (
+            0x10_0000_0000usize,
+            0x20_0000_0000usize,
+            0x30_0000_0000usize,
+        );
+        let runs = merge_spans(vec![
+            (b, 2 * PAGE, PAGE),
+            (a + PAGE, PAGE, PAGE),
+            (c, PAGE, PAGE),
+            (a, 0, PAGE),
+        ]);
+        assert_eq!(
+            runs,
+            vec![(a, 0, 2 * PAGE), (b, 2 * PAGE, PAGE), (c, PAGE, PAGE)]
+        );
+        // Adjacent addresses holding pages out of the write's order stay
+        // apart (their slab bytes are not adjacent).
+        let runs = merge_spans(vec![(a, PAGE, PAGE), (a + PAGE, 0, PAGE)]);
+        assert_eq!(runs, vec![(a, PAGE, PAGE), (a + PAGE, 0, PAGE)]);
+        // Unknown pages: nothing shown.
+        assert!(shown_spans(&[usize::MAX - 7], 0, PAGE).is_empty());
+    }
+
+    #[test]
+    fn work_after_a_notify_runs_after_it_merged_and_never_when_dropped() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut w = Written::default();
+        assert!(w.is_empty());
+        let r = ran.clone();
+        w.after_notify(Box::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(!w.is_empty());
+        let mut other = Written::default();
+        let r = ran.clone();
+        other.after_notify(Box::new(move || {
+            r.fetch_add(10, Ordering::SeqCst);
+        }));
+        w.merge(other);
+        w.notify();
+        assert_eq!(ran.load(Ordering::SeqCst), 11);
+        let mut dropped = Written::default();
+        let r = ran.clone();
+        dropped.after_notify(Box::new(move || {
+            r.fetch_add(100, Ordering::SeqCst);
+        }));
+        drop(dropped);
+        assert_eq!(ran.load(Ordering::SeqCst), 11);
+    }
 
     #[test]
     fn commit_notifications_cover_both_blocks_of_an_unaligned_request() {

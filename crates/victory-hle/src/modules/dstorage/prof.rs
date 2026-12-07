@@ -311,8 +311,49 @@ pub(crate) fn info_line(elapsed: Duration) -> String {
 /// decoded whole on the CPU after a batch (the card refused them or found
 /// them corrupt); `VICTORY_VK_GPU_BCPACK_DIRECT`: requests whose card copy
 /// was offered to the texture uploads, and offers refused (the slab span
-/// was reused first).
-static GPU10: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// was reused first); then why a card-decoded request was not offered
+/// ([`OfferSkip`], four), offers made after a batched write notification,
+/// and offers kept from physical-page destinations.
+static GPU10: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// Why a request the card decoded was not offered to the texture uploads
+/// (`VICTORY_VK_GPU_BCPACK_DIRECT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferSkip {
+    /// No slot: the direct path is off, or its batch's slab span was still
+    /// read and the claim given up.
+    NoSlot,
+    /// The blocks are not the destination whole (or were not copied in).
+    Partial,
+    /// No title address shows the destination (a physical-page destination
+    /// no view maps, or a null one).
+    NoVa,
+    /// Every title span is at an address the slab bytes cannot be read at
+    /// with the detile's 4-byte loads.
+    Unaligned,
+}
+
+/// A card-decoded request was not offered, and why.
+pub(crate) fn gpu_offer_skip(why: OfferSkip) {
+    let i = match why {
+        OfferSkip::NoSlot => 7,
+        OfferSkip::Partial => 8,
+        OfferSkip::NoVa => 9,
+        OfferSkip::Unaligned => 10,
+    };
+    GPU10[i].fetch_add(1, Relaxed);
+}
+
+/// An offer made after its request's batched write notification
+/// (`VICTORY_VK_DS_BATCH_NOTIFY`).
+pub(crate) fn gpu_offer_deferred() {
+    GPU10[11].fetch_add(1, Relaxed);
+}
+
+/// An offer kept from a physical-page destination.
+pub(crate) fn gpu_produced_pages() {
+    GPU10[12].fetch_add(1, Relaxed);
+}
 
 /// A batch of `requests` requests (`bytes` of destination) was done on the
 /// card in `took`.
@@ -338,14 +379,20 @@ pub(crate) fn gpu_produced(kept: bool) {
 pub(crate) fn gpu_line() -> String {
     let g: Vec<u64> = GPU10.iter().map(|n| n.swap(0, Relaxed)).collect();
     format!(
-        " gpu_bcpack_reqs={} gpu_bcpack_mb={:.0} gpu_bcpack_batches={} gpu_bcpack_ms_per_batch={:.2} gpu_bcpack_cpu={} gpu_bcpack_produced={} gpu_bcpack_produced_late={}",
+        " gpu_bcpack_reqs={} gpu_bcpack_mb={:.0} gpu_bcpack_batches={} gpu_bcpack_ms_per_batch={:.2} gpu_bcpack_cpu={} gpu_bcpack_produced={} gpu_bcpack_produced_late={} gpu_bcpack_produced_pages={} gpu_bcpack_offers_deferred={} gpu_bcpack_skip_no_slot={} gpu_bcpack_skip_partial={} gpu_bcpack_skip_no_va={} gpu_bcpack_skip_unaligned={}",
         g[0],
         g[1] as f64 / 1e6,
         g[2],
         g[3] as f64 / 1e6 / g[2].max(1) as f64,
         g[4],
         g[5],
-        g[6]
+        g[6],
+        g[12],
+        g[11],
+        g[7],
+        g[8],
+        g[9],
+        g[10]
     ) + &victory_gpu::bcpack_produced_line()
 }
 
