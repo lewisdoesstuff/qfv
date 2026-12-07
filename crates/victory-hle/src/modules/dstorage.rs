@@ -691,7 +691,7 @@ fn work(scheduler: &'static Scheduler) {
                         job,
                         started,
                         deferred,
-                        records: None,
+                        card: Card::Nothing,
                     });
                     lanes = scheduler.lock();
                     continue;
@@ -758,10 +758,30 @@ fn plain_view() -> bool {
 /// other 20-30%) and completes the request ([`Scheduler::complete`]). A
 /// request the card refuses or finds corrupt is decoded on the CPU, as
 /// before, and so is one that arrives while the workers are not backed up
-/// (`gpu_busy_enough`).
+/// (`gpu_busy_enough`). With [`gpu_unpack`], the card unpacks too and the
+/// worker only copies the blocks in.
 fn gpu_bcpack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_GPU_BCPACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_VK_GPU_BCPACK_UNPACK=1` (default 0; B2 Phase 2b Stage 1): with
+/// `VICTORY_VK_GPU_BCPACK`, the card unpacks the records too (a second
+/// dispatch in the batch) and hands back the BC blocks, which the worker
+/// copies into the destination: no `bcpack::unpack_records` on the CPU.
+/// Off by default: the unpack dispatch adds ~7 ms to a 32-request batch
+/// (one subgroup a stream, serial over its blocks), where the workers
+/// unpack in parallel.
+#[cfg(not(test))]
+fn gpu_unpack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_GPU_BCPACK_UNPACK").is_ok_and(|v| v.trim() == "1");
+        if on && gpu_bcpack() {
+            tracing::info!("dstorage: the card unpacks BCPack's records too (BC blocks back)");
+        }
+        on
+    })
 }
 
 /// Workers started (0 until they are).
@@ -811,23 +831,40 @@ struct Deferred {
 impl Deferred {
     /// The whole decode on this thread, into the destination.
     fn decode_on_cpu(&self, request: &Request) -> Result<(), HRESULT> {
-        self.into_destination(request, None)
+        self.into_destination(request, &Card::Nothing)
     }
 
-    /// Into the request's destination: unpacks `records` (the card's lane
-    /// stage), or decodes the stream whole without them.
-    fn into_destination(&self, request: &Request, records: Option<&[u8]>) -> Result<(), HRESULT> {
+    /// Into the request's destination: copies the card's blocks, unpacks
+    /// its records, or decodes the stream whole without either.
+    fn into_destination(&self, request: &Request, card: &Card) -> Result<(), HRESULT> {
         let size = request.destination_size as usize;
         into_destination(request, size, |out| {
             let n = out.len();
-            prof::timed(prof::decode_phase(true), n, || match records {
-                Some(records) => bcpack::unpack_records(self.bc, records, out, self.tables),
-                None => bcpack::decode(self.bc, &self.src, out, self.tables),
+            prof::timed(prof::decode_phase(true), n, || match card {
+                Card::Blocks(blocks) if blocks.len() == n => {
+                    out.copy_from_slice(blocks);
+                    Ok(())
+                }
+                Card::Records(records) => {
+                    bcpack::unpack_records(self.bc, records, out, self.tables)
+                }
+                _ => bcpack::decode(self.bc, &self.src, out, self.tables),
             })
             .map(|()| n)
             .map_err(|e| request_failed(request, INVALID_DATA, &e.to_string()))
         })
     }
+}
+
+/// What the card made of a request.
+enum Card {
+    /// Nothing (refused, corrupt, or the card is gone): decoded whole on
+    /// the CPU.
+    Nothing,
+    /// Its lane records: unpacked on the CPU (`bcpack::unpack_records`).
+    Records(Vec<u8>),
+    /// Its BC blocks ([`gpu_unpack`]): copied into the destination.
+    Blocks(Vec<u8>),
 }
 
 /// A request the card decodes: running, held by the batcher until its
@@ -836,19 +873,17 @@ struct GpuDecode {
     job: Job,
     started: std::time::Instant,
     deferred: Deferred,
-    /// The card's lane records; `None` (refused, corrupt, or the card is
-    /// gone): decoded whole on the CPU.
-    records: Option<Vec<u8>>,
+    card: Card,
 }
 
 impl GpuDecode {
-    /// Unpacks into the destination (on a worker).
+    /// Into the destination (on a worker).
     fn unpack(&self) -> Result<(), HRESULT> {
-        if self.records.is_none() {
+        if matches!(self.card, Card::Nothing) {
             prof::gpu_cpu_decode();
         }
         self.deferred
-            .into_destination(&self.job.request, self.records.as_deref())
+            .into_destination(&self.job.request, &self.card)
     }
 }
 
@@ -896,8 +931,8 @@ fn gpu_batcher() -> Option<&'static GpuBatcher> {
         .as_ref()
 }
 
-/// The batcher thread: gathers a batch, has the card make its records,
-/// and hands the requests to the workers.
+/// The batcher thread: gathers a batch, has the card make its records (or
+/// blocks), and hands the requests to the workers.
 fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
     loop {
         let mut waiting = batcher.waiting.lock().unwrap_or_else(|e| e.into_inner());
@@ -932,24 +967,25 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
         let sent = std::time::Instant::now();
         // A panic in the card's path must not strand the batch's requests
         // (they would never complete): they go to the CPU instead.
-        let records =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu_lanes(tables, &streams)))
-                .unwrap_or_else(|_| {
-                    tracing::warn!(
-                        requests = streams.len(),
-                        "dstorage: the GPU BCPack batch panicked; the CPU decodes it"
-                    );
-                    None
-                });
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu_decode(tables, &streams)
+        }))
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                requests = streams.len(),
+                "dstorage: the GPU BCPack batch panicked; the CPU decodes it"
+            );
+            None
+        });
         let bytes: u64 = batch
             .iter()
             .map(|d| u64::from(d.job.request.destination_size))
             .sum();
         prof::gpu_batch(batch.len(), bytes, sent.elapsed());
         drop(streams);
-        if let Some(records) = records {
-            for (d, r) in batch.iter_mut().zip(records) {
-                d.records = r;
+        if let Some(made) = made {
+            for (d, c) in batch.iter_mut().zip(made) {
+                d.card = c;
             }
         }
         // One worker a request, not all of them (a worker that finishes
@@ -977,34 +1013,53 @@ fn gpu_takes(request: &Request, tables: &'static Tables, bc: u8, src_len: usize)
 }
 
 /// Tests have no card: requests tagged [`tests::GPU_TAG`] go through the
-/// batcher, the lanes decoded on the CPU ([`gpu_lanes`]).
+/// batcher, the card's work done on the CPU ([`gpu_decode`]).
 #[cfg(test)]
 fn gpu_takes(request: &Request, _: &'static Tables, _: u8, _: usize) -> bool {
     request.tag == tests::GPU_TAG
 }
 
+/// A batch on the card: each stream's blocks ([`gpu_unpack`]) or records;
+/// `None`: the card is not available.
 #[cfg(not(test))]
-fn gpu_lanes(
-    tables: &'static Tables,
-    streams: &[victory_gpu::BcpackStream],
-) -> Option<Vec<Option<Vec<u8>>>> {
-    victory_gpu::bcpack_gpu_lanes(tables, streams)
+fn gpu_decode(tables: &'static Tables, streams: &[victory_gpu::BcpackStream]) -> Option<Vec<Card>> {
+    let blocks = gpu_unpack();
+    let made = victory_gpu::bcpack_gpu_lanes(tables, streams, blocks)?;
+    Some(
+        made.into_iter()
+            .map(|m| match m {
+                None => Card::Nothing,
+                Some(b) if blocks => Card::Blocks(b),
+                Some(r) => Card::Records(r),
+            })
+            .collect(),
+    )
 }
 
-/// The card's lane stage, on the CPU (a stream that fails: `None`, as the
-/// card reports a corrupt one).
+/// The card's work, on the CPU: even streams' blocks, odd streams' records
+/// (both paths of [`Deferred::into_destination`]; a stream that fails:
+/// [`Card::Nothing`], as the card reports a corrupt one).
 #[cfg(test)]
-fn gpu_lanes(
-    tables: &'static Tables,
-    streams: &[victory_gpu::BcpackStream],
-) -> Option<Vec<Option<Vec<u8>>>> {
-    let lanes = |s: &victory_gpu::BcpackStream| {
+fn gpu_decode(tables: &'static Tables, streams: &[victory_gpu::BcpackStream]) -> Option<Vec<Card>> {
+    let made = |(i, s): (usize, &victory_gpu::BcpackStream)| {
         let layout = Layout::of(s.bc)?;
-        let mut records = vec![0u8; s.blocks * layout.stride()];
-        bcpack::decode_lanes(&layout, s.src, s.blocks, &mut records, tables).ok()?;
-        Some(records)
+        if i % 2 == 0 {
+            let mut blocks = vec![0u8; s.blocks * layout.block];
+            bcpack::decode(s.bc, s.src, &mut blocks, tables).ok()?;
+            Some(Card::Blocks(blocks))
+        } else {
+            let mut records = vec![0u8; s.blocks * layout.stride()];
+            bcpack::decode_lanes(&layout, s.src, s.blocks, &mut records, tables).ok()?;
+            Some(Card::Records(records))
+        }
     };
-    Some(streams.iter().map(lanes).collect())
+    Some(
+        streams
+            .iter()
+            .enumerate()
+            .map(|x| made(x).unwrap_or(Card::Nothing))
+            .collect(),
+    )
 }
 
 thread_local! {
@@ -2526,8 +2581,8 @@ mod tests {
         assert_eq!(out, bc4_blocks());
     }
 
-    /// Requests with this tag go through the GPU batcher (lanes on the CPU
-    /// in tests, [`gpu_lanes`]).
+    /// Requests with this tag go through the GPU batcher (its work on the
+    /// CPU in tests, [`gpu_decode`]).
     pub(super) const GPU_TAG: u64 = 0x6770_7562_6370_6b21;
 
     /// Many BCPack requests (more than a batch) through the batcher, from

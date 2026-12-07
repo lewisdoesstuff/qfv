@@ -3820,14 +3820,13 @@ impl Textures {
         };
 
         // 2. Grow: the recorder's candidates, through the policy.
-        // Active-draw grow allowance (`VICTORY_VK_ACTIVE_GROW_PCT`, default 91%,
+        // Active-draw grow allowance (`VICTORY_VK_ACTIVE_GROW_PCT`, default 86%,
         // 0 disables): when `RES_LOW` is below the title's steady working set,
         // `room` is 0 for most of the run, starving foreground textures (e.g.
-        // player clothing, nearby trees) from ever promoting back to mip 0 even
-        // with 1-2 GB of real VRAM headroom below budget. Only textures actively
-        // bound in the last `GROW_WINDOW` frames use this allowance, while phase
-        // 3 continues evicting cold textures (>= EVICT_MIN_AGE) to stay safely
-        // under budget.
+        // player clothing, nearby trees) from ever promoting back to mip 0.
+        // Only textures actively bound in the last `GROW_WINDOW` frames use
+        // this allowance, capped to at most 2 MiB per step when above `RES_LOW`
+        // so it can never burst during world load and overshoot VRAM.
         let mut active_room = {
             static ACTIVE_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             let pct = *ACTIVE_PCT.get_or_init(|| {
@@ -3835,7 +3834,7 @@ impl Textures {
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map(|p| p.min(98))
-                    .unwrap_or(91)
+                    .unwrap_or(86)
             });
             if pct == 0 {
                 room
@@ -3845,7 +3844,8 @@ impl Textures {
                     room
                 } else {
                     let cap = (rd.budget.device_budget as f64 * (pct as f64 / 100.0)).round() as u64;
-                    room.max(cap.saturating_sub(rd.budget.device_usage))
+                    let extra = cap.saturating_sub(rd.budget.device_usage).min(2 << 20);
+                    room.max(extra)
                 }
             }
         };

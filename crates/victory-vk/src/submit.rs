@@ -450,6 +450,57 @@ pub(crate) fn add_present_wait_ns(ns: u64) {
 /// the present call.
 static PRESENT_WAIT_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 
+/// The card's clock (the stats overlay's `GPU % BUSY`, qtop's "GPU q"): ns
+/// the card had nothing of ours in flight, that is every queue's completed
+/// timeline value had reached the value handed to Vulkan. The watcher thread
+/// notes it each turn (it wakes on every submission and on every completion):
+/// `IDLE_SINCE_NS` is when the current idle stretch began (0: the card is
+/// busy), `IDLE_TOTAL_NS` the stretches that ended. Plain atomics.
+static IDLE_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static IDLE_SINCE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds since the first call, plus one (never 0).
+fn clock_ns() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+        + 1
+}
+
+/// The watcher's look: `handed` and `done` are per queue, as Vulkan was
+/// handed work and as it completed. Only the watcher thread writes.
+fn note_card_idle(handed: &[u64; 3], done: &[u64; 3]) {
+    let idle = (0..3).all(|i| handed[i] <= done[i]);
+    let since = IDLE_SINCE_NS.load(Ordering::Relaxed);
+    if idle && since == 0 {
+        IDLE_SINCE_NS.store(clock_ns(), Ordering::Release);
+    } else if !idle && since != 0 {
+        IDLE_TOTAL_NS.fetch_add(clock_ns().saturating_sub(since), Ordering::Relaxed);
+        IDLE_SINCE_NS.store(0, Ordering::Release);
+    }
+}
+
+/// Nanoseconds the card has had nothing of ours in flight since the start,
+/// the stretch in progress included (lock-free reads; a stretch that ends
+/// between them is read again).
+pub fn card_idle_ns() -> u64 {
+    loop {
+        let since = IDLE_SINCE_NS.load(Ordering::Acquire);
+        let total = IDLE_TOTAL_NS.load(Ordering::Relaxed);
+        if IDLE_SINCE_NS.load(Ordering::Acquire) != since {
+            continue;
+        }
+        return total
+            + if since != 0 {
+                clock_ns().saturating_sub(since)
+            } else {
+                0
+            };
+    }
+}
+
 /// [`PRESENT_WAIT_TOTAL_NS`], a plain atomic load.
 pub fn present_wait_total_ns() -> u64 {
     PRESENT_WAIT_TOTAL_NS.load(Ordering::Relaxed)
@@ -1424,6 +1475,7 @@ fn watch(sh: Arc<Shared>) {
             (busy, st.core.handed(), st.core.blocked_heads(), flips)
         };
         let _ = sh.flip_presents(flips);
+        note_card_idle(&handed, &done.0);
         // Wave 18B: proactive streaming readback of hot card-owned pages whose
         // GPU epoch has already completed (`VICTORY_VK_PREFETCH_HOT`, default on;
         // =0 off). Runs off `sh.st` in one batched Transfer DMA so title threads

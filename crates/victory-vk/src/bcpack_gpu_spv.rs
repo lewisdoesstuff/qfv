@@ -10,7 +10,6 @@
 //! (dxc 1.8.2403 from RGA 2.9.1: the Windows SDK's dxc 1.9.2602 is built
 //! without SPIR-V code generation), then the words little-endian into
 //! [`SPIRV`] and [`HLSL_HASH`] (FNV-1a 64 of the HLSL without CRs).
-//! Capabilities: Shader, Int64, PhysicalStorageBufferAddresses.
 
 /// FNV-1a 64 of `bcpack_gpu.hlsl` (CRs dropped) this SPIR-V was made from.
 pub const HLSL_HASH: u64 = 0x26674c1817f650dd;

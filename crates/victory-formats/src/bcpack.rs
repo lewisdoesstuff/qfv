@@ -346,12 +346,24 @@ pub fn decode_lanes(
         return Err(Error("records do not match the block count"));
     }
     let mut next = src.iter().copied();
-    lanes(tables, layout.widths, layout.per, blocks, |_| next.next(), records)
+    lanes(
+        tables,
+        layout.widths,
+        layout.per,
+        blocks,
+        |_| next.next(),
+        records,
+    )
 }
 
 /// The rest of [`decode`]: records ([`decode_lanes`]) into blocks of BC
 /// number `bc`, as many as `dst` holds.
-pub fn unpack_records(bc: u8, records: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+pub fn unpack_records(
+    bc: u8,
+    records: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
     let layout = Layout::of(bc).ok_or(Error("unsupported BC format"))?;
     let blocks = layout.blocks(dst.len())?;
     let stride = layout.stride();
@@ -1298,6 +1310,73 @@ fn bc6<'a>(
     Ok(())
 }
 
+/// What a GPU unpacker ([`unpack_records`] on the card, `victory-vk`'s
+/// `bcpack_gpu`) reads of the tables and the format's constants: views,
+/// not copies, so the card cannot drift from this file.
+#[doc(hidden)]
+pub mod gpu {
+    use super::*;
+
+    pub const ANCHOR2: [u8; 64] = super::ANCHOR2;
+    pub const ANCHOR3A: [u8; 64] = super::ANCHOR3A;
+    pub const ANCHOR3B: [u8; 64] = super::ANCHOR3B;
+    pub const BC7_BITS: [[u8; 4]; 8] = super::BC7_BITS;
+    pub const BC7_INDEX: [[u8; 2]; 8] = super::BC7_INDEX;
+    pub const BC6_BITS: [[u8; 4]; 15] = super::BC6_BITS;
+    pub const BC6_CODE: [(u64, u32); 15] = super::BC6_CODE;
+    pub const BC1_CODE: [u32; 4] = super::BC1_CODE;
+    pub const BC4_CODE: [u64; 8] = super::BC4_CODE;
+    /// Blocks of history a reference reaches; dictionary entries.
+    pub const HISTORY: usize = super::HISTORY;
+    pub const DICTIONARY: usize = super::DICTIONARY;
+
+    /// BC6H mode `mode`'s header runs after the mode bits: (channel, 3 for
+    /// the partition; endpoint; first bit; length).
+    pub fn bc6_layout(mode: usize) -> impl Iterator<Item = (u8, u8, u8, u8)> {
+        BC6_LAYOUT[mode]
+            .iter()
+            .map(|r| (r.ch, r.ep, r.first, r.len))
+    }
+
+    /// Whether rotated BC7 blocks keep their p-bit (`VICTORY_BC7_PBIT`).
+    pub fn bc7_pbit_fix() -> bool {
+        pbit_fix()
+    }
+
+    /// BC1, BC3-alpha, BC3-colour, BC4 and BC5 index ranks.
+    pub fn ranks(t: &Tables) -> [&[u8]; 5] {
+        [&t.rank1, &t.rank3a, &t.rank3c, &t.rank4, &t.rank5]
+    }
+
+    pub fn ctrl7(t: &Tables) -> &[u16; 512] {
+        &t.ctrl7
+    }
+
+    /// BC1, BC3, BC4 or BC5's dictionary: endpoints and indices per entry.
+    pub fn plain_dictionary(t: &Tables, bc: u8) -> impl Iterator<Item = ([u8; 8], [u8; 32])> + '_ {
+        let d: &[Plain] = match bc {
+            1 => &t.bc1,
+            3 => &t.bc3,
+            4 => &t.bc4,
+            _ => &t.bc5,
+        };
+        d.iter().map(|p| (p.ep, p.ix))
+    }
+
+    /// BC6H's dictionary: endpoints, index mode, indices per entry.
+    pub fn bc6_dictionary(t: &Tables) -> impl Iterator<Item = ([[u16; 3]; 4], u8, [i16; 16])> + '_ {
+        t.bc6.iter().map(|(e, i)| (e.e, i.mode, i.ix))
+    }
+
+    /// BC7's dictionary: control word, endpoint rows, index bits, indices.
+    #[allow(clippy::type_complexity)]
+    pub fn bc7_dictionary(
+        t: &Tables,
+    ) -> impl Iterator<Item = (u16, [[u16; 8]; 3], [u8; 2], [[i16; 16]; 2])> + '_ {
+        t.bc7.iter().map(|(e, i)| (e.ctrl, e.rows, i.bits, i.ix))
+    }
+}
+
 /// Synthetic streams for tests here and in other crates (the GPU decoder's
 /// byte-for-byte checks): tables with uniform models, and an encoder for
 /// them. No game data.
@@ -1750,8 +1829,14 @@ mod tests {
             let mut records = vec![0u8; blocks * layout.stride()];
             let started = std::time::Instant::now();
             for _ in 0..runs {
-                decode_lanes(&layout, std::hint::black_box(&src), blocks, &mut records, &t)
-                    .unwrap();
+                decode_lanes(
+                    &layout,
+                    std::hint::black_box(&src),
+                    blocks,
+                    &mut records,
+                    &t,
+                )
+                .unwrap();
             }
             let lane_secs = started.elapsed().as_secs_f64() / f64::from(runs);
             println!(

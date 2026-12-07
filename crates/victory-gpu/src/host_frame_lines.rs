@@ -131,6 +131,8 @@ impl Meter {
         crate::memory_second::line();
         #[cfg(feature = "diagnostics")]
         crate::card_time::line(frames);
+        #[cfg(feature = "vk")]
+        vk_card_idle_sync();
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::plaincopy::line(frames);

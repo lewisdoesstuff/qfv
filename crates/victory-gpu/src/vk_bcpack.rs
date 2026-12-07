@@ -1,8 +1,9 @@
-//! DirectStorage's BCPack entropy stage on the card (B2 Phase 2a): the
-//! bridge from victory-hle's dstorage to victory-vk's
-//! `bcpack_gpu::BcpackGpu` on the vk backend's device. The card makes a
-//! batch of streams' lane records (`bcpack::decode_lanes`); dstorage turns
-//! them into BC blocks (`bcpack::unpack_records`) on its workers.
+//! DirectStorage's BCPack decode on the card (B2 Phase 2a/2b): the bridge
+//! from victory-hle's dstorage to victory-vk's `bcpack_gpu::BcpackGpu` on
+//! the vk backend's device. The card makes a batch of streams' lane records
+//! (`bcpack::decode_lanes`), and either hands them back for dstorage to turn
+//! into BC blocks on its workers (`bcpack::unpack_records`, Phase 2a), or
+//! unpacks them itself and hands back the BC blocks (Phase 2b Stage 1).
 //!
 //! The decoder is made on first use once the vk backend exists (never
 //! making the backend), for the one table set dstorage parses. A batch runs
@@ -41,21 +42,25 @@ pub fn bcpack_gpu_takes(tables: &'static Tables, bc: u8, src_len: usize, dest_le
     }
 }
 
-/// The lane records of `streams` (`blocks * Layout::stride()` bytes each),
-/// made on the card in as few dispatches as fit; `None` for a stream the
-/// card found corrupt or could not take (decode it on the CPU), and `None`
-/// for the whole batch if the card is not available. Blocks until done.
+/// `streams` decoded on the card in as few batches as fit: with `blocks`,
+/// each stream's BC blocks (`blocks * Layout::block` bytes, the destination
+/// whole: both stages); without, its lane records (`blocks *
+/// Layout::stride()` bytes, for `bcpack::unpack_records`). `None` for a
+/// stream the card found corrupt or could not take (decode it on the CPU),
+/// and `None` for the whole batch if the card is not available. Blocks
+/// until done.
 pub fn bcpack_gpu_lanes(
     tables: &'static Tables,
     streams: &[BcpackStream],
+    blocks: bool,
 ) -> Option<Vec<Option<Vec<u8>>>> {
     #[cfg(all(windows, feature = "vk"))]
     {
-        imp::lanes(tables, streams)
+        imp::lanes(tables, streams, blocks)
     }
     #[cfg(not(all(windows, feature = "vk")))]
     {
-        let _ = (tables, streams);
+        let _ = (tables, streams, blocks);
         None
     }
 }
@@ -66,11 +71,13 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
 
     use victory_formats::bcpack::{Layout, Tables};
-    use victory_vk::bcpack_gpu::{BcpackGpu, Stream, fits_alone};
+    use victory_vk::bcpack_gpu::{BcpackGpu, Stream, Want, fits_alone};
 
     use super::BcpackStream;
 
-    /// Stream bytes (input) and records (output) one batch holds at most.
+    /// Stream bytes (input) and records (output) one batch holds at most
+    /// (device-local: the input, the records and the blocks, each this big;
+    /// host: the input and the output).
     const INPUT_BYTES: u64 = 32 << 20;
     const OUTPUT_BYTES: u64 = 64 << 20;
     /// A batch the card has not finished in this long is given up, and the
@@ -99,7 +106,7 @@ mod imp {
                         tracing::info!(
                             input_mb = INPUT_BYTES >> 20,
                             output_mb = OUTPUT_BYTES >> 20,
-                            "dstorage: BCPack's lane stage runs on the card (VICTORY_VK_GPU_BCPACK)"
+                            "dstorage: BCPack runs on the card (VICTORY_VK_GPU_BCPACK)"
                         );
                         Some(Mutex::new(Decoder {
                             gpu,
@@ -132,7 +139,9 @@ mod imp {
     pub(super) fn lanes(
         tables: &'static Tables,
         streams: &[BcpackStream],
+        blocks: bool,
     ) -> Option<Vec<Option<Vec<u8>>>> {
+        let want = if blocks { Want::Blocks } else { Want::Records };
         let b = crate::backend::vk_if_made()?;
         let mut d = decoder(tables)?.lock().unwrap_or_else(|e| e.into_inner());
         if d.tables != std::ptr::from_ref(tables) as usize {
@@ -143,6 +152,7 @@ mod imp {
             .iter()
             .map(|s| {
                 Layout::of(s.bc).map(|layout| Stream {
+                    bc: s.bc,
                     layout,
                     src: s.src,
                     blocks: s.blocks,
@@ -163,7 +173,7 @@ mod imp {
                 continue;
             }
             let run: Vec<Stream> = mine[at..].iter().map_while(|s| *s).collect();
-            let staged = d.gpu.stage(&run);
+            let staged = d.gpu.stage(&run, want);
             // On the device's background queue: never in a title queue's
             // order, never under the submitter's lock (run 1603).
             let done = d.gpu.run(&b.dev, &staged, TIMEOUT_NS);
@@ -180,7 +190,13 @@ mod imp {
                 out.resize(streams.len(), None);
                 return Some(out);
             }
-            out.extend((0..staged.streams).map(|i| gpu.records(&staged, i).map(<[u8]>::to_vec)));
+            out.extend((0..staged.streams).map(|i| {
+                match want {
+                    Want::Blocks => gpu.blocks(&staged, i),
+                    Want::Records => gpu.records(&staged, i),
+                }
+                .map(<[u8]>::to_vec)
+            }));
             at += staged.streams;
         }
         Some(out)

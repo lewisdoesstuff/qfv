@@ -1,14 +1,15 @@
-//! BCPack's entropy stage on the card (B2 Phase 2a): many DirectStorage
-//! streams decoded in one compute dispatch, byte for byte what
-//! `victory_formats::bcpack::decode_lanes` makes on the CPU. The rest of a
-//! decode (records into BC blocks, `bcpack::unpack_records`) stays on the
-//! CPU: it is per format, short, and 20-30% of the CPU decode's time; the
-//! lane stage is 70-80% of it (`bcpack_throughput`: BC1/BC4 81%, BC7 68%).
-//! The lane stage is format-blind (each format is a lane layout: widths and
-//! symbols per block), so one program serves BC1, BC3, BC4, BC5, BC6H and
-//! BC7.
+//! BCPack on the card: many DirectStorage streams decoded into BC blocks in
+//! two compute dispatches, byte for byte what
+//! `victory_formats::bcpack::decode` makes on the CPU.
 //!
-//! # The program
+//! - **The lane stage** (B2 Phase 2a, `bcpack_gpu.hlsl`): the rANS lanes
+//!   into records, `bcpack::decode_lanes`. Format-blind (each format is a
+//!   lane layout: widths and symbols per block).
+//! - **The unpack stage** (B2 Phase 2b stage 1, `bcpack_gpu_unpack.hlsl`):
+//!   records into BC1, BC3, BC4, BC5, BC6H or BC7 blocks,
+//!   `bcpack::unpack_records`, from a 256-block history in shared memory.
+//!
+//! # The lane stage
 //!
 //! One workgroup of 16 invocations per stream, invocation `j` the stream's
 //! rANS lane `j` (lanes past the layout's 12 or 16 idle), all 16 in one
@@ -48,20 +49,47 @@
 //! CPU's "ends early or is corrupt") stops and reports failure; its request
 //! is decoded on the CPU, which reports the error as before.
 //!
+//! # The unpack stage
+//!
+//! A block's endpoints and indices are its residuals plus those of two
+//! earlier blocks (up to 255 back) or dictionary entries, at any depth, and
+//! BC6H and BC7 cut each sum to the block's own precision (no shortcut
+//! through the chain): blocks go one after another, a block's elements side
+//! by side. One workgroup of [`UNPACK_LANES`] invocations per stream;
+//! invocation `w` makes word `w` of the block's state (its endpoints and
+//! indices packed, [`PLAIN_STATE`], [`BC6_STATE`] or [`BC7_STATE`] words; a
+//! dictionary entry is the same words, [`pack_unpack_tables`]), and the
+//! invocations then pack the block between them (BC6H and BC7: each field
+//! at its bit position, ORed into shared words). Two barriers a block. A
+//! stream the lanes failed, or with BC7's unused control code or a BC6H mode
+//! out of range (the CPU's errors), reports failure: the CPU decodes it.
+//!
 //! # Buffers (device addresses in the push block, no descriptors)
 //!
-//! - tables: [`MODEL_WORDS`] words per model ([`pack_tables`]);
-//! - input: [`HEADER_WORDS`] words per stream, then the streams' bytes;
-//! - output: one result word per stream (0 ok, 1 failed), then the records.
+//! - tables: [`MODEL_WORDS`] words per model ([`pack_tables`]); unpack
+//!   tables ([`pack_unpack_tables`]);
+//! - input (host, copied to the card's memory first): [`HEADER_WORDS`]
+//!   lane-stage words per stream, then [`U_HEADER_WORDS`] unpack words per
+//!   stream, then the streams' bytes;
+//! - work (the card's memory): one lane-stage result word per stream (0 ok,
+//!   1 failed), then the records;
+//! - slab (the card's memory; shared by the device's queue family and the
+//!   background queue's, for the texture path to read): one result word per
+//!   stream, then the blocks;
+//! - output (host, cached): the slab copied back (or, for the lane stage's
+//!   tests, the work).
 //!
-//! The program is `bcpack_gpu.hlsl`, compiled by dxc into [`spv::SPIRV`].
-//! Capabilities: `Shader`, `Int64` (device addresses),
-//! `PhysicalStorageBufferAddresses`, `GroupNonUniform` with `Vote` and
-//! `Ballot` ([`BcpackGpu::new`] checks the card offers them in compute, on
-//! subgroups of at least 16; no 8-bit storage).
+//! The programs are compiled by dxc into [`spv::SPIRV`] and
+//! [`unpack_spv::SPIRV`]. Capabilities: `Shader`, `Int64` (device
+//! addresses), `PhysicalStorageBufferAddresses`, and for the lane stage
+//! `GroupNonUniform` with `Vote` and `Ballot` ([`BcpackGpu::new`] checks the
+//! card offers them in compute, on subgroups of at least 16, and the shared
+//! memory both need; no 8-bit storage).
 
 use ash::vk;
-use victory_formats::bcpack::{Layout, RANS_BUCKETS, RANS_MODELS, RANS_ROUND_BYTES, Tables};
+use victory_formats::bcpack::{
+    Layout, RANS_BUCKETS, RANS_MODELS, RANS_ROUND_BYTES, Tables, gpu as spec,
+};
 
 use crate::device::{Buf, Device};
 
@@ -79,18 +107,53 @@ const _: () = assert!((RANS_MODELS * MODEL_WORDS).is_multiple_of(4));
 pub const AT_START: u32 = RANS_BUCKETS as u32;
 pub const AT_RECIP_LO: u32 = AT_START + RANS_BUCKETS as u32 + 1;
 pub const AT_RECIP_HI: u32 = AT_RECIP_LO + RANS_BUCKETS as u32;
-/// Stream bytes the program's window holds.
+/// Bytes of the stream window in shared memory.
 pub const WINDOW_BYTES: u32 = 256;
-/// Push block: three 64-bit addresses (tables, input, output), low word
-/// first, and two spare words.
+/// The push block: tables, input, output addresses, and a spare.
 pub const PUSH_BYTES: u32 = 32;
-/// Stream bytes all lanes take in one round at most.
+/// Input bytes the lanes take per round.
 pub const ROUND_BYTES: u32 = RANS_ROUND_BYTES as u32;
 
 /// Streams one dispatch takes at most (its workgroup count).
 pub const MAX_STREAMS: usize = 4096;
 
-/// The tables as the program reads them.
+/// The unpack stage's invocations per workgroup.
+pub const UNPACK_LANES: u32 = 32;
+/// Unpack header words per stream in the input buffer: records at (bytes,
+/// in the work), blocks, BC number, blocks at (bytes, in the slab),
+/// dictionary at (words, in the unpack tables), state words, result index.
+pub const U_HEADER_WORDS: usize = 8;
+/// Words of a block's decoded state, and of a dictionary entry.
+pub const PLAIN_STATE: usize = 10;
+pub const BC6_STATE: usize = 15;
+pub const BC7_STATE: usize = 29;
+/// Where the unpack tables keep each part (words; the HLSL's `U_*`).
+pub const U_RANK1: usize = 0;
+pub const U_RANK3A: usize = 256;
+pub const U_RANK3C: usize = 320;
+pub const U_RANK4: usize = 576;
+pub const U_RANK5: usize = 640;
+pub const U_CTRL7: usize = 704;
+pub const U_ANCHOR2: usize = 1216;
+pub const U_ANCHOR3A: usize = 1280;
+pub const U_ANCHOR3B: usize = 1344;
+pub const U_BC7_BITS: usize = 1408;
+pub const U_BC7_INDEX: usize = 1416;
+pub const U_BC6_BITS: usize = 1424;
+pub const U_BC6_CODE: usize = 1440;
+pub const U_BC6_RUNS: usize = 1456;
+pub const U_BC6_RUN_WORDS: usize = 32;
+pub const U_FLAGS: usize = 1936;
+pub const U_BC1_CODE: usize = 1937;
+pub const U_BC4_CODE: usize = 1941;
+/// The dictionaries, BC1, BC3, BC4, BC5, BC6H, BC7, each 255 entries.
+pub const U_DICT: usize = 1952;
+/// Shared memory the programs need (bytes): models and window; history,
+/// two records, two blocks, the tables before the dictionaries.
+const LANE_SHARED: u32 = (RANS_MODELS * MODEL_WORDS * 4) as u32 + WINDOW_BYTES + 64;
+const UNPACK_SHARED: u32 = (spec::HISTORY * BC7_STATE * 4 + 64 + 32 + U_DICT * 4) as u32;
+
+/// The tables as the lane stage reads them.
 pub fn pack_tables(t: &Tables) -> Vec<u32> {
     let r = t.rans();
     let mut out = Vec::with_capacity(RANS_MODELS * MODEL_WORDS);
@@ -104,10 +167,128 @@ pub fn pack_tables(t: &Tables) -> Vec<u32> {
     out
 }
 
-/// One stream to decode: its lane layout, its bytes (after zlib, if any),
-/// and the blocks its destination holds.
+/// State words of BC number `bc`'s blocks.
+pub fn state_words(bc: u8) -> usize {
+    match bc {
+        6 => BC6_STATE,
+        7 => BC7_STATE,
+        _ => PLAIN_STATE,
+    }
+}
+
+/// Where BC number `bc`'s dictionary is in the unpack tables (words).
+pub fn dictionary_at(bc: u8) -> usize {
+    let plain = spec::DICTIONARY * PLAIN_STATE;
+    U_DICT
+        + match bc {
+            1 => 0,
+            3 => plain,
+            4 => 2 * plain,
+            5 => 3 * plain,
+            6 => 4 * plain,
+            _ => 4 * plain + spec::DICTIONARY * BC6_STATE,
+        }
+}
+
+fn pairs16(v: impl IntoIterator<Item = u16>) -> impl Iterator<Item = u32> {
+    let v: Vec<u16> = v.into_iter().collect();
+    (0..v.len().div_ceil(2))
+        .map(move |k| u32::from(v[2 * k]) | u32::from(v.get(2 * k + 1).copied().unwrap_or(0)) << 16)
+}
+
+fn bytes4(v: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    v.chunks(4).map(|c| {
+        c.iter()
+            .enumerate()
+            .fold(0u32, |acc, (k, &b)| acc | u32::from(b) << (8 * k))
+    })
+}
+
+/// The tables as the unpack stage reads them (the `U_*` layout; the
+/// dictionary entries in their state words). `VICTORY_BC7_PBIT` is read
+/// here, as the CPU reads it.
+pub fn pack_unpack_tables(t: &Tables) -> Vec<u32> {
+    let mut out = Vec::new();
+    for r in spec::ranks(t) {
+        out.extend(r.iter().map(|&b| u32::from(b)));
+    }
+    debug_assert_eq!(out.len(), U_CTRL7);
+    out.extend(spec::ctrl7(t).iter().map(|&c| u32::from(c)));
+    for a in [spec::ANCHOR2, spec::ANCHOR3A, spec::ANCHOR3B] {
+        out.extend(a.iter().map(|&b| u32::from(b)));
+    }
+    debug_assert_eq!(out.len(), U_BC7_BITS);
+    out.extend(
+        spec::BC7_BITS
+            .iter()
+            .flat_map(|b| bytes4(b).collect::<Vec<_>>()),
+    );
+    out.extend(
+        spec::BC7_INDEX
+            .iter()
+            .map(|b| u32::from(b[0]) | u32::from(b[1]) << 8),
+    );
+    out.extend(
+        spec::BC6_BITS
+            .iter()
+            .flat_map(|b| bytes4(b).collect::<Vec<_>>()),
+    );
+    out.push(0);
+    debug_assert_eq!(out.len(), U_BC6_CODE);
+    out.extend(spec::BC6_CODE.iter().map(|&(c, n)| c as u32 | n << 8));
+    out.push(0);
+    for mode in 0..15 {
+        let (_, n) = spec::BC6_CODE[mode];
+        let mut pos = n;
+        let mut runs = Vec::new();
+        for (ch, ep, first, len) in spec::bc6_layout(mode) {
+            runs.push(
+                u32::from(ch)
+                    | u32::from(ep) << 4
+                    | u32::from(first) << 8
+                    | u32::from(len) << 16
+                    | pos << 24,
+            );
+            pos += u32::from(len);
+        }
+        assert!(runs.len() < U_BC6_RUN_WORDS && pos < 128);
+        out.push(runs.len() as u32 | pos << 8);
+        out.extend(&runs);
+        out.resize(U_BC6_RUNS + (mode + 1) * U_BC6_RUN_WORDS, 0);
+    }
+    debug_assert_eq!(out.len(), U_FLAGS);
+    out.push(u32::from(spec::bc7_pbit_fix()));
+    out.extend(spec::BC1_CODE);
+    out.extend(spec::BC4_CODE.iter().map(|&c| c as u32));
+    out.resize(U_DICT, 0);
+    for bc in [1, 3, 4, 5] {
+        debug_assert_eq!(out.len(), dictionary_at(bc));
+        for (ep, ix) in spec::plain_dictionary(t, bc) {
+            out.extend(bytes4(&ep));
+            out.extend(bytes4(&ix));
+        }
+    }
+    debug_assert_eq!(out.len(), dictionary_at(6));
+    for (e, mode, ix) in spec::bc6_dictionary(t) {
+        out.extend(pairs16(e.into_iter().flatten()));
+        out.push(u32::from(mode));
+        out.extend(pairs16(ix.map(|v| v as u16)));
+    }
+    debug_assert_eq!(out.len(), dictionary_at(7));
+    for (ctrl, rows, bits, ix) in spec::bc7_dictionary(t) {
+        out.push(u32::from(ctrl) | u32::from(bits[0]) << 16 | u32::from(bits[1]) << 24);
+        out.extend(pairs16(rows.into_iter().flatten()));
+        out.extend(pairs16(ix.into_iter().flatten().map(|v| v as u16)));
+    }
+    debug_assert_eq!(out.len(), dictionary_at(7) + spec::DICTIONARY * BC7_STATE);
+    out
+}
+
+/// One stream to decode: its BC number and lane layout, its bytes (after
+/// zlib, if any), and the blocks its destination holds.
 #[derive(Clone, Copy)]
 pub struct Stream<'a> {
+    pub bc: u8,
     pub layout: Layout,
     pub src: &'a [u8],
     pub blocks: usize,
@@ -118,19 +299,25 @@ impl Stream<'_> {
     pub fn records(&self) -> usize {
         self.blocks * self.layout.stride()
     }
+
+    /// Bytes of blocks it makes.
+    pub fn block_bytes(&self) -> usize {
+        self.blocks * self.layout.block
+    }
 }
 
 /// Whether a stream of `src_len` bytes making `records` bytes of records
 /// fits a batch alone, in a decoder made with `input_bytes` and
 /// `output_bytes` of buffers ([`BcpackGpu::new`]); callers check before
-/// they hand a stream over, without the decoder's lock.
+/// they hand a stream over, without the decoder's lock. (Its blocks are
+/// fewer bytes than its records.)
 pub fn fits_alone(src_len: usize, records: usize, input_bytes: u64, output_bytes: u64) -> bool {
-    let input = (HEADER_WORDS * 4 + src_len.next_multiple_of(4)) as u64;
+    let input = ((HEADER_WORDS + U_HEADER_WORDS) * 4 + src_len.next_multiple_of(4)) as u64;
     let output = (4 + records.next_multiple_of(4)) as u64;
     input <= input_bytes && output <= output_bytes && src_len < u32::MAX as usize
 }
 
-/// The header words of a stream (see the module doc).
+/// The lane-stage header words of a stream (see the module doc).
 fn header(s: &Stream, src_at: u32, rec_at: u32, result: u32) -> [u32; HEADER_WORDS] {
     let (mut lo, mut hi) = (0u32, 0u32);
     for (j, &w) in s.layout.widths.iter().enumerate() {
@@ -152,29 +339,47 @@ fn header(s: &Stream, src_at: u32, rec_at: u32, result: u32) -> [u32; HEADER_WOR
     ]
 }
 
-/// The compiled program (`bcpack_gpu.hlsl`; the header has the dxc command).
+/// The compiled lane stage (`bcpack_gpu.hlsl`; the header has the dxc
+/// command).
 #[path = "bcpack_gpu_spv.rs"]
 pub mod spv;
+
+/// The compiled unpack stage (`bcpack_gpu_unpack.hlsl`).
+#[path = "bcpack_gpu_unpack_spv.rs"]
+pub mod unpack_spv;
 
 // ---------------------------------------------------------------------------
 // The runner.
 // ---------------------------------------------------------------------------
 
-/// The decoder: its pipeline, its buffers (tables; input written by the
-/// host and its copy in the card's memory; output), and its own command
-/// buffer and fence on the device's background queue
+/// What a batch hands back to the host.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// The BC blocks ([`BcpackGpu::blocks`]): both stages.
+    Blocks,
+    /// The lane stage's records only ([`BcpackGpu::records`]; its tests).
+    Records,
+}
+
+/// The decoder: its pipelines, its buffers (see the module doc), and its
+/// own command buffer and fence on the device's background queue
 /// ([`crate::device::queues::Queues::background`]): no title queue, no
 /// submitter lock, no title timeline. Used by one thread at a time (the
 /// caller's lock), one batch at a time; nothing else submits on that queue.
 pub struct BcpackGpu {
     pipeline: vk::Pipeline,
+    /// The unpack stage, a pipeline for each of [`UNPACK_FORMATS`].
+    unpack: [vk::Pipeline; 6],
     layout: vk::PipelineLayout,
     tables: Buf,
+    unpack_tables: Buf,
     input: Buf,
-    /// The input in the card's memory (the program's reads of the stream
-    /// bytes are latency-bound: host memory across the bus costs each
-    /// round); `None` if none could be had (read in place).
+    /// The input in the card's memory (the programs' reads are
+    /// latency-bound: host memory across the bus costs each round);
+    /// `None` if none could be had (read in place).
     input_dev: Option<Buf>,
+    work: Buf,
+    slab: Buf,
     output: Buf,
     queue: vk::Queue,
     pool: vk::CommandPool,
@@ -187,18 +392,145 @@ pub struct BcpackGpu {
 unsafe impl Send for BcpackGpu {}
 
 /// A batch staged in the input buffer: how many streams, the input bytes
-/// used, and each stream's records (offset in the output, bytes).
+/// used, each stream's records and blocks (offset, bytes; in the work and
+/// the slab), and the bytes of records and blocks with their result words.
 pub struct Staged {
     pub streams: usize,
     in_bytes: u64,
     records: Vec<(usize, usize)>,
+    blocks: Vec<(usize, usize)>,
+    rec_end: u64,
+    block_end: u64,
+    want: Want,
+    /// The unpack headers, grouped by format: (format index, first, count).
+    groups: Vec<(usize, u32, u32)>,
+}
+
+/// A device-local buffer the device's queue family and the background
+/// queue's both use (concurrent sharing when they differ).
+fn shared_buffer(dev: &Device, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
+    let families = [dev.family, dev.queues.background_family];
+    if families[0] == families[1] {
+        return dev.buffer(size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+    }
+    let d = &dev.device;
+    let bci = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        .sharing_mode(vk::SharingMode::CONCURRENT)
+        .queue_family_indices(&families);
+    // SAFETY: valid create info.
+    let buffer = unsafe { d.create_buffer(&bci, None) }.map_err(|e| e.to_string())?;
+    let fail = |e: String| {
+        // SAFETY: ours, unused.
+        unsafe { d.destroy_buffer(buffer, None) };
+        e
+    };
+    // SAFETY: our buffer.
+    let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+    let ty = dev
+        .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        .ok_or_else(|| fail("no device-local memory type".into()))?;
+    let mut flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let ai = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(ty)
+        .push_next(&mut flags);
+    // SAFETY: valid allocate info.
+    let memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| fail(e.to_string()))?;
+    // SAFETY: fresh buffer and memory.
+    if let Err(e) = unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+        // SAFETY: ours, unused.
+        unsafe { d.free_memory(memory, None) };
+        return Err(fail(e.to_string()));
+    }
+    crate::vram::made(crate::vram::Site::Buffer, req.size);
+    // SAFETY: a buffer with device-address usage.
+    let address = unsafe {
+        d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+    };
+    Ok(Buf {
+        buffer,
+        memory,
+        mapped: std::ptr::null_mut(),
+        address,
+        size,
+    })
+}
+
+/// Compute pipelines of `code` on `layout`, one per value of its
+/// specialization constant 0 in `specs` (none: one, unspecialized).
+fn compute_pipelines(
+    d: &ash::Device,
+    layout: vk::PipelineLayout,
+    code: &[u32],
+    specs: &[u32],
+) -> Result<Vec<vk::Pipeline>, String> {
+    // SAFETY: a complete SPIR-V module.
+    let module =
+        unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) }
+            .map_err(|r| format!("vkCreateShaderModule: {r}"))?;
+    let entry = [vk::SpecializationMapEntry::default()
+        .constant_id(0)
+        .offset(0)
+        .size(4)];
+    let data: Vec<[u8; 4]> = specs.iter().map(|v| v.to_le_bytes()).collect();
+    let infos: Vec<vk::SpecializationInfo> = data
+        .iter()
+        .map(|v| {
+            vk::SpecializationInfo::default()
+                .map_entries(&entry)
+                .data(v)
+        })
+        .collect();
+    let mut robs: Vec<_> = (0..specs.len().max(1))
+        .map(|_| crate::shader::pipeline::robustness(false))
+        .collect();
+    let mut ci: Vec<vk::ComputePipelineCreateInfo> = (0..specs.len().max(1))
+        .map(|k| {
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            if let Some(info) = infos.get(k) {
+                stage = stage.specialization_info(info);
+            }
+            vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)
+        })
+        .collect();
+    for (c, rob) in ci.iter_mut().zip(&mut robs) {
+        c.stage.p_next = std::ptr::from_mut(rob).cast::<std::ffi::c_void>();
+    }
+    // SAFETY: valid create infos; `infos`, `robs` outlive the call.
+    let pipelines = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+    // SAFETY: made above; creation is done with it.
+    unsafe { d.destroy_shader_module(module, None) };
+    pipelines.map_err(|(made, r)| {
+        for p in made.into_iter().filter(|p| *p != vk::Pipeline::null()) {
+            // SAFETY: made above, unused.
+            unsafe { d.destroy_pipeline(p, None) };
+        }
+        format!("vkCreateComputePipelines: {r}")
+    })
+}
+
+/// The BC numbers the unpack stage has a pipeline for, in order.
+pub const UNPACK_FORMATS: [u8; 6] = [1, 3, 4, 5, 6, 7];
+
+fn format_index(bc: u8) -> usize {
+    UNPACK_FORMATS.iter().position(|&f| f == bc).unwrap_or(0)
 }
 
 impl BcpackGpu {
-    /// The pipeline, the tables uploaded, `input_bytes` / `output_bytes` of
-    /// host-visible buffers (the output cached where the card offers it:
-    /// the host reads the records), and the background queue's command
-    /// buffer. `Err` if the device has no background queue.
+    /// The pipelines, the tables uploaded, `input_bytes` of input (host,
+    /// and its copy on the card), `output_bytes` each of work and slab (the
+    /// card's memory) and of output (host-visible, cached where the card
+    /// offers it: the host reads it), and the background queue's command
+    /// buffer. `Err` if the device has no background queue, or subgroups or
+    /// shared memory the programs need.
     pub fn new(
         dev: &Device,
         tables: &Tables,
@@ -211,8 +543,8 @@ impl BcpackGpu {
             .queues
             .background
             .ok_or("the device has no background queue (fewer than 4 in the family)")?;
-        // The program's subgroup operations, in compute, on subgroups of at
-        // least 16 (its own check at run time covers the rest).
+        // The lane stage's subgroup operations, in compute, on subgroups of
+        // at least 16 (its own check at run time covers the rest).
         let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
         // SAFETY: `pdev` is the device's physical device; `sub` is chained
         // for the call only.
@@ -222,67 +554,79 @@ impl BcpackGpu {
                 &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sub),
             )
         };
+        // The unpack stage's OR across its 32 invocations: subgroups of at
+        // least 32, with arithmetic.
         let ops = vk::SubgroupFeatureFlags::BASIC
             | vk::SubgroupFeatureFlags::VOTE
-            | vk::SubgroupFeatureFlags::BALLOT;
+            | vk::SubgroupFeatureFlags::BALLOT
+            | vk::SubgroupFeatureFlags::ARITHMETIC;
         if !sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
             || !sub.supported_operations.contains(ops)
-            || sub.subgroup_size < LANES
+            || sub.subgroup_size < LANES.max(UNPACK_LANES)
         {
             return Err(format!(
                 "subgroups unfit: size {}, stages {:?}, operations {:?}",
                 sub.subgroup_size, sub.supported_stages, sub.supported_operations
             ));
         }
+        let shared = dev.props.limits.max_compute_shared_memory_size;
+        if shared < LANE_SHARED.max(UNPACK_SHARED) {
+            return Err(format!(
+                "{shared} bytes of shared memory a workgroup is too few"
+            ));
+        }
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_DST
             | vk::BufferUsageFlags::TRANSFER_SRC;
-        let words = pack_tables(tables);
-        let table_bytes = (words.len() * 4) as u64;
-        // Device-local and host-visible (resizable BAR) if there is such
-        // memory, else host memory.
-        let t = dev
-            .buffer(
-                table_bytes,
-                usage,
-                M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
-            )
-            .or_else(|_| dev.buffer(table_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT))?;
-        // SAFETY: a host-visible mapping of `table_bytes`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), t.mapped.cast::<u32>(), words.len())
-        };
-        let input = match dev.buffer(input_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT) {
-            Ok(b) => b,
-            Err(e) => {
-                dev.free(&t);
-                return Err(e);
-            }
-        };
-        let output = match dev
-            .buffer(
+        let mut made: Vec<Buf> = Vec::new();
+        let free_all = |made: &[Buf]| made.iter().for_each(|b| dev.free(b));
+        // Tables: device-local and host-visible (resizable BAR) if there is
+        // such memory, else host memory.
+        for words in [pack_tables(tables), pack_unpack_tables(tables)] {
+            let bytes = (words.len() * 4) as u64;
+            let t = dev
+                .buffer(
+                    bytes,
+                    usage,
+                    M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+                )
+                .or_else(|_| dev.buffer(bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT))
+                .inspect_err(|_| free_all(&made))?;
+            // SAFETY: a host-visible mapping of `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(words.as_ptr(), t.mapped.cast::<u32>(), words.len())
+            };
+            made.push(t);
+        }
+        let buffers = [
+            dev.buffer(input_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT),
+            dev.buffer(output_bytes, usage, M::DEVICE_LOCAL),
+            shared_buffer(dev, output_bytes, usage),
+            dev.buffer(
                 output_bytes,
                 usage,
                 M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
             )
-            .or_else(|_| dev.buffer(output_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT))
-        {
-            Ok(b) => b,
-            Err(e) => {
-                dev.free(&t);
-                dev.free(&input);
-                return Err(e);
+            .or_else(|_| dev.buffer(output_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT)),
+        ];
+        let mut failed = None;
+        for b in buffers {
+            match b {
+                Ok(b) => made.push(b),
+                Err(e) => failed = failed.or(Some(e)),
             }
-        };
+        }
+        if let Some(e) = failed {
+            free_all(&made);
+            return Err(e);
+        }
         // The card's copy of the input.
         let input_dev = dev.buffer(input_bytes, usage, M::DEVICE_LOCAL).ok();
         let free = |e: String| {
-            dev.free(&t);
-            dev.free(&input);
+            free_all(&made);
             if let Some(b) = &input_dev {
                 dev.free(b);
             }
-            dev.free(&output);
             e
         };
         // SAFETY: valid create infos; destroyed by `destroy` (or below on
@@ -336,50 +680,33 @@ impl BcpackGpu {
             )
         }
         .map_err(|r| free(format!("vkCreatePipelineLayout: {r}")))?;
-        // SAFETY: a complete SPIR-V module.
-        let module = unsafe {
-            d.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&spv::SPIRV),
-                None,
-            )
+        let free = |e: String| {
+            // SAFETY: made above, unused.
+            unsafe { d.destroy_pipeline_layout(layout, None) };
+            free(e)
         };
-        let module = match module {
-            Ok(m) => m,
-            Err(r) => {
-                // SAFETY: made above, unused.
-                unsafe { d.destroy_pipeline_layout(layout, None) };
-                return Err(free(format!("vkCreateShaderModule: {r}")));
-            }
-        };
-        let mut rob = crate::shader::pipeline::robustness(false);
-        let mut ci = [vk::ComputePipelineCreateInfo::default()
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main"),
-            )
-            .layout(layout)];
-        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
-        // SAFETY: valid create info; `rob` outlives the call.
-        let pipelines = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
-        // SAFETY: made above; creation is done with it.
-        unsafe { d.destroy_shader_module(module, None) };
-        let pipeline = match pipelines {
-            Ok(p) => p[0],
-            Err((_, r)) => {
-                // SAFETY: made above, unused.
-                unsafe { d.destroy_pipeline_layout(layout, None) };
-                return Err(free(format!("vkCreateComputePipelines: {r}")));
-            }
-        };
+        let pipeline = compute_pipelines(d, layout, &spv::SPIRV, &[]).map_err(&free)?[0];
+        // One unpack pipeline a format: the driver keeps only its code.
+        let specs = UNPACK_FORMATS.map(u32::from);
+        let unpack = compute_pipelines(d, layout, &unpack_spv::SPIRV, &specs).map_err(|e| {
+            // SAFETY: made above, unused.
+            unsafe { d.destroy_pipeline(pipeline, None) };
+            free(e)
+        })?;
+        let unpack: [vk::Pipeline; 6] = unpack.try_into().expect("six pipelines");
+        let mut made = made.into_iter();
+        let mut next = || made.next().expect("six buffers");
         Ok(BcpackGpu {
             pipeline,
+            unpack,
             layout,
-            tables: t,
-            input,
+            tables: next(),
+            unpack_tables: next(),
+            input: next(),
+            work: next(),
+            slab: next(),
+            output: next(),
             input_dev,
-            output,
             queue,
             pool,
             cb,
@@ -388,9 +715,9 @@ impl BcpackGpu {
     }
 
     /// Runs a staged batch on the background queue and waits for it, at
-    /// most `timeout_ns`: `Ok(true)` once done (read its records),
-    /// `Ok(false)` on a timeout (the batch may still run: the decoder must
-    /// not be used again, nor destroyed).
+    /// most `timeout_ns`: `Ok(true)` once done (read its blocks or
+    /// records), `Ok(false)` on a timeout (the batch may still run: the
+    /// decoder must not be used again, nor destroyed).
     pub fn run(&mut self, dev: &Device, staged: &Staged, timeout_ns: u64) -> Result<bool, String> {
         let d = &dev.device;
         // SAFETY: the pool's one command buffer is not pending (the last
@@ -429,13 +756,14 @@ impl BcpackGpu {
 
     /// Whether a stream could ever fit a batch alone ([`fits_alone`]).
     pub fn fits(&self, s: &Stream) -> bool {
-        fits_alone(s.src.len(), s.records(), self.input.size, self.output.size)
+        fits_alone(s.src.len(), s.records(), self.input.size, self.work.size)
     }
 
     /// Writes the first streams of `streams` that fit into the input buffer
-    /// (at least one, if it fits alone; at most [`MAX_STREAMS`]). The
-    /// previous batch must have finished on the card.
-    pub fn stage(&mut self, streams: &[Stream]) -> Staged {
+    /// (at least one, if it fits alone; at most [`MAX_STREAMS`]), for
+    /// `want`. The previous batch must have finished on the card.
+    pub fn stage(&mut self, streams: &[Stream], want: Want) -> Staged {
+        let headers = (HEADER_WORDS + U_HEADER_WORDS) * 4;
         let mut n = streams.len().min(MAX_STREAMS);
         loop {
             let src: usize = streams[..n]
@@ -446,8 +774,8 @@ impl BcpackGpu {
                 .iter()
                 .map(|s| s.records().next_multiple_of(4))
                 .sum();
-            if ((n * HEADER_WORDS * 4 + src) as u64 <= self.input.size
-                && (n * 4 + rec) as u64 <= self.output.size)
+            if ((n * headers + src) as u64 <= self.input.size
+                && (n * 4 + rec) as u64 <= self.work.size)
                 || n == 0
             {
                 break;
@@ -455,11 +783,37 @@ impl BcpackGpu {
             n -= 1;
         }
         let input = self.input.mapped;
-        let mut src_at = n * HEADER_WORDS * 4;
+        let mut src_at = n * headers;
         let mut rec_at = n * 4;
+        let mut block_at = n * 4;
         let mut records = Vec::with_capacity(n);
+        let mut blocks = Vec::with_capacity(n);
+        // The unpack headers by format (a dispatch a format): stream i's at
+        // `slot[i]`.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| format_index(streams[i].bc));
+        let mut slot = vec![0; n];
+        let mut groups: Vec<(usize, u32, u32)> = Vec::new();
+        for (k, &i) in order.iter().enumerate() {
+            slot[i] = k;
+            let f = format_index(streams[i].bc);
+            match groups.last_mut() {
+                Some(g) if g.0 == f => g.2 += 1,
+                _ => groups.push((f, k as u32, 1)),
+            }
+        }
         for (i, s) in streams[..n].iter().enumerate() {
             let h = header(s, src_at as u32, rec_at as u32, i as u32);
+            let u: [u32; U_HEADER_WORDS] = [
+                rec_at as u32,
+                s.blocks as u32,
+                u32::from(s.bc),
+                block_at as u32,
+                dictionary_at(s.bc) as u32,
+                state_words(s.bc) as u32,
+                i as u32,
+                0,
+            ];
             // SAFETY: inside the mapping (checked above); the card is done
             // with the previous batch (the caller's contract).
             unsafe {
@@ -468,70 +822,154 @@ impl BcpackGpu {
                     input.add(i * HEADER_WORDS * 4),
                     HEADER_WORDS * 4,
                 );
+                std::ptr::copy_nonoverlapping(
+                    u.as_ptr().cast::<u8>(),
+                    input.add(n * HEADER_WORDS * 4 + slot[i] * U_HEADER_WORDS * 4),
+                    U_HEADER_WORDS * 4,
+                );
                 std::ptr::copy_nonoverlapping(s.src.as_ptr(), input.add(src_at), s.src.len());
             }
             records.push((rec_at, s.records()));
+            blocks.push((block_at, s.block_bytes()));
             src_at += s.src.len().next_multiple_of(4);
             rec_at += s.records().next_multiple_of(4);
+            block_at += s.block_bytes();
         }
         Staged {
             streams: n,
             in_bytes: src_at as u64,
             records,
+            blocks,
+            rec_end: rec_at as u64,
+            block_end: block_at as u64,
+            want,
+            groups,
         }
     }
 
     /// Records the batch: the input copied to the card's memory (if it has
-    /// a copy), one workgroup per stream, then the output made visible to
-    /// the host. [`BcpackGpu::run`] does this on its own command buffer;
-    /// tests record into theirs.
+    /// a copy), the lane stage (one workgroup per stream), for
+    /// [`Want::Blocks`] the unpack stage, and the slab (or the work) copied
+    /// back for the host. [`BcpackGpu::run`] does this on its own command
+    /// buffer; tests record into theirs.
     ///
     /// # Safety
     /// `cb` is recording on `d`, the device the decoder was made on; the
-    /// batch's work must finish before the next [`BcpackGpu::stage`] or
-    /// [`BcpackGpu::records`].
+    /// batch's work must finish before the next [`BcpackGpu::stage`],
+    /// [`BcpackGpu::records`] or [`BcpackGpu::blocks`].
     pub unsafe fn record(&self, d: &ash::Device, cb: vk::CommandBuffer, staged: &Staged) {
         if staged.streams == 0 {
             return;
         }
         let input = self.input_dev.as_ref().unwrap_or(&self.input);
-        let mut push = [0u8; PUSH_BYTES as usize];
-        for (i, a) in [self.tables.address, input.address, self.output.address]
-            .into_iter()
-            .enumerate()
-        {
-            push[8 * i..8 * i + 8].copy_from_slice(&a.to_le_bytes());
-        }
-        let copied = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
-        let host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        let push = |addresses: [u64; 4]| {
+            let mut push = [0u8; PUSH_BYTES as usize];
+            for (i, a) in addresses.into_iter().enumerate() {
+                push[8 * i..8 * i + 8].copy_from_slice(&a.to_le_bytes());
+            }
+            push
+        };
+        let barrier = |src: vk::PipelineStageFlags2,
+                       src_access: vk::AccessFlags2,
+                       dst: vk::PipelineStageFlags2,
+                       dst_access: vk::AccessFlags2| {
+            [vk::MemoryBarrier2::default()
+                .src_stage_mask(src)
+                .src_access_mask(src_access)
+                .dst_stage_mask(dst)
+                .dst_access_mask(dst_access)]
+        };
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as P;
+        let copied = barrier(
+            P::COPY,
+            A::TRANSFER_WRITE,
+            P::COMPUTE_SHADER,
+            A::SHADER_STORAGE_READ,
+        );
+        let lanes_done = barrier(
+            P::COMPUTE_SHADER,
+            A::SHADER_STORAGE_WRITE,
+            P::COMPUTE_SHADER,
+            A::SHADER_STORAGE_READ,
+        );
+        let computed = barrier(
+            P::COMPUTE_SHADER,
+            A::SHADER_STORAGE_WRITE,
+            P::COPY,
+            A::TRANSFER_READ,
+        );
+        let host = barrier(P::COPY, A::TRANSFER_WRITE, P::HOST, A::HOST_READ);
+        let n = staged.streams as u32;
         // SAFETY: per the contract above; the buffers are ours and alive.
         unsafe {
+            let dep = |b: &[vk::MemoryBarrier2]| {
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(b));
+            };
             if let Some(dev_in) = &self.input_dev {
                 let region = [vk::BufferCopy::default().size(staged.in_bytes)];
                 d.cmd_copy_buffer(cb, self.input.buffer, dev_in.buffer, &region);
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&copied),
-                );
+                dep(&copied);
             }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
-            d.cmd_dispatch(cb, staged.streams as u32, 1, 1);
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&host));
+            let p = push([self.tables.address, input.address, self.work.address, 0]);
+            d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &p);
+            d.cmd_dispatch(cb, n, 1, 1);
+            let (from, bytes) = match staged.want {
+                Want::Records => (&self.work, staged.rec_end),
+                Want::Blocks => {
+                    dep(&lanes_done);
+                    let headers = input.address + u64::from(n) * HEADER_WORDS as u64 * 4;
+                    self.record_unpack(d, cb, headers, &staged.groups);
+                    (&self.slab, staged.block_end)
+                }
+            };
+            dep(&computed);
+            let region = [vk::BufferCopy::default().size(bytes)];
+            d.cmd_copy_buffer(cb, from.buffer, self.output.buffer, &region);
+            dep(&host);
         }
     }
 
-    /// Stream `i`'s records once the batch has finished on the card, or
-    /// `None` if the card found the stream corrupt (decode it on the CPU).
-    pub fn records(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
+    /// The unpack stage's dispatches, a format at a time, on the unpack
+    /// headers at `headers` (the card's address) grouped as `groups`.
+    ///
+    /// # Safety
+    /// As [`BcpackGpu::record`]; the work holds the records and the lane
+    /// stage's results, visible to compute reads.
+    unsafe fn record_unpack(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        headers: u64,
+        groups: &[(usize, u32, u32)],
+    ) {
+        for &(f, first, count) in groups {
+            let mut p = [0u8; PUSH_BYTES as usize];
+            let at = headers + u64::from(first) * U_HEADER_WORDS as u64 * 4;
+            for (i, a) in [
+                self.unpack_tables.address,
+                at,
+                self.work.address,
+                self.slab.address,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                p[8 * i..8 * i + 8].copy_from_slice(&a.to_le_bytes());
+            }
+            // SAFETY: per the contract above.
+            unsafe {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.unpack[f]);
+                d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &p);
+                d.cmd_dispatch(cb, count, 1, 1);
+            }
+        }
+    }
+
+    /// Stream `i`'s result word and bytes at `(at, len)` of the output, or
+    /// `None` if the card failed the stream.
+    fn read(&self, i: usize, (at, len): (usize, usize)) -> Option<&[u8]> {
         let out = self.output.mapped;
         // SAFETY: the batch has finished (the caller's contract); inside the
         // mapping.
@@ -539,9 +977,23 @@ impl BcpackGpu {
         if failed {
             return None;
         }
-        let (at, len) = staged.records[i];
         // SAFETY: as above.
         Some(unsafe { std::slice::from_raw_parts(out.add(at), len) })
+    }
+
+    /// Stream `i`'s records once a [`Want::Records`] batch has finished on
+    /// the card, or `None` if the card found the stream corrupt.
+    pub fn records(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
+        assert_eq!(staged.want, Want::Records);
+        self.read(i, staged.records[i])
+    }
+
+    /// Stream `i`'s BC blocks once a [`Want::Blocks`] batch has finished on
+    /// the card, or `None` if the card failed the stream (decode it on the
+    /// CPU, which reports the error).
+    pub fn blocks(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
+        assert_eq!(staged.want, Want::Blocks);
+        self.read(i, staged.blocks[i])
     }
 
     /// # Safety
@@ -550,16 +1002,26 @@ impl BcpackGpu {
         // SAFETY: per the contract above.
         unsafe {
             dev.device.destroy_pipeline(self.pipeline, None);
+            for p in self.unpack {
+                dev.device.destroy_pipeline(p, None);
+            }
             dev.device.destroy_pipeline_layout(self.layout, None);
             dev.device.destroy_fence(self.fence, None);
             dev.device.destroy_command_pool(self.pool, None);
         }
-        dev.free(&self.tables);
-        dev.free(&self.input);
+        for b in [
+            &self.tables,
+            &self.unpack_tables,
+            &self.input,
+            &self.work,
+            &self.slab,
+            &self.output,
+        ] {
+            dev.free(b);
+        }
         if let Some(b) = &self.input_dev {
             dev.free(b);
         }
-        dev.free(&self.output);
     }
 }
 
@@ -802,19 +1264,82 @@ mod tests {
     /// (regenerate it with the command in its header otherwise).
     #[test]
     fn the_spirv_is_from_this_hlsl() {
-        let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        for &b in include_bytes!("bcpack_gpu.hlsl")
-            .iter()
-            .filter(|&&b| b != b'\r')
-        {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
+        let fnv = |src: &[u8]| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in src.iter().filter(|&&b| b != b'\r') {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        };
         assert_eq!(
-            h,
+            fnv(include_bytes!("bcpack_gpu.hlsl")),
             spv::HLSL_HASH,
             "bcpack_gpu_spv.rs is stale: recompile bcpack_gpu.hlsl"
         );
+        assert_eq!(
+            fnv(include_bytes!("bcpack_gpu_unpack.hlsl")),
+            unpack_spv::HLSL_HASH,
+            "bcpack_gpu_unpack_spv.rs is stale: recompile bcpack_gpu_unpack.hlsl"
+        );
         assert_eq!(spv::SPIRV[0], 0x0723_0203);
+        assert_eq!(unpack_spv::SPIRV[0], 0x0723_0203);
+    }
+
+    /// The unpack program's layout constants are this file's, and the
+    /// unpack tables fill their layout.
+    #[test]
+    fn the_unpack_hlsl_shares_the_layout() {
+        let src = include_str!("bcpack_gpu_unpack.hlsl");
+        let define = |name: &str| -> usize {
+            let line = src
+                .lines()
+                .find(|l| l.split_whitespace().take(2).eq(["#define", name]))
+                .unwrap_or_else(|| panic!("no #define {name}"));
+            line.split_whitespace()
+                .nth(2)
+                .unwrap()
+                .trim_end_matches('u')
+                .parse()
+                .unwrap()
+        };
+        for (name, v) in [
+            ("UNPACK_LANES", UNPACK_LANES as usize),
+            ("U_HEADER_WORDS", U_HEADER_WORDS),
+            ("HISTORY", spec::HISTORY),
+            ("MAX_STATE", BC7_STATE),
+            ("PLAIN_STATE", PLAIN_STATE),
+            ("BC6_STATE", BC6_STATE),
+            ("BC7_STATE", BC7_STATE),
+            ("U_RANK1", U_RANK1),
+            ("U_RANK3A", U_RANK3A),
+            ("U_RANK3C", U_RANK3C),
+            ("U_RANK4", U_RANK4),
+            ("U_RANK5", U_RANK5),
+            ("U_CTRL7", U_CTRL7),
+            ("U_ANCHOR2", U_ANCHOR2),
+            ("U_ANCHOR3A", U_ANCHOR3A),
+            ("U_ANCHOR3B", U_ANCHOR3B),
+            ("U_BC7_BITS", U_BC7_BITS),
+            ("U_BC7_INDEX", U_BC7_INDEX),
+            ("U_BC6_BITS", U_BC6_BITS),
+            ("U_BC6_CODE", U_BC6_CODE),
+            ("U_BC6_RUNS", U_BC6_RUNS),
+            ("U_BC6_RUN_WORDS", U_BC6_RUN_WORDS),
+            ("U_FLAGS", U_FLAGS),
+            ("U_BC1_CODE", U_BC1_CODE),
+            ("U_BC4_CODE", U_BC4_CODE),
+            ("U_DICT", U_DICT),
+        ] {
+            assert_eq!(define(name), v, "{name}");
+        }
+        let t = Tables::builtin().unwrap();
+        let w = pack_unpack_tables(&t);
+        assert_eq!(w.len(), dictionary_at(7) + spec::DICTIONARY * BC7_STATE);
+        assert_eq!(w[U_CTRL7 + 5], u32::from(spec::ctrl7(&t)[5]));
+        assert_eq!(w[U_ANCHOR3B + 63], u32::from(spec::ANCHOR3B[63]));
+        // BC6H mode 1: the 2 mode bits, then the header's runs, then the
+        // indices at 82 (the public layout).
+        assert_eq!(w[U_BC6_RUNS + U_BC6_RUN_WORDS] >> 8, 82);
     }
 
     /// The HLSL's layout constants are this file's.
@@ -850,8 +1375,9 @@ mod tests {
     }
 
     /// The card decodes every vector, all in one dispatch and again one
-    /// stream a dispatch, byte for byte as the CPU (records, failures, and
-    /// the BC blocks made from the records), VVL-clean.
+    /// stream a dispatch, byte for byte as the CPU: the lane stage's
+    /// records and failures, then both stages' BC blocks against a whole
+    /// CPU decode. VVL-clean.
     #[test]
     fn vk_gpu_bcpack_matches_cpu() {
         let Some(k) = crate::testkit::Kit::for_test() else {
@@ -859,6 +1385,7 @@ mod tests {
         };
         let dev = &k.dev;
         k.validate_spirv_module(&spv::SPIRV).unwrap();
+        k.validate_spirv_module(&unpack_spv::SPIRV).unwrap();
         let (tables, vectors) = vectors();
         for (ti, t) in tables.iter().enumerate() {
             let mut gpu = BcpackGpu::new(dev, t, 8 << 20, 8 << 20).unwrap();
@@ -866,6 +1393,7 @@ mod tests {
             let streams: Vec<Stream> = mine
                 .iter()
                 .map(|(bc, _, src, blocks)| Stream {
+                    bc: *bc,
                     layout: Layout::of(*bc).unwrap(),
                     src,
                     blocks: *blocks,
@@ -875,57 +1403,277 @@ mod tests {
             // All at once (as many as fit), then one at a time.
             let mut batches: Vec<Vec<usize>> = vec![(0..streams.len()).collect()];
             batches.extend((0..streams.len()).map(|i| vec![i]));
-            for batch in batches {
-                let mut left: &[usize] = &batch;
-                while !left.is_empty() {
-                    let these: Vec<Stream> = left.iter().map(|&i| streams[i]).collect();
-                    let staged = gpu.stage(&these);
-                    assert!(staged.streams > 0);
-                    // On the background queue, as dstorage runs it.
-                    assert!(gpu.run(dev, &staged, 10_000_000_000).unwrap());
-                    for (n, &i) in left[..staged.streams].iter().enumerate() {
-                        let (bc, _, src, blocks) = mine[i];
-                        let layout = Layout::of(*bc).unwrap();
-                        let want = cpu(t, &layout, src, *blocks);
-                        let got = gpu.records(&staged, n).map(<[u8]>::to_vec);
-                        assert_eq!(
-                            got.is_some(),
-                            want.is_some(),
-                            "BC{bc} tables {ti}, {} bytes, {blocks} blocks: failure differs",
-                            src.len()
-                        );
-                        if let (Some(got), Some(want)) = (&got, &want) {
-                            assert!(
-                                got == want,
-                                "BC{bc} tables {ti}, {} bytes, {blocks} blocks: records differ at {:?}",
-                                src.len(),
-                                got.iter().zip(want).position(|(a, b)| a != b)
+            for want_what in [Want::Records, Want::Blocks] {
+                for batch in &batches {
+                    let mut left: &[usize] = batch;
+                    while !left.is_empty() {
+                        let these: Vec<Stream> = left.iter().map(|&i| streams[i]).collect();
+                        let staged = gpu.stage(&these, want_what);
+                        assert!(staged.streams > 0);
+                        // On the background queue, as dstorage runs it.
+                        assert!(gpu.run(dev, &staged, 10_000_000_000).unwrap());
+                        for (n, &i) in left[..staged.streams].iter().enumerate() {
+                            let (bc, _, src, blocks) = mine[i];
+                            let layout = Layout::of(*bc).unwrap();
+                            let what =
+                                format!("BC{bc} tables {ti}, {} bytes, {blocks} blocks", src.len());
+                            let (got, want) = if want_what == Want::Records {
+                                (
+                                    gpu.records(&staged, n).map(<[u8]>::to_vec),
+                                    cpu(t, &layout, src, *blocks),
+                                )
+                            } else {
+                                let mut whole = vec![0u8; blocks * layout.block];
+                                let ok = bcpack::decode(*bc, src, &mut whole, t).is_ok();
+                                (
+                                    gpu.blocks(&staged, n).map(<[u8]>::to_vec),
+                                    ok.then_some(whole),
+                                )
+                            };
+                            assert_eq!(
+                                got.is_some(),
+                                want.is_some(),
+                                "{what}: failure differs ({want_what:?})"
                             );
-                            // The blocks made from them, against a whole CPU decode.
-                            let size = blocks * layout.block;
-                            let mut from_gpu = vec![0u8; size];
-                            let mut from_cpu = vec![0u8; size];
-                            let a = bcpack::unpack_records(*bc, got, &mut from_gpu, t);
-                            let b = bcpack::decode(*bc, src, &mut from_cpu, t);
-                            assert_eq!(a.is_ok(), b.is_ok());
-                            assert!(from_gpu == from_cpu, "BC{bc}: blocks differ");
+                            if let (Some(got), Some(want)) = (&got, &want) {
+                                assert!(
+                                    got == want,
+                                    "{what}: {want_what:?} differ at {:?}",
+                                    got.iter().zip(want).position(|(a, b)| a != b)
+                                );
+                            }
+                            checked += 1;
                         }
-                        checked += 1;
+                        left = &left[staged.streams..];
                     }
-                    left = &left[staged.streams..];
                 }
             }
-            assert!(checked >= 2 * mine.len());
+            assert!(checked >= 4 * mine.len());
             // SAFETY: `run` waited for every batch.
             unsafe { gpu.destroy(dev) };
         }
         k.vvl_check().unwrap();
     }
 
+    /// The unpack stage alone, on records written straight into the work:
+    /// `(bc, records)` into each stream's blocks, or `None` if it failed.
+    fn unpack_only(
+        gpu: &mut BcpackGpu,
+        dev: &Device,
+        items: &[(u8, Vec<u8>)],
+    ) -> Vec<Option<Vec<u8>>> {
+        let n = items.len();
+        let headers = n * U_HEADER_WORDS * 4;
+        let input = gpu.input.mapped;
+        // Input: the unpack headers, then what the work gets: n result
+        // words (0: the lane stage passed) and the records.
+        let mut rec_at = n * 4;
+        let mut block_at = n * 4;
+        let mut blocks = Vec::new();
+        // SAFETY: the test's sizes fit the mapping; nothing pending.
+        unsafe { std::ptr::write_bytes(input.add(headers), 0, n * 4) };
+        for (i, (bc, records)) in items.iter().enumerate() {
+            let layout = Layout::of(*bc).unwrap();
+            let count = records.len() / layout.stride();
+            let u: [u32; U_HEADER_WORDS] = [
+                rec_at as u32,
+                count as u32,
+                u32::from(*bc),
+                block_at as u32,
+                dictionary_at(*bc) as u32,
+                state_words(*bc) as u32,
+                i as u32,
+                0,
+            ];
+            // SAFETY: as above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    u.as_ptr().cast::<u8>(),
+                    input.add(i * U_HEADER_WORDS * 4),
+                    U_HEADER_WORDS * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    records.as_ptr(),
+                    input.add(headers + rec_at),
+                    records.len(),
+                );
+            }
+            blocks.push((block_at, count * layout.block));
+            rec_at += records.len();
+            block_at += count * layout.block;
+        }
+        let d = &dev.device;
+        let dev_in = gpu.input_dev.as_ref().unwrap();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as P;
+        let barrier = |src, sa, dst, da| {
+            [vk::MemoryBarrier2::default()
+                .src_stage_mask(src)
+                .src_access_mask(sa)
+                .dst_stage_mask(dst)
+                .dst_access_mask(da)]
+        };
+        // SAFETY: the decoder's own command buffer, idle; our buffers.
+        unsafe {
+            d.reset_command_pool(gpu.pool, vk::CommandPoolResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(gpu.cb, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            let cb = gpu.cb;
+            let dep = |b: &[vk::MemoryBarrier2]| {
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(b));
+            };
+            d.cmd_copy_buffer(
+                cb,
+                gpu.input.buffer,
+                dev_in.buffer,
+                &[vk::BufferCopy::default().size(headers as u64)],
+            );
+            d.cmd_copy_buffer(
+                cb,
+                gpu.input.buffer,
+                gpu.work.buffer,
+                &[vk::BufferCopy::default()
+                    .src_offset(headers as u64)
+                    .size(rec_at as u64)],
+            );
+            dep(&barrier(
+                P::COPY,
+                A::TRANSFER_WRITE,
+                P::COMPUTE_SHADER,
+                A::SHADER_STORAGE_READ,
+            ));
+            // The items come a format at a time.
+            let mut groups: Vec<(usize, u32, u32)> = Vec::new();
+            for (k, (bc, _)) in items.iter().enumerate() {
+                let f = format_index(*bc);
+                match groups.last_mut() {
+                    Some(g) if g.0 == f => g.2 += 1,
+                    _ => groups.push((f, k as u32, 1)),
+                }
+            }
+            gpu.record_unpack(d, cb, dev_in.address, &groups);
+            dep(&barrier(
+                P::COMPUTE_SHADER,
+                A::SHADER_STORAGE_WRITE,
+                P::COPY,
+                A::TRANSFER_READ,
+            ));
+            d.cmd_copy_buffer(
+                cb,
+                gpu.slab.buffer,
+                gpu.output.buffer,
+                &[vk::BufferCopy::default().size(block_at as u64)],
+            );
+            dep(&barrier(P::COPY, A::TRANSFER_WRITE, P::HOST, A::HOST_READ));
+            d.end_command_buffer(cb).unwrap();
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            d.queue_submit2(
+                gpu.queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
+                gpu.fence,
+            )
+            .unwrap();
+            d.wait_for_fences(&[gpu.fence], true, 10_000_000_000)
+                .unwrap();
+            d.reset_fences(&[gpu.fence]).unwrap();
+        }
+        (0..n)
+            .map(|i| gpu.read(i, blocks[i]).map(<[u8]>::to_vec))
+            .collect()
+    }
+
+    /// Records for the shipped tables' unpack: every format, block counts
+    /// around the history's and the dictionary's reach, references into
+    /// both; BC7 with control codes the tables define (and a stream with an
+    /// unused one), BC6H with modes in range (and a stream with one out).
+    fn unpack_vectors(t: &Tables) -> Vec<(u8, Vec<u8>)> {
+        let codes: Vec<usize> = (0..512).filter(|&c| spec::ctrl7(t)[c] != 0).collect();
+        let unused = (0..512).find(|&c| spec::ctrl7(t)[c] == 0);
+        let mut seed = 0x0bad_5eed_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut out = Vec::new();
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let layout = Layout::of(bc).unwrap();
+            for (n, blocks) in [1usize, 2, 255, 256, 257, 300, 1500, 4096, 700]
+                .into_iter()
+                .enumerate()
+            {
+                let mut records = testing::random_records_seeded(
+                    layout.widths,
+                    layout.per,
+                    blocks,
+                    false,
+                    next() | 1,
+                );
+                for (b, r) in records.iter_mut().enumerate() {
+                    if bc == 7 {
+                        let mut code = codes[next() as usize % codes.len()];
+                        if n == 8 && b == blocks / 2 {
+                            code = unused.unwrap_or(code);
+                        }
+                        r[30] = (code & 31) as u8;
+                        r[31] = (code >> 5) as u8;
+                    }
+                    if bc == 6 {
+                        r[30] = (next() % 14) as u8;
+                        if n == 8 && b == blocks / 2 {
+                            r[30] = 14;
+                        }
+                    }
+                }
+                out.push((bc, records.concat()));
+            }
+        }
+        out
+    }
+
+    /// The unpack stage on its own, byte for byte as the CPU's
+    /// `unpack_records` with the shipped tables (their dictionaries, ranks
+    /// and BC7 control codes), every format, all streams in one dispatch.
+    #[test]
+    fn vk_gpu_bcpack_unpack_matches_cpu() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let t = Tables::builtin().unwrap();
+        let mut gpu = BcpackGpu::new(dev, &t, 8 << 20, 8 << 20).unwrap();
+        let items = unpack_vectors(&t);
+        let got = unpack_only(&mut gpu, dev, &items);
+        let mut failures = 0;
+        for ((bc, records), got) in items.iter().zip(&got) {
+            let layout = Layout::of(*bc).unwrap();
+            let blocks = records.len() / layout.stride();
+            let mut want = vec![0u8; blocks * layout.block];
+            let ok = bcpack::unpack_records(*bc, records, &mut want, &t).is_ok();
+            failures += usize::from(!ok);
+            assert_eq!(got.is_some(), ok, "BC{bc} {blocks} blocks: failure differs");
+            if let Some(got) = got {
+                let at = got.iter().zip(&want).position(|(a, b)| a != b);
+                assert!(
+                    at.is_none(),
+                    "BC{bc} {blocks} blocks: differ at byte {at:?} (block {:?})",
+                    at.map(|a| a / layout.block)
+                );
+            }
+        }
+        // The unused BC7 code and the BC6H mode out of range.
+        assert_eq!(failures, 2);
+        // SAFETY: `unpack_only` waited.
+        unsafe { gpu.destroy(dev) };
+        k.vvl_check().unwrap();
+    }
+
     /// How long a batch like dstorage's takes on the card (printed): 32
     /// streams of 64 KiB destinations (BC1 and BC7), the request size the
-    /// title streams most. A batch waits for its slowest stream, so this is
-    /// a request's added latency.
+    /// title streams most, the lane stage alone and both stages. A batch
+    /// waits for its slowest stream, so this is a request's added latency.
     #[test]
     fn vk_gpu_bcpack_batch_time() {
         let Some(k) = crate::testkit::Kit::for_test() else {
@@ -952,23 +1700,31 @@ mod tests {
             let streams: Vec<Stream> = srcs
                 .iter()
                 .map(|src| Stream {
+                    bc,
                     layout,
                     src,
                     blocks,
                 })
                 .collect();
-            let mut best = f64::MAX;
-            for _ in 0..5 {
-                let staged = gpu.stage(&streams);
-                assert_eq!(staged.streams, streams.len());
-                let t0 = std::time::Instant::now();
-                assert!(gpu.run(dev, &staged, 10_000_000_000).unwrap());
-                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
-                assert!((0..streams.len()).all(|i| gpu.records(&staged, i).is_some()));
+            let mut best = [f64::MAX; 2];
+            for (w, want) in [Want::Records, Want::Blocks].into_iter().enumerate() {
+                for _ in 0..5 {
+                    let staged = gpu.stage(&streams, want);
+                    assert_eq!(staged.streams, streams.len());
+                    let t0 = std::time::Instant::now();
+                    assert!(gpu.run(dev, &staged, 10_000_000_000).unwrap());
+                    best[w] = best[w].min(t0.elapsed().as_secs_f64() * 1e3);
+                    assert!((0..streams.len()).all(|i| match want {
+                        Want::Records => gpu.records(&staged, i).is_some(),
+                        Want::Blocks => gpu.blocks(&staged, i).is_some(),
+                    }));
+                }
             }
             let src_kb = srcs.iter().map(Vec::len).sum::<usize>() as f64 / 1024.0 / 32.0;
             eprintln!(
-                "bcpack_gpu: BC{bc} 32 x 64 KiB ({src_kb:.0} KiB of stream each): {best:.2} ms a batch"
+                "bcpack_gpu: BC{bc} 32 x 64 KiB ({src_kb:.0} KiB of stream each): lanes {:.2} ms, \
+                 lanes + unpack {:.2} ms a batch",
+                best[0], best[1]
             );
         }
         // SAFETY: `run` waited for every batch.

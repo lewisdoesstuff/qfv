@@ -385,6 +385,9 @@ fn sample(source: &Source, history: &mut History) {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let epoch = *EPOCH.get_or_init(std::time::Instant::now);
     let (user, kernel) = crate::framelog::process_times();
+    // Under vk the card's idle time is counted by the submitter's watcher.
+    #[cfg(feature = "vk")]
+    crate::host::vk_card_idle_sync();
     let point = Point {
         at_us: epoch.elapsed().as_micros() as u64,
         frames: source.ring.count(),

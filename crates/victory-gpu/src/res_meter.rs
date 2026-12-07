@@ -54,8 +54,8 @@ pub(crate) fn add(key: u32, draws: u32) {
 }
 
 /// A frame is presented at `width` by `height`: the size with the most draws
-/// since the last present becomes the frame's internal resolution, and the
-/// table starts again.
+/// since the last present becomes the frame's internal resolution (none
+/// recorded: the last one stays), and the table starts again.
 pub(crate) fn presented(width: u32, height: u32) {
     let mut best = (0u32, 0u32);
     for i in 0..SLOTS {
@@ -65,7 +65,12 @@ pub(crate) fn presented(width: u32, height: u32) {
             best = (draws, key);
         }
     }
-    INTERNAL.store(best.1, Relaxed);
+    // A frame that recorded nothing eligible (a stutter's present, a
+    // loading frame) keeps the last size: the title's resolution did not
+    // change for it.
+    if best.1 != 0 {
+        INTERNAL.store(best.1, Relaxed);
+    }
     OUTPUT.store(
         if width < 0x1_0000 && height < 0x1_0000 {
             width << 16 | height
@@ -104,9 +109,10 @@ mod tests {
         add(key(1920, 1080).unwrap(), 500);
         presented(3840, 2160);
         assert_eq!(last(), [(1920, 1080), (3840, 2160)]);
-        // The table started again: a frame with no eligible draws has none.
+        // The table started again; a frame with no eligible draws keeps the
+        // last size.
         presented(3840, 2160);
-        assert_eq!(last(), [(0, 0), (3840, 2160)]);
+        assert_eq!(last(), [(1920, 1080), (3840, 2160)]);
     }
 
     #[test]

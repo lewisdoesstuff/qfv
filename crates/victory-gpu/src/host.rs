@@ -445,6 +445,20 @@ pub(crate) fn vk_submission_us(i: usize, us: u64) {
     }
 }
 
+/// Books what the vk side's card clock has counted since the last call into
+/// [`CARD_CLOCK_US`] and the frame log (`CardIdleUs`: the stats overlay's
+/// `GPU % BUSY`, the frame line's card clock, qtop's "GPU q"). Called by
+/// the stats sampler and the frame line; whoever comes first books it.
+#[cfg(feature = "vk")]
+pub(crate) fn vk_card_idle_sync() {
+    static BOOKED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = victory_vk::submit::card_idle_ns() / 1000;
+    let before = BOOKED_US.fetch_max(now, Ordering::Relaxed);
+    if now > before {
+        card_clock_us(0, now - before);
+    }
+}
+
 /// Adds to [`PREPARING`]'s copies (time, bytes) and to the frame log's totals.
 fn preparing(i: usize, n: u64) {
     PREPARING[i].fetch_add(n, Ordering::Relaxed);
