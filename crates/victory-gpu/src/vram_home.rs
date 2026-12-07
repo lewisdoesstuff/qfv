@@ -947,6 +947,19 @@ pub(crate) fn query_vk_ring_desc_dirty(
     }
 }
 
+/// Clears any cached `RING_SINGLE_WW` drain at the end of an ECL so a held-back
+/// graphics ECL can never leave `desc_drained_end` armed for a subsequent ECL
+/// on another queue (which would skip `GetWriteWatch` and read stale dynamic
+/// ring buffers).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn clear_vk_ring_ww_cache() {
+    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hub) = g.as_mut() {
+        hub.desc_drained_end = 0;
+        hub.desc_drained_at = None;
+    }
+}
+
 /// Drains OS write-watch bits and returns coalesced `(offset_from_ring_base, byte_len)`
 /// dirty spans for the contiguous VRAM ring shadow, clearing `vram_dirty` (leaving `desc_dirty` intact).
 #[cfg(all(windows, feature = "vk"))]

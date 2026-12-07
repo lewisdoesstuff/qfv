@@ -422,6 +422,7 @@ fn submit_tx() -> &'static mpsc::SyncSender<VkSubmitJob> {
                             let sync_ns = t_sync.elapsed().as_nanos() as u64;
                             let t_submit = Instant::now();
                             crate::vklist::execute_taken(b, kind, recs, holds, frame);
+                            crate::vram_home::clear_vk_ring_ww_cache();
                             let submit_ns = t_submit.elapsed().as_nanos() as u64;
                             crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
                         }
@@ -774,6 +775,7 @@ mod coalesce {
             let sync_ns = t_sync.elapsed().as_nanos() as u64;
             let t_submit = Instant::now();
             crate::vklist::execute_taken(b, kind, recs, holds, frame);
+            crate::vram_home::clear_vk_ring_ww_cache();
             let submit_ns = t_submit.elapsed().as_nanos() as u64;
             crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
         }

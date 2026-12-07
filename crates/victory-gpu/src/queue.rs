@@ -1533,6 +1533,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let t_submit = std::time::Instant::now();
         crate::vkq::execute_on(vk, count, lists);
         #[cfg(windows)]
+        crate::vram_home::clear_vk_ring_ww_cache();
+        #[cfg(windows)]
         ecl_meter::add(entry_ns, sync_ns, t_submit.elapsed().as_nanos() as u64);
         return;
     }
