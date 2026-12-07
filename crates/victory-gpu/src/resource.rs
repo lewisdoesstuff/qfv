@@ -1177,7 +1177,7 @@ pub(crate) fn hold(this: This) -> Option<HeldTexture> {
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Whether [`alias_of`] knows a texture has no target to show without
@@ -1289,40 +1289,145 @@ fn alias_find(this: This, quick: bool) -> Option<Held> {
     if quick && r.host.no_target_seen.load(Relaxed) == changes.load(Acquire) {
         return None;
     }
+    // Only R9G9B9E5 views are counted (`alias_note`).
+    let rgb = pc_format(r.desc.format) == RGB9E5;
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     // None found, or one not to show: so while the bucket does not change
     // (under the lock, its count is the table's).
-    let none = || {
+    let none = |why: usize| {
         if quick {
             r.host.no_target_seen.store(changes.load(Relaxed), Relaxed);
         }
+        if rgb {
+            alias_note(why);
+        }
         None
     };
-    let Some(&other) = targets.get(&(r.data() as u64)) else {
-        return none();
+    let Some(at) = targets.get(&(r.data() as u64)).filter(|v| !v.is_empty()) else {
+        return none(ALIAS_NONE_THERE);
     };
-    let other = other as This;
-    let o = resource(other);
     const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    if !same {
-        return none();
+    let same = |o: &ResourceDesc| {
+        one(o)
+            && o.dimension == r.desc.dimension
+            && o.width == r.desc.width
+            && o.height == r.desc.height
+            && o.mip_levels == r.desc.mip_levels
+            && o.depth_or_array_size == r.desc.depth_or_array_size
+            && o.flags & DEPTH == 0
+            && target_format(o.format) == o.format
+            && element(o.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format))
+    };
+    // The latest target made there first, then (`all_targets`) the older
+    // ones still alive there.
+    let latest = at.len() - 1;
+    let looked = if all_targets() { at.len() } else { 1 };
+    let mut matched = false;
+    for (k, &other) in at.iter().rev().take(looked).enumerate() {
+        let other = other as This;
+        if !same(&resource(other).desc) {
+            continue;
+        }
+        matched = true;
+        // Pinned under the lock: once it is let go, the title can drop its
+        // last reference, and the caller's alias copy still needs the texture.
+        if crate::object::add_ref_alive(other) {
+            if rgb {
+                alias_note(if k == 0 { ALIAS_LATEST } else { ALIAS_OLDER });
+            }
+            return Some(Held(other));
+        }
     }
-    // Pinned under the lock: once it is let go, the title can drop its last
-    // reference, and the caller's alias copy still needs the texture.
-    if !crate::object::add_ref_alive(other) {
+    if matched {
         return None;
     }
-    Some(Held(other))
+    if rgb {
+        alias_say_unmatched(this, &at[..=latest]);
+    }
+    none(ALIAS_NONE_MATCH)
+}
+
+/// Whether [`alias_of`] looks at every title target made in the memory, not
+/// only the latest (`VICTORY_ALIAS_ALL_TARGETS`, launch time, on; `=0` the
+/// latest only, as before). vk-submit-opt 12-07, runs 1605/1624: an
+/// R9G9B9E5 view in the city (2560x1440, one level) read a texture of its
+/// own, filled from title memory and uploaded again (14 MB) on every frame,
+/// instead of the R32_UINT texture the title's shaders write there. The
+/// title's transient heaps put several targets in one memory; the table
+/// kept only the latest made there, so a view over an older one found a
+/// target of another shape and none. (The lines of [`alias_note`] say which
+/// it was.)
+#[cfg(windows)]
+fn all_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_ALL_TARGETS").is_none_or(|v| v != "0"))
+}
+
+/// R9G9B9E5 views' look-ups of [`alias_find`] since the last line: found
+/// the latest target there, found an older one (`all_targets`), no target
+/// in the memory, targets there but none of the view's shape.
+#[cfg(windows)]
+static ALIAS_LOOKS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(windows)]
+const ALIAS_LATEST: usize = 0;
+#[cfg(windows)]
+const ALIAS_OLDER: usize = 1;
+#[cfg(windows)]
+const ALIAS_NONE_THERE: usize = 2;
+#[cfg(windows)]
+const ALIAS_NONE_MATCH: usize = 3;
+
+/// Counts a look-up (see [`ALIAS_LOOKS`]); a line every ~10 s.
+#[cfg(windows)]
+fn alias_note(what: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ALIAS_LOOKS[what].fetch_add(1, Relaxed);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut g) = LAST.try_lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let Some(at) = *g else {
+        *g = Some(now);
+        return;
+    };
+    let secs = now.duration_since(at).as_secs_f64();
+    if secs < 10.0 {
+        return;
+    }
+    *g = Some(now);
+    drop(g);
+    let c: [u64; 4] = std::array::from_fn(|i| ALIAS_LOOKS[i].swap(0, Relaxed));
+    tracing::info!(
+        "R9G9B9E5 views over written textures (VICTORY_ALIAS_ALL_TARGETS) per second: {:.1} found the latest target there, {:.1} an older one, {:.1} found no target in the memory, {:.1} only targets of another shape",
+        c[0] as f64 / secs,
+        c[1] as f64 / secs,
+        c[2] as f64 / secs,
+        c[3] as f64 / secs,
+    );
+}
+
+/// The first 16 distinct R9G9B9E5 views with targets in their memory but
+/// none of their shape: the view and each target there (oldest first).
+#[cfg(windows)]
+fn alias_say_unmatched(view: This, at: &[usize]) {
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let address = resource(view).data() as u64;
+    {
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 16 || g.contains(&address) {
+            return;
+        }
+        g.push(address);
+    }
+    let targets: Vec<String> = at.iter().map(|&o| cast_describe(o as This)).collect();
+    tracing::info!(
+        view = %cast_describe(view),
+        targets = ?targets,
+        "an R9G9B9E5 view over title targets of another shape reads a texture of its own (first 16)"
+    );
 }
 
 /// Whether views placed in another format over textures the host writes
@@ -3840,7 +3945,9 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-            targets.insert(resource.data() as u64, at);
+            // Every target made in the memory, the latest last
+            // ([`all_targets`]).
+            targets.entry(resource.data() as u64).or_default().push(at);
             targets_at_changes(resource.data() as u64)
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -3868,8 +3975,13 @@ impl Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&address) {
-                    targets.remove(&at);
+                if let Some(v) = targets.get_mut(&at)
+                    && let Some(i) = v.iter().position(|&o| o == address)
+                {
+                    v.remove(i);
+                    if v.is_empty() {
+                        targets.remove(&at);
+                    }
                     targets_at_changes(at).fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -5065,6 +5177,62 @@ mod tests {
             None,
             "the target released"
         );
+        assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+        assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+    }
+
+    /// `VICTORY_ALIAS_ALL_TARGETS` (vk-submit-opt 12-07, runs 1605/1624): a
+    /// target of another shape made later in the same memory (the title's
+    /// transient heaps) does not hide the R32_UINT target a placed
+    /// R9G9B9E5 view reads; releasing the later one leaves the first found,
+    /// and releasing the first leaves none.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_view_finds_its_target_under_a_later_one_of_another_shape() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let place = |desc: &ResourceDesc| {
+            let mut out = null;
+            assert_eq!(
+                create_placed(
+                    null,
+                    h,
+                    0,
+                    desc,
+                    0,
+                    null.cast(),
+                    &RESOURCE_IIDS[0],
+                    &mut out
+                ),
+                S_OK
+            );
+            out
+        };
+        let view = place(&texture(4, 4, 67, 1));
+        resource(view).host.placed.store(true, Relaxed);
+        let target = place(&ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        });
+        // RGBA16F (8-byte texels) in the same memory, made after.
+        let other = place(&ResourceDesc {
+            flags: 1,
+            ..texture(8, 8, 10, 1)
+        });
+        assert_eq!(
+            alias_find(view, true).map(|h| h.get()),
+            Some(target),
+            "the older target of the view's shape"
+        );
+        assert_eq!(slot::<Release>(other, 0x10)(other), 0);
+        assert_eq!(
+            alias_find(view, true).map(|h| h.get()),
+            Some(target),
+            "the later one released"
+        );
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        assert_eq!(alias_find(view, true).map(|h| h.get()), None, "none left");
         assert_eq!(slot::<Release>(view, 0x10)(view), 0);
         assert_eq!(slot::<Release>(h, 0x10)(h), 0);
     }
