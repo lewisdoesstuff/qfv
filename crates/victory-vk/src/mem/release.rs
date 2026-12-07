@@ -269,7 +269,7 @@ fn reclaim_cold(
     }
     static CFG: OnceLock<Cfg> = OnceLock::new();
     static START: OnceLock<Instant> = OnceLock::new();
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
     static PAGES: AtomicU64 = AtomicU64::new(0);
     static CARD_LEFT: AtomicU64 = AtomicU64::new(0);
     let cfg = CFG.get_or_init(|| {
@@ -331,12 +331,12 @@ fn reclaim_cold(
     if !cfg.on || pool_free >= (cfg.max_pages as u64 * PAGE) * 2 {
         return Vec::new();
     }
-    let last = LAST_MS.load(Ordering::Relaxed);
-    if last != 0 && now_ms.saturating_sub(last) < 250 {
+    let next = NEXT_MS.load(Ordering::Relaxed);
+    if now_ms < next {
         return Vec::new();
     }
-    if LAST_MS
-        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+    if NEXT_MS
+        .compare_exchange(next, now_ms + 250, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
         return Vec::new();
@@ -348,6 +348,11 @@ fn reclaim_cold(
     let r = b.reclaim(cfg.marks.low, u64::MAX, 0);
     let want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
     let (freed, card) = engine.reclaim_sections(frame, cfg.frames, want);
+    if freed.is_empty() {
+        // Back off empty scans (250 -> 1000 ms) so hot streaming windows don't
+        // re-scan the whole page table 4x/sec for 0 freed pages.
+        NEXT_MS.store(now_ms + 1000, Ordering::Relaxed);
+    }
     let total = PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed) + freed.len() as u64;
     let card_total = CARD_LEFT.fetch_add(card.len() as u64, Ordering::Relaxed) + card.len() as u64;
     tracing::info!(
@@ -373,14 +378,14 @@ pub struct MemRelease {
 }
 
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
-/// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post]`.
-static REL_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post, reclaim, back, backed]`.
+static REL_SUB_NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Wave 49 + 50: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes, skip_hot]`.
 static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn take_rel_sub_report() -> String {
     let b = victory_mem::engine::take_begin_sub_ns();
-    let r: [u64; 8] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
+    let r: [u64; 11] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
     let hs: [u64; 5] = std::array::from_fn(|i| REL_HASH_STATS[i].swap(0, Ordering::Relaxed));
     let hash_gb_s = if r[3] > 0 {
         hs[2] as f64 / r[3] as f64
@@ -388,12 +393,15 @@ fn take_rel_sub_report() -> String {
         0.0
     };
     format!(
-        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[reclaim={:.0} back={:.0} backed={:.0} arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
         b[0] as f64 / 1e6,
         b[1] as f64 / 1e6,
         b[2] as f64 / 1e6,
         b[3] as f64 / 1e6,
         b[4] as f64 / 1e6,
+        r[8] as f64 / 1e6,
+        r[9] as f64 / 1e6,
+        r[10] as f64 / 1e6,
         r[0] as f64 / 1e6,
         r[1] as f64 / 1e6,
         r[2] as f64 / 1e6,
@@ -807,8 +815,10 @@ impl MemRelease {
         };
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.
+        let t_reclaim = std::time::Instant::now();
         let pool_free = lock_pool(&self.sparse).bytes().1;
         let reclaimed = reclaim_cold(engine, dev, frame, pool_free);
+        REL_SUB_NS[8].fetch_add(t_reclaim.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
             homeless_writes: plan.homeless.len() as u64,
@@ -817,6 +827,7 @@ impl MemRelease {
         };
 
         // Back the newly named pages (the pool lock is not held below).
+        let t_back = std::time::Instant::now();
         let (pool_buffer, backed) = {
             let mut pool = lock_pool(&self.sparse);
             let backed = if plan.back.is_empty() {
@@ -826,7 +837,10 @@ impl MemRelease {
             };
             (pool.buffer, backed)
         };
+        REL_SUB_NS[9].fetch_add(t_back.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t_backed = std::time::Instant::now();
         engine.backed_many(&backed);
+        REL_SUB_NS[10].fetch_add(t_backed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         counters.backed_pages = backed.len() as u64;
         // Guards before any byte is read: a CPU write after this point is
         // logged for the next release (module doc).

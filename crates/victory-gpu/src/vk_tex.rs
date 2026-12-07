@@ -3258,7 +3258,7 @@ impl Textures {
                 0
             };
             let mut hash_skipped_b = 0u64;
-            let upload_res = if asked_bytes >= (4 << 20) {
+            let upload_res = if asked_bytes >= (2 << 20) {
                 let prev = lock(&t.sub_hashes).clone();
                 match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(&prev)) {
                     Ok(mut prepared) => {
@@ -4356,20 +4356,55 @@ pub fn note_allocate_upload(bytes: u64) {
 /// textures whose last Arc has dropped. Nothing under D3D12.
 pub fn title_entry() {
     if active() {
+        static SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static LAST_LOG: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         register();
+        let t0 = std::time::Instant::now();
         global().drain_dead();
+        let t1 = std::time::Instant::now();
         if residency_on() {
             if BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }
             global().residency_step(StepBudget::DEFAULT);
         }
+        let t2 = std::time::Instant::now();
         source_tick(global());
+        let t3 = std::time::Instant::now();
         // WP-M20e: the overlapped reads that have completed since: their
         // writes end here (no backend lock is held at a title entry point).
         crate::kernel_writes::reap_done();
+        let t4 = std::time::Instant::now();
         crate::vk_hostmem::tick();
         audit_tick();
+        let t5 = std::time::Instant::now();
+        SUB_NS[0].fetch_add(t1.saturating_duration_since(t0).as_nanos() as u64, Relaxed);
+        SUB_NS[1].fetch_add(t2.saturating_duration_since(t1).as_nanos() as u64, Relaxed);
+        SUB_NS[2].fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Relaxed);
+        SUB_NS[3].fetch_add(t4.saturating_duration_since(t3).as_nanos() as u64, Relaxed);
+        SUB_NS[4].fetch_add(t5.saturating_duration_since(t4).as_nanos() as u64, Relaxed);
+        CALLS.fetch_add(1, Relaxed);
+        if let Ok(mut g) = LAST_LOG.try_lock()
+            && g.is_none_or(|t| t5.saturating_duration_since(t).as_secs() >= 10)
+        {
+            *g = Some(t5);
+            let calls = CALLS.swap(0, Relaxed);
+            let d = SUB_NS[0].swap(0, Relaxed) as f64 / 1e6;
+            let r = SUB_NS[1].swap(0, Relaxed) as f64 / 1e6;
+            let s = SUB_NS[2].swap(0, Relaxed) as f64 / 1e6;
+            let k = SUB_NS[3].swap(0, Relaxed) as f64 / 1e6;
+            let o = SUB_NS[4].swap(0, Relaxed) as f64 / 1e6;
+            tracing::info!(
+                calls,
+                drain_dead_ms = %format_args!("{d:.1}"),
+                residency_ms = %format_args!("{r:.1}"),
+                source_tick_ms = %format_args!("{s:.1}"),
+                reap_done_ms = %format_args!("{k:.1}"),
+                other_ms = %format_args!("{o:.1}"),
+                "vk title_entry split (10 s totals)"
+            );
+        }
     }
 }
 

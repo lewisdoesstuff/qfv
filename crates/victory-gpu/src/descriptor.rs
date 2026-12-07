@@ -619,7 +619,7 @@ fn take_ring_write_watch_pages() -> Vec<SyncPage> {
             continue;
         }
         let step = u64::from(step);
-        query_ring_write_watch(o_from, o_to, |pf, pt| {
+        query_ring_write_watch(o_from, o_to, false, |pf, pt| {
             let mut page = pf & !(crate::watch::PAGE - 1);
             while page < pt {
                 let from = page.max(pf);
@@ -639,8 +639,13 @@ fn take_ring_write_watch_pages() -> Vec<SyncPage> {
 }
 
 #[cfg(all(windows, feature = "vk"))]
-fn query_ring_write_watch(o_from: usize, o_to: usize, on_range: impl FnMut(usize, usize)) {
-    crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, on_range);
+fn query_ring_write_watch(
+    o_from: usize,
+    o_to: usize,
+    drain_full: bool,
+    on_range: impl FnMut(usize, usize),
+) {
+    crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -830,7 +835,7 @@ fn sync_heaps_vk_with(threads: usize) {
                                 "vk sync_heaps_vk: watching descriptor heap ring overlap via GetWriteWatch"
                             );
                         }
-                        query_ring_write_watch(o_from, o_to, |pf, pt| {
+                        query_ring_write_watch(o_from, o_to, true, |pf, pt| {
                             out.push((pf, pt));
                         });
                     }

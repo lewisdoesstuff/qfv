@@ -30,7 +30,10 @@
 //! caller's own barrier to `ACCELERATION_STRUCTURE_BUILD_KHR` / `SHADER_READ`.
 //! A refit in place must not overlap ray queries still reading the BLAS.
 
-use ash::vk;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use ash::vk::{self, Handle};
 
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
@@ -68,6 +71,19 @@ pub struct Instance {
     pub blas: vk::DeviceAddress,
 }
 
+/// Storage backing an [`Accel`]: either a sub-allocated 256-byte-aligned slice
+/// inside a shared 16 MiB slab buffer, or a dedicated buffer for large (> 8 MiB)
+/// structures (or when `VICTORY_VK_RT_SLAB=0`).
+enum AccelStore {
+    Dedicated(Buf),
+    Slab {
+        dev_key: u64,
+        slab_id: u64,
+        offset: u64,
+        len: u64,
+    },
+}
+
 /// A built acceleration structure and its storage buffer.
 pub struct Accel {
     pub handle: vk::AccelerationStructureKHR,
@@ -75,7 +91,7 @@ pub struct Accel {
     pub ty: vk::AccelerationStructureTypeKHR,
     /// Bytes of storage.
     pub size: u64,
-    store: Buf,
+    store: AccelStore,
 }
 
 impl std::fmt::Debug for Accel {
@@ -299,28 +315,227 @@ impl Drop for BuildScratch {
 // ---------------------------------------------------------------------------
 // Storage and recording
 
+/// `VkAccelerationStructureCreateInfoKHR::offset` must be a multiple of 256.
+const ACCEL_OFFSET_ALIGN: u64 = 256;
+/// Size of each shared `DEVICE_LOCAL` slab buffer for sub-allocated BLAS/TLAS
+/// storage. Keeping ~30 slabs instead of ~3,500 individual `VkDeviceMemory`
+/// allocations eliminates WDDM per-submit residency-list overhead in
+/// `vkQueueSubmit2` (-12 to -18 ms/f in BLAS-heavy scenes like `house`).
+const ACCEL_SLAB_BYTES: u64 = 16 << 20;
+/// Allocations larger than this use a dedicated `dev.buffer(...)`.
+const ACCEL_SLAB_MAX_ALLOC: u64 = 8 << 20;
+
+fn accel_slab_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RT_SLAB")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
+struct AccelFreeList {
+    /// Sorted, non-overlapping `(offset, len)` free ranges.
+    free: Vec<(u64, u64)>,
+    live: usize,
+}
+
+impl AccelFreeList {
+    fn new(cap: u64) -> Self {
+        Self {
+            free: vec![(0, cap)],
+            live: 0,
+        }
+    }
+
+    fn alloc(&mut self, len: u64) -> Option<u64> {
+        for i in 0..self.free.len() {
+            let (off, flen) = self.free[i];
+            if flen >= len {
+                if flen == len {
+                    self.free.remove(i);
+                } else {
+                    self.free[i] = (off + len, flen - len);
+                }
+                self.live += 1;
+                return Some(off);
+            }
+        }
+        None
+    }
+
+    fn free(&mut self, off: u64, len: u64) {
+        debug_assert!(self.live > 0);
+        self.live -= 1;
+        let idx = self.free.partition_point(|&(o, _)| o < off);
+        self.free.insert(idx, (off, len));
+        // Coalesce with next range if adjacent.
+        if idx + 1 < self.free.len() {
+            let (o0, l0) = self.free[idx];
+            let (o1, l1) = self.free[idx + 1];
+            if o0 + l0 == o1 {
+                self.free[idx] = (o0, l0 + l1);
+                self.free.remove(idx + 1);
+            }
+        }
+        // Coalesce with previous range if adjacent.
+        if idx > 0 {
+            let (o0, l0) = self.free[idx - 1];
+            let (o1, l1) = self.free[idx];
+            if o0 + l0 == o1 {
+                self.free[idx - 1] = (o0, l0 + l1);
+                self.free.remove(idx);
+            }
+        }
+    }
+}
+
+struct AccelSlab {
+    id: u64,
+    buf: Buf,
+    list: AccelFreeList,
+}
+
+#[derive(Default)]
+struct AccelSlabPool {
+    next_id: u64,
+    by_dev: HashMap<u64, Vec<AccelSlab>>,
+}
+
+impl AccelSlabPool {
+    fn alloc(&mut self, dev: &Device, size: u64) -> Result<(vk::Buffer, u64, AccelStore)> {
+        let aligned = size.max(1).next_multiple_of(ACCEL_OFFSET_ALIGN);
+        let dev_key = dev.device.handle().as_raw();
+        let slabs = self.by_dev.entry(dev_key).or_default();
+        for s in slabs.iter_mut() {
+            if let Some(offset) = s.list.alloc(aligned) {
+                return Ok((
+                    s.buf.buffer,
+                    offset,
+                    AccelStore::Slab {
+                        dev_key,
+                        slab_id: s.id,
+                        offset,
+                        len: aligned,
+                    },
+                ));
+            }
+        }
+        let buf = dev
+            .buffer(
+                ACCEL_SLAB_BYTES,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .map_err(Error::Other)?;
+        self.next_id += 1;
+        let slab_id = self.next_id;
+        let mut list = AccelFreeList::new(ACCEL_SLAB_BYTES);
+        let offset = list
+            .alloc(aligned)
+            .expect("aligned <= ACCEL_SLAB_MAX_ALLOC < ACCEL_SLAB_BYTES");
+        let handle = buf.buffer;
+        slabs.push(AccelSlab { id: slab_id, buf, list });
+        Ok((
+            handle,
+            offset,
+            AccelStore::Slab {
+                dev_key,
+                slab_id,
+                offset,
+                len: aligned,
+            },
+        ))
+    }
+
+    fn free(&mut self, dev: &Device, dev_key: u64, slab_id: u64, offset: u64, len: u64) {
+        let Some(slabs) = self.by_dev.get_mut(&dev_key) else {
+            return;
+        };
+        if let Some(s) = slabs.iter_mut().find(|s| s.id == slab_id) {
+            s.list.free(offset, len);
+        }
+        let total_live: usize = slabs.iter().map(|s| s.list.live).sum();
+        if total_live == 0 {
+            // Free every slab when nothing is live (keeps tests/teardown VVL-clean).
+            for s in slabs.drain(..) {
+                dev.free(&s.buf);
+            }
+            self.by_dev.remove(&dev_key);
+            return;
+        }
+        // Keep at most 1 empty slab as hysteresis to avoid alloc/free thrash at
+        // slab boundaries; free any additional empty slabs immediately.
+        let mut empty_seen = 0usize;
+        let mut i = 0;
+        while i < slabs.len() {
+            if slabs[i].list.live == 0 {
+                empty_seen += 1;
+                if empty_seen > 1 {
+                    let s = slabs.swap_remove(i);
+                    dev.free(&s.buf);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+fn accel_slab_pool() -> &'static Mutex<AccelSlabPool> {
+    static POOL: OnceLock<Mutex<AccelSlabPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(AccelSlabPool::default()))
+}
+
+fn free_store(dev: &Device, store: AccelStore) {
+    match store {
+        AccelStore::Dedicated(b) => dev.free(&b),
+        AccelStore::Slab {
+            dev_key,
+            slab_id,
+            offset,
+            len,
+        } => {
+            accel_slab_pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .free(dev, dev_key, slab_id, offset, len);
+        }
+    }
+}
+
 fn create(
     dev: &Device,
     f: &ash::khr::acceleration_structure::Device,
     ty: vk::AccelerationStructureTypeKHR,
     size: u64,
 ) -> Result<Accel> {
-    let store = dev
-        .buffer(
-            size,
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .map_err(Error::Other)?;
+    let (buffer, offset, store) = if accel_slab_enabled() && size <= ACCEL_SLAB_MAX_ALLOC {
+        accel_slab_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(dev, size)?
+    } else {
+        let b = dev
+            .buffer(
+                size,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .map_err(Error::Other)?;
+        let handle = b.buffer;
+        (handle, 0, AccelStore::Dedicated(b))
+    };
     let ci = vk::AccelerationStructureCreateInfoKHR::default()
-        .buffer(store.buffer)
+        .buffer(buffer)
+        .offset(offset)
         .size(size)
         .ty(ty);
     // SAFETY: valid create info on our buffer.
     let handle = match unsafe { f.create_acceleration_structure(&ci, None) } {
         Ok(h) => h,
         Err(r) => {
-            dev.free(&store);
+            free_store(dev, store);
             return Err(Error::vk("vkCreateAccelerationStructureKHR", r));
         }
     };
@@ -347,7 +562,7 @@ pub fn destroy(dev: &Device, a: Accel) {
         // SAFETY: ours, no longer in use (the caller's contract).
         unsafe { f.destroy_acceleration_structure(a.handle, None) };
     }
-    dev.free(&a.store);
+    free_store(dev, a.store);
 }
 
 /// Makes builds and refits before it visible to later builds and to ray
@@ -1026,6 +1241,27 @@ mod tests {
         assert_eq!(bump(0x1000, 1000, 0, 1000, 256), Some((0, 1000)));
         assert_eq!(bump(0x1000, 1000, 0, 1001, 256), None);
         assert_eq!(bump(u64::MAX - 8, 1000, 0, 10, 256), None);
+    }
+
+    #[test]
+    fn vk_cpu_accel_free_list_coalesces_and_reuses() {
+        let mut fl = AccelFreeList::new(1024);
+        assert_eq!(fl.alloc(256), Some(0));
+        assert_eq!(fl.alloc(512), Some(256));
+        assert_eq!(fl.alloc(256), Some(768));
+        assert_eq!(fl.alloc(256), None);
+        assert_eq!(fl.live, 3);
+        // Free first and last (non-adjacent).
+        fl.free(0, 256);
+        fl.free(768, 256);
+        assert_eq!(fl.free, vec![(0, 256), (768, 256)]);
+        // Free middle: should coalesce all three back into (0, 1024).
+        fl.free(256, 512);
+        assert_eq!(fl.live, 0);
+        assert_eq!(fl.free, vec![(0, 1024)]);
+        // Re-allocate full span.
+        assert_eq!(fl.alloc(1024), Some(0));
+        assert_eq!(fl.live, 1);
     }
 
     #[repr(C)]

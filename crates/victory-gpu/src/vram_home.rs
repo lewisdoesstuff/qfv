@@ -866,12 +866,30 @@ impl RingDirtyHub {
     }
 }
 
+/// Wave 119: when `VICTORY_VK_RING_SINGLE_WW` is on (default ON),
+/// `sync_heaps_vk`'s `GetWriteWatch` drains the entire `[0..174 MiB)` ring once
+/// per ECL (populating both `desc_dirty` and `vram_dirty`), so the immediately
+/// following `take_vk_ring_vram_dirty_spans` in the same ECL skips its second
+/// kernel `GetWriteWatch` syscall completely.
+#[cfg(all(windows, feature = "vk"))]
+fn ring_single_ww() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RING_SINGLE_WW").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 /// Drains OS write-watch bits and reports dirty ranges overlapping `[o_from, o_to)`
 /// to `descriptor.rs`, clearing only `desc_dirty` for those pages (leaving `vram_dirty` intact).
+/// When `drain_full` is true (called on ECL entry after the title has closed the
+/// command list) and `VICTORY_VK_RING_SINGLE_WW` is enabled, drains the entire
+/// ring in one `GetWriteWatch` syscall so `take_vk_ring_vram_dirty_spans` needs
+/// no second syscall in the same ECL.
 #[cfg(all(windows, feature = "vk"))]
 pub(crate) fn query_vk_ring_desc_dirty(
     o_from: usize,
     o_to: usize,
+    drain_full: bool,
     mut on_range: impl FnMut(usize, usize),
 ) {
     if o_from >= o_to {
@@ -881,13 +899,20 @@ pub(crate) fn query_vk_ring_desc_dirty(
     let Some(hub) = g.as_mut() else {
         return;
     };
-    hub.drain_os_range(o_from, o_to);
-    if o_from <= hub.base && o_to > hub.base {
-        hub.desc_drained_end = o_to.min(hub.base.saturating_add(hub.len)) & !(RING_OS_PAGE - 1);
+    let ring_end = hub.base.saturating_add(hub.len);
+    if drain_full && ring_single_ww() {
+        hub.drain_os();
+        hub.desc_drained_end = ring_end;
         hub.desc_drained_at = Some(std::time::Instant::now());
+    } else {
+        hub.drain_os_range(o_from, o_to);
+        if o_from <= hub.base && o_to > hub.base {
+            hub.desc_drained_end = o_to.min(ring_end) & !(RING_OS_PAGE - 1);
+            hub.desc_drained_at = Some(std::time::Instant::now());
+        }
     }
     let f = o_from.max(hub.base);
-    let t = o_to.min(hub.base.saturating_add(hub.len));
+    let t = o_to.min(ring_end);
     if f >= t {
         return;
     }
@@ -937,7 +962,17 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
         })
     };
     let end = hub.base.saturating_add(hub.len);
-    if skip_desc_ww
+    if ring_single_ww()
+        && hub.desc_drained_end >= end
+        && hub
+            .desc_drained_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(10))
+    {
+        // Already drained the entire `[0..174 MiB)` ring on this ECL entry in
+        // `query_vk_ring_desc_dirty`; consume `vram_dirty` with zero syscall!
+        hub.desc_drained_end = 0;
+        hub.desc_drained_at = None;
+    } else if skip_desc_ww
         && hub.desc_drained_end > hub.base
         && hub.desc_drained_end < end
         && hub
