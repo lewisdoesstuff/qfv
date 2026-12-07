@@ -11,38 +11,42 @@
 //! # The program
 //!
 //! One workgroup of 16 invocations per stream, invocation `j` the stream's
-//! rANS lane `j` (lanes past the layout's 12 or 16 idle). The CPU runs the
-//! schedule one lane after another; here each round is:
+//! rANS lane `j` (lanes past the layout's 12 or 16 idle), all 16 in one
+//! subgroup with lane index `j` (checked at the start of each workgroup:
+//! otherwise the stream reports failure and the CPU decodes it). The CPU
+//! runs the schedule one lane after another; here each round is:
 //!
 //! 1. every lane not stalled steps (header, length or payload byte; at most
 //!    one symbol), on its own state;
-//! 2. the lanes that want a byte set their bit in a shared mask; after a
-//!    barrier each counts the wanting lanes before it (`prefix`): the CPU's
-//!    lanes take bytes in lane order, at most [`ROUND_BYTES`] a round and
-//!    none past the stream's end, so lane `j` takes byte `in + prefix` iff
-//!    `prefix < min(8, len - in)`, and had `min(prefix, 8, len - in)` bytes
-//!    taken before it (its stall test);
-//! 3. lanes that hold a symbol and are not stalled deliver it (an atomic OR
-//!    into the block's record in shared memory: neighbouring lanes write
-//!    neighbouring bytes), and flag it; after a second barrier every
-//!    invocation folds the flags into the same `done` mask, block position
-//!    and idle count. A whole block's record goes out in words (each record
-//!    byte is written once, so the output needs no clearing).
+//! 2. the lanes that want a byte are a ballot; each counts the wanting lanes
+//!    before it (`prefix`): the CPU's lanes take bytes in lane order, at
+//!    most [`ROUND_BYTES`] a round and none past the stream's end, so lane
+//!    `j` takes byte `in + prefix` iff `prefix < min(8, len - in)`, and had
+//!    `min(prefix, 8, len - in)` bytes taken before it (its stall test);
+//! 3. lanes that hold a symbol and are not stalled deliver it into their
+//!    own register (row `r` of the block in byte `r`), and are a second
+//!    ballot, which every invocation folds into the same `done` mask, row,
+//!    block and idle count. A whole block's record is gathered from the
+//!    lanes' registers through shared memory and goes out in words (each
+//!    record byte is written once, so the output needs no clearing).
 //!
-//! Every invocation computes the round's shared values from the same shared
-//! flags, so the loop's condition and the barriers stay uniform.
+//! Every invocation folds the same ballots, so the loop stays uniform: a
+//! round has no barrier and no shared atomic (barriers come only at a
+//! window refill and a block's end, both uniform).
 //!
 //! A stream's rounds run one after another, each a chain of dependent
 //! steps, so a batch takes as long as its longest stream's rounds: nothing
-//! a round reads is outside shared memory. The models are loaded once per
-//! workgroup ([`MODEL_WORDS`] each, 18.5 KiB in all; a symbol's bucket is a
-//! count of the bucket starts at or below its slot, the CPU's "last bucket
-//! starting at or below", without the CPU's window table); the stream is
-//! read through a 256-byte window, refilled every 30-odd rounds; the
-//! round's flags are bit masks, two of each by the round's parity. A stream
-//! that stalls (four rounds with nothing read or delivered, the CPU's
-//! "ends early or is corrupt") stops and reports failure; its request is
-//! decoded on the CPU, which reports the error as before.
+//! a round reads is outside registers and shared memory. The models are
+//! loaded once per workgroup ([`MODEL_WORDS`] each, 18.5 KiB in all; a
+//! symbol's bucket is a count of the bucket starts at or below its slot,
+//! the CPU's "last bucket starting at or below", without the CPU's window
+//! table; the division is a 32-bit multiply by the reciprocal). The stream
+//! is read through a 256-byte window in shared memory, refilled every
+//! 30-odd rounds. (Shuffles with per-lane indices, for the window held in
+//! registers and for the block's gather, measured 55% slower on the card.)
+//! A stream that stalls (four rounds with nothing read or delivered, the
+//! CPU's "ends early or is corrupt") stops and reports failure; its request
+//! is decoded on the CPU, which reports the error as before.
 //!
 //! # Buffers (device addresses in the push block, no descriptors)
 //!
@@ -51,9 +55,10 @@
 //! - output: one result word per stream (0 ok, 1 failed), then the records.
 //!
 //! The program is `bcpack_gpu.hlsl`, compiled by dxc into [`spv::SPIRV`].
-//! Capabilities: `Shader`, `Int64` (the reciprocal multiply),
-//! `PhysicalStorageBufferAddresses` (no 8-bit storage, no subgroup
-//! operations).
+//! Capabilities: `Shader`, `Int64` (device addresses),
+//! `PhysicalStorageBufferAddresses`, `GroupNonUniform` with `Vote` and
+//! `Ballot` ([`BcpackGpu::new`] checks the card offers them in compute, on
+//! subgroups of at least 16; no 8-bit storage).
 
 use ash::vk;
 use victory_formats::bcpack::{Layout, RANS_BUCKETS, RANS_MODELS, RANS_ROUND_BYTES, Tables};
@@ -206,6 +211,29 @@ impl BcpackGpu {
             .queues
             .background
             .ok_or("the device has no background queue (fewer than 4 in the family)")?;
+        // The program's subgroup operations, in compute, on subgroups of at
+        // least 16 (its own check at run time covers the rest).
+        let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+        // SAFETY: `pdev` is the device's physical device; `sub` is chained
+        // for the call only.
+        unsafe {
+            dev.instance.get_physical_device_properties2(
+                dev.pdev,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sub),
+            )
+        };
+        let ops = vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::VOTE
+            | vk::SubgroupFeatureFlags::BALLOT;
+        if !sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+            || !sub.supported_operations.contains(ops)
+            || sub.subgroup_size < LANES
+        {
+            return Err(format!(
+                "subgroups unfit: size {}, stages {:?}, operations {:?}",
+                sub.subgroup_size, sub.supported_stages, sub.supported_operations
+            ));
+        }
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_DST
             | vk::BufferUsageFlags::TRANSFER_SRC;
@@ -264,7 +292,7 @@ impl BcpackGpu {
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
                         .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-                        .queue_family_index(dev.queues.family),
+                        .queue_family_index(dev.queues.background_family),
                     None,
                 )
                 .map_err(|r| free(format!("vkCreateCommandPool: {r}")))?;

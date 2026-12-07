@@ -109,6 +109,13 @@ impl Textures {
     pub(crate) fn note_use_id(&self, id: TextureId, frame: u32) {
         if let Some(card) = self.card.get() {
             card.policy().note_use(id, frame);
+            if super::is_maybe_shrunk(id)
+                && let Some(vk) = self.by_id(id)
+                && vk.first_level() > 0
+                && !vk.queued.load(Relaxed)
+            {
+                self.note_use(&vk);
+            }
         }
     }
 

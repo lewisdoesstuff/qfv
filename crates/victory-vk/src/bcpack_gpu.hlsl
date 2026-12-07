@@ -4,19 +4,22 @@
 // SPIR-V is bcpack_gpu_spv.rs (its header has the dxc command).
 //
 // One workgroup of 16 invocations per stream, invocation j the stream's
-// rANS lane j (lanes past the layout's 12 or 16 idle). Each round:
+// rANS lane j (lanes past the layout's 12 or 16 idle), all 16 in one
+// subgroup (checked first: otherwise every stream reports failure and the
+// CPU decodes it). Each round:
 //  1. every lane not stalled steps on its own state;
-//  2. lanes that want a byte set their bit; each counts the wanting lanes
-//     before it (`prefix`): lane j takes byte `in + prefix` iff
+//  2. the lanes that want a byte are a ballot; each counts the wanting
+//     lanes before it (`prefix`): lane j takes byte `in + prefix` iff
 //     prefix < min(8, len - in), as the CPU's lane-order schedule;
-//  3. lanes holding a symbol and not stalled deliver it into the block's
-//     record (groupshared, stored whole once the block is complete).
-// Every invocation folds the same shared flags, so the loop and the
-// barriers stay uniform.
-//
-// A round is a chain of dependent steps, so everything it reads is in
-// shared memory: the models (loaded once per workgroup), a window of the
-// stream (refilled every 30-odd rounds), and the round's flags as bit masks.
+//  3. lanes holding a symbol and not stalled deliver it into their part of
+//     the block's record (a register), and are a second ballot.
+// Every invocation folds the same ballots, so the loop stays uniform; a
+// round has no barrier and no shared atomic. A round is a chain of
+// dependent steps, so all it reads is in registers or shared memory: the
+// models (loaded once per workgroup) and a 256-byte window of the stream
+// (refilled every 30-odd rounds, between two barriers). A whole block goes
+// through shared memory into words (between two barriers): measured faster
+// on the card than shuffles with per-lane indices, for the window too.
 
 #define LANES 16u
 #define HEADER_WORDS 8u
@@ -28,7 +31,7 @@
 #define AT_RECIP_HI 28u
 #define RANS_LOW 0x1000000u
 #define ROUND_BYTES 8u
-#define WINDOW_WORDS 64u // 256 bytes of the stream
+#define WINDOW_WORDS 64u // 256 bytes of the stream, 4 words a lane
 
 struct Push {
     uint64_t tables;
@@ -40,14 +43,10 @@ struct Push {
 
 // Every model (18.5 KiB).
 groupshared uint models[MODELS * MODEL_WORDS];
-// Stream bytes [window_at, window_at + 256), as words.
+// 256 bytes of the stream from `window_at`.
 groupshared uint window[WINDOW_WORDS];
-// The round's wanting and delivering lanes, one bit each; two of each, by
-// the round's parity (one is cleared while the other is in use).
-groupshared uint wants[2];
-groupshared uint delivered[2];
-// The current block's record (at most 16 lanes x 2 symbols = 32 bytes).
-groupshared uint record[8];
+// A whole block's symbols, lane j's in word j (row r in byte r).
+groupshared uint gather[LANES];
 
 uint in_word(uint i) { return vk::RawBufferLoad<uint>(p.input + 4ull * i); }
 
@@ -66,6 +65,12 @@ struct Lane {
     uint x;
     uint left;
 };
+
+// floor(a * r / 2^32) for a < 2^16, in 32-bit arithmetic: r = hi 2^16 + lo
+// gives a hi 2^16 + a lo, and a hi + (a lo >> 16) < 2^32.
+uint mul_hi16(uint a, uint r) {
+    return (a * (r >> 16) + ((a * (r & 0xffffu)) >> 16)) >> 16;
+}
 
 // `Lane::step` of bcpack.rs: take the latched byte (header, length or
 // payload) and decode at most one symbol.
@@ -124,11 +129,11 @@ void step(inout Lane l) {
             rem = slot - 1u;
         } else {
             // Bucket b holds 2^(b-1) symbols of frequency f[b]; the
-            // reciprocal ceil(2^32 / f) divides exactly below 2^16.
+            // reciprocal ceil(2^32 / f) (hi 1 only for f = 1) divides
+            // exactly below 2^16.
             uint offset = slot - models[base + AT_START + b];
-            uint64_t recip = (uint64_t)models[base + AT_RECIP_LO + b]
-                | ((uint64_t)models[base + AT_RECIP_HI + b] << 32);
-            uint q = (uint)(((uint64_t)offset * recip) >> 32);
+            uint q = mul_hi16(offset, models[base + AT_RECIP_LO + b])
+                + offset * models[base + AT_RECIP_HI + b];
             f = models[base + b];
             sym = (1u << (b - 1u)) + q;
             rem = offset - q * f;
@@ -149,20 +154,28 @@ void step(inout Lane l) {
     }
 }
 
-// Window words of the stream from `at` (a multiple of 4); words past its
+// Word `i` of the stream from byte `at` (a multiple of 4); words past its
 // end read as 0 (never past the input buffer).
-void fill_window(uint j, uint src_at, uint src_len, uint at) {
-    [unroll] for (uint k = 0u; k < WINDOW_WORDS / LANES; k++) {
-        uint i = j + k * LANES;
-        uint byte = at + 4u * i;
-        window[i] = byte < src_len ? in_word((src_at + byte) >> 2) : 0u;
-    }
+uint window_word(uint src_at, uint src_len, uint at, uint i) {
+    uint byte = at + 4u * i;
+    return byte < src_len ? in_word((src_at + byte) >> 2) : 0u;
 }
 
 [numthreads(16, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint j = local.x;
     uint h = group.x * HEADER_WORDS;
+    uint result_at = in_word(h + 7u);
+    // The rounds below need the 16 invocations to be one subgroup, lane
+    // index = invocation index; otherwise the CPU decodes.
+    bool one_wave = WaveActiveCountBits(true) == LANES
+        && WaveActiveAllTrue(WaveGetLaneIndex() == j);
+    if (!one_wave) {
+        if (j == 0u) {
+            vk::RawBufferStore<uint>(p.output + 4ull * result_at, 1u);
+        }
+        return;
+    }
     uint src_at = in_word(h);
     uint src_len = in_word(h + 1u);
     uint rec_at = in_word(h + 2u);
@@ -170,11 +183,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint widths_lo = in_word(h + 4u);
     uint widths_hi = in_word(h + 5u);
     uint shape = in_word(h + 6u);
-    uint result_at = in_word(h + 7u);
     uint lanes = shape & 0xffu;
     uint per = shape >> 8;
     uint stride = lanes * per;
-    uint target = blocks * per;
     bool active = j < lanes;
     uint full = (1u << lanes) - 1u;
     uint my_bit = 1u << j;
@@ -188,14 +199,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         models[4u * i + 2u] = v.z;
         models[4u * i + 3u] = v.w;
     }
+    // The window, each lane four of its words.
     uint window_at = 0u;
-    fill_window(j, src_at, src_len, 0u);
-    if (j < 8u) {
-        record[j] = 0u;
-    }
-    if (j < 2u) {
-        wants[j] = 0u;
-        delivered[j] = 0u;
+    [unroll] for (uint k = 0u; k < WINDOW_WORDS / LANES; k++) {
+        window[j + LANES * k] = window_word(src_at, src_len, 0u, j + LANES * k);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -214,19 +221,23 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     l.x = 0u;
     l.left = 0u;
 
-    uint pos = 0u;     // symbol rows done (blocks * per in all)
+    uint block = 0u;   // blocks done
+    uint row = 0u;     // this block's symbol rows done (of `per`)
+    uint mine = 0u;    // this lane's symbols of the block, row r in byte r
     uint done = 0u;    // lanes that delivered this row
     uint idle = 0u;
     uint in_pos = 0u;
     uint failed = 0u;
-    uint parity = 0u;
-    while (pos < target && failed == 0u) {
-        // The round reads at most bytes in_pos .. in_pos + 7: the window
-        // moves before they leave it (its last readers passed the previous
-        // round's second barrier; this round's first orders the fill).
+    while (block < blocks && failed == 0u) {
+        // The round reads at most bytes in_pos .. in_pos + 7.
+        // (Uniform: every invocation has the same `in_pos`.)
         if (in_pos + ROUND_BYTES > window_at + 4u * WINDOW_WORDS) {
             window_at = in_pos & ~3u;
-            fill_window(j, src_at, src_len, window_at);
+            GroupMemoryBarrierWithGroupSync();
+            [unroll] for (uint k = 0u; k < WINDOW_WORDS / LANES; k++) {
+                window[j + LANES * k] = window_word(src_at, src_len, window_at, j + LANES * k);
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
         // 1. Step.
         if (active && !l.stalled) {
@@ -235,17 +246,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         // 2. Bytes, in lane order.
         bool waiting = l.has_out && (done & my_bit) != 0u;
         bool want = active && l.need && !waiting;
-        if (want) {
-            InterlockedOr(wants[parity], my_bit);
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // The other parity's flags were last read before this round's
-        // barrier and are next written after the next one.
-        if (j == 0u) {
-            wants[parity ^ 1u] = 0u;
-            delivered[parity ^ 1u] = 0u;
-        }
-        uint wanting = wants[parity];
+        uint wanting = WaveActiveBallot(want).x;
         uint prefix = countbits(wanting & below);
         uint total = countbits(wanting);
         uint cap = min(ROUND_BYTES, src_len - in_pos);
@@ -255,32 +256,42 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             l.has_latch = true;
         }
         l.stalled = (l.need && min(prefix, cap) >= ROUND_BYTES) || waiting;
-        // 3. Deliveries into this row of the block's record.
+        // 3. Deliveries into this row of the block.
         bool deliver = active && !l.stalled && l.has_out;
         if (deliver) {
-            uint at = pos % per + j * per;
-            InterlockedOr(record[at >> 2], l.out_ << ((at & 3u) * 8u));
-            InterlockedOr(delivered[parity], my_bit);
+            mine |= l.out_ << (row * 8u);
             l.has_out = false;
         }
+        uint mask = WaveActiveBallot(deliver).x;
         uint taken = min(total, cap);
         in_pos += taken;
-        GroupMemoryBarrierWithGroupSync();
-        uint mask = delivered[parity];
-        parity ^= 1u;
         done |= mask;
         bool moved = mask != 0u;
         if (done == full) {
-            pos += 1u;
-            if (pos % per == 0u) {
-                // The block is whole: its record goes out (stride is a
-                // multiple of 4), and the next one starts empty (ordered
-                // before the next deliveries by the next round's barrier).
-                if (j < stride / 4u) {
-                    uint at = rec_at + (pos / per - 1u) * stride + 4u * j;
-                    vk::RawBufferStore<uint>(p.output + (uint64_t)at, record[j]);
-                    record[j] = 0u;
+            row += 1u;
+            if (row == per) {
+                // The block is whole: byte b of its record is lane b / per's
+                // row b % per; lane j makes and stores word j.
+                // (Uniform: every invocation folds the same ballots.)
+                gather[j] = mine;
+                GroupMemoryBarrierWithGroupSync();
+                uint word;
+                if (per == 1u) {
+                    uint b = 4u * (j & 3u);
+                    word = gather[b] | (gather[b + 1u] << 8) | (gather[b + 2u] << 16)
+                        | (gather[b + 3u] << 24);
+                } else {
+                    uint b = 2u * (j & 7u);
+                    word = gather[b] | (gather[b + 1u] << 16);
                 }
+                GroupMemoryBarrierWithGroupSync();
+                if (j < stride / 4u) {
+                    uint at = rec_at + block * stride + 4u * j;
+                    vk::RawBufferStore<uint>(p.output + (uint64_t)at, word);
+                }
+                mine = 0u;
+                row = 0u;
+                block += 1u;
             }
             done = 0u;
             moved = true;

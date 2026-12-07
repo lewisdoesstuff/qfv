@@ -22,16 +22,22 @@ pub struct Queues {
     pub transfer: vk::Queue,
     /// How many distinct title queues there are (3; 1 on a software device).
     pub count: u32,
-    /// A fourth queue of the family, outside the submitter and the title's
+    /// A background compute queue, outside the submitter and the title's
     /// timelines, for background compute that must never wait behind title
-    /// work nor hold it up (DirectStorage's GPU BCPack, B2 Phase 2a). One
-    /// owner submits on it, under its own lock. `None` when the family has
-    /// only three queues (and on a software device).
+    /// work nor hold it up (DirectStorage's GPU BCPack, B2 Phase 2a). Prefers
+    /// a dedicated compute-only queue family (NVIDIA family 2 / AMD async
+    /// compute) at priority 0.0 so it runs concurrently with graphics instead
+    /// of time-slicing on family 0; falls back to family 0's 4th queue at
+    /// priority 0.0 when no compute-only family exists. `None` on devices with
+    /// fewer than 4 queues and no compute-only family.
     pub background: Option<vk::Queue>,
+    /// Queue family index of [`Queues::background`] (equals [`Queues::family`]
+    /// when using the 4th-queue fallback or when `background` is `None`).
+    pub background_family: u32,
 }
 
-/// Queues asked of the family when it has them: the three title queues and
-/// [`Queues::background`].
+/// Queues asked of the family when it has them (when no dedicated compute-only
+/// family is present): the three title queues and [`Queues::background`].
 pub const WANTED: u32 = 4;
 
 /// What every queue of the family must do.
@@ -69,19 +75,48 @@ impl Queues {
         Ok((family as u32, count))
     }
 
+    /// Finds a dedicated compute-only queue family (COMPUTE without GRAPHICS,
+    /// e.g. NVIDIA family 2 / AMD async compute) for [`Queues::background`].
+    pub fn find_compute_only(
+        instance: &ash::Instance,
+        pdev: vk::PhysicalDevice,
+        main_family: u32,
+    ) -> Option<u32> {
+        // SAFETY: plain query.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        families.iter().enumerate().find_map(|(i, f)| {
+            let idx = i as u32;
+            (idx != main_family
+                && f.queue_count >= 1
+                && f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .then_some(idx)
+        })
+    }
+
     /// The queues of a device made with `find`'s answer (`count` queues of
-    /// `family`); with fewer than 3, the later names reuse the last queue;
-    /// the fourth, if made, is [`Queues::background`].
-    pub fn get(device: &ash::Device, family: u32, count: u32) -> Queues {
+    /// `family`, plus an optional dedicated compute-only `bg_family` with 1
+    /// queue).
+    pub fn get(
+        device: &ash::Device,
+        family: u32,
+        count: u32,
+        bg_family: Option<u32>,
+    ) -> Queues {
         // SAFETY: queues the device was made with.
         let q = |i: u32| unsafe { device.get_device_queue(family, i.min(count.max(1) - 1)) };
+        let (background, background_family) = match bg_family {
+            Some(bf) => (Some(unsafe { device.get_device_queue(bf, 0) }), bf),
+            None => ((count >= WANTED).then(|| q(3)), family),
+        };
         Queues {
             family,
             graphics: q(0),
             compute: q(1),
             transfer: q(2),
             count: count.min(3),
-            background: (count >= WANTED).then(|| q(3)),
+            background,
+            background_family,
         }
     }
 }

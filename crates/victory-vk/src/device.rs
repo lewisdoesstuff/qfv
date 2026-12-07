@@ -802,11 +802,29 @@ impl Device {
         let name_ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
         let (family, count) =
             queues::Queues::find(&instance, pdev).map_err(|e| format!("queues: {e}"))?;
-        // The title's three queues, then the background queue below them.
-        let prio = [1.0f32, 1.0, 1.0, 0.5];
-        let qci = [vk::DeviceQueueCreateInfo::default()
+        let bg_family = queues::Queues::find_compute_only(&instance, pdev, family);
+        // When a dedicated compute-only queue family exists, take 3 title
+        // queues on `family` and 1 background compute queue at priority 0.0 on
+        // `bg_family` so it runs concurrently with graphics rather than
+        // time-slicing on family 0. Otherwise take 4 queues on `family` with
+        // the 4th at priority 0.0.
+        let main_count = if bg_family.is_some() {
+            count.min(3)
+        } else {
+            count
+        };
+        let prio = [1.0f32, 1.0, 1.0, 0.0];
+        let bg_prio = [0.0f32];
+        let mut qci = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
-            .queue_priorities(&prio[..count as usize])];
+            .queue_priorities(&prio[..main_count as usize])];
+        if let Some(bf) = bg_family {
+            qci.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(bf)
+                    .queue_priorities(&bg_prio),
+            );
+        }
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&name_ptrs);
@@ -865,7 +883,7 @@ impl Device {
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
             .map_err(|e| format!("device: {e}"))?;
-        let queues = queues::Queues::get(&device, family, count);
+        let queues = queues::Queues::get(&device, family, main_count, bg_family);
         let queue = queues.graphics;
         let pci = vk::CommandPoolCreateInfo::default()
             .queue_family_index(family)

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Layout, Tables};
@@ -481,6 +481,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        WORKERS.store(started, Ordering::Relaxed);
         scheduler.lock().workers = started;
     });
     Some(scheduler)
@@ -676,7 +677,9 @@ fn work(scheduler: &'static Scheduler) {
         if batch_notify() {
             GATHER.set(Some(super::xmem::Written::default()));
         }
+        RUNNING_READS.fetch_add(1, Ordering::Relaxed);
         let result = execute(&job.request);
+        RUNNING_READS.fetch_sub(1, Ordering::Relaxed);
         let written = GATHER.take().unwrap_or_default();
         // `VICTORY_VK_GPU_BCPACK`: read (and inflated), its lane stage
         // handed to the card's next batch; the request stays running.
@@ -754,10 +757,41 @@ fn plain_view() -> bool {
 /// card's records into the destination (`bcpack::unpack_records`, the
 /// other 20-30%) and completes the request ([`Scheduler::complete`]). A
 /// request the card refuses or finds corrupt is decoded on the CPU, as
-/// before.
+/// before, and so is one that arrives while the workers are not backed up
+/// (`gpu_busy_enough`).
 fn gpu_bcpack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_GPU_BCPACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Workers started (0 until they are).
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+/// Workers running a read (`execute`), the one asking included.
+static RUNNING_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORY_VK_GPU_BCPACK_BUSY=n` (default: half the workers, rounded up):
+/// a request goes to the card only while at least `n` other reads are
+/// running; `0`: always. The card's lane stage pays a batch's wait and a
+/// whole dispatch (milliseconds) where the CPU decodes a 64 KiB request in
+/// well under one, so it only pays while the workers are backed up (runs
+/// 1605/1606: `house static`, ~10 GPU requests a second, regressed 39.0 ->
+/// 47.7 ms; `lot fast`, saturated, gained 2.1 ms).
+#[cfg(not(test))]
+fn gpu_busy_enough() -> bool {
+    static AT: OnceLock<Option<usize>> = OnceLock::new();
+    let at = AT
+        .get_or_init(|| {
+            let at = std::env::var("VICTORY_VK_GPU_BCPACK_BUSY")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            tracing::info!(
+                busy = ?at,
+                "dstorage: GPU BCPack while this many other reads run (None: half the workers)"
+            );
+            at
+        })
+        .unwrap_or_else(|| WORKERS.load(Ordering::Relaxed).div_ceil(2).max(1));
+    RUNNING_READS.load(Ordering::Relaxed) > at
 }
 
 /// A batch is sent at this many requests ...
@@ -918,10 +952,18 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
                 d.records = r;
             }
         }
+        // One worker a request, not all of them (a worker that finishes
+        // looks at `gpu_done` before it waits).
+        let n = batch.len();
         let mut lanes = scheduler.lock();
         lanes.gpu_done.extend(batch);
+        let workers = lanes.workers;
         drop(lanes);
-        scheduler.work.notify_all();
+        if n >= workers {
+            scheduler.work.notify_all();
+        } else {
+            (0..n).for_each(|_| scheduler.work.notify_one());
+        }
     }
 }
 
@@ -930,6 +972,7 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
 #[cfg(not(test))]
 fn gpu_takes(request: &Request, tables: &'static Tables, bc: u8, src_len: usize) -> bool {
     gpu_bcpack()
+        && gpu_busy_enough()
         && victory_gpu::bcpack_gpu_takes(tables, bc, src_len, request.destination_size as usize)
 }
 

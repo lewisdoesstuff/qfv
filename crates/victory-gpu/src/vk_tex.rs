@@ -1408,6 +1408,9 @@ impl VkTexture {
         );
         self.cur_image.store(raw_img, Relaxed);
         self.first.store(first, Relaxed);
+        if first > 0 {
+            mark_shrunk(self.texture_id());
+        }
         old
     }
 
@@ -2324,6 +2327,9 @@ impl Textures {
         } else {
             None
         };
+        if made.first_level > 0 {
+            mark_shrunk(TextureId(id as u32));
+        }
         Ok(Arc::new(VkTexture {
             id,
             key,
@@ -3813,9 +3819,37 @@ impl Textures {
             (ts1, ts1)
         };
 
-        // 2. Grow: the recorder's candidates, through the policy. With no
-        // room none can start: the set stays as it is (main 12-04).
-        if may(done) && room > 0 {
+        // 2. Grow: the recorder's candidates, through the policy.
+        // Active-draw grow allowance (`VICTORY_VK_ACTIVE_GROW_PCT`, default 91%,
+        // 0 disables): when `RES_LOW` is below the title's steady working set,
+        // `room` is 0 for most of the run, starving foreground textures (e.g.
+        // player clothing, nearby trees) from ever promoting back to mip 0 even
+        // with 1-2 GB of real VRAM headroom below budget. Only textures actively
+        // bound in the last `GROW_WINDOW` frames use this allowance, while phase
+        // 3 continues evicting cold textures (>= EVICT_MIN_AGE) to stay safely
+        // under budget.
+        let mut active_room = {
+            static ACTIVE_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let pct = *ACTIVE_PCT.get_or_init(|| {
+                std::env::var("VICTORY_VK_ACTIVE_GROW_PCT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|p| p.min(98))
+                    .unwrap_or(91)
+            });
+            if pct == 0 {
+                room
+            } else {
+                let rd = card.reading();
+                if rd.budget.device_budget == 0 {
+                    room
+                } else {
+                    let cap = (rd.budget.device_budget as f64 * (pct as f64 / 100.0)).round() as u64;
+                    room.max(cap.saturating_sub(rd.budget.device_usage))
+                }
+            }
+        };
+        if may(done) && active_room > 0 {
             let cands: Vec<TextureId> = std::mem::take(&mut lock(&self.resid).grow);
             if !cands.is_empty() {
                 let now = card.policy().clock();
@@ -3835,7 +3869,8 @@ impl Textures {
                         back.push(id); // still a candidate, flag kept
                         continue;
                     }
-                    let started = match self.try_grow(card, id, to, budget, &mut spent, &mut room) {
+                    let started =
+                        match self.try_grow(card, id, to, budget, &mut spent, &mut active_room) {
                         Grow::Started(s) => s,
                         // No room under the low watermark, or the byte cap:
                         // still a candidate, flag kept.
@@ -4789,6 +4824,27 @@ pub(crate) fn residency_on() -> bool {
 /// **Lock-free**: loads and stores on the policy's use table, no lock and no
 /// table lookup, so it is safe on any title thread. Nothing under D3D12, with
 /// residency off, or before the backend exists.
+/// Lock-free 64K-bit filter of texture IDs that have ever been created or
+/// swapped with `first_level > 0`. Lets `note_use_id` (already throttled to
+/// once per 8-frame epoch) skip `self.by_id` for full-res textures while
+/// queueing actively-drawn shrunk textures (e.g. player clothing, nearby trees)
+/// into `resid.grow` so they can promote back to mip 0.
+static SHRUNK_BITS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+#[inline]
+pub(super) fn mark_shrunk(id: TextureId) {
+    let idx = ((id.0 as usize) >> 6) & 1023;
+    let bit = 1u64 << (id.0 & 63);
+    SHRUNK_BITS[idx].fetch_or(bit, Relaxed);
+}
+
+#[inline]
+pub(super) fn is_maybe_shrunk(id: TextureId) -> bool {
+    let idx = ((id.0 as usize) >> 6) & 1023;
+    let bit = 1u64 << (id.0 & 63);
+    (SHRUNK_BITS[idx].load(Relaxed) & bit) != 0
+}
+
 pub fn note_use(id: TextureId, frame: u32) {
     if !residency_on() {
         return;
