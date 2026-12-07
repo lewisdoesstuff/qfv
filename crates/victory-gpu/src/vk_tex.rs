@@ -1195,6 +1195,14 @@ pub(crate) struct TexImage {
     /// On the alias pool: its id and tiles there, for the per-tile
     /// ownership of `vk_alias_own` (main 12-07).
     alias: Option<crate::vk_alias_own::Alias>,
+    /// Re-upload content hashes (main 12-07, [`reup_hash_on`]): per
+    /// subresource, the digest of the title bytes this image was last given
+    /// by the hook, kept only while nothing else could have changed them.
+    /// Per image, not per texture: a residency swap's new image starts with
+    /// none (its levels came from a copy, or are still to be uploaded), and
+    /// an upload into an image a swap has just replaced never lands here for
+    /// the new one. A leaf lock.
+    hashes: Mutex<Vec<(u32, u64)>>,
 }
 
 impl TexImage {
@@ -1212,6 +1220,7 @@ impl TexImage {
             replaced: AtomicBool::new(false),
             dead,
             alias,
+            hashes: Mutex::new(Vec::new()),
         })
     }
 
@@ -1311,10 +1320,6 @@ pub(crate) struct VkTexture {
     /// WP-M20a: the subresources the hook has uploaded (to tell a first
     /// upload from a re-upload). A leaf lock, taken under the submitter's.
     uploaded: Mutex<BTreeSet<u32>>,
-    /// True once at least one subresource has been uploaded; enables re-upload
-    /// content-hash dedup (`VICTORY_VK_TEX_HASH_REUP`, default on) without
-    /// adding any hashing overhead to first-time streaming uploads.
-    has_uploaded: AtomicBool,
     /// Number of times this texture has been re-uploaded after its first
     /// upload; once `>= 4`, hot `sampled_only` textures coalesce same-frame
     /// re-uploads (`VICTORY_VK_TEX_COALESCE_FRAME=1`) to avoid mid-frame
@@ -1325,8 +1330,9 @@ pub(crate) struct VkTexture {
     /// Set when a same-frame re-upload was deferred without calling
     /// `rearm_source`, so the next frame's upload re-arms BEFORE reading bytes.
     needs_rearm: AtomicBool,
-    /// Last-uploaded `blake3` u64 digest per subresource for re-upload dedup.
-    sub_hashes: Mutex<Vec<(u32, u64)>>,
+    /// Re-upload hash gate ([`hash_gate`]): hashed re-uploads in a row that
+    /// skipped nothing (the bytes really changed each time). Reset by a skip.
+    hash_misses: AtomicU32,
     /// WP-M25: a newer live texture's source overlapped this one's at the
     /// last audit pass (`Textures::audit` sets it; the hook counts the marks
     /// and uploads that land on such textures).
@@ -1602,6 +1608,10 @@ struct TexHookStats {
     reup_bytes: AtomicU64,
     super_bytes: AtomicU64,
     hash_skip_bytes: AtomicU64,
+    /// Subresource uploads the re-upload hash skipped.
+    hash_skip_subs: AtomicU64,
+    /// Bytes hashed (skipped or uploaded after all).
+    hashed_bytes: AtomicU64,
     last_ms: AtomicU64,
     hot: OnceLock<Mutex<HashMap<u32, (u64, u32, u32, u32, u32, u32, bool, bool, bool)>>>,
 }
@@ -1618,6 +1628,8 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     reup_bytes: AtomicU64::new(0),
     super_bytes: AtomicU64::new(0),
     hash_skip_bytes: AtomicU64::new(0),
+    hash_skip_subs: AtomicU64::new(0),
+    hashed_bytes: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
@@ -1668,6 +1680,10 @@ impl TexHookStats {
         let reup_mb = self.reup_bytes.swap(0, Relaxed) >> 20;
         let sup_mb = self.super_bytes.swap(0, Relaxed) >> 20;
         let hash_skip_mb = self.hash_skip_bytes.swap(0, Relaxed) >> 20;
+        let hash_skip_n = self.hash_skip_subs.swap(0, Relaxed);
+        let hashed_mb = self.hashed_bytes.swap(0, Relaxed) >> 20;
+        let hash_skip_total_n = HASH_SKIP_TOTAL[0].load(Relaxed);
+        let hash_skip_total_mb = HASH_SKIP_TOTAL[1].load(Relaxed) >> 20;
         let mut top: Vec<(u32, (u64, u32, u32, u32, u32, u32, bool, bool, bool))> = self
             .hot
             .get()
@@ -1699,6 +1715,10 @@ impl TexHookStats {
             reup_mb,
             sup_mb,
             hash_skip_mb,
+            hash_skip_n,
+            hashed_mb,
+            hash_skip_total_n,
+            hash_skip_total_mb,
             top = %top_str.join(" "),
             "vk tex_hook 10s split"
         );
@@ -2045,6 +2065,201 @@ fn card_wrote(t: &VkTexture) -> bool {
     // wrote (writes [0, 0, 0]) and lost the device.
     crate::vklist::flip::writes_of(t.id).iter().any(|n| *n > 0)
 }
+
+// ---- Re-upload content hashes (main 12-07) ----------------------------------
+//
+// Runs 1624/1628: 1.9-6.8 GB of re-uploads every 10 s, most of them static
+// BC1/BC3 mip chains (1024x1024 m9 f71/f72 and the like) re-uploaded once a
+// frame, level 0 each time, with `hash_skip_mb=0`. The marks are real marks:
+// the title's streamer unmaps and maps pool pages under them all the time
+// (`remaps` in the source line grew faster than `marks`), a hot neighbour
+// shares a guarded unit (`collateral_faults`), DirectStorage writes the same
+// bytes again. None of these change what the texture shows, and the old
+// content-hash skip could not see it: it ran only for re-uploads of 4 MiB or
+// more (a 1024x1024 BC1 level 0 is 512 KiB) after 4 of them, and kept one
+// hash list per texture that only that path wrote, so a later plain upload
+// (or a residency swap's new image) left hashes that no longer described
+// the image.
+//
+// Now: every re-upload of a sampled-only texture is hashed (the bytes are
+// read once more, before any staging, detile or copy), and a subresource
+// whose bytes hash as the image's last upload of it is not uploaded. The
+// rules that make the skip safe:
+//
+// - The hashes live on the image ([`TexImage::hashes`]); a swap's new image
+//   has none.
+// - After any hook upload, each subresource done either takes the hash of
+//   the bytes staged for it, keeps its hash (skipped: the image has those
+//   bytes), or loses it (uploaded without a hash): [`settle_hashes`].
+// - Only sampled-only textures the card never wrote, off the alias pool
+//   ([`hash_gate`]): nothing but the hook writes their image.
+// - The guard is re-armed before the bytes are read (as for any upload), so
+//   a store after the hash faults and marks the texture again.
+//
+// A texture whose bytes do change on every re-upload (a target the title
+// reads through a sampled view of its memory) stops being hashed after
+// [`HASH_MISS_LIMIT`] misses in a row and is probed once every
+// [`HASH_PROBE_EVERY`] re-uploads after that.
+//
+// `VICTORY_VK_REUP_HASH=0`: no hashing, every marked subresource uploads.
+
+/// Hashed re-uploads in a row that skipped nothing before a texture is only
+/// probed ([`HASH_PROBE_EVERY`]).
+pub(crate) const HASH_MISS_LIMIT: u32 = 8;
+/// A texture past [`HASH_MISS_LIMIT`] is hashed once every this many
+/// re-uploads.
+pub(crate) const HASH_PROBE_EVERY: u32 = 16;
+
+/// The re-upload content-hash skip (`VICTORY_VK_REUP_HASH`, on; `=0` off).
+pub(crate) fn reup_hash_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_REUP_HASH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What [`hash_gate`] looks at, for one upload of one texture.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HashAsk {
+    /// [`reup_hash_on`], and the card can hash (`supports_batch_upload`).
+    pub on: bool,
+    /// No render, depth or storage usage.
+    pub sampled_only: bool,
+    /// The card wrote the texture ([`card_wrote`]).
+    pub card_wrote: bool,
+    /// The image is on the alias pool (its memory is shared).
+    pub aliased: bool,
+    /// Some subresource asked was uploaded before (a re-upload).
+    pub reupload: bool,
+    /// `VkTexture::hash_misses`: hashed re-uploads in a row that skipped
+    /// nothing, then (past [`HASH_MISS_LIMIT`]) one more for each re-upload
+    /// let through unhashed.
+    pub misses: u32,
+}
+
+/// Whether an upload is hashed (and may skip what is unchanged).
+pub(crate) fn hash_gate(a: HashAsk) -> bool {
+    hash_eligible(a) && !backing_off(a.misses)
+}
+
+/// Everything but the miss streak.
+fn hash_eligible(a: HashAsk) -> bool {
+    a.on && a.sampled_only && !a.card_wrote && !a.aliased && a.reupload
+}
+
+/// Past the miss limit, and not a probe's turn.
+fn backing_off(misses: u32) -> bool {
+    misses >= HASH_MISS_LIMIT && (misses - HASH_MISS_LIMIT) % HASH_PROBE_EVERY != 0
+}
+
+/// An image's hashes after a hook upload. `done`: the subresources the
+/// upload did (asked, not left not done; skipped ones included); `fresh`:
+/// the hashes of the bytes staged for them; `skipped`: the ones the hash
+/// skipped. A done subresource in `fresh` takes that hash, a skipped one
+/// keeps its own, any other loses its hash (its bytes went in unhashed).
+/// Subresources not done keep theirs (the image was not written there).
+pub(crate) fn settle_hashes(
+    store: &mut Vec<(u32, u64)>,
+    done: &[u32],
+    fresh: &[(u32, u64)],
+    skipped: &[u32],
+) {
+    store.retain(|(s, _)| {
+        !done.contains(s) || skipped.contains(s) || fresh.iter().any(|(f, _)| f == s)
+    });
+    for &(s, h) in fresh {
+        if !done.contains(&s) {
+            continue;
+        }
+        match store.iter_mut().find(|(k, _)| *k == s) {
+            Some(slot) => slot.1 = h,
+            None => store.push((s, h)),
+        }
+    }
+}
+
+/// Whether `t`'s upload of `subs` into `cur` is hashed ([`hash_gate`]). An
+/// eligible upload let through unhashed (backing off) moves the streak on,
+/// so the probe comes round.
+fn hash_decide(card: &dyn TexCard, t: &VkTexture, cur: &TexImage, subs: &[u32]) -> bool {
+    let on = reup_hash_on() && card.supports_batch_upload();
+    if !on || !t.sampled_only {
+        return false;
+    }
+    let reupload = {
+        let seen = lock(&t.uploaded);
+        subs.iter().any(|s| seen.contains(s))
+    };
+    if !reupload {
+        return false;
+    }
+    let a = HashAsk {
+        on,
+        sampled_only: true,
+        card_wrote: card_wrote(t),
+        aliased: cur.alias().is_some(),
+        reupload,
+        misses: t.hash_misses.load(Relaxed),
+    };
+    if hash_gate(a) {
+        return true;
+    }
+    if hash_eligible(a) {
+        t.hash_misses.fetch_add(1, Relaxed);
+    }
+    false
+}
+
+/// After a hook upload of `t` into `cur`: the image's hashes
+/// ([`settle_hashes`]), the miss streak, and the 10 s split's counters.
+/// `prev`: the hashes the upload compared with (`None`: not hashed);
+/// `fresh` / `skipped` / `skipped_bytes` from its `PreparedUpload`.
+fn after_upload(
+    t: &VkTexture,
+    cur: &TexImage,
+    done: &[u32],
+    prev: Option<&[(u32, u64)]>,
+    fresh: &[(u32, u64)],
+    skipped: &[u32],
+    skipped_bytes: u64,
+) {
+    {
+        let mut store = lock(&cur.hashes);
+        if !store.is_empty() || !fresh.is_empty() {
+            settle_hashes(&mut store, done, fresh, skipped);
+        }
+    }
+    let Some(prev) = prev else {
+        return;
+    };
+    // A miss is a staged subresource that had a hash, and other bytes now
+    // (one with no hash yet could not have been skipped).
+    let missed = fresh.iter().any(|(s, _)| prev.iter().any(|(p, _)| p == s));
+    let src = cur.desc.source.as_ref();
+    let fresh_bytes: u64 = fresh
+        .iter()
+        .filter_map(|(s, _)| src.and_then(|src| src.subresources.get(*s as usize)))
+        .map(|sub| sub.1)
+        .sum();
+    TEX_HOOK_STATS
+        .hashed_bytes
+        .fetch_add(fresh_bytes + skipped_bytes, Relaxed);
+    if !skipped.is_empty() {
+        t.hash_misses.store(0, Relaxed);
+        TEX_HOOK_STATS
+            .hash_skip_subs
+            .fetch_add(skipped.len() as u64, Relaxed);
+        TEX_HOOK_STATS
+            .hash_skip_bytes
+            .fetch_add(skipped_bytes, Relaxed);
+        HASH_SKIP_TOTAL[0].fetch_add(skipped.len() as u64, Relaxed);
+        HASH_SKIP_TOTAL[1].fetch_add(skipped_bytes, Relaxed);
+    } else if missed {
+        t.hash_misses.fetch_add(1, Relaxed);
+    }
+}
+
+/// Since the start: subresource uploads the re-upload hash skipped, and
+/// their bytes.
+pub(crate) static HASH_SKIP_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// How a phase 1 went.
 enum Started {
@@ -2409,11 +2624,10 @@ impl Textures {
             dead: self.dead.clone(),
             class,
             uploaded: Mutex::new(BTreeSet::new()),
-            has_uploaded: AtomicBool::new(false),
             reup_count: AtomicU32::new(0),
             last_upload_frame: AtomicU32::new(u32::MAX),
             needs_rearm: AtomicBool::new(false),
-            sub_hashes: Mutex::new(Vec::new()),
+            hash_misses: AtomicU32::new(0),
             superseded: AtomicBool::new(false),
             superseded_unslotted: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
@@ -3318,47 +3532,23 @@ impl Textures {
             // WP-M23b: this call's own ring take refused for room (not another
             // ring user's: the release path's page uploads share the up ring).
             let mut ring_full = false;
-            // Wave 114: targeted content-hash dedup ONLY for large repeated re-uploads
-            // (e.g. 14-16 MB full-screen textures faulted every frame by collateral writes).
-            let hash_large_on = {
-                static ON: OnceLock<bool> = OnceLock::new();
-                *ON.get_or_init(|| {
-                    std::env::var("VICTORY_VK_TEX_HASH_LARGE").map_or(true, |v| v != "0")
-                })
-            };
-            let asked_bytes: u64 = if hash_large_on && t.reup_count.load(Relaxed) >= 4 {
-                cur.desc.source.as_ref().map_or(0, |src| {
-                    subs.iter()
-                        .filter_map(|&s| src.subresources.get(s as usize))
-                        .map(|sub| sub.1)
-                        .sum()
-                })
-            } else {
-                0
-            };
+            // Main 12-07: a re-upload of bytes the image already holds is
+            // skipped by content hash (`hash_gate`, the section above it).
+            let hashed = hash_decide(card, &t, &cur, &subs);
             let mut hash_skipped_b = 0u64;
-            let upload_res = if asked_bytes >= (4 << 20) {
-                let prev = lock(&t.sub_hashes).clone();
+            let mut fresh_hashes: Vec<(u32, u64)> = Vec::new();
+            let mut hash_skipped: Vec<u32> = Vec::new();
+            // The hashes compared with, once a hashed prepare went through.
+            let mut compared: Option<Vec<(u32, u64)>> = None;
+            let upload_res = if hashed {
+                let prev = lock(&cur.hashes).clone();
                 match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(&prev)) {
                     Ok(mut prepared) => {
+                        compared = Some(prev);
                         let up = prepared.uploaded();
-                        let new_h = std::mem::take(&mut prepared.new_hashes);
+                        fresh_hashes = std::mem::take(&mut prepared.new_hashes);
+                        hash_skipped = std::mem::take(&mut prepared.hash_skipped);
                         hash_skipped_b = prepared.hash_skipped_bytes;
-                        if hash_skipped_b > 0 {
-                            TEX_HOOK_STATS
-                                .hash_skip_bytes
-                                .fetch_add(hash_skipped_b, Relaxed);
-                        }
-                        if !new_h.is_empty() {
-                            let mut sh = lock(&t.sub_hashes);
-                            for (idx, digest) in new_h {
-                                if let Some(slot) = sh.iter_mut().find(|(s, _)| *s == idx) {
-                                    slot.1 = digest;
-                                } else {
-                                    sh.push((idx, digest));
-                                }
-                            }
-                        }
                         card.emit_uploads(rec, &[prepared], uploads);
                         Ok(up)
                     }
@@ -3374,6 +3564,17 @@ impl Textures {
                 }) => {
                     ring_full = full;
                     self.counts.hook_uploads.fetch_add(1, Relaxed);
+                    let done: Vec<u32> =
+                        subs.iter().copied().filter(|s| !rest.contains(s)).collect();
+                    after_upload(
+                        &t,
+                        &cur,
+                        &done,
+                        compared.as_deref(),
+                        &fresh_hashes,
+                        &hash_skipped,
+                        hash_skipped_b,
+                    );
                     // WP-M20a: first upload of a subresource, or another.
                     {
                         let k = t.class.index();
@@ -3508,14 +3709,9 @@ impl Textures {
         let subs: Vec<u32> = subs.into_iter().collect();
         self.note_window(item.id, seq, &subs);
         let cur = t.texture();
-        let hash_reup_on = {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_TEX_HASH_REUP").as_deref() == Ok("1")
-            })
-        };
-        let prev_hashes = if hash_reup_on && t.has_uploaded.load(Relaxed) {
-            Some(lock(&t.sub_hashes).clone())
+        // Main 12-07: the same content-hash skip as `visit`'s.
+        let prev_hashes = if hash_decide(card, &t, &cur, &subs) {
+            Some(lock(&cur.hashes).clone())
         } else {
             None
         };
@@ -3603,8 +3799,9 @@ impl Textures {
         TEX_HOOK_STATS.items.fetch_add(n as u64, Relaxed);
 
         let mut ready: Vec<tex::PreparedUpload> = Vec::with_capacity(n);
-        let mut outcomes: Vec<Option<Result<(tex::Uploaded, Vec<(u32, u64)>, u64), String>>> =
-            Vec::with_capacity(n);
+        // (result, fresh hashes, hash-skipped subresources, their bytes)
+        type Outcome = (tex::Uploaded, Vec<(u32, u64)>, Vec<u32>, u64);
+        let mut outcomes: Vec<Option<Result<Outcome, String>>> = Vec::with_capacity(n);
         for slot in slots {
             match slot
                 .into_inner()
@@ -3614,8 +3811,9 @@ impl Textures {
                 Some(Ok(mut p)) => {
                     let up = p.uploaded();
                     let new_h = std::mem::take(&mut p.new_hashes);
+                    let skipped = std::mem::take(&mut p.hash_skipped);
                     let skipped_b = p.hash_skipped_bytes;
-                    outcomes.push(Some(Ok((up, new_h, skipped_b))));
+                    outcomes.push(Some(Ok((up, new_h, skipped, skipped_b))));
                     ready.push(p);
                 }
                 Some(Err(e)) => outcomes.push(Some(Err(e))),
@@ -3642,23 +3840,24 @@ impl Textures {
                         not_done: rest, ..
                     },
                     new_hashes,
+                    hash_skipped,
                     hash_skipped_b,
                 ))) => {
-                    if hash_skipped_b > 0 {
-                        TEX_HOOK_STATS
-                            .hash_skip_bytes
-                            .fetch_add(hash_skipped_b, Relaxed);
-                    }
-                    if !new_hashes.is_empty() {
-                        let mut sh = lock(&entry.t.sub_hashes);
-                        for (idx, digest) in new_hashes {
-                            if let Some(slot) = sh.iter_mut().find(|(s, _)| *s == idx) {
-                                slot.1 = digest;
-                            } else {
-                                sh.push((idx, digest));
-                            }
-                        }
-                    }
+                    let done: Vec<u32> = entry
+                        .subs
+                        .iter()
+                        .copied()
+                        .filter(|s| !rest.contains(s))
+                        .collect();
+                    after_upload(
+                        &entry.t,
+                        &entry.cur,
+                        &done,
+                        entry.prev_hashes.as_deref(),
+                        &new_hashes,
+                        &hash_skipped,
+                        hash_skipped_b,
+                    );
                     self.counts.hook_uploads.fetch_add(1, Relaxed);
                     let entry_bytes: u64;
                     let mut entry_reup_bytes = 0u64;
@@ -3682,9 +3881,6 @@ impl Textures {
                             }
                             done += 1;
                             bytes += sub_b;
-                        }
-                        if done > 0 {
-                            entry.t.has_uploaded.store(true, Relaxed);
                         }
                         entry_bytes = bytes.saturating_sub(hash_skipped_b);
                         self.counts.done_subs.fetch_add(done, Relaxed);

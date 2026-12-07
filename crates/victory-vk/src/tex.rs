@@ -1256,12 +1256,16 @@ pub struct PreparedUpload {
     gpu: Vec<Option<GpuSrc>>,
     pub not_done: Vec<u32>,
     pub ring_full: bool,
-    /// `(subresource, blake3_u64)` hashes computed for uploaded jobs when
-    /// re-upload dedup is enabled.
+    /// `(subresource, digest)` content hashes (`fast_hash_chunk`) of the
+    /// jobs this call stages, when `prev_hashes` was given: the bytes the
+    /// image holds for them once the copy runs.
     pub new_hashes: Vec<(u32, u64)>,
     /// Source bytes skipped because the subresource's content hash matched
     /// the previously uploaded bytes.
     pub hash_skipped_bytes: u64,
+    /// The subresources skipped for that reason (neither staged nor in
+    /// `not_done`): the image already holds their bytes.
+    pub hash_skipped: Vec<u32>,
 }
 
 impl PreparedUpload {
@@ -1270,6 +1274,31 @@ impl PreparedUpload {
     pub fn cancel(self, ring: &crate::mem::staging::StagingRing) {
         cancel(ring, &self.staged);
         cancel_gpu(ring, &self.gpu);
+    }
+
+    /// A prepared upload of `t` that stages nothing (no ring, no engine):
+    /// what a test card's `prepare_upload` answers. [`emit_uploads`] records
+    /// nothing for it.
+    #[doc(hidden)]
+    pub fn unstaged(
+        t: &Texture,
+        not_done: Vec<u32>,
+        new_hashes: Vec<(u32, u64)>,
+        hash_skipped: Vec<u32>,
+        hash_skipped_bytes: u64,
+    ) -> PreparedUpload {
+        PreparedUpload {
+            image: t.image,
+            format: t.format,
+            jobs: Vec::new(),
+            staged: Vec::new(),
+            gpu: Vec::new(),
+            not_done,
+            ring_full: false,
+            new_hashes,
+            hash_skipped_bytes,
+            hash_skipped,
+        }
     }
 
     /// Result summary matching [`record_upload_ring`].
@@ -1371,6 +1400,7 @@ pub fn prepare_upload_ring_hashed(
             ring_full: false,
             new_hashes: Vec::new(),
             hash_skipped_bytes: 0,
+            hash_skipped: Vec::new(),
         });
     }
     let shape = shape(t, src)?;
@@ -1389,6 +1419,7 @@ pub fn prepare_upload_ring_hashed(
                 ring_full: false,
                 new_hashes: Vec::new(),
                 hash_skipped_bytes: 0,
+                hash_skipped: Vec::new(),
             });
         }
     };
@@ -1548,6 +1579,7 @@ pub fn prepare_upload_ring_hashed(
                 ring_full: false,
                 new_hashes: Vec::new(),
                 hash_skipped_bytes,
+                hash_skipped: sorted(&hash_skipped),
             });
         }
     }
@@ -1701,7 +1733,15 @@ pub fn prepare_upload_ring_hashed(
         ring_full,
         new_hashes,
         hash_skipped_bytes,
+        hash_skipped: sorted(&hash_skipped),
     })
+}
+
+/// `set`, ascending.
+fn sorted(set: &HashSet<u32>) -> Vec<u32> {
+    let mut v: Vec<u32> = set.iter().copied().collect();
+    v.sort_unstable();
+    v
 }
 
 /// Phase 2 of [`record_upload_ring`]: records all GPU detile dispatches (with

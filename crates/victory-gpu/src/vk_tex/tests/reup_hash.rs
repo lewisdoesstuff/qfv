@@ -1,0 +1,249 @@
+//! Main 12-07 (runs 1624/1628: static BC mip chains re-uploaded every frame,
+//! `hash_skip_mb=0`): the re-upload content-hash skip. The gate and the
+//! hash bookkeeping on their own, then through the release hook with the
+//! fake card hashing.
+
+use super::*;
+
+const MIPS: u16 = 4;
+
+const BIG: StepBudget = StepBudget {
+    max_items: 100,
+    max_time: Duration::from_secs(60),
+    max_grow_bytes: u64::MAX,
+};
+
+fn ask() -> HashAsk {
+    HashAsk {
+        on: true,
+        sampled_only: true,
+        card_wrote: false,
+        aliased: false,
+        reupload: true,
+        misses: 0,
+    }
+}
+
+// ---- the gate ----
+
+#[test]
+fn the_gate_hashes_only_repeat_uploads_of_sampled_textures_only_the_hook_writes() {
+    assert!(hash_gate(ask()));
+    // Off, a first upload, a texture the card writes or may write, an image
+    // whose memory another image shares: never hashed.
+    assert!(!hash_gate(HashAsk { on: false, ..ask() }));
+    assert!(!hash_gate(HashAsk {
+        reupload: false,
+        ..ask()
+    }));
+    assert!(!hash_gate(HashAsk {
+        sampled_only: false,
+        ..ask()
+    }));
+    assert!(!hash_gate(HashAsk {
+        card_wrote: true,
+        ..ask()
+    }));
+    assert!(!hash_gate(HashAsk {
+        aliased: true,
+        ..ask()
+    }));
+}
+
+#[test]
+fn a_texture_whose_bytes_keep_changing_is_only_probed() {
+    let gate = |misses| hash_gate(HashAsk { misses, ..ask() });
+    for m in 0..HASH_MISS_LIMIT {
+        assert!(gate(m), "{m} misses: still hashed");
+    }
+    // At the limit: a probe, then HASH_PROBE_EVERY - 1 let through, then a
+    // probe again.
+    assert!(gate(HASH_MISS_LIMIT));
+    for k in 1..HASH_PROBE_EVERY {
+        assert!(!gate(HASH_MISS_LIMIT + k), "{k} past the limit");
+    }
+    assert!(gate(HASH_MISS_LIMIT + HASH_PROBE_EVERY));
+}
+
+// ---- the bookkeeping ----
+
+#[test]
+fn settling_keeps_only_hashes_that_describe_the_image() {
+    let mut store = vec![(0, 10), (1, 11), (2, 12), (3, 13)];
+    // 0: staged with a new hash; 1: skipped (the image has those bytes);
+    // 2: uploaded without a hash; 3: not done (the image was not written).
+    settle_hashes(&mut store, &[0, 1, 2], &[(0, 20)], &[1]);
+    store.sort_unstable();
+    assert_eq!(store, vec![(0, 20), (1, 11), (3, 13)]);
+    // A first hash is added; a hash for something not done is not taken.
+    settle_hashes(&mut store, &[2], &[(2, 22), (3, 99)], &[]);
+    store.sort_unstable();
+    assert_eq!(store, vec![(0, 20), (1, 11), (2, 22), (3, 13)]);
+    // A plain upload (no hashes at all) drops what it wrote.
+    settle_hashes(&mut store, &[0, 3], &[], &[]);
+    store.sort_unstable();
+    assert_eq!(store, vec![(1, 11), (2, 22)]);
+}
+
+// ---- through the hook ----
+
+/// A 256x256 RGBA8 texture of `MIPS` levels with the fake card hashing.
+fn hashing() -> (Arc<Textures>, Arc<FakeCard>, Arc<VkTexture>) {
+    let (t, card) = setup();
+    card.hashing.store(true, Relaxed);
+    let a = t
+        .get_or_create(key(1), &plain(256, 256, RGBA8, MIPS), addr(1))
+        .expect("create");
+    assert!(a.sampled_only);
+    (t, card, a)
+}
+
+/// One release whose plan marks subresource `s` of `a`, in a frame of its
+/// own as far as `a` goes (the hook coalesces a hot texture's re-uploads
+/// within one frame, and the frame counter does not move in a test).
+fn mark(t: &Textures, a: &VkTexture, s: usize) {
+    a.last_upload_frame.store(u32::MAX, Relaxed);
+    t.on_release_with(
+        &rec(),
+        &[(a.texture_id(), sub_range(a, s))],
+        &mut Vec::new(),
+    );
+}
+
+fn uploads_to(card: &FakeCard, image: u64) -> Vec<Vec<u32>> {
+    card.uploads_to
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(i, _)| *i == image)
+        .map(|(_, s)| s.clone())
+        .collect()
+}
+
+fn image_of(a: &VkTexture) -> u64 {
+    a.texture().image.as_raw()
+}
+
+#[test]
+fn a_re_upload_of_unchanged_bytes_is_skipped_and_a_change_is_not() {
+    let (t, card, a) = hashing();
+    let img = image_of(&a);
+    let skips0 = HASH_SKIP_TOTAL[0].load(Relaxed);
+    mark(&t, &a, 0); // first upload: not hashed
+    assert_eq!(card.hashed_calls.load(Relaxed), 0);
+    mark(&t, &a, 0); // a re-upload: hashed, nothing to compare with yet
+    assert_eq!(card.hashed_calls.load(Relaxed), 1);
+    assert_eq!(uploads_to(&card, img), vec![vec![0], vec![0]]);
+    // The same bytes again, any number of times: nothing uploads.
+    for _ in 0..5 {
+        mark(&t, &a, 0);
+    }
+    assert_eq!(uploads_to(&card, img).len(), 2, "unchanged: skipped");
+    assert!(HASH_SKIP_TOTAL[0].load(Relaxed) >= skips0 + 5);
+    // The title's bytes change: uploaded, once; then skipped again.
+    card.digests.lock().unwrap().insert(0, 42);
+    mark(&t, &a, 0);
+    mark(&t, &a, 0);
+    assert_eq!(uploads_to(&card, img), vec![vec![0], vec![0], vec![0]]);
+    // Another subresource has a hash of its own: its first re-upload is
+    // hashed and staged.
+    mark(&t, &a, 1);
+    mark(&t, &a, 1);
+    assert_eq!(uploads_to(&card, img).last(), Some(&vec![1]));
+    assert_eq!(uploads_to(&card, img).len(), 5);
+    mark(&t, &a, 1);
+    assert_eq!(uploads_to(&card, img).len(), 5);
+    assert_eq!(a.hash_misses.load(Relaxed), 0);
+}
+
+#[test]
+fn the_kill_switch_off_or_a_card_that_cannot_hash_uploads_every_mark() {
+    let (t, card, a) = hashing();
+    card.hashing.store(false, Relaxed);
+    for _ in 0..4 {
+        mark(&t, &a, 0);
+    }
+    assert_eq!(card.hashed_calls.load(Relaxed), 0);
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), 4);
+}
+
+#[test]
+fn bytes_that_change_every_time_stop_being_hashed_then_are_probed() {
+    let (t, card, a) = hashing();
+    mark(&t, &a, 0); // first upload
+    let mut digest = 100;
+    let mut step = || {
+        digest += 1;
+        card.digests.lock().unwrap().insert(0, digest);
+        mark(&t, &a, 0);
+    };
+    // The first hashed re-upload has nothing to compare with (no miss); each
+    // one after it is a miss, up to the limit.
+    for _ in 0..=HASH_MISS_LIMIT {
+        step();
+    }
+    let hashed = |n: u32| u64::from(HASH_MISS_LIMIT + n);
+    assert_eq!(card.hashed_calls.load(Relaxed), hashed(1));
+    assert_eq!(a.hash_misses.load(Relaxed), HASH_MISS_LIMIT);
+    // The probe at the limit (another miss), then HASH_PROBE_EVERY - 1
+    // re-uploads let through unhashed.
+    for _ in 0..HASH_PROBE_EVERY {
+        step();
+    }
+    assert_eq!(card.hashed_calls.load(Relaxed), hashed(2));
+    // Every one of them uploaded.
+    let n = 1 + (HASH_MISS_LIMIT + 1) + HASH_PROBE_EVERY;
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), n as usize);
+    // The bytes stop changing. The next probe has nothing to compare with
+    // (the unhashed uploads dropped the hash): staged, not a miss, so the
+    // one after it probes too, and skips.
+    mark(&t, &a, 0);
+    assert_eq!(card.hashed_calls.load(Relaxed), hashed(3));
+    mark(&t, &a, 0);
+    assert_eq!(card.hashed_calls.load(Relaxed), hashed(4));
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), n as usize + 1);
+    assert_eq!(a.hash_misses.load(Relaxed), 0, "a skip ends the streak");
+    mark(&t, &a, 0);
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), n as usize + 1);
+}
+
+/// A swap's new image holds no hashes: its first upload of a subresource is
+/// staged even when the bytes match the old image's last upload (the copy
+/// may have carried bytes from before it, or not have that level at all).
+#[test]
+fn a_swaps_new_image_is_uploaded_whatever_the_old_one_held() {
+    let (t, card) = setup();
+    card.hashing.store(true, Relaxed);
+    card.create_first.store(2, Relaxed);
+    let a = t
+        .get_or_create(key(1), &plain(256, 256, RGBA8, MIPS), addr(1))
+        .expect("create");
+    card.create_first.store(0, Relaxed);
+    let id = a.texture_id();
+    let old = image_of(&a);
+    // Subresource 3 uploaded, then hashed into the old image.
+    mark(&t, &a, 3);
+    mark(&t, &a, 3);
+    mark(&t, &a, 3); // skipped
+    assert_eq!(uploads_to(&card, old), vec![vec![3], vec![3]]);
+    // A grow to every level: phase 1, then the title marks 3 again (the
+    // same bytes): skipped on the old image, but in the swap's window.
+    card.policy.stamp(&[id], 100);
+    t.note_use(&a);
+    assert_eq!(t.residency_step(BIG).grows, 1);
+    mark(&t, &a, 3);
+    assert_eq!(uploads_to(&card, old).len(), 2);
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 1);
+    let new = image_of(&a);
+    assert_ne!(new, old);
+    // The window's 3 reaches the new image and is staged (no hashes there).
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new), vec![vec![3]]);
+    // Level 0 was never in the old image: uploaded to the new one.
+    mark(&t, &a, 0);
+    assert_eq!(uploads_to(&card, new), vec![vec![3], vec![0]]);
+    // From here the new image's own hashes skip unchanged bytes.
+    mark(&t, &a, 3);
+    assert_eq!(uploads_to(&card, new).len(), 2);
+}

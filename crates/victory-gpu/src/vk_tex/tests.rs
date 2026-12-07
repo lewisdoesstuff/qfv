@@ -100,6 +100,8 @@ mod presence;
 // Retirement of dead superseded textures and the lean audit
 // (`tests/retire.rs`).
 mod retire;
+// Main 12-07: the re-upload content-hash skip (`tests/reup_hash.rs`).
+mod reup_hash;
 
 // ---- descriptions (the decode tests' helpers) ----
 
@@ -342,6 +344,14 @@ struct FakeCard {
     named_slots: Mutex<Option<std::collections::HashMap<TexKey, u32>>>,
     /// The bytes every image `create` makes has (`ImagePlace::size`).
     image_bytes: AtomicU64,
+    // ---- main 12-07: re-upload content hashes ----
+    /// The card stages through `prepare_upload` (`supports_batch_upload`)
+    /// and hashes when asked to.
+    hashing: AtomicBool,
+    /// The digest of each subresource's title bytes now (absent: 0).
+    digests: Mutex<std::collections::HashMap<u32, u64>>,
+    /// `prepare_upload` calls given hashes to compare with.
+    hashed_calls: AtomicU64,
 }
 
 impl FakeCard {
@@ -427,6 +437,9 @@ impl FakeCard {
             prelude_queued: AtomicBool::new(false),
             named_slots: Mutex::new(None),
             image_bytes: AtomicU64::new(0),
+            hashing: AtomicBool::new(false),
+            digests: Mutex::new(std::collections::HashMap::new()),
+            hashed_calls: AtomicU64::new(0),
         }
     }
 
@@ -637,6 +650,67 @@ impl TexCard for FakeCard {
             not_done: rest,
             ring_full,
         })
+    }
+
+    fn supports_batch_upload(&self) -> bool {
+        self.hashing.load(Relaxed)
+    }
+
+    /// As `tex::prepare_upload_ring_hashed`, with `digests` for the title's
+    /// bytes: a subresource the image does not hold is done with nothing
+    /// staged; with `prev_hashes`, one whose digest is in them is skipped and
+    /// every other one staged gets its digest in `new_hashes`. What is staged
+    /// is logged as one upload (`emit_uploads` adds nothing).
+    fn prepare_upload(
+        &self,
+        t: &tex::Texture,
+        subresources: &[u32],
+        _use_gpu_detile: bool,
+        prev_hashes: Option<&[(u32, u64)]>,
+    ) -> Result<tex::PreparedUpload, String> {
+        self.probe(true);
+        if prev_hashes.is_some() {
+            self.hashed_calls.fetch_add(1, Relaxed);
+        }
+        let digests = self.digests.lock().unwrap().clone();
+        let bytes = |s: u32| {
+            t.desc
+                .source
+                .as_ref()
+                .and_then(|src| src.subresources.get(s as usize))
+                .map_or(0, |sub| sub.1)
+        };
+        let (mut staged, mut fresh, mut skipped, mut skipped_b) =
+            (Vec::new(), Vec::new(), Vec::new(), 0u64);
+        for &s in subresources.iter().filter(|&&s| t.holds(s)) {
+            let d = digests.get(&s).copied().unwrap_or(0);
+            if let Some(prev) = prev_hashes {
+                if prev.contains(&(s, d)) {
+                    skipped.push(s);
+                    skipped_b += bytes(s);
+                    continue;
+                }
+                fresh.push((s, d));
+            }
+            staged.push(s);
+        }
+        if !staged.is_empty() {
+            self.uploads_to
+                .lock()
+                .unwrap()
+                .push((t.image.as_raw(), staged.clone()));
+            self.push(Op::Upload {
+                id: t.id,
+                subs: staged,
+            });
+        }
+        Ok(tex::PreparedUpload::unstaged(
+            t,
+            Vec::new(),
+            fresh,
+            skipped,
+            skipped_b,
+        ))
     }
 
     fn submitted(&self) -> GpuEpoch {
