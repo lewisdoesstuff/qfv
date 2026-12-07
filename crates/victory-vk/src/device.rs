@@ -515,6 +515,11 @@ pub struct Device {
     pub queue: vk::Queue,
     /// The three queues of [`Device::family`].
     pub queues: queues::Queues,
+    /// Leaf lock serializing Vulkan external synchronization on
+    /// `queues.transfer` (`vkQueueSubmit2` from the submitter vs
+    /// `vkQueueBindSparse` from `SparsePool` and `tex::make_image_aliased`).
+    /// Never held across waits or any other lock.
+    pub transfer_queue: Mutex<()>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub exts: BTreeSet<String>,
@@ -797,7 +802,8 @@ impl Device {
         let name_ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
         let (family, count) =
             queues::Queues::find(&instance, pdev).map_err(|e| format!("queues: {e}"))?;
-        let prio = [1.0f32; 3];
+        // The title's three queues, then the background queue below them.
+        let prio = [1.0f32, 1.0, 1.0, 0.5];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&prio[..count as usize])];
@@ -906,6 +912,7 @@ impl Device {
             family,
             queue,
             queues,
+            transfer_queue: Mutex::new(()),
             props,
             mem,
             exts,

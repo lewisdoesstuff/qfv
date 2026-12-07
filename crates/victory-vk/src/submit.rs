@@ -441,6 +441,18 @@ static PRES_GPU_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Records main-thread `wait_epoch` time inside `Backend::present`.
 pub(crate) fn add_present_wait_ns(ns: u64) {
     SUBMIT_SUB_NS[5].fetch_add(ns, Ordering::Relaxed);
+    PRESENT_WAIT_TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Every `wait_epoch` ns the presenting thread spent in `Backend::present`
+/// since the start (never reset, unlike `SUBMIT_SUB_NS`): the stats overlay's
+/// and the frame line's wait for the card, read as a difference around
+/// the present call.
+static PRESENT_WAIT_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// [`PRESENT_WAIT_TOTAL_NS`], a plain atomic load.
+pub fn present_wait_total_ns() -> u64 {
+    PRESENT_WAIT_TOTAL_NS.load(Ordering::Relaxed)
 }
 
 fn maybe_log_submit_sub() {
@@ -1217,6 +1229,7 @@ impl Shared {
         let t_qsub = std::time::Instant::now();
         {
             let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
+            let _tq = (qi == 2).then(|| lock(&self.dev.transfer_queue));
             unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
                 .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         }
@@ -2026,6 +2039,7 @@ impl SubmitHandle {
         // `value` is the next value of its timeline; on transfer it waits on
         // the previous transfer value (L2).
         let _gq = (qi == 0).then(|| lock(&sh.gfx_queue));
+        let _tq = (qi == 2).then(|| lock(&sh.dev.transfer_queue));
         if let Err(r) = unsafe { d.queue_submit2(sh.queue(qi), &info, vk::Fence::null()) } {
             // The value is reserved and will never signal: fail for good.
             let e = Error::vk("vkQueueSubmit2 (item)", r);
@@ -2115,6 +2129,7 @@ impl SubmitHandle {
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
         let _gq = matches!(queue, QueueKind::Graphics).then(|| lock(&self.sh.gfx_queue));
+        let _tq = matches!(queue, QueueKind::Transfer).then(|| lock(&self.sh.dev.transfer_queue));
         f(self.sh.queue(queue as usize))
     }
 
@@ -2125,6 +2140,7 @@ impl SubmitHandle {
     pub fn with_idle<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
         let _st = lock(&self.sh.st);
         let _gq = lock(&self.sh.gfx_queue);
+        let _tq = lock(&self.sh.dev.transfer_queue);
         // SAFETY: the submitter's queues are used under this lock only.
         unsafe { self.sh.dev.device.device_wait_idle() }
             .map_err(|r| Error::vk("vkDeviceWaitIdle (flip)", r))?;

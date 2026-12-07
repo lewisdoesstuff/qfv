@@ -493,6 +493,8 @@ mod push;
 #[cfg(windows)]
 mod staging_prefill;
 #[cfg(windows)]
+mod res_meter;
+#[cfg(windows)]
 mod stats;
 #[cfg(windows)]
 mod stats_draw;

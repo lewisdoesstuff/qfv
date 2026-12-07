@@ -740,6 +740,25 @@ impl Backend {
         g.as_ref().map(|f| f.sc.format)
     }
 
+    /// The swapchain's size in pixels, once a window is attached (read-only).
+    pub fn swapchain_extent(&self) -> Option<vk::Extent2D> {
+        let g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|f| f.sc.extent)
+    }
+
+    /// The card's memory as the stats overlay shows it, in MB, from one
+    /// `VK_EXT_memory_budget` look: `(device-local usage, device-local
+    /// budget, usage of the other heaps)`. The last is D3D12's non-local
+    /// segment: the PC's memory the card uses (`SHARED`).
+    pub fn vram_mb(&self) -> (u64, u64, u64) {
+        let b = crate::mem::budget(&self.dev);
+        (
+            b.device_usage >> 20,
+            b.device_budget >> 20,
+            b.host_usage >> 20,
+        )
+    }
+
     /// The card's video memory in use, MB (device-local heaps; usage from
     /// Vulkan). Read-only; the budget is [`Backend::vram_budget_mb`].
     pub fn vram_usage_mb(&self) -> u64 {

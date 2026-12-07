@@ -20,9 +20,19 @@ pub struct Queues {
     pub compute: vk::Queue,
     /// Sparse binds (and nothing else).
     pub transfer: vk::Queue,
-    /// How many distinct queues there are (3; 1 on a software device).
+    /// How many distinct title queues there are (3; 1 on a software device).
     pub count: u32,
+    /// A fourth queue of the family, outside the submitter and the title's
+    /// timelines, for background compute that must never wait behind title
+    /// work nor hold it up (DirectStorage's GPU BCPack, B2 Phase 2a). One
+    /// owner submits on it, under its own lock. `None` when the family has
+    /// only three queues (and on a software device).
+    pub background: Option<vk::Queue>,
 }
+
+/// Queues asked of the family when it has them: the three title queues and
+/// [`Queues::background`].
+pub const WANTED: u32 = 4;
 
 /// What every queue of the family must do.
 pub const FLAGS: vk::QueueFlags = vk::QueueFlags::from_raw(
@@ -34,8 +44,9 @@ pub const FLAGS: vk::QueueFlags = vk::QueueFlags::from_raw(
 
 impl Queues {
     /// The family to ask for (graphics + compute + transfer + sparse binding)
-    /// and how many queues (3). `Unsupported` if no family has all four, or
-    /// if a hardware device has fewer than 3 queues in it.
+    /// and how many queues (4 when it has them, else 3). `Unsupported` if no
+    /// family has all four flags, or if a hardware device has fewer than 3
+    /// queues in it.
     pub fn find(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Result<(u32, u32)> {
         // SAFETY: plain queries.
         let (families, kind) = unsafe {
@@ -51,7 +62,7 @@ impl Queues {
         let family = families.iter().position(has).ok_or(Error::Unsupported(
             "no graphics+compute+sparse queue family",
         ))?;
-        let count = families[family].queue_count.min(3);
+        let count = families[family].queue_count.min(WANTED);
         if count < 3 && kind != vk::PhysicalDeviceType::CPU {
             return Err(Error::Unsupported("fewer than 3 queues in the family"));
         }
@@ -59,7 +70,8 @@ impl Queues {
     }
 
     /// The queues of a device made with `find`'s answer (`count` queues of
-    /// `family`); with fewer than 3, the later names reuse the last queue.
+    /// `family`); with fewer than 3, the later names reuse the last queue;
+    /// the fourth, if made, is [`Queues::background`].
     pub fn get(device: &ash::Device, family: u32, count: u32) -> Queues {
         // SAFETY: queues the device was made with.
         let q = |i: u32| unsafe { device.get_device_queue(family, i.min(count.max(1) - 1)) };
@@ -68,7 +80,8 @@ impl Queues {
             graphics: q(0),
             compute: q(1),
             transfer: q(2),
-            count,
+            count: count.min(3),
+            background: (count >= WANTED).then(|| q(3)),
         }
     }
 }
@@ -107,6 +120,10 @@ mod tests {
         } else {
             assert_eq!(q.count, 3);
             assert!(q.graphics != q.compute && q.compute != q.transfer && q.graphics != q.transfer);
+            if families[q.family as usize].queue_count >= super::WANTED {
+                let b = q.background.expect("a fourth queue");
+                assert!(b != q.graphics && b != q.compute && b != q.transfer);
+            }
         }
         k.vvl_check().unwrap();
     }

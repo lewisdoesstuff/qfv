@@ -754,13 +754,28 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     ) {
         return None;
     }
-    let config = crate::stats_draw::Config::get();
+    // The box is copied onto the swapchain image 1:1 while the picture is
+    // blitted to it (scaled when the window is not the source's size). On
+    // D3D12 the swap chain is the source's size and the system scales both
+    // alike, so a dot is `scale_for(source height)` pixels of the source's
+    // rows: the same share of the picture here is that many of the image's
+    // rows scaled by the blit's ratio. (Sized by the source alone, a window
+    // smaller than the source showed the box too large: a 4 K source in a
+    // 1080p window drew dots of 4 pixels, not 2.)
+    let image = b.swapchain_extent().unwrap_or(extent);
+    let mut config = *crate::stats_draw::Config::get();
+    if config.scale.is_none() {
+        let dots = u64::from(crate::stats_draw::Layout::scale_for(&config, extent.height));
+        let rows = u64::from(extent.height.max(1));
+        let scaled = (dots * u64::from(image.height) + rows / 2) / rows;
+        config.scale = Some(scaled.clamp(1, 8) as u32);
+    }
     let mut guard = vk_overlay();
     let v = guard.get_or_insert_with(VkOverlay::default);
     let frame = v.overlay.place(
         &crate::stats::SOURCE,
-        config,
-        (extent.width, extent.height, DXGI_FORMAT_B8G8R8A8_UNORM),
+        &config,
+        (image.width, image.height, DXGI_FORMAT_B8G8R8A8_UNORM),
         u64::MAX,
     )?;
     let placed = frame.placed;
@@ -796,12 +811,17 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     })
 }
 
-/// The card's video memory under Vulkan, bytes: (used, budget), read from
-/// victory-vk. Zeros before there is a backend.
-pub(crate) fn vram_bytes() -> (u64, u64) {
+/// The card's memory under Vulkan, bytes: (used, budget, shared), read from
+/// victory-vk's one `VK_EXT_memory_budget` look: the device-local heaps' use
+/// and budget, and the use of the other heaps (the PC's memory the card
+/// uses; D3D12's non-local segment). Zeros before there is a backend.
+pub(crate) fn vram_bytes() -> (u64, u64, u64) {
     match super::active() {
-        Some(b) => (b.vram_usage_mb() << 20, b.vram_budget_mb() << 20),
-        None => (0, 0),
+        Some(b) => {
+            let (used, budget, shared) = b.vram_mb();
+            (used << 20, budget << 20, shared << 20)
+        }
+        None => (0, 0, 0),
     }
 }
 
@@ -813,6 +833,9 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
     }
     let tex = t.texture();
     let extent = extent_of(t);
+    // The stats overlay's `RES`: the frame's internal resolution (the
+    // widescreen viewport with depth that took the most draws) and this.
+    crate::res_meter::presented(extent.width, extent.height);
     if !ensure_window(b, frame, extent) {
         skip("no window");
         return None;
@@ -826,7 +849,17 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
         keep: Some(Box::new((t.clone(), tex.clone()))),
         overlay: vk_overlay_for(b, extent),
     };
-    match b.present(frame as u32, src) {
+    // The present waits for the flip two frames back (`Backend::present`):
+    // that wait is the frame line's and the overlay's WAIT (the submitting
+    // thread waiting for the card), as D3D12's wait on its fence. The
+    // difference of one atomic total, read on this (the presenting) thread.
+    let waited = victory_vk::submit::present_wait_total_ns();
+    let presented = b.present(frame as u32, src);
+    let waited = victory_vk::submit::present_wait_total_ns().saturating_sub(waited);
+    if waited >= 1000 {
+        crate::host::vk_submission_us(1, waited / 1000);
+    }
+    match presented {
         Ok(Presented::Queued(epoch)) => {
             QUEUED.fetch_add(1, Relaxed);
             Some(epoch)

@@ -5,10 +5,15 @@
 //! them into BC blocks (`bcpack::unpack_records`) on its workers.
 //!
 //! The decoder is made on first use once the vk backend exists (never
-//! making the backend), for the one table set dstorage parses; a batch runs
-//! as one compute item (`SubmitHandle::run_item_ex`, outside the title's
-//! order) and is waited for. Without the `vk` feature, under D3D12, or once
-//! the card failed a batch, nothing is taken and dstorage decodes on the CPU.
+//! making the backend), for the one table set dstorage parses. A batch runs
+//! on the device's background queue (`Queues::background`) with the
+//! decoder's own fence, and is waited for: never through the submitter
+//! (`run_item_ex`), whose items share the title's compute or transfer queue
+//! and timeline, so a batch of ~10-25 ms there held up the title's compute
+//! work and the sparse binds chained behind it, and raced the alias binds on
+//! the transfer queue (run 1603's hang). Without the `vk` feature, under
+//! D3D12, without a fourth queue in the family, or once the card failed a
+//! batch, nothing is taken and dstorage decodes on the CPU.
 
 use victory_formats::bcpack::Tables;
 
@@ -62,7 +67,6 @@ mod imp {
 
     use victory_formats::bcpack::{Layout, Tables};
     use victory_vk::bcpack_gpu::{BcpackGpu, Stream, fits_alone};
-    use victory_vk::submit::{GpuEpoch, QueueKind};
 
     use super::BcpackStream;
 
@@ -145,7 +149,6 @@ mod imp {
                 })
             })
             .collect();
-        let handle = b.submit.handle();
         let mut at = 0;
         while at < mine.len() {
             // Streams with no layout, or too big alone, go to the CPU.
@@ -161,14 +164,10 @@ mod imp {
             }
             let run: Vec<Stream> = mine[at..].iter().map_while(|s| *s).collect();
             let staged = d.gpu.stage(&run);
+            // On the device's background queue: never in a title queue's
+            // order, never under the submitter's lock (run 1603).
+            let done = d.gpu.run(&b.dev, &staged, TIMEOUT_NS);
             let gpu = &d.gpu;
-            let ran = handle.run_item_ex(QueueKind::Compute, GpuEpoch([0; 3]), &mut |dev, cb| {
-                // SAFETY: `cb` records on the backend's device, which made
-                // the decoder; the batch is waited for below before the
-                // decoder stages again or its records are read.
-                unsafe { gpu.record(dev, cb, &staged) }
-            });
-            let done = ran.and_then(|(q, value, _)| handle.wait_queue(q, value, TIMEOUT_NS));
             if !matches!(done, Ok(true)) {
                 BROKEN.store(true, Ordering::Relaxed);
                 tracing::warn!(

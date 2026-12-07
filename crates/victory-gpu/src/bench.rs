@@ -248,9 +248,8 @@ fn memory() -> [u64; 3] {
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let [_, used, _, shared] = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default();
+    // (Under Vulkan victory-vk's budget look, as the stats overlay's.)
+    let [_, used, _, shared] = crate::stats::video_memory();
     // SAFETY: plain data the call fills in.
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;

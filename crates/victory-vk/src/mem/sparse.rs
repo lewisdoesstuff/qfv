@@ -454,10 +454,13 @@ impl SparsePool {
         let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|r| Error::vk("vkCreateFence (pre-touch)", r))?;
         let t0 = Instant::now();
-        // SAFETY: our buffer and zero page; the transfer queue is ours to
-        // submit on (the pool is behind one lock and nothing else binds).
-        let sent = unsafe { d.queue_bind_sparse(dev.queues.transfer, &info, fence) }
-            .map_err(|r| Error::vk("vkQueueBindSparse (pre-touch)", r));
+        // SAFETY: our buffer and zero page; `transfer_queue` serializes
+        // `dev.queues.transfer` with `Submitter` and `tex::make_image_aliased`.
+        let sent = {
+            let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { d.queue_bind_sparse(dev.queues.transfer, &info, fence) }
+                .map_err(|r| Error::vk("vkQueueBindSparse (pre-touch)", r))
+        };
         let waited = match sent {
             // SAFETY: our fence.
             Ok(()) => unsafe { d.wait_for_fences(&[fence], true, PRETOUCH_TIMEOUT_NS) }
@@ -700,11 +703,14 @@ impl SparsePool {
         }
         let info = [info.push_next(&mut timeline)];
         // SAFETY: our buffer and the memory the binds name (all alive until
-        // `destroy`); the queue is the release's transfer queue, used under
-        // the pool's lock; the semaphores are the submitter's timelines.
-        let sent = unsafe {
-            dev.device
-                .queue_bind_sparse(slot.queue, &info, vk::Fence::null())
+        // `destroy`); `transfer_queue` serializes the transfer queue across
+        // SparsePool, Submitter, and `tex::make_image_aliased`.
+        let sent = {
+            let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                dev.device
+                    .queue_bind_sparse(slot.queue, &info, vk::Fence::null())
+            }
         };
         // Sent or failed, the batch is spent (the value is reserved either
         // way; a failure is fatal to the release).

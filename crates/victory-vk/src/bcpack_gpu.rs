@@ -16,7 +16,7 @@
 //!
 //! 1. every lane not stalled steps (header, length or payload byte; at most
 //!    one symbol), on its own state;
-//! 2. the lanes that want a byte write a flag to shared memory; after a
+//! 2. the lanes that want a byte set their bit in a shared mask; after a
 //!    barrier each counts the wanting lanes before it (`prefix`): the CPU's
 //!    lanes take bytes in lane order, at most [`ROUND_BYTES`] a round and
 //!    none past the stream's end, so lane `j` takes byte `in + prefix` iff
@@ -30,7 +30,16 @@
 //!    byte is written once, so the output needs no clearing).
 //!
 //! Every invocation computes the round's shared values from the same shared
-//! flags, so the loop's condition and the barriers stay uniform. A stream
+//! flags, so the loop's condition and the barriers stay uniform.
+//!
+//! A stream's rounds run one after another, each a chain of dependent
+//! steps, so a batch takes as long as its longest stream's rounds: nothing
+//! a round reads is outside shared memory. The models are loaded once per
+//! workgroup ([`MODEL_WORDS`] each, 18.5 KiB in all; a symbol's bucket is a
+//! count of the bucket starts at or below its slot, the CPU's "last bucket
+//! starting at or below", without the CPU's window table); the stream is
+//! read through a 256-byte window, refilled every 30-odd rounds; the
+//! round's flags are bit masks, two of each by the round's parity. A stream
 //! that stalls (four rounds with nothing read or delivered, the CPU's
 //! "ends early or is corrupt") stops and reports failure; its request is
 //! decoded on the CPU, which reports the error as before.
@@ -56,15 +65,17 @@ pub const LANES: u32 = 16;
 /// Header words per stream in the input buffer.
 pub const HEADER_WORDS: usize = 8;
 /// Words per model in the tables buffer: frequencies (9), bucket starts
-/// (10), reciprocals' low and high words (9 + 9), window buckets (256
-/// bytes as 64 words).
-pub const MODEL_WORDS: usize = RANS_BUCKETS + (RANS_BUCKETS + 1) + 2 * RANS_BUCKETS + 64;
-/// Where a model's bucket starts, reciprocals and window buckets begin in
-/// its words (the HLSL's `AT_*`; the frequencies are at 0).
+/// (10), reciprocals' low and high words (9 + 9). All 128 models are a
+/// whole number of 16-byte loads (the program's).
+pub const MODEL_WORDS: usize = RANS_BUCKETS + (RANS_BUCKETS + 1) + 2 * RANS_BUCKETS;
+const _: () = assert!((RANS_MODELS * MODEL_WORDS).is_multiple_of(4));
+/// Where a model's bucket starts and reciprocals begin in its words (the
+/// HLSL's `AT_*`; the frequencies are at 0).
 pub const AT_START: u32 = RANS_BUCKETS as u32;
 pub const AT_RECIP_LO: u32 = AT_START + RANS_BUCKETS as u32 + 1;
 pub const AT_RECIP_HI: u32 = AT_RECIP_LO + RANS_BUCKETS as u32;
-pub const AT_BUCKET: u32 = AT_RECIP_HI + RANS_BUCKETS as u32;
+/// Stream bytes the program's window holds.
+pub const WINDOW_BYTES: u32 = 256;
 /// Push block: three 64-bit addresses (tables, input, output), low word
 /// first, and two spare words.
 pub const PUSH_BYTES: u32 = 32;
@@ -83,11 +94,6 @@ pub fn pack_tables(t: &Tables) -> Vec<u32> {
         out.extend_from_slice(&r.start[m]);
         out.extend(r.recip[m].iter().map(|&v| v as u32));
         out.extend(r.recip[m].iter().map(|&v| (v >> 32) as u32));
-        out.extend(
-            r.bucket[m]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-        );
     }
     debug_assert_eq!(out.len(), RANS_MODELS * MODEL_WORDS);
     out
@@ -149,31 +155,45 @@ pub mod spv;
 // The runner.
 // ---------------------------------------------------------------------------
 
-/// The decoder: its pipeline and three buffers (tables, input, output),
-/// used by one thread at a time (the caller's lock), one batch at a time.
+/// The decoder: its pipeline, its buffers (tables; input written by the
+/// host and its copy in the card's memory; output), and its own command
+/// buffer and fence on the device's background queue
+/// ([`crate::device::queues::Queues::background`]): no title queue, no
+/// submitter lock, no title timeline. Used by one thread at a time (the
+/// caller's lock), one batch at a time; nothing else submits on that queue.
 pub struct BcpackGpu {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     tables: Buf,
     input: Buf,
+    /// The input in the card's memory (the program's reads of the stream
+    /// bytes are latency-bound: host memory across the bus costs each
+    /// round); `None` if none could be had (read in place).
+    input_dev: Option<Buf>,
     output: Buf,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
 }
 
-// SAFETY: the mapped pointers belong to buffers this object owns; the
-// caller serialises use (`&mut self` to stage, one batch at a time).
+// SAFETY: the mapped pointers and the Vulkan handles belong to this object;
+// the caller serialises use (`&mut self`, one batch at a time).
 unsafe impl Send for BcpackGpu {}
 
-/// A batch staged in the input buffer: how many streams, and each stream's
-/// records (offset in the output, bytes).
+/// A batch staged in the input buffer: how many streams, the input bytes
+/// used, and each stream's records (offset in the output, bytes).
 pub struct Staged {
     pub streams: usize,
+    in_bytes: u64,
     records: Vec<(usize, usize)>,
 }
 
 impl BcpackGpu {
-    /// The pipeline, the tables uploaded, and `input_bytes` / `output_bytes`
-    /// of host-visible buffers (the output cached where the card offers it:
-    /// the host reads the records).
+    /// The pipeline, the tables uploaded, `input_bytes` / `output_bytes` of
+    /// host-visible buffers (the output cached where the card offers it:
+    /// the host reads the records), and the background queue's command
+    /// buffer. `Err` if the device has no background queue.
     pub fn new(
         dev: &Device,
         tables: &Tables,
@@ -182,7 +202,13 @@ impl BcpackGpu {
     ) -> Result<BcpackGpu, String> {
         use vk::MemoryPropertyFlags as M;
         let d = &dev.device;
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let queue = dev
+            .queues
+            .background
+            .ok_or("the device has no background queue (fewer than 4 in the family)")?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::TRANSFER_SRC;
         let words = pack_tables(tables);
         let table_bytes = (words.len() * 4) as u64;
         // Device-local and host-visible (resizable BAR) if there is such
@@ -220,11 +246,56 @@ impl BcpackGpu {
                 return Err(e);
             }
         };
+        // The card's copy of the input.
+        let input_dev = dev.buffer(input_bytes, usage, M::DEVICE_LOCAL).ok();
         let free = |e: String| {
             dev.free(&t);
             dev.free(&input);
+            if let Some(b) = &input_dev {
+                dev.free(b);
+            }
             dev.free(&output);
             e
+        };
+        // SAFETY: valid create infos; destroyed by `destroy` (or below on
+        // failure).
+        let (pool, cb, fence) = unsafe {
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                        .queue_family_index(dev.queues.family),
+                    None,
+                )
+                .map_err(|r| free(format!("vkCreateCommandPool: {r}")))?;
+            let cb = match d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) {
+                Ok(cbs) => cbs[0],
+                Err(r) => {
+                    d.destroy_command_pool(pool, None);
+                    return Err(free(format!("vkAllocateCommandBuffers: {r}")));
+                }
+            };
+            let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(r) => {
+                    d.destroy_command_pool(pool, None);
+                    return Err(free(format!("vkCreateFence: {r}")));
+                }
+            };
+            (pool, cb, fence)
+        };
+        let free = |e: String| {
+            // SAFETY: made above, unused.
+            unsafe {
+                d.destroy_fence(fence, None);
+                d.destroy_command_pool(pool, None);
+            }
+            free(e)
         };
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -279,8 +350,53 @@ impl BcpackGpu {
             layout,
             tables: t,
             input,
+            input_dev,
             output,
+            queue,
+            pool,
+            cb,
+            fence,
         })
+    }
+
+    /// Runs a staged batch on the background queue and waits for it, at
+    /// most `timeout_ns`: `Ok(true)` once done (read its records),
+    /// `Ok(false)` on a timeout (the batch may still run: the decoder must
+    /// not be used again, nor destroyed).
+    pub fn run(&mut self, dev: &Device, staged: &Staged, timeout_ns: u64) -> Result<bool, String> {
+        let d = &dev.device;
+        // SAFETY: the pool's one command buffer is not pending (the last
+        // batch was waited for); the queue is ours alone (the background
+        // queue's one owner, `&mut self`); the fence is unsignalled.
+        unsafe {
+            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
+                .map_err(|r| format!("vkResetCommandPool: {r}"))?;
+            d.begin_command_buffer(
+                self.cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|r| format!("vkBeginCommandBuffer: {r}"))?;
+            self.record(d, self.cb, staged);
+            d.end_command_buffer(self.cb)
+                .map_err(|r| format!("vkEndCommandBuffer: {r}"))?;
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cb)];
+            d.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
+                self.fence,
+            )
+            .map_err(|r| format!("vkQueueSubmit2 (background): {r}"))?;
+            match d.wait_for_fences(&[self.fence], true, timeout_ns) {
+                Ok(()) => {
+                    d.reset_fences(&[self.fence])
+                        .map_err(|r| format!("vkResetFences: {r}"))?;
+                    Ok(true)
+                }
+                Err(vk::Result::TIMEOUT) => Ok(false),
+                Err(r) => Err(format!("vkWaitForFences: {r}")),
+            }
+        }
     }
 
     /// Whether a stream could ever fit a batch alone ([`fits_alone`]).
@@ -332,12 +448,15 @@ impl BcpackGpu {
         }
         Staged {
             streams: n,
+            in_bytes: src_at as u64,
             records,
         }
     }
 
-    /// Records the batch: one workgroup per stream, then the output made
-    /// visible to the host.
+    /// Records the batch: the input copied to the card's memory (if it has
+    /// a copy), one workgroup per stream, then the output made visible to
+    /// the host. [`BcpackGpu::run`] does this on its own command buffer;
+    /// tests record into theirs.
     ///
     /// # Safety
     /// `cb` is recording on `d`, the device the decoder was made on; the
@@ -347,13 +466,19 @@ impl BcpackGpu {
         if staged.streams == 0 {
             return;
         }
+        let input = self.input_dev.as_ref().unwrap_or(&self.input);
         let mut push = [0u8; PUSH_BYTES as usize];
-        for (i, a) in [self.tables.address, self.input.address, self.output.address]
+        for (i, a) in [self.tables.address, input.address, self.output.address]
             .into_iter()
             .enumerate()
         {
             push[8 * i..8 * i + 8].copy_from_slice(&a.to_le_bytes());
         }
+        let copied = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
         let host = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -361,6 +486,14 @@ impl BcpackGpu {
             .dst_access_mask(vk::AccessFlags2::HOST_READ)];
         // SAFETY: per the contract above; the buffers are ours and alive.
         unsafe {
+            if let Some(dev_in) = &self.input_dev {
+                let region = [vk::BufferCopy::default().size(staged.in_bytes)];
+                d.cmd_copy_buffer(cb, self.input.buffer, dev_in.buffer, &region);
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&copied),
+                );
+            }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             d.cmd_dispatch(cb, staged.streams as u32, 1, 1);
@@ -390,9 +523,14 @@ impl BcpackGpu {
         unsafe {
             dev.device.destroy_pipeline(self.pipeline, None);
             dev.device.destroy_pipeline_layout(self.layout, None);
+            dev.device.destroy_fence(self.fence, None);
+            dev.device.destroy_command_pool(self.pool, None);
         }
         dev.free(&self.tables);
         dev.free(&self.input);
+        if let Some(b) = &self.input_dev {
+            dev.free(b);
+        }
         dev.free(&self.output);
     }
 }
@@ -464,11 +602,10 @@ mod tests {
                 if x > RANS_LOW {
                     let base = l.model * MODEL_WORDS as u32;
                     let slot = x & 0xffff;
-                    let window = slot >> 8;
-                    let mut b = (tw(base + AT_BUCKET + (window >> 2)) >> ((window & 3) * 8)) & 0xff;
-                    while tw(base + AT_START + b + 1) <= slot {
-                        b += 1;
-                    }
+                    // The program's count of bucket starts at or below the slot.
+                    let b = (1..RANS_BUCKETS as u32)
+                        .filter(|&k| tw(base + AT_START + k) <= slot)
+                        .count() as u32;
                     let (sym, f, rem) = if b == 0 {
                         (0, tw(base) - 1, slot.wrapping_sub(1))
                     } else {
@@ -616,10 +753,21 @@ mod tests {
                 | u64::from(w[base + AT_RECIP_HI as usize + 2]) << 32,
             r.recip[m][2]
         );
-        assert_eq!(
-            (w[base + AT_BUCKET as usize + 200 / 4] >> (8 * (200 % 4))) as u8,
-            r.bucket[m][200]
-        );
+        // The count of starts at or below a slot is the CPU's window
+        // lookup, for every slot of every model.
+        for m in 0..RANS_MODELS {
+            let base = m * MODEL_WORDS;
+            for slot in 0..1u32 << 16 {
+                let count = (1..RANS_BUCKETS)
+                    .filter(|&k| w[base + AT_START as usize + k] <= slot)
+                    .count();
+                let mut b = usize::from(r.bucket[m][(slot >> 8) as usize]);
+                while r.start[m][b + 1] <= slot {
+                    b += 1;
+                }
+                assert_eq!(count, b, "model {m} slot {slot}");
+            }
+        }
     }
 
     /// `bcpack_gpu_spv.rs` was compiled from this `bcpack_gpu.hlsl`
@@ -667,7 +815,8 @@ mod tests {
         assert_eq!(define("AT_START"), AT_START);
         assert_eq!(define("AT_RECIP_LO"), AT_RECIP_LO);
         assert_eq!(define("AT_RECIP_HI"), AT_RECIP_HI);
-        assert_eq!(define("AT_BUCKET"), AT_BUCKET);
+        assert_eq!(define("MODELS") as usize, RANS_MODELS);
+        assert_eq!(4 * define("WINDOW_WORDS"), WINDOW_BYTES);
         assert_eq!(define("RANS_LOW"), RANS_LOW);
         assert_eq!(define("ROUND_BYTES"), ROUND_BYTES);
     }
@@ -704,9 +853,8 @@ mod tests {
                     let these: Vec<Stream> = left.iter().map(|&i| streams[i]).collect();
                     let staged = gpu.stage(&these);
                     assert!(staged.streams > 0);
-                    // SAFETY: recorded and waited for by `once`.
-                    dev.once(|cb| unsafe { gpu.record(&dev.device, cb, &staged) })
-                        .unwrap();
+                    // On the background queue, as dstorage runs it.
+                    assert!(gpu.run(dev, &staged, 10_000_000_000).unwrap());
                     for (n, &i) in left[..staged.streams].iter().enumerate() {
                         let (bc, _, src, blocks) = mine[i];
                         let layout = Layout::of(*bc).unwrap();
@@ -740,9 +888,63 @@ mod tests {
                 }
             }
             assert!(checked >= 2 * mine.len());
-            // SAFETY: `once` waited for every batch.
+            // SAFETY: `run` waited for every batch.
             unsafe { gpu.destroy(dev) };
         }
+        k.vvl_check().unwrap();
+    }
+
+    /// How long a batch like dstorage's takes on the card (printed): 32
+    /// streams of 64 KiB destinations (BC1 and BC7), the request size the
+    /// title streams most. A batch waits for its slowest stream, so this is
+    /// a request's added latency.
+    #[test]
+    fn vk_gpu_bcpack_batch_time() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let t = Tables::parse(&testing::tables()).unwrap();
+        let mut gpu = BcpackGpu::new(dev, &t, 32 << 20, 64 << 20).unwrap();
+        for bc in [1u8, 7] {
+            let layout = Layout::of(bc).unwrap();
+            let blocks = (64 << 10) / layout.block;
+            let srcs: Vec<Vec<u8>> = (0..32u64)
+                .map(|i| {
+                    let records = testing::random_records_seeded(
+                        layout.widths,
+                        layout.per,
+                        blocks,
+                        bc == 7,
+                        0x9e37_79b9 ^ i,
+                    );
+                    testing::stream(&t, layout.widths, layout.per, &records)
+                })
+                .collect();
+            let streams: Vec<Stream> = srcs
+                .iter()
+                .map(|src| Stream {
+                    layout,
+                    src,
+                    blocks,
+                })
+                .collect();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let staged = gpu.stage(&streams);
+                assert_eq!(staged.streams, streams.len());
+                let t0 = std::time::Instant::now();
+                assert!(gpu.run(dev, &staged, 10_000_000_000).unwrap());
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                assert!((0..streams.len()).all(|i| gpu.records(&staged, i).is_some()));
+            }
+            let src_kb = srcs.iter().map(Vec::len).sum::<usize>() as f64 / 1024.0 / 32.0;
+            eprintln!(
+                "bcpack_gpu: BC{bc} 32 x 64 KiB ({src_kb:.0} KiB of stream each): {best:.2} ms a batch"
+            );
+        }
+        // SAFETY: `run` waited for every batch.
+        unsafe { gpu.destroy(dev) };
         k.vvl_check().unwrap();
     }
 }

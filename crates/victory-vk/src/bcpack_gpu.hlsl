@@ -6,24 +6,29 @@
 // One workgroup of 16 invocations per stream, invocation j the stream's
 // rANS lane j (lanes past the layout's 12 or 16 idle). Each round:
 //  1. every lane not stalled steps on its own state;
-//  2. lanes that want a byte flag it; each counts the wanting lanes before
-//     it (`prefix`): lane j takes byte `in + prefix` iff
+//  2. lanes that want a byte set their bit; each counts the wanting lanes
+//     before it (`prefix`): lane j takes byte `in + prefix` iff
 //     prefix < min(8, len - in), as the CPU's lane-order schedule;
 //  3. lanes holding a symbol and not stalled deliver it into the block's
 //     record (groupshared, stored whole once the block is complete).
 // Every invocation folds the same shared flags, so the loop and the
 // barriers stay uniform.
+//
+// A round is a chain of dependent steps, so everything it reads is in
+// shared memory: the models (loaded once per workgroup), a window of the
+// stream (refilled every 30-odd rounds), and the round's flags as bit masks.
 
 #define LANES 16u
 #define HEADER_WORDS 8u
 #define BUCKETS 9u
-#define MODEL_WORDS 101u // freq 9, start 10, recip lo 9, recip hi 9, window buckets 64
+#define MODELS 128u
+#define MODEL_WORDS 37u // freq 9, start 10, recip lo 9, recip hi 9
 #define AT_START 9u
 #define AT_RECIP_LO 19u
 #define AT_RECIP_HI 28u
-#define AT_BUCKET 37u
 #define RANS_LOW 0x1000000u
 #define ROUND_BYTES 8u
+#define WINDOW_WORDS 64u // 256 bytes of the stream
 
 struct Push {
     uint64_t tables;
@@ -33,14 +38,18 @@ struct Push {
 };
 [[vk::push_constant]] Push p;
 
-groupshared uint wants[LANES];
-groupshared uint delivered[LANES];
+// Every model (18.5 KiB).
+groupshared uint models[MODELS * MODEL_WORDS];
+// Stream bytes [window_at, window_at + 256), as words.
+groupshared uint window[WINDOW_WORDS];
+// The round's wanting and delivering lanes, one bit each; two of each, by
+// the round's parity (one is cleared while the other is in use).
+groupshared uint wants[2];
+groupshared uint delivered[2];
 // The current block's record (at most 16 lanes x 2 symbols = 32 bytes).
 groupshared uint record[8];
 
-uint table(uint i) { return vk::RawBufferLoad<uint>(p.tables + 4ull * i); }
 uint in_word(uint i) { return vk::RawBufferLoad<uint>(p.input + 4ull * i); }
-uint in_byte(uint at) { return (in_word(at >> 2) >> ((at & 3u) * 8u)) & 0xffu; }
 
 struct Lane {
     uint width;   // symbol bits - 1 at the full alphabet
@@ -99,11 +108,11 @@ void step(inout Lane l) {
     if (x > RANS_LOW) {
         uint base = l.model * MODEL_WORDS;
         uint slot = x & 0xffffu;
-        // The bucket of the slot's 256-slot window, then the starts past it.
-        uint window = slot >> 8;
-        uint b = (table(base + AT_BUCKET + (window >> 2)) >> ((window & 3u) * 8u)) & 0xffu;
-        while (table(base + AT_START + b + 1u) <= slot) {
-            b += 1u;
+        // The last bucket starting at or below the slot (starts rise; past
+        // the model's buckets they are 65536).
+        uint b = 0u;
+        [unroll] for (uint k = 1u; k < BUCKETS; k++) {
+            b += models[base + AT_START + k] <= slot ? 1u : 0u;
         }
         uint sym;
         uint f;
@@ -111,16 +120,16 @@ void step(inout Lane l) {
         if (b == 0u) {
             // Symbol 0 owns slots 1 .. f[0] - 1.
             sym = 0u;
-            f = table(base) - 1u;
+            f = models[base] - 1u;
             rem = slot - 1u;
         } else {
             // Bucket b holds 2^(b-1) symbols of frequency f[b]; the
             // reciprocal ceil(2^32 / f) divides exactly below 2^16.
-            uint offset = slot - table(base + AT_START + b);
-            uint64_t recip = (uint64_t)table(base + AT_RECIP_LO + b)
-                | ((uint64_t)table(base + AT_RECIP_HI + b) << 32);
+            uint offset = slot - models[base + AT_START + b];
+            uint64_t recip = (uint64_t)models[base + AT_RECIP_LO + b]
+                | ((uint64_t)models[base + AT_RECIP_HI + b] << 32);
             uint q = (uint)(((uint64_t)offset * recip) >> 32);
-            f = table(base + b);
+            f = models[base + b];
             sym = (1u << (b - 1u)) + q;
             rem = offset - q * f;
         }
@@ -137,6 +146,16 @@ void step(inout Lane l) {
         if (l.reset) {
             l.x = 0u;
         }
+    }
+}
+
+// Window words of the stream from `at` (a multiple of 4); words past its
+// end read as 0 (never past the input buffer).
+void fill_window(uint j, uint src_at, uint src_len, uint at) {
+    [unroll] for (uint k = 0u; k < WINDOW_WORDS / LANES; k++) {
+        uint i = j + k * LANES;
+        uint byte = at + 4u * i;
+        window[i] = byte < src_len ? in_word((src_at + byte) >> 2) : 0u;
     }
 }
 
@@ -159,6 +178,26 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     bool active = j < lanes;
     uint full = (1u << lanes) - 1u;
     uint my_bit = 1u << j;
+    uint below = my_bit - 1u;
+
+    // The models, four words a load (the table is a whole number of them).
+    for (uint i = j; i < MODELS * MODEL_WORDS / 4u; i += LANES) {
+        uint4 v = vk::RawBufferLoad<uint4>(p.tables + 16ull * i, 16);
+        models[4u * i] = v.x;
+        models[4u * i + 1u] = v.y;
+        models[4u * i + 2u] = v.z;
+        models[4u * i + 3u] = v.w;
+    }
+    uint window_at = 0u;
+    fill_window(j, src_at, src_len, 0u);
+    if (j < 8u) {
+        record[j] = 0u;
+    }
+    if (j < 2u) {
+        wants[j] = 0u;
+        delivered[j] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
     Lane l;
     l.width = ((j < 8u ? widths_lo : widths_hi) >> ((j & 7u) * 4u)) & 15u;
@@ -175,15 +214,20 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     l.x = 0u;
     l.left = 0u;
 
-    if (j < 8u) {
-        record[j] = 0u;
-    }
     uint pos = 0u;     // symbol rows done (blocks * per in all)
     uint done = 0u;    // lanes that delivered this row
     uint idle = 0u;
     uint in_pos = 0u;
     uint failed = 0u;
+    uint parity = 0u;
     while (pos < target && failed == 0u) {
+        // The round reads at most bytes in_pos .. in_pos + 7: the window
+        // moves before they leave it (its last readers passed the previous
+        // round's second barrier; this round's first orders the fill).
+        if (in_pos + ROUND_BYTES > window_at + 4u * WINDOW_WORDS) {
+            window_at = in_pos & ~3u;
+            fill_window(j, src_at, src_len, window_at);
+        }
         // 1. Step.
         if (active && !l.stalled) {
             step(l);
@@ -191,18 +235,23 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         // 2. Bytes, in lane order.
         bool waiting = l.has_out && (done & my_bit) != 0u;
         bool want = active && l.need && !waiting;
-        wants[j] = want ? 1u : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        uint prefix = 0u;
-        uint total = 0u;
-        for (uint k = 0u; k < LANES; k++) {
-            uint w = wants[k];
-            total += w;
-            prefix += k < j ? w : 0u;
+        if (want) {
+            InterlockedOr(wants[parity], my_bit);
         }
+        GroupMemoryBarrierWithGroupSync();
+        // The other parity's flags were last read before this round's
+        // barrier and are next written after the next one.
+        if (j == 0u) {
+            wants[parity ^ 1u] = 0u;
+            delivered[parity ^ 1u] = 0u;
+        }
+        uint wanting = wants[parity];
+        uint prefix = countbits(wanting & below);
+        uint total = countbits(wanting);
         uint cap = min(ROUND_BYTES, src_len - in_pos);
         if (want && prefix < cap) {
-            l.latch = in_byte(src_at + in_pos + prefix);
+            uint at = in_pos + prefix - window_at;
+            l.latch = (window[at >> 2] >> ((at & 3u) * 8u)) & 0xffu;
             l.has_latch = true;
         }
         l.stalled = (l.need && min(prefix, cap) >= ROUND_BYTES) || waiting;
@@ -211,16 +260,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         if (deliver) {
             uint at = pos % per + j * per;
             InterlockedOr(record[at >> 2], l.out_ << ((at & 3u) * 8u));
+            InterlockedOr(delivered[parity], my_bit);
             l.has_out = false;
         }
-        delivered[j] = deliver ? 1u : 0u;
         uint taken = min(total, cap);
         in_pos += taken;
         GroupMemoryBarrierWithGroupSync();
-        uint mask = 0u;
-        for (uint k2 = 0u; k2 < LANES; k2++) {
-            mask |= delivered[k2] << k2;
-        }
+        uint mask = delivered[parity];
+        parity ^= 1u;
         done |= mask;
         bool moved = mask != 0u;
         if (done == full) {

@@ -2632,6 +2632,9 @@ mod ecl_meter {
     });
 
     pub(super) fn add(entry: u64, sync: u64, submit: u64) {
+        // The frame line's and the stats overlay's PREP: what the title's
+        // thread spent in the call (atomic adds; before the meter's lock).
+        crate::host::vk_submission_us(0, entry.saturating_add(sync).saturating_add(submit) / 1000);
         let mut m = M_.lock().unwrap_or_else(|e| e.into_inner());
         m.calls += 1;
         m.entry += entry;

@@ -756,6 +756,12 @@ pub(crate) struct Side {
     /// ray-tracing builds use (`crate::vkrt`); at Close it goes with the
     /// `Executable`, which keeps it until the list has run its last time.
     rt: Option<Arc<crate::vkrt::RtKeep>>,
+    /// The stats overlay's `RES` (`res_meter`): the first viewport the title
+    /// set (width, height) and the draws recorded since the viewport or the
+    /// targets last changed, given to the meter when they change and at
+    /// close. A plain count a draw, no atomic.
+    res_viewport: (u32, u32),
+    res_draws: u32,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -787,6 +793,8 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         last_vb_bound: None,
         last_ib_bound: None,
         rt: None,
+        res_viewport: (0, 0),
+        res_draws: 0,
     };
     side.begin();
     Some(side)
@@ -848,6 +856,7 @@ impl Side {
     /// last holder (this, or the last execution still running) gives the
     /// arena and the textures back.
     fn discard(&mut self) {
+        self.res_flush();
         drop(std::mem::replace(&mut self.phase, Phase::Submitted));
         // An open recording's: nothing will use the textures it named.
         self.holds.clear();
@@ -883,6 +892,7 @@ impl Side {
     pub(crate) fn reset(&mut self, pipeline: This) {
         let _t = RecTimer(0, std::time::Instant::now());
         self.discard();
+        self.res_viewport = (0, 0);
         self.roots = [Vec::new(), Vec::new()];
         self.heaps = [0; 2];
         self.pipeline = pipeline as usize;
@@ -902,6 +912,7 @@ impl Side {
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
         let _t = RecTimer(1, std::time::Instant::now());
+        self.res_flush();
         if !matches!(self.phase, Phase::Open(_)) {
             // Closed twice, or never begun: what it was stays.
             return;
@@ -1161,8 +1172,30 @@ impl Side {
         self.topology = topology;
     }
 
+    /// Gives the draws counted under the viewport and depth target in force
+    /// to `res_meter` (only those that can be the scene's: a depth target,
+    /// and a widescreen viewport of enough width).
+    fn res_flush(&mut self) {
+        if self.res_draws == 0 {
+            return;
+        }
+        if self.targets.depth.is_some()
+            && let Some(key) = crate::res_meter::key(self.res_viewport.0, self.res_viewport.1)
+        {
+            crate::res_meter::add(key, self.res_draws);
+        }
+        self.res_draws = 0;
+    }
+
     /// `RSSetViewports`.
     pub(crate) fn set_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        if let Some(first) = viewports.first() {
+            let now = (first.Width.round() as u32, first.Height.round() as u32);
+            if now != self.res_viewport {
+                self.res_flush();
+                self.res_viewport = now;
+            }
+        }
         let v: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
         if let Some(rec) = self.recorder() {
             rec.set_viewports(&v);
@@ -1232,6 +1265,7 @@ impl Side {
     /// leaves out one with no record; one the card cannot render to makes the
     /// draws into the set skip (`Skip::UnrenderableTarget`).
     pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
+        self.res_flush();
         let b = self.b;
         let mut t = Targets::default();
         let mut made = Vec::new();
@@ -1323,6 +1357,7 @@ impl Side {
     pub(crate) fn draw(&mut self, draw: Draw) {
         let _t = RecTimer(2, std::time::Instant::now());
         count(C::Draws, 1);
+        self.res_draws = self.res_draws.wrapping_add(1);
         let Side {
             b,
             snap,

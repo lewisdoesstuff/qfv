@@ -896,7 +896,17 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
             .collect();
         let tables = batch[0].deferred.tables;
         let sent = std::time::Instant::now();
-        let records = gpu_lanes(tables, &streams);
+        // A panic in the card's path must not strand the batch's requests
+        // (they would never complete): they go to the CPU instead.
+        let records =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu_lanes(tables, &streams)))
+                .unwrap_or_else(|_| {
+                    tracing::warn!(
+                        requests = streams.len(),
+                        "dstorage: the GPU BCPack batch panicked; the CPU decodes it"
+                    );
+                    None
+                });
         let bytes: u64 = batch
             .iter()
             .map(|d| u64::from(d.job.request.destination_size))

@@ -585,10 +585,12 @@ fn make_image_aliased(
     let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }
         .map_err(|r| Error::vk("vkCreateFence (alias bind)", r))?;
     let bound = {
-        // Hold `sparse` lock to serialize `dev.queues.transfer` with SparsePool.
+        // Hold `sparse` and leaf `transfer_queue` locks to serialize
+        // `dev.queues.transfer` with both SparsePool and Submitter.
         let _sp = sparse.lock().unwrap_or_else(|e| e.into_inner());
+        let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: image and pool memory are live; transfer queue is serialized
-        // by `sparse` lock.
+        // by `transfer_queue`.
         unsafe { d.queue_bind_sparse(dev.queues.transfer, &bind_info, fence) }
             .map_err(|r| Error::vk("vkQueueBindSparse (alias target)", r))
     };

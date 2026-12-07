@@ -127,6 +127,10 @@ pub(crate) enum F {
     /// for every new snapshot), and the text copies a frame.
     OverlayTextMs,
     TextWrites,
+    /// The frame's internal render resolution and the presented one, each
+    /// `width * 65536 + height` (0: not known; `res_meter`).
+    ResIn,
+    ResOut,
     Count,
 }
 
@@ -428,6 +432,9 @@ fn sample(source: &Source, history: &mut History) {
     s[F::OverlayMs as usize] = r.overlay_ms;
     s[F::OverlayTextMs as usize] = r.overlay_text_ms;
     s[F::TextWrites as usize] = r.text_writes;
+    let [(iw, ih), (ow, oh)] = crate::res_meter::last();
+    s[F::ResIn as usize] = f64::from(iw << 16 | ih);
+    s[F::ResOut as usize] = f64::from(ow << 16 | oh);
     source.snap.publish(&s);
     // For a run's log (and its check against the frame-rate line's and the
     // memory line's own numbers): the snapshot, every fifth second.
@@ -459,13 +466,15 @@ fn sample(source: &Source, history: &mut History) {
 }
 
 /// The card's video memory in bytes, as `[budget, used, _, shared]`. Under
-/// Vulkan the budget and use come from victory-vk (`Host::video_memory` is
-/// D3D12's and reads zero there); no shared figure is kept there.
-fn video_memory() -> [u64; 4] {
+/// Vulkan all three come from victory-vk's `VK_EXT_memory_budget` look
+/// (`Host::video_memory` is D3D12's and reads zero there); `shared` is the
+/// use of the heaps that are not device-local, as D3D12's non-local
+/// segment is. Also what the bench's memory maxima read.
+pub(crate) fn video_memory() -> [u64; 4] {
     #[cfg(all(windows, feature = "vk"))]
     if crate::backend::selected() == crate::backend::Backend::Vk {
-        let (used, budget) = crate::vklist::flip::vram_bytes();
-        return [budget, used, 0, 0];
+        let (used, budget, shared) = crate::vklist::flip::vram_bytes();
+        return [budget, used, 0, shared];
     }
     crate::host::host()
         .and_then(|h| h.video_memory())
@@ -548,8 +557,8 @@ pub(crate) fn line_count(level: u8, ab: bool) -> u32 {
     let base = match level {
         0 => return 0,
         1 => 3,
-        2 => 7,
-        _ => 8,
+        2 => 8,
+        _ => 9,
     };
     base + if ab { AB_LINES } else { 0 }
 }
@@ -599,6 +608,27 @@ impl Fill<'_> {
         line.text.extend(std::iter::repeat_n(' ', pad));
         let _ = line.text.write_fmt(right);
         self.at += 1;
+    }
+}
+
+/// A packed size (`width * 65536 + height`) as `(width, height)`.
+fn unpack(v: f64) -> (u32, u32) {
+    let v = v as u32;
+    (v >> 16, v & 0xffff)
+}
+
+/// `RES 1920X1080 TO 3840X2160`: the frame's internal render resolution (the
+/// title scales it dynamically) and the presented one; one size alone when
+/// they are the same or only one is known; `RES --` when neither is.
+fn res_line(f: &mut Fill, inside: f64, out: f64) {
+    let ((iw, ih), (ow, oh)) = (unpack(inside), unpack(out));
+    match (iw != 0, ow != 0) {
+        (true, true) if (iw, ih) != (ow, oh) => {
+            f.one(WHITE, format_args!("RES {iw}X{ih} TO {ow}X{oh}"))
+        }
+        (true, _) => f.one(WHITE, format_args!("RES {iw}X{ih}")),
+        (false, true) => f.one(WHITE, format_args!("RES {ow}X{oh}")),
+        (false, false) => f.one(DIM, format_args!("RES --")),
     }
 }
 
@@ -725,6 +755,7 @@ pub(crate) fn lines(s: &Snap, level: u8, ab: AbSlot, out: &mut Vec<Line>) {
             ),
             format_args!("SHARED {} GB", gb(g(F::SharedMb))),
         );
+        res_line(&mut f, g(F::ResIn), g(F::ResOut));
     }
     if level >= 3 {
         f.two(
@@ -938,6 +969,8 @@ mod tests {
         s[F::FreeMb as usize] = 3.1 * 1024.0;
         s[F::Draws as usize] = 4200.4;
         s[F::OverlayMs as usize] = 0.0512;
+        s[F::ResIn as usize] = f64::from(1920u32 << 16 | 1080);
+        s[F::ResOut as usize] = f64::from(3840u32 << 16 | 2160);
         s
     }
 
@@ -965,12 +998,13 @@ mod tests {
                 "GPU 74% BUSY        WAIT 30.2 MS",
                 "RAM 22.1 GB         COMMIT 28.0 GB",
                 "VRAM 9.8 / 11.0 GB  SHARED 1.2 GB",
+                "RES 1920X1080 TO 3840X2160",
                 "GRAPH 0 TO 200 MS  LINE 33.3 MS",
             ]
         );
         lines(&snap(), 3, AbSlot::Off, &mut out);
         assert_eq!(out.len(), line_count(3, false) as usize);
-        assert_eq!(out[6].text, "PC FREE 3.1 GB      DRAWS 4200");
+        assert_eq!(out[7].text, "PC FREE 3.1 GB      DRAWS 4200");
         assert!(
             out.iter().all(|l| !l.text.contains("OVERLAY")),
             "the overlay's own cost is in the log, not on screen"
@@ -1038,16 +1072,16 @@ mod tests {
         // Two or more switches: the ones that are on (bit 1 is the second).
         let two = vec!["VICTORY_A".to_string(), "VICTORY_B+VICTORY_C".to_string()];
         lines(&snap(), 2, view(&two, 2, 5.0, false), &mut out);
-        assert_eq!(out[7].text, "ON: VICTORY_B+VICTORY_C");
+        assert_eq!(out[8].text, "ON: VICTORY_B+VICTORY_C");
         lines(&snap(), 2, view(&two, 3, 5.0, false), &mut out);
-        assert_eq!(out[7].text, "ON: VICTORY_A VICTORY_B+VICTORY_C");
+        assert_eq!(out[8].text, "ON: VICTORY_A VICTORY_B+VICTORY_C");
         lines(&snap(), 2, view(&two, 0, 5.0, false), &mut out);
-        assert_eq!((out[7].text.as_str(), out[7].colour), ("ON: NONE", AB_OFF));
+        assert_eq!((out[8].text.as_str(), out[8].colour), ("ON: NONE", AB_OFF));
         // A line too long for the box is cut at its width, and every character
         // of it is in the font.
         let long = vec!["VICTORY_A_VERY_LONG_SWITCH_NAME_INDEED_SO_LONG".to_string()];
         lines(&snap(), 3, view(&long, 1, 5.0, false), &mut out);
-        assert_eq!(out[8].text.chars().count() as u32, COLS);
+        assert_eq!(out[9].text.chars().count() as u32, COLS);
         for l in &out {
             assert!(
                 l.text
@@ -1075,8 +1109,8 @@ mod tests {
         let mut out = Vec::new();
         for level in 2..=3 {
             lines(&snap(), level, AbSlot::Off, &mut out);
-            // Every line from the third on but the graph's is a line of two cells.
-            for l in &out[2..out.len() - 1] {
+            // Every line from the third on but the graph's and RES is a line of two cells.
+            for l in out[2..out.len() - 1].iter().filter(|l| !l.text.starts_with("RES")) {
                 let second = l.text.char_indices().find(|&(i, c)| i >= COL2 && c != ' ');
                 let (at, _) = second.unwrap();
                 assert_eq!(at, COL2, "{:?}", l.text);
@@ -1094,6 +1128,25 @@ mod tests {
         s[F::VramBudgetMb as usize] = 100.0 * 1024.0;
         lines(&s, 2, AbSlot::Off, &mut out);
         assert_eq!(out[5].text, "VRAM 100.0 / 100.0 GB SHARED 1.2 GB");
+    }
+
+    #[test]
+    fn the_resolution_line_says_what_is_known() {
+        let mut out = Vec::new();
+        let res = |out: &Vec<Line>| out[5 + 1].text.clone();
+        let mut s = snap();
+        lines(&s, 2, AbSlot::Off, &mut out);
+        assert_eq!(res(&out), "RES 1920X1080 TO 3840X2160");
+        s[F::ResIn as usize] = s[F::ResOut as usize];
+        lines(&s, 2, AbSlot::Off, &mut out);
+        assert_eq!(res(&out), "RES 3840X2160", "native: one size");
+        s[F::ResIn as usize] = 0.0;
+        lines(&s, 2, AbSlot::Off, &mut out);
+        assert_eq!(res(&out), "RES 3840X2160", "no scene found: the output");
+        s[F::ResOut as usize] = 0.0;
+        lines(&s, 2, AbSlot::Off, &mut out);
+        assert_eq!(res(&out), "RES --");
+        assert_eq!(out[6].colour, DIM);
     }
 
     #[test]

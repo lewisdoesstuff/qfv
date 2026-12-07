@@ -431,6 +431,20 @@ fn submission_us(i: usize, us: u64) {
     }
 }
 
+/// What the vk side feeds the frame line, the stats overlay's `PREP` and
+/// `WAIT` and qtop (the D3D12 host's submission feeds the same totals):
+/// `i` 0 is microseconds the title's thread spent preparing submissions
+/// (`ExecuteCommandLists` on the vk path), 1 microseconds the presenting
+/// thread stood waiting for the card (also the card's clock's "stood
+/// waiting"). Atomic adds only.
+#[cfg(feature = "vk")]
+pub(crate) fn vk_submission_us(i: usize, us: u64) {
+    submission_us(i, us);
+    if i == 1 {
+        card_clock_us(2, us);
+    }
+}
+
 /// Adds to [`PREPARING`]'s copies (time, bytes) and to the frame log's totals.
 fn preparing(i: usize, n: u64) {
     PREPARING[i].fetch_add(n, Ordering::Relaxed);
