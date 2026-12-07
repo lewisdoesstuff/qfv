@@ -1683,6 +1683,19 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // R1: a look at this page is due (`crate::r1dirty`), whatever opened it.
     crate::r1dirty::mark(block);
     crate::hints::marked(block);
+    // The card's copy of a BCPack destination (`VICTORY_VK_GPU_BCPACK_
+    // DIRECT`) is stale after a title write, a remap or a write-back. Not
+    // for the reasons whose start already dropped it, synchronously
+    // ([`writing`]: `KERNEL`, its queued end `KERNEL_DONE`;
+    // [`title_memory_written`]: `OURS`): those may be drained after
+    // dstorage offered its slot for the very write they report.
+    #[cfg(feature = "vk")]
+    if !matches!(
+        why & !opened::ALIAS,
+        opened::OURS | opened::KERNEL | opened::KERNEL_DONE
+    ) {
+        victory_vk::produced::invalidate((block * BLOCK) as u64, BLOCK as u64);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::poolcensus::opened(block * BLOCK, why);
     // S3.1: a page on a tile is pushed again.
@@ -4521,6 +4534,9 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
 /// When it is dropped they count as written, there and at those addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
     lock_site!(TITLE);
+    // As in [`title_memory_written`]: a write is coming there.
+    #[cfg(feature = "vk")]
+    victory_vk::produced::invalidate(at as u64, len as u64);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITING);
     // A guarded cold chunk the kernel writes: opened first (the kernel's
@@ -5547,6 +5563,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    // The card's copy of a BCPack destination (`VICTORY_VK_GPU_BCPACK_
+    // DIRECT`) no longer matches: dstorage offers its slot only after this
+    // call for its own write.
+    #[cfg(feature = "vk")]
+    victory_vk::produced::invalidate(at as u64, len as u64);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITTEN);
     crate::known_writes::note(

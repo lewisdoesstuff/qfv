@@ -35,6 +35,7 @@ pub mod list;
 pub mod mem;
 pub mod mempath;
 pub mod platform;
+pub mod produced;
 pub mod query;
 pub mod rt;
 #[cfg(test)]

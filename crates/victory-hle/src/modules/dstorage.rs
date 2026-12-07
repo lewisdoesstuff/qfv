@@ -838,11 +838,13 @@ impl Deferred {
     /// its records, or decodes the stream whole without either.
     fn into_destination(&self, request: &Request, card: &Card) -> Result<(), HRESULT> {
         let size = request.destination_size as usize;
+        let mut copied = false;
         into_destination(request, size, |out| {
             let n = out.len();
             prof::timed(prof::decode_phase(true), n, || match card {
-                Card::Blocks(blocks) if blocks.len() == n => {
+                Card::Blocks(blocks, _) if blocks.len() == n => {
                     out.copy_from_slice(blocks);
+                    copied = true;
                     Ok(())
                 }
                 Card::Records(records) => {
@@ -852,8 +854,32 @@ impl Deferred {
             })
             .map(|()| n)
             .map_err(|e| request_failed(request, INVALID_DATA, &e.to_string()))
-        })
+        })?;
+        // `VICTORY_VK_GPU_BCPACK_DIRECT`: the blocks are in title memory and
+        // told; the card's copy is offered to the texture upload that
+        // follows (victory-vk `produced`).
+        if let Card::Blocks(blocks, Some(slot)) = card
+            && copied
+            && let Some(at) = produced_target(request, blocks.len())
+        {
+            let kept = victory_gpu::bcpack_produced(at, blocks.len(), *slot);
+            prof::gpu_produced(kept);
+        }
+        Ok(())
     }
+}
+
+/// Where a request's blocks may be offered to the texture uploads
+/// ([`victory_gpu::bcpack_produced`]): the title address of a plain
+/// destination the blocks fill whole. Physical-page destinations are not
+/// offered: the title addresses showing those pages are the GPU side's to
+/// know (a follow-up: `xmem`'s views would name them).
+fn produced_target(request: &Request, len: usize) -> Option<usize> {
+    (request.options & PAGE_DESTINATION == 0
+        && !request.destination.is_null()
+        && len != 0
+        && len == request.destination_size as usize)
+        .then_some(request.destination as usize)
 }
 
 /// What the card made of a request.
@@ -863,8 +889,10 @@ enum Card {
     Nothing,
     /// Its lane records: unpacked on the CPU (`bcpack::unpack_records`).
     Records(Vec<u8>),
-    /// Its BC blocks ([`gpu_unpack`]): copied into the destination.
-    Blocks(Vec<u8>),
+    /// Its BC blocks ([`gpu_unpack`]): copied into the destination; with
+    /// their slot in the card's slab (`VICTORY_VK_GPU_BCPACK_DIRECT`),
+    /// offered to the texture uploads once written.
+    Blocks(Vec<u8>, Option<victory_gpu::BcpackSlot>),
 }
 
 /// A request the card decodes: running, held by the batcher until its
@@ -1024,13 +1052,13 @@ fn gpu_takes(request: &Request, _: &'static Tables, _: u8, _: usize) -> bool {
 #[cfg(not(test))]
 fn gpu_decode(tables: &'static Tables, streams: &[victory_gpu::BcpackStream]) -> Option<Vec<Card>> {
     let blocks = gpu_unpack();
-    let made = victory_gpu::bcpack_gpu_lanes(tables, streams, blocks)?;
+    let made = victory_gpu::bcpack_gpu_lanes_slots(tables, streams, blocks)?;
     Some(
         made.into_iter()
             .map(|m| match m {
                 None => Card::Nothing,
-                Some(b) if blocks => Card::Blocks(b),
-                Some(r) => Card::Records(r),
+                Some((b, slot)) if blocks => Card::Blocks(b, slot),
+                Some((r, _)) => Card::Records(r),
             })
             .collect(),
     )
@@ -1046,7 +1074,7 @@ fn gpu_decode(tables: &'static Tables, streams: &[victory_gpu::BcpackStream]) ->
         if i % 2 == 0 {
             let mut blocks = vec![0u8; s.blocks * layout.block];
             bcpack::decode(s.bc, s.src, &mut blocks, tables).ok()?;
-            Some(Card::Blocks(blocks))
+            Some(Card::Blocks(blocks, None))
         } else {
             let mut records = vec![0u8; s.blocks * layout.stride()];
             bcpack::decode_lanes(&layout, s.src, s.blocks, &mut records, tables).ok()?;
@@ -2561,6 +2589,32 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
+    }
+
+    /// `VICTORY_VK_GPU_BCPACK_DIRECT`: only a plain destination the blocks
+    /// fill whole is offered to the texture uploads, at its title address.
+    #[test]
+    fn card_blocks_are_offered_for_plain_whole_destinations_only() {
+        let mut dest = vec![0u8; 256];
+        let at = dest.as_mut_ptr();
+        let plain = request(BCPACK, at.cast(), 256, std::ptr::null(), 0, 64);
+        assert_eq!(produced_target(&plain, 256), Some(at as usize));
+        // Short of the destination, or empty: not the bytes the title
+        // range holds.
+        assert_eq!(produced_target(&plain, 128), None);
+        assert_eq!(produced_target(&plain, 0), None);
+        // Physical pages: no title address known here.
+        let pages = request(
+            BCPACK | PAGE_DESTINATION,
+            at.cast(),
+            256,
+            std::ptr::null(),
+            0,
+            64,
+        );
+        assert_eq!(produced_target(&pages, 256), None);
+        let none = request(BCPACK, std::ptr::null_mut(), 256, std::ptr::null(), 0, 64);
+        assert_eq!(produced_target(&none, 256), None);
     }
 
     #[test]

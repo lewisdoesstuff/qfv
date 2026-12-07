@@ -348,6 +348,14 @@ impl StagingRing {
         Self::publish(in_use);
     }
 
+    /// Whether any of `tickets` is still taken (not cancelled, nor freed by
+    /// [`StagingRing::recycle`] once its epoch passed): what a lease on
+    /// memory outside the ring (`crate::produced`) waits on.
+    pub fn held(&self, tickets: &[Ticket]) -> bool {
+        let guard = self.lock();
+        tickets.iter().any(|t| guard.pieces.contains_key(&t.0))
+    }
+
     /// Frees the committed pieces whose epochs `done` has passed.
     pub fn recycle(&self, done: victory_mem::GpuEpoch) {
         let mut guard = self.lock();

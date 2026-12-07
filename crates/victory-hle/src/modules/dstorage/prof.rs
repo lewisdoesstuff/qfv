@@ -309,8 +309,10 @@ pub(crate) fn info_line(elapsed: Duration) -> String {
 /// card's batches took, their destination bytes, batches, nanoseconds the
 /// batches took (sent to done, the batcher's wall time), and requests
 /// decoded whole on the CPU after a batch (the card refused them or found
-/// them corrupt).
-static GPU10: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// them corrupt); `VICTORY_VK_GPU_BCPACK_DIRECT`: requests whose card copy
+/// was offered to the texture uploads, and offers refused (the slab span
+/// was reused first).
+static GPU10: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A batch of `requests` requests (`bytes` of destination) was done on the
 /// card in `took`.
@@ -326,17 +328,25 @@ pub(crate) fn gpu_cpu_decode() {
     GPU10[4].fetch_add(1, Relaxed);
 }
 
+/// A request's blocks were offered to the texture uploads (`kept`), or the
+/// offer came too late (`VICTORY_VK_GPU_BCPACK_DIRECT`).
+pub(crate) fn gpu_produced(kept: bool) {
+    GPU10[if kept { 5 } else { 6 }].fetch_add(1, Relaxed);
+}
+
 /// The 10 s info line's GPU BCPack figures (see [`GPU10`]); resets them.
 pub(crate) fn gpu_line() -> String {
     let g: Vec<u64> = GPU10.iter().map(|n| n.swap(0, Relaxed)).collect();
     format!(
-        " gpu_bcpack_reqs={} gpu_bcpack_mb={:.0} gpu_bcpack_batches={} gpu_bcpack_ms_per_batch={:.2} gpu_bcpack_cpu={}",
+        " gpu_bcpack_reqs={} gpu_bcpack_mb={:.0} gpu_bcpack_batches={} gpu_bcpack_ms_per_batch={:.2} gpu_bcpack_cpu={} gpu_bcpack_produced={} gpu_bcpack_produced_late={}",
         g[0],
         g[1] as f64 / 1e6,
         g[2],
         g[3] as f64 / 1e6 / g[2].max(1) as f64,
-        g[4]
-    )
+        g[4],
+        g[5],
+        g[6]
+    ) + &victory_gpu::bcpack_produced_line()
 }
 
 /// The summary since the last one, over `elapsed` of wall time with

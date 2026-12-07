@@ -276,7 +276,10 @@ mod vk_pages;
 // DirectStorage's BCPack lane stage on the card (B2 Phase 2a); with or
 // without the vk feature (nothing is taken without it).
 mod vk_bcpack;
-pub use vk_bcpack::{BcpackStream, bcpack_gpu_lanes, bcpack_gpu_takes};
+pub use vk_bcpack::{
+    BcpackSlot, BcpackStream, bcpack_gpu_direct, bcpack_gpu_lanes, bcpack_gpu_lanes_slots,
+    bcpack_gpu_takes, bcpack_produced, bcpack_produced_line,
+};
 
 /// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
 /// inclusive address window to ask Windows for (`[2^34, 2^37)`, the

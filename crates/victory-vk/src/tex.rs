@@ -99,6 +99,9 @@ const GPU_DETILE_MIN_BYTES: u64 = 16 * 1024;
 /// the GPU, since the process began.
 pub static GPU_DETILE_SUBS: AtomicU64 = AtomicU64::new(0);
 pub static GPU_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Of [`GPU_DETILE_SUBS`], those whose raw bytes the shader read from the
+/// BCPack decoder's slab (`VICTORY_VK_GPU_BCPACK_DIRECT`, [`crate::produced`]).
+pub static GPU_DETILE_SLAB_SUBS: AtomicU64 = AtomicU64::new(0);
 
 /// `(subresources, bytes)` detiled on the GPU since the process began.
 pub fn gpu_detile_counts() -> (u64, u64) {
@@ -1108,6 +1111,11 @@ struct GpuSrc {
     /// Texture-relative offset of the first raw byte (`range.start -
     /// Source::address`): the shader addresses the texture from its byte 0.
     delta: u64,
+    /// `VICTORY_VK_GPU_BCPACK_DIRECT` ([`crate::produced`]): the device
+    /// address of the first raw byte in the BCPack decoder's slab, which
+    /// already holds the span. `src` is then only the 4-byte lease piece
+    /// (nothing is copied into it) and the shader reads the slab.
+    slab: Option<u64>,
 }
 
 impl GpuSrc {
@@ -1162,6 +1170,19 @@ fn gpu_source(
     {
         return None;
     }
+    // The bytes are on the card already (a BCPack stream decoded there):
+    // read in place, leased until this upload's epoch passes.
+    if let Some((at, lease)) =
+        crate::produced::lease_for_upload(ring, sub.range.start, sub.range.end)
+    {
+        return Some(GpuSrc {
+            src: lease,
+            bytes: bytes as usize,
+            params,
+            delta,
+            slab: Some(at),
+        });
+    }
     let src = ring
         .take(Direction::Up, bytes.next_multiple_of(4), STAGE_ALIGN)
         .ok()?;
@@ -1170,6 +1191,7 @@ fn gpu_source(
         bytes: bytes as usize,
         params,
         delta,
+        slab: None,
     })
 }
 
@@ -1574,6 +1596,8 @@ pub fn prepare_upload_ring_hashed(
                 for (job, g) in jobs.iter().zip(&gpu) {
                     let refs: Vec<&Piece> = job.pieces.iter().collect();
                     whole &= match g {
+                        // In the slab already: nothing to move.
+                        Some(g) if g.slab.is_some() => true,
                         // SAFETY: the piece is ours (`GpuSrc::raw`).
                         Some(g) => move_pieces(
                             ptrs,
@@ -1601,7 +1625,7 @@ pub fn prepare_upload_ring_hashed(
         // heartbeat fired). Copy the bytes out in bulk with streaming loads
         // first, then detile from RAM.
         for (job, g) in jobs.iter().zip(&gpu) {
-            if let Some(g) = g {
+            if let Some(g) = g.as_ref().filter(|g| g.slab.is_none()) {
                 // SAFETY: class C title memory at its own address, the
                 // subresource's `bytes`; the piece is ours and at least
                 // that long.
@@ -1632,7 +1656,7 @@ pub fn prepare_upload_ring_hashed(
         })
     } else {
         for (job, g) in jobs.iter().zip(&gpu) {
-            if let Some(g) = g {
+            if let Some(g) = g.as_ref().filter(|g| g.slab.is_none()) {
                 // SAFETY: class A title memory at its own address (the
                 // module's contract), the subresource's `bytes`; the piece is
                 // ours and at least that long; different allocations.
@@ -1704,7 +1728,17 @@ pub fn emit_uploads(
         for p in batch {
             for (job, (s, g)) in p.jobs.iter().zip(p.staged.iter().zip(&p.gpu)) {
                 let Some(g) = g else { continue };
-                let from = (address(g.src.buffer) + g.src.offset).wrapping_sub(g.delta);
+                let from = match g.slab {
+                    // The BCPack slab (`crate::produced`): device-local, the
+                    // decoder's batch done and published before it was
+                    // offered, and not written again until this
+                    // submission's lease (`g.src.ticket`) is freed.
+                    Some(at) => {
+                        GPU_DETILE_SLAB_SUBS.fetch_add(1, Ordering::Relaxed);
+                        at.wrapping_sub(g.delta)
+                    }
+                    None => (address(g.src.buffer) + g.src.offset).wrapping_sub(g.delta),
+                };
                 let to = address(s.buffer) + s.offset;
                 // SAFETY: recording into `cb` outside a pass; both pieces are in
                 // slabs that live until the submission's epoch passes (their

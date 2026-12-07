@@ -416,6 +416,10 @@ pub struct Staged {
     out: Vec<(usize, usize)>,
     out_end: u64,
     want: Want,
+    /// Where in the slab the batch's bytes start (its result words, then
+    /// its blocks or records): 0, or a ring cursor
+    /// (`VICTORY_VK_GPU_BCPACK_DIRECT`, [`BcpackGpu::stage_at`]).
+    base: u64,
     /// The unpack headers, grouped by format: (format index, first, count).
     groups: Vec<(usize, u32, u32)>,
 }
@@ -554,6 +558,9 @@ enum Dep {
     CopiedToCompute,
     /// The program's writes, before the slab is copied back.
     ComputeToCopy,
+    /// The program's writes, for any later reader of the slab (the texture
+    /// uploads' detile, on the device's own queue, `crate::produced`).
+    Published,
     /// The copy back, before the host reads it.
     CopyToHost,
 }
@@ -579,6 +586,12 @@ unsafe fn dependency(d: &ash::Device, cb: vk::CommandBuffer, dep: Dep) {
             A::TRANSFER_READ,
         ),
         Dep::CopyToHost => (P::COPY, A::TRANSFER_WRITE, P::HOST, A::HOST_READ),
+        Dep::Published => (
+            P::COMPUTE_SHADER,
+            A::SHADER_STORAGE_WRITE,
+            P::ALL_COMMANDS,
+            A::MEMORY_READ,
+        ),
     };
     let b = [vk::MemoryBarrier2::default()
         .src_stage_mask(src)
@@ -825,6 +838,14 @@ impl BcpackGpu {
     /// (at least one, if it fits alone; at most [`MAX_STREAMS`]), for
     /// `want`. The previous batch must have finished on the card.
     pub fn stage(&mut self, streams: &[Stream], want: Want) -> Staged {
+        self.stage_at(streams, want, 0)
+    }
+
+    /// [`BcpackGpu::stage`], the batch's bytes from slab offset `base` (a
+    /// multiple of 4; what fits in the rest of the slab: maybe no stream).
+    pub fn stage_at(&mut self, streams: &[Stream], want: Want, base: u64) -> Staged {
+        let base = base.min(self.slab.size) & !3;
+        let room = self.slab.size - base;
         let headers = (HEADER_WORDS + U_HEADER_WORDS) * 4;
         // What a stream leaves in the slab.
         let out_bytes = |s: &Stream| match want {
@@ -838,8 +859,7 @@ impl BcpackGpu {
                 .map(|s| s.src.len().next_multiple_of(4))
                 .sum();
             let out: usize = streams[..n].iter().map(out_bytes).sum();
-            if ((n * headers + src) as u64 <= self.input.size
-                && (n * 4 + out) as u64 <= self.slab.size)
+            if ((n * headers + src) as u64 <= self.input.size && (n * 4 + out) as u64 <= room)
                 || n == 0
             {
                 break;
@@ -907,6 +927,7 @@ impl BcpackGpu {
             out,
             out_end: out_at as u64,
             want,
+            base,
             groups,
         }
     }
@@ -935,15 +956,16 @@ impl BcpackGpu {
                 dependency(d, cb, Dep::CopiedToCompute);
             }
             match staged.want {
-                Want::Records => self.dispatch(d, cb, self.records, headers, n),
+                Want::Records => self.dispatch(d, cb, self.records, headers, n, staged.base),
                 Want::Blocks => {
                     for &(f, first, count) in &staged.groups {
                         let at = headers + first * U_HEADER_WORDS as u32;
-                        self.dispatch(d, cb, self.blocks[f], at, count);
+                        self.dispatch(d, cb, self.blocks[f], at, count, staged.base);
                     }
                 }
             }
-            self.copy_back(d, cb, staged.out_end);
+            dependency(d, cb, Dep::Published);
+            self.copy_back_from(d, cb, staged.base, staged.out_end);
         }
     }
 
@@ -959,6 +981,7 @@ impl BcpackGpu {
         pipeline: vk::Pipeline,
         headers: u32,
         count: u32,
+        base: u64,
     ) {
         let input = self.input_dev.as_ref().unwrap_or(&self.input);
         let mut p = [0u8; PUSH_BYTES as usize];
@@ -966,7 +989,8 @@ impl BcpackGpu {
             self.tables.address,
             self.unpack_tables.address,
             input.address,
-            self.slab.address,
+            // The program addresses the batch's slab bytes from 0.
+            self.slab.address + base,
         ]
         .into_iter()
         .enumerate()
@@ -986,11 +1010,21 @@ impl BcpackGpu {
     ///
     /// # Safety
     /// As [`BcpackGpu::record`].
+    #[cfg(test)]
     unsafe fn copy_back(&self, d: &ash::Device, cb: vk::CommandBuffer, bytes: u64) {
+        // SAFETY: per the contract above.
+        unsafe { self.copy_back_from(d, cb, 0, bytes) }
+    }
+
+    /// The slab's `bytes` from `base` copied to the output's start.
+    ///
+    /// # Safety
+    /// As [`BcpackGpu::record`].
+    unsafe fn copy_back_from(&self, d: &ash::Device, cb: vk::CommandBuffer, base: u64, bytes: u64) {
         // SAFETY: per the contract above.
         unsafe {
             dependency(d, cb, Dep::ComputeToCopy);
-            let region = [vk::BufferCopy::default().size(bytes)];
+            let region = [vk::BufferCopy::default().src_offset(base).size(bytes)];
             d.cmd_copy_buffer(cb, self.slab.buffer, self.output.buffer, &region);
             dependency(d, cb, Dep::CopyToHost);
         }
@@ -1023,6 +1057,22 @@ impl BcpackGpu {
     pub fn blocks(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
         assert_eq!(staged.want, Want::Blocks);
         self.read(i, staged.out[i])
+    }
+
+    /// The slab: its buffer, device address and size (`crate::produced`).
+    pub fn slab(&self) -> (vk::Buffer, u64, u64) {
+        (self.slab.buffer, self.slab.address, self.slab.size)
+    }
+
+    /// The slab bytes a staged batch writes: `[base, base + out_end)`.
+    pub fn span(staged: &Staged) -> (u64, u64) {
+        (staged.base, staged.base + staged.out_end)
+    }
+
+    /// Stream `i`'s bytes in the slab: (offset, bytes).
+    pub fn slot(staged: &Staged, i: usize) -> (u64, u64) {
+        let (at, len) = staged.out[i];
+        (staged.base + at as u64, len as u64)
     }
 
     /// # Safety
@@ -1551,7 +1601,7 @@ mod tests {
             dependency(d, cb, Dep::CopiedToCompute);
             for &(f, first, count) in &groups {
                 let at = first * U_HEADER_WORDS as u32;
-                gpu.dispatch(d, cb, pipelines[f], at, count);
+                gpu.dispatch(d, cb, pipelines[f], at, count, 0);
             }
             gpu.copy_back(d, cb, block_at as u64);
             d.end_command_buffer(cb).unwrap();
