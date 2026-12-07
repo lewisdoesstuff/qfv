@@ -14,7 +14,7 @@
 //! (`crate::vklist`, P5). What is not here: timestamps (P7), page mappings
 //! (P2), present (P8).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -50,6 +50,9 @@ pub(crate) struct FenceVk {
     /// The latest epoch a queue `Signal` of this fence was given: the slot
     /// is reused only once every queue has passed it.
     last: Mutex<GpuEpoch>,
+    /// B1.2: queue `Signal`s of this fence parked behind coalesced lists
+    /// (a poll that spins on it flushes them; see `coalesce::poll`).
+    parked: AtomicU32,
 }
 
 /// A slot for a new fence at `initial`: `Ok(None)` when the title's calls do
@@ -66,6 +69,7 @@ pub(crate) fn new_fence(initial: u64) -> Result<Option<FenceVk>, HRESULT> {
             polls: AtomicU64::new(0),
             seen: AtomicU64::new(u64::MAX),
             last: Mutex::new(GpuEpoch::default()),
+            parked: AtomicU32::new(0),
         })),
         Err(e) => {
             tracing::error!(error = %e, "vk: no slot for a new fence");
@@ -79,8 +83,15 @@ impl FenceVk {
     pub(crate) fn value(&self) -> u64 {
         // B1: a title polling a fence while lists are parked: they go once
         // they pass the age limit (never blocks; one atomic load otherwise).
+        // B1.2: a fence with a parked signal, polled again without its value
+        // having moved since the last poll (a spin on it), flushes at once
+        // (after `VICTORY_VK_ECL_COALESCE_SIG_POLL_US`); a one-off check of
+        // it does not break the batch.
         #[cfg(windows)]
-        coalesce::poll();
+        coalesce::poll(
+            self.parked.load(Ordering::Acquire) > 0
+                && self.seen.load(Ordering::Relaxed) == self.slot.value(),
+        );
         let v = self.slot.value();
         // r1m (run 1127: the title sat at the logo): a fence the title polls
         // over and over without its value moving is said at 4096 polls in a
@@ -258,8 +269,14 @@ pub(crate) fn signal(q: &QueueVk, fence: This, value: u64) -> HRESULT {
         Err(hr) => return hr,
     };
     // B1: the signal comes after every list the title gave before it, on
-    // any queue (a CPU waiter on this fence never waits on parked work).
-    coalesce_flush(victory_vk::submit::FlushReason::Signal);
+    // any queue. B1.2: on the queue with parked lists it parks behind them
+    // (it goes with their flush, after them, never before); on another
+    // queue the parked lists go first. Anything that could wait on it
+    // (a queue `Wait`, a CPU wait, a spinning poll of this fence) flushes.
+    #[cfg(windows)]
+    if coalesce::signal(q.b, q.kind, fence, f, value) {
+        return S_OK;
+    }
     #[cfg(windows)]
     if async_submit_on() {
         crate::object::add_ref(fence);
@@ -538,10 +555,23 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 // coalescing a call takes its recordings at once (title thread, as the
 // async path does) and parks them; parked calls run the pipeline once,
 // together, in title order, on the first trigger of
-// `victory_vk::submit::EclCoalesce` (another queue's call, `Signal`,
+// `victory_vk::submit::EclCoalesce` (another queue's call or `Signal`,
 // `Wait`, `Present`, a page-mapping call, a blocking fence wait, the cap,
 // the age at the next call or fence poll, a queue's last release; in-list
 // value writes per `VICTORY_VK_ECL_COALESCE_WRITES`).
+//
+// B1.2 (1599: `signal=` 60% and `cap=` 36% of flushes, ratio 1.00x):
+// - the cap counts calls, `VICTORY_VK_ECL_COALESCE_MAX` (default 8), with
+//   a list backstop `VICTORY_VK_ECL_COALESCE_MAX_LISTS` (default 64, 0 =
+//   none); the title gives ~10 lists a call;
+// - a queue `Signal` on the queue with parked lists parks behind them
+//   (`VICTORY_VK_ECL_COALESCE_SIGNALS=0`: off, every `Signal` flushes).
+//   The title's fence object is kept (a reference) until the flush, which
+//   gives the lists to the submitter and then the signals, in title order,
+//   on that queue. A poll that spins on a fence with a parked signal
+//   flushes (`VICTORY_VK_ECL_COALESCE_SIG_POLL_US`, default 0: at its
+//   second poll without the value moving). `sig_parked=` / `sig_polls=` in
+//   the 10 s line.
 //
 // Not ASYNC_SUBMIT (1581): nothing runs ahead on another thread and nothing
 // crosses a frame (`Present` flushes). The one extra thread is the stall
@@ -567,7 +597,7 @@ mod coalesce {
     use victory_vk::backend::Backend;
     use victory_vk::submit::{
         CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, Executable, FlushReason,
-        QueueKind,
+        QueueKind, SignalPark,
     };
 
     use crate::object::This;
@@ -580,12 +610,28 @@ mod coalesce {
         frame: u32,
     }
 
+    /// One parked queue `Signal`: the title's fence object (a reference
+    /// taken when it parked, given back after the signal) and the value.
+    pub(super) struct SigPend {
+        b: &'static Backend,
+        kind: QueueKind,
+        fence: usize,
+        value: u64,
+    }
+
+    impl SigPend {
+        fn kind(&self) -> QueueKind {
+            self.kind
+        }
+    }
+
     struct Co {
-        core: EclCoalesce<Pend>,
+        core: EclCoalesce<Pend, SigPend>,
         /// ns spent parking calls (take + decide), since the start.
         park_ns: u64,
-        /// The last 10 s line: when, at which frame, the stats then.
-        line: Option<(Instant, u64, CoalesceStats, u64)>,
+        /// The last 10 s line: when, at which frame, the stats, park ns and
+        /// signal polls then.
+        line: Option<(Instant, u64, CoalesceStats, u64, u64)>,
     }
 
     static CO: Mutex<Option<Co>> = Mutex::new(None);
@@ -594,6 +640,8 @@ mod coalesce {
     static PENDING: AtomicUsize = AtomicUsize::new(0);
     static SINCE_NS: AtomicU64 = AtomicU64::new(0);
     static BREAKER: AtomicBool = AtomicBool::new(false);
+    /// Polls that spun on a fence with a parked signal (cumulative).
+    static SIG_POLLS: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
         /// This thread runs a flush (holds `CO`).
@@ -605,6 +653,9 @@ mod coalesce {
         cfg: CoalesceConfig,
         stall_ns: u64,
         idle: bool,
+        /// The age of the oldest parked call past which a spinning poll of
+        /// a fence with a parked signal flushes.
+        sig_poll_ns: u64,
     }
 
     fn env_u64(name: &str, default: u64) -> u64 {
@@ -630,17 +681,26 @@ mod coalesce {
             // write: writes flush at their call then, whatever was asked.
             let hold_writes = stall_ms > 0
                 && std::env::var("VICTORY_VK_ECL_COALESCE_WRITES").as_deref() != Ok("flush");
+            // B1.2: the cap counts calls (1599: ~10 lists a call tripped a
+            // cap of 6 lists at every call); lists are a backstop.
             let cfg = CoalesceConfig {
-                max_lists: env_u64("VICTORY_VK_ECL_COALESCE_MAX", 6) as usize,
+                max_calls: env_u64("VICTORY_VK_ECL_COALESCE_MAX", 8) as usize,
+                max_lists: env_u64("VICTORY_VK_ECL_COALESCE_MAX_LISTS", 64) as usize,
                 max_age_ns: env_u64("VICTORY_VK_ECL_COALESCE_AGE_US", 2000) * 1000,
                 hold_writes,
+                park_signals: std::env::var("VICTORY_VK_ECL_COALESCE_SIGNALS").as_deref()
+                    != Ok("0"),
             };
             let idle = std::env::var("VICTORY_VK_ECL_COALESCE_IDLE").as_deref() == Ok("1");
+            let sig_poll_ns = env_u64("VICTORY_VK_ECL_COALESCE_SIG_POLL_US", 0) * 1000;
             if on {
                 tracing::info!(
+                    max_calls = cfg.max_calls,
                     max_lists = cfg.max_lists,
                     max_age_us = cfg.max_age_ns / 1000,
                     hold_writes,
+                    park_signals = cfg.park_signals,
+                    sig_poll_us = sig_poll_ns / 1000,
                     stall_ms,
                     idle,
                     "vk: ExecuteCommandLists coalescing on (VICTORY_VK_ECL_COALESCE=1)"
@@ -651,6 +711,7 @@ mod coalesce {
                 cfg,
                 stall_ns: stall_ms * 1_000_000,
                 idle,
+                sig_poll_ns,
             }
         })
     }
@@ -685,38 +746,60 @@ mod coalesce {
     }
 
     /// The pipeline the uncoalesced `ExecuteCommandLists` runs per call,
-    /// once for `f`'s calls (under `CO`).
-    fn run(f: CoalesceFlush<Pend>) {
-        let qi = f.qi;
-        let mut it = f.items.into_iter();
-        let Some(first) = it.next() else {
-            return;
-        };
-        let Pend {
-            b,
-            mut recs,
-            mut holds,
-            frame,
-        } = first;
-        for p in it {
-            recs.extend(p.recs);
-            holds.extend(p.holds);
-        }
+    /// once for `f`'s calls, then `f`'s parked signals in title order on
+    /// the same queue (under `CO`).
+    fn run(f: CoalesceFlush<Pend, SigPend>) {
+        let kind = kind_of(f.qi);
         IN_FLUSH.with(|c| c.set(true));
-        let t_entry = Instant::now();
-        crate::vk_tex::title_entry();
-        if crate::vk_tex::active() {
-            crate::vk_heap::harvest_writes();
+        let mut it = f.items.into_iter();
+        if let Some(first) = it.next() {
+            let Pend {
+                b,
+                mut recs,
+                mut holds,
+                frame,
+            } = first;
+            for p in it {
+                recs.extend(p.recs);
+                holds.extend(p.holds);
+            }
+            let t_entry = Instant::now();
+            crate::vk_tex::title_entry();
+            if crate::vk_tex::active() {
+                crate::vk_heap::harvest_writes();
+            }
+            let entry_ns = t_entry.elapsed().as_nanos() as u64;
+            let t_sync = Instant::now();
+            crate::descriptor::sync_heaps();
+            let sync_ns = t_sync.elapsed().as_nanos() as u64;
+            let t_submit = Instant::now();
+            crate::vklist::execute_taken(b, kind, recs, holds, frame);
+            let submit_ns = t_submit.elapsed().as_nanos() as u64;
+            crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
         }
-        let entry_ns = t_entry.elapsed().as_nanos() as u64;
-        let t_sync = Instant::now();
-        crate::descriptor::sync_heaps();
-        let sync_ns = t_sync.elapsed().as_nanos() as u64;
-        let t_submit = Instant::now();
-        crate::vklist::execute_taken(b, kind_of(qi), recs, holds, frame);
-        let submit_ns = t_submit.elapsed().as_nanos() as u64;
-        crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
+        // B1.2: every list given before these signals on `kind` is in the
+        // submitter's line now (`execute_taken` above, or an earlier
+        // flush): each signal goes behind them, as `vkq::signal` does.
+        for s in f.signals {
+            signal_now(&s);
+        }
         IN_FLUSH.with(|c| c.set(false));
+    }
+
+    /// A parked signal goes to the submitter; the fence reference taken
+    /// when it parked is given back.
+    fn signal_now(s: &SigPend) {
+        let ptr = s.fence as This;
+        if let Ok(f) = super::fence_of(ptr, "Signal (coalesced)") {
+            match s.b.submit.signal_title_fence(&s.b.dev, s.kind(), &f.slot, s.value) {
+                Ok(epoch) => f.signalled_at(epoch),
+                Err(e) => {
+                    tracing::error!(error = %e, value = s.value, "vk: coalesced queue Signal failed");
+                }
+            }
+            f.parked.fetch_sub(1, Ordering::AcqRel);
+        }
+        super::com_release(ptr);
     }
 
     /// After any change under `CO`: the lock-free mirror and the 10 s line.
@@ -724,8 +807,9 @@ mod coalesce {
         PENDING.store(c.core.pending_lists(), Ordering::Release);
         SINCE_NS.store(c.core.since_ns().unwrap_or(0), Ordering::Release);
         let frame = crate::frame::current();
-        let Some((t0, f0, s0, p0)) = c.line else {
-            c.line = Some((Instant::now(), frame, c.core.stats, c.park_ns));
+        let sig_polls = SIG_POLLS.load(Ordering::Relaxed);
+        let Some((t0, f0, s0, p0, q0)) = c.line else {
+            c.line = Some((Instant::now(), frame, c.core.stats, c.park_ns, sig_polls));
             return;
         };
         if t0.elapsed() < Duration::from_secs(10) {
@@ -752,10 +836,12 @@ mod coalesce {
                 (s.flushed_lists - s0.flushed_lists) as f64 / flushes.max(1) as f64
             ),
             park_ms = format!("{:.2}", (c.park_ns - p0) as f64 / 1e6 / frames),
+            sig_parked = s.sig_parked - s0.sig_parked,
+            sig_polls = sig_polls - q0,
             reasons = format!("[{}]", reasons.join(" ")),
             "ecl_coalesce: ExecuteCommandLists calls parked and flushed (10 s; park_ms per frame)"
         );
-        c.line = Some((Instant::now(), frame, s, c.park_ns));
+        c.line = Some((Instant::now(), frame, s, c.park_ns, sig_polls));
     }
 
     /// The stall breaker: started with the first parked call.
@@ -841,7 +927,48 @@ mod coalesce {
         start_breaker();
     }
 
-    /// Everything parked goes now (`Signal`, `Wait`, `Present`, ...).
+    /// A queue `Signal` of `fence` (`f`) on `kind`: whether it parked
+    /// behind the parked lists of `kind` (the caller returns). Not parked:
+    /// any other queue's parked lists went first; the caller signals now.
+    pub(super) fn signal(
+        b: &'static Backend,
+        kind: QueueKind,
+        fence: This,
+        f: &super::FenceVk,
+        value: u64,
+    ) -> bool {
+        // Nothing parked (one atomic load), or a call made by the pipeline
+        // itself: as without coalescing.
+        if !on() || PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
+            return false;
+        }
+        let mut g = lock();
+        let c = co(&mut g);
+        let sig = SigPend {
+            b,
+            kind,
+            fence: fence as usize,
+            value,
+        };
+        let parked = match c.core.signal(kind as usize, sig) {
+            SignalPark::Parked => {
+                // Kept until the flush signals it (`signal_now`).
+                crate::object::add_ref(fence);
+                f.parked.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            SignalPark::Now(flush, _) => {
+                if let Some(fl) = flush {
+                    run(fl);
+                }
+                false
+            }
+        };
+        publish(c);
+        parked
+    }
+
+    /// Everything parked goes now (`Wait`, `Present`, ...).
     pub(super) fn flush(reason: FlushReason) {
         if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
             return;
@@ -855,12 +982,19 @@ mod coalesce {
     }
 
     /// A fence poll: parked lists older than the age limit go, if no other
-    /// thread holds `CO` (never blocks the poll).
-    pub(super) fn poll() {
+    /// thread holds `CO` (never blocks the poll). `spin`: the polled fence
+    /// has a parked signal and its value has not moved since its last poll:
+    /// they go once older than the signal-poll limit (default: at once).
+    pub(super) fn poll(spin: bool) {
         if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
             return;
         }
-        let age = env().cfg.max_age_ns;
+        let age = if spin {
+            SIG_POLLS.fetch_add(1, Ordering::Relaxed);
+            env().sig_poll_ns.min(env().cfg.max_age_ns)
+        } else {
+            env().cfg.max_age_ns
+        };
         if clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < age {
             return;
         }

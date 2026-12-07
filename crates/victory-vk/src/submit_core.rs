@@ -519,36 +519,50 @@ enum Res {
 //
 // - another queue's `ExecuteCommandLists` (`DiffQueue`): only one queue
 //   ever has parked lists, so cross-queue order is the title's;
-// - any queue `Signal` / `Wait`, `Present`, a page-mapping call, a blocking
-//   CPU fence wait, a queue's last release (the glue calls `flush`);
-// - the parked list count reaching `max_lists` (`Cap`);
+// - a `Signal` on another queue than the parked one (`Signal`), any queue
+//   `Wait`, `Present`, a page-mapping call, a blocking CPU fence wait, a
+//   queue's last release (the glue calls `flush`);
+// - the parked call count reaching `max_calls`, or the parked list count
+//   reaching `max_lists` (`Cap`; 1599: the title gives ~10 lists a call,
+//   so the cap counts calls first);
 // - a list with an in-list value write, unless `hold_writes` (`Write`);
 // - the oldest parked list older than `max_age_ns` at the next call that
 //   looks (`Age` at an ECL, `Poll` at a fence poll, `Stall` from the
 //   glue's stall breaker).
 //
+// B1.2 (1599: 60% of flushes were `signal`): a queue `Signal` on the queue
+// with parked lists parks too (`park_signals`), behind them. A flush hands
+// the submitter the parked lists, then the parked signals in title order,
+// on that one queue. A signal can only go later than without coalescing
+// (behind lists the title gave after it on the same queue), never earlier,
+// and everything that could wait on it flushes first: a queue `Wait` (any
+// queue), a CPU wait, and a poll of a fence with a parked signal (the glue).
+// A `Signal` with nothing parked goes at once (it never starts a batch).
+//
 // No thread submits ahead and nothing crosses a frame: `Present` always
-// flushes. It is a pure state machine over (queue, list count, writes,
-// time); the tests below drive every trigger.
+// flushes. It is a pure state machine over (queue, call and list counts,
+// writes, time); the tests below drive every trigger.
 
 /// Why parked lists were handed to the submitter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlushReason {
     /// Another queue's `ExecuteCommandLists` came.
     DiffQueue = 0,
-    /// A queue `Signal` (title fence).
+    /// A queue `Signal` (title fence) that does not park (another queue, or
+    /// signal parking off).
     Signal,
     /// A queue `Wait` (title fence).
     Wait,
     /// `PresentX`.
     Present,
-    /// The parked list count reached the cap.
+    /// The parked call (or list) count reached the cap.
     Cap,
     /// A list with an in-list value write (`hold_writes` off).
     Write,
     /// The oldest parked list passed the age limit at an ECL.
     Age,
-    /// ... at a fence poll (`GetCompletedValue`).
+    /// ... at a fence poll (`GetCompletedValue`), or a poll of a fence with
+    /// a parked signal.
     Poll,
     /// A CPU fence wait (`SetEventOnCompletion`).
     CpuWait,
@@ -607,13 +621,20 @@ impl FlushReason {
 /// The limits of [`EclCoalesce`].
 #[derive(Clone, Copy, Debug)]
 pub struct CoalesceConfig {
-    /// Parked lists that force a flush (0 or 1: every call flushes).
+    /// Parked `ExecuteCommandLists` calls that force a flush (0 or 1: every
+    /// call flushes).
+    pub max_calls: usize,
+    /// Parked lists that force a flush (0: no list limit). A backstop: one
+    /// call of many lists never trips it alone unless it is that big.
     pub max_lists: usize,
     /// The age of the oldest parked list past which the next look flushes.
     pub max_age_ns: u64,
     /// Lists with in-list value writes park like any other. Off: such a
     /// list flushes at its own call (no in-list write is ever parked).
     pub hold_writes: bool,
+    /// A queue `Signal` on the queue with parked lists parks behind them.
+    /// Off: every `Signal` flushes (B1 as first landed).
+    pub park_signals: bool,
 }
 
 /// What [`EclCoalesce`] has seen (cumulative; the glue logs differences).
@@ -630,35 +651,52 @@ pub struct CoalesceStats {
     pub flushed_lists: u64,
     /// Flushes by [`FlushReason`].
     pub reasons: [u64; FlushReason::COUNT],
+    /// Queue `Signal`s parked behind parked lists, and those that went at
+    /// once (nothing parked, another queue, or parking off).
+    pub sig_parked: u64,
+    pub sig_now: u64,
 }
 
-/// Lists to hand to the submitter now, on queue `qi`, in title order.
-pub struct CoalesceFlush<T> {
+/// Lists to hand to the submitter now, on queue `qi`, in title order, then
+/// the signals parked behind them, in title order, on the same queue.
+pub struct CoalesceFlush<T, S = ()> {
     pub qi: usize,
     pub items: Vec<T>,
     pub lists: usize,
+    pub signals: Vec<S>,
     pub reason: FlushReason,
 }
 
-/// The parked `ExecuteCommandLists` calls of one queue (see the section
-/// notes above). `T` is one call's payload (its recordings).
-pub struct EclCoalesce<T> {
+/// What [`EclCoalesce::signal`] decided for a queue `Signal`.
+pub enum SignalPark<T, S = ()> {
+    /// Parked behind the parked lists (it goes with their flush).
+    Parked,
+    /// Not parked: run the flush (if any) first, then signal at once.
+    Now(Option<CoalesceFlush<T, S>>, S),
+}
+
+/// The parked `ExecuteCommandLists` calls of one queue, and the `Signal`s
+/// behind them (see the section notes above). `T` is one call's payload
+/// (its recordings), `S` one signal's (fence and value).
+pub struct EclCoalesce<T, S = ()> {
     cfg: CoalesceConfig,
     qi: usize,
     items: Vec<T>,
     lists: usize,
+    signals: Vec<S>,
     /// When the oldest parked call came (the caller's clock).
     since_ns: u64,
     pub stats: CoalesceStats,
 }
 
-impl<T> EclCoalesce<T> {
-    pub fn new(cfg: CoalesceConfig) -> EclCoalesce<T> {
+impl<T, S> EclCoalesce<T, S> {
+    pub fn new(cfg: CoalesceConfig) -> EclCoalesce<T, S> {
         EclCoalesce {
             cfg,
             qi: 0,
             items: Vec::new(),
             lists: 0,
+            signals: Vec::new(),
             since_ns: 0,
             stats: CoalesceStats::default(),
         }
@@ -668,9 +706,19 @@ impl<T> EclCoalesce<T> {
         self.cfg
     }
 
+    /// Calls parked now.
+    pub fn pending_calls(&self) -> usize {
+        self.items.len()
+    }
+
     /// Lists parked now.
     pub fn pending_lists(&self) -> usize {
         self.lists
+    }
+
+    /// Signals parked now.
+    pub fn pending_signals(&self) -> usize {
+        self.signals.len()
     }
 
     /// The queue with parked lists, if any.
@@ -683,7 +731,7 @@ impl<T> EclCoalesce<T> {
         (!self.items.is_empty()).then_some(self.since_ns)
     }
 
-    fn take(&mut self, reason: FlushReason) -> CoalesceFlush<T> {
+    fn take(&mut self, reason: FlushReason) -> CoalesceFlush<T, S> {
         let lists = std::mem::take(&mut self.lists);
         self.stats.flushes += 1;
         self.stats.flushed_lists += lists as u64;
@@ -692,8 +740,14 @@ impl<T> EclCoalesce<T> {
             qi: self.qi,
             items: std::mem::take(&mut self.items),
             lists,
+            signals: std::mem::take(&mut self.signals),
             reason,
         }
+    }
+
+    fn capped(&self) -> bool {
+        self.items.len() >= self.cfg.max_calls
+            || (self.cfg.max_lists > 0 && self.lists >= self.cfg.max_lists)
     }
 
     /// An `ExecuteCommandLists` of `lists` recordings on queue `qi` (`item`
@@ -710,7 +764,7 @@ impl<T> EclCoalesce<T> {
         writes: bool,
         force: Option<FlushReason>,
         now_ns: u64,
-    ) -> Vec<CoalesceFlush<T>> {
+    ) -> Vec<CoalesceFlush<T, S>> {
         self.stats.calls += 1;
         self.stats.lists += lists as u64;
         let mut out = Vec::new();
@@ -729,7 +783,7 @@ impl<T> EclCoalesce<T> {
             Some(r)
         } else if writes && !self.cfg.hold_writes {
             Some(FlushReason::Write)
-        } else if self.lists >= self.cfg.max_lists {
+        } else if self.capped() {
             Some(FlushReason::Cap)
         } else if aged {
             Some(FlushReason::Age)
@@ -743,8 +797,26 @@ impl<T> EclCoalesce<T> {
         out
     }
 
+    /// A queue `Signal` on queue `qi` (`sig` carries the fence and value).
+    /// It parks behind the parked lists when they are `qi`'s (and
+    /// `park_signals`); otherwise it goes at once, after the parked lists of
+    /// another queue (flushed first: the title gave them before it).
+    pub fn signal(&mut self, qi: usize, sig: S) -> SignalPark<T, S> {
+        if self.items.is_empty() {
+            self.stats.sig_now += 1;
+            return SignalPark::Now(None, sig);
+        }
+        if self.cfg.park_signals && self.qi == qi {
+            self.signals.push(sig);
+            self.stats.sig_parked += 1;
+            return SignalPark::Parked;
+        }
+        self.stats.sig_now += 1;
+        SignalPark::Now(Some(self.take(FlushReason::Signal)), sig)
+    }
+
     /// Everything parked, now (`None`: nothing is).
-    pub fn flush(&mut self, reason: FlushReason) -> Option<CoalesceFlush<T>> {
+    pub fn flush(&mut self, reason: FlushReason) -> Option<CoalesceFlush<T, S>> {
         (!self.items.is_empty()).then(|| self.take(reason))
     }
 
@@ -754,7 +826,7 @@ impl<T> EclCoalesce<T> {
         reason: FlushReason,
         older_ns: u64,
         now_ns: u64,
-    ) -> Option<CoalesceFlush<T>> {
+    ) -> Option<CoalesceFlush<T, S>> {
         let old = !self.items.is_empty() && now_ns.saturating_sub(self.since_ns) >= older_ns;
         old.then(|| self.take(reason))
     }
@@ -768,16 +840,18 @@ mod coalesce_tests {
     const C: usize = 1;
     const MS: u64 = 1_000_000;
 
-    fn co(max_lists: usize, hold_writes: bool) -> EclCoalesce<u32> {
+    fn co(max_calls: usize, hold_writes: bool) -> EclCoalesce<u32, u32> {
         EclCoalesce::new(CoalesceConfig {
-            max_lists,
+            max_calls,
+            max_lists: 64,
             max_age_ns: 2 * MS,
             hold_writes,
+            park_signals: true,
         })
     }
 
     /// (queue, payloads, reason) of each flush.
-    fn shape(f: &[CoalesceFlush<u32>]) -> Vec<(usize, Vec<u32>, FlushReason)> {
+    fn shape(f: &[CoalesceFlush<u32, u32>]) -> Vec<(usize, Vec<u32>, FlushReason)> {
         f.iter()
             .map(|f| (f.qi, f.items.clone(), f.reason))
             .collect()
@@ -790,16 +864,18 @@ mod coalesce_tests {
             assert!(c.execute(G, i, 1, false, None, 0).is_empty(), "call {i} parks");
         }
         assert_eq!(c.pending_lists(), 5);
+        assert_eq!(c.pending_calls(), 5);
         assert_eq!(c.pending_queue(), Some(G));
-        let f = c.flush(FlushReason::Signal).expect("parked lists");
+        let f = c.flush(FlushReason::Wait).expect("parked lists");
         assert_eq!(f.items, vec![0, 1, 2, 3, 4], "title order");
         assert_eq!(f.lists, 5);
+        assert!(f.signals.is_empty());
         assert_eq!(c.pending_lists(), 0);
-        assert!(c.flush(FlushReason::Signal).is_none(), "nothing is left");
+        assert!(c.flush(FlushReason::Wait).is_none(), "nothing is left");
         assert_eq!(c.stats.calls, 5);
         assert_eq!(c.stats.parked, 5);
         assert_eq!(c.stats.flushes, 1);
-        assert_eq!(c.stats.reasons[FlushReason::Signal as usize], 1);
+        assert_eq!(c.stats.reasons[FlushReason::Wait as usize], 1);
     }
 
     #[test]
@@ -838,15 +914,42 @@ mod coalesce_tests {
     }
 
     #[test]
-    fn vk_cpu_coalesce_the_cap_flushes_with_the_call_that_reaches_it() {
+    fn vk_cpu_coalesce_the_cap_counts_calls_not_lists() {
         let mut c = co(3, true);
         assert!(c.execute(G, 1, 1, false, None, 0).is_empty());
         assert!(c.execute(G, 2, 1, false, None, 0).is_empty());
         let f = c.execute(G, 3, 1, false, None, 0);
         assert_eq!(shape(&f), vec![(G, vec![1, 2, 3], FlushReason::Cap)]);
-        // Lists, not calls: one call of three lists reaches it alone.
-        let f = c.execute(G, 4, 3, false, None, 0);
-        assert_eq!(shape(&f), vec![(G, vec![4], FlushReason::Cap)]);
+        // 1599: the title gives ~10 lists a call. One such call does not
+        // trip a cap of 8 calls; the eighth call does (64 lists: 6 calls of
+        // 10, then the list backstop, below).
+        let mut c: EclCoalesce<u32, u32> = EclCoalesce::new(CoalesceConfig {
+            max_lists: 128,
+            ..co(8, true).config()
+        });
+        for i in 0..7 {
+            assert!(c.execute(G, i, 10, false, None, 0).is_empty(), "call {i} of 10 lists parks");
+        }
+        assert_eq!(c.pending_lists(), 70);
+        let f = c.execute(G, 7, 1, false, None, 0);
+        assert_eq!(shape(&f), vec![(G, (0..8).collect(), FlushReason::Cap)]);
+        // The list backstop: 64 lists flush whatever the call count.
+        let mut c = co(8, true);
+        assert!(c.execute(G, 1, 40, false, None, 0).is_empty());
+        let f = c.execute(G, 2, 24, false, None, 0);
+        assert_eq!(shape(&f), vec![(G, vec![1, 2], FlushReason::Cap)]);
+        let mut c = co(8, true);
+        for i in 0..6 {
+            assert!(c.execute(G, i, 10, false, None, 0).is_empty());
+        }
+        let f = c.execute(G, 6, 10, false, None, 0);
+        assert_eq!(shape(&f), vec![(G, (0..7).collect(), FlushReason::Cap)]);
+        // No list limit (0): only calls count.
+        let mut c: EclCoalesce<u32, u32> = EclCoalesce::new(CoalesceConfig {
+            max_lists: 0,
+            ..co(8, true).config()
+        });
+        assert!(c.execute(G, 1, 1000, false, None, 0).is_empty());
         // A cap of 1 (or 0) parks nothing.
         let mut one = co(1, true);
         assert_eq!(one.execute(G, 9, 1, false, None, 0).len(), 1);
@@ -887,20 +990,102 @@ mod coalesce_tests {
     }
 
     #[test]
-    fn vk_cpu_coalesce_signal_wait_present_and_cpu_waits_flush_everything() {
+    fn vk_cpu_coalesce_wait_present_and_cpu_waits_flush_everything() {
         for r in [
-            FlushReason::Signal,
             FlushReason::Wait,
             FlushReason::Present,
             FlushReason::CpuWait,
             FlushReason::Pages,
             FlushReason::Release,
+            FlushReason::Poll,
+            FlushReason::Stall,
         ] {
             let mut c = co(8, true);
             assert!(c.execute(C, 1, 2, false, None, 0).is_empty());
+            assert!(matches!(c.signal(C, 10), SignalPark::Parked));
+            assert!(c.execute(C, 2, 1, false, None, 0).is_empty());
+            assert!(matches!(c.signal(C, 11), SignalPark::Parked));
             let f = c.flush(r).expect("parked");
-            assert_eq!((f.qi, f.items, f.lists, f.reason), (C, vec![1], 2, r));
+            assert_eq!(
+                (f.qi, f.items, f.lists, f.signals, f.reason),
+                (C, vec![1, 2], 3, vec![10, 11], r),
+                "the lists, then the signals in title order"
+            );
             assert_eq!(c.stats.reasons[r as usize], 1);
+            assert_eq!(c.pending_signals(), 0, "no signal is left behind");
+            assert!(c.flush(r).is_none());
+        }
+    }
+
+    #[test]
+    fn vk_cpu_coalesce_a_same_queue_signal_parks_behind_the_lists() {
+        let mut c = co(8, true);
+        // Nothing parked: the signal goes at once and starts nothing.
+        assert!(matches!(c.signal(G, 100), SignalPark::Now(None, 100)));
+        assert_eq!(c.pending_queue(), None);
+        // ECL, Signal, ECL, Signal, ECL: nothing flushes.
+        assert!(c.execute(G, 1, 5, false, None, 0).is_empty());
+        assert!(matches!(c.signal(G, 101), SignalPark::Parked));
+        assert!(c.execute(G, 2, 5, false, None, 0).is_empty());
+        assert!(matches!(c.signal(G, 102), SignalPark::Parked));
+        assert!(c.execute(G, 3, 5, false, None, 0).is_empty());
+        assert_eq!((c.pending_calls(), c.pending_signals()), (3, 2));
+        assert_eq!(c.stats.flushes, 0, "1599's signal flushes are gone");
+        // The cap flush carries the signals too, after every list.
+        for i in 4..8 {
+            assert!(c.execute(G, i, 5, false, None, 0).is_empty());
+        }
+        let f = c.execute(G, 8, 5, false, None, 0);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].qi, f[0].items.clone(), f[0].signals.clone(), f[0].reason),
+            (G, (1..=8).collect(), vec![101, 102], FlushReason::Cap)
+        );
+        assert_eq!((c.stats.sig_parked, c.stats.sig_now), (2, 1));
+        assert_eq!(c.stats.reasons[FlushReason::Signal as usize], 0);
+    }
+
+    #[test]
+    fn vk_cpu_coalesce_another_queue_signal_flushes_the_parked_queue_first() {
+        let mut c = co(8, true);
+        assert!(c.execute(G, 1, 1, false, None, 0).is_empty());
+        assert!(matches!(c.signal(G, 101), SignalPark::Parked));
+        match c.signal(C, 200) {
+            SignalPark::Now(Some(f), s) => {
+                assert_eq!(
+                    (f.qi, f.items, f.signals, f.reason, s),
+                    (G, vec![1], vec![101], FlushReason::Signal, 200),
+                    "graphics' lists and signal go first, then compute's signal"
+                );
+            }
+            _ => panic!("a compute signal never parks behind graphics lists"),
+        }
+        assert_eq!(c.pending_queue(), None);
+        // And an ECL on another queue carries the parked signals with it.
+        assert!(c.execute(G, 2, 1, false, None, 0).is_empty());
+        assert!(matches!(c.signal(G, 102), SignalPark::Parked));
+        let f = c.execute(C, 3, 1, false, None, 0);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].qi, f[0].items.clone(), f[0].signals.clone(), f[0].reason),
+            (G, vec![2], vec![102], FlushReason::DiffQueue)
+        );
+        assert_eq!(c.pending_queue(), Some(C));
+    }
+
+    #[test]
+    fn vk_cpu_coalesce_signal_parking_off_flushes_at_every_signal() {
+        let mut c: EclCoalesce<u32, u32> = EclCoalesce::new(CoalesceConfig {
+            park_signals: false,
+            ..co(8, true).config()
+        });
+        assert!(c.execute(G, 1, 1, false, None, 0).is_empty());
+        match c.signal(G, 101) {
+            SignalPark::Now(Some(f), 101) => {
+                assert_eq!((f.items, f.reason), (vec![1], FlushReason::Signal));
+                assert!(f.signals.is_empty());
+            }
+            _ => panic!("off: a signal flushes"),
         }
     }
 
@@ -929,7 +1114,9 @@ mod coalesce_tests {
     /// submitter has. With it on, a stall flush (`flush_if_older`, the
     /// glue's stall breaker) always empties what is parked: whatever the
     /// title stops calling, parked work reaches the submitter within the
-    /// stall limit.
+    /// stall limit. Signals: each one goes exactly once, after every list
+    /// the title gave before it on its queue, and a parked one always goes
+    /// with the parked lists (none outlives them).
     #[test]
     fn vk_cpu_coalesce_no_write_is_left_parked_and_a_stall_always_empties() {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -943,32 +1130,85 @@ mod coalesce_tests {
             let mut c = co(6, hold);
             let mut now = 0;
             let mut out = Vec::new();
+            // Signals: (id, queue, lists the title gave on that queue before it).
+            let mut given = [0u32; 2];
+            let mut sigs_out: Vec<u32> = Vec::new();
+            let mut sig_need = std::collections::HashMap::new();
+            // ECL calls handed to the submitter so far, per queue.
+            let mut done = [0u32; 2];
             for i in 0..10_000u32 {
                 now += rnd() % (MS / 2);
                 let q = (rnd() % 3 == 0) as usize;
+                if rnd() % 3 == 0 {
+                    sig_need.insert(i, (q, given[q]));
+                    let check = |done: &[u32; 2], id: u32| {
+                        let (sq, need) = sig_need[&id];
+                        assert!(done[sq] >= need, "signal {id} never goes before its lists");
+                    };
+                    match c.signal(q, i) {
+                        SignalPark::Parked => {}
+                        SignalPark::Now(f, s) => {
+                            if let Some(f) = f {
+                                done[f.qi] += f.items.len() as u32;
+                                out.extend(f.items);
+                                for s in f.signals {
+                                    check(&done, s);
+                                    sigs_out.push(s);
+                                }
+                            }
+                            check(&done, s);
+                            sigs_out.push(s);
+                        }
+                    }
+                    continue;
+                }
                 let w = rnd() % 4 == 0;
-                let lists = 1 + (rnd() % 2) as usize;
+                let lists = 1 + (rnd() % 12) as usize;
+                given[q] += 1;
                 for f in c.execute(q, i, lists, w, None, now) {
+                    done[f.qi] += f.items.len() as u32;
                     out.extend(f.items);
+                    for s in f.signals {
+                        let (sq, need) = sig_need[&s];
+                        assert_eq!(sq, f.qi);
+                        assert!(done[sq] >= need, "signal {s} never goes before its lists");
+                        sigs_out.push(s);
+                    }
                 }
                 if !hold && w {
                     assert_eq!(c.pending_lists(), 0, "a write's call never returns parked");
                 }
-                assert!(c.pending_lists() < 6, "the cap holds");
+                assert!(c.pending_calls() < 6, "the call cap holds");
+                assert!(c.pending_lists() < 64, "the list cap holds");
                 if rnd() % 50 == 0 {
                     if let Some(f) = c.flush_if_older(FlushReason::Stall, 0, now) {
+                        done[f.qi] += f.items.len() as u32;
                         out.extend(f.items);
+                        sigs_out.extend(f.signals);
                     }
                     assert_eq!(c.pending_lists(), 0, "a stall flush empties everything");
+                    assert_eq!(c.pending_signals(), 0, "... signals too");
+                }
+                if c.pending_calls() == 0 {
+                    assert_eq!(c.pending_signals(), 0, "no signal outlives its lists");
                 }
             }
             if let Some(f) = c.flush(FlushReason::Present) {
                 out.extend(f.items);
+                sigs_out.extend(f.signals);
             }
             let s = c.stats;
             assert_eq!(s.reasons.iter().sum::<u64>(), s.flushes);
             assert_eq!(s.flushed_lists, s.lists, "every list went exactly once");
-            assert_eq!(out, (0..10_000).collect::<Vec<_>>(), "in title order");
+            let calls: Vec<u32> = (0..10_000).filter(|i| !sig_need.contains_key(i)).collect();
+            assert_eq!(out, calls, "in title order");
+            let mut want: Vec<u32> = sig_need.keys().copied().collect();
+            want.sort();
+            let mut got = sigs_out.clone();
+            assert!(got.windows(2).all(|w| w[0] < w[1]), "signals in title order");
+            got.sort();
+            assert_eq!(got, want, "every signal went exactly once");
+            assert_eq!(s.sig_parked + s.sig_now, want.len() as u64);
         }
     }
 }
