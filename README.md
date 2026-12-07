@@ -226,7 +226,7 @@ hashes in those comments identify the exact revisions.
 ### Other forks and projects whose code or ideas are used
 
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only): the decoder and handler that emulate console-only CPU
+  (GPL-3.0): the decoder and handler that emulate console-only CPU
   instructions (`victory-loader/src/console_insn*.rs`), ported from its
   `insn.rs` and `eh.rs`.
 - **[victory-amd](https://github.com/myokex/victory-amd)** by myokex: the guard
