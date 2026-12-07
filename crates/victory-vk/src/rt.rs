@@ -31,7 +31,8 @@
 //! A refit in place must not overlap ray queries still reading the BLAS.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk::{self, Handle};
 
@@ -117,6 +118,13 @@ const BLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
 /// (RT trace itself is only ~1.3% of GPU time vs 17% for BLAS/TLAS builds).
 const BLAS_STATIC_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
     vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD;
+/// Build flags of a BLAS the title refits ([`BlasJob::updatable`]): the
+/// static ones plus `ALLOW_UPDATE`.
+const BLAS_UPDATABLE_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
+    vk::BuildAccelerationStructureFlagsKHR::from_raw(
+        vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD.as_raw()
+            | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE.as_raw(),
+    );
 /// Per-frame rebuilt TLASes always use `PREFER_FAST_BUILD`.
 const TLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
     vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD;
@@ -148,6 +156,150 @@ fn bump(base: u64, cap: u64, off: u64, size: u64, align: u64) -> Option<(u64, u6
     (end <= cap).then_some((start, end))
 }
 
+/// Scratch chunk counters since the process began (every [`BuildScratch`],
+/// with or without a [`ScratchStock`]): `[chunks allocated, bytes
+/// allocated, chunks freed, bytes freed, chunks taken from a stock, bytes
+/// taken from a stock]`. An allocation is a `vkAllocateMemory`, a free a
+/// `vkFreeMemory`.
+pub static CHUNK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const CH_ALLOC: usize = 0;
+const CH_ALLOC_B: usize = 1;
+const CH_FREE: usize = 2;
+const CH_FREE_B: usize = 3;
+const CH_REUSE: usize = 4;
+const CH_REUSE_B: usize = 5;
+
+/// Which pool of a [`BuildScratch`] a chunk belongs to (the index into a
+/// [`ScratchStock`]'s lists).
+const K_SCRATCH: usize = 0;
+const K_INSTANCES: usize = 1;
+
+fn free_chunk(dev: &Device, c: &Buf) {
+    CHUNK_STATS[CH_FREE].fetch_add(1, Ordering::Relaxed);
+    CHUNK_STATS[CH_FREE_B].fetch_add(c.size, Ordering::Relaxed);
+    dev.free(c);
+}
+
+/// Chunks of finished [`BuildScratch`]es kept for the next ones: a chunk a
+/// scratch made [`with_stock`](BuildScratch::with_stock) needs comes from
+/// here before a new allocation, and [`BuildScratch::recycle`] gives them
+/// back. Without it every recording with structure builds allocated its
+/// scratch (`vkAllocateMemory`, made resident at the next submit) and freed
+/// it at its end (`vkFreeMemory`, on the title thread that reset the list).
+/// Holds at most `cap` bytes of each kind; the largest chunks go first.
+pub struct ScratchStock {
+    inner: Mutex<[Vec<Buf>; 2]>,
+    cap: [u64; 2],
+    /// The card's `minAccelerationStructureScratchOffsetAlignment` (at least
+    /// 256), read once.
+    align: u64,
+}
+
+impl ScratchStock {
+    /// A stock keeping at most `scratch_cap` bytes of builder scratch and
+    /// `instances_cap` bytes of host-visible staging.
+    pub fn new(dev: &Device, scratch_cap: u64, instances_cap: u64) -> ScratchStock {
+        ScratchStock {
+            inner: Mutex::new([Vec::new(), Vec::new()]),
+            cap: [scratch_cap, instances_cap],
+            align: scratch_align(dev),
+        }
+    }
+
+    /// The smallest kept chunk of `kind` of at least `need` bytes.
+    fn take(&self, kind: usize, need: u64) -> Option<Buf> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let list = &mut g[kind];
+        let i = smallest_fit(list.iter().map(|c| c.size), need)?;
+        let c = list.swap_remove(i);
+        CHUNK_STATS[CH_REUSE].fetch_add(1, Ordering::Relaxed);
+        CHUNK_STATS[CH_REUSE_B].fetch_add(c.size, Ordering::Relaxed);
+        Some(c)
+    }
+
+    /// Keeps `chunks` of `kind` (the card is done with them), freeing the
+    /// largest while over the cap.
+    fn give(&self, dev: &Device, kind: usize, chunks: Vec<Buf>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let over = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let list = &mut g[kind];
+            list.extend(chunks);
+            let mut held: u64 = list.iter().map(|c| c.size).sum();
+            let mut over = Vec::new();
+            while held > self.cap[kind] {
+                let Some(i) = largest(list.iter().map(|c| c.size)) else {
+                    break;
+                };
+                let c = list.swap_remove(i);
+                held -= c.size;
+                over.push(c);
+            }
+            over
+        };
+        // Freed outside the lock (`vkFreeMemory` can take a while).
+        for c in &over {
+            free_chunk(dev, c);
+        }
+    }
+
+    /// Bytes kept (scratch, instances) and the chunk count.
+    pub fn held(&self) -> (u64, u64, usize) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g[K_SCRATCH].iter().map(|c| c.size).sum(),
+            g[K_INSTANCES].iter().map(|c| c.size).sum(),
+            g[K_SCRATCH].len() + g[K_INSTANCES].len(),
+        )
+    }
+
+    /// Frees every kept chunk. Only after the card is done with them (they
+    /// are kept only once it is).
+    pub fn destroy(&self, dev: &Device) {
+        let all = std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()));
+        for c in all.iter().flatten() {
+            free_chunk(dev, c);
+        }
+    }
+}
+
+impl Drop for ScratchStock {
+    fn drop(&mut self) {
+        let g = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let n = g[0].len() + g[1].len();
+        if n > 0 {
+            eprintln!("victory-vk: rt::ScratchStock dropped holding {n} chunks (call destroy)");
+        }
+    }
+}
+
+/// The index of the smallest of `sizes` that is at least `need`.
+fn smallest_fit(sizes: impl Iterator<Item = u64>, need: u64) -> Option<usize> {
+    sizes
+        .enumerate()
+        .filter(|&(_, s)| s >= need)
+        .min_by_key(|&(_, s)| s)
+        .map(|(i, _)| i)
+}
+
+/// The index of the largest of `sizes`.
+fn largest(sizes: impl Iterator<Item = u64>) -> Option<usize> {
+    sizes.enumerate().max_by_key(|&(_, s)| s).map(|(i, _)| i)
+}
+
+fn scratch_align(dev: &Device) -> u64 {
+    let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+    // SAFETY: plain property query on our physical device.
+    unsafe {
+        dev.instance
+            .get_physical_device_properties2(dev.pdev, &mut p2)
+    };
+    u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256)
+}
+
 /// A bump allocator over a list of buffers: each build takes its own block,
 /// so builds recorded into one command buffer never share scratch.
 struct Pool {
@@ -173,20 +325,32 @@ impl Pool {
     }
 
     /// `size` bytes at an address multiple of `align`, and their host
-    /// mapping (null when the memory is not host visible).
+    /// mapping (null when the memory is not host visible). A new chunk comes
+    /// from `stock` (its list `kind`) when it has one big enough.
     fn alloc(
         &mut self,
         dev: &Device,
         size: u64,
         align: u64,
+        stock: Option<(&ScratchStock, usize)>,
     ) -> Result<(vk::DeviceAddress, *mut u8)> {
         let size = size.max(1);
         loop {
             let Some(c) = self.chunks.get(self.at) else {
-                let cap = (size + align).max(self.min_chunk);
-                let b = dev
-                    .buffer(cap, self.usage, self.want)
-                    .map_err(Error::Other)?;
+                // A kept chunk of `size + align` bytes always fits the block.
+                let kept = stock.and_then(|(s, kind)| s.take(kind, size + align));
+                let b = match kept {
+                    Some(b) => b,
+                    None => {
+                        let cap = (size + align).max(self.min_chunk);
+                        let b = dev
+                            .buffer(cap, self.usage, self.want)
+                            .map_err(Error::Other)?;
+                        CHUNK_STATS[CH_ALLOC].fetch_add(1, Ordering::Relaxed);
+                        CHUNK_STATS[CH_ALLOC_B].fetch_add(b.size, Ordering::Relaxed);
+                        b
+                    }
+                };
                 self.chunks.push(b);
                 self.off = 0;
                 continue;
@@ -217,9 +381,15 @@ impl Pool {
 
     fn destroy(&mut self, dev: &Device) {
         for c in self.chunks.drain(..) {
-            dev.free(&c);
+            free_chunk(dev, &c);
         }
         self.reset();
+    }
+
+    /// Every chunk, leaving the pool empty.
+    fn take_chunks(&mut self) -> Vec<Buf> {
+        self.reset();
+        std::mem::take(&mut self.chunks)
     }
 }
 
@@ -232,20 +402,27 @@ pub struct BuildScratch {
     align: u64,
     scratch: Pool,
     instances: Pool,
+    /// Where new chunks come from first and [`recycle`](Self::recycle) puts
+    /// them back.
+    stock: Option<Arc<ScratchStock>>,
 }
 
 impl BuildScratch {
     /// Allocates nothing yet; chunks come with the first builds and stay.
     pub fn new(dev: &Device) -> BuildScratch {
-        let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
-        // SAFETY: plain property query on our physical device.
-        unsafe {
-            dev.instance
-                .get_physical_device_properties2(dev.pdev, &mut p2)
-        };
+        Self::make(scratch_align(dev), None)
+    }
+
+    /// Like [`new`](Self::new), but chunks come from `stock` first and go
+    /// back to it at [`recycle`](Self::recycle).
+    pub fn with_stock(stock: Arc<ScratchStock>) -> BuildScratch {
+        Self::make(stock.align, Some(stock))
+    }
+
+    fn make(align: u64, stock: Option<Arc<ScratchStock>>) -> BuildScratch {
         BuildScratch {
-            align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
+            align,
+            stock,
             scratch: Pool::new(
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -275,7 +452,8 @@ impl BuildScratch {
         size: u64,
         align: u64,
     ) -> Result<(vk::DeviceAddress, *mut u8)> {
-        self.instances.alloc(dev, size, align.max(16))
+        let stock = self.stock.as_deref().map(|s| (s, K_INSTANCES));
+        self.instances.alloc(dev, size, align.max(16), stock)
     }
 
     /// Every block is free again. Only after the command buffers that used
@@ -296,8 +474,27 @@ impl BuildScratch {
         self.instances.destroy(dev);
     }
 
+    /// Whether it was made [`with_stock`](Self::with_stock).
+    pub fn stocked(&self) -> bool {
+        self.stock.is_some()
+    }
+
+    /// Gives every chunk to the stock it was made with (which frees what is
+    /// over its cap), or frees them without one. Only after the card is done
+    /// with them.
+    pub fn recycle(mut self, dev: &Device) {
+        match self.stock.take() {
+            Some(s) => {
+                s.give(dev, K_SCRATCH, self.scratch.take_chunks());
+                s.give(dev, K_INSTANCES, self.instances.take_chunks());
+            }
+            None => self.destroy(dev),
+        }
+    }
+
     fn scratch(&mut self, dev: &Device, size: u64) -> Result<vk::DeviceAddress> {
-        Ok(self.scratch.alloc(dev, size, self.align)?.0)
+        let stock = self.stock.as_deref().map(|s| (s, K_SCRATCH));
+        Ok(self.scratch.alloc(dev, size, self.align, stock)?.0)
     }
 }
 
@@ -811,6 +1008,195 @@ pub fn build_blas_static_batch(
     Ok(prepared.into_iter().map(|(_, _, a, _)| a).collect())
 }
 
+/// One BLAS of [`build_blas_jobs`].
+#[derive(Clone, Copy)]
+pub struct BlasJob<'a> {
+    pub geometry: &'a [Geometry],
+    /// Built with `ALLOW_UPDATE` (`PREFER_FAST_BUILD | ALLOW_UPDATE`), so a
+    /// later job can refit it; else `PREFER_FAST_BUILD` alone (what
+    /// [`build_blas_static_batch`] builds).
+    pub updatable: bool,
+    /// Write this existing bottom level instead of a new one: its address
+    /// stays. Used only when its storage holds the build; else a new one is
+    /// made. The card must be past every reader of its old contents that is
+    /// not ordered before this build (a queue-order barrier is the caller's).
+    pub into: Option<&'a Accel>,
+    /// Refit: `UPDATE` mode from this bottom level, which was built
+    /// `updatable` over geometry of the same shape (counts, formats, index
+    /// use, flags; only the vertex positions may differ). It may be `into`
+    /// (an in-place refit). Needs `updatable`.
+    pub update_from: Option<&'a Accel>,
+}
+
+/// What a [`BlasJob`] wrote.
+#[derive(Debug)]
+pub struct BlasOut {
+    /// A new structure; `None`: the job's `into`, in place.
+    pub made: Option<Accel>,
+    /// Recorded as a refit (`UPDATE` from `update_from`), not a full build.
+    pub refit: bool,
+}
+
+impl BlasOut {
+    /// Whether the job wrote its `into`.
+    pub fn in_place(&self) -> bool {
+        self.made.is_none()
+    }
+}
+
+/// Records `jobs` in one `vkCmdBuildAccelerationStructuresKHR` call (the
+/// card overlaps them), each a fresh build or a refit, into a new structure
+/// or its `into`. A job whose `into` another job of the batch already writes,
+/// or whose `update_from` another job writes, would race inside the one call:
+/// it gets a new structure (and a full build, for a refit source written by
+/// another job). With no `into`, `update_from` or `updatable`, this records
+/// exactly what [`build_blas_static_batch`] does.
+pub fn build_blas_jobs(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    jobs: &[BlasJob<'_>],
+) -> Result<Vec<BlasOut>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let f = accel_fns(dev)?;
+    // Destinations written in place by this batch.
+    let mut written: Vec<vk::AccelerationStructureKHR> = Vec::new();
+    for j in jobs {
+        if let Some(a) = j.into
+            && !written.contains(&a.handle)
+        {
+            written.push(a.handle);
+        }
+    }
+    struct Prepared {
+        geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+        ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+        mode: vk::BuildAccelerationStructureModeKHR,
+        src: vk::AccelerationStructureKHR,
+        dst: vk::AccelerationStructureKHR,
+        made: Option<Accel>,
+        at: vk::DeviceAddress,
+    }
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(jobs.len());
+    let mut claimed: Vec<vk::AccelerationStructureKHR> = Vec::new();
+    let fail = |prepared: Vec<Prepared>, e: Error| -> Result<Vec<BlasOut>> {
+        for p in prepared {
+            if let Some(a) = p.made {
+                destroy(dev, a);
+            }
+        }
+        Err(e)
+    };
+    for j in jobs {
+        let (geoms, counts) = triangle_geometries(j.geometry);
+        let flags = if j.updatable {
+            BLAS_UPDATABLE_FLAGS
+        } else {
+            BLAS_STATIC_FLAGS
+        };
+        // `into` once per batch (the first job naming it).
+        let into = j.into.filter(|a| {
+            a.ty == vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL && !claimed.contains(&a.handle)
+        });
+        // A refit source no other job of the batch writes.
+        let src = j.update_from.filter(|s| {
+            j.updatable
+                && s.ty == vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL
+                && (into.is_some_and(|i| i.handle == s.handle) || !written.contains(&s.handle))
+        });
+        let mode = if src.is_some() {
+            vk::BuildAccelerationStructureModeKHR::UPDATE
+        } else {
+            vk::BuildAccelerationStructureModeKHR::BUILD
+        };
+        let job = Job {
+            ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            flags,
+            mode,
+            geoms: &geoms,
+            counts: &counts,
+            src: src.map_or(vk::AccelerationStructureKHR::null(), |s| s.handle),
+        };
+        let sizes = job.sizes(f);
+        let src_handle = job.src;
+        let need = if src.is_some() {
+            sizes.update_scratch_size
+        } else {
+            sizes.build_scratch_size
+        };
+        let at = match scratch.scratch(dev, need) {
+            Ok(a) => a,
+            Err(e) => return fail(prepared, e),
+        };
+        let into = into.filter(|a| a.size >= sizes.acceleration_structure_size);
+        let (dst, made) = match into {
+            Some(a) => {
+                claimed.push(a.handle);
+                (a.handle, None)
+            }
+            None => match create(
+                dev,
+                f,
+                vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+                sizes.acceleration_structure_size,
+            ) {
+                Ok(a) => (a.handle, Some(a)),
+                Err(e) => return fail(prepared, e),
+            },
+        };
+        let ranges = counts
+            .iter()
+            .map(|&n| vk::AccelerationStructureBuildRangeInfoKHR {
+                primitive_count: n,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            })
+            .collect();
+        prepared.push(Prepared {
+            geoms,
+            ranges,
+            flags,
+            mode,
+            src: src_handle,
+            dst,
+            made,
+            at,
+        });
+    }
+    let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> = prepared
+        .iter()
+        .map(|p| {
+            vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                .flags(p.flags)
+                .mode(p.mode)
+                .geometries(&p.geoms)
+                .src_acceleration_structure(p.src)
+                .dst_acceleration_structure(p.dst)
+                .scratch_data(vk::DeviceOrHostAddressKHR {
+                    device_address: p.at,
+                })
+        })
+        .collect();
+    let range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+        prepared.iter().map(|p| p.ranges.as_slice()).collect();
+    // SAFETY: `cb` is recording outside a render pass; every geometry, scratch
+    // block, source and destination is valid and alive for this call, and no
+    // destination is written twice or read as another job's source.
+    unsafe { f.cmd_build_acceleration_structures(cb, &infos, &range_slices) };
+    Ok(prepared
+        .into_iter()
+        .map(|p| BlasOut {
+            refit: p.mode == vk::BuildAccelerationStructureModeKHR::UPDATE,
+            made: p.made,
+        })
+        .collect())
+}
+
 fn build_blas_flags(
     dev: &Device,
     cb: vk::CommandBuffer,
@@ -929,7 +1315,7 @@ fn record_tlas(
         .map(instance_record)
         .collect::<Result<_>>()?;
     let bytes = (n * size_of::<vk::AccelerationStructureInstanceKHR>()) as u64;
-    let (addr, mapped) = scratch.instances.alloc(dev, bytes, 64)?;
+    let (addr, mapped) = scratch.stage(dev, bytes, 64)?;
     if mapped.is_null() {
         return Err(Error::Other(
             "instance records: memory not host visible".into(),
@@ -1244,6 +1630,20 @@ mod tests {
     }
 
     #[test]
+    fn vk_cpu_stock_takes_the_smallest_fit_and_sheds_the_largest() {
+        let sizes = [2u64 << 20, 8 << 20, 4 << 20, 2 << 20];
+        // The smallest chunk that holds the block (the first of equals).
+        assert_eq!(smallest_fit(sizes.iter().copied(), 1 << 20), Some(0));
+        assert_eq!(smallest_fit(sizes.iter().copied(), 3 << 20), Some(2));
+        assert_eq!(smallest_fit(sizes.iter().copied(), 8 << 20), Some(1));
+        assert_eq!(smallest_fit(sizes.iter().copied(), (8 << 20) + 1), None);
+        assert_eq!(smallest_fit(std::iter::empty(), 1), None);
+        // Over the cap, the largest goes first.
+        assert_eq!(largest(sizes.iter().copied()), Some(1));
+        assert_eq!(largest(std::iter::empty()), None);
+    }
+
+    #[test]
     fn vk_cpu_accel_free_list_coalesces_and_reuses() {
         let mut fl = AccelFreeList::new(1024);
         assert_eq!(fl.alloc(256), Some(0));
@@ -1477,6 +1877,211 @@ mod tests {
         destroy(dev, tlas);
         destroy(dev, blas);
         scratch.destroy(dev);
+        // SAFETY: the card is idle (`once` waits).
+        unsafe {
+            d.destroy_pipeline(pipe, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_shader_module(module, None);
+        }
+        dev.free(&out);
+        dev.free(&vb);
+        k.vvl_check().unwrap();
+    }
+
+    /// [`build_blas_jobs`]: an updatable BLAS is built new, refit in place
+    /// (its address stays; the TLAS is rebuilt in place over it) and then
+    /// rebuilt in place, and each time the rays see the triangle where it now
+    /// is. The scratch comes from a [`ScratchStock`] and goes back to it.
+    #[test]
+    fn vk_gpu_blas_jobs_refit_and_rebuild_in_place() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            eprintln!("SKIPPED: no ray query on this card");
+            return;
+        }
+        let d = &dev.device;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let vb = dev
+            .buffer(
+                36,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                host,
+            )
+            .unwrap();
+        let set_y = |dy: f32| {
+            let v = [0.0, dy, 0.0, 1.0, dy, 0.0, 0.0, 1.0 + dy, 0.0f32];
+            for (w, f) in vb.words().iter_mut().zip(v) {
+                *w = f.to_bits();
+            }
+        };
+        let geometry = [Geometry {
+            vertices: vb.address,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_vertex: 2,
+            indices: None,
+            triangles: 1,
+            opaque: true,
+        }];
+        let instances = |blas: vk::DeviceAddress| -> Vec<Instance> {
+            (0..3u32)
+                .map(|i| Instance {
+                    transform: [
+                        [1.0, 0.0, 0.0, (i % 2) as f32 * 2.0],
+                        [0.0, 1.0, 0.0, (i / 2) as f32 * 2.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                    custom_index: 100 + i,
+                    contribution: 0,
+                    mask: 0xff,
+                    flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
+                    blas,
+                })
+                .collect()
+        };
+        let out = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        let words = rayq_spv::RAYQ_COMP;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let module = dev.shader_module(&bytes).unwrap();
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<Push>() as u32)];
+        let mut rob = crate::shader::pipeline::robustness(false);
+        // SAFETY: valid create infos; `rob` and the module outlive the call.
+        let (layout, pipe) = unsafe {
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                    None,
+                )
+                .unwrap();
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main")
+                        .push_next(&mut rob),
+                )
+                .layout(layout)];
+            let pipe = d
+                .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
+                .map_err(|(_, e)| e)
+                .unwrap()[0];
+            (layout, pipe)
+        };
+        let stock = Arc::new(ScratchStock::new(dev, 64 << 20, 16 << 20));
+        let original = [(0, T10), (1, T10), (2, T10), MISS];
+        let moved = [MISS, MISS, (0, T10), (1, T10)];
+
+        // Frame 1: a new updatable BLAS, a TLAS over it, rays.
+        set_y(0.0);
+        let mut scratch = BuildScratch::with_stock(stock.clone());
+        let mut built = None;
+        dev.once(|cb| {
+            built = Some((|| -> Result<(Accel, Accel)> {
+                let job = BlasJob {
+                    geometry: &geometry,
+                    updatable: true,
+                    into: None,
+                    update_from: None,
+                };
+                let mut outs = build_blas_jobs(dev, cb, &mut scratch, &[job])?;
+                let Some(BlasOut {
+                    made: Some(blas),
+                    refit: false,
+                }) = outs.pop()
+                else {
+                    return Err(Error::Other("not a new BLAS".into()));
+                };
+                barrier(dev, cb);
+                let tlas = build_tlas(dev, cb, &mut scratch, &instances(blas.address))?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas, &out);
+                Ok((blas, tlas))
+            })());
+        })
+        .unwrap();
+        let (blas, tlas) = built.unwrap().unwrap();
+        assert_eq!(results(&out), original);
+        let first = scratch.bytes();
+        scratch.recycle(dev);
+        let (kept_s, kept_i, kept_n) = stock.held();
+        assert_eq!(
+            (kept_s, kept_i),
+            first,
+            "every chunk went back to the stock"
+        );
+        assert!(kept_n >= 2);
+
+        // Frame 2: the triangle moves up by 2; an in-place refit, the TLAS
+        // rebuilt in place over the same BLAS address.
+        let run = |dy: f32, update: bool| {
+            set_y(dy);
+            out.words().fill(0);
+            let mut scratch = BuildScratch::with_stock(stock.clone());
+            let mut done = None;
+            dev.once(|cb| {
+                done = Some((|| -> Result<bool> {
+                    let job = BlasJob {
+                        geometry: &geometry,
+                        updatable: true,
+                        into: Some(&blas),
+                        update_from: update.then_some(&blas),
+                    };
+                    let outs = build_blas_jobs(dev, cb, &mut scratch, &[job])?;
+                    let in_place = outs[0].in_place() && outs[0].refit == update;
+                    barrier(dev, cb);
+                    rebuild_tlas(dev, cb, &mut scratch, &tlas, &instances(blas.address))?;
+                    barrier(dev, cb);
+                    trace(dev, cb, pipe, layout, &tlas, &out);
+                    Ok(in_place)
+                })());
+            })
+            .unwrap();
+            let in_place = done.unwrap().unwrap();
+            // The chunks of frame 1 served this frame: nothing new held.
+            assert_eq!(scratch.bytes(), first);
+            scratch.recycle(dev);
+            in_place
+        };
+        assert!(run(2.0, true), "a refit writes its own BLAS");
+        assert_eq!(results(&out), moved, "the refit moved the triangle");
+        // Frame 3: back down, a full build in place.
+        assert!(run(0.0, false), "a rebuild writes its own BLAS");
+        assert_eq!(results(&out), original, "the in-place build moved it back");
+
+        // The same `into` twice in one batch: the second gets a new one.
+        let mut scratch = BuildScratch::with_stock(stock.clone());
+        let mut twice = None;
+        dev.once(|cb| {
+            let job = BlasJob {
+                geometry: &geometry,
+                updatable: false,
+                into: Some(&blas),
+                update_from: None,
+            };
+            twice = Some(build_blas_jobs(dev, cb, &mut scratch, &[job, job]));
+        })
+        .unwrap();
+        let mut twice = twice.unwrap().unwrap();
+        assert!(twice[0].in_place());
+        let Some(BlasOut {
+            made: Some(extra), ..
+        }) = twice.pop()
+        else {
+            panic!("the second write of one BLAS in a batch must get its own");
+        };
+        scratch.recycle(dev);
+
+        destroy(dev, extra);
+        destroy(dev, tlas);
+        destroy(dev, blas);
+        stock.destroy(dev);
         // SAFETY: the card is idle (`once` waits).
         unsafe {
             d.destroy_pipeline(pipe, None);

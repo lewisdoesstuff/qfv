@@ -159,7 +159,7 @@ const _: () = assert!(size_of::<XboxPrebuildInfo>() == 0x18);
 // ---------------------------------------------------------------------------
 
 /// One geometry of a BLAS request, as the title's descriptor gave it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum OwnedGeometry {
     Triangles {
         flags: u32,
@@ -180,9 +180,14 @@ pub(crate) enum OwnedGeometry {
     },
 }
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE`.
+pub(crate) const TITLE_ALLOW_UPDATE: u32 = 0x1;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`: a
+/// refit of `source_va` (the same shape, moved vertices) into `dest_va`.
+pub(crate) const TITLE_PERFORM_UPDATE: u32 = 0x20;
+
 /// One build request (a BLAS, a TLAS or a rehydrated BLAS).
-// `source_va`, `is_rehydrate` and `flags` are read once in-place refits and
-// the build flags are honoured (every build is a full one for now).
+// `is_rehydrate` is kept for the census.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedBuild {
@@ -623,6 +628,59 @@ pub(crate) const W_GEOM_IFMT53: usize = 9;
 pub(crate) const W_GEOM_IFMT_OTHER: usize = 10;
 pub(crate) const W_GEOM_RESOLVE: usize = 11;
 
+/// 10 s counters of the builder ([`log_10s`]; swapped to 0 at each line).
+pub(crate) static RT10: [AtomicU64; R_N] = [const { AtomicU64::new(0) }; R_N];
+/// Recordings that made an `RtKeep` (command buffers with structure work).
+pub(crate) const R_CBS: usize = 0;
+/// Title structure calls recorded (`execute_op`) and their CPU ns.
+pub(crate) const R_OPS: usize = 1;
+pub(crate) const R_OPS_NS: usize = 2;
+/// BLAS builds into a new structure (full builds), in place into the one
+/// at their address (`VICTORY_VK_RT_INPLACE=1`), and refits
+/// (`VICTORY_VK_RT_REFIT=1`; in place or into a new one).
+pub(crate) const R_BLAS_NEW: usize = 3;
+pub(crate) const R_BLAS_INPLACE: usize = 4;
+pub(crate) const R_BLAS_REFIT: usize = 5;
+/// The title's BLAS requests: with `PERFORM_UPDATE`, with `ALLOW_UPDATE`,
+/// at an address whose last build had the same descriptors and flags, and
+/// at one whose structure has the same shape (counts and formats).
+pub(crate) const R_T_UPDATE: usize = 6;
+pub(crate) const R_T_ALLOW: usize = 7;
+pub(crate) const R_SAME_DESC: usize = 8;
+pub(crate) const R_SAME_SHAPE: usize = 9;
+/// TLAS builds; their BLAS remap tables made and taken from the cache, and
+/// the CPU ns of making them (the map walk, the table, the stores).
+pub(crate) const R_TLAS: usize = 10;
+pub(crate) const R_REMAP_MADE: usize = 11;
+pub(crate) const R_REMAP_REUSED: usize = 12;
+pub(crate) const R_REMAP_NS: usize = 13;
+/// Title geometry decoded on the CPU (meshlet indices, quantised vertices)
+/// and its ns.
+pub(crate) const R_DECODE: usize = 14;
+pub(crate) const R_DECODE_NS: usize = 15;
+/// Host structures made and handed to the retire queue.
+pub(crate) const R_AS_MADE: usize = 16;
+pub(crate) const R_AS_FREED: usize = 17;
+/// `RtKeep` drops (a recording's end, on the thread that resets the list
+/// or retires it) and their ns (liveness harvest, scratch back to the
+/// pool or stock, the structures let go).
+pub(crate) const R_KEEP_DROP: usize = 18;
+pub(crate) const R_KEEP_DROP_NS: usize = 19;
+const R_N: usize = 20;
+
+pub(crate) fn rt10(i: usize, n: u64) {
+    RT10[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The builder's 10 s line (`vk RT: 10 s`), with hardware RT active only:
+/// from `descriptor`'s 10 s split, beside it.
+pub fn log_10s() {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(m) = host::manager() {
+        m.log_10s();
+    }
+}
+
 /// Counts one event, and says the first of each power of two.
 fn count(i: usize, what: &str) {
     let n = STATS[i].fetch_add(1, Ordering::Relaxed) + 1;
@@ -669,10 +727,87 @@ mod host {
     use victory_vk::backend::Backend;
     use victory_vk::list::Recorder;
     use victory_vk::rt::remap::{RemapPass, RemapTable};
-    use victory_vk::rt::{self, Accel, BuildScratch, Geometry};
+    use victory_vk::rt::{self, Accel, BlasJob, BlasOut, BuildScratch, Geometry, ScratchStock};
     use victory_vk::submit::QueueKind;
 
     use super::*;
+
+    /// `VICTORY_VK_RT_STOCK` (default on; `=0` the old per-recording pool):
+    /// scratch chunks of finished recordings go to a shared stock and the
+    /// next recordings take them, instead of each recording allocating its
+    /// own and freeing it at its end. Strictly the same builds and memory
+    /// lifetimes (a chunk is reused only after its recording has run).
+    fn stock_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_STOCK", on)
+    }
+
+    /// `VICTORY_VK_RT_STOCK_MB` (default 64): device-local scratch bytes the
+    /// stock keeps (host-visible staging: half of it).
+    fn stock_cap() -> u64 {
+        static MB: OnceLock<u64> = OnceLock::new();
+        *MB.get_or_init(|| {
+            std::env::var("VICTORY_VK_RT_STOCK_MB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(64)
+        }) << 20
+    }
+
+    /// `VICTORY_VK_RT_REMAP_CACHE` (default on): a TLAS build takes the BLAS
+    /// remap table (and the BLASes it pins) made for the current BLAS set
+    /// instead of walking the whole map and placing every entry again. The
+    /// same table: it is made again whenever a BLAS is added, replaced or
+    /// removed.
+    fn remap_cache_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_REMAP_CACHE", on)
+    }
+
+    /// `VICTORY_VK_RT_INPLACE=1` (default off): a full BLAS rebuild at an
+    /// address that holds a BLAS of the same shape (and is no copy's) writes
+    /// that structure in place (as the console does) instead of making a new
+    /// one and retiring the old: no create/destroy, no grace queue, the
+    /// address and the TLAS remap table stay.
+    fn inplace_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_INPLACE")
+    }
+
+    /// `VICTORY_VK_RT_REFIT=1` (default off): the title's `ALLOW_UPDATE`
+    /// BLASes are built updatable and its `PERFORM_UPDATE` requests are
+    /// refits (`UPDATE` mode) of their source, in place when the source is
+    /// the destination, instead of full builds.
+    fn refit_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_REFIT")
+    }
+
+    /// The shape of a BLAS build (what its storage size and an update's
+    /// validity depend on: geometry count, per geometry the format, stride,
+    /// vertex count, index use and type, triangle count and opacity, and the
+    /// build flags).
+    pub(super) fn shape_key(geoms: &[Geometry], updatable: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        updatable.hash(&mut h);
+        geoms.len().hash(&mut h);
+        for g in geoms {
+            g.vertex_format.as_raw().hash(&mut h);
+            g.vertex_stride.hash(&mut h);
+            g.max_vertex.hash(&mut h);
+            g.indices.map(|(_, t)| t.as_raw()).hash(&mut h);
+            g.triangles.hash(&mut h);
+            g.opaque.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The title's descriptors and flags of a BLAS request (the census's
+    /// "same as the last build at this address").
+    pub(super) fn desc_key(b: &OwnedBuild) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (b.flags & !TITLE_PERFORM_UPDATE).hash(&mut h);
+        b.geometries.hash(&mut h);
+        h.finish()
+    }
 
     /// What a console structure address names.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,22 +824,32 @@ mod host {
         /// For a TLAS: every BLAS whose device address was in the remap table
         /// when this TLAS was built. Kept alive until this TLAS itself is
         /// retired so an infrequently-rebuilt TLAS can never trace into a freed
-        /// BLAS buffer (runs 1567/1569 `CS_RaytracingResolve` UAF).
-        _refs: Vec<Arc<Owned>>,
+        /// BLAS buffer (runs 1567/1569 `CS_RaytracingResolve` UAF). Shared by
+        /// every TLAS built over the same BLAS set (`RemapCache`).
+        _refs: Option<Arc<Vec<Arc<Owned>>>>,
         b: &'static Backend,
     }
 
     impl Owned {
         fn new(b: &'static Backend, accel: Accel) -> Arc<Owned> {
-            Self::with_refs(b, accel, Vec::new())
+            Self::with_refs(b, accel, None)
         }
 
-        fn with_refs(b: &'static Backend, accel: Accel, refs: Vec<Arc<Owned>>) -> Arc<Owned> {
+        fn with_refs(
+            b: &'static Backend,
+            accel: Accel,
+            refs: Option<Arc<Vec<Arc<Owned>>>>,
+        ) -> Arc<Owned> {
+            rt10(R_AS_MADE, 1);
             Arc::new(Owned {
                 accel: Some(accel),
                 _refs: refs,
                 b,
             })
+        }
+
+        fn accel(&self) -> Option<&Accel> {
+            self.accel.as_ref()
         }
 
         pub(super) fn address(&self) -> vk::DeviceAddress {
@@ -721,6 +866,7 @@ mod host {
             let Some(accel) = self.accel.take() else {
                 return;
             };
+            rt10(R_AS_FREED, 1);
             let dev = self.b.dev.clone();
             // Everything that can name the structure is already submitted
             // (a list that builds into it or reads it holds it until it
@@ -739,6 +885,37 @@ mod host {
         /// Last frame this structure was built/copied or stamped as hit by
         /// `RemapPass` during a TLAS build (updated under shared read lock).
         last_used: AtomicU64,
+        /// A BLAS's build shape (`shape_key`; 0 unknown: a copy, a TLAS).
+        shape: u64,
+        /// Built updatable (`VICTORY_VK_RT_REFIT=1`): a refit source.
+        updatable: bool,
+        /// The structure is also another address's (a copy, a compaction):
+        /// never written in place.
+        aliased: bool,
+        /// The title's descriptors of the last build here (`desc_key`).
+        desc: AtomicU64,
+    }
+
+    impl Entry {
+        fn new(kind: AsKind, accel: Arc<Owned>, shape: u64, updatable: bool, desc: u64) -> Entry {
+            Entry {
+                kind,
+                accel,
+                last_used: AtomicU64::new(crate::frame::current()),
+                shape,
+                updatable,
+                aliased: false,
+                desc: AtomicU64::new(desc),
+            }
+        }
+    }
+
+    /// The BLAS remap table made for one BLAS set (`VkRtManager::blas_gen`)
+    /// and the BLASes it names, which every TLAS built over it pins.
+    struct RemapCache {
+        generation: u64,
+        table: Arc<RemapTable>,
+        refs: Arc<Vec<Arc<Owned>>>,
     }
 
     /// What one recording keeps for its builds: their scratch and the
@@ -757,6 +934,7 @@ mod host {
 
     impl RtKeep {
         pub(crate) fn new(b: &'static Backend) -> RtKeep {
+            rt10(R_CBS, 1);
             let scratch = manager()
                 .map(|m| m.take_scratch())
                 .unwrap_or_else(|| BuildScratch::new(&b.dev));
@@ -771,6 +949,20 @@ mod host {
 
     impl Drop for RtKeep {
         fn drop(&mut self) {
+            let t0 = std::time::Instant::now();
+            self.release();
+            // The structures it held go with it (most stay in the map).
+            self.held
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            rt10(R_KEEP_DROP, 1);
+            rt10(R_KEEP_DROP_NS, t0.elapsed().as_nanos() as u64);
+        }
+    }
+
+    impl RtKeep {
+        fn release(&mut self) {
             let tables = std::mem::take(
                 self.liveness_tables
                     .get_mut()
@@ -877,8 +1069,17 @@ mod host {
         /// use-after-free before being submitted and retired.
         grace: Mutex<std::collections::VecDeque<(u64, Arc<Owned>)>>,
         /// Reusable completed `BuildScratch` buffers (capped in count and byte
-        /// size so large spike allocations are freed instead of pinned).
+        /// size so large spike allocations are freed instead of pinned), with
+        /// `VICTORY_VK_RT_STOCK=0`.
         scratch_pool: Mutex<Vec<BuildScratch>>,
+        /// The scratch chunks of finished recordings (`stock_on`).
+        stock: Arc<ScratchStock>,
+        /// Bumped (under the map's write lock) whenever a BLAS is added,
+        /// replaced or removed: the key of `remap_cache`.
+        blas_gen: AtomicU64,
+        remap_cache: Mutex<Option<RemapCache>>,
+        /// `victory_vk::rt::CHUNK_STATS` at the last 10 s line.
+        chunk_last: Mutex<[u64; 6]>,
         /// Frame index of the last periodic VRAM summary log.
         last_log_frame: AtomicU64,
         /// Frame index of the last TLAS liveness harvest (only evict idle
@@ -970,6 +1171,10 @@ mod host {
                 slots: Mutex::new(SlotTrack::default()),
                 grace: Mutex::new(std::collections::VecDeque::new()),
                 scratch_pool: Mutex::new(Vec::new()),
+                stock: Arc::new(ScratchStock::new(&b.dev, stock_cap(), stock_cap() / 2)),
+                blas_gen: AtomicU64::new(0),
+                remap_cache: Mutex::new(None),
+                chunk_last: Mutex::new([0; 6]),
                 last_log_frame: AtomicU64::new(0),
                 last_harvest_frame: AtomicU64::new(0),
                 last_sweep_frame: AtomicU64::new(0),
@@ -981,20 +1186,16 @@ mod host {
         /// the exact same console address. (We intentionally do NOT evict
         /// neighbouring VAs using host `accel.size()`, because console RDNA2
         /// BVHs can be packed tighter than host Vulkan BVHs.)
-        fn insert_entry(&self, dest_va: u64, kind: AsKind, accel: Arc<Owned>) {
-            let now = crate::frame::current();
-            let old = self
-                .as_map
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    dest_va,
-                    Entry {
-                        kind,
-                        accel,
-                        last_used: AtomicU64::new(now),
-                    },
-                );
+        fn insert_entry(&self, dest_va: u64, entry: Entry) {
+            let old = {
+                let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                let blas = entry.kind == AsKind::Blas;
+                let old = map.insert(dest_va, entry);
+                if blas || old.as_ref().is_some_and(|o| o.kind == AsKind::Blas) {
+                    self.blas_gen.fetch_add(1, Ordering::Release);
+                }
+                old
+            };
             self.defer_old(old);
         }
 
@@ -1068,7 +1269,7 @@ mod host {
             }
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-                stale
+                let gone: Vec<Entry> = stale
                     .into_iter()
                     .filter_map(|va| {
                         // Re-check under write lock in case a concurrent build
@@ -1080,7 +1281,11 @@ mod host {
                         });
                         if still_stale { map.remove(&va) } else { None }
                     })
-                    .collect()
+                    .collect();
+                if !gone.is_empty() {
+                    self.blas_gen.fetch_add(1, Ordering::Release);
+                }
+                gone
             };
             let n = gone.len() as u64;
             for e in gone {
@@ -1093,13 +1298,21 @@ mod host {
 
         /// Pops a recycled `BuildScratch` from the pool or creates a fresh one.
         fn take_scratch(&self) -> BuildScratch {
+            if stock_on() {
+                return BuildScratch::with_stock(self.stock.clone());
+            }
             let mut pool = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.pop().unwrap_or_else(|| BuildScratch::new(&self.b.dev))
         }
 
         /// Returns a completed `BuildScratch` to the pool if within count and
-        /// byte caps; oversized spike scratches are freed immediately.
+        /// byte caps; oversized spike scratches are freed immediately. One
+        /// made with the stock gives its chunks back to it.
         fn return_scratch(&self, mut s: BuildScratch) {
+            if s.stocked() {
+                s.recycle(&self.b.dev);
+                return;
+            }
             const MAX_POOLED: usize = 4;
             const MAX_POOLED_BYTES: u64 = 16 << 20;
             let (dev_b, host_b) = s.bytes();
@@ -1165,6 +1378,7 @@ mod host {
                 }
                 (p.len(), db, hb)
             };
+            let (stock_dev_b, stock_host_b, stock_n) = self.stock.held();
             tracing::info!(
                 frame = now,
                 blas_n,
@@ -1177,11 +1391,70 @@ mod host {
                 pool_n,
                 pool_dev_mb = pool_dev_b / (1024 * 1024),
                 pool_host_mb = pool_host_b / (1024 * 1024),
+                stock_n,
+                stock_dev_mb = stock_dev_b / (1024 * 1024),
+                stock_host_mb = stock_host_b / (1024 * 1024),
                 evicted = STATS[S_EVICT].load(Ordering::Relaxed),
                 lru_evicted = self.lru_evicted.load(Ordering::Relaxed),
                 blas_builds = STATS[S_BLAS].load(Ordering::Relaxed),
                 tlas_builds = STATS[S_TLAS].load(Ordering::Relaxed),
                 "vk RT: memory"
+            );
+        }
+
+        /// The 10 s line: [`RT10`]'s counters (swapped to 0) and the scratch
+        /// chunks allocated, freed and taken from the stock since the last.
+        pub(super) fn log_10s(&self) {
+            let c: [u64; R_N] = std::array::from_fn(|i| RT10[i].swap(0, Ordering::Relaxed));
+            let ch: [u64; 6] = {
+                let now: [u64; 6] =
+                    std::array::from_fn(|i| rt::CHUNK_STATS[i].load(Ordering::Relaxed));
+                let mut last = self.chunk_last.lock().unwrap_or_else(|e| e.into_inner());
+                let d = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+                *last = now;
+                d
+            };
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+            let (stock_dev, stock_host, stock_n) = self.stock.held();
+            tracing::info!(
+                cbs = c[R_CBS],
+                ops = c[R_OPS],
+                ops_ms = %format_args!("{:.1}", ms(c[R_OPS_NS])),
+                blas = %format_args!(
+                    "new={} inplace={} refit={}",
+                    c[R_BLAS_NEW], c[R_BLAS_INPLACE], c[R_BLAS_REFIT]
+                ),
+                title = %format_args!(
+                    "update={} allow_update={} same_desc={} same_shape={}",
+                    c[R_T_UPDATE], c[R_T_ALLOW], c[R_SAME_DESC], c[R_SAME_SHAPE]
+                ),
+                tlas = c[R_TLAS],
+                remap = %format_args!(
+                    "made={} reused={} {:.1}ms",
+                    c[R_REMAP_MADE], c[R_REMAP_REUSED], ms(c[R_REMAP_NS])
+                ),
+                decode = %format_args!("{} {:.1}ms", c[R_DECODE], ms(c[R_DECODE_NS])),
+                as_made = c[R_AS_MADE],
+                as_freed = c[R_AS_FREED],
+                keep_drop = %format_args!("{} {:.1}ms", c[R_KEEP_DROP], ms(c[R_KEEP_DROP_NS])),
+                chunks = %format_args!(
+                    "alloc={}/{:.0}MB free={}/{:.0}MB reuse={}/{:.0}MB",
+                    ch[0], mb(ch[1]), ch[2], mb(ch[3]), ch[4], mb(ch[5])
+                ),
+                stock = %format_args!(
+                    "{stock_n}/{:.0}MB+{:.0}MB{}",
+                    mb(stock_dev),
+                    mb(stock_host),
+                    if stock_on() { "" } else { " off" }
+                ),
+                switches = %format_args!(
+                    "inplace={} refit={} remap_cache={}",
+                    u8::from(inplace_on()),
+                    u8::from(refit_on()),
+                    u8::from(remap_cache_on())
+                ),
+                "vk RT: 10 s"
             );
         }
 
@@ -1309,7 +1582,11 @@ mod host {
             let gone: Vec<Entry> = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
                 let keys: Vec<u64> = map.range(start..end).map(|(&k, _)| k).collect();
-                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+                let gone: Vec<Entry> = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
+                if gone.iter().any(|e| e.kind == AsKind::Blas) {
+                    self.blas_gen.fetch_add(1, Ordering::Release);
+                }
+                gone
             };
             let (n, tlas) = (gone.len(), gone.iter().filter(|e| e.kind == AsKind::Tlas).count());
             for e in gone {
@@ -1413,11 +1690,33 @@ mod host {
             }
             let shared = {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                map.get(&src).map(|e| (e.kind, e.accel.clone()))
+                map.get(&src).map(|e| {
+                    (
+                        e.kind,
+                        e.accel.clone(),
+                        e.shape,
+                        e.updatable,
+                        e.desc.load(Ordering::Relaxed),
+                    )
+                })
             };
-            let Some((kind, accel)) = shared else { return };
+            let Some((kind, accel, shape, updatable, desc)) = shared else {
+                return;
+            };
             let address = accel.address();
-            self.insert_entry(dest, kind, accel);
+            let mut entry = Entry::new(kind, accel.clone(), shape, updatable, desc);
+            // One structure, two addresses: neither is written in place.
+            entry.aliased = true;
+            self.insert_entry(dest, entry);
+            if let Some(e) = self
+                .as_map
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&src)
+                .filter(|e| Arc::ptr_eq(&e.accel, &accel))
+            {
+                e.aliased = true;
+            }
             if kind == AsKind::Tlas {
                 self.refresh_slots(cb, dest, address);
             }
@@ -1433,9 +1732,17 @@ mod host {
             builds: &[OwnedBuild],
             done: &mut Executed,
         ) -> usize {
+            let refit = refit_on();
+            let inplace = inplace_on();
             let mut ready_builds: Vec<(&OwnedBuild, Vec<Range>)> = Vec::with_capacity(builds.len());
             let mut batch_geoms: Vec<Vec<Geometry>> = Vec::with_capacity(builds.len());
             for b in builds {
+                if b.flags & TITLE_PERFORM_UPDATE != 0 {
+                    rt10(R_T_UPDATE, 1);
+                }
+                if b.flags & TITLE_ALLOW_UPDATE != 0 {
+                    rt10(R_T_ALLOW, 1);
+                }
                 if b.dest_va == 0 || b.geometries.is_empty() {
                     SKIP_WHY[W_BLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
                     count(S_SKIPPED, "a structure build was skipped");
@@ -1483,7 +1790,84 @@ mod host {
             if batch_geoms.is_empty() {
                 return 0;
             }
-            let accels = match rt::build_blas_static_batch(&self.b.dev, cb, scratch, &batch_geoms) {
+            // Per build: its shape, the title's descriptors, whether it is
+            // built updatable, and the structures it writes in place and
+            // refits from (held here, then by the recording).
+            struct Plan {
+                shape: u64,
+                desc: u64,
+                updatable: bool,
+                into: Option<Arc<Owned>>,
+                from: Option<Arc<Owned>>,
+            }
+            let plans: Vec<Plan> = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                // An address written in place once per batch (the first).
+                let mut taken: Vec<u64> = Vec::new();
+                ready_builds
+                    .iter()
+                    .zip(&batch_geoms)
+                    .map(|((b, _), geoms)| {
+                        let updatable = refit && b.flags & TITLE_ALLOW_UPDATE != 0;
+                        let shape = shape_key(geoms, updatable);
+                        let desc = desc_key(b);
+                        let dest = map.get(&b.dest_va).filter(|e| e.kind == AsKind::Blas);
+                        if let Some(e) = dest {
+                            if e.desc.load(Ordering::Relaxed) == desc {
+                                rt10(R_SAME_DESC, 1);
+                            }
+                            if e.shape == shape {
+                                rt10(R_SAME_SHAPE, 1);
+                            }
+                        }
+                        // A refit source: the title's (or the destination
+                        // itself), built updatable over the same shape.
+                        let from = (updatable && b.flags & TITLE_PERFORM_UPDATE != 0)
+                            .then(|| {
+                                let src = if b.source_va != 0 {
+                                    b.source_va
+                                } else {
+                                    b.dest_va
+                                };
+                                map.get(&src)
+                            })
+                            .flatten()
+                            .filter(|e| e.kind == AsKind::Blas && e.updatable && e.shape == shape)
+                            .map(|e| e.accel.clone());
+                        // In place: the structure at the destination, of the
+                        // same shape, no other address's, once per batch.
+                        let into = dest
+                            .filter(|e| {
+                                (inplace || from.is_some())
+                                    && e.shape == shape
+                                    && !e.aliased
+                                    && !taken.contains(&b.dest_va)
+                            })
+                            .map(|e| e.accel.clone());
+                        if into.is_some() {
+                            taken.push(b.dest_va);
+                        }
+                        Plan {
+                            shape,
+                            desc,
+                            updatable,
+                            into,
+                            from,
+                        }
+                    })
+                    .collect()
+            };
+            let jobs: Vec<BlasJob<'_>> = plans
+                .iter()
+                .zip(&batch_geoms)
+                .map(|(p, geoms)| BlasJob {
+                    geometry: geoms,
+                    updatable: p.updatable,
+                    into: p.into.as_deref().and_then(Owned::accel),
+                    update_from: p.from.as_deref().and_then(Owned::accel),
+                })
+                .collect();
+            let outs = match rt::build_blas_jobs(&self.b.dev, cb, scratch, &jobs) {
                 Ok(a) => a,
                 Err(e) => {
                     SKIP_WHY[W_BLAS_ERR].fetch_add(batch_geoms.len() as u64, Ordering::Relaxed);
@@ -1494,18 +1878,115 @@ mod host {
                     return 0;
                 }
             };
-            let built = accels.len();
+            drop(jobs);
+            let built = outs.len();
             let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
-            for (accel, (b, named)) in accels.into_iter().zip(ready_builds.into_iter()) {
-                let size = accel.size;
-                let owned = Owned::new(self.b, accel);
-                held.push(owned.clone());
-                self.insert_entry(b.dest_va, AsKind::Blas, owned);
+            for ((out, (b, named)), p) in outs.into_iter().zip(ready_builds).zip(plans) {
+                let BlasOut { made, refit } = out;
+                let size = match (made, p.into) {
+                    (Some(accel), _) => {
+                        let size = accel.size;
+                        let owned = Owned::new(self.b, accel);
+                        held.push(owned.clone());
+                        self.insert_entry(
+                            b.dest_va,
+                            Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc),
+                        );
+                        rt10(if refit { R_BLAS_REFIT } else { R_BLAS_NEW }, 1);
+                        size
+                    }
+                    (None, Some(owned)) => {
+                        let size = owned.size();
+                        self.touch_entry(b.dest_va, &owned, p.desc);
+                        held.push(owned);
+                        rt10(if refit { R_BLAS_REFIT } else { R_BLAS_INPLACE }, 1);
+                        size
+                    }
+                    // In place needs an `into`; never without one.
+                    (None, None) => continue,
+                };
+                // The card reads a refit's source: it lives until the list has run.
+                if let Some(from) = p.from {
+                    held.push(from);
+                }
                 done.named.extend(named);
                 postbuild(b, size, done);
                 count(S_BLAS, "BLAS builds");
             }
             built
+        }
+
+        /// The BLAS remap table of the current BLAS set and the BLASes it
+        /// names: the cached one while no BLAS was added, replaced or removed
+        /// since it was made (`remap_cache_on`), else made from the map.
+        /// `None`: the table cannot be placed.
+        fn remap_for_tlas(&self) -> Option<(Arc<RemapTable>, Arc<Vec<Arc<Owned>>>)> {
+            let t0 = std::time::Instant::now();
+            let cache = remap_cache_on();
+            if !cache {
+                // Switched off (an in-run A/B): pin nothing for it.
+                drop(
+                    self.remap_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take(),
+                );
+            }
+            let (generation, entries, refs) = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                // Read under the map's lock: every change bumps it under the
+                // write lock, so the map is this generation's.
+                let generation = self.blas_gen.load(Ordering::Acquire);
+                if cache {
+                    let c = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = c.as_ref().filter(|c| c.generation == generation) {
+                        rt10(R_REMAP_REUSED, 1);
+                        rt10(R_REMAP_NS, t0.elapsed().as_nanos() as u64);
+                        return Some((c.table.clone(), c.refs.clone()));
+                    }
+                }
+                let (entries, refs): (Vec<(u64, u64)>, Vec<Arc<Owned>>) = map
+                    .iter()
+                    .filter(|(_, e)| e.kind == AsKind::Blas)
+                    .map(|(&va, e)| ((va, e.accel.address()), e.accel.clone()))
+                    .unzip();
+                (generation, entries, refs)
+            };
+            let Some(table) = remap_table(&entries) else {
+                tracing::warn!(
+                    entries = entries.len(),
+                    "vk RT: the BLAS remap table cannot be placed"
+                );
+                return None;
+            };
+            let (table, refs) = (Arc::new(table), Arc::new(refs));
+            if cache {
+                let mut c = self.remap_cache.lock().unwrap_or_else(|e| e.into_inner());
+                // Generations only grow: keep the newest.
+                if c.as_ref().is_none_or(|c| c.generation < generation) {
+                    *c = Some(RemapCache {
+                        generation,
+                        table: table.clone(),
+                        refs: refs.clone(),
+                    });
+                }
+            }
+            rt10(R_REMAP_MADE, 1);
+            rt10(R_REMAP_NS, t0.elapsed().as_nanos() as u64);
+            Some((table, refs))
+        }
+
+        /// A build wrote `owned` in place at `dest_va`: its entry (if still
+        /// `owned`'s) is used now and remembers the descriptors.
+        fn touch_entry(&self, dest_va: u64, owned: &Arc<Owned>, desc: u64) {
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = map.get(&dest_va)
+                && Arc::ptr_eq(&e.accel, owned)
+            {
+                e.last_used
+                    .store(crate::frame::current(), Ordering::Relaxed);
+                e.desc.store(desc, Ordering::Relaxed);
+            }
         }
 
         fn build_tlas(
@@ -1530,16 +2011,8 @@ mod host {
             // The console BLAS addresses the manager knows, and the host
             // structures they name (held by the list: a later rebuild of a
             // BLAS must not free what this TLAS is built over).
-            let (entries, refs): (Vec<(u64, u64)>, Vec<Arc<Owned>>) = {
-                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                map.iter()
-                    .filter(|(_, e)| e.kind == AsKind::Blas)
-                    .map(|(&va, e)| ((va, e.accel.address()), e.accel.clone()))
-                    .unzip()
-            };
-            let Some(table) = remap_table(&entries) else {
+            let Some((table, refs)) = self.remap_for_tlas() else {
                 SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(entries = entries.len(), "vk RT: the BLAS remap table cannot be placed");
                 return false;
             };
             let dev = &self.b.dev;
@@ -1601,7 +2074,7 @@ mod host {
                 }
             };
             let size = tlas.size;
-            let owned = Owned::with_refs(self.b, tlas, refs);
+            let owned = Owned::with_refs(self.b, tlas, Some(refs));
             let address = owned.address();
             {
                 let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -1613,11 +2086,12 @@ mod host {
                     .unwrap_or_else(|e| e.into_inner())
                     .push(lt);
             }
-            self.insert_entry(b.dest_va, AsKind::Tlas, owned);
+            self.insert_entry(b.dest_va, Entry::new(AsKind::Tlas, owned, 0, false, 0));
             self.refresh_slots(cb, b.dest_va, address);
             done.named.push(Range::new(b.instance_descs_va, bytes));
             postbuild(b, size, done);
             count(S_TLAS, "TLAS builds");
+            rt10(R_TLAS, 1);
             self.maybe_evict_idle();
             self.maybe_log_memory();
             true
@@ -1722,6 +2196,16 @@ mod host {
         }
     }
 
+    /// Counts one CPU decode of title geometry and its time (on drop).
+    struct DecodeTimer(std::time::Instant);
+
+    impl Drop for DecodeTimer {
+        fn drop(&mut self) {
+            rt10(R_DECODE, 1);
+            rt10(R_DECODE_NS, self.0.elapsed().as_nanos() as u64);
+        }
+    }
+
     struct MeshletLayout {
         ib: u64,
         num_meshlets: u32,
@@ -1807,6 +2291,7 @@ mod host {
         if vertex_count == 0 {
             return None;
         }
+        let _t = DecodeTimer(std::time::Instant::now());
         let l = meshlet_layout(ib_va, icount)?;
         let bytes = u64::from(l.tris) * 6;
         let (dst_va, dst_ptr) = scratch.stage(dev, bytes, 16).ok()?;
@@ -1860,6 +2345,7 @@ mod host {
         stride: u64,
     ) -> Option<vk::DeviceAddress> {
         let actual_stride = (stride & 0x7FFF).max(8);
+        let _t = DecodeTimer(std::time::Instant::now());
         if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
             return None;
         }
@@ -2121,8 +2607,12 @@ mod host {
         op: VkRtOp,
     ) {
         let Some(m) = manager() else { return };
+        let t0 = std::time::Instant::now();
         let keep = keep.get_or_insert_with(|| Arc::new(RtKeep::new(b)));
-        let Some(done) = rec.external(|cb| m.execute_op(snap, cb, keep, op)) else {
+        let done = rec.external(|cb| m.execute_op(snap, cb, keep, op));
+        rt10(R_OPS, 1);
+        rt10(R_OPS_NS, t0.elapsed().as_nanos() as u64);
+        let Some(done) = done else {
             return;
         };
         for r in done.named {
@@ -2291,5 +2781,102 @@ mod tests {
             stride: 24,
         };
         assert!(host::resolve_geometry(&aabb, |a, _| Some(a)).is_none());
+    }
+
+    /// A6: the shape a BLAS is written in place or refit by ignores the
+    /// addresses (they move every build) but not the counts, formats, index
+    /// use, opacity or whether it is updatable; the census's descriptor key
+    /// ignores `PERFORM_UPDATE` but not the geometry or the other flags.
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn a_blas_shape_ignores_addresses_and_the_descriptor_key_ignores_perform_update() {
+        use ash::vk::{Format, IndexType};
+        use victory_vk::rt::Geometry;
+        let g = Geometry {
+            vertices: 0x1000,
+            vertex_stride: 12,
+            vertex_format: Format::R32G32B32_SFLOAT,
+            max_vertex: 99,
+            indices: Some((0x2000, IndexType::UINT16)),
+            triangles: 40,
+            opaque: true,
+        };
+        let key = |g: Geometry, up| host::shape_key(&[g, g], up);
+        let base = key(g, false);
+        let moved = Geometry {
+            vertices: 0x9000,
+            indices: Some((0x7000, IndexType::UINT16)),
+            ..g
+        };
+        assert_eq!(key(moved, false), base, "addresses are not the shape");
+        assert_ne!(key(g, true), base, "updatable is");
+        assert_ne!(key(Geometry { triangles: 41, ..g }, false), base);
+        assert_ne!(
+            key(
+                Geometry {
+                    max_vertex: 98,
+                    ..g
+                },
+                false
+            ),
+            base
+        );
+        assert_ne!(key(Geometry { opaque: false, ..g }, false), base);
+        assert_ne!(
+            key(
+                Geometry {
+                    indices: Some((0x2000, IndexType::UINT32)),
+                    ..g
+                },
+                false
+            ),
+            base
+        );
+        assert_ne!(key(Geometry { indices: None, ..g }, false), base);
+        assert_ne!(host::shape_key(&[g], false), base, "the geometry count is");
+
+        let tri = OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: 0,
+            index_format: 57,
+            vertex_format: 6,
+            index_count: 9,
+            vertex_count: 4,
+            index_buffer: 0x2000,
+            vertex_buffer: 0x3000,
+            vertex_stride: 12,
+        };
+        let build = |flags, geometries: Vec<OwnedGeometry>| OwnedBuild {
+            dest_va: 0x10_0000,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags,
+            num_descs: geometries.len() as u32,
+            instance_descs_va: 0,
+            geometries,
+            postbuild: Vec::new(),
+        };
+        let d = host::desc_key(&build(TITLE_ALLOW_UPDATE, vec![tri.clone()]));
+        assert_eq!(
+            host::desc_key(&build(
+                TITLE_ALLOW_UPDATE | TITLE_PERFORM_UPDATE,
+                vec![tri.clone()]
+            )),
+            d
+        );
+        assert_ne!(host::desc_key(&build(0, vec![tri])), d);
+        let other = OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: 0,
+            index_format: 57,
+            vertex_format: 6,
+            index_count: 9,
+            vertex_count: 4,
+            index_buffer: 0x2000,
+            vertex_buffer: 0x3100,
+            vertex_stride: 12,
+        };
+        assert_ne!(host::desc_key(&build(TITLE_ALLOW_UPDATE, vec![other])), d);
     }
 }
