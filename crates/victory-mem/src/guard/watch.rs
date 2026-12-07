@@ -1244,7 +1244,10 @@ impl GuardTable {
     pub(crate) fn kernel_open(&self, runs: &[PhysRange]) -> (Vec<GuardOp>, Vec<(PhysPage, u16)>) {
         let mut inner = self.lock();
         let Inner {
-            pages, watch: ws, ..
+            pages,
+            watch: ws,
+            c,
+            ..
         } = &mut *inner;
         let (mut ops, mut pins) = (Vec::new(), Vec::new());
         for r in runs {
@@ -1255,6 +1258,9 @@ impl GuardTable {
             if mask == 0 || g.protect != Protect::WriteGuard {
                 continue;
             }
+            // A new upload into a final unit: its generation ends (it
+            // becomes final again when this write ends and is pushed).
+            super::end_final(c, g, mask);
             for u in 0..super::UNITS as u8 {
                 if mask & (1 << u) != 0 {
                     *ws.pins.entry((r.page, u)).or_insert(0) += 1;
@@ -1467,6 +1473,7 @@ impl GuardTable {
                 match table.get_mut(&page) {
                     Some(g) if g.watched != 0 => {
                         clear_hot(c, g);
+                        super::end_final(c, g, ALL);
                         hot_pages.remove(&page);
                         g.hashed = 0;
                         g.card = false;

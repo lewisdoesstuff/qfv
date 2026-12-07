@@ -1,0 +1,897 @@
+//! The graphics-heap feed: dirty ranges announced by hooks in the title's
+//! code (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`; both off by
+//! default), as a source of "written" next to the OS's write watch.
+//!
+//! **Why.** Under Vulkan the title's 0x8404 graphics heap (~174 MB, the
+//! ring) is plain write-watched memory. Every submission asks the kernel
+//! which 4 KiB pages were written (`GetWriteWatch` over the whole ring,
+//! ~3.3 ms a frame in runs 1589/1597, linear in the length asked) and DMAs
+//! them to the card's copy. A large share of the title's stores into that
+//! heap goes through one per-context bump allocator (write-sites/REPORT.md:
+//! descriptor tables, constant-buffer uploads, list nodes). A hook on the
+//! allocator sees each allocation `[start, end)` before the title writes
+//! it, so for the part of the heap the allocator owns the kernel need not
+//! be asked at all.
+//!
+//! **Pieces (all pure, no OS calls; the backend glues them):**
+//! - [`FeedRing`]: a fixed-size multi-producer ring of `(start, end)`
+//!   slots. Producers are the title's threads, through a machine-code stub
+//!   (victory-loader's `heap_feed_hook`) or [`FeedRing::push`]. One
+//!   `lock xadd` per announcement; never blocks, never allocates. The
+//!   consumer ([`FeedRing::drain`]) says when it could not see every
+//!   announcement (the ring lapped, or a slot was still being written):
+//!   then the caller must fall back to the write watch for everything.
+//! - [`coalesce`], [`subtract`], [`uncovered`], [`mark_pages`]: range
+//!   arithmetic for turning announcements into dirty pages and the parts of
+//!   the heap still to ask the kernel about.
+//! - [`Hold`]: announcements are kept for a few drains. An allocation is
+//!   announced before it is filled, and a context may fill it after the
+//!   drain that saw the announcement; holding the range re-reports it.
+//! - [`HeapCheck`]: the verifier. It keeps a shadow of the checked part of
+//!   the heap, compares it with the title's bytes at every drain on the
+//!   pages the kernel or the feed says were written, and reports every byte
+//!   run that changed outside the fed (held) ranges: a write the feed
+//!   missed, `(va, len)`. With it on, the kernel is still asked about the
+//!   whole heap, so a miss costs nothing but the report.
+//!
+//! The ring uses `std` atomics, not the crate's loom shim (`crate::sync`):
+//! its layout is shared with machine code (`#[repr(C)]`), which loom's
+//! types cannot have.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::Range;
+
+/// Whether the feed is on (`VICTORY_VK_HEAP_FEED=1`): announced ranges are
+/// marked written, and the covered regions are not asked of the kernel.
+pub fn feed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag("VICTORY_VK_HEAP_FEED"))
+}
+
+/// Whether the verifier is on (`VICTORY_VK_HEAP_CHECK=1`).
+pub fn check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag("VICTORY_VK_HEAP_CHECK"))
+}
+
+/// Whether the hooks are wanted at all (either switch).
+pub fn hooks_wanted() -> bool {
+    feed_on() || check_on()
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && v != "0"
+    })
+}
+
+/// Drains an announcement is kept for (`VICTORY_VK_HEAP_FEED_HOLD`, default
+/// 4, 1..=64): it is reported at the drain that takes it and the next
+/// `hold - 1`.
+pub fn hold_drains() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_HEAP_FEED_HOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or(4)
+    })
+}
+
+/// `VICTORY_VK_HEAP_FEED_COVER`: the regions of the heap the feed is
+/// trusted for, as `start-end` pairs of hex addresses separated by commas
+/// (`0x3c290000-0x3e290000,...`). Unset or unparsable: none (the feed only
+/// adds to the write watch, and the check learns a region from the fed
+/// ranges).
+pub fn cover_from_env() -> Vec<Range> {
+    std::env::var("VICTORY_VK_HEAP_FEED_COVER")
+        .ok()
+        .map(|s| parse_cover(&s))
+        .unwrap_or_default()
+}
+
+/// Parses `start-end[,start-end...]` (hex, `0x` optional). A part that does
+/// not parse is left out.
+pub fn parse_cover(spec: &str) -> Vec<Range> {
+    let hex = |s: &str| {
+        let s = s.trim();
+        let s = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        u64::from_str_radix(s, 16).ok()
+    };
+    let mut out: Vec<Range> = spec
+        .split(',')
+        .filter_map(|part| {
+            let (a, b) = part.split_once('-')?;
+            let (a, b) = (hex(a)?, hex(b)?);
+            (a < b).then_some(Range { start: a, end: b })
+        })
+        .collect();
+    coalesce(&mut out, 0);
+    out
+}
+
+// ---- the ring ------------------------------------------------------------
+
+/// One announcement. `seq` is the producer's ticket plus one, stored last:
+/// the consumer trusts `start`/`end` only while `seq` is the ticket it
+/// expects (x86 keeps stores in order, so a producer's `seq` is seen after
+/// its `start` and `end`).
+#[repr(C)]
+pub struct FeedSlot {
+    pub start: AtomicU64,
+    pub end: AtomicU64,
+    pub seq: AtomicU64,
+    _pad: u64,
+}
+
+/// Bytes per slot (the stub's `shl 5`).
+pub const SLOT_BYTES: usize = 32;
+const _: () = assert!(std::mem::size_of::<FeedSlot>() == SLOT_BYTES);
+
+/// What one drain saw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Announcements read.
+    pub taken: u64,
+    /// Some announcements were not seen (the ring lapped, or a slot was
+    /// still being written when the drain gave up waiting): the caller must
+    /// not trust the feed for this drain.
+    pub lost: bool,
+}
+
+/// A multi-producer, single-consumer ring of announced ranges.
+///
+/// Producers: `i = head.fetch_add(1)`; slot `i & mask`: `start`, `end`,
+/// then `seq = i + 1`. The consumer reads tickets `tail..head`.
+#[repr(C, align(64))]
+pub struct FeedRing {
+    /// The next ticket (producers' `lock xadd`).
+    head: AtomicU64,
+    _pad0: [u64; 7],
+    /// The next ticket the consumer reads (one consumer at a time: the
+    /// caller's lock).
+    tail: AtomicU64,
+    _pad1: [u64; 7],
+    slots: Box<[FeedSlot]>,
+    mask: u64,
+}
+
+impl FeedRing {
+    /// A ring of `capacity` slots (rounded up to a power of two, at least 2).
+    pub fn new(capacity: usize) -> FeedRing {
+        let cap = capacity.max(2).next_power_of_two();
+        let slots = (0..cap)
+            .map(|_| FeedSlot {
+                start: AtomicU64::new(0),
+                end: AtomicU64::new(0),
+                seq: AtomicU64::new(0),
+                _pad: 0,
+            })
+            .collect();
+        FeedRing {
+            head: AtomicU64::new(0),
+            _pad0: [0; 7],
+            tail: AtomicU64::new(0),
+            _pad1: [0; 7],
+            slots,
+            mask: cap as u64 - 1,
+        }
+    }
+
+    /// Slots in the ring.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The addresses a machine-code producer needs: the head counter, the
+    /// first slot, and the index mask. Stable for the ring's life.
+    pub fn producer_addrs(&self) -> (usize, usize, u32) {
+        (
+            &self.head as *const AtomicU64 as usize,
+            self.slots.as_ptr() as usize,
+            self.mask as u32,
+        )
+    }
+
+    /// Announces `[start, end)` (an empty range is not announced).
+    pub fn push(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let i = self.head.fetch_add(1, Ordering::AcqRel);
+        let s = &self.slots[(i & self.mask) as usize];
+        s.start.store(start, Ordering::Relaxed);
+        s.end.store(end, Ordering::Relaxed);
+        s.seq.store(i + 1, Ordering::Release);
+    }
+
+    /// Announcements made so far (diagnostics).
+    pub fn announced(&self) -> u64 {
+        self.head.load(Ordering::Relaxed)
+    }
+
+    /// Moves every announcement made so far into `out` (one consumer at a
+    /// time). A slot still being written is waited for up to `spins`
+    /// rounds; after that, or if the ring lapped, the report says `lost`
+    /// and the ring is skipped to its head (what was read is still
+    /// returned: it is true, only not complete).
+    pub fn drain(&self, out: &mut Vec<Range>, spins: u32) -> DrainReport {
+        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        let mut rep = DrainReport::default();
+        let cap = self.slots.len() as u64;
+        if head.wrapping_sub(tail) > cap {
+            rep.lost = true;
+            tail = head - cap;
+        }
+        while tail < head {
+            let s = &self.slots[(tail & self.mask) as usize];
+            let want = tail + 1;
+            let mut tries = 0u32;
+            loop {
+                let seq = s.seq.load(Ordering::Acquire);
+                if seq == want {
+                    let start = s.start.load(Ordering::Relaxed);
+                    let end = s.end.load(Ordering::Relaxed);
+                    // A producer of a later lap may have started over it.
+                    if s.seq.load(Ordering::Acquire) == want {
+                        if end > start {
+                            out.push(Range { start, end });
+                        }
+                        rep.taken += 1;
+                    } else {
+                        rep.lost = true;
+                    }
+                    break;
+                }
+                if seq > want {
+                    // Overwritten by a later lap.
+                    rep.lost = true;
+                    break;
+                }
+                tries += 1;
+                if tries > spins {
+                    rep.lost = true;
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            tail += 1;
+        }
+        self.tail.store(tail, Ordering::Relaxed);
+        rep
+    }
+}
+
+/// The process's ring (2^16 slots, 2 MiB), made on first use. Hooks and
+/// the backend meet here.
+pub fn global() -> &'static FeedRing {
+    static RING: std::sync::OnceLock<FeedRing> = std::sync::OnceLock::new();
+    RING.get_or_init(|| FeedRing::new(1 << 16))
+}
+
+// ---- range arithmetic ----------------------------------------------------
+
+/// Sorts `ranges` and merges the ones that overlap or lie within `gap`
+/// bytes of each other. Empty ranges are dropped.
+pub fn coalesce(ranges: &mut Vec<Range>, gap: u64) {
+    ranges.retain(|r| !r.is_empty());
+    if ranges.len() < 2 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut w = 0;
+    for i in 1..ranges.len() {
+        let r = ranges[i];
+        if r.start <= ranges[w].end.saturating_add(gap) {
+            ranges[w].end = ranges[w].end.max(r.end);
+        } else {
+            w += 1;
+            ranges[w] = r;
+        }
+    }
+    ranges.truncate(w + 1);
+}
+
+/// `ranges` (coalesced) minus `minus` (coalesced): the parts of `ranges`
+/// no range of `minus` covers.
+pub fn subtract(ranges: &[Range], minus: &[Range]) -> Vec<Range> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    for r in ranges {
+        let mut cur = r.start;
+        while j < minus.len() && minus[j].end <= cur {
+            j += 1;
+        }
+        let mut k = j;
+        while cur < r.end {
+            match minus.get(k) {
+                Some(m) if m.start < r.end => {
+                    if m.start > cur {
+                        out.push(Range {
+                            start: cur,
+                            end: m.start,
+                        });
+                    }
+                    cur = cur.max(m.end);
+                    k += 1;
+                }
+                _ => {
+                    out.push(Range {
+                        start: cur,
+                        end: r.end,
+                    });
+                    cur = r.end;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `r` lies wholly inside the coalesced `set`.
+pub fn covered(set: &[Range], r: Range) -> bool {
+    let i = set.partition_point(|s| s.end <= r.start);
+    set.get(i)
+        .is_some_and(|s| s.start <= r.start && r.end <= s.end)
+}
+
+/// The parts of `within` still to ask the kernel about: `within` minus the
+/// covered regions, where only covered stretches of at least `min_skip`
+/// bytes are left out (asking about a short stretch costs less than
+/// splitting the call). The edges of each skipped stretch are rounded
+/// inward to `page`, so a page only partly covered is still asked about.
+pub fn uncovered(within: Range, cover: &[Range], min_skip: u64, page: u64) -> Vec<Range> {
+    let page = page.max(1);
+    let skips: Vec<Range> = cover
+        .iter()
+        .filter_map(|c| within.intersect(c))
+        .map(|c| Range {
+            start: c.start.next_multiple_of(page),
+            end: c.end / page * page,
+        })
+        .filter(|c| !c.is_empty() && c.len() >= min_skip)
+        .collect();
+    subtract(&[within], &skips)
+}
+
+/// Sets the bit of every `page`-sized page of `[base, base + bits.len() *
+/// 64 * page)` that any of `ranges` touches. Returns the pages set (with
+/// repeats). Parts outside are ignored.
+pub fn mark_pages(ranges: &[Range], base: u64, page: u64, pages: usize, bits: &mut [u64]) -> u64 {
+    let end = base + pages as u64 * page;
+    let mut n = 0;
+    for r in ranges {
+        let s = r.start.max(base);
+        let e = r.end.min(end);
+        if s >= e {
+            continue;
+        }
+        let p0 = ((s - base) / page) as usize;
+        let p1 = ((e - base).div_ceil(page) as usize).min(pages);
+        for p in p0..p1 {
+            bits[p >> 6] |= 1u64 << (p & 63);
+        }
+        n += (p1 - p0) as u64;
+    }
+    n
+}
+
+// ---- holding -------------------------------------------------------------
+
+/// The fed ranges of the last few drains: what each drain reports is the
+/// union of its own and the `hold - 1` before it.
+pub struct Hold {
+    gens: VecDeque<Vec<Range>>,
+    hold: usize,
+}
+
+impl Hold {
+    pub fn new(hold: usize) -> Hold {
+        Hold {
+            gens: VecDeque::new(),
+            hold: hold.max(1),
+        }
+    }
+
+    /// Adds one drain's ranges and returns the held union (coalesced).
+    pub fn step(&mut self, mut fresh: Vec<Range>) -> Vec<Range> {
+        coalesce(&mut fresh, 0);
+        self.gens.push_front(fresh);
+        self.gens.truncate(self.hold);
+        let mut all: Vec<Range> = self.gens.iter().flatten().copied().collect();
+        coalesce(&mut all, 0);
+        all
+    }
+
+    /// Forgets everything (after a lost drain the caller asks the kernel
+    /// anyway; held ranges stay true, so this is only for tests and resets).
+    pub fn clear(&mut self) {
+        self.gens.clear();
+    }
+}
+
+// ---- the verifier --------------------------------------------------------
+
+/// What one check found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    /// Bytes compared (candidate pages already in the shadow).
+    pub compared: u64,
+    /// Bytes that differed from the shadow.
+    pub changed: u64,
+    /// Bytes taken into the shadow for the first time (no comparison).
+    pub seeded: u64,
+    /// Changed byte runs no fed range covers, coalesced (absolute
+    /// addresses): the feed's misses.
+    pub missed: Vec<Range>,
+}
+
+impl CheckReport {
+    pub fn missed_bytes(&self) -> u64 {
+        self.missed.iter().map(Range::len).sum()
+    }
+}
+
+/// The verifier's shadow of `[base, base + len)`, kept per `page`: a page is
+/// compared once it has been seeded.
+pub struct HeapCheck {
+    base: u64,
+    page: u64,
+    shadow: Vec<u8>,
+    seeded: Vec<u64>,
+}
+
+impl HeapCheck {
+    /// A shadow of `len` bytes at `base` (allocated now: the caller makes it
+    /// only when the check is on).
+    pub fn new(base: u64, len: u64, page: u64) -> HeapCheck {
+        let pages = len.div_ceil(page) as usize;
+        HeapCheck {
+            base,
+            page,
+            shadow: vec![0u8; len as usize],
+            seeded: vec![0u64; pages.div_ceil(64)],
+        }
+    }
+
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub fn len(&self) -> u64 {
+        self.shadow.len() as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shadow.is_empty()
+    }
+
+    fn is_seeded(&self, p: usize) -> bool {
+        self.seeded[p >> 6] & (1u64 << (p & 63)) != 0
+    }
+
+    /// Compares the candidate pages (`candidates`: absolute ranges, page
+    /// granular after rounding) of `live` (the title's bytes of the whole
+    /// `[base, base + len)`) with the shadow. A page inside `region` that is
+    /// not seeded yet is seeded without comparison. Changed bytes outside
+    /// `fed` (coalesced) are misses. The shadow takes the live bytes of
+    /// every candidate page afterwards. Pages outside `region` are ignored.
+    pub fn check(
+        &mut self,
+        live: &[u8],
+        candidates: &[Range],
+        region: &[Range],
+        fed: &[Range],
+    ) -> CheckReport {
+        let mut rep = CheckReport::default();
+        let len = self.shadow.len().min(live.len()) as u64;
+        let mut pages: Vec<usize> = Vec::new();
+        for c in candidates {
+            let s = c.start.max(self.base);
+            let e = c.end.min(self.base + len);
+            if s >= e {
+                continue;
+            }
+            let p0 = ((s - self.base) / self.page) as usize;
+            let p1 = (e - self.base).div_ceil(self.page) as usize;
+            pages.extend(p0..p1);
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let mut changed_runs: Vec<Range> = Vec::new();
+        for p in pages {
+            let off = p as u64 * self.page;
+            let end = (off + self.page).min(len);
+            let page_range = Range {
+                start: self.base + off,
+                end: self.base + end,
+            };
+            if !region.iter().any(|r| r.intersect(&page_range).is_some()) {
+                continue;
+            }
+            let (o, e) = (off as usize, end as usize);
+            let seeded = self.is_seeded(p);
+            let sh = &mut self.shadow[o..e];
+            let lv = &live[o..e];
+            if !seeded {
+                sh.copy_from_slice(lv);
+                self.seeded[p >> 6] |= 1u64 << (p & 63);
+                rep.seeded += (e - o) as u64;
+                continue;
+            }
+            rep.compared += (e - o) as u64;
+            if sh == lv {
+                continue;
+            }
+            diff_runs(sh, lv, self.base + off, &mut changed_runs, &mut rep.changed);
+            sh.copy_from_slice(lv);
+        }
+        coalesce(&mut changed_runs, 0);
+        let mut missed = subtract(&changed_runs, fed);
+        // Only what lies in the checked region counts.
+        let mut region = region.to_vec();
+        coalesce(&mut region, 0);
+        missed = missed
+            .into_iter()
+            .flat_map(|m| {
+                region
+                    .iter()
+                    .filter_map(move |r| r.intersect(&m))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rep.missed = missed;
+        rep
+    }
+}
+
+/// Appends the runs of bytes where `a` and `b` differ (absolute, from `at`)
+/// and adds their length to `changed`. Compares 8 bytes at a time.
+fn diff_runs(a: &[u8], b: &[u8], at: u64, out: &mut Vec<Range>, changed: &mut u64) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let mut run: Option<usize> = None;
+    while i < n {
+        if run.is_none() && i + 8 <= n && a[i..i + 8] == b[i..i + 8] {
+            i += 8;
+            continue;
+        }
+        let same = a[i] == b[i];
+        match (same, run) {
+            (false, None) => run = Some(i),
+            (true, Some(s)) => {
+                out.push(Range {
+                    start: at + s as u64,
+                    end: at + i as u64,
+                });
+                *changed += (i - s) as u64;
+                run = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(s) = run {
+        out.push(Range {
+            start: at + s as u64,
+            end: at + n as u64,
+        });
+        *changed += (n - s) as u64;
+    }
+}
+
+/// The verifier's sorting of misses across drains: a miss seen at one
+/// drain may be an allocation announced just after the drain read the ring
+/// (the race between the drain and a title thread). It is held as
+/// *provisional* for one drain; if the next drain's fed ranges cover it,
+/// it was such a race (`raced`), otherwise it is confirmed. A confirmed
+/// miss inside a range fed in the last [`Recent`] drains is `late` (the
+/// title wrote into an allocation after its hold ran out) rather than
+/// `unfed` (a store the hooks never see).
+#[derive(Default)]
+pub struct MissSorter {
+    provisional: Vec<Range>,
+    recent: VecDeque<Vec<Range>>,
+    recent_drains: usize,
+}
+
+/// One drain's sorted misses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sorted {
+    pub raced: Vec<Range>,
+    pub late: Vec<Range>,
+    pub unfed: Vec<Range>,
+}
+
+impl MissSorter {
+    /// `recent_drains`: how far back a range counts as recently fed.
+    pub fn new(recent_drains: usize) -> MissSorter {
+        MissSorter {
+            provisional: Vec::new(),
+            recent: VecDeque::new(),
+            recent_drains: recent_drains.max(1),
+        }
+    }
+
+    /// One drain: `fed` its fed ranges (held union, coalesced), `missed`
+    /// this drain's check misses. Returns the misses of the *previous*
+    /// drain, sorted; this drain's become provisional.
+    pub fn step(&mut self, fed: &[Range], missed: Vec<Range>) -> Sorted {
+        let mut out = Sorted::default();
+        let prev = std::mem::replace(&mut self.provisional, missed);
+        let mut recent: Vec<Range> = self.recent.iter().flatten().copied().collect();
+        coalesce(&mut recent, 0);
+        for m in prev {
+            let still = subtract(&[m], fed);
+            let raced_len: u64 = m.len() - still.iter().map(Range::len).sum::<u64>();
+            if raced_len > 0 {
+                let mut r = vec![m];
+                r = subtract(&r, &still);
+                out.raced.extend(r);
+            }
+            for s in still {
+                let never = subtract(&[s], &recent);
+                let in_recent = subtract(&[s], &never);
+                out.late.extend(in_recent);
+                out.unfed.extend(never);
+            }
+        }
+        self.recent.push_front(fed.to_vec());
+        self.recent.truncate(self.recent_drains);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(start: u64, end: u64) -> Range {
+        Range { start, end }
+    }
+
+    #[test]
+    fn coalesce_merges_overlaps_and_gaps() {
+        let mut v = vec![r(10, 20), r(0, 5), r(18, 30), r(40, 50), r(5, 5), r(31, 35)];
+        coalesce(&mut v, 0);
+        assert_eq!(v, vec![r(0, 5), r(10, 30), r(31, 35), r(40, 50)]);
+        let mut w = v.clone();
+        coalesce(&mut w, 1);
+        assert_eq!(w, vec![r(0, 5), r(10, 35), r(40, 50)]);
+        let mut a = vec![r(0, 5), r(5, 9)];
+        coalesce(&mut a, 0);
+        assert_eq!(a, vec![r(0, 9)], "adjacent ranges join");
+    }
+
+    #[test]
+    fn subtract_and_covered() {
+        let a = vec![r(0, 100), r(200, 300)];
+        let m = vec![r(10, 20), r(90, 210), r(250, 260)];
+        assert_eq!(
+            subtract(&a, &m),
+            vec![r(0, 10), r(20, 90), r(210, 250), r(260, 300)]
+        );
+        assert_eq!(subtract(&a, &[]), a);
+        assert!(subtract(&a, &[r(0, 1000)]).is_empty());
+        assert!(covered(&m, r(95, 205)));
+        assert!(!covered(&m, r(85, 95)));
+        assert!(!covered(&m, r(300, 301)));
+    }
+
+    #[test]
+    fn uncovered_skips_long_whole_page_stretches_only() {
+        let within = r(0, 0x10_0000);
+        // A covered stretch with ragged edges: rounded inward to 4 KiB.
+        let cover = vec![r(0x1800, 0x8_0800), r(0x9_0000, 0x9_1000)];
+        let ask = uncovered(within, &cover, 0x2000, 0x1000);
+        assert_eq!(ask, vec![r(0, 0x2000), r(0x8_0000, 0x10_0000)]);
+        // The 4 KiB stretch is skipped once it is long enough.
+        let ask = uncovered(within, &cover, 0x1000, 0x1000);
+        assert_eq!(
+            ask,
+            vec![r(0, 0x2000), r(0x8_0000, 0x9_0000), r(0x9_1000, 0x10_0000)]
+        );
+        assert_eq!(uncovered(within, &[], 0, 0x1000), vec![within]);
+    }
+
+    #[test]
+    fn mark_pages_sets_touched_pages_only() {
+        let mut bits = vec![0u64; 2];
+        let n = mark_pages(
+            &[
+                r(0x1000_0010, 0x1000_0020),
+                r(0x1000_3fff, 0x1000_5001),
+                r(0, 8),
+            ],
+            0x1000_0000,
+            0x1000,
+            100,
+            &mut bits,
+        );
+        assert_eq!(n, 1 + 3);
+        assert_eq!(bits[0], 0b11_1001);
+        // Past the end: clipped.
+        let mut bits = vec![0u64; 1];
+        mark_pages(&[r(0x3f000, 0x50000)], 0, 0x1000, 64, &mut bits);
+        assert_eq!(bits[0], 1u64 << 63);
+    }
+
+    #[test]
+    fn ring_push_and_drain_in_order() {
+        let ring = FeedRing::new(8);
+        for i in 0..5u64 {
+            ring.push(i * 100, i * 100 + 10);
+        }
+        ring.push(7, 7); // empty: not announced
+        let mut out = Vec::new();
+        let rep = ring.drain(&mut out, 0);
+        assert_eq!(
+            rep,
+            DrainReport {
+                taken: 5,
+                lost: false
+            }
+        );
+        assert_eq!(out[4], r(400, 410));
+        out.clear();
+        assert_eq!(ring.drain(&mut out, 0), DrainReport::default());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ring_lapped_is_lost() {
+        let ring = FeedRing::new(4);
+        for i in 0..10u64 {
+            ring.push(i, i + 1);
+        }
+        let mut out = Vec::new();
+        let rep = ring.drain(&mut out, 0);
+        assert!(rep.lost);
+        // The newest `capacity` are still read.
+        assert_eq!(out, vec![r(6, 7), r(7, 8), r(8, 9), r(9, 10)]);
+        // And the ring goes on cleanly.
+        ring.push(1, 2);
+        out.clear();
+        assert_eq!(
+            ring.drain(&mut out, 0),
+            DrainReport {
+                taken: 1,
+                lost: false
+            }
+        );
+    }
+
+    #[test]
+    fn ring_unfinished_slot_is_lost_not_misread() {
+        let ring = FeedRing::new(4);
+        // A producer took a ticket but has not stored `seq` yet.
+        let i = ring.head.fetch_add(1, Ordering::AcqRel);
+        ring.slots[i as usize].start.store(5, Ordering::Relaxed);
+        let mut out = Vec::new();
+        let rep = ring.drain(&mut out, 10);
+        assert!(rep.lost);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ring_many_threads_see_every_announcement() {
+        let ring = std::sync::Arc::new(FeedRing::new(1 << 14));
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let ring = ring.clone();
+                std::thread::spawn(move || {
+                    for i in 0..2000u64 {
+                        let s = (t << 32) | (i * 16);
+                        ring.push(s, s + 16);
+                    }
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut lost = false;
+        for t in threads {
+            t.join().unwrap();
+        }
+        lost |= ring.drain(&mut out, 1 << 20).lost;
+        assert!(!lost);
+        assert_eq!(out.len(), 8000);
+        coalesce(&mut out, 0);
+        assert_eq!(out.len(), 4, "each thread's ranges are contiguous");
+    }
+
+    #[test]
+    fn hold_reports_for_n_drains() {
+        let mut h = Hold::new(2);
+        assert_eq!(h.step(vec![r(0, 10)]), vec![r(0, 10)]);
+        assert_eq!(h.step(vec![r(20, 30)]), vec![r(0, 10), r(20, 30)]);
+        assert_eq!(h.step(vec![]), vec![r(20, 30)]);
+        assert_eq!(h.step(vec![]), vec![]);
+    }
+
+    #[test]
+    fn parse_cover_spec() {
+        assert_eq!(
+            parse_cover("0x2000-0x3000, 1000-1800,bad,0x5-0x4"),
+            vec![r(0x1000, 0x1800), r(0x2000, 0x3000)]
+        );
+        assert!(parse_cover("").is_empty());
+    }
+
+    /// The verifier: fed writes pass, an unfed write is reported exactly.
+    #[test]
+    fn check_finds_the_missed_write_only() {
+        const BASE: u64 = 0x4000_0000;
+        let mut live = vec![0u8; 0x4000];
+        let mut chk = HeapCheck::new(BASE, 0x4000, 0x1000);
+        let region = vec![r(BASE, BASE + 0x4000)];
+        // First sight seeds, compares nothing.
+        let rep = chk.check(&live, &region, &region, &[]);
+        assert_eq!((rep.seeded, rep.compared), (0x4000, 0));
+        // A fed allocation, written.
+        live[0x100..0x140].fill(0xaa);
+        // A write nobody announced, on another page.
+        live[0x2010..0x2013].fill(0x55);
+        let fed = vec![r(BASE + 0x100, BASE + 0x140)];
+        let cands = vec![r(BASE, BASE + 0x1000), r(BASE + 0x2000, BASE + 0x3000)];
+        let rep = chk.check(&live, &cands, &region, &fed);
+        assert_eq!(rep.compared, 0x2000);
+        assert_eq!(rep.changed, 0x40 + 3);
+        assert_eq!(rep.missed, vec![r(BASE + 0x2010, BASE + 0x2013)]);
+        assert_eq!(rep.missed_bytes(), 3);
+        // The shadow took the bytes: the same pages again find nothing.
+        let rep = chk.check(&live, &cands, &region, &[]);
+        assert_eq!(rep.changed, 0);
+        assert!(rep.missed.is_empty());
+        // A write partly over a fed range: only the part outside is missed.
+        live[0x130..0x150].fill(0x77);
+        let rep = chk.check(&live, &cands, &region, &fed);
+        assert_eq!(rep.missed, vec![r(BASE + 0x140, BASE + 0x150)]);
+        // Outside the region: not reported.
+        live[0x3000] = 1;
+        let rep = chk.check(
+            &live,
+            &[r(BASE + 0x3000, BASE + 0x3001)],
+            &[r(BASE, BASE + 0x3000)],
+            &[],
+        );
+        assert!(rep.missed.is_empty());
+    }
+
+    #[test]
+    fn diff_runs_finds_runs_across_words() {
+        let a = vec![0u8; 40];
+        let mut b = a.clone();
+        b[3] = 1;
+        b[7..18].fill(2);
+        b[39] = 3;
+        let mut out = Vec::new();
+        let mut n = 0;
+        diff_runs(&a, &b, 1000, &mut out, &mut n);
+        assert_eq!(out, vec![r(1003, 1004), r(1007, 1018), r(1039, 1040)]);
+        assert_eq!(n, 1 + 11 + 1);
+    }
+
+    #[test]
+    fn sorter_tells_races_late_and_unfed() {
+        let mut s = MissSorter::new(8);
+        // Drain 1: range A fed.
+        assert_eq!(s.step(&[r(0, 100)], vec![]), Sorted::default());
+        // Drain 2: three misses: one inside A (late), one that drain 3 will
+        // feed (race), one never fed.
+        let got = s.step(&[], vec![r(10, 20), r(500, 510), r(900, 901)]);
+        assert_eq!(got, Sorted::default(), "provisional for a drain");
+        // Drain 3: feeds [500, 600).
+        let got = s.step(&[r(500, 600)], vec![]);
+        assert_eq!(got.raced, vec![r(500, 510)]);
+        assert_eq!(got.late, vec![r(10, 20)]);
+        assert_eq!(got.unfed, vec![r(900, 901)]);
+    }
+}

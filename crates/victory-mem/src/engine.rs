@@ -413,6 +413,12 @@ pub struct Engine {
     /// hit counts. Pages hit >= 2 times are proactively streamed back by the
     /// watcher thread as soon as their GPU epoch completes.
     hot_fetch: Mutex<crate::fxhash::FxHashMap<PhysPage, u32>>,
+    /// The final class's verifier (`VICTORY_VK_FINAL_CHECK`;
+    /// `final_class.rs`): each final unit's hash when it became final.
+    final_check: Mutex<crate::final_class::FinalCheck>,
+    /// Violations the verifier found, for the backend to report
+    /// ([`Engine::take_final_violations`]).
+    final_violations: Mutex<Vec<crate::final_class::Violation>>,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -495,6 +501,8 @@ impl Engine {
             claim_remapped: AtomicU64::new(0),
             claim_unbacked: AtomicU64::new(0),
             hot_fetch: Mutex::new(Default::default()),
+            final_check: Mutex::new(Default::default()),
+            final_violations: Mutex::new(Vec::new()),
         }
     }
 
@@ -986,6 +994,107 @@ impl Engine {
         protector.protect(&ops);
         drop(_p);
         locked(&self.carry).hot = hot;
+    }
+
+    /// The final class's verifier (`VICTORY_VK_FINAL_CHECK=1`; the backend
+    /// calls it after [`arm`](Engine::arm)): records the
+    /// hash of every unit made final since the last call, and (one
+    /// submission in `VICTORY_VK_FINAL_CHECK_EVERY`) compares every final
+    /// unit with its recorded hash. A changed unit is a violation: logged
+    /// with its page and first address, put back on the guarded path
+    /// (armed) and its bytes pushed. No engine lock may be held.
+    pub fn check_final(&self) {
+        use crate::final_class::final_check_every;
+        let made = self.guards.take_finalized();
+        if !made.is_empty() {
+            let mut units: Vec<(u32, PhysPage, u32)> = Vec::new();
+            for &(page, mask) in &made {
+                for u in 0..crate::guard::UNITS {
+                    if mask & (1 << u) != 0 {
+                        units.push((u, page, u * UNIT));
+                    }
+                }
+            }
+            let hashes = self.hash_units(&units);
+            let mut fc = locked(&self.final_check);
+            for ((u, page, _), (_, h)) in units.iter().zip(hashes) {
+                if let Some(h) = h {
+                    fc.record(*page, *u as u8, h);
+                }
+            }
+        }
+        let keys = {
+            let mut fc = locked(&self.final_check);
+            if fc.is_empty() || !fc.due(final_check_every()) {
+                return;
+            }
+            fc.units()
+        };
+        // Units no longer final (their generation ended) are forgotten.
+        let mut pages: Vec<PhysPage> = keys.iter().map(|k| k.0).collect();
+        pages.dedup();
+        let masks = self.guards.final_masks(&pages);
+        let still: Vec<(PhysPage, u8)> = keys
+            .into_iter()
+            .filter(|(p, u)| {
+                pages
+                    .binary_search(p)
+                    .is_ok_and(|i| masks[i] & (1 << u) != 0)
+            })
+            .collect();
+        {
+            let mut fc = locked(&self.final_check);
+            for (i, &p) in pages.iter().enumerate() {
+                fc.forget(p, !masks[i]);
+            }
+        }
+        let units: Vec<(u32, PhysPage, u32)> = still
+            .iter()
+            .enumerate()
+            .map(|(i, &(p, u))| (i as u32, p, u32::from(u) * UNIT))
+            .collect();
+        let hashes = self.hash_units(&units);
+        let now: Vec<((PhysPage, u8), Option<u64>)> = still
+            .iter()
+            .zip(hashes)
+            .map(|(&k, (_, h))| (k, h))
+            .collect();
+        let verdict = locked(&self.final_check).compare(&now);
+        if verdict.violations.is_empty() {
+            return;
+        }
+        let mut runs = Vec::with_capacity(verdict.violations.len());
+        let mut found = Vec::with_capacity(verdict.violations.len());
+        for &(page, u) in &verdict.violations {
+            let va = self.pages.aliases(page).first().copied();
+            found.push(crate::final_class::Violation {
+                page,
+                unit: u,
+                va: va.map(|v| v + u64::from(u) * u64::from(UNIT)),
+                len: UNIT,
+            });
+            let ops = self.guards.unfinal(page, 1 << u);
+            if let Some(protector) = self.protector.get() {
+                let _p = self.lock_protect_pages(&[page]);
+                protector.protect(&ops);
+            }
+            runs.push(PhysRange {
+                page,
+                offset: u32::from(u) * UNIT,
+                len: UNIT,
+            });
+        }
+        self.log.record_phys(&runs, Producer::Guard);
+        locked(&self.final_violations).extend(found);
+    }
+
+    /// The final-class violations found since the last call, and the
+    /// verifier's totals `(units compared, violations)` (the backend logs
+    /// them; victory-mem has no logger).
+    pub fn take_final_violations(&self) -> (Vec<crate::final_class::Violation>, u64, u64) {
+        let v = std::mem::take(&mut *locked(&self.final_violations));
+        let fc = locked(&self.final_check);
+        (v, fc.total_compared, fc.total_violations)
     }
 
     /// Step 5.
@@ -1811,7 +1920,21 @@ impl Engine {
         }
         if !w.range.is_empty() && self.with_ranges(|t| t.lookup(w.range.start).is_some()) {
             self.record(w.range, Producer::Hle);
+            // VICTORY_VK_FINAL_CHUNKS: the whole units this write filled
+            // are final once the push just recorded has run.
+            if crate::final_class::final_chunks_on() {
+                self.mark_final(w.range);
+            }
         }
+    }
+
+    /// The whole class B units of `range` become final at their next push
+    /// (`final_class.rs`). For a streamed chunk or an upload the caller
+    /// knows is complete; `kernel_wrote` calls it with
+    /// `VICTORY_VK_FINAL_CHUNKS` on. Returns the units marked.
+    pub fn mark_final(&self, range: Range) -> u64 {
+        let runs = self.class_b_runs(&[range]);
+        self.guards.mark_final_pending(&runs)
     }
 
     /// The exact counters of the texture-source guards.
@@ -2799,6 +2922,75 @@ mod tests {
                 .collect();
             f(&v)
         }
+    }
+
+    /// The final class end to end (`final_class.rs`): a kernel write over
+    /// whole units ends, its push makes them final (no re-arm), a store the
+    /// guards cannot see changes one, and the verifier reports it, re-arms
+    /// it and pushes it.
+    #[test]
+    fn final_units_skip_the_rearm_and_the_verifier_catches_a_store() {
+        let e = engine();
+        let log = Arc::new(Log::default());
+        e.set_protector(Box::new(P(log.clone())));
+        let bytes = Arc::new(Mutex::new(vec![0u8; PAGE as usize]));
+        e.set_page_bytes(Box::new(Host(bytes.clone())));
+        back_page_0(&e);
+        // The kernel streams units 0 and 1.
+        let w = e.kernel_will_write(Range::new(A, 2 * u64::from(UNIT)));
+        bytes.lock().unwrap()[..0x2000].fill(0x5a);
+        e.kernel_wrote(w);
+        assert_eq!(e.mark_final(Range::new(A, 2 * u64::from(UNIT))), 2);
+        let before = log.0.lock().unwrap().len();
+        let plan = e.begin_submission(2, &[]);
+        assert!(!plan.push.runs.is_empty(), "the streamed bytes are pushed");
+        e.arm(&plan);
+        assert_eq!(
+            log.0.lock().unwrap().len(),
+            before,
+            "final units are not re-armed"
+        );
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b11]);
+        e.check_final();
+        assert_eq!(e.take_final_violations().0, vec![]);
+        // Unchanged bytes: still fine at the next comparison.
+        e.check_final();
+        let (v, compared, n) = e.take_final_violations();
+        assert!(v.is_empty());
+        assert_eq!(
+            (compared, n),
+            (4, 0),
+            "totals: two comparisons of two units"
+        );
+        // A store into unit 1 that no guard sees.
+        bytes.lock().unwrap()[0x1010] = 1;
+        e.check_final();
+        let (v, _, n) = e.take_final_violations();
+        assert_eq!(n, 1);
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            (v[0].page, v[0].unit, v[0].va),
+            (pg(0), 1, Some(A + 0x1000))
+        );
+        // Back on the guarded path: armed, and its bytes pushed next time.
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b01]);
+        assert_eq!(
+            log.0.lock().unwrap().last(),
+            Some(&GuardOp {
+                page: pg(0),
+                units: 0b10,
+                to: Protect::WriteGuard
+            })
+        );
+        let plan = e.begin_submission(3, &[]);
+        assert!(
+            plan.push
+                .runs
+                .iter()
+                .any(|r| r.page == pg(0) && r.offset <= 0x1010 && 0x1010 < r.offset + r.len),
+            "the changed unit is pushed: {:?}",
+            plan.push.runs
+        );
     }
 
     #[test]

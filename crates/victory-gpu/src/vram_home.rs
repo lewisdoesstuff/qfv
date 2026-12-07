@@ -789,6 +789,9 @@ struct RingDirtyHub {
     /// following `take_vk_ring_vram_dirty_spans` can skip re-scanning `[0..27 MiB)`.
     desc_drained_end: usize,
     desc_drained_at: Option<std::time::Instant>,
+    /// The hooks' feed (`VICTORY_VK_HEAP_FEED` / `VICTORY_VK_HEAP_CHECK`;
+    /// `crate::heap_feed`), `None` with both off.
+    feed: Option<crate::heap_feed::FeedState>,
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -811,19 +814,66 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
         ww_buf: vec![0usize; pages.max(1)],
         desc_drained_end: 0,
         desc_drained_at: None,
+        feed: crate::heap_feed::FeedState::new(at as u64, size as u64),
     });
 }
 
 #[cfg(all(windows, feature = "vk"))]
 impl RingDirtyHub {
     fn drain_os_range(&mut self, from: usize, to: usize) {
-        use windows_sys::Win32::System::Memory::GetWriteWatch;
-        const WRITE_WATCH_FLAG_RESET: u32 = 1;
         let f = (from & !(RING_OS_PAGE - 1)).max(self.base);
         let t = to
             .saturating_add(RING_OS_PAGE - 1)
             .min(self.base.saturating_add(self.len))
             & !(RING_OS_PAGE - 1);
+        if f >= t {
+            return;
+        }
+        let Some(mut feed) = self.feed.take() else {
+            self.ww_range(f, t, None);
+            return;
+        };
+        // The heap feed (`crate::heap_feed`): the kernel is asked about the
+        // parts the plan says (all of it unless the feed covers some), the
+        // fed pages are marked, and the check compares.
+        let (f, t) = if feed.wants_full() {
+            (self.base, self.base + self.len)
+        } else {
+            (f, t)
+        };
+        let plan = feed.plan(f as u64, t as u64);
+        let mut os = Vec::new();
+        for a in &plan.ask {
+            let keep = plan.keep_os_pages.then_some(&mut os);
+            self.ww_range(a.start as usize, a.end as usize, keep);
+        }
+        let mut again = Vec::new();
+        feed.take(
+            &plan,
+            (f as u64, t as u64),
+            self.pages,
+            &mut self.desc_dirty,
+            &mut self.vram_dirty,
+            |r| again.push(r),
+        );
+        for r in again {
+            self.ww_range(r.start as usize, r.end as usize, None);
+        }
+        if plan.keep_os_pages {
+            // SAFETY: `[base, base + len)` is the ring's own committed
+            // `MEM_WRITE_WATCH` allocation, never let go.
+            unsafe { feed.check(&os) };
+        }
+        feed.report();
+        self.feed = Some(feed);
+    }
+
+    /// `GetWriteWatch` (with reset) over `[f, t)` (OS-page aligned, inside
+    /// the ring): every page written is marked in both bitmaps, and its index
+    /// pushed to `os` if given.
+    fn ww_range(&mut self, f: usize, t: usize, mut os: Option<&mut Vec<usize>>) {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
         if f >= t {
             return;
         }
@@ -857,6 +907,9 @@ impl RingDirtyHub {
                 let bit = 1u64 << (p & 63);
                 self.desc_dirty[w] |= bit;
                 self.vram_dirty[w] |= bit;
+            }
+            if let Some(os) = os.as_deref_mut() {
+                os.extend(p0..p1);
             }
         }
     }

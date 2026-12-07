@@ -110,6 +110,50 @@ pub struct MemCounters {
     pub binds: u64,
 }
 
+/// Logs the final-class violations the verifier found
+/// (`VICTORY_VK_FINAL_CHECK=1`): each one (the first 64 of the run in full,
+/// then one line per 10 s with the totals).
+fn report_final_violations(engine: &victory_mem::Engine) {
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let (found, compared, total) = engine.take_final_violations();
+    for v in &found {
+        if SHOWN.fetch_add(1, Ordering::Relaxed) < 64 {
+            tracing::warn!(
+                va = format_args!("{:#x}", v.va.unwrap_or(0)),
+                len = v.len,
+                section = v.page.section.0,
+                page = v.page.page,
+                unit = v.unit,
+                "final class VIOLATION: a final unit changed after its upload; back on the guarded path (VICTORY_VK_FINAL_CHECK)"
+            );
+        }
+    }
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 10_000
+        && LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let g = engine.guards.counters();
+        tracing::info!(
+            final_units = g.final_units,
+            final_made = g.final_made,
+            final_ended = g.final_ended,
+            final_faults = g.final_faults,
+            units_compared = compared,
+            violations = total,
+            "final class check (10 s; violations must stay 0)"
+        );
+    }
+}
+
 /// What `before` prepared for `record` and `after`.
 pub struct Prepared {
     /// The transfer timeline value the release's sparse binds signal
@@ -318,6 +362,10 @@ fn reclaim_cold(
             cbv_over64k = crate::desc::heap::CBV_ALIGN_STATS[2].load(Ordering::Relaxed),
             same_value_drops = g.same_value_drops,
             guarded_pages = g.guarded_pages,
+            final_units = g.final_units,
+            final_made = g.final_made,
+            final_ended = g.final_ended,
+            final_faults = g.final_faults,
             usage_mb = b.device_usage >> 20,
             budget_mb = b.device_budget >> 20,
             pool_free_mb = pool_free >> 20,
@@ -847,6 +895,13 @@ impl MemRelease {
         let t_arm = std::time::Instant::now();
         engine.arm(&plan);
         REL_SUB_NS[0].fetch_add(t_arm.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // VICTORY_VK_FINAL_CHECK: the final class's verifier (victory-mem
+        // `final_class.rs`), outside the arm's time.
+        if victory_mem::final_class::final_chunks_on() && victory_mem::final_class::final_check_on()
+        {
+            engine.check_final();
+            report_final_violations(engine);
+        }
 
         // The binds, queued into the pool before any copy target is chosen: a
         // title thread's `map`/`unmap` after `take_binds` waits for the next

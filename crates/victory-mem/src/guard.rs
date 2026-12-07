@@ -68,6 +68,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::final_class::FinalUnits;
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange, Range, TextureId};
 
@@ -183,6 +184,15 @@ pub struct GuardCounters {
     /// Of `write_faults`, the ones on a unit that faulted in the history
     /// window already (written again, yet not hot).
     pub repeat_write_faults: u64,
+    /// Final units now (`VICTORY_VK_FINAL_CHUNKS`; `final_class.rs`): open,
+    /// never re-armed or hashed until their generation ends.
+    pub final_units: u64,
+    /// Units made final since start, and final units whose generation ended.
+    pub final_made: u64,
+    pub final_ended: u64,
+    /// Stores that faulted on a final unit still armed (each ends that
+    /// unit's final generation).
+    pub final_faults: u64,
 }
 
 const N: usize = UNITS as usize;
@@ -256,6 +266,9 @@ struct PageGuard {
     /// too. A page with `watched != 0` and `!card` is guarded for the watch
     /// alone (never backed, never pushed).
     card: bool,
+    /// Final (write-once) units, and units waiting for their push to
+    /// become final (`final_class.rs`).
+    fin: FinalUnits,
 }
 
 impl PageGuard {
@@ -273,6 +286,7 @@ impl PageGuard {
             hashes: [0; N],
             watched: 0,
             card: false,
+            fin: FinalUnits::default(),
         }
     }
 
@@ -320,6 +334,9 @@ struct Inner {
     c: GuardCounters,
     /// The CPU watches (WP-M19).
     watch: watch::WatchSet,
+    /// Units made final since the last [`GuardTable::take_finalized`] (for
+    /// the verifier; filled only while `VICTORY_VK_FINAL_CHECK` is on).
+    finalized: Vec<(PhysPage, u16)>,
 }
 
 /// Changes a page's protection, keeping `guarded_pages` exact.
@@ -330,6 +347,17 @@ fn set_protect(c: &mut GuardCounters, g: &mut PageGuard, to: Protect) {
         _ => {}
     }
     g.protect = to;
+}
+
+/// Ends the final generation of `units` of a page, keeping the final
+/// counters exact.
+fn end_final(c: &mut GuardCounters, g: &mut PageGuard, units: u16) {
+    let was = g.fin.reset(units);
+    if was != 0 {
+        let n = u64::from(was.count_ones());
+        c.final_units -= n;
+        c.final_ended += n;
+    }
 }
 
 /// Drops a page's hot units (and their probes), keeping `hot_units` exact.
@@ -592,6 +620,7 @@ impl GuardTable {
                 sub_frame: None,
                 c: GuardCounters::default(),
                 watch: watch::WatchSet::default(),
+                finalized: Vec::new(),
             }),
         }
     }
@@ -653,6 +682,13 @@ impl GuardTable {
                     return Hit::NotOurs;
                 }
                 let bit = 1u16 << (offset / UNIT);
+                // A store into a final unit that is still armed (streamed
+                // through another view): the write-once bet failed for it;
+                // it goes back to the ordinary path (`final_class.rs`).
+                if g.fin.fin & bit != 0 {
+                    end_final(c, g, bit);
+                    c.final_faults += 1;
+                }
                 // An already open unit (a second thread faulted on it before
                 // the first one's protection landed) opens again: harmless.
                 let was_armed = g.armed;
@@ -761,6 +797,7 @@ fn run_open_units() -> u32 {
             if g.protect != Protect::NoAccess {
                 continue;
             }
+            end_final(c, g, ALL);
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
             // The card's bytes are the page's now: a CPU watch over it hears
@@ -799,6 +836,7 @@ fn run_open_units() -> u32 {
             watch,
             frame,
             sub_frame,
+            finalized,
         } = &mut *inner;
         // Per frame: `sub` moves at the first submission of a new frame, and
         // the hot units age only then.
@@ -819,6 +857,7 @@ fn run_open_units() -> u32 {
         for &p in backed {
             let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
             clear_hot(c, g);
+            end_final(c, g, ALL);
             let (protect, watched) = (g.protect, g.watched);
             *g = PageGuard::new(now);
             g.protect = protect;
@@ -896,7 +935,28 @@ fn run_open_units() -> u32 {
             if mask == 0 || g.protect != Protect::WriteGuard {
                 continue;
             }
-            let mut open = mask & !g.armed & !g.hot;
+            // Final-pending units this push carries are final now: they
+            // stay open and are never hot (`final_class.rs`). A watched
+            // unit never is (its guard needs the re-arm).
+            if g.fin.pending != 0 {
+                g.fin.pending &= !g.watched;
+                let now_final = g.fin.on_push(mask);
+                if now_final != 0 {
+                    let was_hot = g.hot & now_final;
+                    if was_hot != 0 {
+                        g.hot &= !was_hot;
+                        g.probe &= !was_hot;
+                        c.hot_units -= u64::from(was_hot.count_ones());
+                    }
+                    let n = u64::from(now_final.count_ones());
+                    c.final_units += n;
+                    c.final_made += n;
+                    if cfg!(test) || crate::final_class::final_check_on() {
+                        finalized.push((r.page, now_final));
+                    }
+                }
+            }
+            let mut open = mask & !g.armed & !g.hot & !g.fin.fin;
             if open == 0 {
                 continue;
             }
@@ -972,6 +1032,7 @@ fn run_open_units() -> u32 {
                 watch.c.claimed += 1;
             }
             clear_hot(c, g);
+            end_final(c, g, ALL);
             g.armed = 0;
             // The card may write the page now: what was pushed is no longer
             // what the card holds.
@@ -1006,6 +1067,7 @@ fn run_open_units() -> u32 {
                 watch.unlink_page(page);
             }
             clear_hot(c, &mut g);
+            end_final(c, &mut g, ALL);
             hot_pages.remove(&page);
             if g.protect != Protect::Open {
                 c.guarded_pages -= 1;
@@ -1211,6 +1273,65 @@ fn run_open_units() -> u32 {
 
     pub fn counters(&self) -> GuardCounters {
         self.lock().c
+    }
+
+    // ---- the final class (`final_class.rs`) --------------------------------
+
+    /// A kernel write over `runs` ended: their whole units on backed,
+    /// write-guarded pages (not watched) become final at their next push.
+    /// Returns the units marked.
+    pub fn mark_final_pending(&self, runs: &[PhysRange]) -> u64 {
+        let mut inner = self.lock();
+        let mut n = 0;
+        for (page, mask) in crate::final_class::whole_units(runs) {
+            let Some(g) = inner.pages.get_mut(&page) else {
+                continue;
+            };
+            if g.protect != Protect::WriteGuard || !g.card {
+                continue;
+            }
+            let m = mask & !g.watched & !g.fin.fin;
+            g.fin.mark_pending(m);
+            n += u64::from(m.count_ones());
+        }
+        n
+    }
+
+    /// The units made final since the last call (filled only while the
+    /// verifier is on).
+    pub fn take_finalized(&self) -> Vec<(PhysPage, u16)> {
+        std::mem::take(&mut self.lock().finalized)
+    }
+
+    /// The final units of each page (0: none, or not tracked).
+    pub fn final_masks(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| inner.pages.get(p).map_or(0, |g| g.fin.fin))
+            .collect()
+    }
+
+    /// The verifier found `units` of `page` changed: they leave the final
+    /// class and are armed again (returned as ops) so the next store faults
+    /// as on any guarded unit. The caller pushes their current bytes.
+    pub fn unfinal(&self, page: PhysPage, units: u16) -> Vec<GuardOp> {
+        let mut inner = self.lock();
+        let Inner { pages, c, .. } = &mut *inner;
+        let Some(g) = pages.get_mut(&page) else {
+            return Vec::new();
+        };
+        let was = g.fin.fin & units;
+        end_final(c, g, units);
+        if was == 0 || g.protect != Protect::WriteGuard {
+            return Vec::new();
+        }
+        g.armed |= was;
+        vec![GuardOp {
+            page,
+            units: was,
+            to: Protect::WriteGuard,
+        }]
     }
 
     /// Top 6 16 MiB VA buckets of currently hot units (periodic diagnostic).

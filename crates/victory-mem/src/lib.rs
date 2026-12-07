@@ -51,8 +51,10 @@
 pub mod budget;
 pub mod copy;
 pub mod engine;
+pub mod final_class;
 pub mod fxhash;
 pub mod guard;
+pub mod heap_feed;
 pub mod log;
 pub mod own;
 pub mod page;
@@ -65,6 +67,8 @@ pub(crate) mod sync;
 mod claim_written_tests;
 #[cfg(test)]
 mod cpuwatch_tests;
+#[cfg(test)]
+mod final_class_tests;
 #[cfg(all(test, loom))]
 mod loom_log;
 #[cfg(all(test, loom))]

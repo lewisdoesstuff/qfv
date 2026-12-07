@@ -27,6 +27,7 @@ pub mod after_scripts;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod heap_feed_hook;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;

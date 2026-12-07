@@ -205,6 +205,8 @@ mod draw_quick;
 mod ei_runs;
 #[cfg(feature = "mimalloc")]
 mod heap;
+/// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
+pub mod heap_feed;
 #[cfg(windows)]
 mod home_consts;
 #[cfg(windows)]

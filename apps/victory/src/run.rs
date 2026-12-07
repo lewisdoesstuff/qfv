@@ -147,6 +147,20 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // The graphics-heap feed's hook (VICTORY_VK_HEAP_FEED=1 or
+        // VICTORY_VK_HEAP_CHECK=1): the title's GPU page-pool bump allocator
+        // announces each range it hands out.
+        if victory_gpu::heap_feed::wanted() {
+            let (head, slots, mask) = victory_gpu::heap_feed::ring_addrs();
+            // SAFETY: as above; the ring is a process-lifetime static.
+            let done = unsafe {
+                victory_loader::heap_feed_hook::install(image.base(), size, head, slots, mask)
+            };
+            victory_gpu::heap_feed::said(
+                victory_loader::heap_feed_hook::BUMP.what,
+                &format!("{done:?}"),
+            );
+        }
         // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
         if victory_gpu::writeback::on() {
             let site = victory_loader::resolution::Site {
