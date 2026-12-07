@@ -118,7 +118,36 @@ impl Reader<'_> {
     }
 }
 
+/// The entropy stage's tables ([`Tables::rans`]), as a GPU decoder uploads
+/// them: per model, each bucket's symbol frequency, each bucket's first
+/// slot (65536 past the last, and once more at the end), the bucket of each
+/// 256-slot window's first slot, and ceil(2^32 / frequency).
+pub struct RansTables<'a> {
+    pub freq: &'a [[u32; BUCKETS]; MODELS],
+    pub start: &'a [[u32; BUCKETS + 1]; MODELS],
+    pub bucket: &'a [[u8; 256]; MODELS],
+    pub recip: &'a [[u64; BUCKETS]; MODELS],
+}
+
+/// Models and buckets per model of [`RansTables`].
+pub const RANS_MODELS: usize = MODELS;
+pub const RANS_BUCKETS: usize = BUCKETS;
+/// rANS state bound ([`RansTables`]): decode above it, read below it.
+pub const RANS_LOW: u32 = LOW;
+/// Input bytes the lanes take between them per schedule round.
+pub const RANS_ROUND_BYTES: usize = ROUND_BYTES;
+
 impl Tables {
+    /// The entropy stage's tables.
+    pub fn rans(&self) -> RansTables<'_> {
+        RansTables {
+            freq: &self.freq,
+            start: &self.start,
+            bucket: &self.bucket,
+            recip: &self.recip,
+        }
+    }
+
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(include_bytes!("bcpack-tables.bin"))
@@ -256,28 +285,81 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    let block = match bc {
-        1 | 4 => 8,
-        3 | 5 | 6 | 7 => 16,
-        _ => return Err(Error("unsupported BC format")),
-    };
-    if dst.is_empty() || !dst.len().is_multiple_of(block) {
-        return Err(Error("destination is not a whole number of blocks"));
+    let layout = Layout::of(bc).ok_or(Error("unsupported BC format"))?;
+    let blocks = layout.blocks(dst.len())?;
+    let mut records = vec![0u8; blocks * layout.stride()];
+    decode_lanes(&layout, src, blocks, &mut records, tables)?;
+    unpack_records(bc, &records, dst, tables)
+}
+
+/// A BC format's lane layout: each lane's symbol width (bits - 1 at the full
+/// alphabet), symbols per lane per block, and the block's bytes. The
+/// entropy stage ([`decode_lanes`]) needs only this; the rest of a decode
+/// ([`unpack_records`]) is per format.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub widths: &'static [u8],
+    pub per: usize,
+    pub block: usize,
+}
+
+impl Layout {
+    /// The layout of BC number `bc` (1 and 3-7).
+    pub fn of(bc: u8) -> Option<Layout> {
+        let (widths, per, block): (&'static [u8], usize, usize) = match bc {
+            1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
+            4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1, 8),
+            5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
+            6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2, 16),
+            7 => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
+            _ => return None,
+        };
+        Some(Layout { widths, per, block })
     }
-    let blocks = dst.len() / block;
-    let (widths, per): (&[u8], usize) = match bc {
-        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
-        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    };
-    let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+
+    /// Symbols (record bytes) per block.
+    pub fn stride(&self) -> usize {
+        self.widths.len() * self.per
+    }
+
+    /// Blocks in a destination of `len` bytes.
+    pub fn blocks(&self, len: usize) -> Result<usize, Error> {
+        if len == 0 || !len.is_multiple_of(self.block) {
+            return Err(Error("destination is not a whole number of blocks"));
+        }
+        Ok(len / self.block)
+    }
+}
+
+/// The entropy stage of [`decode`]: `blocks` records of `layout.stride()`
+/// symbols each from `src` into `records`. Format-blind, and what a GPU
+/// decoder replaces (`victory-vk`'s `bcpack_gpu`), byte for byte.
+pub fn decode_lanes(
+    layout: &Layout,
+    src: &[u8],
+    blocks: usize,
+    records: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    if records.len() != blocks * layout.stride() {
+        return Err(Error("records do not match the block count"));
+    }
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
+    lanes(tables, layout.widths, layout.per, blocks, |_| next.next(), records)
+}
+
+/// The rest of [`decode`]: records ([`decode_lanes`]) into blocks of BC
+/// number `bc`, as many as `dst` holds.
+pub fn unpack_records(bc: u8, records: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let layout = Layout::of(bc).ok_or(Error("unsupported BC format"))?;
+    let blocks = layout.blocks(dst.len())?;
+    let stride = layout.stride();
+    if records.len() < blocks * stride {
+        return Err(Error("records do not match the block count"));
+    }
+    let records = records[..blocks * stride].chunks_exact(stride);
+    let block = layout.block;
     let out = dst.chunks_exact_mut(block);
     let t = tables;
     match bc {
@@ -1216,18 +1298,16 @@ fn bc6<'a>(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_shipped_tables_parse() {
-        assert!(super::Tables::builtin().is_ok());
-    }
-
+/// Synthetic streams for tests here and in other crates (the GPU decoder's
+/// byte-for-byte checks): tables with uniform models, and an encoder for
+/// them. No game data.
+#[doc(hidden)]
+pub mod testing {
     use super::*;
 
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
     /// empty dictionaries.
-    fn tables() -> Vec<u8> {
+    pub fn tables() -> Vec<u8> {
         let mut t = Vec::new();
         for m in 0..MODELS {
             let g = m / 16;
@@ -1252,7 +1332,7 @@ mod tests {
 
     /// A lane's symbols as one fragment: uniform model, rANS from 2^24, no
     /// reset, so the lane keeps 2^24 when it ends.
-    fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
+    pub fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
         let f = 1u32 << (15 - width);
         let mut x = LOW;
         let mut bytes = Vec::new();
@@ -1285,7 +1365,7 @@ mod tests {
     /// Interleaves per-lane fragments the way the decoder takes bytes. A lane
     /// that has finished still asks: a filler fragment (two payload bytes)
     /// brings its state to 2^24 with a byte latched, which parks it for good.
-    fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
+    pub fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
         let stride = widths.len() * per;
         let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
             .map(|j| {
@@ -1311,6 +1391,47 @@ mod tests {
         assert_eq!(check, records.concat());
         out
     }
+
+    /// Pseudo-random records that fit each lane's alphabet; BC7 keeps control
+    /// code 0 (mode 6), the only one the synthetic tables define. `seed`
+    /// nonzero.
+    pub fn random_records_seeded(
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        bc7: bool,
+        mut seed: u64,
+    ) -> Vec<Vec<u8>> {
+        (0..blocks)
+            .map(|_| {
+                let mut r: Vec<u8> = (0..widths.len() * per)
+                    .map(|k| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let alphabet = 1u32 << (widths[k / per] + 1);
+                        (seed as u32 % alphabet) as u8
+                    })
+                    .collect();
+                if bc7 {
+                    r[30] = 0;
+                    r[31] = 0;
+                }
+                r
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shipped_tables_parse() {
+        assert!(super::Tables::builtin().is_ok());
+    }
+
+    use super::testing::*;
+    use super::*;
 
     const BC4_LANES: [u8; 12] = [7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
 
@@ -1572,25 +1693,7 @@ mod tests {
     /// Pseudo-random records that fit each lane's alphabet; BC7 keeps control
     /// code 0 (mode 6), the only one the synthetic tables define.
     fn random_records(widths: &[u8], per: usize, blocks: usize, bc7: bool) -> Vec<Vec<u8>> {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        (0..blocks)
-            .map(|_| {
-                let mut r: Vec<u8> = (0..widths.len() * per)
-                    .map(|k| {
-                        seed ^= seed << 13;
-                        seed ^= seed >> 7;
-                        seed ^= seed << 17;
-                        let alphabet = 1u32 << (widths[k / per] + 1);
-                        (seed as u32 % alphabet) as u8
-                    })
-                    .collect();
-                if bc7 {
-                    r[30] = 0;
-                    r[31] = 0;
-                }
-                r
-            })
-            .collect()
+        random_records_seeded(widths, per, blocks, bc7, 0x9e37_79b9_7f4a_7c15)
     }
 
     /// The fast paths decode exactly what one lane step at a time does, on
@@ -1642,10 +1745,20 @@ mod tests {
                 decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
             }
             let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+            // The entropy stage alone (what a GPU decoder takes over).
+            let layout = Layout::of(bc).unwrap();
+            let mut records = vec![0u8; blocks * layout.stride()];
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                decode_lanes(&layout, std::hint::black_box(&src), blocks, &mut records, &t)
+                    .unwrap();
+            }
+            let lane_secs = started.elapsed().as_secs_f64() / f64::from(runs);
             println!(
-                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block, lanes {:.0}%",
                 (blocks * block) as f64 / secs / 1e6,
-                secs * 1e9 / blocks as f64
+                secs * 1e9 / blocks as f64,
+                100.0 * lane_secs / secs
             );
         }
     }

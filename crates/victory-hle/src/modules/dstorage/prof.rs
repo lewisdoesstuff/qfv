@@ -305,6 +305,40 @@ pub(crate) fn info_line(elapsed: Duration) -> String {
     )
 }
 
+/// `VICTORY_VK_GPU_BCPACK`, since the last 10 s info line: requests the
+/// card's batches took, their destination bytes, batches, nanoseconds the
+/// batches took (sent to done, the batcher's wall time), and requests
+/// decoded whole on the CPU after a batch (the card refused them or found
+/// them corrupt).
+static GPU10: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A batch of `requests` requests (`bytes` of destination) was done on the
+/// card in `took`.
+pub(crate) fn gpu_batch(requests: usize, bytes: u64, took: Duration) {
+    GPU10[0].fetch_add(requests as u64, Relaxed);
+    GPU10[1].fetch_add(bytes, Relaxed);
+    GPU10[2].fetch_add(1, Relaxed);
+    GPU10[3].fetch_add(took.as_nanos() as u64, Relaxed);
+}
+
+/// A request of a batch was decoded whole on the CPU.
+pub(crate) fn gpu_cpu_decode() {
+    GPU10[4].fetch_add(1, Relaxed);
+}
+
+/// The 10 s info line's GPU BCPack figures (see [`GPU10`]); resets them.
+pub(crate) fn gpu_line() -> String {
+    let g: Vec<u64> = GPU10.iter().map(|n| n.swap(0, Relaxed)).collect();
+    format!(
+        " gpu_bcpack_reqs={} gpu_bcpack_mb={:.0} gpu_bcpack_batches={} gpu_bcpack_ms_per_batch={:.2} gpu_bcpack_cpu={}",
+        g[0],
+        g[1] as f64 / 1e6,
+        g[2],
+        g[3] as f64 / 1e6 / g[2].max(1) as f64,
+        g[4]
+    )
+}
+
 /// The summary since the last one, over `elapsed` of wall time with
 /// `busy` of worker time on requests: each phase in workers (time over
 /// elapsed), average microseconds a call, calls, and for decodes MB/s a

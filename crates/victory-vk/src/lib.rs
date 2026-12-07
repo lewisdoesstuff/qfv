@@ -24,6 +24,8 @@
 pub mod addr;
 pub mod addr_report;
 pub mod backend;
+/// BCPack's entropy stage on the card (DirectStorage, B2 Phase 2a).
+pub mod bcpack_gpu;
 pub mod bda;
 pub mod desc;
 pub mod device;

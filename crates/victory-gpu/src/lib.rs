@@ -268,6 +268,10 @@ mod vk_tex;
 #[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_pages;
+// DirectStorage's BCPack lane stage on the card (B2 Phase 2a); with or
+// without the vk feature (nothing is taken without it).
+mod vk_bcpack;
+pub use vk_bcpack::{BcpackStream, bcpack_gpu_lanes, bcpack_gpu_takes};
 
 /// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
 /// inclusive address window to ask Windows for (`[2^34, 2^37)`, the

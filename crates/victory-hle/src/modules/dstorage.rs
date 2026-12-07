@@ -24,7 +24,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-use victory_formats::bcpack::{self, Tables};
+use victory_formats::bcpack::{self, Layout, Tables};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -381,6 +381,10 @@ struct Lanes {
     info: (u64, u64, Option<std::time::Instant>),
     /// Workers started.
     workers: usize,
+    /// `VICTORY_VK_GPU_BCPACK`: requests whose batch the card has done,
+    /// for the next free worker to unpack and complete (before it starts
+    /// another read).
+    gpu_done: VecDeque<GpuDecode>,
 }
 
 /// A queue's requests in the scheduler.
@@ -453,6 +457,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     info: Default::default(),
                     workers: 0,
+                    gpu_done: VecDeque::new(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -642,6 +647,21 @@ fn work(scheduler: &'static Scheduler) {
     prof::worker();
     let mut lanes = scheduler.lock();
     loop {
+        // A request the card has done the lane stage of: unpacked and
+        // completed first (it holds staging, and its queue waits on it).
+        if let Some(decode) = lanes.gpu_done.pop_front() {
+            drop(lanes);
+            let cpu = prof::thread_cpu();
+            if batch_notify() {
+                GATHER.set(Some(super::xmem::Written::default()));
+            }
+            let result = decode.unpack();
+            let written = GATHER.take().unwrap_or_default();
+            prof::add_cpu(cpu, prof::thread_cpu());
+            walls_request(&decode.job.request, &result, decode.started);
+            lanes = scheduler.complete(&decode.job, result, written, decode.started);
+            continue;
+        }
         let Some(job) = lanes.start() else {
             lanes = scheduler
                 .work
@@ -658,6 +678,27 @@ fn work(scheduler: &'static Scheduler) {
         }
         let result = execute(&job.request);
         let written = GATHER.take().unwrap_or_default();
+        // `VICTORY_VK_GPU_BCPACK`: read (and inflated), its lane stage
+        // handed to the card's next batch; the request stays running.
+        let result = match result {
+            Ok(Some(deferred)) => match gpu_batcher() {
+                Some(batcher) => {
+                    prof::add_cpu(cpu, prof::thread_cpu());
+                    batcher.push(GpuDecode {
+                        job,
+                        started,
+                        deferred,
+                        records: None,
+                    });
+                    lanes = scheduler.lock();
+                    continue;
+                }
+                // No batcher thread: decoded here after all.
+                None => deferred.decode_on_cpu(&job.request),
+            },
+            Ok(None) => Ok(()),
+            Err(hr) => Err(hr),
+        };
         let waited = victory_gpu::lock_waits();
         prof::add(
             Phase::GuardsLock,
@@ -702,6 +743,215 @@ fn batch_notify() -> bool {
 fn plain_view() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DS_PLAIN_VIEW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_VK_GPU_BCPACK=1` (default 0; B2 Phase 2a): under the vk
+/// backend, BCPack's lane stage (the rANS lanes, 70-80% of a CPU decode) of
+/// requests that fit runs on the card, many requests a dispatch. A worker
+/// reads (and inflates) the request and hands it to the batcher thread
+/// ([`gpu_batcher`]), which sends a batch at [`GPU_FLUSH`] requests or once
+/// its oldest has waited [`GPU_AGE`]; the next free worker unpacks the
+/// card's records into the destination (`bcpack::unpack_records`, the
+/// other 20-30%) and completes the request ([`Scheduler::complete`]). A
+/// request the card refuses or finds corrupt is decoded on the CPU, as
+/// before.
+fn gpu_bcpack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_GPU_BCPACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A batch is sent at this many requests ...
+const GPU_FLUSH: usize = 32;
+/// ... or once its oldest request has waited this long.
+const GPU_AGE: std::time::Duration = std::time::Duration::from_micros(300);
+
+/// A BCPack request read (and inflated) for the card: its stream and the
+/// blocks of its destination.
+struct Deferred {
+    bc: u8,
+    src: Vec<u8>,
+    blocks: usize,
+    tables: &'static Tables,
+}
+
+impl Deferred {
+    /// The whole decode on this thread, into the destination.
+    fn decode_on_cpu(&self, request: &Request) -> Result<(), HRESULT> {
+        self.into_destination(request, None)
+    }
+
+    /// Into the request's destination: unpacks `records` (the card's lane
+    /// stage), or decodes the stream whole without them.
+    fn into_destination(&self, request: &Request, records: Option<&[u8]>) -> Result<(), HRESULT> {
+        let size = request.destination_size as usize;
+        into_destination(request, size, |out| {
+            let n = out.len();
+            prof::timed(prof::decode_phase(true), n, || match records {
+                Some(records) => bcpack::unpack_records(self.bc, records, out, self.tables),
+                None => bcpack::decode(self.bc, &self.src, out, self.tables),
+            })
+            .map(|()| n)
+            .map_err(|e| request_failed(request, INVALID_DATA, &e.to_string()))
+        })
+    }
+}
+
+/// A request the card decodes: running, held by the batcher until its
+/// batch is done, then in [`Lanes::gpu_done`].
+struct GpuDecode {
+    job: Job,
+    started: std::time::Instant,
+    deferred: Deferred,
+    /// The card's lane records; `None` (refused, corrupt, or the card is
+    /// gone): decoded whole on the CPU.
+    records: Option<Vec<u8>>,
+}
+
+impl GpuDecode {
+    /// Unpacks into the destination (on a worker).
+    fn unpack(&self) -> Result<(), HRESULT> {
+        if self.records.is_none() {
+            prof::gpu_cpu_decode();
+        }
+        self.deferred
+            .into_destination(&self.job.request, self.records.as_deref())
+    }
+}
+
+/// The batcher's queue: requests waiting for the next batch.
+struct GpuBatcher {
+    waiting: Mutex<Vec<(GpuDecode, std::time::Instant)>>,
+    more: Condvar,
+}
+
+impl GpuBatcher {
+    fn push(&self, decode: GpuDecode) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push((decode, std::time::Instant::now()));
+        if waiting.len() == 1 || waiting.len() >= GPU_FLUSH {
+            self.more.notify_one();
+        }
+    }
+}
+
+/// The batcher, its thread started on first use; `None` if it could not
+/// start (the CPU decodes).
+fn gpu_batcher() -> Option<&'static GpuBatcher> {
+    static BATCHER: OnceLock<Option<GpuBatcher>> = OnceLock::new();
+    BATCHER
+        .get_or_init(|| {
+            let started = std::thread::Builder::new()
+                .name("dstorage gpu".into())
+                .spawn(|| {
+                    // Waits for this initialisation to end (`get_or_init`).
+                    if let (Some(batcher), Some(scheduler)) = (gpu_batcher(), scheduler()) {
+                        run_batches(batcher, scheduler);
+                    }
+                });
+            match started {
+                Ok(_) => Some(GpuBatcher {
+                    waiting: Mutex::new(Vec::new()),
+                    more: Condvar::new(),
+                }),
+                Err(e) => {
+                    tracing::warn!("dstorage: no GPU BCPack batcher ({e}); the CPU decodes");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// The batcher thread: gathers a batch, has the card make its records,
+/// and hands the requests to the workers.
+fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
+    loop {
+        let mut waiting = batcher.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        while waiting.is_empty() {
+            waiting = batcher
+                .more
+                .wait(waiting)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        while waiting.len() < GPU_FLUSH {
+            let left = GPU_AGE.saturating_sub(waiting[0].1.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            waiting = batcher
+                .more
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let mut batch: Vec<GpuDecode> = waiting.drain(..).map(|(d, _)| d).collect();
+        drop(waiting);
+        let streams: Vec<victory_gpu::BcpackStream> = batch
+            .iter()
+            .map(|d| victory_gpu::BcpackStream {
+                bc: d.deferred.bc,
+                src: &d.deferred.src,
+                blocks: d.deferred.blocks,
+            })
+            .collect();
+        let tables = batch[0].deferred.tables;
+        let sent = std::time::Instant::now();
+        let records = gpu_lanes(tables, &streams);
+        let bytes: u64 = batch
+            .iter()
+            .map(|d| u64::from(d.job.request.destination_size))
+            .sum();
+        prof::gpu_batch(batch.len(), bytes, sent.elapsed());
+        drop(streams);
+        if let Some(records) = records {
+            for (d, r) in batch.iter_mut().zip(records) {
+                d.records = r;
+            }
+        }
+        let mut lanes = scheduler.lock();
+        lanes.gpu_done.extend(batch);
+        drop(lanes);
+        scheduler.work.notify_all();
+    }
+}
+
+/// Whether the card takes a request's lane stage (`VICTORY_VK_GPU_BCPACK`
+/// on, the vk backend's decoder made, the stream fits a batch).
+#[cfg(not(test))]
+fn gpu_takes(request: &Request, tables: &'static Tables, bc: u8, src_len: usize) -> bool {
+    gpu_bcpack()
+        && victory_gpu::bcpack_gpu_takes(tables, bc, src_len, request.destination_size as usize)
+}
+
+/// Tests have no card: requests tagged [`tests::GPU_TAG`] go through the
+/// batcher, the lanes decoded on the CPU ([`gpu_lanes`]).
+#[cfg(test)]
+fn gpu_takes(request: &Request, _: &'static Tables, _: u8, _: usize) -> bool {
+    request.tag == tests::GPU_TAG
+}
+
+#[cfg(not(test))]
+fn gpu_lanes(
+    tables: &'static Tables,
+    streams: &[victory_gpu::BcpackStream],
+) -> Option<Vec<Option<Vec<u8>>>> {
+    victory_gpu::bcpack_gpu_lanes(tables, streams)
+}
+
+/// The card's lane stage, on the CPU (a stream that fails: `None`, as the
+/// card reports a corrupt one).
+#[cfg(test)]
+fn gpu_lanes(
+    tables: &'static Tables,
+    streams: &[victory_gpu::BcpackStream],
+) -> Option<Vec<Option<Vec<u8>>>> {
+    let lanes = |s: &victory_gpu::BcpackStream| {
+        let layout = Layout::of(s.bc)?;
+        let mut records = vec![0u8; s.blocks * layout.stride()];
+        bcpack::decode_lanes(&layout, s.src, s.blocks, &mut records, tables).ok()?;
+        Some(records)
+    };
+    Some(streams.iter().map(lanes).collect())
 }
 
 thread_local! {
@@ -789,13 +1039,19 @@ impl Lanes {
             } else {
                 String::new()
             };
+            let gpu = if gpu_bcpack() {
+                prof::gpu_line()
+            } else {
+                String::new()
+            };
             tracing::info!(
-                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}",
+                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}",
                 info_elapsed.as_secs_f64(),
                 self.info.0,
                 self.info.1 as f64 / 1e6,
                 prof::info_line(info_elapsed),
-                batch
+                batch,
+                gpu
             );
             self.info = Default::default();
         }
@@ -1262,28 +1518,33 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// Reads, inflates and/or unpacks, and writes one request; or, for the
+/// card (`VICTORY_VK_GPU_BCPACK`), reads and inflates it and returns its
+/// stream, the request not done.
+fn execute(request: &Request) -> Result<Option<Deferred>, HRESULT> {
     io::with_buffers(|buffers| execute_in(request, buffers))
 }
 
+/// Logs a request that failed (`why`), returning `hr`.
+fn request_failed(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    tracing::warn!(
+        options = format_args!("{:#x}", request.options),
+        offset = request.offset,
+        source_size = request.source_size,
+        destination_size = request.destination_size,
+        intermediate_size = request.intermediate_size,
+        tag = request.tag,
+        name = text(request.name),
+        hr = format_args!("{:#010x}", hr as u32),
+        "dstorage: request failed: {why}"
+    );
+    hr
+}
+
 /// [`execute`], in `buffers` (kept by the worker, or new).
-fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<(), HRESULT> {
+fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Deferred>, HRESULT> {
     let options = request.options;
-    let fail = |hr: HRESULT, why: &str| {
-        tracing::warn!(
-            options = format_args!("{options:#x}"),
-            offset = request.offset,
-            source_size = request.source_size,
-            destination_size = request.destination_size,
-            intermediate_size = request.intermediate_size,
-            tag = request.tag,
-            name = text(request.name),
-            hr = format_args!("{:#010x}", hr as u32),
-            "dstorage: request failed: {why}"
-        );
-        hr
-    };
+    let fail = |hr: HRESULT, why: &str| request_failed(request, hr, why);
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
@@ -1315,6 +1576,7 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<(), HRESUL
             prof::timed(Phase::Copy, size, || out.copy_from_slice(data));
             Ok(size)
         })
+        .map(|()| None)
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 {
@@ -1335,6 +1597,20 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<(), HRESUL
     } else {
         source
     };
+    // The card's lane stage (`VICTORY_VK_GPU_BCPACK`): the stream goes to
+    // the batcher with its request.
+    if let Some(tables) = tables
+        && let Some(Ok(blocks)) = Layout::of(bc).map(|l| l.blocks(size))
+        && gpu_takes(request, tables, bc, source.len())
+        && gpu_batcher().is_some()
+    {
+        return Ok(Some(Deferred {
+            bc,
+            src: source.to_vec(),
+            blocks,
+            tables,
+        }));
+    }
     into_destination(request, size, |out| match tables {
         Some(tables) => {
             let n = out.len();
@@ -1352,7 +1628,7 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<(), HRESUL
         size,
         "dstorage: request done"
     );
-    Ok(())
+    Ok(None)
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1586,8 +1862,28 @@ fn into_destination(
         return filled;
     }
     prof::kind(2, len);
-    let mut data = vec![0; len];
-    let n = prof::writing_to(Dest::Buffer, || fill(&mut data))?;
+    // This worker's scatter buffer (kept up to `io::KEPT_BUFFER_BYTES`).
+    thread_local! {
+        static SCATTER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut kept = SCATTER.take();
+    let result = scatter(pages, offset, len, io::reused_prefix(&mut kept, len), fill);
+    if kept.len() <= io::KEPT_BUFFER_BYTES {
+        SCATTER.set(kept);
+    }
+    result
+}
+
+/// [`into_destination`] into pages that are not one window: filled in
+/// `data` (`len` bytes), then written to them.
+fn scatter(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    data: &mut [u8],
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let n = prof::writing_to(Dest::Buffer, || fill(data))?;
     // A page the title has just made, or a view the host refuses for a
     // moment, comes right a little later: the write is tried again before
     // the request fails (`VICTORY_DSTORAGE_RETRIES`, 12 tries, about 0.9 s
@@ -1953,6 +2249,7 @@ mod tests {
             since: None,
             info: Default::default(),
             workers: 4,
+            gpu_done: VecDeque::new(),
         }
     }
 
@@ -2174,6 +2471,96 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// Requests with this tag go through the GPU batcher (lanes on the CPU
+    /// in tests, [`gpu_lanes`]).
+    pub(super) const GPU_TAG: u64 = 0x6770_7562_6370_6b21;
+
+    /// Many BCPack requests (more than a batch) through the batcher, from
+    /// memory and from a file, through zlib too: every destination is the
+    /// CPU's, and the queue's status entry waits for all of them.
+    #[test]
+    fn gpu_bcpack_requests_complete_through_the_batcher() {
+        with_test_tables();
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let (_dir, file) = file_with(&contents);
+        let packed = compress_zlib(&BC4_STREAM);
+        let (queue, array) = (new_queue(1), status_array(1));
+        let n = GPU_FLUSH + 9;
+        let mut outs = vec![[0u8; 16]; n];
+        for (i, out) in outs.iter_mut().enumerate() {
+            let mut r = match i % 3 {
+                0 => request(
+                    4 << 1 | MEMORY_SOURCE,
+                    out.as_mut_ptr().cast(),
+                    16,
+                    BC4_STREAM.as_ptr().cast(),
+                    0,
+                    BC4_STREAM.len(),
+                ),
+                1 => request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88),
+                _ => {
+                    let mut r = request(
+                        ZLIB | 4 << 1 | MEMORY_SOURCE,
+                        out.as_mut_ptr().cast(),
+                        16,
+                        packed.as_ptr().cast(),
+                        0,
+                        packed.len(),
+                    );
+                    r.intermediate_size = BC4_STREAM.len() as u32;
+                    r
+                }
+            };
+            r.tag = GPU_TAG;
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        for out in &outs {
+            assert_eq!(*out, bc4_blocks());
+        }
+        void(queue, 0x40);
+    }
+
+    /// A stream the card finds corrupt is decoded on the CPU, which fails
+    /// the request as before; the requests beside it in its batch succeed.
+    #[test]
+    fn a_corrupt_gpu_bcpack_stream_fails_its_request_only() {
+        with_test_tables();
+        let (queue, array) = (new_queue(1), status_array(2));
+        let mut good = [0u8; 16];
+        let mut bad = [0u8; 16];
+        let mut r = request(
+            4 << 1 | MEMORY_SOURCE,
+            good.as_mut_ptr().cast(),
+            16,
+            BC4_STREAM.as_ptr().cast(),
+            0,
+            BC4_STREAM.len(),
+        );
+        r.tag = GPU_TAG;
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        // Cut short: the lanes run out of bytes.
+        let mut r = request(
+            4 << 1 | MEMORY_SOURCE,
+            bad.as_mut_ptr().cast(),
+            16,
+            BC4_STREAM.as_ptr().cast(),
+            0,
+            40,
+        );
+        r.tag = GPU_TAG;
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 1), INVALID_DATA);
+        assert_eq!(result(array, 0), S_OK);
+        assert_eq!(good, bc4_blocks());
     }
 
     #[test]
