@@ -940,6 +940,8 @@ fn sync_heaps_vk_with(threads: usize) {
                 let ch = SYNC_PAGE_SPLIT[2].swap(0, Relaxed) as f64 / 1e6;
                 let ucc = SYNC_PAGE_SPLIT[3].swap(0, Relaxed);
                 let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
+                let xh = crate::vkdesc::XLAT_COUNTS[0].swap(0, Relaxed);
+                let xf = crate::vkdesc::XLAT_COUNTS[1].swap(0, Relaxed);
                 let vs: [u64; 9] =
                     std::array::from_fn(|i| crate::vkdesc::VIEW_SPLIT[i].swap(0, Relaxed));
                 let r_rst = crate::vklist::REC_CPU_NS[0].swap(0, Relaxed) as f64 / 1e6;
@@ -959,6 +961,7 @@ fn sync_heaps_vk_with(threads: usize) {
                     chg_cpu_ms = %format_args!("{ch:.0}"),
                     unch_slots = ucc,
                     chg_slots = chc,
+                    xlat = %format_args!("{xh}/{xf}"),
                     view_split = %format_args!(
                         "look={:.0}ms cbv={:.0}ms/{} buf={:.0}ms/{} tex={:.0}ms/{} null={:.0}ms/{}",
                         vs[0] as f64 / 1e6,

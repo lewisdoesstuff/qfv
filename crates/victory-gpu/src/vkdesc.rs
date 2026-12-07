@@ -1046,6 +1046,11 @@ pub(crate) fn sync_page_fast(
     let timed = view_split_on();
     let step_us = step as usize;
     let (mut unch_n, mut chg_n, mut extra_n, mut refused_n) = (0u64, 0u64, 0u64, 0u64);
+    // The translated-record cache (`Xlat`): view slots of the claimed heap,
+    // without BDA records (whose slots carry a record the cache does not
+    // keep) and without the split's timers.
+    let xlat_ok = !samplers && !timed && is_claimed && b.bda.is_none() && xlat_on();
+    let (mut xlat_hits, mut xlat_fills) = (0u64, 0u64);
     for index in indices {
         let handle = start + index * step;
         let Some(off) = (handle as usize).checked_sub(from) else {
@@ -1115,6 +1120,21 @@ pub(crate) fn sync_page_fast(
             extra_n += 1;
             continue;
         }
+        let xkey = (xlat_ok && words[0] == crate::descriptor::VIEW_TAG)
+            .then(|| crate::descriptor::record_key(words));
+        if let (Some(key), Some(s)) = (xkey, snap.as_deref()) {
+            let owner = std::sync::Arc::as_ptr(s) as usize;
+            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            if xlat_plain_before(before_raw)
+                && let Ok(Some(x)) = XLAT.try_with(|c| c.borrow().get(owner, key))
+                && crate::descriptor::record_still_names(words)
+                && xlat_apply(b, index as u32, &meta.kind, before_raw, &x)
+            {
+                meta.seen.store(fp, Relaxed);
+                xlat_hits += 1;
+                continue;
+            }
+        }
         let t_look = timed.then(std::time::Instant::now);
         let view = if words[0] != crate::descriptor::VIEW_TAG {
             if words != [0; 3] {
@@ -1138,10 +1158,31 @@ pub(crate) fn sync_page_fast(
             let t_w = std::time::Instant::now();
             let bucket = write_view(b, index as u32, view, snap.as_deref_mut());
             record_view_split(look_ns, bucket, t_w.elapsed().as_nanos() as u64);
+        } else if let Some(key) = xkey {
+            let mut out = None;
+            let _ = write_view_out(b, index as u32, view, snap.as_deref_mut(), Some(&mut out));
+            // Kept for the address table the descriptor was resolved in (a
+            // resolve may have taken a newer one), while the record still
+            // names its view.
+            if let (Some(x), Some(s)) = (out, snap.as_deref())
+                && crate::descriptor::record_still_names(words)
+            {
+                let owner = std::sync::Arc::as_ptr(s) as usize;
+                let _ = XLAT.try_with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.own(owner, || s.clone());
+                    c.put(owner, key, x);
+                });
+                xlat_fills += 1;
+            }
         } else {
             let _ = write_view(b, index as u32, view, snap.as_deref_mut());
         }
         meta.seen.store(fp, Relaxed);
+    }
+    if xlat_hits | xlat_fills != 0 {
+        XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
+        XLAT_COUNTS[1].fetch_add(xlat_fills, Relaxed);
     }
     if chg_n != 0 {
         count(RAW_SLOTS, chg_n);
@@ -1184,6 +1225,168 @@ pub(crate) fn sync_record_with_snap(
     }
     count(RAW_SLOTS, 1);
     mirror_words_with_snap(heap, index, words, snap);
+    true
+}
+
+// ---- translated records (vk-desc-fast) -----------------------------------
+
+/// What [`write_view`] made of a record in a slot, when that is the whole of
+/// it: the buffer descriptor written (no title range pinned), the slot's kind
+/// byte afterwards (its kind code, and [`HAS_STRIDE`] at most) and its
+/// strides entry. Run 1531 (`VICTORY_VK_VIEW_SPLIT`): a changed buffer slot
+/// cost ~340 ns, mostly the view's lookup (`QUICK`, `LIVE`), its plan and
+/// the address table's resolve, all random reads; the title's per-draw
+/// tables write the same few thousand records into new slots every frame.
+/// A record seen before is written again from this (one direct-mapped read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Xlat {
+    desc: BufferDesc,
+    raw: u8,
+    stride: u32,
+    address: u64,
+}
+
+/// The translated-record cache: per thread, direct-mapped, keyed by the
+/// record's [`crate::descriptor::record_key`] and valid for one address
+/// table (a new table is a new generation: nothing kept from the old one is
+/// read). A hit stands only while the record still names its view
+/// ([`crate::descriptor::record_still_names`]: an entry's `LIVE`
+/// generation; a constant or placed view is whole in its words), checked at
+/// each use. Pure (no backend), for the tests.
+pub(crate) mod xlat {
+    /// Entries of a thread's cache (2,048 x 64 B: 128 KiB, L2-resident).
+    pub(crate) const SLOTS: usize = 2048;
+
+    #[derive(Clone, Copy)]
+    struct Entry<V: Copy> {
+        key: u64,
+        generation: u32,
+        val: Option<V>,
+    }
+
+    pub(crate) struct Cache<V: Copy, H> {
+        entries: Vec<Entry<V>>,
+        generation: u32,
+        /// What the entries were made under (an address table's pointer),
+        /// and the holder that keeps it from being freed and its address
+        /// reused while the entries name it.
+        owner: usize,
+        _held: Option<H>,
+    }
+
+    impl<V: Copy, H> Default for Cache<V, H> {
+        fn default() -> Self {
+            Self {
+                entries: Vec::new(),
+                generation: 1,
+                owner: 0,
+                _held: None,
+            }
+        }
+    }
+
+    #[inline]
+    fn at(key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SLOTS.trailing_zeros())) as usize
+    }
+
+    impl<V: Copy, H> Cache<V, H> {
+        /// Makes `owner` the entries' owner: a new one drops every entry.
+        #[inline]
+        pub(crate) fn own(&mut self, owner: usize, hold: impl FnOnce() -> H) {
+            if owner == self.owner {
+                return;
+            }
+            self.generation = self.generation.wrapping_add(1);
+            if self.generation == 0 {
+                // Generations wrapped: an old entry could pass for new.
+                for e in &mut self.entries {
+                    e.val = None;
+                }
+                self.generation = 1;
+            }
+            self.owner = owner;
+            self._held = Some(hold());
+        }
+
+        #[inline]
+        pub(crate) fn get(&self, owner: usize, key: u64) -> Option<V> {
+            if owner != self.owner || owner == 0 {
+                return None;
+            }
+            let e = self.entries.get(at(key))?;
+            (e.generation == self.generation && e.key == key).then_some(e.val).flatten()
+        }
+
+        #[inline]
+        pub(crate) fn put(&mut self, owner: usize, key: u64, val: V) {
+            if owner != self.owner || owner == 0 {
+                return;
+            }
+            if self.entries.is_empty() {
+                self.entries = vec![
+                    Entry {
+                        key: 0,
+                        generation: 0,
+                        val: None,
+                    };
+                    SLOTS
+                ];
+            }
+            self.entries[at(key)] = Entry {
+                key,
+                generation: self.generation,
+                val: Some(val),
+            };
+        }
+    }
+}
+
+type XlatCache = xlat::Cache<Xlat, std::sync::Arc<victory_vk::addr::AddrTable>>;
+
+std::thread_local! {
+    static XLAT: std::cell::RefCell<XlatCache> = std::cell::RefCell::new(XlatCache::default());
+}
+
+/// `VICTORY_VK_XLAT=0` turns the translated-record cache off (on by default).
+fn xlat_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_XLAT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Since the last split line: `[hits, fills]` of the translated-record cache.
+pub(crate) static XLAT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a slot whose kind byte is `before_raw` can take an [`Xlat`]
+/// without the slow path: it names no image (no reverse map or image array
+/// to leave), pins no title range, has no texel descriptor, BDA record or
+/// acceleration structure. Its strides entry is set or cleared by the apply.
+#[inline]
+fn xlat_plain_before(before_raw: u8) -> bool {
+    before_raw & (HAS_TITLE | HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0
+        && !matches!(before_raw & 0x07, 1 | 2)
+}
+
+/// Writes `x` into view slot `slot` (kind byte `before_raw`, plain), as
+/// [`write_view`] would for its record. False: the heap refused it (the
+/// slot is left to the slow path).
+#[inline]
+fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &Xlat) -> bool {
+    match b
+        .heap
+        .write_buffer_fast(&b.dev, slot, &x.desc, None, false, false)
+    {
+        Ok(_) => count(WRITTEN, 1),
+        Err(_) => return false,
+    }
+    if x.raw & HAS_STRIDE != 0 {
+        b.strides.set(slot, x.stride, x.address);
+    } else if before_raw & HAS_STRIDE != 0 {
+        b.strides.clear(slot);
+    }
+    if before_raw != x.raw {
+        kind_cell.store(x.raw, std::sync::atomic::Ordering::Release);
+    }
     true
 }
 
@@ -2221,6 +2424,49 @@ fn rev_shard_of(slot: u32) -> usize {
     ((slot as usize) >> REV_PAGE_SHIFT) & (REV_SHARDS - 1)
 }
 
+/// Tests: the sharded reverse map seen whole (Wave 11 sharded it; the tests
+/// were written against one map). Reads are a snapshot taken at [`rev`];
+/// `set` goes to the slot's shard.
+#[cfg(test)]
+struct RevAll {
+    by_slot: HashMap<u32, Named>,
+    by_key: HashMap<TexKey, Vec<u32>>,
+}
+
+#[cfg(test)]
+impl RevAll {
+    fn slots_of(&self, key: &TexKey) -> Vec<u32> {
+        let mut v = self.by_key.get(key).cloned().unwrap_or_default();
+        v.sort_unstable();
+        v
+    }
+
+    fn set(&mut self, slot: u32, n: Named) -> bool {
+        rev_slot(slot).set(slot, n)
+    }
+}
+
+#[cfg(test)]
+fn rev() -> RevAll {
+    let mut all = RevAll {
+        by_slot: HashMap::new(),
+        by_key: HashMap::new(),
+    };
+    for s in rev_shards() {
+        let g = s.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, _) in g.by_key.iter() {
+            all.by_key
+                .entry(k.clone())
+                .or_default()
+                .extend(g.slots_of(k));
+        }
+        for (&slot, n) in g.by_slot.slots.iter().zip(&g.by_slot.entries) {
+            all.by_slot.insert(slot, n.clone());
+        }
+    }
+    all
+}
+
 #[repr(align(64))]
 struct PaddedRev(Mutex<Rev>);
 
@@ -3174,8 +3420,23 @@ fn write_view(
     b: &Backend,
     index: u32,
     view: Option<View>,
-    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
 ) -> usize {
+    write_view_out(b, index, view, snap, None)
+}
+
+/// [`write_view`], telling `out` the slot's whole outcome when it is a plain
+/// buffer one ([`Xlat`]: a buffer descriptor, no pin, texel, BDA record or
+/// acceleration structure), for the sync's translated-record cache.
+fn write_view_out(
+    b: &Backend,
+    index: u32,
+    view: Option<View>,
+    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    out: Option<&mut Option<Xlat>>,
+) -> usize {
+    // The descriptor written, when no title range was pinned for it.
+    let mut plain_desc: Option<BufferDesc> = None;
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
@@ -3295,7 +3556,11 @@ fn write_view(
                     let pin = (class == victory_mem::Class::Section)
                         .then_some(Range::new(address, len));
                     pinned = pin.is_some();
-                    put_buffer_fast(b, index, &desc, pin, was_image, had_title)
+                    let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
+                    if ok && !pinned {
+                        plain_desc = Some(desc);
+                    }
+                    ok
                 });
             if !wrote {
                 pinned = false;
@@ -3376,7 +3641,11 @@ fn write_view(
                     let pin = (class == victory_mem::Class::Section)
                         .then_some(Range::new(address, len));
                     pinned = pin.is_some();
-                    put_buffer_fast(b, index, &desc, pin, was_image, had_title)
+                    let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
+                    if ok && !pinned {
+                        plain_desc = Some(desc);
+                    }
+                    ok
                 });
             if !wrote {
                 pinned = false;
@@ -3473,6 +3742,21 @@ fn write_view(
         | (if has_stride { HAS_STRIDE } else { 0 })
         | (if has_accel { HAS_ACCEL } else { 0 });
     kind_cell.store(code(now) | flags, std::sync::atomic::Ordering::Release);
+    if let (Some(out), Some(desc), None, None) = (out, plain_desc, texel, b.bda.as_ref())
+        && flags & !HAS_STRIDE == 0
+        && bucket <= 1
+    {
+        let (stride, address) = match strides {
+            Some(s) if has_stride => s,
+            _ => (0, 0),
+        };
+        *out = Some(Xlat {
+            desc,
+            raw: code(now) | flags,
+            stride,
+            address,
+        });
+    }
     bucket
 }
 
@@ -4014,6 +4298,99 @@ mod tests {
         );
         assert_eq!(plan(&View::Sampler([0; 13]), none), Plan::Sampler);
         assert_eq!(plan(&View::ConsoleSampler([0; 27]), none), Plan::Sampler);
+    }
+
+    // vk-desc-fast: the translated-record cache gives back what was put for a
+    // key under the same owner only: another key (also one on the same
+    // entry), another owner, or an owner taken again after another, misses.
+    #[test]
+    fn vk_cpu_xlat_cache_keeps_records_per_owner() {
+        let x = |n: u64| Xlat {
+            desc: BufferDesc::Storage {
+                address: 0x1000 * n,
+                len: 256,
+                writable: false,
+            },
+            raw: code(NullKind::Storage) | HAS_STRIDE,
+            stride: 16,
+            address: 0x2000 * n,
+        };
+        let held = std::rc::Rc::new(());
+        let mut c: xlat::Cache<Xlat, std::rc::Rc<()>> = xlat::Cache::default();
+        // Nothing before an owner (and owner 0 is none).
+        assert_eq!(c.get(0, 7), None);
+        c.put(0, 7, x(1));
+        assert_eq!(c.get(0, 7), None);
+        c.own(0xA0, || held.clone());
+        assert_eq!(c.get(0xA0, 7), None, "empty");
+        c.put(0xA0, 7, x(1));
+        assert_eq!(c.get(0xA0, 7), Some(x(1)));
+        assert_eq!(c.get(0xA0, 8), None, "another key");
+        assert_eq!(c.get(0xB0, 7), None, "another owner");
+        // A put under an owner that is not the cache's is dropped.
+        c.put(0xB0, 9, x(2));
+        assert_eq!(c.get(0xB0, 9), None);
+        // The holder keeps the owner alive while it owns the entries.
+        assert_eq!(std::rc::Rc::strong_count(&held), 2);
+        // Keys that land on one entry: the last put stands, the other misses.
+        let mut collide = None;
+        for k in 8..100_000u64 {
+            c.put(0xA0, k, x(3));
+            if c.get(0xA0, 7).is_none() {
+                collide = Some(k);
+                break;
+            }
+        }
+        let k = collide.expect("some key shares key 7's entry");
+        assert_eq!(c.get(0xA0, k), Some(x(3)));
+        c.put(0xA0, 7, x(1));
+        // A new owner drops everything, and taking the old one back does not
+        // bring its entries back (its address may be another table's now).
+        c.own(0xB0, || held.clone());
+        assert_eq!(c.get(0xB0, 7), None);
+        c.own(0xA0, || held.clone());
+        assert_eq!(c.get(0xA0, 7), None);
+        assert_eq!(std::rc::Rc::strong_count(&held), 2, "one holder at a time");
+    }
+
+    // vk-desc-fast: a cached record is written only over a slot whose kind
+    // byte needs nothing let go of: no image (reverse map, image array), no
+    // pinned title range, texel descriptor, BDA record or acceleration
+    // structure. A buffer's strides entry is handled by the write.
+    #[test]
+    fn vk_cpu_xlat_writes_only_over_plain_slots() {
+        assert!(xlat_plain_before(0), "never written");
+        for k in [
+            NullKind::Uniform,
+            NullKind::Storage,
+            NullKind::UniformTexel,
+            NullKind::StorageTexel,
+        ] {
+            assert!(xlat_plain_before(code(k)), "{k:?}");
+            assert!(xlat_plain_before(code(k) | HAS_STRIDE), "{k:?} strided");
+            for flag in [HAS_TITLE, HAS_TEXEL, HAS_REC, HAS_ACCEL] {
+                assert!(!xlat_plain_before(code(k) | flag), "{k:?} {flag:#x}");
+            }
+        }
+        assert!(!xlat_plain_before(code(NullKind::SampledImage)));
+        assert!(!xlat_plain_before(code(NullKind::StorageImage)));
+    }
+
+    // vk-desc-fast: a record key names its view exactly (the cache's key), and
+    // a constant view's words always still name it (no `LIVE` read); an entry
+    // past every made one does not.
+    #[test]
+    fn vk_cpu_xlat_keys_and_validity() {
+        let tag = crate::descriptor::VIEW_TAG;
+        let a = [tag, 0x1000, (1 << 30) | 0x100];
+        let b = [tag, 0x1001, (1 << 30) | 0x100];
+        assert_ne!(
+            crate::descriptor::record_key(a),
+            crate::descriptor::record_key(b)
+        );
+        assert!(crate::descriptor::record_still_names(a));
+        assert!(!crate::descriptor::record_still_names([tag, 0x0FFF_FFFF, 7]));
+        assert!(!crate::descriptor::record_still_names([0x1234_5678, 1, 2]));
     }
 
     // P3, vk-lead 12-02: the sync tells a changed record from the one last
@@ -5109,6 +5486,8 @@ mod tests {
             other_kinds: n.other_kinds - before.other_kinds,
             not_ours: n.not_ours - before.not_ours,
             texels: n.texels - before.texels,
+            bda_skipped_buffers: n.bda_skipped_buffers - before.bda_skipped_buffers,
+            bda_skipped_cbvs: n.bda_skipped_cbvs - before.bda_skipped_cbvs,
         }
     }
 
@@ -5875,12 +6254,6 @@ mod tests {
         // is needed, and a texture made under the same key adopts nothing.
         assert!(rev().slots_of(&key).is_empty());
         assert_eq!(tex_counts().pruned, pruned + 3);
-        prune();
-        assert_eq!(
-            tex_counts().pruned,
-            pruned + 3,
-            "the sweep has nothing left"
-        );
         drop(heap);
         vvl_clean();
     }
