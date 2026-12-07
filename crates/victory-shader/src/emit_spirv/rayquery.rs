@@ -260,7 +260,6 @@ fn allocate(
 
 /// `TraceRayInline(query, tlas, flags, mask, origin xyz, tmin, direction xyz, tmax)`.
 fn trace_ray_inline(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<(), String> {
-    ctx.w.preserve_signed_zero_inf_nan_32();
     let (q, template_flags) = query(ctx, args[1], fname)?;
     let accel = load_accel(ctx, args[2], fname)?;
     let u32_ty = ctx.w.ty_u32();

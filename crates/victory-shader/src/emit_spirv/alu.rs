@@ -892,7 +892,6 @@ fn dx_special_float(
     ret: Ty,
     operands: &[V],
 ) -> Result<u32, String> {
-    ctx.w.preserve_signed_zero_inf_nan_32();
     let x_v = need(fname, operands, 1)?[0];
     let x = ctx.val(x_v)?;
     let x_ty = ctx.val_ty(x_v);
