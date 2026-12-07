@@ -1214,6 +1214,200 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     }
 }
 
+/// Bytes written through views of our own (DirectStorage's), gathered over
+/// many requests and told once ([`Written::notify`], what
+/// [`pages_written`] does for one request): by page (its section and index
+/// there), the byte ranges written in it, merged. `VICTORY_VK_DS_BATCH_NOTIFY`
+/// gathers a queue's requests here until the status entry behind them.
+///
+/// Holds the pages' sections: drop it (or notify) outside the DirectStorage
+/// scheduler's lock, since a section's last hold closes it.
+#[derive(Default)]
+pub(crate) struct Written {
+    pages: BTreeMap<(usize, usize), (Slice, Vec<(u32, u32)>)>,
+    /// Requests (or windows) added, for the batch summary.
+    adds: u64,
+}
+
+impl Written {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Requests added, and merged ranges.
+    pub(crate) fn counts(&self) -> (u64, usize) {
+        (self.adds, self.pages.values().map(|(_, r)| r.len()).sum())
+    }
+
+    /// [`pages_written`]'s bytes, to be told later. Unknown pages are left
+    /// out, as there.
+    pub(crate) fn add_pages(&mut self, pages: &[usize], offset: usize, len: usize) {
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        let first = offset / PAGE;
+        let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+            return;
+        };
+        let mut found = Vec::with_capacity(touched.len());
+        {
+            let physical = physical();
+            for (i, page) in touched.iter().enumerate() {
+                let Some(slice) = physical.pages.get(page) else {
+                    continue;
+                };
+                let lo = if i == 0 { offset % PAGE } else { 0 };
+                let hi = (end - (first + i) * PAGE).min(PAGE);
+                found.push((slice.clone(), lo, hi));
+            }
+        }
+        self.adds += 1;
+        for (slice, lo, hi) in found {
+            self.add(slice, lo, hi);
+        }
+    }
+
+    /// Bytes `[lo, hi)` of `slice`'s page (`hi <= PAGE`).
+    fn add(&mut self, slice: Slice, lo: usize, hi: usize) {
+        if hi <= lo {
+            return;
+        }
+        let ranges = &mut self
+            .pages
+            .entry(slice.key(0))
+            .or_insert((slice, Vec::new()))
+            .1;
+        merge_range(ranges, lo as u32, hi as u32);
+    }
+
+    /// Adds everything `other` holds.
+    pub(crate) fn merge(&mut self, other: Written) {
+        if self.pages.is_empty() {
+            let adds = self.adds;
+            *self = other;
+            self.adds += adds;
+            return;
+        }
+        self.adds += other.adds;
+        for (_, (slice, ranges)) in other.pages {
+            for (lo, hi) in ranges {
+                self.add(slice.clone(), lo as usize, hi as usize);
+            }
+        }
+    }
+
+    /// Tells everything once, as [`pages_written`] does for each request:
+    /// the ring's arena, the vk memory engine (one record), and the GPU
+    /// side at every title address that shows the bytes (runs merged
+    /// across requests). Takes the page table's lock itself: call without
+    /// it.
+    pub(crate) fn notify(self) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let ranges: Vec<(Slice, usize, usize)> = self
+            .pages
+            .into_values()
+            .flat_map(|(slice, ranges)| {
+                ranges
+                    .into_iter()
+                    .map(move |(lo, hi)| (slice.clone(), lo as usize, hi as usize))
+            })
+            .collect();
+        ring::storage_written_slices(&ranges);
+        engine::written_slices(&ranges);
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        {
+            let physical = physical();
+            for (slice, lo, hi) in &ranges {
+                if let Some(addresses) = physical.shown.get(&slice.key(0)) {
+                    pieces.extend(addresses.iter().map(|&at| (at + lo, hi - lo)));
+                }
+            }
+        }
+        pieces.sort_unstable();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (at, bytes) in pieces {
+            match runs.last_mut() {
+                Some((start, n)) if *start + *n >= at => *n = (*n).max(at + bytes - *start),
+                _ => runs.push((at, bytes)),
+            }
+        }
+        for (at, bytes) in runs {
+            victory_gpu::title_memory_written(at, bytes, true);
+        }
+    }
+}
+
+/// Adds `[lo, hi)` to sorted, disjoint `ranges`, merged with every range it
+/// overlaps or touches.
+pub(crate) fn merge_range(ranges: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    let at = ranges.partition_point(|r| r.1 < lo);
+    let mut merged = (lo, hi);
+    let mut end = at;
+    while end < ranges.len() && ranges[end].0 <= hi {
+        merged = (merged.0.min(ranges[end].0), merged.1.max(ranges[end].1));
+        end += 1;
+    }
+    ranges.splice(at..end, [merged]);
+}
+
+/// Title memory `[at, at + len)` when it lies wholly in one view of
+/// physical pages (`VICTORY_VK_DS_PLAIN_VIEW`): a window of our own on
+/// those pages, written with no guard to fault, and what it covers, to be
+/// told ([`Written::notify`]) once the bytes are there. `None` for memory
+/// that is not such a view (or spans views), or a host failure.
+pub(crate) fn address_window(at: usize, len: usize) -> Option<(PageWindow, Written)> {
+    use super::dstorage::prof::{Phase, timed};
+    let end = at.checked_add(len)?;
+    if len == 0 {
+        return None;
+    }
+    let slice = timed(Phase::PageTable, 0, || {
+        let physical = physical();
+        let (&start, (view_len, slice)) = physical.views.range(..=at).next_back()?;
+        (end <= start + view_len).then(|| {
+            (
+                Slice {
+                    section: slice.section.clone(),
+                    index: slice.index + (at - start) / PAGE,
+                },
+                (at - start) % PAGE,
+            )
+        })
+    });
+    let (slice, within) = slice?;
+    let n = (within + len).div_ceil(PAGE);
+    let view = View::map(&slice, n)?;
+    let mut written = Written::default();
+    written.adds = 1;
+    for k in 0..n {
+        let lo = if k == 0 { within } else { 0 };
+        let hi = (within + len - k * PAGE).min(PAGE);
+        written.add(
+            Slice {
+                section: slice.section.clone(),
+                index: slice.index + k,
+            },
+            lo,
+            hi,
+        );
+    }
+    Some((PageWindow { view, within, len }, written))
+}
+
+/// Whether title memory at `at` lies in a view of physical pages (for the
+/// DirectStorage summary: plain destinations that could be written through
+/// a view of our own).
+pub(crate) fn in_view(at: usize) -> bool {
+    let physical = physical();
+    physical
+        .views
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&start, (len, _))| at < start + len)
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(

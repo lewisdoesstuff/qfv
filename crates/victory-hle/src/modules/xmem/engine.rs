@@ -651,6 +651,26 @@ pub(super) fn written(pages: &[usize], offset: usize, len: usize) {
     s.engine.record_phys(&runs, Producer::DirectStorage);
 }
 
+/// [`written`] for bytes `[lo, hi)` of each page, already looked up (one
+/// record for a whole batch, `super::Written`).
+pub(super) fn written_slices(ranges: &[(Slice, usize, usize)]) {
+    let Some(s) = state() else {
+        return;
+    };
+    let runs: Vec<PhysRange> = ranges
+        .iter()
+        .map(|(slice, lo, hi)| PhysRange {
+            page: PhysPage {
+                section: id_of(&slice.section),
+                page: slice.index as u32,
+            },
+            offset: *lo as u32,
+            len: (hi - lo) as u32,
+        })
+        .collect();
+    s.engine.record_phys(&runs, Producer::DirectStorage);
+}
+
 /// A section was freed (nothing shows it, nothing holds it).
 pub(super) fn dropped(section: &Section) {
     let id = section.4.load(Ordering::Acquire);

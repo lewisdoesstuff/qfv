@@ -42,6 +42,9 @@ pub(crate) enum Phase {
     PageNotify,
     /// Sleeping between tries of a physical-page write.
     RetrySleep,
+    /// A batch of page writes told at once (`VICTORY_VK_DS_BATCH_NOTIFY`,
+    /// `xmem::Written::notify`), on whichever thread flushes it.
+    BatchNotify,
     /// Lock waits, inside the phases above: the page-table lock (xmem), the
     /// GPU side's guards and shown-views locks.
     PhysicalLock,
@@ -77,7 +80,7 @@ pub(crate) enum Phase {
     MapCommitSkipped,
 }
 
-pub(crate) const PHASES: usize = 34;
+pub(crate) const PHASES: usize = 35;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -97,6 +100,7 @@ const NAMES: [&str; PHASES] = [
     "page_view_notify",
     "page_notify",
     "retry_sleep",
+    "batch_notify",
     "lock_physical",
     "lock_guards",
     "lock_shown",
@@ -123,6 +127,11 @@ const FIRST_LOCK: usize = Phase::PhysicalLock as usize;
 static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static BYTES: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+/// The same nanoseconds, and bytes by destination kind (as [`KINDS`]),
+/// since the last 10 s info line ([`info_line`]; the debug summary resets
+/// the ones above every 5 s).
+static NS10: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+static KINDS10: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Requests the title enqueued (`enqueue_request`), since the last summary.
 pub(crate) static ENQUEUED: AtomicU64 = AtomicU64::new(0);
@@ -185,6 +194,7 @@ pub(crate) fn on_worker() -> bool {
 pub(crate) fn add(phase: Phase, time: Duration, bytes: usize) {
     let i = phase as usize;
     NS[i].fetch_add(time.as_nanos() as u64, Relaxed);
+    NS10[i].fetch_add(time.as_nanos() as u64, Relaxed);
     CALLS[i].fetch_add(1, Relaxed);
     BYTES[i].fetch_add(bytes as u64, Relaxed);
 }
@@ -250,6 +260,49 @@ pub(crate) fn add_cpu(before: [u64; 2], after: [u64; 2]) {
 pub(crate) fn kind(k: usize, bytes: usize) {
     KINDS[k].fetch_add(1, Relaxed);
     KINDS[3 + k].fetch_add(bytes as u64, Relaxed);
+    KINDS10[k].fetch_add(bytes as u64, Relaxed);
+}
+
+/// Plain destinations that lie in a view of physical pages (could be
+/// written through a view of our own, `VICTORY_VK_DS_PLAIN_VIEW`): bytes.
+pub(crate) fn plain_in_view(bytes: usize) {
+    KINDS10[3].fetch_add(bytes as u64, Relaxed);
+}
+
+/// The 10 s info line's figures (always on), since the last one: by
+/// destination, MB (to a title address, of which in views of physical
+/// pages; through one page window; through a buffer); then workers (time
+/// over `elapsed`) in zlib, BCPack, the file reads, the GPU side's notices
+/// and the copies. Resets its own counts only.
+pub(crate) fn info_line(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let ns: Vec<u64> = NS10.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let kinds: Vec<u64> = KINDS10.iter().map(|k| k.swap(0, Relaxed)).collect();
+    let w =
+        |phases: &[Phase]| phases.iter().map(|&p| ns[p as usize]).sum::<u64>() as f64 / 1e9 / secs;
+    let mb = |b: u64| b as f64 / 1e6;
+    format!(
+        "plain_mb={:.0} plain_in_views_mb={:.0} page_mb={:.0} buf_mb={:.0} zlib_workers={:.2} bcpack_workers={:.2} read_workers={:.2} notify_workers={:.2} copy_workers={:.2}",
+        mb(kinds[0]),
+        mb(kinds[3]),
+        mb(kinds[1]),
+        mb(kinds[2]),
+        w(&[
+            Phase::InflateBuffer,
+            Phase::InflatePlain,
+            Phase::InflatePages
+        ]),
+        w(&[Phase::BcpackBuffer, Phase::BcpackPlain, Phase::BcpackPages]),
+        w(&[Phase::Read]),
+        w(&[
+            Phase::PlainOpen,
+            Phase::PlainDone,
+            Phase::PageViewNotify,
+            Phase::PageNotify,
+            Phase::BatchNotify,
+        ]),
+        w(&[Phase::Copy]),
+    )
 }
 
 /// The summary since the last one, over `elapsed` of wall time with

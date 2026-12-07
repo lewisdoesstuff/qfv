@@ -376,6 +376,9 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Since the last 10 s info line: requests, bytes written, and when it
+    /// started.
+    info: (u64, u64, Option<std::time::Instant>),
     /// Workers started.
     workers: usize,
 }
@@ -398,6 +401,16 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// `VICTORY_VK_DS_BATCH_NOTIFY`: what finished reads wrote through
+    /// views of our own, not yet told, and since when.
+    written: super::xmem::Written,
+    written_since: Option<std::time::Instant>,
+    /// Ready to go, in this order ([`Scheduler::settle`]): the writes told,
+    /// then the status entries written (in queue order), by one thread at
+    /// a time (`flushing`), outside the lanes' lock.
+    ready_written: super::xmem::Written,
+    ready_statuses: Vec<(Status, HRESULT)>,
+    flushing: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -438,6 +451,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    info: Default::default(),
                     workers: 0,
                 }),
                 work: Condvar::new(),
@@ -480,7 +494,70 @@ impl Scheduler {
     /// wakes them all at the next finish. Otherwise all of them, as before.
     fn submit_and_wake(&self, mut lanes: MutexGuard<'_, Lanes>, id: u64) {
         let reads = lanes.submit(id);
+        let lanes = self.settle(lanes, id);
         self.wake(lanes, reads);
+    }
+
+    /// The completion of a request a worker took ([`Lanes::start`]): its
+    /// result, and with `VICTORY_VK_DS_BATCH_NOTIFY` what it wrote through
+    /// views of our own, gathered (told before any status entry behind it
+    /// is written). Callable from any thread: the seam for a decode that
+    /// finishes elsewhere (a GPU BCPack decode would leave its request
+    /// running and call this from its fence's completion, with its own
+    /// writes). Returns the lanes' lock.
+    fn complete(
+        &self,
+        job: &Job,
+        result: Result<(), HRESULT>,
+        written: super::xmem::Written,
+        started: std::time::Instant,
+    ) -> MutexGuard<'_, Lanes> {
+        let mut lanes = self.lock();
+        let orphan = lanes.finish(job, result, written);
+        if !orphan.is_empty() {
+            drop(lanes);
+            tell_batch(orphan);
+            lanes = self.lock();
+        }
+        lanes.count(job, started);
+        if std::mem::take(&mut lanes.starved) {
+            self.work.notify_all();
+        }
+        let lanes = self.settle(lanes, job.lane);
+        self.finished.notify_all();
+        lanes
+    }
+
+    /// Tells what lane `id` has ready and then writes its ready status
+    /// entries, outside the lock (the GPU side's notices take its own
+    /// locks), until nothing is ready; one thread a lane at a time, so its
+    /// status entries go in queue order, each after every write before it
+    /// was told. Another thread's flush in progress picks up what this one
+    /// readied. Takes and returns the lock.
+    fn settle<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>, id: u64) -> MutexGuard<'a, Lanes> {
+        loop {
+            let Some(lane) = lanes.lanes.get_mut(&id) else {
+                return lanes;
+            };
+            if lane.flushing || (lane.ready_written.is_empty() && lane.ready_statuses.is_empty()) {
+                return lanes;
+            }
+            lane.flushing = true;
+            let written = std::mem::take(&mut lane.ready_written);
+            let statuses = std::mem::take(&mut lane.ready_statuses);
+            drop(lanes);
+            tell_batch(written);
+            BATCH[3].fetch_add(statuses.len() as u64, Ordering::Relaxed);
+            for (status, hr) in &statuses {
+                status.entry().store(*hr, Ordering::Release);
+            }
+            drop(statuses);
+            lanes = self.lock();
+            if let Some(lane) = lanes.lanes.get_mut(&id) {
+                lane.flushing = false;
+            }
+            self.finished.notify_all();
+        }
     }
 
     /// Wakes workers for `reads` reads just submitted (all of them when
@@ -576,7 +653,11 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let cpu = prof::thread_cpu();
         let waits = victory_gpu::lock_waits();
+        if batch_notify() {
+            GATHER.set(Some(super::xmem::Written::default()));
+        }
         let result = execute(&job.request);
+        let written = GATHER.take().unwrap_or_default();
         let waited = victory_gpu::lock_waits();
         prof::add(
             Phase::GuardsLock,
@@ -590,14 +671,87 @@ fn work(scheduler: &'static Scheduler) {
         );
         prof::add_cpu(cpu, prof::thread_cpu());
         walls_request(&job.request, &result, started);
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
+        lanes = scheduler.complete(&job, result, written, started);
     }
+}
+
+/// `VICTORY_VK_DS_BATCH_NOTIFY=1` (default 0): a request's writes through
+/// views of our own (physical-page destinations, and plain ones written
+/// through a view, `VICTORY_VK_DS_PLAIN_VIEW`) are not told the GPU side
+/// one request at a time but gathered on their queue, merged, and told
+/// once, strictly before the next status entry behind them is written (or
+/// when the queue has nothing left running, or after 50 ms or 1024
+/// requests). A texture streamed in many 64 KiB requests is then told
+/// whole, once, not once a request while the rest of it is still coming.
+fn batch_notify() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_DS_BATCH_NOTIFY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("dstorage: page writes told in batches, before their status entries");
+        }
+        on
+    })
+}
+
+/// `VICTORY_VK_DS_PLAIN_VIEW=1` (default 0): a plain destination (a title
+/// address) that lies wholly in one view of physical pages is written
+/// through a view of our own, as physical-page destinations are, instead
+/// of at the title's address (where the GPU side's guards fault on it),
+/// and told as they are.
+fn plain_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DS_PLAIN_VIEW").is_ok_and(|v| v.trim() == "1"))
+}
+
+thread_local! {
+    /// On a worker with `VICTORY_VK_DS_BATCH_NOTIFY`, while it runs a
+    /// request: what the request wrote through views of our own.
+    static GATHER: std::cell::RefCell<Option<super::xmem::Written>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Since the start (`VICTORY_VK_DS_BATCH_NOTIFY`): batches told, requests
+/// in them, merged ranges told, status entries written after them.
+static BATCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Bytes `[offset, offset + len)` of `pages` were written through a view of
+/// ours: told now, or gathered for the request's completion.
+fn pages_done(pages: &[usize], offset: usize, len: usize) {
+    let gathered = GATHER.with_borrow_mut(|g| {
+        g.as_mut()
+            .map(|w| w.add_pages(pages, offset, len))
+            .is_some()
+    });
+    if !gathered {
+        super::xmem::pages_written(pages, offset, len);
+    }
+}
+
+/// As [`pages_done`], for writes already looked up.
+fn written_done(written: super::xmem::Written) {
+    let rest = GATHER.with_borrow_mut(|g| match g.as_mut() {
+        Some(w) => {
+            w.merge(written);
+            None
+        }
+        None => Some(written),
+    });
+    if let Some(written) = rest {
+        written.notify();
+    }
+}
+
+/// Tells a batch ([`Scheduler::settle`], [`close_lane`]).
+fn tell_batch(written: super::xmem::Written) {
+    if written.is_empty() {
+        return;
+    }
+    let (adds, ranges) = written.counts();
+    BATCH[0].fetch_add(1, Ordering::Relaxed);
+    BATCH[1].fetch_add(adds, Ordering::Relaxed);
+    BATCH[2].fetch_add(ranges as u64, Ordering::Relaxed);
+    prof::timed(Phase::BatchNotify, 0, || written.notify());
 }
 
 impl Lanes {
@@ -617,6 +771,33 @@ impl Lanes {
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
+        }
+        // Every 10 s, at info: where the workers' time went (zlib against
+        // BCPack against reads against the GPU side's notices) and where
+        // the bytes went, in core-equivalents and MB.
+        self.info.0 += 1;
+        self.info.1 += u64::from(job.request.destination_size);
+        let info_since = *self.info.2.get_or_insert(started);
+        let info_elapsed = info_since.elapsed();
+        if info_elapsed.as_secs() >= 10 {
+            let batch = if batch_notify() {
+                let b: Vec<u64> = BATCH.iter().map(|b| b.load(Ordering::Relaxed)).collect();
+                format!(
+                    " batch: flushes={} reqs={} ranges={} statuses={}",
+                    b[0], b[1], b[2], b[3]
+                )
+            } else {
+                String::new()
+            };
+            tracing::info!(
+                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}",
+                info_elapsed.as_secs_f64(),
+                self.info.0,
+                self.info.1 as f64 / 1e6,
+                prof::info_line(info_elapsed),
+                batch
+            );
+            self.info = Default::default();
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -686,15 +867,36 @@ impl Lanes {
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    /// A request is done; `written` is what it wrote through views of our
+    /// own and has not told (`VICTORY_VK_DS_BATCH_NOTIFY`), which the lane
+    /// tells before the next status entry behind it. Leaves anything
+    /// readied for [`Scheduler::settle`]. Returns writes it could not leave
+    /// on a lane, for the caller to tell after letting the lock go.
+    #[must_use]
+    fn finish(
+        &mut self,
+        job: &Job,
+        result: Result<(), HRESULT>,
+        written: super::xmem::Written,
+    ) -> super::xmem::Written {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
+            if !written.is_empty() {
+                if lane.written.is_empty() {
+                    lane.written_since = Some(std::time::Instant::now());
+                }
+                lane.written.merge(written);
+            }
             lane.flush();
+            return Default::default();
         }
+        // Not reachable (a lane is removed only once nothing runs on it),
+        // but never lost: told by the caller.
+        written
     }
 
     /// Moves a queue's enqueued commands to the workers (the title's
@@ -774,20 +976,46 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            written: Default::default(),
+            written_since: None,
+            ready_written: Default::default(),
+            ready_statuses: Vec::new(),
+            flushing: false,
         }
     }
 
-    /// Requests and status entries held, submitted or not.
+    /// Requests and status entries held, submitted or not (a status entry
+    /// ready but not yet written counts until it is).
     fn entries(&self) -> usize {
         self.unsubmitted.len()
             + self.held.len()
             + self.reads.len()
             + self.statuses.len()
             + self.running.len()
+            + self.ready_statuses.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Writes the status entries whose earlier reads have all finished;
+    /// with `VICTORY_VK_DS_BATCH_NOTIFY`, readies them instead, behind every
+    /// write gathered so far ([`Scheduler::settle`] tells those, then writes
+    /// them). Gathered writes are readied too when nothing on the queue
+    /// runs or waits to (no status entry may come to tell them), or they
+    /// are 50 ms old, or 1024 requests' worth.
     fn flush(&mut self) {
+        self.flush_statuses();
+        if !self.written.is_empty() {
+            let idle = self.reads.is_empty() && self.running.is_empty();
+            let old = self
+                .written_since
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(50));
+            if idle || old || self.written.counts().0 >= 1024 {
+                self.ready_written.merge(std::mem::take(&mut self.written));
+                self.written_since = None;
+            }
+        }
+    }
+
+    fn flush_statuses(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting
@@ -804,9 +1032,18 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let hr = first.unwrap_or(S_OK);
+            if batch_notify() {
+                // Every read before it has finished and left its writes in
+                // `written`: they are told first.
+                if !self.written.is_empty() {
+                    self.ready_written.merge(std::mem::take(&mut self.written));
+                    self.written_since = None;
+                }
+                self.ready_statuses.push((status, hr));
+            } else {
+                status.entry().store(hr, Ordering::Release);
+            }
         }
     }
 }
@@ -838,14 +1075,29 @@ fn close_lane(id: u64) {
     lane.held.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+    while lanes
+        .lanes
+        .get(&id)
+        .is_some_and(|l| !l.running.is_empty() || l.flushing)
+    {
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    lanes.lanes.remove(&id);
+    // What finished reads wrote is told, and status entries already
+    // readied are written, as they would have been without batching.
+    let lane = lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    if let Some(mut lane) = lane {
+        let mut written = std::mem::take(&mut lane.ready_written);
+        written.merge(std::mem::take(&mut lane.written));
+        tell_batch(written);
+        for (status, hr) in std::mem::take(&mut lane.ready_statuses) {
+            status.entry().store(hr, Ordering::Release);
+        }
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -958,6 +1210,7 @@ fn queue(this: QueueRef, command: Command) {
             }
             lanes.submit(id);
             scheduler.work.notify_all();
+            lanes = scheduler.settle(lanes, id);
         }
         lanes = scheduler
             .finished
@@ -972,6 +1225,7 @@ fn queue(this: QueueRef, command: Command) {
         let capacity = lane.capacity;
         let reads = lanes.submit_as(id, false);
         let held = lanes.lanes.get(&id).map_or(0, |l| l.held.len());
+        let lanes = scheduler.settle(lanes, id);
         scheduler.wake(lanes, reads);
         let n = AUTO_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
@@ -1263,11 +1517,33 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        prof::kind(0, len);
+        let at = request.destination as usize;
+        // `VICTORY_VK_DS_PLAIN_VIEW`: memory that is a view of physical
+        // pages is written through a view of our own, as a page
+        // destination, so no guard over the title's address faults.
+        if plain_view()
+            && let Some((mut window, written)) = super::xmem::address_window(at, len)
+        {
+            prof::plain_in_view(len);
+            let filled = prof::writing_to(Dest::Pages, || fill(window.bytes())).map(drop);
+            drop(window);
+            prof::timed(Phase::PageNotify, 0, || written_done(written));
+            return filled;
+        }
+        // Otherwise, for the 10 s summary, one in eight is looked up (the
+        // page table's lock is the title's mapping calls' too).
+        static SAMPLE: AtomicU32 = AtomicU32::new(0);
+        if !plain_view()
+            && SAMPLE.fetch_add(1, Ordering::Relaxed) % 8 == 0
+            && super::xmem::in_view(at)
+        {
+            prof::plain_in_view(len * 8);
+        }
         // Opens the guarded blocks and tells the GPU side a placed texture
         // there changes. `fill` writes from user mode (a file read is read
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
-        prof::kind(0, len);
         let writing = prof::timed(Phase::PlainOpen, 0, || {
             victory_gpu::kernel_will_write(request.destination as usize, len)
         });
@@ -1306,9 +1582,7 @@ fn into_destination(
         // learn of the bytes only from this (upstream c75fdba, fork PR
         // #571). After a decode that failed part way too: what it wrote
         // is there.
-        prof::timed(Phase::PageNotify, 0, || {
-            super::xmem::pages_written(pages, offset, len)
-        });
+        prof::timed(Phase::PageNotify, 0, || pages_done(pages, offset, len));
         return filled;
     }
     prof::kind(2, len);
@@ -1354,9 +1628,7 @@ fn into_destination(
             );
         }
         // As above, after the write that succeeded.
-        prof::timed(Phase::PageNotify, 0, || {
-            super::xmem::pages_written(pages, offset, n)
-        });
+        prof::timed(Phase::PageNotify, 0, || pages_done(pages, offset, n));
         Ok(())
     } else {
         let given_up = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;
@@ -1679,7 +1951,65 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            info: Default::default(),
             workers: 4,
+        }
+    }
+
+    /// `Lanes::finish` with nothing written, then (with
+    /// `VICTORY_VK_DS_BATCH_NOTIFY`) the readied status entries written, as
+    /// `Scheduler::settle` would.
+    fn finish_now(lanes: &mut Lanes, job: &Job, result: Result<(), HRESULT>) {
+        let orphan = lanes.finish(job, result, Default::default());
+        assert!(orphan.is_empty());
+        for lane in lanes.lanes.values_mut() {
+            for (status, hr) in std::mem::take(&mut lane.ready_statuses) {
+                status.entry().store(hr, Ordering::Release);
+            }
+        }
+    }
+
+    /// Ranges merge in a page: overlapping and touching ones become one,
+    /// apart ones stay apart, in order.
+    #[test]
+    fn written_ranges_merge() {
+        let mut r = Vec::new();
+        for (lo, hi) in [(100, 200), (300, 400), (200, 250), (390, 500), (0, 10)] {
+            super::super::xmem::merge_range(&mut r, lo, hi);
+        }
+        assert_eq!(r, vec![(0, 10), (100, 250), (300, 500)]);
+        super::super::xmem::merge_range(&mut r, 5, 320);
+        assert_eq!(r, vec![(0, 500)]);
+    }
+
+    /// With `VICTORY_VK_DS_BATCH_NOTIFY`, a status entry is readied (not
+    /// written) and every write before it is readied ahead of it; writes
+    /// after the last status entry are readied once nothing runs.
+    #[test]
+    fn batched_statuses_wait_behind_their_writes() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let lane = l.lanes.get_mut(&0).unwrap();
+        // Hand-made: a status ready after its reads, as `flush` sees it.
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        let entries = unsafe { &(*array).state.entries };
+        entries[0].store(E_PENDING, Ordering::Release);
+        lane.statuses.push_back((5, Status { array, index: 0 }));
+        lane.running.insert(3);
+        lane.flush();
+        // A read before it still runs: nothing is ready.
+        assert!(lane.ready_statuses.is_empty() && lane.ready_written.is_empty());
+        lane.running.clear();
+        if batch_notify() {
+            lane.flush();
+            assert_eq!(lane.ready_statuses.len(), 1);
+            assert_eq!(result(array.cast(), 0), E_PENDING);
+        } else {
+            lane.flush();
+            assert!(lane.ready_statuses.is_empty());
+            assert_eq!(result(array.cast(), 0), S_OK);
         }
     }
 
@@ -1708,7 +2038,7 @@ mod tests {
         for _ in 0..330 {
             let job = l.start().unwrap();
             started[job.lane as usize] += 1;
-            l.finish(&job, Ok(()));
+            finish_now(&mut l, &job, Ok(()));
         }
         // Normal gets about a tenth of what high and real-time get together.
         assert_eq!(started[1] + started[2], 300, "{started:?}");
@@ -1726,7 +2056,7 @@ mod tests {
         l.submit(0);
         let first = l.start().unwrap();
         assert!(l.start().is_none(), "60 + 60 > 100");
-        l.finish(&first, Ok(()));
+        finish_now(&mut l, &first, Ok(()));
         let second = l.start().unwrap();
         let raw = l.start().unwrap();
         assert_eq!((second.staging, raw.staging), (60, 0));
@@ -1734,7 +2064,7 @@ mod tests {
         read(&mut l, 0, ZLIB, 500);
         l.submit(0);
         assert!(l.start().is_none());
-        l.finish(&second, Ok(()));
+        finish_now(&mut l, &second, Ok(()));
         assert!(l.start().is_some());
     }
 
@@ -1759,11 +2089,11 @@ mod tests {
         l.submit(0);
         let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
         // The last read and the first finish; the second then fails.
-        l.finish(&jobs[2], Ok(()));
-        l.finish(&jobs[0], Ok(()));
+        finish_now(&mut l, &jobs[2], Ok(()));
+        finish_now(&mut l, &jobs[0], Ok(()));
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         assert_eq!(results(), (E_PENDING, E_PENDING));
-        l.finish(&jobs[1], Err(INVALID_DATA));
+        finish_now(&mut l, &jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
     }
 
@@ -1920,14 +2250,14 @@ mod tests {
         let plain = l.start().unwrap();
         assert_eq!(plain.request.options, 0);
         assert!(l.start().is_none());
-        l.finish(&plain, Ok(()));
+        finish_now(&mut l, &plain, Ok(()));
         assert_eq!(l.lanes[&0].held.len(), 2);
         l.submit(0);
         let paged = l.start().unwrap();
         assert_eq!(paged.request.options, PAGE_DESTINATION);
         assert!(l.lanes[&0].held.is_empty());
         assert!(!l.lanes[&0].statuses.is_empty());
-        l.finish(&paged, Ok(()));
+        finish_now(&mut l, &paged, Ok(()));
         assert!(l.lanes[&0].statuses.is_empty());
     }
 

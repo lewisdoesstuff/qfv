@@ -583,6 +583,43 @@ pub(super) fn storage_written(pages: &[usize], offset: usize, len: usize) {
     }
 }
 
+/// [`storage_written`] for bytes `[lo, hi)` of each page, already looked
+/// up (`super::Written`).
+pub(super) fn storage_written_slices(ranges: &[(Slice, usize, usize)]) {
+    if LIVE.load(Relaxed) == 0 {
+        return;
+    }
+    let mut copies: Vec<(Slice, usize, usize, usize)> = Vec::new();
+    {
+        let physical = super::physical();
+        for (slice, lo, hi) in ranges {
+            let Some(addresses) = physical.shown.get(&slice.key(0)) else {
+                continue;
+            };
+            for &at in addresses {
+                if physical.homed.contains_key(&at) {
+                    copies.push((slice.clone(), at, *lo, *hi));
+                }
+            }
+        }
+    }
+    for (slice, at, lo, hi) in copies {
+        let Some(mut view) = View::map(&slice, 1) else {
+            continue;
+        };
+        // SAFETY: our view of a page and the arena's page at `at`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                view.bytes(lo, hi - lo).as_ptr(),
+                (at + lo) as *mut u8,
+                hi - lo,
+            )
+        };
+        let n = count(STORAGE);
+        event("DirectStorage wrote a page the ring shows", at, n, false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::*;
