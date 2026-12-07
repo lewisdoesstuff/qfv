@@ -62,6 +62,29 @@ pub(crate) fn listed(n: u64) -> bool {
 /// The frame a `capture-now` file asked for (0: none).
 static TRIGGERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Inclusive-exclusive `[start, end)` burst window triggered by
+/// `VICTORY_BENCH_CAPTURE_BURST` on each benchmark segment start.
+static BURST_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURST_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Arms a consecutive frame-capture burst `[from_frame, from_frame + count)`.
+pub(crate) fn trigger_burst(from_frame: u64, count: u64) {
+    if count == 0 || folder().is_none() {
+        return;
+    }
+    BURST_START.store(from_frame, std::sync::atomic::Ordering::Relaxed);
+    BURST_END.store(
+        from_frame.saturating_add(count),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+#[inline]
+fn in_burst(n: u64) -> bool {
+    let end = BURST_END.load(std::sync::atomic::Ordering::Acquire);
+    end != 0 && n < end && n >= BURST_START.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// At the present of frame `frame`: a file named `capture-now` in the
 /// capture folder (which it removes) lists the next frame, as if it were in
 /// `VICTORY_CAPTURE_FRAMES`, to capture a scene whose frame number is not
@@ -255,7 +278,9 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 #[cfg(not(feature = "diagnostics"))]
 pub(crate) fn wanted(n: u64) -> bool {
     n != 0
-        && (TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n || named(n))
+        && (TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n
+            || in_burst(n)
+            || named(n))
         && folder().is_some()
 }
 
@@ -302,7 +327,12 @@ pub(crate) fn wanted(n: u64) -> bool {
         && n > first
         && (n - first).is_multiple_of(world_every());
     folder().is_some()
-        && (n.is_power_of_two() || listed(n) || before_world || in_world || in_range(n))
+        && (n.is_power_of_two()
+            || listed(n)
+            || in_burst(n)
+            || before_world
+            || in_world
+            || in_range(n))
 }
 
 /// Whether frame `n` lies in `VICTORY_CAPTURE_RANGE` (`first-last`, both

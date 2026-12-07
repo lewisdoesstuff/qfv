@@ -629,6 +629,24 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
         (now - start).as_secs_f64(),
         engine_ms()
     );
+    #[cfg(windows)]
+    {
+        static BURST: std::sync::OnceLock<(u64, u32)> = std::sync::OnceLock::new();
+        let &(count, lap) = BURST.get_or_init(|| {
+            let n = std::env::var("VICTORY_BENCH_CAPTURE_BURST")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let l = std::env::var("VICTORY_BENCH_CAPTURE_LAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(1);
+            (n, l)
+        });
+        if count > 0 && at.lap == lap {
+            crate::capture::trigger_burst(presents.saturating_add(10), count);
+        }
+    }
     let mut g = Segment {
         at,
         began: now,
