@@ -97,6 +97,9 @@ mod residency;
 // WP-M17: residency able to go live: the presence feed, the budget feed, the
 // use stamps (`tests/presence.rs`).
 mod presence;
+// Retirement of dead superseded textures and the lean audit
+// (`tests/retire.rs`).
+mod retire;
 
 // ---- descriptions (the decode tests' helpers) ----
 

@@ -2890,10 +2890,52 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
 /// slots that name it now (0: none). One lock per shard for the whole slice.
 pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
     let mut totals = vec![0u32; keys.len()];
+    // A key in no bucket of `KEY_REFS` is in no shard: 0 without a lookup.
+    let asked: Vec<usize> = (0..keys.len())
+        .filter(|&i| {
+            KEY_REFS[key_ref_bucket(&keys[i].0)].load(std::sync::atomic::Ordering::Acquire) != 0
+        })
+        .collect();
+    if asked.is_empty() {
+        return totals;
+    }
+    // Many keys (the audit asks about every superseded texture: ~200k in run
+    // 1624, which was 64 shards x 200k lookups): each shard's `by_key` is
+    // copied once under its lock and matched against the keys outside it.
+    if asked.len() > SLOTS_NAMING_SNAPSHOT_MIN {
+        let mut want: victory_mem::fxhash::FxHashMap<TexKey, Vec<usize>> = Default::default();
+        want.reserve(asked.len());
+        for &i in &asked {
+            want.entry(keys[i].0).or_default().push(i);
+        }
+        let mut snap: Vec<(TexKey, u64, u32)> = Vec::new();
+        for s in rev_shards() {
+            snap.clear();
+            {
+                let rev = s.lock().unwrap_or_else(|e| e.into_inner());
+                snap.extend(
+                    rev.by_key
+                        .iter()
+                        .map(|(k, e)| (*k, e.id, e.slots.len() as u32)),
+                );
+            }
+            for &(k, eid, n) in &snap {
+                if let Some(at) = want.get(&k) {
+                    for &i in at {
+                        if eid == 0 || eid == keys[i].1 {
+                            totals[i] += n;
+                        }
+                    }
+                }
+            }
+        }
+        return totals;
+    }
     for s in rev_shards() {
         let rev = s.lock().unwrap_or_else(|e| e.into_inner());
-        for (dst, (key, id)) in totals.iter_mut().zip(keys) {
-            *dst += rev
+        for &i in &asked {
+            let (key, id) = &keys[i];
+            totals[i] += rev
                 .by_key
                 .get(key)
                 .filter(|e| e.id == 0 || e.id == *id)
@@ -2902,6 +2944,9 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
     }
     totals
 }
+
+/// [`slots_naming`] snapshots each shard's key map above this many keys.
+const SLOTS_NAMING_SNAPSHOT_MIN: usize = 2048;
 
 /// The texture of `key` was released (`Drop for Resource`, step 3 of
 /// [`crate::vk_tex::Textures::release`]): its slots leave the reverse map at

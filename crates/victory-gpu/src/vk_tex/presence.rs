@@ -453,15 +453,24 @@ impl Textures {
     ) {
         let frame = card.frame();
         let n = self.shrink_frames_now();
-        let due: Vec<(TextureId, ShrinkWait)> = lock(&self.resid)
-            .shrink_wait
-            .iter()
-            .filter(|(_, w)| {
-                let waited = frame.wrapping_sub(w.since);
-                waited >= n && waited <= i32::MAX as u32
-            })
-            .map(|(id, w)| (*id, *w))
-            .collect();
+        let due: Vec<(TextureId, ShrinkWait)> = {
+            let r = &mut *lock(&self.resid);
+            // A wait of 0 frames makes a new entry due at once: always walk.
+            if n > 0 && r.shrinks_scanned == Some((frame, n)) {
+                return;
+            }
+            r.shrinks_scanned = None;
+            r.shrink_wait
+                .iter()
+                .filter(|(_, w)| {
+                    let waited = frame.wrapping_sub(w.since);
+                    waited >= n && waited <= i32::MAX as u32
+                })
+                .map(|(id, w)| (*id, *w))
+                .collect()
+        };
+        // Every due entry handled (gone from the map): nothing due is left.
+        let mut complete = true;
         for (id, w) in due {
             let gone = || {
                 lock(&self.resid).shrink_wait.remove(&id);
@@ -477,9 +486,11 @@ impl Textures {
                 continue;
             }
             if !may(*done) {
+                complete = false;
                 break;
             }
             if self.has_pending(id) {
+                complete = false;
                 continue;
             }
             match self.start_swap(card, id, to, 0) {
@@ -499,8 +510,11 @@ impl Textures {
                     rep.refused += 1;
                 }
                 Started::Skipped => gone(),
-                Started::Waits => {}
+                Started::Waits => complete = false,
             }
+        }
+        if complete {
+            lock(&self.resid).shrinks_scanned = Some((frame, n));
         }
     }
 

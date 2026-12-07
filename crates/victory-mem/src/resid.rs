@@ -44,6 +44,7 @@
 //! resident).
 
 use crate::fxhash::FxHashMap as HashMap;
+use crate::fxhash::FxHashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -141,6 +142,23 @@ struct Inner {
     /// The newest frame any stamp named (wrapping order).
     clock: u32,
     any_stamp: bool,
+    /// The tracked textures an eviction can shrink (resident levels above
+    /// the floor), kept in step with `resident_first` by `track`, `forget`
+    /// and `set_resident`. `pick_evictions` walks only these: run 1624 had
+    /// ~227k tracked textures, most of them already at their floor (held
+    /// small superseded ones), and the full walk under this lock was the
+    /// residency step's largest part (`ev`, ~500 ms per 10 s on the title
+    /// thread).
+    shrinkable: FxHashSet<TextureId>,
+}
+
+/// `shrinkable` after `tex`'s `resident_first` changed.
+fn sync_shrinkable(shrinkable: &mut FxHashSet<TextureId>, t: TextureId, tex: &Tex) {
+    if tex.resident_first.is_some_and(|f| f < tex.floor()) {
+        shrinkable.insert(t);
+    } else {
+        shrinkable.remove(&t);
+    }
 }
 
 /// Slots of the lock-free use table (WP-M17): a power of two.
@@ -254,6 +272,8 @@ impl ResidencyPolicy {
         if let Some(old) = g.textures.insert(t, tex) {
             g.total -= old.resident_bytes;
         }
+        // Nothing resident yet: not shrinkable.
+        g.shrinkable.remove(&t);
     }
 
     /// Stops tracking `t` (destroyed).
@@ -262,6 +282,7 @@ impl ResidencyPolicy {
         if let Some(old) = g.textures.remove(&t) {
             g.total -= old.resident_bytes;
         }
+        g.shrinkable.remove(&t);
     }
 
     /// The title's bytes of `level` are now present (mapped and written) or
@@ -285,7 +306,10 @@ impl ResidencyPolicy {
     pub fn set_resident(&self, t: TextureId, first: Option<u32>) {
         let mut g = self.lock();
         let Inner {
-            textures, total, ..
+            textures,
+            total,
+            shrinkable,
+            ..
         } = &mut *g;
         let Some(tex) = textures.get_mut(&t) else {
             return;
@@ -295,6 +319,7 @@ impl ResidencyPolicy {
         *total = *total - tex.resident_bytes + bytes;
         tex.resident_first = first;
         tex.resident_bytes = bytes;
+        sync_shrinkable(shrinkable, t, tex);
     }
 
     pub fn resident(&self, t: TextureId) -> Option<Resident> {
@@ -460,10 +485,17 @@ impl ResidencyPolicy {
             return out;
         }
         let g = self.lock();
-        // (age, id, freeable bytes): never-stamped textures are the oldest of
-        // all.
-        let mut eligible: Vec<(u64, TextureId, &Tex, u64)> = Vec::new();
-        for (&id, tex) in &g.textures {
+        // (freeable bytes, age, id), as a max-heap in the order below:
+        // never-stamped textures are the oldest of all. Only the shrinkable
+        // set is walked (the others hold nothing above their floor), and the
+        // heap is built in O(n) and popped only until `bytes` is reached, in
+        // place of a full sort: the same evictions, in the same order.
+        let mut eligible: Vec<(u64, u64, std::cmp::Reverse<TextureId>)> =
+            Vec::with_capacity(g.shrinkable.len());
+        for &id in &g.shrinkable {
+            let Some(tex) = g.textures.get(&id) else {
+                continue;
+            };
             let Some(first) = tex.resident_first else {
                 continue;
             };
@@ -484,13 +516,14 @@ impl ResidencyPolicy {
             let freeable: u64 = tex.level_bytes[first as usize..tex.floor() as usize]
                 .iter()
                 .sum();
-            eligible.push((age, id, tex, freeable));
+            eligible.push((freeable, age, std::cmp::Reverse(id)));
         }
-        eligible.sort_unstable_by_key(|&(age, id, _, freeable)| {
-            (std::cmp::Reverse(freeable), std::cmp::Reverse(age), id)
-        });
+        let mut heap = std::collections::BinaryHeap::from(eligible);
         let mut freed = 0u64;
-        'textures: for (_, id, tex, _) in eligible {
+        'textures: while let Some((_, _, std::cmp::Reverse(id))) = heap.pop() {
+            let Some(tex) = g.textures.get(&id) else {
+                continue;
+            };
             let first = tex.resident_first.unwrap_or(0);
             for level in first..tex.floor() {
                 let b = tex.level_bytes[level as usize];
@@ -1084,5 +1117,123 @@ mod tests {
         assert_eq!(p.clock(), 12);
         p.stamp(&[all[0]], 5); // a late, older stamp
         assert_eq!(p.clock(), 12);
+    }
+
+    /// The shrinkable index and the heap pick give exactly what the old full
+    /// walk and full sort gave, over a mix of textures at their floor, held
+    /// whole, untouched, forgotten and re-tracked.
+    #[test]
+    fn pick_evictions_matches_the_full_sort() {
+        // The old pick, from `resident` reads of every id.
+        fn reference(
+            p: &ResidencyPolicy,
+            ids: &[TextureId],
+            levels: &[Vec<u64>],
+            tails: &[u32],
+            now: u32,
+            min_age: u32,
+            bytes: u64,
+        ) -> Vec<Eviction> {
+            let mut el: Vec<(u64, TextureId, usize, u64, u32)> = Vec::new();
+            for (k, &id) in ids.iter().enumerate() {
+                let g = p.lock();
+                let Some(tex) = g.textures.get(&id) else {
+                    continue;
+                };
+                let Some(first) = tex.resident_first else {
+                    continue;
+                };
+                let floor = floor_level(levels[k].len() as u32, tails[k]);
+                if first >= floor {
+                    continue;
+                }
+                let age = match p.last_use(id, tex) {
+                    Some(l) => {
+                        let a = now.wrapping_sub(l);
+                        if a < min_age || a > i32::MAX as u32 {
+                            continue;
+                        }
+                        u64::from(a)
+                    }
+                    None => u64::MAX,
+                };
+                let free: u64 = levels[k][first as usize..floor as usize].iter().sum();
+                el.push((age, id, k, free, first));
+            }
+            el.sort_unstable_by_key(|&(age, id, _, f, _)| {
+                (std::cmp::Reverse(f), std::cmp::Reverse(age), id)
+            });
+            let mut out = Vec::new();
+            let mut freed = 0u64;
+            't: for (_, id, k, _, first) in el {
+                let floor = floor_level(levels[k].len() as u32, tails[k]);
+                for l in first..floor {
+                    let b = levels[k][l as usize];
+                    out.push(Eviction {
+                        texture: id,
+                        new_first: l + 1,
+                        freed: b,
+                    });
+                    freed += b;
+                    if freed >= bytes {
+                        break 't;
+                    }
+                }
+            }
+            out
+        }
+        let p = ResidencyPolicy::new();
+        let mut seed = 0x9e37_79b9_u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let n = 400;
+        let ids: Vec<TextureId> = (1..=n).map(TextureId).collect();
+        let mut levels = Vec::new();
+        let mut tails = Vec::new();
+        for &id in &ids {
+            let count = 1 + rnd() % 6;
+            // Few distinct sizes, so the age and id tie-breaks are exercised.
+            let lv: Vec<u64> = (0..count)
+                .map(|l| 1u64 << (2 * (count - l) + rnd() % 2))
+                .collect();
+            let tail = rnd() % (count + 1);
+            p.track(id, &lv, tail);
+            match rnd() % 5 {
+                0 => {}
+                1 => p.set_resident(id, Some(0)),
+                2 => p.set_resident(id, Some(floor_level(count, tail))),
+                _ => p.set_resident(id, Some(rnd() % count)),
+            }
+            match rnd() % 4 {
+                0 => {}
+                1 => p.note_use(id, rnd() % 200),
+                _ => p.stamp(&[id], rnd() % 200),
+            }
+            levels.push(lv);
+            tails.push(tail);
+        }
+        // Some forgotten, some tracked again (nothing resident after).
+        for k in (0..n as usize).step_by(37) {
+            p.forget(ids[k]);
+        }
+        for k in (5..n as usize).step_by(41) {
+            p.track(ids[k], &levels[k].clone(), tails[k]);
+        }
+        for (now, min_age, bytes) in [
+            (200, 20, 1),
+            (200, 20, 5000),
+            (250, 0, u64::MAX),
+            (210, 120, 700),
+        ] {
+            assert_eq!(
+                p.pick_evictions(now, min_age, bytes),
+                reference(&p, &ids, &levels, &tails, now, min_age, bytes),
+                "now {now} min_age {min_age} bytes {bytes}"
+            );
+        }
     }
 }

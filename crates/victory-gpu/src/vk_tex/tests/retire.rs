@@ -1,0 +1,167 @@
+//! Retirement of dead superseded textures (`vk_tex/retire.rs`) and the lean
+//! audit, through the fake card of the parent module.
+
+use super::*;
+
+/// An old texture over `addr(1)` with a newer one over the same source; the
+/// audit has run (the old one is superseded, no slot names either).
+fn superseded_pair() -> (Arc<Textures>, Arc<FakeCard>, Arc<VkTexture>, Arc<VkTexture>) {
+    let (t, card) = setup();
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    let old = make(&t, 1);
+    let new = over(&t, 101, 1);
+    t.audit();
+    assert!(old.superseded() && !new.superseded());
+    (t, card, old, new)
+}
+
+/// The audit's candidates: superseded, covered whole, sampled-only, no slot,
+/// old enough (or never named).
+#[test]
+fn retire_candidates_follow_the_audit_figures() {
+    let (_t, _card, old, new) = superseded_pair();
+    let live = vec![old.clone(), new.clone()];
+    let item = |id: u32, superseded: bool, slots: Option<u32>, last_use: Option<u32>| audit::Item {
+        id,
+        superseded,
+        covered: superseded,
+        eligible: true,
+        slots,
+        last_use,
+        ..audit::Item::default()
+    };
+    let ids = |v: Vec<Arc<VkTexture>>| v.iter().map(|a| a.texture_id()).collect::<Vec<_>>();
+    // Never named, no slot: a candidate; the newer one is not superseded.
+    let items = [item(1, true, Some(0), None), item(2, false, Some(0), None)];
+    assert_eq!(
+        ids(crate::vk_tex::retire::candidates_with(
+            &live, &items, 1000, 600, 10
+        )),
+        vec![old.texture_id()]
+    );
+    // A slot names it, or the slots are not known: not a candidate.
+    for slots in [Some(1), None] {
+        let items = [item(1, true, slots, None), item(2, false, Some(0), None)];
+        assert!(crate::vk_tex::retire::candidates_with(&live, &items, 1000, 600, 10).is_empty());
+    }
+    // Named 599 frames back: too young; 600: old enough.
+    let items = [
+        item(1, true, Some(0), Some(401)),
+        item(2, false, Some(0), None),
+    ];
+    assert!(crate::vk_tex::retire::candidates_with(&live, &items, 1000, 600, 10).is_empty());
+    let items = [
+        item(1, true, Some(0), Some(400)),
+        item(2, false, Some(0), None),
+    ];
+    assert_eq!(
+        crate::vk_tex::retire::candidates_with(&live, &items, 1000, 600, 10).len(),
+        1
+    );
+    // Partly covered: not a candidate.
+    let mut items = [item(1, true, Some(0), None), item(2, false, Some(0), None)];
+    items[0].covered = false;
+    assert!(crate::vk_tex::retire::candidates_with(&live, &items, 1000, 600, 10).is_empty());
+    // A copy source: not a candidate.
+    old.copy_src.store(true, Relaxed);
+    let items = [item(1, true, Some(0), None), item(2, false, Some(0), None)];
+    assert!(crate::vk_tex::retire::candidates_with(&live, &items, 1000, 600, 10).is_empty());
+}
+
+/// Unlinked at one pass (no lookup finds it), checked at the next (no slot
+/// named it meanwhile), dropped at a title entry, retired by the drain.
+#[test]
+fn a_superseded_texture_no_slot_names_is_unlinked_then_retired() {
+    let (t, card, old, new) = superseded_pair();
+    let id = old.texture_id();
+    let retired0 = t.counters().retired;
+    t.retire_pass(&*card, vec![old.clone()]);
+    assert!(t.lookup(&key(1)).is_none());
+    assert!(t.by_id(id).is_none());
+    assert!(t.lookup(&key(101)).is_some(), "the newer one stays");
+    assert_eq!(t.retire_counts()[0], 1, "unlinked");
+    // A second pass: nothing named it, so it is ready to drop.
+    t.retire_pass(&*card, Vec::new());
+    let c = t.retire_counts();
+    assert_eq!((c[5], c[6]), (0, 1), "limbo, ready: {c:?}");
+    t.retire_drops(8);
+    assert_eq!(t.retire_counts()[3], 1, "dropped");
+    // Our own Arc is the last one: its drop queues the retire.
+    drop(old);
+    t.drain_dead();
+    assert_eq!(t.counters().retired, retired0 + 1);
+    // The key names nothing now: the title naming the resource again makes a
+    // fresh texture.
+    let again = make(&t, 1);
+    assert_ne!(again.texture_id(), id);
+    drop((again, new));
+}
+
+/// A slot named it between the two passes and its key has no texture: it goes
+/// back into the tables unchanged.
+#[test]
+fn a_texture_named_while_unlinked_is_relinked() {
+    let (t, card, old, _new) = superseded_pair();
+    t.retire_pass(&*card, vec![old.clone()]);
+    assert!(t.lookup(&key(1)).is_none());
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.retire_pass(&*card, Vec::new());
+    let found = t.lookup(&key(1)).expect("back in the table");
+    assert!(Arc::ptr_eq(&found, &old));
+    assert!(t.by_id(old.texture_id()).is_some());
+    let c = t.retire_counts();
+    assert_eq!(
+        (c[1], c[5], c[6]),
+        (1, 0, 0),
+        "relinked, limbo, ready: {c:?}"
+    );
+}
+
+/// A slot named it between the two passes and a fresh texture of the key was
+/// made meanwhile: the key's slots are re-pointed at the fresh one and the old
+/// one goes.
+#[test]
+fn a_texture_named_while_unlinked_with_a_fresh_one_is_repointed() {
+    let (t, card, old, _new) = superseded_pair();
+    t.retire_pass(&*card, vec![old.clone()]);
+    let fresh = make(&t, 1);
+    assert!(!Arc::ptr_eq(&fresh, &old));
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.retire_pass(&*card, Vec::new());
+    let c = t.retire_counts();
+    assert_eq!((c[2], c[6]), (1, 1), "repointed, ready: {c:?}");
+    assert!(Arc::ptr_eq(&t.lookup(&key(1)).unwrap(), &fresh));
+}
+
+/// A candidate the title released, or no longer superseded, is not unlinked.
+#[test]
+fn a_released_texture_is_not_unlinked() {
+    let (t, card, old, _new) = superseded_pair();
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    t.retire_pass(&*card, vec![old.clone()]);
+    assert_eq!(t.retire_counts()[0], 0);
+}
+
+/// The lean audit (the default outside tests) reads the same superseded
+/// flags and retirable figures; the clusters stay empty.
+#[test]
+fn the_lean_audit_keeps_the_superseded_figures() {
+    let (t, card) = setup();
+    card.image_bytes.store(MIB, Relaxed);
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    let (o1, o2) = (make(&t, 1), make(&t, 2));
+    let (n1, n2) = (over(&t, 101, 1), over(&t, 102, 2));
+    card.policy.note_use(n1.texture_id(), 1000); // the clock
+    let (full, _, _) = t.audit();
+    t.audit_full.store(false, Relaxed);
+    for a in [&o1, &o2, &n1, &n2] {
+        a.superseded.store(false, Relaxed);
+    }
+    let (lean, _, _) = t.audit();
+    assert!(o1.superseded() && o2.superseded() && !n1.superseded() && !n2.superseded());
+    assert_eq!(lean.sup.direct, full.sup.direct);
+    assert_eq!(lean.sup.retirable_by_age, full.sup.retirable_by_age);
+    assert_eq!(lean.live, full.live);
+    assert_eq!(lean.same_shape.clusters, 0);
+    assert_eq!(full.same_shape.clusters, 2);
+}

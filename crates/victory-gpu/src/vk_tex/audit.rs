@@ -321,6 +321,30 @@ pub(crate) fn analyse(items: &mut [Item]) -> Report {
     r
 }
 
+/// The audit without its diagnostic parts (the default since run 1624, where
+/// the full pass took ~1 s every 5 s over ~227k textures): the live counts and
+/// the superseded flags the stale and shrink decisions read; no overlap
+/// clusters (so no `old`), and the unmapped figures stay 0 (the caller does
+/// not read the page tables). `VICTORY_VK_TEX_BUDGET_VERBOSE=1` runs
+/// [`analyse`].
+pub(crate) fn analyse_lean(items: &mut [Item]) -> Report {
+    let mut r = Report::default();
+    for it in items.iter() {
+        r.live += 1;
+        if it.placed {
+            r.placed += 1;
+        } else {
+            r.resource += 1;
+        }
+        if !it.source {
+            r.no_source += 1;
+        }
+        r.image_bytes += it.image_bytes;
+    }
+    mark_superseded(items);
+    r
+}
+
 const MB: u64 = 1 << 20;
 
 /// The table's all-time counts: textures made, released by the title, and
@@ -628,6 +652,59 @@ mod tests {
                 (3, false, false, false)
             ]
         );
+    }
+
+    /// The lean pass sets the same superseded and covered flags and the same
+    /// live counts as the full one; only the clusters (`old`) and the unmapped
+    /// figures are left out.
+    #[test]
+    fn the_lean_pass_marks_the_same_superseded_textures() {
+        let mk = || {
+            let mut v = vec![
+                tex(1, 0x1000, 0x2000, 1, 10),
+                tex(2, 0x0, 0x3000, 2, 10),
+                tex(5, 0x10000, 0x13000, 3, 10),
+                tex(3, 0x10000, 0x11800, 4, 10),
+                tex(4, 0x11800, 0x13000, 4, 10),
+                tex(6, 0x20000, 0x22000, 5, 10),
+                tex(9, 0x21000, 0x23000, 6, 10),
+                tex(7, 0x40000, 0x41000, 7, 10),
+            ];
+            v.push(Item {
+                id: 8,
+                placed: true,
+                image_bytes: 3,
+                ..Item::default()
+            });
+            v
+        };
+        let (mut full, mut lean) = (mk(), mk());
+        let rf = analyse(&mut full);
+        let rl = analyse_lean(&mut lean);
+        let sc = |v: &[Item]| {
+            let mut s: Vec<_> = v.iter().map(|i| (i.id, i.superseded, i.covered)).collect();
+            s.sort_unstable();
+            s
+        };
+        assert_eq!(sc(&full), sc(&lean));
+        assert!(lean.iter().all(|i| !i.old));
+        assert_eq!(
+            (
+                rl.live,
+                rl.resource,
+                rl.placed,
+                rl.no_source,
+                rl.image_bytes
+            ),
+            (
+                rf.live,
+                rf.resource,
+                rf.placed,
+                rf.no_source,
+                rf.image_bytes
+            )
+        );
+        assert_eq!(rl.same_shape, Bucket::default());
     }
 
     #[test]

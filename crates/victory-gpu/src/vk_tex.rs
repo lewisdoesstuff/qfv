@@ -220,6 +220,7 @@ mod audit;
 mod feed;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
+mod retire;
 pub(crate) mod twin;
 use presence::Grow;
 
@@ -1448,26 +1449,35 @@ impl VkTexture {
 /// of its source in title memory, a hash of its description, the image's
 /// bytes, and the source bytes of the levels the image holds that have pages
 /// the title has unmapped now.
-fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture) -> audit::Item {
+///
+/// `full` (`VICTORY_VK_TEX_BUDGET_VERBOSE=1`): also the shape hash and the
+/// unmapped-level figures (a page-table read per texture), which only the
+/// log line's diagnostic parts use.
+fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture, full: bool) -> audit::Item {
     use std::hash::{Hash, Hasher};
     let image = a.texture();
     let d = &image.desc;
-    let mut shape = std::collections::hash_map::DefaultHasher::new();
-    (
-        d.dxgi,
-        d.image_type.as_raw(),
-        (d.extent.width, d.extent.height, d.extent.depth),
-        d.mips,
-        d.layers,
-        d.samples.as_raw(),
-        d.usage.as_raw(),
-        d.source.as_ref().map(|s| s.tiling),
-    )
-        .hash(&mut shape);
+    let shape = if full {
+        let mut shape = std::collections::hash_map::DefaultHasher::new();
+        (
+            d.dxgi,
+            d.image_type.as_raw(),
+            (d.extent.width, d.extent.height, d.extent.depth),
+            d.mips,
+            d.layers,
+            d.samples.as_raw(),
+            d.usage.as_raw(),
+            d.source.as_ref().map(|s| s.tiling),
+        )
+            .hash(&mut shape);
+        shape.finish()
+    } else {
+        0
+    };
     let mut it = audit::Item {
         id: a.texture_id().0,
         placed: matches!(a.key(), TexKey::Placed { .. }),
-        shape: shape.finish(),
+        shape,
         image_bytes: image.place.size,
         eligible: tex::residency_eligible(d.usage),
         ..audit::Item::default()
@@ -1482,6 +1492,9 @@ fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture) -> audit::Item {
         it.source = true;
         it.start = src.address + start;
         it.end = src.address + end;
+    }
+    if !full {
+        return it;
     }
     // The levels the image holds, against the pages the title has mapped.
     let present = card.and_then(|c| c.levels_present(d));
@@ -1505,22 +1518,25 @@ fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture) -> audit::Item {
 }
 
 /// WP-M25: fills `slots` and `last_use` of the items [`audit::analyse`]
-/// marked old (`items[k]` is `live[k]`'s). In chunks, so the reverse map's
-/// lock and the policy's are held for a few hundred lookups at a time (the
-/// title's descriptor writes take both).
-fn read_old(card: &dyn TexCard, live: &[Arc<VkTexture>], items: &mut [audit::Item]) {
+/// marked old (`items[k]` is `live[k]`'s); with `!old_too` (the lean audit,
+/// which has no clusters) of the superseded ones only, the ones every
+/// decision reads. The slots in one call (the reverse map copies each shard
+/// once for a large call, and holds each shard's lock for that copy only);
+/// the last uses in chunks, so the policy's lock is held for a few hundred
+/// lookups at a time (the title's descriptor writes take it).
+fn read_old(card: &dyn TexCard, live: &[Arc<VkTexture>], items: &mut [audit::Item], old_too: bool) {
     const CHUNK: usize = 512;
-    let old: Vec<usize> = (0..items.len()).filter(|&k| items[k].old).collect();
-    for chunk in old.chunks(CHUNK) {
-        let keys: Vec<(TexKey, u64)> = chunk
-            .iter()
-            .map(|&k| (live[k].key(), live[k].id()))
-            .collect();
+    let old: Vec<usize> = (0..items.len())
+        .filter(|&k| items[k].superseded || (old_too && items[k].old))
+        .collect();
+    let keys: Vec<(TexKey, u64)> = old.iter().map(|&k| (live[k].key(), live[k].id())).collect();
+    let slots = card.slots_naming(&keys);
+    let slots_ok = slots.len() == old.len();
+    for (c, chunk) in old.chunks(CHUNK).enumerate() {
         let ids: Vec<TextureId> = chunk.iter().map(|&k| live[k].texture_id()).collect();
-        let slots = card.slots_naming(&keys);
         let uses = card.policy().last_uses(&ids);
         for (n, &k) in chunk.iter().enumerate() {
-            items[k].slots = (slots.len() == chunk.len()).then(|| slots[n]);
+            items[k].slots = slots_ok.then(|| slots[c * CHUNK + n]);
             items[k].last_use = uses.get(n).copied().flatten();
         }
     }
@@ -1961,6 +1977,12 @@ pub(crate) struct Textures {
     /// evictions in phase 3 and spent by actively-drawn foreground grows in
     /// phase 2 when `room == 0`.
     evict_credit: AtomicU64,
+    /// The audit runs in full (overlap clusters, unmapped levels):
+    /// [`budget_verbose`] at `new`, always in unit tests (they read those
+    /// figures); else the lean pass ([`audit::analyse_lean`]).
+    audit_full: AtomicBool,
+    /// Opt-in retirement of dead superseded textures (`vk_tex/retire.rs`).
+    retire: retire::Retire,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -2100,6 +2122,11 @@ struct Resid {
     drain_pick_ms: u64,
     /// Presence shrinks waiting out the hysteresis, by texture.
     shrink_wait: HashMap<TextureId, presence::ShrinkWait>,
+    /// `(frame, wait)` of the last walk of `shrink_wait` that left nothing
+    /// due behind: until the frame or the wait changes nothing more can be
+    /// due (a new entry waits from the current frame, and the wait is at
+    /// least one frame), so the walk is skipped.
+    shrinks_scanned: Option<(u32, u32)>,
     /// Superseded textures no slot names, to shrink to their coarsest level
     /// (the audit fills it; the step drains it).
     super_shrink: Vec<TextureId>,
@@ -2112,6 +2139,7 @@ impl Textures {
     pub(crate) fn new() -> Textures {
         let t = Textures::default();
         t.stale_on.store(stale_on(), Relaxed);
+        t.audit_full.store(cfg!(test) || budget_verbose(), Relaxed);
         t
     }
 
@@ -2479,8 +2507,13 @@ impl Textures {
             (live, table.pending.len() as u64, subs)
         };
         let card = self.card.get().map(|c| &**c);
-        let mut items: Vec<audit::Item> = live.iter().map(|a| audit_item(card, a)).collect();
-        let mut report = audit::analyse(&mut items);
+        let full = self.audit_full.load(Relaxed);
+        let mut items: Vec<audit::Item> = live.iter().map(|a| audit_item(card, a, full)).collect();
+        let mut report = if full {
+            audit::analyse(&mut items)
+        } else {
+            audit::analyse_lean(&mut items)
+        };
         // WP-M25: the textures a newer one overlaps are flagged (the hook
         // counts what lands on them), and for the old ones of the overlap
         // clusters the heap slots that name them and their last use are read.
@@ -2488,7 +2521,7 @@ impl Textures {
             a.superseded.store(it.superseded, Relaxed);
         }
         if let Some(card) = card {
-            read_old(card, &live, &mut items);
+            read_old(card, &live, &mut items, full);
             let now = card.policy().clock();
             let cold_super_on = {
                 static ON: OnceLock<bool> = OnceLock::new();
@@ -2539,6 +2572,10 @@ impl Textures {
                     let mut r = lock(&self.resid);
                     r.super_shrink = ids;
                 }
+            }
+            if retire::on() {
+                let cands = retire::candidates(&live, &items, now);
+                self.retire_pass(card, cands);
             }
         }
         drop(live);
@@ -3960,12 +3997,14 @@ impl Textures {
         // 3b. Superseded textures no slot names (main 12-03): to their
         // coarsest level, so the title's live textures have room.
         if may(done) {
-            let list = std::mem::take(&mut lock(&self.resid).super_shrink);
+            // Taken from the back, so what is left stays in place: the old
+            // loop copied the whole rest of the list (~100k+ ids in run 1624)
+            // back into a new Vec on every step (`ss`, up to ~330 ms / 10 s).
+            let mut list = std::mem::take(&mut lock(&self.resid).super_shrink);
             let mut keep = Vec::new();
-            let mut it = list.into_iter();
-            for id in it.by_ref() {
+            while let Some(id) = list.pop() {
                 if !may(done) {
-                    keep.push(id);
+                    list.push(id);
                     break;
                 }
                 let Some(vk) = self.by_id(id) else { continue };
@@ -3995,11 +4034,12 @@ impl Textures {
                     Started::Refused | Started::Skipped => vk.held_small.store(false, Relaxed),
                 }
             }
-            keep.extend(it);
-            if !keep.is_empty() {
+            // The ones that wait go first next step (taken from the back).
+            list.extend(keep);
+            if !list.is_empty() {
                 let mut r = lock(&self.resid);
                 if r.super_shrink.is_empty() {
-                    r.super_shrink = keep;
+                    r.super_shrink = list;
                 }
             }
         }
@@ -4481,6 +4521,11 @@ pub fn title_entry() {
         static LAST_LOG: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         register();
         let t0 = std::time::Instant::now();
+        // Retired superseded textures (opt-in): a few dropped per entry, so
+        // their retires (by the drain just below) never come in one burst.
+        if retire::on() {
+            global().retire_drops(retire::drops_per_entry());
+        }
         global().drain_dead();
         let t1 = std::time::Instant::now();
         if residency_on() {
@@ -4657,7 +4702,7 @@ fn log_audit(t: &Textures, reason: &str) {
     }
     tracing::info!(
         reason,
-        "{}",
+        "{}{}",
         audit::format_line(
             &report,
             pending_textures,
@@ -4665,8 +4710,16 @@ fn log_audit(t: &Textures, reason: &str) {
             life,
             card,
             audit_ms
-        )
+        ),
+        if t.audit_full.load(Relaxed) {
+            ""
+        } else {
+            " (lean: no overlap clusters or unmapped levels; VICTORY_VK_TEX_BUDGET_VERBOSE=1 for them)"
+        }
     );
+    if retire::on() {
+        t.log_retire(reason);
+    }
     // Main 12-03: the residency step's own books (nothing logged them).
     tracing::info!(
         reason,
@@ -4837,6 +4890,16 @@ pub(crate) fn on_named(key: TexKey, texture_id: u64) {
         return;
     }
     t.on_named_with(key, texture_id);
+}
+
+/// `VICTORY_VK_TEX_BUDGET_VERBOSE=1` (read once): the periodic texture-budget
+/// audit runs in full (overlap clusters, levels over unmapped pages). Off by
+/// default since run 1624, where the full pass took ~0.7-1.1 s of a worker
+/// every 5 s over ~227k textures; the lean pass keeps every figure a decision
+/// reads (superseded flags, slots and last use of the superseded).
+pub(crate) fn budget_verbose() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_BUDGET_VERBOSE").is_ok_and(|v| v == "1"))
 }
 
 /// `VICTORY_VK_TEX_SHRINK_SUPERSEDED=1` (main 12-03): superseded, sampled-only
