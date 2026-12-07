@@ -949,7 +949,7 @@ struct SyncPage {
 #[cfg(all(windows, feature = "vk"))]
 const SYNC_SPLIT_MIN: usize = 12;
 
-/// `VICTORY_VK_SYNC_THREADS` (default 4; 1: on the submit thread only).
+/// `VICTORY_VK_SYNC_THREADS` (default 6; 1: on the submit thread only).
 #[cfg(all(windows, feature = "vk"))]
 fn sync_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -958,7 +958,7 @@ fn sync_threads() -> usize {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n >= 1)
-            .unwrap_or(4)
+            .unwrap_or(6)
     })
 }
 
@@ -2535,6 +2535,22 @@ pub(crate) fn view_keyed(handle: u64) -> Option<(u64, View)> {
 /// [`view`] decodes them, a constant view being held whole in its words
 /// (`VICTORY_AGAIN_RECORDS`: `draw::table_again` reads them from the records
 /// the bind read already).
+#[inline]
+pub(crate) fn constant_addr_size(words: [u32; 3]) -> Option<(u64, u32)> {
+    let [tag, i, generation] = words;
+    if tag != VIEW_TAG || generation >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+    let size = if code >> 14 == 0 {
+        code
+    } else {
+        (code & 0x3fff) << 8
+    };
+    Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
+}
+
 pub(crate) fn constant_in(words: [u32; 3]) -> Option<View> {
     let [tag, i, generation] = words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT == CONSTANT).then(|| constant_of(i, generation))

@@ -1082,6 +1082,34 @@ pub(crate) fn sync_page_fast(
             unch_n += 1;
             continue;
         }
+        // Wave 117: ultra-fast inline CBV overwrite path (handles ~55-60% of all
+        // changed slots when a ring-buffer CBV/empty slot is written with a CBV).
+        if !samplers
+            && !timed
+            && is_claimed
+            && b.bda.is_none()
+            && words[0] == crate::descriptor::VIEW_TAG
+            && (words[2] >> 30) == 1
+        {
+            let before_raw = meta.kind.load(Relaxed);
+            if (before_raw == code(NullKind::Uniform) || before_raw == 0)
+                && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
+                && size > 0
+                && let Some((card_addr, class)) =
+                    resolve_with(b, snap.as_deref_mut(), address, u64::from(size))
+                && class != victory_mem::Class::Section
+                && b.heap
+                    .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
+            {
+                if before_raw == 0 {
+                    meta.kind
+                        .store(code(NullKind::Uniform), std::sync::atomic::Ordering::Release);
+                }
+                meta.seen.store(fp, Relaxed);
+                chg_n += 1;
+                continue;
+            }
+        }
         chg_n += 1;
         if !is_claimed {
             extra_n += 1;

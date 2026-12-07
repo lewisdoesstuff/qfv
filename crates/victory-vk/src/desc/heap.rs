@@ -881,6 +881,20 @@ impl Heap {
 
     /// Stores 16 bytes into `slot`'s shadow and into the heap.
     #[inline]
+    /// Wave 117: inline CBV-as-SSBO descriptor pack + store for the ultra-fast
+    /// `sync_page_fast` CBV overwrite path (caller already verified `cbv_ssbo()`,
+    /// `!was_image`, `!had_title`, and non-Section class).
+    pub fn write_cbv_ssbo_inline(&self, slot: u32, address: u64, len: u64) -> bool {
+        if slot >= self.slots || len == 0 || !cbv_ssbo() {
+            return false;
+        }
+        let Some(packed) = self.fast_storage.and_then(|f| f.pack(address, len)) else {
+            return false;
+        };
+        self.store(slot, &packed);
+        true
+    }
+
     fn store(&self, slot: u32, bytes: &[u8; 16]) {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());

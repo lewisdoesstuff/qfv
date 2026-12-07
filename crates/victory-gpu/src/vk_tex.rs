@@ -3239,7 +3239,56 @@ impl Textures {
             // WP-M23b: this call's own ring take refused for room (not another
             // ring user's: the release path's page uploads share the up ring).
             let mut ring_full = false;
-            match card.record_upload(rec, &cur, &subs, uploads) {
+            // Wave 114: targeted content-hash dedup ONLY for large repeated re-uploads
+            // (e.g. 14-16 MB full-screen textures faulted every frame by collateral writes).
+            let hash_large_on = {
+                static ON: OnceLock<bool> = OnceLock::new();
+                *ON.get_or_init(|| {
+                    std::env::var("VICTORY_VK_TEX_HASH_LARGE").map_or(true, |v| v != "0")
+                })
+            };
+            let asked_bytes: u64 = if hash_large_on && t.reup_count.load(Relaxed) >= 4 {
+                cur.desc.source.as_ref().map_or(0, |src| {
+                    subs.iter()
+                        .filter_map(|&s| src.subresources.get(s as usize))
+                        .map(|sub| sub.1)
+                        .sum()
+                })
+            } else {
+                0
+            };
+            let mut hash_skipped_b = 0u64;
+            let upload_res = if asked_bytes >= (4 << 20) {
+                let prev = lock(&t.sub_hashes).clone();
+                match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(&prev)) {
+                    Ok(mut prepared) => {
+                        let up = prepared.uploaded();
+                        let new_h = std::mem::take(&mut prepared.new_hashes);
+                        hash_skipped_b = prepared.hash_skipped_bytes;
+                        if hash_skipped_b > 0 {
+                            TEX_HOOK_STATS
+                                .hash_skip_bytes
+                                .fetch_add(hash_skipped_b, Relaxed);
+                        }
+                        if !new_h.is_empty() {
+                            let mut sh = lock(&t.sub_hashes);
+                            for (idx, digest) in new_h {
+                                if let Some(slot) = sh.iter_mut().find(|(s, _)| *s == idx) {
+                                    slot.1 = digest;
+                                } else {
+                                    sh.push((idx, digest));
+                                }
+                            }
+                        }
+                        card.emit_uploads(rec, &[prepared], uploads);
+                        Ok(up)
+                    }
+                    Err(_) => card.record_upload(rec, &cur, &subs, uploads),
+                }
+            } else {
+                card.record_upload(rec, &cur, &subs, uploads)
+            };
+            match upload_res {
                 Ok(tex::Uploaded {
                     not_done: rest,
                     ring_full: full,
@@ -3271,18 +3320,20 @@ impl Textures {
                         // a texture a newer one has superseded.
                         self.counts.done_subs.fetch_add(done, Relaxed);
                         self.counts.done_src_bytes.fetch_add(bytes, Relaxed);
-                        if bytes > 0 {
+                        let actual_bytes = bytes.saturating_sub(hash_skipped_b);
+                        let actual_reup = reup_bytes.saturating_sub(hash_skipped_b);
+                        if actual_bytes > 0 {
                             t.last_upload_frame.store(cur_frame, Relaxed);
-                            if reup_bytes > 0 {
+                            if actual_reup > 0 {
                                 t.reup_count.fetch_add(1, Relaxed);
-                                TEX_HOOK_STATS.reup_bytes.fetch_add(reup_bytes, Relaxed);
+                                TEX_HOOK_STATS.reup_bytes.fetch_add(actual_reup, Relaxed);
                             }
                             TEX_HOOK_STATS.items.fetch_add(1, Relaxed);
-                            TEX_HOOK_STATS.bytes.fetch_add(bytes, Relaxed);
+                            TEX_HOOK_STATS.bytes.fetch_add(actual_bytes, Relaxed);
                             if t.superseded() {
-                                TEX_HOOK_STATS.super_bytes.fetch_add(bytes, Relaxed);
+                                TEX_HOOK_STATS.super_bytes.fetch_add(actual_bytes, Relaxed);
                             }
-                            TEX_HOOK_STATS.record_tex(&t, &cur, bytes);
+                            TEX_HOOK_STATS.record_tex(&t, &cur, actual_bytes);
                         }
                         if t.superseded() {
                             self.counts.done_subs_superseded.fetch_add(done, Relaxed);

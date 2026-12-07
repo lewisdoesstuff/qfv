@@ -914,21 +914,26 @@ impl Shared {
             std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0")
         });
         let mut hot_flushed_val = [0u64; 3];
-        let mut ring_flushed_q = [false; 3];
+        let mut ring_flushed_val = [0u64; 3];
         for b in batches {
             if r.is_ok() {
                 let qi = b.qi;
                 let last_val = b.items.last().map_or(0, |p| p.item.value);
-                let wait_flushed = b.items.first().and_then(|p| p.wait).is_some_and(|(wq, v)| {
+                let first_wait = b.items.first().and_then(|p| p.wait);
+                let wait_flushed = first_wait.is_some_and(|(wq, v)| {
                     let fv = hot_flushed_val[wq];
                     fv != 0 && v >= fv
                 });
+                let ring_wait_flushed = first_wait.is_some_and(|(wq, v)| {
+                    let fv = ring_flushed_val[wq];
+                    fv != 0 && v >= fv
+                });
                 let skip_hot = skip_hot_on && (hot_flushed_val[qi] != 0 || wait_flushed);
-                let skip_ring = ring_flushed_q[qi];
+                let skip_ring = ring_flushed_val[qi] != 0 || ring_wait_flushed;
                 match self.release(st, b, skip_hot, skip_ring) {
                     Ok((mut ops, did_mem)) => {
-                        if did_mem {
-                            ring_flushed_q[qi] = true;
+                        if did_mem && !skip_ring && last_val != 0 {
+                            ring_flushed_val[qi] = last_val;
                         }
                         if did_mem && !skip_hot && last_val != 0 {
                             hot_flushed_val[qi] = last_val;
