@@ -165,6 +165,72 @@ fn report_final_violations(engine: &victory_mem::Engine) {
     }
 }
 
+/// `VICTORY_VK_TEX_SPARSE_BYPASS=1` (default off; roadmap B3,
+/// `victory_mem` `engine/tex_bypass.rs`): a backed class B page with pushes
+/// that lies wholly under live textures and their source guards, that no
+/// heap descriptor pins and no list has named for
+/// [`tex_sparse_bypass_frames`] frames, and that the card does not own,
+/// loses its backing instead of being hashed, pushed and re-armed. A list or descriptor that names it again backs and fills it
+/// before it runs.
+fn tex_sparse_bypass_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_TEX_SPARSE_BYPASS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                frames = tex_sparse_bypass_frames(),
+                "vk memory path: texture-only class B pages leave the sparse pool (VICTORY_VK_TEX_SPARSE_BYPASS)"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_VK_TEX_SPARSE_BYPASS_FRAMES=<n>` (default 20): frames since a
+/// page was last named before the bypass may take it out of the pool. The
+/// page table never uses less than its name-done stride (16 by default: a
+/// page named by the current submission can be stamped that long ago).
+fn tex_sparse_bypass_frames() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_SPARSE_BYPASS_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20)
+    })
+}
+
+/// The bypass's counters, once per 10 s.
+fn report_tex_sparse_bypass(engine: &victory_mem::Engine) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 10_000
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let c = engine.tex_bypass_counters();
+    tracing::info!(
+        candidates = c.candidates,
+        skipped_pages = c.skipped_pages,
+        skipped_mb = c.skipped_bytes >> 20,
+        promoted_pages = c.promoted_pages,
+        kept_named = c.kept_named,
+        kept_not_tex = c.kept_not_tex,
+        kept_card = c.kept_card,
+        kept_unwatched = c.kept_unwatched,
+        "tex_sparse_bypass: totals since start (VICTORY_VK_TEX_SPARSE_BYPASS)"
+    );
+}
+
 /// What `before` prepared for `record` and `after`.
 pub struct Prepared {
     /// The transfer timeline value the release's sparse binds signal
@@ -868,7 +934,7 @@ impl MemRelease {
         }
         let engine = &*self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
-        let plan = {
+        let mut plan = {
             let _t = Meter(&BEGIN_NS, std::time::Instant::now());
             engine.begin_submission_opts(frame, &named, skip_hot)
         };
@@ -877,6 +943,16 @@ impl MemRelease {
         let t_reclaim = std::time::Instant::now();
         let pool_free = lock_pool(&self.sparse).bytes().1;
         let reclaimed = reclaim_cold(engine, dev, frame, pool_free);
+        // Roadmap B3: pushed pages only textures read leave the pool instead
+        // (same epoch and binds as the reclaim's), before anything is hashed,
+        // armed or copied.
+        let bypassed = if tex_sparse_bypass_on() {
+            let freed = engine.bypass_texture_pages(&mut plan, frame, tex_sparse_bypass_frames());
+            report_tex_sparse_bypass(engine);
+            freed
+        } else {
+            Vec::new()
+        };
         REL_SUB_NS[8].fetch_add(t_reclaim.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
@@ -1367,6 +1443,7 @@ impl MemRelease {
                 .free
                 .into_iter()
                 .chain(reclaimed)
+                .chain(bypassed)
                 .map(|(_, b)| b)
                 .collect(),
             claims,

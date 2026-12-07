@@ -1392,6 +1392,17 @@ fn run_open_units() -> u32 {
         std::mem::take(&mut self.lock().finalized)
     }
 
+    /// The units of each page in a CPU watch or texture-source guard (0:
+    /// none, or not tracked): a title store there faults into the watch,
+    /// with or without card backing.
+    pub fn watched_masks(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| inner.pages.get(p).map_or(0, |g| g.watched))
+            .collect()
+    }
+
     /// The final units of each page (0: none, or not tracked).
     pub fn final_masks(&self, pages: &[PhysPage]) -> Vec<u16> {
         let inner = self.lock();

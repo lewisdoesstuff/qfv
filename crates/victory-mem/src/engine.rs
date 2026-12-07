@@ -95,9 +95,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+
+mod tex_bypass;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
+pub use tex_bypass::TexBypassCounters;
 
 pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
@@ -448,6 +451,8 @@ pub struct Engine {
     /// units it filled whole that its source kept from the class.
     final_by_source: [StdAtomicU64; 5],
     final_skipped_source: [StdAtomicU64; 5],
+    /// Roadmap B3's state and counters (`engine/tex_bypass.rs`).
+    tex_bypass: tex_bypass::TexBypass,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -534,6 +539,7 @@ impl Engine {
             final_violations: Mutex::new(Vec::new()),
             final_by_source: Default::default(),
             final_skipped_source: Default::default(),
+            tex_bypass: Default::default(),
         }
     }
 
@@ -883,6 +889,7 @@ impl Engine {
         };
         let t3 = std::time::Instant::now();
         let named = self.pages.take_newly_named(frame);
+        self.note_tex_bypass_backs(&named.back);
         let unmapped_named = self.class_b_pages_among(&named.unmapped_at);
         let t_take = t3.elapsed().as_nanos() as u64;
         // Parked CPU-owned pages lose their backing now; their pushes are

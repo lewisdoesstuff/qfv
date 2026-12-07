@@ -1427,6 +1427,47 @@ impl PageTable {
         cold.into_iter().map(|(_, _, phys)| phys).collect()
     }
 
+    /// Of `pages`, the backed ones not named for more than `frames` frames
+    /// before `now` (at least the name-done stride: a page named by this
+    /// very submission can carry a stamp up to a stride old, its names
+    /// skipped for their done bit) and with no alias pinned or named since
+    /// the last take, each with its aliases (roadmap B3,
+    /// `Engine::bypass_texture_pages`). [`clear_backing`] checks the names
+    /// and pins again under its own hold of the lock.
+    ///
+    /// [`clear_backing`]: PageTable::clear_backing
+    pub fn unneeded_backed(
+        &self,
+        pages: &[PhysPage],
+        now: u32,
+        frames: u32,
+    ) -> Vec<(PhysPage, Vec<u64>)> {
+        let floor = frames.max(done_stride());
+        let inner = self.lock();
+        let mut out = Vec::new();
+        for &phys in pages {
+            let Some(info) = inner.backed.get(&phys) else {
+                continue;
+            };
+            let age = now.wrapping_sub(info.stamp);
+            if age <= floor || age >= 0x8000_0000 {
+                continue;
+            }
+            let Some(vas) = inner.aliases.get(&phys) else {
+                continue;
+            };
+            let vas = vas.to_vec();
+            if vas
+                .iter()
+                .any(|&va| self.pinned(va) || self.index(va).is_some_and(|i| self.is_named(i)))
+            {
+                continue;
+            }
+            out.push((phys, vas));
+        }
+        out
+    }
+
     /// Forgets the backing of `pages` (budget reclaim). Skips pages that
     /// have a pinned alias or are named since the last take (they will be
     /// needed). For every backing it forgets, queues a zero bind at each
