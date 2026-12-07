@@ -1365,22 +1365,33 @@ mod host {
             match op {
                 VkRtOp::Build(builds) => {
                     let mut blas_dirty = false;
-                    for b in &builds {
-                        let ok = if b.is_tlas {
+                    let mut i = 0;
+                    while i < builds.len() {
+                        if builds[i].is_tlas {
                             if blas_dirty {
                                 rt::barrier(&self.b.dev, cb);
                                 blas_dirty = false;
                             }
-                            self.build_tlas(snap, cb, scratch, keep, b, &mut done)
+                            if !self.build_tlas(snap, cb, scratch, keep, &builds[i], &mut done) {
+                                count(S_SKIPPED, "a structure build was skipped");
+                            }
+                            i += 1;
                         } else {
-                            let built = self.build_blas(snap, cb, scratch, keep, b, &mut done);
-                            if built {
+                            let start = i;
+                            while i < builds.len() && !builds[i].is_tlas {
+                                i += 1;
+                            }
+                            let built = self.build_blas_batch(
+                                snap,
+                                cb,
+                                scratch,
+                                keep,
+                                &builds[start..i],
+                                &mut done,
+                            );
+                            if built > 0 {
                                 blas_dirty = true;
                             }
-                            built
-                        };
-                        if !ok {
-                            count(S_SKIPPED, "a structure build was skipped");
                         }
                     }
                     if blas_dirty {
@@ -1413,73 +1424,88 @@ mod host {
             count(S_COPY, "structure copies");
         }
 
-        fn build_blas(
+        fn build_blas_batch(
             &self,
             snap: &mut Arc<AddrTable>,
             cb: vk::CommandBuffer,
             scratch: &mut BuildScratch,
             keep: &RtKeep,
-            b: &OwnedBuild,
+            builds: &[OwnedBuild],
             done: &mut Executed,
-        ) -> bool {
-            if b.dest_va == 0 || b.geometries.is_empty() {
-                SKIP_WHY[W_BLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
-                return false;
+        ) -> usize {
+            let mut ready_builds: Vec<(&OwnedBuild, Vec<Range>)> = Vec::with_capacity(builds.len());
+            let mut batch_geoms: Vec<Vec<Geometry>> = Vec::with_capacity(builds.len());
+            for b in builds {
+                if b.dest_va == 0 || b.geometries.is_empty() {
+                    SKIP_WHY[W_BLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
+                    count(S_SKIPPED, "a structure build was skipped");
+                    continue;
+                }
+                let mut named = Vec::new();
+                let mut inactive = 0u64;
+                let mut geoms: Vec<Option<Geometry>> = b
+                    .geometries
+                    .iter()
+                    .map(|g| {
+                        let r = resolve_geometry_ext(
+                            g,
+                            true,
+                            Some((&self.b.dev, scratch)),
+                            |addr, len| {
+                                let r = self.b.resolve(snap, addr, Some(len)).ok()?;
+                                named.push(Range::new(addr, len));
+                                Some(r.address)
+                            },
+                        );
+                        if r.is_none() {
+                            inactive += 1;
+                        }
+                        r
+                    })
+                    .collect();
+                // An inactive geometry (no triangles) keeps its place; it needs a
+                // valid address to point at: the first real vertex buffer.
+                let Some(spare) = geoms.iter().flatten().map(|g| g.vertices).next() else {
+                    SKIP_WHY[W_BLAS_INACTIVE].fetch_add(1, Ordering::Relaxed);
+                    count(S_SKIPPED, "a structure build was skipped");
+                    continue;
+                };
+                let geoms: Vec<Geometry> = geoms
+                    .drain(..)
+                    .map(|g| g.unwrap_or_else(|| inactive_geometry(spare)))
+                    .collect();
+                if inactive > 0 {
+                    STATS[S_INACTIVE].fetch_add(inactive, Ordering::Relaxed);
+                }
+                ready_builds.push((b, named));
+                batch_geoms.push(geoms);
             }
-            let mut named = Vec::new();
-            let mut inactive = 0u64;
-            let mut geoms: Vec<Option<Geometry>> = b
-                .geometries
-                .iter()
-                .map(|g| {
-                    let r = resolve_geometry_ext(
-                        g,
-                        true,
-                        Some((&self.b.dev, scratch)),
-                        |addr, len| {
-                            let r = self.b.resolve(snap, addr, Some(len)).ok()?;
-                            named.push(Range::new(addr, len));
-                            Some(r.address)
-                        },
-                    );
-                    if r.is_none() {
-                        inactive += 1;
-                    }
-                    r
-                })
-                .collect();
-            // An inactive geometry (no triangles) keeps its place; it needs a
-            // valid address to point at: the first real vertex buffer.
-            let Some(spare) = geoms.iter().flatten().map(|g| g.vertices).next() else {
-                SKIP_WHY[W_BLAS_INACTIVE].fetch_add(1, Ordering::Relaxed);
-                return false;
-            };
-            let geoms: Vec<Geometry> = geoms
-                .drain(..)
-                .map(|g| g.unwrap_or_else(|| inactive_geometry(spare)))
-                .collect();
-            if inactive > 0 {
-                STATS[S_INACTIVE].fetch_add(inactive, Ordering::Relaxed);
+            if batch_geoms.is_empty() {
+                return 0;
             }
-            let accel = match rt::build_blas_static(&self.b.dev, cb, scratch, &geoms) {
+            let accels = match rt::build_blas_static_batch(&self.b.dev, cb, scratch, &batch_geoms) {
                 Ok(a) => a,
                 Err(e) => {
-                    SKIP_WHY[W_BLAS_ERR].fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(error = %e, dest = %format_args!("{:#x}", b.dest_va), "vk RT: a BLAS build failed");
-                    return false;
+                    SKIP_WHY[W_BLAS_ERR].fetch_add(batch_geoms.len() as u64, Ordering::Relaxed);
+                    tracing::warn!(error = %e, n = batch_geoms.len(), "vk RT: a BLAS batch build failed");
+                    for _ in 0..batch_geoms.len() {
+                        count(S_SKIPPED, "a structure build was skipped");
+                    }
+                    return 0;
                 }
             };
-            let size = accel.size;
-            let owned = Owned::new(self.b, accel);
-            keep.held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(owned.clone());
-            self.insert_entry(b.dest_va, AsKind::Blas, owned);
-            done.named.extend(named);
-            postbuild(b, size, done);
-            count(S_BLAS, "BLAS builds");
-            true
+            let built = accels.len();
+            let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
+            for (accel, (b, named)) in accels.into_iter().zip(ready_builds.into_iter()) {
+                let size = accel.size;
+                let owned = Owned::new(self.b, accel);
+                held.push(owned.clone());
+                self.insert_entry(b.dest_va, AsKind::Blas, owned);
+                done.named.extend(named);
+                postbuild(b, size, done);
+                count(S_BLAS, "BLAS builds");
+            }
+            built
         }
 
         fn build_tlas(
@@ -2109,12 +2135,16 @@ mod host {
             let Ok(r) = b.resolve(snap, address, Some(8)) else {
                 continue;
             };
-            rec.write_value(victory_vk::list::ValueWrite {
-                address,
-                gpu: r.address,
-                value: size,
-                wide: true,
-            });
+            rec.write_value_buf(
+                victory_vk::list::ValueWrite {
+                    address,
+                    gpu: r.address,
+                    value: size,
+                    wide: true,
+                },
+                r.buffer,
+                r.offset,
+            );
         }
     }
 }

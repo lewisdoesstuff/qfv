@@ -3062,6 +3062,62 @@ impl Recorder {
         ));
     }
 
+    /// Fast path for [`Recorder::write_value`] when the resolved Vulkan buffer
+    /// and 4-byte-aligned offset are known: uses inline `vkCmdUpdateBuffer` on
+    /// the `TRANSFER` stage instead of launching a `ValueWriter` compute
+    /// dispatch, avoiding SM teardown, compute pipeline dirtying, and a
+    /// post-write `ALL_COMMANDS` stall (~91 calls/frame on city-loop).
+    pub fn write_value_buf(&mut self, w: ValueWrite, buffer: vk::Buffer, offset: u64) {
+        if buffer == vk::Buffer::null() || offset % 4 != 0 {
+            self.write_value(w);
+            return;
+        }
+        live!(self);
+        DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
+        self.may_write = true;
+        self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::TRANSFER,
+            A::TRANSFER_WRITE,
+        );
+        self.flush_barrier();
+        let bytes = w.value.to_le_bytes();
+        let len = if w.wide { 8 } else { 4 };
+        // SAFETY: `cb` is recording outside a render pass; `buffer` is valid,
+        // `offset` and `len` are multiples of 4, and `len <= 65536`.
+        unsafe {
+            self.dev
+                .cmd_update_buffer(self.cb, buffer, offset, &bytes[..len]);
+        }
+        // Make the store visible to the host watcher (`submit.rs`) and later
+        // shader/indirect/transfer readers without stalling all graphics stages.
+        self.queue_barrier(
+            S::TRANSFER,
+            A::TRANSFER_WRITE,
+            S::HOST
+                | S::COMPUTE_SHADER
+                | S::FRAGMENT_SHADER
+                | S::DRAW_INDIRECT
+                | S::TRANSFER,
+            A::HOST_READ
+                | A::SHADER_READ
+                | A::SHADER_WRITE
+                | A::INDIRECT_COMMAND_READ
+                | A::TRANSFER_READ
+                | A::TRANSFER_WRITE,
+        );
+        self.writes.push(w);
+        self.gpu_writes.push(victory_mem::Range::new(
+            w.address,
+            if w.wide { 8 } else { 4 },
+        ));
+    }
+
     /// The frontend's own commands at this place of the title's order
     /// (`VICTORY_VK_HW_RT=1`: the ray-tracing structure builds and the TLAS
     /// instance remap, step 5c/d). An open render pass is ended (and later
@@ -3084,19 +3140,16 @@ impl Recorder {
         self.queue_barrier(
             S::ALL_COMMANDS,
             A::MEMORY_WRITE,
-            S::ALL_COMMANDS,
-            A::MEMORY_READ | A::MEMORY_WRITE,
+            S::ACCELERATION_STRUCTURE_BUILD_KHR | S::COMPUTE_SHADER | S::TRANSFER,
+            A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ | A::MEMORY_READ,
         );
         self.flush_barrier();
         self.card_mark(card_time::RT);
         let out = f(self.cb);
         self.card_mark(card_time::OWN);
-        self.queue_barrier(
-            S::ALL_COMMANDS,
-            A::MEMORY_WRITE,
-            S::ALL_COMMANDS,
-            A::MEMORY_READ | A::MEMORY_WRITE,
-        );
+        // `vkrt::execute_op` emits its own `rt::barrier` / `refresh_slots`
+        // barrier at the end of BLAS/TLAS builds, so no redundant full-GPU
+        // `ALL_COMMANDS -> ALL_COMMANDS` stall is needed here.
         // `f` may have bound its own compute pipeline, layout and push block.
         self.st.pipe_dirty[CMP] = true;
         self.st.heap_layout[CMP] = None;

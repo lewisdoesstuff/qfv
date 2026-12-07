@@ -700,12 +700,16 @@ impl Side {
             bad(C::Unresolved, "a value write");
             return;
         };
-        rec.write_value(ValueWrite {
-            address,
-            gpu: r.address,
-            value,
-            wide,
-        });
+        rec.write_value_buf(
+            ValueWrite {
+                address,
+                gpu: r.address,
+                value,
+                wide,
+            },
+            r.buffer,
+            r.offset,
+        );
         count(C::Writes, 1);
         note_recent(address, value, wide);
     }

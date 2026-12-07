@@ -4491,8 +4491,17 @@ fn audit_tick() {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_secs();
+    let audit_secs: u64 = {
+        static S: OnceLock<u64> = OnceLock::new();
+        *S.get_or_init(|| {
+            std::env::var("VICTORY_VK_AUDIT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(5)
+        })
+    };
     let last = LAST.load(Relaxed);
-    if !crate::vk_hostmem::due(now, last, crate::vk_hostmem::period_secs())
+    if !crate::vk_hostmem::due(now, last, audit_secs)
         || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
         || BUSY.swap(true, Relaxed)
     {
@@ -4633,7 +4642,7 @@ fn super_shrink_frames() -> u32 {
         std::env::var("VICTORY_VK_TEX_SHRINK_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(60)
+            .unwrap_or(15)
     })
 }
 
