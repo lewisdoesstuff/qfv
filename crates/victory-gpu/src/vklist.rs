@@ -676,6 +676,19 @@ pub(crate) fn alias_use(
     rec: &mut Recorder,
     snap: &Arc<crate::vk_tex::TexImage>,
 ) {
+    alias_note(alias, rec, snap, true);
+}
+
+/// [`alias_use`], or (`ahead` false) a write noted after it was made (a UAV
+/// barrier naming the image): it is claimed with the list and owns its
+/// tiles from here, but a handover found now is not discarded (that would
+/// throw away the write the barrier orders).
+pub(crate) fn alias_note(
+    alias: &mut crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    rec: &mut Recorder,
+    snap: &Arc<crate::vk_tex::TexImage>,
+    ahead: bool,
+) {
     let Some(a) = snap.alias() else {
         return;
     };
@@ -683,8 +696,42 @@ pub(crate) fn alias_use(
         return;
     }
     if alias.used(a.id, &a.tiles, || snap.clone()) {
-        rec.alias_discard_images(&[(snap.image, a.aspect)]);
-        crate::vk_alias_own::STATS[crate::vk_alias_own::IN_LIST].fetch_add(1, Relaxed);
+        if ahead {
+            rec.alias_discard_images(&[(snap.image, a.aspect)]);
+            crate::vk_alias_own::STATS[crate::vk_alias_own::IN_LIST].fetch_add(1, Relaxed);
+        } else {
+            crate::vk_alias_own::STATS[crate::vk_alias_own::LATE].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Main 12-07 (runs 1627/1628): a barrier of the title that names
+/// `resource` as about to be written (a transition into a write state or
+/// layout) or as written (a UAV barrier, `ahead` false). Shaders write the
+/// pool's targets through the resource heap (SM 6.6 indexing) and through
+/// table ranges past their first view, which no scan of the bound state
+/// sees; the barriers name them. Unnoted, such a write neither discards
+/// the image it takes tiles from nor claims them, and the next noted use
+/// of that image then discards what the unnoted write made (or keeps its
+/// stale state over another's bytes).
+pub(crate) fn alias_barrier_note(
+    alias: &mut crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    holds: &mut Vec<Held>,
+    rec: &mut Recorder,
+    resource: usize,
+    ahead: bool,
+) {
+    if resource == 0 || !crate::vk_alias_own::on() {
+        return;
+    }
+    let Some((vk, _, _)) = crate::vk_tex::global().aliased_target(resource) else {
+        return;
+    };
+    let held = Held::new(&vk);
+    alias_note(alias, rec, &held.snap, ahead);
+    crate::vk_alias_own::STATS[crate::vk_alias_own::BARRIER].fetch_add(1, Relaxed);
+    if !holds.iter().any(|h| Arc::ptr_eq(&h.snap, &held.snap)) {
+        holds.push(held);
     }
 }
 
@@ -767,6 +814,10 @@ pub(crate) struct Side {
     /// The pooled images the last draw's table UAVs named (noted again at
     /// each draw whose bound state did not change).
     alias_draw_uavs: Vec<Arc<crate::vk_tex::TexImage>>,
+    /// The pooled images bound as writable targets (colour, and depth not
+    /// bound read-only): noted at each draw, not at the bind (main 12-07: a
+    /// bind no draw writes through took tiles it never wrote).
+    alias_bound: Vec<Arc<crate::vk_tex::TexImage>>,
     /// An Execute took this recording already.
     ran: bool,
     /// What the value, indirect and query calls keep (P7).
@@ -817,6 +868,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         closed: empty_keep(),
         alias: Default::default(),
         alias_draw_uavs: Vec::new(),
+        alias_bound: Vec::new(),
         ran: false,
         values: values::State::default(),
         last_gfx_pipe: None,
@@ -905,6 +957,7 @@ impl Side {
         self.holds.clear();
         self.alias = Default::default();
         self.alias_draw_uavs.clear();
+        self.alias_bound.clear();
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
@@ -978,6 +1031,7 @@ impl Side {
                     alias: std::mem::take(&mut self.alias),
                 });
                 self.alias_draw_uavs.clear();
+                self.alias_bound.clear();
                 self.closed = holds.clone();
                 // The ray-tracing builds' scratch and structures live as long
                 // as the textures: until the last execution has run.
@@ -1386,11 +1440,16 @@ impl Side {
             }
         }
         t.samples = t.samples.max(1);
-        if !t.bad
-            && let Phase::Open(rec) = &mut self.phase
-        {
-            for held in &made {
-                alias_use(&mut self.alias, rec, &held.snap);
+        // Main 12-07: the pooled ones written through are noted at each draw
+        // (`Side::alias_bound`); a read-only depth target writes nothing.
+        self.alias_bound.clear();
+        if !t.bad && crate::vk_alias_own::on() {
+            let depth_writes = t.depth.as_ref().is_some_and(|d| !d.read_only);
+            for (i, held) in made.iter().enumerate() {
+                let depth = i >= t.colors.len();
+                if (!depth || depth_writes) && held.snap.alias().is_some() {
+                    self.alias_bound.push(held.snap.clone());
+                }
             }
         }
         for held in made {
@@ -1438,6 +1497,7 @@ impl Side {
             last_ib_bound,
             alias,
             alias_draw_uavs,
+            alias_bound,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1660,7 +1720,7 @@ impl Side {
                 *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
             }
         }
-        for p in alias_draw_uavs.iter() {
+        for p in alias_draw_uavs.iter().chain(alias_bound.iter()) {
             alias_use(alias, rec, p);
         }
         if !same_bind {

@@ -321,13 +321,17 @@ pub(crate) fn first_claim(a: &Alias) -> bool {
 /// Since the last line: handovers inside recordings (discarded inline),
 /// images discarded ahead of their list, recordings of ours made for
 /// them, first claims among those, and those of them carried by the prelude
-/// of an earlier list of the same Execute ([`place`]).
-pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// of an earlier list of the same Execute ([`place`]); uses noted from the
+/// title's barriers (`vklist::alias_barrier_note`), and handovers found
+/// after the write (a UAV barrier: not discarded).
+pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) const IN_LIST: usize = 0;
 pub(crate) const AHEAD: usize = 1;
 pub(crate) const PRELUDES: usize = 2;
 pub(crate) const FIRST: usize = 3;
 pub(crate) const MOVED: usize = 4;
+pub(crate) const BARRIER: usize = 5;
+pub(crate) const LATE: usize = 6;
 
 /// A line every ~5 s with the counts since the last.
 pub(crate) fn log_now() {
@@ -344,14 +348,16 @@ pub(crate) fn log_now() {
     }
     *g = Some(now);
     drop(g);
-    let [a, b, c, d, e] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    let [a, b, c, d, e, f, g] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
     tracing::info!(
-        "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours ({:.1} of the images carried by an earlier list's, VICTORY_VK_ALIAS_PRELUDE_BATCH)",
+        "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours ({:.1} of the images carried by an earlier list's, VICTORY_VK_ALIAS_PRELUDE_BATCH); {:.1} uses noted from the title's barriers, {:.1} handovers found after the write (UAV barriers, not discarded)",
         a as f64 / secs,
         b as f64 / secs,
         d as f64 / secs,
         c as f64 / secs,
         e as f64 / secs,
+        f as f64 / secs,
+        g as f64 / secs,
     );
 }
 
@@ -472,6 +478,51 @@ mod tests {
             placed(&[&[&[1]], &[&[3]], &[&[1]]], &[&[1, 3], &[3], &[1]]),
             vec![0, 1, 1]
         );
+    }
+
+    /// Runs 1627/1628 (the sun's shadow gone for a frame, magenta on the
+    /// sunlit highlights): a write the recording does not see (a UAV
+    /// through the resource heap) leaves the tiles with their old owner, so
+    /// the image it wrote is discarded at its next noted use, after that
+    /// write. Noted from the title's barrier, the write claims the tiles and
+    /// the next use keeps what it made.
+    #[test]
+    fn vk_cpu_alias_an_unseen_write_costs_its_image_its_contents_and_a_noted_one_does_not() {
+        let a = tiles(&[0, 1]);
+        let b = tiles(&[1, 2]);
+        let mut first = |_: &u64| false;
+        for noted in [false, true] {
+            let mut owners = Owners::default();
+            // A owns 0 and 1, then B takes 1.
+            let mut la = InList::<u64>::default();
+            la.used(1, &a, || 1);
+            owners.submit(&la, &mut first);
+            let mut lb = InList::<u64>::default();
+            lb.used(2, &b, || 2);
+            assert_eq!(owners.submit(&lb, &mut first), vec![&2]);
+            // List 3: A written by a shader through the heap (seen only if
+            // its barrier is noted).
+            let mut l3 = InList::<u64>::default();
+            if noted {
+                l3.used(1, &a, || 1);
+                assert_eq!(
+                    owners.submit(&l3, &mut first),
+                    vec![&1],
+                    "the write's takeover"
+                );
+            } else {
+                assert!(owners.submit(&l3, &mut first).is_empty());
+            }
+            // List 4: A bound as a target to blend over what list 3 wrote.
+            let mut l4 = InList::<u64>::default();
+            l4.used(1, &a, || 1);
+            let ahead = owners.submit(&l4, &mut first);
+            if noted {
+                assert!(ahead.is_empty(), "A's write in list 3 is kept");
+            } else {
+                assert_eq!(ahead, vec![&1], "unnoted: list 3's write is discarded");
+            }
+        }
     }
 
     #[test]

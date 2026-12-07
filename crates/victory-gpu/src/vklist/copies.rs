@@ -887,6 +887,8 @@ impl Side {
         };
         let mut coarse_n = 0u64;
         let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
+        // Main 12-07: textures this barrier hands to a write (`alias_barrier_note`).
+        let mut alias_writes: Vec<usize> = Vec::new();
         for g in slice {
             let num = g.NumBarriers as usize;
             if num == 0 {
@@ -924,12 +926,16 @@ impl Side {
                     // D3D12_TEXTURE_BARRIER layout (after 16B header):
                     // +16: LayoutBefore (i32, -1 = UNDEFINED), +20: LayoutAfter (i32),
                     // +24: pResource (*const c_void), +32: Subresources (24B), +56: Flags (u32, bit 0 = DISCARD).
-                    let (layout_before, res_ptr, flags) = unsafe {
+                    let (layout_before, layout_after, res_ptr, flags) = unsafe {
                         let lb = *(elem.add(16) as *const i32);
+                        let la = *(elem.add(20) as *const i32);
                         let rp = *(elem.add(24) as *const usize);
                         let fl = *(elem.add(56) as *const u32);
-                        (lb, rp, fl)
+                        (lb, la, rp, fl)
                     };
+                    if res_ptr != 0 && enhanced_writes(layout_after, hdr.access_after) {
+                        alias_writes.push(res_ptr);
+                    }
                     if res_ptr != 0 && (layout_before == -1 || (flags & 1) != 0) {
                         if let Some((vk, img, aspect)) =
                             crate::vk_tex::global().aliased_target(res_ptr)
@@ -961,6 +967,9 @@ impl Side {
         }
         if !alias_discards.is_empty() {
             o.rec.alias_discard_images(&alias_discards);
+        }
+        for r in alias_writes {
+            super::alias_barrier_note(o.alias, o.holds, o.rec, r, true);
         }
         let slice_out: &[ConsoleBarrier] = if !overflow.is_empty() {
             &overflow
@@ -1072,6 +1081,35 @@ impl Side {
     }
 }
 
+/// The title's resource states that write the resource: render target,
+/// unordered access, depth write, copy and resolve destination.
+const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
+
+/// Whether an enhanced texture barrier hands its texture to a write: a
+/// write layout after it, or a write access after it.
+fn enhanced_writes(layout_after: i32, access_after: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let layouts = [
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST,
+    ];
+    let writes = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+    let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    layouts.iter().any(|l| l.0 == layout_after)
+        || (access_after & no_access == 0 && access_after & writes as u32 != 0)
+}
+
 /// Counts a skip, if there was one.
 fn done(r: Result<(), Why>, what: &str) {
     if let Err(why) = r {
@@ -1170,6 +1208,9 @@ impl Open<'_> {
         let mut list = Vec::new();
         let mut buffers = false;
         let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
+        // Main 12-07: textures handed to a write (`true`) or whose shader
+        // writes a UAV barrier orders (`false`): `alias_barrier_note`.
+        let mut alias_writes: Vec<(usize, bool)> = Vec::new();
         for t in barriers {
             if t.orders_writes_to().is_some()
                 && crate::resource::buffer_bytes(t.first as usize as This).is_some()
@@ -1177,6 +1218,20 @@ impl Open<'_> {
                 buffers = true;
             }
             let d = t.decode();
+            match d {
+                Decoded::Transition {
+                    resource,
+                    after,
+                    begin_only: false,
+                    ..
+                } if resource != 0 && after & WRITE_STATES != 0 => {
+                    alias_writes.push((resource as usize, true));
+                }
+                Decoded::Unordered { resource } if resource != 0 => {
+                    alias_writes.push((resource as usize, false));
+                }
+                _ => {}
+            }
             if let Decoded::Aliasing { after, .. } = d {
                 if after != 0 {
                     if let Some((vk, img, aspect)) =
@@ -1204,6 +1259,9 @@ impl Open<'_> {
         }
         if !alias_discards.is_empty() {
             self.rec.alias_discard_images(&alias_discards);
+        }
+        for (r, ahead) in alias_writes {
+            super::alias_barrier_note(self.alias, self.holds, self.rec, r, ahead);
         }
         if list.is_empty() {
             return;
