@@ -3803,10 +3803,11 @@ fn hand_out_resource(
     let _ = (state, clear);
     // Under vk the vk texture is made lazily at its first use (see
     // `vk_tex`), not here; this `Create*` entry point retires what died
-    // (Wave 121: `drain_dead_entry()` only — full `residency_step()` runs on
-    // `ExecuteCommandLists` instead of 40+/frame on streaming threads).
+    // and advances residency (keeping `presence_backlog` drained during
+    // heavy streaming; run 1600 showed skipping `residency_step` here let
+    // VRAM rise +330 MB and triggered lap-1 re-streaming).
     #[cfg(all(windows, feature = "vk"))]
-    crate::vk_tex::drain_dead_entry();
+    crate::vk_tex::title_entry();
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
