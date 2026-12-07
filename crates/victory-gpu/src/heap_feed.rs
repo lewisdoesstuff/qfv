@@ -44,6 +44,18 @@
 //! granules with the most missed bytes, as part + offset, with the frame
 //! ring's block there: kind `k` slot `s`, or one of init's blocks `x…`).
 //!
+//! `VICTORY_VK_HEAP_FEED_CARVE` (with `COVER=ring`; default `x380,x2f8,objs`,
+//! `none` to turn it off) carves out of the ring cover the blocks the title
+//! writes without any hooked allocator: init's `x380` and `x2f8` in the
+//! 0x2404 split (run 1638: every 2404 miss after the world) and the pool
+//! objects init puts after kind 3 in the 0x2004 split (`objs`). Their bases
+//! and sizes are read from the title's init globals (victory-loader
+//! `heap_feed_hook::RING_BLOCKS`, `RING_OBJS`) once init is done; until then
+//! the feed skips nothing. The kernel is asked about the carve-outs (and the
+//! held ranges) only; under the check, misses inside them are counted apart
+//! (`carved_missed`), not in `missed_by_part`. The 10 s line gives
+//! `carved_out_mb` and the carve-outs.
+//!
 //! Turn the feed on only after a check run over the same cover shows zero
 //! `unfed` and `late` misses.
 //!
@@ -258,13 +270,102 @@ fn splits_now() -> Splits {
 }
 
 /// The frame ring's tables (absolute addresses; victory-loader
-/// `heap_feed_hook::KIND_*`, `RING_BLOCKS`), for naming where a miss lies.
+/// `heap_feed_hook::KIND_*`, `RING_BLOCKS`, `RING_OBJS`), for naming where a
+/// miss lies and for `VICTORY_VK_HEAP_FEED_CARVE`.
 pub struct RingTables {
     pub slot_bases: usize,
     pub slots: usize,
     pub slot_size: usize,
     pub kinds: usize,
-    pub blocks: Vec<(usize, &'static str)>,
+    pub blocks: Vec<RingBlockAt>,
+    /// The byte init sets once it is done (the carve reads nothing before).
+    pub ready: usize,
+    /// The pool objects' table pointer (u64) and count (u16), and the
+    /// objects' fields (offsets: block address, element count, element
+    /// size; u64 each).
+    pub objs: usize,
+    pub obj_count: usize,
+    pub obj_fields: [usize; 3],
+}
+
+/// One of init's blocks (victory-loader `heap_feed_hook::RingBlock`, at
+/// absolute addresses): where its base (u64) and its size (0: not kept; u64
+/// or u32) are.
+#[derive(Clone, Copy, Debug)]
+pub struct RingBlockAt {
+    pub base: usize,
+    pub size: usize,
+    pub size_u64: bool,
+    pub name: &'static str,
+}
+
+/// The names `VICTORY_VK_HEAP_FEED_CARVE` knows: init's blocks with a size
+/// (from the tables) and `objs`.
+fn carve_name_known(t: Option<&RingTables>, name: &str) -> bool {
+    name == "objs" || t.is_some_and(|t| t.blocks.iter().any(|b| b.name == name && b.size != 0))
+}
+
+/// Most pool objects the carve reads (the title makes a handful).
+const MAX_OBJS: u64 = 256;
+
+/// The carve-outs now (victory-mem `heap_feed::carve_block` of each named
+/// block), or `None` while any of them is not known (init not done, a block
+/// not made, an unknown name, no tables): then the feed must not skip
+/// anything.
+fn carve_now(names: &[String], ring: Range) -> Option<Vec<Range>> {
+    let t = RING_TABLES.get()?;
+    // SAFETY: a global of the title's image, mapped for the process. Read
+    // first: init sets it after all it stores below (x86 keeps stores in
+    // order), so the pool objects' table is filled once it reads 1.
+    if unsafe { (t.ready as *const u8).read_volatile() } == 0 {
+        return None;
+    }
+    // SAFETY: globals of the title's image (the tables' addresses), mapped
+    // for the process, and (`objs`) the title's own objects init made.
+    let rd64 = |a: usize| unsafe { (a as *const u64).read_volatile() };
+    // SAFETY: as above.
+    let rd32 = |a: usize| unsafe { u64::from((a as *const u32).read_volatile()) };
+    // SAFETY: as above.
+    let rd16 = |a: usize| unsafe { u64::from((a as *const u16).read_volatile()) };
+    let mut out = Vec::new();
+    for name in names {
+        if name == "objs" {
+            let table = rd64(t.objs) as usize;
+            let n = rd16(t.obj_count);
+            if table == 0 || n == 0 || n > MAX_OBJS {
+                return None;
+            }
+            let mut any = false;
+            for i in 0..n as usize {
+                // The title's table of `n` object pointers, filled by init.
+                let obj = rd64(table + 8 * i) as usize;
+                if obj == 0 {
+                    continue; // the title could not make it (+0xcc874f)
+                }
+                let [b, c, s] = t.obj_fields.map(|f| rd64(obj + f));
+                let size = c.checked_mul(s).filter(|&z| z <= ring.len())?;
+                out.push(hf::carve_block(b, size, ring, OS_PAGE)?);
+                any = true;
+            }
+            if !any {
+                return None;
+            }
+            continue;
+        }
+        let b = t
+            .blocks
+            .iter()
+            .find(|b| b.name == name.as_str() && b.size != 0)?;
+        let base = rd64(b.base);
+        let size = if b.size_u64 {
+            rd64(b.size)
+        } else {
+            rd32(b.size)
+        };
+        out.push(hf::carve_block(base, size, ring, OS_PAGE)?);
+    }
+    hf::coalesce(&mut out, 0);
+    Some(out)
 }
 
 static RING_TABLES: std::sync::OnceLock<RingTables> = std::sync::OnceLock::new();
@@ -299,7 +400,7 @@ fn ring_block(va: u64, splits: &Splits) -> String {
     let part = splits.of(va);
     t.blocks
         .iter()
-        .map(|&(a, name)| (rd64(a), name))
+        .map(|b| (rd64(b.base), b.name))
         .filter(|&(b, _)| b != 0 && b <= va && splits.of(b) == part)
         .max_by_key(|&(b, _)| b)
         .map_or("-".into(), |(b, name)| format!("{name}+{:#x}", va - b))
@@ -332,6 +433,16 @@ pub(crate) struct FeedState {
     /// the last report: bytes fed and pages the kernel said were written, by
     /// part, and the check's late and unfed misses by part.
     cover_ring: bool,
+    /// `VICTORY_VK_HEAP_FEED_CARVE` (with the ring cover): the blocks left to
+    /// the kernel, and once all are known their pages (the union of every
+    /// reading: never shrinks); `None` before (the feed then skips nothing).
+    /// `uncarved` is the cover before the carve (what the check compares).
+    carve_names: Vec<String>,
+    carve: Option<Vec<Range>>,
+    uncarved: Vec<Range>,
+    /// Drains since the carve was last read (read every drain until it is
+    /// known, then every [`CARVE_REREAD`]).
+    carve_age: u64,
     splits: Splits,
     fed_by_part: [u64; 4],
     written_by_part: [u64; 4],
@@ -391,8 +502,17 @@ struct Counters {
     raced_bytes: u64,
     late_bytes: u64,
     unfed_bytes: u64,
+    /// The check's changed runs inside the carve-outs (the kernel's).
+    carved_runs: u64,
+    carved_bytes: u64,
+    /// Kernel calls (`GetWriteWatch`) the plans made.
+    asks: u64,
     check_ns: u64,
 }
+
+/// Drains between readings of a known carve (the title made its blocks at
+/// init; a later move only widens the carve).
+const CARVE_REREAD: u64 = 1024;
 
 /// What the hub does at one drain: which parts of `[f, t)` to ask the
 /// kernel about.
@@ -431,6 +551,11 @@ impl FeedState {
         // the missing table, not a page never fed).
         let ages = (hf::check_on() || victory_mem::desc_feed::desc_check_on())
             .then(|| PageAges::new(base, len, OS_PAGE));
+        let carve_names = if cover_ring {
+            hf::carve_from_env()
+        } else {
+            Vec::new()
+        };
         tracing::info!(
             ring = format_args!("{base:#x}+{len:#x}"),
             feed = hf::feed_on(),
@@ -439,6 +564,7 @@ impl FeedState {
             cover = %show(&cover),
             cover_pool = hf::cover_pool_from_env(),
             cover_ring,
+            carve = %carve_names.join(","),
             "heap feed: ring dirty hub takes the feed"
         );
         Some(FeedState {
@@ -446,10 +572,14 @@ impl FeedState {
             len,
             hold: Hold::new(hf::hold_drains()),
             fixed_cover: cover.clone(),
+            uncarved: cover.clone(),
             cover,
             cover_pool: hf::cover_pool_from_env(),
             pool: None,
             cover_ring,
+            carve_names,
+            carve: None,
+            carve_age: 0,
             splits: Splits::default(),
             fed_by_part: [0; 4],
             written_by_part: [0; 4],
@@ -492,9 +622,16 @@ impl FeedState {
         hooked() && (!self.cover_ring || (KIND_HOOKED.load(Relaxed) && write_backs_hooked()))
     }
 
+    /// Whether the carve is known (or none is wanted): before, the cover
+    /// still holds the blocks no hook feeds, so nothing may be skipped.
+    fn carve_ready(&self) -> bool {
+        self.carve_names.is_empty() || self.carve.is_some()
+    }
+
     /// Step 1 of a drain over `[f, t)`: which parts to ask the kernel about.
     pub(crate) fn plan(&mut self, f: u64, t: u64) -> Plan {
         self.follow_pool();
+        self.follow_carve();
         if self.cover_ring || self.check.is_some() {
             self.splits = splits_now();
         }
@@ -504,6 +641,7 @@ impl FeedState {
             && self.check.is_none()
             && !victory_mem::desc_feed::desc_check_on()
             && self.trusted()
+            && self.carve_ready()
             && !self.cover.is_empty();
         let ask = if skip {
             // The held ranges' pages are asked about all the same: a late
@@ -563,9 +701,90 @@ impl FeedState {
             );
         }
         self.pool = now;
-        self.cover = self.fixed_cover.clone();
-        self.cover.extend(now);
-        hf::coalesce(&mut self.cover, 0);
+        self.rebuild_cover();
+    }
+
+    /// The cover from its parts: the given ranges (or the ring), the pool,
+    /// minus the carve once known.
+    fn rebuild_cover(&mut self) {
+        self.uncarved = self.fixed_cover.clone();
+        self.uncarved.extend(self.pool);
+        hf::coalesce(&mut self.uncarved, 0);
+        self.cover = match &self.carve {
+            Some(c) => hf::carve_cover(&self.uncarved, c).0,
+            None => self.uncarved.clone(),
+        };
+    }
+
+    /// The ring cover's carve (`VICTORY_VK_HEAP_FEED_CARVE`): read from the
+    /// title's init globals at every drain until all named blocks are known,
+    /// then now and then (init's globals only: the pool objects, read from
+    /// the title's heap, are not followed after); a block seen elsewhere
+    /// later widens the carve.
+    fn follow_carve(&mut self) {
+        if self.carve_names.is_empty() {
+            return;
+        }
+        let known = self.carve.is_some();
+        if known {
+            self.carve_age += 1;
+            if self.carve_age < CARVE_REREAD {
+                return;
+            }
+        }
+        self.carve_age = 0;
+        let ring = Range {
+            start: self.base,
+            end: self.base + self.len,
+        };
+        let names: Vec<String> = self
+            .carve_names
+            .iter()
+            .filter(|n| !known || n.as_str() != "objs")
+            .cloned()
+            .collect();
+        let Some(now) = carve_now(&names, ring) else {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            let t = RING_TABLES.get();
+            let unknown: Vec<&str> = self
+                .carve_names
+                .iter()
+                .map(String::as_str)
+                .filter(|n| !carve_name_known(t, n))
+                .collect();
+            if t.is_some() && !unknown.is_empty() && !WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    unknown = %unknown.join(","),
+                    known = "x2f8,x370,x380,x390,objs",
+                    "heap feed: VICTORY_VK_HEAP_FEED_CARVE names a block it cannot read; the feed skips nothing"
+                );
+            }
+            return;
+        };
+        let mut merged = self.carve.clone().unwrap_or_default();
+        merged.extend(now);
+        hf::coalesce(&mut merged, 0);
+        if self.carve.as_ref() == Some(&merged) {
+            return;
+        }
+        let was = self.carve.as_deref().map_or("none".into(), show);
+        self.carve = Some(merged);
+        self.rebuild_cover();
+        let carved = hf::carve_cover(&self.uncarved, self.carve.as_deref().unwrap_or(&[])).1;
+        let blocks = self.carve.as_deref().unwrap_or(&[]);
+        tracing::info!(
+            names = %self.carve_names.join(","),
+            carve = %show(blocks),
+            was = %was,
+            blocks = %blocks
+                .iter()
+                .map(|r| ring_block(r.start, &splits_now()))
+                .collect::<Vec<_>>()
+                .join(","),
+            carved_out_mb = %format!("{:.1}", carved as f64 / (1 << 20) as f64),
+            cover = %show(&self.cover),
+            "heap feed: ring cover carved (VICTORY_VK_HEAP_FEED_CARVE): the kernel is asked about these blocks"
+        );
     }
 
     /// Whether the last drain lost announcements (the ring lapped).
@@ -595,7 +814,7 @@ impl FeedState {
             return None;
         }
         self.sort_desc_rest();
-        if lost || !self.trusted() || self.cover.is_empty() {
+        if lost || !self.trusted() || !self.carve_ready() || self.cover.is_empty() {
             // The pages are walked whole; the next drain starts afresh.
             self.desc_before.clear();
             self.desc_inactive += 1;
@@ -745,6 +964,7 @@ impl FeedState {
         };
         let asked: u64 = plan.ask.iter().map(Range::len).sum();
         self.c.asked_bytes += asked;
+        self.c.asks += plan.ask.len() as u64;
         let skipped = hf::subtract(&[within], &plan.ask);
         if rep.lost {
             // Not every announcement was seen: ask about the skipped parts.
@@ -766,10 +986,11 @@ impl FeedState {
             return;
         };
         let t0 = std::time::Instant::now();
-        let region: Vec<Range> = if self.cover.is_empty() {
+        // The carve-outs are compared too (their misses are counted apart).
+        let region: Vec<Range> = if self.uncarved.is_empty() {
             self.learned.into_iter().collect()
         } else {
-            self.cover.clone()
+            self.uncarved.clone()
         };
         let mut cands: Vec<Range> = os_pages
             .iter()
@@ -789,11 +1010,24 @@ impl FeedState {
         static SHOWN: AtomicU64 = AtomicU64::new(0);
         chk.keep_old = SHOW_MISSES.saturating_sub(SHOWN.load(Relaxed)) as usize;
         let rep = chk.check(live, &cands, &region, &self.held);
-        self.old.extend(rep.old.iter().cloned());
+        // Changed bytes in the carve-outs are the kernel's to report (it is
+        // asked about them even with the feed on): not the feed's misses.
+        let (missed, carved) = match &self.carve {
+            Some(c) => hf::split_carved(rep.missed, c),
+            None => (rep.missed, Vec::new()),
+        };
+        self.c.carved_runs += carved.len() as u64;
+        self.c.carved_bytes += carved.iter().map(Range::len).sum::<u64>();
+        self.old.extend(
+            rep.old
+                .iter()
+                .filter(|(s, _)| missed.iter().any(|m| m.start == *s))
+                .cloned(),
+        );
         self.c.compared += rep.compared;
         self.c.changed += rep.changed;
         self.c.seeded += rep.seeded;
-        let sorted = self.sorter.step(&self.held, rep.missed);
+        let sorted = self.sorter.step(&self.held, missed);
         let (pool, page_size) = pool_now();
         for (kind, list) in [("late", &sorted.late), ("unfed", &sorted.unfed)] {
             for m in list.iter() {
@@ -944,10 +1178,17 @@ impl FeedState {
             })
             .collect::<Vec<_>>()
             .join(" ");
+        let carve = self.carve.as_deref().unwrap_or(&[]);
+        let carved_out_mb = mb(hf::carve_cover(&self.uncarved, carve).1);
         if self.cover_ring || self.check.is_some() {
             tracing::info!(
                 cover_ring = self.cover_ring,
                 trusted = self.trusted(),
+                carve = %self.carve_names.join(","),
+                carve_ready = self.carve_ready(),
+                carved_out_mb = %carved_out_mb,
+                carve_ranges = %show(carve),
+                carved_missed = %format!("{}/{}KB", c.carved_runs, c.carved_bytes >> 10),
                 kind_hooked = KIND_HOOKED.load(Relaxed),
                 write_backs_hooked = write_backs_hooked(),
                 write_backs_fed = WRITE_BACKS_FEED.load(Relaxed),
@@ -956,7 +1197,7 @@ impl FeedState {
                 written_mb_by_part = %written_by_part,
                 missed_by_part = %missed_by_part,
                 missed_top = %missed_top,
-                "heap feed by ring part (10 s; missed = late + unfed as runs/pages/KB, top 64 KiB granules as part+offset[block]:bytes)"
+                "heap feed by ring part (10 s; missed = late + unfed as runs/pages/KB outside the carve, carved_missed = the same inside it (the kernel's), top 64 KiB granules as part+offset[block]:bytes)"
             );
         }
         tracing::info!(
@@ -968,6 +1209,7 @@ impl FeedState {
             outside_ring = c.outside,
             fed_pages = c.fed_pages,
             asked_mb = %mb(c.asked_bytes),
+            ask_calls = c.asks,
             skipped_mb = %mb(c.skipped_bytes),
             region = %region,
             compared_mb = %mb(c.compared),

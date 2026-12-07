@@ -585,17 +585,77 @@ pub const KIND_SLOTS: usize = 0x77ae280;
 pub const KIND_SLOT_SIZE: usize = 0x77ae260;
 pub const KINDS: usize = 6;
 
-/// The blocks the ring's init (+0xcc8170) puts in the splits beside the
-/// kinds' slots: absolute pointers (u64) it stores, image offsets, and a
-/// short name for the report (+0xcc8691, +0xcc88aa, +0xcc8803, +0xcc8859,
-/// +0xcc8883).
-pub const RING_BLOCKS: [(usize, &str); 5] = [
-    (0x77ae2e8, "x2e8"),
-    (0x77ae2f8, "x2f8"),
-    (0x77ae370, "x370"),
-    (0x77ae380, "x380"),
-    (0x77ae390, "x390"),
+/// One of the blocks the ring's init (+0xcc8170) puts in the splits beside
+/// the kinds' slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingBlock {
+    /// Image offset of the absolute pointer (u64) init stores.
+    pub base: usize,
+    /// Image offset of the block's size in bytes (0: init keeps none).
+    pub size: usize,
+    /// Whether the size is a u64 (else a u32).
+    pub size_u64: bool,
+    /// A short name for the report and `VICTORY_VK_HEAP_FEED_CARVE`.
+    pub name: &'static str,
+}
+
+/// Init's blocks (base stores at +0xcc8691, +0xcc88aa, +0xcc8803,
+/// +0xcc8859, +0xcc8883). Each size is stored before its base: `x2f8`'s at
+/// +0xcc83f5 (the 0x2404 capacity check adds it), `x370`'s at +0xcc8287,
+/// `x380`'s at +0xcc8852, `x390`'s at +0xcc8879; `x2e8`'s lives on init's
+/// stack only. `x380` and `x2f8` lie in the 0x2404 split after kinds 4-5
+/// (`x2f8` last: its base is init's last store of the five), `x2e8`, `x370`
+/// and `x390` in the 0x2004 split after kind 3.
+pub const RING_BLOCKS: [RingBlock; 5] = [
+    RingBlock {
+        base: 0x77ae2e8,
+        size: 0,
+        size_u64: false,
+        name: "x2e8",
+    },
+    RingBlock {
+        base: 0x77ae2f8,
+        size: 0x77ae300,
+        size_u64: false,
+        name: "x2f8",
+    },
+    RingBlock {
+        base: 0x77ae370,
+        size: 0x77ae378,
+        size_u64: false,
+        name: "x370",
+    },
+    RingBlock {
+        base: 0x77ae380,
+        size: 0x77ae388,
+        size_u64: true,
+        name: "x380",
+    },
+    RingBlock {
+        base: 0x77ae390,
+        size: 0x77ae398,
+        size_u64: true,
+        name: "x390",
+    },
 ];
+
+/// A byte init sets to 1 once it is done (+0xcc88f6, after every store
+/// above): the blocks, their sizes and the pool objects below are read only
+/// after it.
+pub const RING_READY: usize = 0x77ae1c0;
+
+/// The pool objects init makes in the 0x2004 split right after kind 3's
+/// slots (+0xcc871d..+0xcc876a, one block each, back to back): the image
+/// offset of the pointer (u64) to their table of object pointers, and of
+/// their count (u16, stored at +0xcc832d / +0xcc8342 before the table is
+/// filled at +0xcc875e: read them only after [`RING_READY`]).
+pub const RING_OBJS: usize = 0x77ae2d0;
+pub const RING_OBJ_COUNT: usize = 0x77ae2d8;
+
+/// Fields of one pool object (u64 each; set by +0x58f4f40): its block's
+/// address, its element count and its element size (the block is count x
+/// size bytes, its allocation rounded down to whole elements).
+pub const OBJ_FIELDS: [usize; 3] = [0x10, 0x18, 0x28];
 
 /// The stub for [`KIND_EXIT`]: the site's work, the announce of `[rax, rax
 /// + size)`, and `jmp back` (+0x320d2).

@@ -37,6 +37,9 @@
 //! - [`Splits`], [`MissHist`]: the ring's three parts (the 0x8404 pool,
 //!   the 0x2404 and 0x2004 splits) and the check's misses counted by part,
 //!   for `VICTORY_VK_HEAP_FEED_COVER=ring` ([`cover_ring_from_env`]).
+//! - [`carve_from_env`], [`carve_block`], [`carve_cover`],
+//!   [`split_carved`]: the blocks of the ring no hook feeds, carved out of
+//!   the ring cover and left to the kernel (`VICTORY_VK_HEAP_FEED_CARVE`).
 //!
 //! The ring uses `std` atomics, not the crate's loom shim (`crate::sync`):
 //! its layout is shared with machine code (`#[repr(C)]`), which loom's
@@ -1007,6 +1010,84 @@ impl MissHist {
     }
 }
 
+// ---- carving the ring cover -----------------------------------------------
+
+/// [`carve_from_env`]'s default: the two init blocks of the 0x2404 split
+/// that took all of its misses after the world in run 1638 (`x380`, a
+/// streaming writer, and `x2f8`) and the pool objects init puts in the
+/// 0x2004 split after kind 3 (`objs`, a few bytes a window there).
+pub const CARVE_DEFAULT: &str = "x380,x2f8,objs";
+
+/// `VICTORY_VK_HEAP_FEED_CARVE`: the ring blocks to leave to the kernel's
+/// write watch under `VICTORY_VK_HEAP_FEED_COVER=ring` (names separated by
+/// commas: init's blocks `x2f8`, `x370`, `x380`, `x390`, and `objs`).
+/// Unset: [`CARVE_DEFAULT`]; `none`, `0` or empty: nothing carved.
+pub fn carve_from_env() -> Vec<String> {
+    parse_carve(std::env::var("VICTORY_VK_HEAP_FEED_CARVE").ok().as_deref())
+}
+
+/// Parses a carve spec ([`carve_from_env`]; `None`: the default) into
+/// lower-case names, each once. A `none` or `0` part carves nothing.
+pub fn parse_carve(spec: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in spec.unwrap_or(CARVE_DEFAULT).split(',') {
+        let p = p.trim().to_ascii_lowercase();
+        if p == "none" || p == "0" {
+            return Vec::new();
+        }
+        if !p.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// One block's carve: `[base, base + size)` clipped to `ring` and widened to
+/// whole `page`s (the write watch's granule: every page the block touches is
+/// asked about). `None` for a block not made yet (a zero) or outside the
+/// ring.
+pub fn carve_block(base: u64, size: u64, ring: Range, page: u64) -> Option<Range> {
+    if base == 0 || size == 0 {
+        return None;
+    }
+    let page = page.max(1);
+    let r = Range {
+        start: base,
+        end: base.checked_add(size)?,
+    }
+    .intersect(&ring)?;
+    Range {
+        start: r.start / page * page,
+        end: r.end.checked_next_multiple_of(page)?,
+    }
+    .intersect(&ring)
+}
+
+/// `cover` minus the carve-outs (both coalesced here), and the bytes of the
+/// cover that were carved.
+pub fn carve_cover(cover: &[Range], carve: &[Range]) -> (Vec<Range>, u64) {
+    let mut cover = cover.to_vec();
+    coalesce(&mut cover, 0);
+    let mut carve = carve.to_vec();
+    coalesce(&mut carve, 0);
+    let left = subtract(&cover, &carve);
+    let sum = |v: &[Range]| v.iter().map(Range::len).sum::<u64>();
+    let carved = sum(&cover) - sum(&left);
+    (left, carved)
+}
+
+/// The check's misses split by the carve: the ones outside it (still the
+/// feed's misses) and the ones inside (the kernel's to find, not counted
+/// against the feed). Both coalesced.
+pub fn split_carved(mut missed: Vec<Range>, carve: &[Range]) -> (Vec<Range>, Vec<Range>) {
+    coalesce(&mut missed, 0);
+    let mut carve = carve.to_vec();
+    coalesce(&mut carve, 0);
+    let kept = subtract(&missed, &carve);
+    let carved = subtract(&missed, &kept);
+    (kept, carved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,5 +1521,112 @@ mod tests {
         assert_eq!(got[2].top, vec![(c + 0x1_0000, 0x20), (c, 0x18)]);
         assert!(h.is_empty(), "taken");
         assert_eq!(h.take(4)[2], PartMisses::default());
+    }
+
+    #[test]
+    fn the_carve_spec_names_blocks_once_and_none_carves_nothing() {
+        assert_eq!(parse_carve(None), vec!["x380", "x2f8", "objs"]);
+        assert_eq!(
+            parse_carve(Some(" X380 ,x380,, x2f8")),
+            vec!["x380", "x2f8"]
+        );
+        assert!(parse_carve(Some("none")).is_empty());
+        assert!(parse_carve(Some("x380,0")).is_empty());
+        assert!(parse_carve(Some("")).is_empty());
+        assert_eq!(parse_carve(Some("x390")), vec!["x390"]);
+    }
+
+    #[test]
+    fn a_block_is_carved_as_the_whole_pages_it_touches_inside_the_ring() {
+        let ring = r(0x1000_0000, 0x1100_0000);
+        assert_eq!(
+            carve_block(0x1000_2010, 0x1ff0, ring, 0x1000),
+            Some(r(0x1000_2000, 0x1000_4000))
+        );
+        assert_eq!(
+            carve_block(0x1000_3000, 0x1000, ring, 0x1000),
+            Some(r(0x1000_3000, 0x1000_4000)),
+            "aligned: as is"
+        );
+        // Clipped at the ring's edges.
+        assert_eq!(
+            carve_block(0x0fff_f000, 0x2010, ring, 0x1000),
+            Some(r(0x1000_0000, 0x1000_2000))
+        );
+        assert_eq!(
+            carve_block(0x10ff_f800, 0x1000, ring, 0x1000),
+            Some(r(0x10ff_f000, 0x1100_0000))
+        );
+        // Not made yet, empty, outside, or overflowing: nothing.
+        assert_eq!(carve_block(0, 0x1000, ring, 0x1000), None);
+        assert_eq!(carve_block(0x1000_0000, 0, ring, 0x1000), None);
+        assert_eq!(carve_block(0x2000_0000, 0x1000, ring, 0x1000), None);
+        assert_eq!(carve_block(u64::MAX - 8, 0x100, ring, 0x1000), None);
+    }
+
+    /// Run 1638's ring (8404 0x71fb0000+0x1b00000, 2404 +0x2f00000, 2004
+    /// +0x6400000): with `x380` (2404+0x1200000), `x2f8` (2404+0x2400000)
+    /// and two pool objects after kind 3 (2004+0x4980180) carved, the feed
+    /// skips the rest and the kernel is asked about the carve-outs only, in
+    /// two calls (`x380` ends on `x2f8`'s first page).
+    #[test]
+    fn the_carved_ring_asks_the_kernel_about_the_carve_outs_only() {
+        const RING: u64 = 0x71fb_0000;
+        let ring = r(RING, RING + 0xae0_0000);
+        let (s2404, s2004) = (RING + 0x1b0_0000, RING + 0x1b0_0000 + 0x2f0_0000);
+        let x380 = carve_block(s2404 + 0x120_0000, 0x120_0000 - 0x80, ring, 0x1000).unwrap();
+        let x2f8 = carve_block(s2404 + 0x240_0000, 0x30 * 0x4000, ring, 0x1000).unwrap();
+        let o1 = carve_block(s2004 + 0x498_0180, 0x30 * 0x1000, ring, 0x1000).unwrap();
+        let o2 = carve_block(s2004 + 0x498_0180 + 0x3_0000, 0x30 * 0x1000, ring, 0x1000).unwrap();
+        assert_eq!(x380, r(0x74cb_0000, 0x75eb_0000));
+        assert_eq!(o1, r(0x7b33_0000, 0x7b36_1000));
+        let carve = vec![o2, x2f8, o1, x380];
+        let (cover, carved) = carve_cover(&[ring], &carve);
+        assert_eq!(
+            cover,
+            vec![
+                r(RING, 0x74cb_0000),
+                r(0x75f7_0000, 0x7b33_0000),
+                r(0x7b39_1000, RING + 0xae0_0000)
+            ]
+        );
+        assert_eq!(carved, 0x120_0000 + 0xc_0000 + 0x6_1000);
+        // What the feed asks the kernel about (`uncovered`, 1 MiB minimum
+        // skip, as victory-gpu's plan): the carve-outs, nothing else.
+        let ask = uncovered(ring, &cover, 1 << 20, 0x1000);
+        assert_eq!(
+            ask,
+            vec![r(0x74cb_0000, 0x75f7_0000), r(0x7b33_0000, 0x7b39_1000)]
+        );
+        assert_eq!(ask.iter().map(Range::len).sum::<u64>(), carved);
+        // ~19 MiB of the 174 MiB ring.
+        assert!(carved < ring.len() / 8);
+        // Nothing carved: the whole ring is skipped.
+        let (all, none) = carve_cover(&[ring], &[]);
+        assert_eq!((all, none), (vec![ring], 0));
+        assert!(uncovered(ring, &[ring], 1 << 20, 0x1000).is_empty());
+    }
+
+    #[test]
+    fn misses_inside_the_carve_are_split_off() {
+        let carve = [r(0x2000, 0x3000), r(0x5000, 0x6000)];
+        let missed = vec![
+            r(0x1000, 0x1004),
+            r(0x2010, 0x2020),
+            r(0x2ff8, 0x3008),
+            r(0x5800, 0x5801),
+            r(0x7000, 0x7001),
+        ];
+        let (kept, carved) = split_carved(missed, &carve);
+        assert_eq!(
+            kept,
+            vec![r(0x1000, 0x1004), r(0x3000, 0x3008), r(0x7000, 0x7001)]
+        );
+        assert_eq!(
+            carved,
+            vec![r(0x2010, 0x2020), r(0x2ff8, 0x3000), r(0x5800, 0x5801)]
+        );
+        let (kept, carved) = split_carved(vec![r(1, 2)], &[]);
+        assert_eq!((kept, carved), (vec![r(1, 2)], vec![]));
     }
 }
