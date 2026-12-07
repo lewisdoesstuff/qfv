@@ -144,6 +144,10 @@ impl Textures {
     /// Drains the engine's queue into the recompute set and recomputes what
     /// the time allows (the first texture of a call always runs, as the first
     /// item of a step does); the rest stays for the next step.
+    ///
+    /// Wave 126: pop small chunks (up to 16 IDs) instead of draining and
+    /// re-inserting the entire `HashSet` (2,000+ entries) on every one of
+    /// `title_entry()`'s ~5,700 calls / 10 s.
     pub(super) fn presence_recompute(
         &self,
         card: &dyn TexCard,
@@ -151,24 +155,47 @@ impl Textures {
         max_time: Duration,
     ) {
         let fed = card.take_presence_changed();
-        let ids: Vec<TextureId> = {
-            let mut r = lock(&self.resid);
-            r.recompute.extend(fed);
-            std::mem::take(&mut r.recompute).into_iter().collect()
-        };
         let frame = card.frame();
-        let mut next = 0;
-        for (n, id) in ids.iter().enumerate() {
-            if n > 0 && start.elapsed() >= max_time {
+        let mut done = 0usize;
+        let mut batch: Vec<TextureId> = Vec::with_capacity(16);
+        let mut first_iter = true;
+        loop {
+            batch.clear();
+            {
+                let mut r = lock(&self.resid);
+                if first_iter {
+                    r.recompute.extend(fed.iter().copied());
+                    first_iter = false;
+                }
+                let take = r.recompute.len().min(16);
+                for _ in 0..take {
+                    if let Some(&id) = r.recompute.iter().next() {
+                        r.recompute.remove(&id);
+                        batch.push(id);
+                    }
+                }
+            }
+            if batch.is_empty() {
                 break;
             }
-            self.recompute_one(card, *id, frame);
-            next = n + 1;
-        }
-        if next < ids.len() {
-            lock(&self.resid)
-                .recompute
-                .extend(ids[next..].iter().copied());
+            let mut next = 0usize;
+            for &id in &batch {
+                if done > 0 && start.elapsed() >= max_time {
+                    break;
+                }
+                self.recompute_one(card, id, frame);
+                done += 1;
+                next += 1;
+            }
+            if next < batch.len() {
+                lock(&self.resid)
+                    .recompute
+                    .extend(batch[next..].iter().copied());
+                break;
+            }
+            if start.elapsed() >= max_time {
+                break;
+            }
         }
     }
 

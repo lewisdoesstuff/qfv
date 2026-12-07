@@ -3778,6 +3778,7 @@ impl Textures {
         let mut spent = 0u64;
 
         // 1. Phase 2 for the swaps whose copy the card has finished.
+        let ts0 = std::time::Instant::now();
         let ready: Vec<(TextureId, GpuEpoch)> = lock(&self.resid)
             .pending
             .iter()
@@ -3796,16 +3797,21 @@ impl Textures {
             }
             done += 1;
         }
+        let ts1 = std::time::Instant::now();
 
         // 1b. Presence (WP-M17): what the title mapped and unmapped since the
         // last step, recomputed for those textures only; then the grows it
         // asked for, which come before the use-driven ones.
-        if self.presence_on.load(Relaxed) {
+        let (ts2, ts3) = if self.presence_on.load(Relaxed) {
             self.presence_recompute(card, &start, budget.max_time);
+            let t_mid = std::time::Instant::now();
             self.presence_grows(
                 card, &may, &mut done, &mut spent, &mut room, budget, &mut rep,
             );
-        }
+            (t_mid, std::time::Instant::now())
+        } else {
+            (ts1, ts1)
+        };
 
         // 2. Grow: the recorder's candidates, through the policy. With no
         // room none can start: the set stays as it is (main 12-04).
@@ -3864,11 +3870,13 @@ impl Textures {
             }
         }
 
+        let ts4 = std::time::Instant::now();
         // 3a. Presence shrinks (WP-M17): the title unmapped the levels and
         // they stayed unmapped for the hysteresis. No pressure needed.
         if self.presence_on.load(Relaxed) && may(done) {
             self.presence_shrinks(card, &may, &mut done, &mut rep);
         }
+        let ts5 = std::time::Instant::now();
 
         // 3b. Superseded textures no slot names (main 12-03): to their
         // coarsest level, so the title's live textures have room.
@@ -3917,6 +3925,7 @@ impl Textures {
             }
         }
 
+        let ts6 = std::time::Instant::now();
         // 3. Shrink under pressure.
         if may(done) {
             if pressure == 0 {
@@ -3998,12 +4007,22 @@ impl Textures {
                 r.evict_queue = q;
             }
         }
+        let ts7 = std::time::Instant::now();
         // 4. Drain (main 12-04, run 1317): under pressure, the textures in
         // the arena's emptiest blocks move to fuller ones, so those blocks
         // empty and go back to the driver (shrinks alone leave holes).
         if pressure > 0 && drain_on() && may(done) {
             self.drain_step(card, &may, &mut done);
         }
+        let ts8 = std::time::Instant::now();
+        RESID_SUB_NS[0].fetch_add(ts1.saturating_duration_since(ts0).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[1].fetch_add(ts2.saturating_duration_since(ts1).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[2].fetch_add(ts3.saturating_duration_since(ts2).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[3].fetch_add(ts4.saturating_duration_since(ts3).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[4].fetch_add(ts5.saturating_duration_since(ts4).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[5].fetch_add(ts6.saturating_duration_since(ts5).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[6].fetch_add(ts7.saturating_duration_since(ts6).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[7].fetch_add(ts8.saturating_duration_since(ts7).as_nanos() as u64, Relaxed);
         // The images this step replaced retire now unless a list holds them.
         self.drain_dead();
         rep
@@ -4363,6 +4382,10 @@ pub fn drain_dead_entry() {
     }
 }
 
+/// Wave 126: 10 s sub-phase ns totals inside `residency_step`:
+/// `[finish, recompute, pgrow, grow, pshrink, sshrink, evict, drain]`.
+static RESID_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
 /// Call site: a title-thread entry point with no backend lock held
 /// (`ExecuteCommandLists`). Under vk: retires dead textures and advances
 /// residency. Nothing under D3D12.
@@ -4407,10 +4430,16 @@ pub fn title_entry() {
             let s = SUB_NS[2].swap(0, Relaxed) as f64 / 1e6;
             let k = SUB_NS[3].swap(0, Relaxed) as f64 / 1e6;
             let o = SUB_NS[4].swap(0, Relaxed) as f64 / 1e6;
+            let rs: [f64; 8] =
+                std::array::from_fn(|i| RESID_SUB_NS[i].swap(0, Relaxed) as f64 / 1e6);
             tracing::info!(
                 calls,
                 drain_dead_ms = %format_args!("{d:.1}"),
                 residency_ms = %format_args!("{r:.1}"),
+                resid_split = %format_args!(
+                    "fin={:.0} rec={:.0} pg={:.0} g={:.0} ps={:.0} ss={:.0} ev={:.0} dr={:.0}",
+                    rs[0], rs[1], rs[2], rs[3], rs[4], rs[5], rs[6], rs[7]
+                ),
                 source_tick_ms = %format_args!("{s:.1}"),
                 reap_done_ms = %format_args!("{k:.1}"),
                 other_ms = %format_args!("{o:.1}"),
