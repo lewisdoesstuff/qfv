@@ -683,6 +683,13 @@ fn prep_wait() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_PREP_WAIT").map_or(true, |v| v != "0"))
 }
 
+/// Whether other queues wait on a release prelude that wrote memory
+/// (`VICTORY_VK_PREP_WAIT`, on by default): B4's card writes of the view
+/// heap rely on it.
+pub fn prep_wait_on() -> bool {
+    prep_wait()
+}
+
 /// Debug builds: a timeline wait about to be given to Vulkan is on a value
 /// already given to Vulkan on its queue (a `vkQueueSubmit2` that returned,
 /// or a bind). Every handed submission then completes without the title or
@@ -782,6 +789,10 @@ struct Shared {
     /// the lock order), never a lock taken before `st` (the backend's own,
     /// the glue's state) and never the submitter itself.
     on_release: std::sync::OnceLock<ReleaseHook>,
+    /// B4 (`VICTORY_VK_GPU_DESC=1`): the view heap's card writer, whose open
+    /// batch each release seals into its prelude (`Submitter::set_gpu_desc`).
+    /// Its lock is taken under `st` and holds nothing else.
+    gpu_desc: std::sync::OnceLock<Arc<crate::desc::gpu::GpuDesc>>,
     /// Per queue: title items held there (holdback FIFO non-empty), stored
     /// under `st` after every pump; `SubmitHandle::held` reads it lock-free.
     held_now: [AtomicBool; 3],
@@ -1147,6 +1158,12 @@ impl Shared {
         // half ran, or by the hook itself), so those wait no further batch.
         // With nothing new it returns at once.
         prep_wrote |= self.prelude.record_any(d, pre);
+        // B4: the view heap's card writes pushed so far (every list of this
+        // batch was synced before it was executed), before the lists; other
+        // queues' next batches wait on this prelude (`prep_wrote`).
+        if let Some(g) = self.gpu_desc.get() {
+            prep_wrote |= g.record(pre, qi as u32, b.items[0].item.value);
+        }
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
@@ -1618,6 +1635,7 @@ impl Submitter {
                 }
                 hook
             },
+            gpu_desc: std::sync::OnceLock::new(),
             held_now: Default::default(),
             sent_now: Default::default(),
             done: Default::default(),
@@ -1914,6 +1932,17 @@ impl Submitter {
 
     pub fn timeline(&self, queue: QueueKind) -> &Timeline {
         &self.sh.tl[queue as usize]
+    }
+
+    /// The three queues' timeline semaphores (graphics, compute, transfer).
+    pub fn timeline_semaphores(&self) -> [vk::Semaphore; 3] {
+        std::array::from_fn(|i| self.sh.tl[i].semaphore)
+    }
+
+    /// B4: hands the view heap's card writer to every later release (once;
+    /// `false` if already set).
+    pub fn set_gpu_desc(&self, g: Arc<crate::desc::gpu::GpuDesc>) -> bool {
+        self.sh.gpu_desc.set(g).is_ok()
     }
 
     /// Title items held on `queue` now.

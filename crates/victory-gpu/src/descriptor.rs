@@ -976,6 +976,8 @@ fn sync_heaps_vk_with(threads: usize) {
                     ),
                     "vk sync_heaps_vk split (10 s totals)"
                 );
+                // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
+                crate::vkdesc::gpu_log_10s();
             }
         }
     }
@@ -1736,7 +1738,7 @@ fn payload(i: u32, generation: u32) -> u64 {
 /// size of 16 KiB or more that is no multiple of 256 or reaches 4 MiB (the
 /// size has 15 bits: bytes below 16 KiB, else units of 256 bytes). Such a
 /// view is a table entry.
-fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
+pub(crate) fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     if address >> CONSTANT_ADDRESS_BITS != 0 {
         return None;
     }
@@ -2648,6 +2650,27 @@ pub(crate) fn constant_addr_size(words: [u32; 3]) -> Option<(u64, u32)> {
 pub(crate) fn constant_in(words: [u32; 3]) -> Option<View> {
     let [tag, i, generation] = words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT == CONSTANT).then(|| constant_of(i, generation))
+}
+
+/// What kind of view record words `words` hold (only for words whose tag
+/// is [`VIEW_TAG`]): a table entry, a constant buffer view or a placed view.
+#[cfg(all(windows, feature = "vk"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordKind {
+    Entry,
+    Constant,
+    Placed,
+    Other,
+}
+
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn record_kind(words: [u32; 3]) -> RecordKind {
+    match words[2] >> KIND_SHIFT {
+        0 => RecordKind::Entry,
+        CONSTANT => RecordKind::Constant,
+        PLACED => RecordKind::Placed,
+        _ => RecordKind::Other,
+    }
 }
 
 /// The record words at `handle` (tag, entry or address word, generation

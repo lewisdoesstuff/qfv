@@ -361,6 +361,9 @@ pub struct Heap {
     /// buffers (skipping `vkGetDescriptorEXT` per slot write).
     fast_storage: Option<FastBufDesc>,
     fast_uniform: Option<FastBufDesc>,
+    /// B4 (`VICTORY_VK_GPU_DESC=1`): binding 0's plain buffer descriptors
+    /// written on the card ([`crate::desc::gpu`]); `None` otherwise.
+    gpu: Option<std::sync::Arc<crate::desc::gpu::GpuDesc>>,
 }
 
 /// Verified direct 16-byte packer for `STORAGE_BUFFER` / `UNIFORM_BUFFER`
@@ -392,6 +395,15 @@ impl FastBufDesc {
         out[..8].copy_from_slice(&lo.to_le_bytes());
         out[8..].copy_from_slice(&hi.to_le_bytes());
         Some(out)
+    }
+
+    /// The same packing, for the card's program (B4).
+    fn packing(self) -> crate::desc::gpu::Packing {
+        crate::desc::gpu::Packing {
+            lo_mask: self.lo_mask,
+            hi_mask: self.hi_mask,
+            len_sub: self.len_sub,
+        }
     }
 
     fn probe(
@@ -698,11 +710,19 @@ impl Heap {
                 "the heap's image array does not fit its layout",
             )));
         }
+        // B4: the card's program stores into binding 0 (through its device
+        // address); only with the switch, so the default heap is as before.
+        let gpu_usage = if crate::desc::gpu::requested() {
+            vk::BufferUsageFlags::STORAGE_BUFFER
+        } else {
+            vk::BufferUsageFlags::empty()
+        };
         let buf = dev
             .buffer(
                 layout_size.max(64),
                 vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
-                    | vk::BufferUsageFlags::TRANSFER_DST,
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | gpu_usage,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )
             .map_err(|e| undo(buf_err(e)))?;
@@ -744,6 +764,7 @@ impl Heap {
                 .collect(),
             fast_storage,
             fast_uniform,
+            gpu: None,
         };
         static PROBE_SAID: std::sync::Once = std::sync::Once::new();
         PROBE_SAID.call_once(|| {
@@ -899,6 +920,26 @@ impl Heap {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
+        // B4: a slot the card wrote (or will) is written in queue order
+        // behind that write, or in place over a stale shadow.
+        if let Some(g) = self.gpu.as_deref() {
+            use crate::desc::gpu::CpuWrite;
+            match g.core.cpu_write(slot, lo, hi) {
+                CpuWrite::Plain => {}
+                CpuWrite::Force => {
+                    self.shadow[i].store(lo, Ordering::Relaxed);
+                    self.shadow[i + 1].store(hi, Ordering::Relaxed);
+                    self.store_heap(slot, lo, hi);
+                    return;
+                }
+                CpuWrite::Routed => {
+                    // What the slot will hold once the batch lands.
+                    self.shadow[i].store(lo, Ordering::Relaxed);
+                    self.shadow[i + 1].store(hi, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
         // The shadow always holds what the heap does (both start zeroed, and
         // every write goes through here, `copy` or `store_heap` with it): an
         // unchanged slot skips the write-combined heap memory.
@@ -1492,6 +1533,14 @@ impl Heap {
         if u64::from(dst) + u64::from(count) > slots || u64::from(src) + u64::from(count) > slots {
             return Err(Error::Exhausted("descriptor heap slots"));
         }
+        // B4: a source the card wrote has no shadow to copy from (the
+        // caller decodes the copies' records instead: `gpu_owned_any`).
+        if self.gpu_owned_any(src, count) {
+            return Err(Error::Other(
+                "a copy from heap slots the card wrote (B4)".into(),
+            ));
+        }
+        let gpu = self.gpu.is_some();
         let mut held = Vec::new();
         let one = |i: u32| {
             let (d, s) = (dst + i, src + i);
@@ -1500,7 +1549,13 @@ impl Heap {
             let hi = self.shadow[a + 1].load(Ordering::Relaxed);
             let start = self.titles[a].load(Ordering::Relaxed);
             let end = self.titles[a + 1].load(Ordering::Relaxed);
-            if self.shadow[b].load(Ordering::Relaxed) != lo
+            if gpu {
+                // In queue order behind a pending card write of `d`.
+                let mut tmp = [0u8; 16];
+                tmp[..8].copy_from_slice(&lo.to_le_bytes());
+                tmp[8..].copy_from_slice(&hi.to_le_bytes());
+                self.store(d, &tmp);
+            } else if self.shadow[b].load(Ordering::Relaxed) != lo
                 || self.shadow[b + 1].load(Ordering::Relaxed) != hi
             {
                 self.shadow[b].store(lo, Ordering::Relaxed);
@@ -1569,6 +1624,10 @@ impl Heap {
     /// past the end). A diagnostic and test read (the tests compare them with
     /// the descriptor of the view a slot should hold); not for hot paths.
     pub fn slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
+        // B4: a slot the card wrote has a stale shadow: read the heap.
+        if slot < self.slots && self.gpu.as_deref().is_some_and(|g| g.core.owned(slot)) {
+            return Some(self.mapped_bytes(slot));
+        }
         let i = (slot as usize).checked_mul(2)?;
         let lo = self.shadow.get(i)?.load(Ordering::Relaxed);
         let hi = self.shadow.get(i + 1)?.load(Ordering::Relaxed);
@@ -1602,6 +1661,9 @@ impl Heap {
     }
 
     pub fn destroy(self, dev: &Device) {
+        if let Some(g) = &self.gpu {
+            g.destroy(dev);
+        }
         // SAFETY: the caller's contract: no work uses the heap any more.
         unsafe {
             dev.device
@@ -1609,6 +1671,134 @@ impl Heap {
         };
         dev.free(&self.buf);
         self.root_views.destroy(dev);
+    }
+
+    // ---- B4 (`VICTORY_VK_GPU_DESC=1`) ----
+
+    /// Turns on the card's writes of plain buffer descriptors when
+    /// `VICTORY_VK_GPU_DESC=1` and the heap can have them (16-byte slots,
+    /// constant buffers as storage descriptors, a verified packing, the
+    /// submitter's prelude waits). `sems`: the submitter's three timelines
+    /// (their values say when a batch landed). False: off (said why).
+    pub fn enable_gpu_desc(&mut self, dev: &Device, sems: [vk::Semaphore; 3]) -> Result<bool> {
+        if !crate::desc::gpu::requested() || self.gpu.is_some() {
+            return Ok(self.gpu.is_some());
+        }
+        let why = if self.stride != SLOT_BYTES {
+            Some("the heap's stride is not 16 bytes")
+        } else if !cbv_ssbo() {
+            Some("needs VICTORY_VK_CBV_SSBO=1 (constant buffers as storage descriptors)")
+        } else if self.fast_storage.is_none() {
+            Some("no verified storage descriptor packing (VICTORY_VK_FAST_BUF_DESC)")
+        } else if !crate::submit::prep_wait_on() {
+            Some("needs VICTORY_VK_PREP_WAIT (other queues wait on the prelude)")
+        } else if self.base % 16 != 0 {
+            Some("binding 0 is not 16-aligned")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::warn!(why, "vk: VICTORY_VK_GPU_DESC=1 is off");
+            eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 is off: {why}");
+            return Ok(false);
+        }
+        let Some(pk) = self.fast_storage.map(FastBufDesc::packing) else {
+            return Ok(false);
+        };
+        let g = crate::desc::gpu::GpuDesc::new(
+            dev,
+            self.buffer,
+            self.address + self.base as u64,
+            self.base as u64,
+            self.slots,
+            pk,
+            &self.nulls,
+            NullKind::Storage.index() as u32,
+            sems,
+        )?;
+        self.gpu = Some(std::sync::Arc::new(g));
+        tracing::info!(
+            packing = ?pk,
+            check = crate::desc::gpu::check_requested(),
+            "vk: VICTORY_VK_GPU_DESC=1: plain buffer descriptors are written on the card"
+        );
+        eprintln!(
+            "victory-vk: VICTORY_VK_GPU_DESC=1: plain buffer descriptors are written on the card"
+        );
+        Ok(true)
+    }
+
+    /// The card's descriptor writer, when on.
+    pub fn gpu_desc(&self) -> Option<&crate::desc::gpu::GpuDesc> {
+        self.gpu.as_deref()
+    }
+
+    /// Whether any of `count` slots from `from` was written by the card
+    /// since the CPU last wrote it (its shadow is stale: no slot copy from
+    /// it).
+    pub fn gpu_owned_any(&self, from: u32, count: u32) -> bool {
+        self.gpu
+            .as_deref()
+            .is_some_and(|g| (from..from.saturating_add(count)).any(|s| g.core.owned(s)))
+    }
+
+    /// The null index the card writes for `kind` in binding 0 (a constant
+    /// buffer's null is the storage one with `cbv_ssbo`).
+    pub fn gpu_null_index(&self, kind: NullKind) -> u32 {
+        let kind = if kind == NullKind::Uniform && cbv_ssbo() {
+            NullKind::Storage
+        } else {
+            kind
+        };
+        kind.index() as u32
+    }
+
+    /// The null bytes of `kind` as binding 0 holds them (CHECK).
+    pub fn null_slot_bytes(&self, kind: NullKind) -> [u8; 16] {
+        self.nulls[self.gpu_null_index(kind) as usize]
+    }
+
+    /// The storage descriptor the CPU path writes for `[address, address +
+    /// len)` on the card (CHECK).
+    pub fn pack_storage(&self, address: u64, len: u64) -> Option<[u8; 16]> {
+        self.fast_storage.and_then(|f| f.pack(address, len))
+    }
+
+    /// The card's descriptor writer, shared (the submitter records its
+    /// batches into each release's prelude: [`crate::desc::gpu::GpuDesc::record`]).
+    pub fn gpu_desc_shared(&self) -> Option<std::sync::Arc<crate::desc::gpu::GpuDesc>> {
+        self.gpu.clone()
+    }
+
+    /// CHECK: the samples whose batch landed, against binding 0 as the card
+    /// sees it (a write-combined read; diagnostics only). The mismatches.
+    pub fn gpu_desc_check(&self) -> Vec<(u32, [u8; 16], [u8; 16])> {
+        let Some(g) = self.gpu.as_deref() else {
+            return Vec::new();
+        };
+        g.refresh_done();
+        g.core.check(|slot| {
+            if slot < self.slots {
+                self.mapped_bytes(slot)
+            } else {
+                [0u8; 16]
+            }
+        })
+    }
+
+    /// Binding 0's 16 bytes at `slot < slots`, read from the mapping (a
+    /// write-combined read: diagnostics only).
+    fn mapped_bytes(&self, slot: u32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let at = self.base + slot as usize * self.stride as usize;
+        let n = (self.stride as usize).min(16);
+        // SAFETY: inside binding 0 of the mapping (`slot < slots`, callers).
+        unsafe {
+            for (k, b) in out.iter_mut().take(n).enumerate() {
+                *b = std::ptr::read_volatile(self.buf.mapped.add(at + k));
+            }
+        }
+        out
     }
 }
 
