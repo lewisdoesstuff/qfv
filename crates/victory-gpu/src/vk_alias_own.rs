@@ -183,6 +183,70 @@ impl<T> InList<T> {
     pub(crate) fn items(&self) -> impl Iterator<Item = &T> {
         self.order.iter().map(|u| &u.item)
     }
+
+    /// The tiles of each image the recording used (together: every tile it
+    /// used, for [`place`]).
+    pub(crate) fn tile_sets(&self) -> impl Iterator<Item = &[u32]> {
+        self.order.iter().map(|u| &u.tiles[..])
+    }
+}
+
+/// One prelude for the takeover discards of a whole Execute
+/// (`VICTORY_VK_ALIAS_PRELUDE_BATCH`, on; `=0` one per list as before).
+pub(crate) fn batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_PRELUDE_BATCH").map_or(true, |v| v != "0"))
+}
+
+type Set = std::collections::HashSet<u32, BuildHasherDefault<Mix>>;
+
+/// Where the takeover discards of one Execute go (vk-submit-opt 12-07, run
+/// 1624: ~480 recordings of ours a second, one per list that took tiles
+/// over). `takes[i]` holds the tiles of each image discarded ahead of list
+/// `i`; `touched(i, f)` gives `f` every tile list `i` uses (writes, targets,
+/// and reads of the pool images it holds). Returns, for each list with
+/// discards, the list whose prelude carries them (`usize::MAX` for the
+/// others).
+///
+/// A discard moves ahead of earlier lists of the same Execute only when none
+/// of them touched any of its tiles: nothing between its new place and its
+/// old one reads, writes or holds those tiles, so it changes nothing those
+/// lists see, and the list it was for still finds it done. A later list
+/// whose discards meet a tile touched since the open prelude starts a new
+/// prelude right ahead of itself. The claims themselves are made list by
+/// list in submission order as before (`submit`); only the recording that
+/// carries the barriers changes. An Execute has no waits between its lists,
+/// so the other queues see the same order.
+pub(crate) fn place(
+    takes: &[Vec<&[u32]>],
+    mut touched: impl FnMut(usize, &mut dyn FnMut(&[u32])),
+) -> Vec<usize> {
+    let mut at = vec![usize::MAX; takes.len()];
+    let mut set = Set::default();
+    // The open prelude (ahead of list `start`), and the lists from `start`
+    // up to `added` whose tiles are in `set`.
+    let mut start: Option<usize> = None;
+    let mut added = 0;
+    for (i, take) in takes.iter().enumerate() {
+        if take.is_empty() {
+            continue;
+        }
+        if let Some(s) = start {
+            while added < i {
+                touched(added, &mut |ts: &[u32]| set.extend(ts.iter().copied()));
+                added += 1;
+            }
+            if !take.iter().any(|ts| ts.iter().any(|t| set.contains(t))) {
+                at[i] = s;
+                continue;
+            }
+        }
+        start = Some(i);
+        set.clear();
+        added = i;
+        at[i] = i;
+    }
+    at
 }
 
 /// The owner of each pool tile: the id of the image that last claimed or
@@ -256,12 +320,14 @@ pub(crate) fn first_claim(a: &Alias) -> bool {
 
 /// Since the last line: handovers inside recordings (discarded inline),
 /// images discarded ahead of their list, recordings of ours made for
-/// them, first claims among those.
-pub(crate) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// them, first claims among those, and those of them carried by the prelude
+/// of an earlier list of the same Execute ([`place`]).
+pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) const IN_LIST: usize = 0;
 pub(crate) const AHEAD: usize = 1;
 pub(crate) const PRELUDES: usize = 2;
 pub(crate) const FIRST: usize = 3;
+pub(crate) const MOVED: usize = 4;
 
 /// A line every ~5 s with the counts since the last.
 pub(crate) fn log_now() {
@@ -278,13 +344,14 @@ pub(crate) fn log_now() {
     }
     *g = Some(now);
     drop(g);
-    let [a, b, c, d] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    let [a, b, c, d, e] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
     tracing::info!(
-        "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours",
+        "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours ({:.1} of the images carried by an earlier list's, VICTORY_VK_ALIAS_PRELUDE_BATCH)",
         a as f64 / secs,
         b as f64 / secs,
         d as f64 / secs,
         c as f64 / secs,
+        e as f64 / secs,
     );
 }
 
@@ -360,6 +427,51 @@ mod tests {
         let mut l2 = InList::<u64>::default();
         l2.used(2, &b, || 2);
         assert_eq!(owners.submit(&l2, &mut first), vec![&2]);
+    }
+
+    /// `place` with list `i` touching `used[i]`.
+    fn placed(takes: &[&[&[u32]]], used: &[&[u32]]) -> Vec<usize> {
+        let takes: Vec<Vec<&[u32]>> = takes.iter().map(|t| t.to_vec()).collect();
+        place(&takes, |i, f| f(used[i]))
+    }
+
+    const NONE: usize = usize::MAX;
+
+    #[test]
+    fn vk_cpu_alias_discards_of_one_execute_share_a_prelude_when_nothing_between_touches_them() {
+        // Lists 0, 2 and 3 take over tiles nobody in the Execute touched
+        // before them: one prelude, ahead of list 0.
+        let at = placed(
+            &[&[&[1, 2]], &[], &[&[5]], &[&[7], &[8]]],
+            &[&[1, 2], &[3, 4], &[5, 6], &[7, 8]],
+        );
+        assert_eq!(at, vec![0, NONE, 0, 0]);
+        // No discards at all: nothing placed, nothing asked of the lists.
+        let takes: Vec<Vec<&[u32]>> = vec![vec![], vec![]];
+        assert_eq!(
+            place(&takes, |_, _| panic!("nothing to place")),
+            vec![NONE, NONE]
+        );
+    }
+
+    #[test]
+    fn vk_cpu_alias_a_discard_over_a_tile_an_earlier_list_touched_stays_with_its_list() {
+        // List 1 used tile 3; list 2 takes 3 over: its discard must not move
+        // ahead of list 1, so a second prelude starts ahead of list 2; list 3
+        // (tile 9, untouched since) joins that one, not the first.
+        let at = placed(&[&[&[1]], &[], &[&[3]], &[&[9]]], &[&[1], &[3], &[3], &[9]]);
+        assert_eq!(at, vec![0, NONE, 2, 2]);
+        // The open prelude's own list counts too: list 1 takes over a tile
+        // list 0 (with the open prelude) used.
+        assert_eq!(placed(&[&[&[4]], &[&[4, 5]]], &[&[4], &[4, 5]]), vec![0, 1]);
+        // A tile touched before the open prelude started does not count: list
+        // 1 takes tile 3 (list 0 used it: a new prelude); list 2's discard
+        // (tile 1, touched by list 0 only) joins list 1's prelude, as list 1
+        // does not touch tile 1.
+        assert_eq!(
+            placed(&[&[&[1]], &[&[3]], &[&[1]]], &[&[1, 3], &[3], &[1]]),
+            vec![0, 1, 1]
+        );
     }
 
     #[test]

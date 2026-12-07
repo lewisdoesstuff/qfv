@@ -4135,22 +4135,14 @@ pub(crate) fn execute_taken(
     }
     let n = recs.len() as u64;
     // Main 12-07: each list's alias-pool images claim their tiles in
-    // submission order; one that takes tiles over is discarded just ahead
-    // of the list (`vk_alias_own`).
+    // submission order; one that takes tiles over is discarded ahead of the
+    // list (`vk_alias_own`), in one prelude for the Execute where nothing
+    // between moves them (`vk_alias_own::place`).
     let recs = if recs.len() == holds.len()
         && crate::vk_alias_own::on()
         && holds.iter().any(|k| !k.alias.is_empty())
     {
-        let mut out = Vec::with_capacity(recs.len() + 1);
-        for (e, k) in recs.into_iter().zip(&holds) {
-            if !k.alias.is_empty()
-                && let Some(pre) = alias_prelude(b, k)
-            {
-                out.push(pre);
-            }
-            out.push(e);
-        }
-        out
+        with_alias_preludes(b, recs, &holds)
     } else {
         recs
     };
@@ -4183,29 +4175,119 @@ pub(crate) fn execute_taken(
     crate::vk_mempath::log_after_fill();
 }
 
-/// The claims of `keep`'s alias-pool uses at this execution, and a recording
-/// of ours that discards (`UNDEFINED -> GENERAL`) the images that took tiles
-/// over, to run just ahead of the list on its queue (`None`: none took any).
-/// It holds the list's keep until it has run.
-fn alias_prelude(b: &'static Backend, keep: &Arc<ListKeep>) -> Option<Executable> {
+/// The claims of `keep`'s alias-pool uses at this execution: the images
+/// that took tiles over (to be discarded ahead of the list).
+fn alias_claims(keep: &ListKeep) -> Vec<Arc<crate::vk_tex::TexImage>> {
     use crate::vk_alias_own as own;
-    let take: Vec<(vk::Image, vk::ImageAspectFlags)> = {
-        let mut firsts = 0u64;
-        let hit = own::submit(&keep.alias, |img: &Arc<crate::vk_tex::TexImage>| {
-            let f = img.alias().is_some_and(own::first_claim);
-            firsts += u64::from(f);
-            f
-        });
-        own::STATS[own::FIRST].fetch_add(firsts, Relaxed);
-        hit.into_iter()
-            .filter_map(|img| img.alias().map(|a| (img.image, a.aspect)))
-            .collect()
-    };
-    own::log_now();
+    let mut firsts = 0u64;
+    let hit = own::submit(&keep.alias, |img: &Arc<crate::vk_tex::TexImage>| {
+        let f = img.alias().is_some_and(own::first_claim);
+        firsts += u64::from(f);
+        f
+    });
+    own::STATS[own::FIRST].fetch_add(firsts, Relaxed);
+    hit.into_iter()
+        .filter(|img| img.alias().is_some())
+        .cloned()
+        .collect()
+}
+
+/// `recs` with the takeover discards of their lists' claims (made list by
+/// list in submission order) in preludes of ours: one ahead of the first
+/// list that has any, carrying every later list's whose tiles no list in
+/// between touched; another only where a list's discards meet a tile
+/// touched since (`vk_alias_own::place`; `VICTORY_VK_ALIAS_PRELUDE_BATCH=0`:
+/// one ahead of each such list, as before).
+fn alias_preludes_placed(
+    takes: &[Vec<Arc<crate::vk_tex::TexImage>>],
+    holds: &[Arc<ListKeep>],
+) -> Vec<usize> {
+    if !crate::vk_alias_own::batch_on() {
+        return takes
+            .iter()
+            .enumerate()
+            .map(|(i, t)| if t.is_empty() { usize::MAX } else { i })
+            .collect();
+    }
+    let tiles: Vec<Vec<&[u32]>> = takes
+        .iter()
+        .map(|t| {
+            t.iter()
+                .filter_map(|img| img.alias().map(|a| &a.tiles[..]))
+                .collect()
+        })
+        .collect();
+    crate::vk_alias_own::place(&tiles, |i, f| {
+        let k = &holds[i];
+        for ts in k.alias.tile_sets() {
+            f(ts);
+        }
+        // Reads too (the textures the list holds): a discard must not move
+        // ahead of a list that samples another image on its tiles.
+        for h in k.held.iter() {
+            if let Some(a) = h.snap.alias() {
+                f(&a.tiles);
+            }
+        }
+    })
+}
+
+fn with_alias_preludes(
+    b: &'static Backend,
+    recs: Vec<Executable>,
+    holds: &[Arc<ListKeep>],
+) -> Vec<Executable> {
+    let takes: Vec<Vec<Arc<crate::vk_tex::TexImage>>> = holds
+        .iter()
+        .map(|k| {
+            if k.alias.is_empty() {
+                Vec::new()
+            } else {
+                alias_claims(k)
+            }
+        })
+        .collect();
+    crate::vk_alias_own::log_now();
+    if takes.iter().all(Vec::is_empty) {
+        return recs;
+    }
+    let at = alias_preludes_placed(&takes, holds);
+    let mut out = Vec::with_capacity(recs.len() + 1);
+    for (i, e) in recs.into_iter().enumerate() {
+        if at[i] == i {
+            let group: Vec<usize> = (i..takes.len()).filter(|&j| at[j] == i).collect();
+            if let Some(pre) = alias_prelude(b, &takes, &group, holds) {
+                out.push(pre);
+            }
+        }
+        out.push(e);
+    }
+    out
+}
+
+/// A recording of ours that discards (`UNDEFINED -> GENERAL`) the images the
+/// lists `group` (the first is the list it runs ahead of) took tiles over
+/// with, to run ahead of `group[0]` on its queue. It holds those lists'
+/// keeps until it has run.
+fn alias_prelude(
+    b: &'static Backend,
+    takes: &[Vec<Arc<crate::vk_tex::TexImage>>],
+    group: &[usize],
+    holds: &[Arc<ListKeep>],
+) -> Option<Executable> {
+    use crate::vk_alias_own as own;
+    let take: Vec<(vk::Image, vk::ImageAspectFlags)> = group
+        .iter()
+        .flat_map(|&j| takes[j].iter())
+        .filter_map(|img| img.alias().map(|a| (img.image, a.aspect)))
+        .collect();
     if take.is_empty() {
         return None;
     }
     own::STATS[own::AHEAD].fetch_add(take.len() as u64, Relaxed);
+    let moved: usize = group.iter().skip(1).map(|&j| takes[j].len()).sum();
+    own::STATS[own::MOVED].fetch_add(moved as u64, Relaxed);
+    let keeps: Vec<Arc<ListKeep>> = group.iter().map(|&j| holds[j].clone()).collect();
     let heaps = b.heap.addrs(&b.samplers);
     let mut rec = match Recorder::begin(&b.dev, &b.arenas, &b.writer, heaps) {
         Ok(r) => r,
@@ -4221,7 +4303,7 @@ fn alias_prelude(b: &'static Backend, keep: &Arc<ListKeep>) -> Option<Executable
     match rec.finish() {
         Ok(r) => {
             own::STATS[own::PRELUDES].fetch_add(1, Relaxed);
-            Some(b.submit.executable(r, Some(Box::new(keep.clone()))))
+            Some(b.submit.executable(r, Some(Box::new(keeps))))
         }
         Err(e) => {
             tracing::error!(error = %e, "vk: an alias takeover discard cannot finish");
