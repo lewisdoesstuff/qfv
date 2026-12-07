@@ -837,6 +837,227 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// A pair of images on the alias pool over the same title pages
+    /// (identical create parameters), and what the second sees of the
+    /// first's render-pass clear in three orders (`tex::make_image_aliased`,
+    /// runs 1616/1619). With `SPARSE_ALIASED` every texel must agree; the
+    /// counts without it are printed, not asserted.
+    #[test]
+    fn gpu_vk_alias_pool_images_read_each_others_bytes_with_sparse_aliased() {
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        if d.feats.core.features.sparse_binding != vk::TRUE
+            || d.feats.core.features.sparse_residency_aliased != vk::TRUE
+        {
+            return;
+        }
+        let dv = &d.device;
+        let (w, h) = (1024u32, 1024u32);
+        let fmt = vk::Format::R16G16B16A16_SFLOAT;
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        // f16 bit patterns of the two colours (1.0 = 0x3c00).
+        let px = |c: [f32; 4]| -> [u16; 4] { c.map(|v| if v == 1.0 { 0x3c00 } else { 0 }) };
+        // Steps: (image index, what): 0 = UNDEFINED -> GENERAL, 1 = clear green, 2 = clear red.
+        // Then image `read` is copied out and compared with `want`.
+        let scenarios: [(&str, &[(usize, u8)], usize, [f32; 4]); 3] = [
+            ("B init, A clear, read B", &[(1, 0), (0, 0), (0, 1)], 1, green),
+            ("A init+clear, B init, read A", &[(0, 0), (0, 1), (1, 0)], 0, green),
+            ("A init+clear, B clear, read A", &[(0, 0), (0, 1), (1, 0), (1, 2)], 0, red),
+        ];
+        let mut failed = Vec::new();
+        for aliased in [false, true] {
+            for (name, steps, read, want) in scenarios {
+                let mut flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS;
+                if aliased {
+                    flags |= vk::ImageCreateFlags::SPARSE_ALIASED;
+                }
+                let ci = vk::ImageCreateInfo::default()
+                    .flags(flags)
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(fmt)
+                    .extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                let mut arena = ImageArena::new(16 << 20);
+                let mut made = Vec::new();
+                for _ in 0..2 {
+                    // SAFETY: valid create info; destroyed below.
+                    let img = unsafe { dv.create_image(&ci, None) }.unwrap();
+                    // SAFETY: our image.
+                    let req = unsafe { dv.get_image_memory_requirements(img) };
+                    let pages = req.size.div_ceil(super::ALIAS_TILE) as usize;
+                    let keys: Vec<(usize, usize)> = (0..pages).map(|i| (7, i)).collect();
+                    let (place, binds) = arena
+                        .alloc_aliased(d, req, &keys)
+                        .unwrap()
+                        .expect("the pool takes an 8 MiB image");
+                    let opaque = [vk::SparseImageOpaqueMemoryBindInfo::default()
+                        .image(img)
+                        .binds(&binds)];
+                    let bind = [vk::BindSparseInfo::default().image_opaque_binds(&opaque)];
+                    // SAFETY: plain fence; the transfer queue is serialised by its lock.
+                    unsafe {
+                        let fence = dv.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+                        let _q = d.transfer_queue.lock().unwrap();
+                        dv.queue_bind_sparse(d.queues.transfer, &bind, fence).unwrap();
+                        dv.wait_for_fences(&[fence], true, 10_000_000_000).unwrap();
+                        dv.destroy_fence(fence, None);
+                    }
+                    let vci = vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(fmt)
+                        .subresource_range(range);
+                    // SAFETY: valid view info over a bound image; destroyed below.
+                    let view = unsafe { dv.create_image_view(&vci, None) }.unwrap();
+                    made.push((img, view, place));
+                }
+                let bytes = u64::from(w * h * 8);
+                let out = d
+                    .buffer(
+                        bytes,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .unwrap();
+                d.once(|cb| {
+                    use vk::AccessFlags2 as A;
+                    use vk::PipelineStageFlags2 as S;
+                    let all = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(S::ALL_COMMANDS)
+                        .src_access_mask(A::MEMORY_WRITE)
+                        .dst_stage_mask(S::ALL_COMMANDS)
+                        .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+                    for &(i, what) in steps {
+                        let (img, view, _) = made[i];
+                        // SAFETY: recording; every handle is ours and live.
+                        unsafe {
+                            if what == 0 {
+                                let b = [vk::ImageMemoryBarrier2::default()
+                                    .src_stage_mask(S::ALL_COMMANDS)
+                                    .src_access_mask(A::MEMORY_WRITE)
+                                    .dst_stage_mask(S::ALL_COMMANDS)
+                                    .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+                                    .old_layout(vk::ImageLayout::UNDEFINED)
+                                    .new_layout(vk::ImageLayout::GENERAL)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .image(img)
+                                    .subresource_range(range)];
+                                dv.cmd_pipeline_barrier2(
+                                    cb,
+                                    &vk::DependencyInfo::default().image_memory_barriers(&b),
+                                );
+                                continue;
+                            }
+                            let att = [vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(vk::ImageLayout::GENERAL)
+                                .load_op(vk::AttachmentLoadOp::CLEAR)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .clear_value(vk::ClearValue {
+                                    color: vk::ClearColorValue {
+                                        float32: if what == 1 { green } else { red },
+                                    },
+                                })];
+                            let ri = vk::RenderingInfo::default()
+                                .render_area(vk::Rect2D {
+                                    offset: vk::Offset2D::default(),
+                                    extent: vk::Extent2D {
+                                        width: w,
+                                        height: h,
+                                    },
+                                })
+                                .layer_count(1)
+                                .color_attachments(&att);
+                            dv.cmd_begin_rendering(cb, &ri);
+                            dv.cmd_end_rendering(cb);
+                            dv.cmd_pipeline_barrier2(
+                                cb,
+                                &vk::DependencyInfo::default().memory_barriers(&all),
+                            );
+                        }
+                    }
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        });
+                    // SAFETY: as above.
+                    unsafe {
+                        dv.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().memory_barriers(&all),
+                        );
+                        dv.cmd_copy_image_to_buffer(
+                            cb,
+                            made[read].0,
+                            vk::ImageLayout::GENERAL,
+                            out.buffer,
+                            &[region],
+                        );
+                        dv.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().memory_barriers(&all),
+                        );
+                    }
+                })
+                .unwrap();
+                // SAFETY: host-coherent mapping of `bytes`, the copy waited for.
+                let texels =
+                    unsafe { std::slice::from_raw_parts(out.mapped as *const u16, (bytes / 2) as usize) };
+                let wanted = px(want);
+                let good = texels.chunks_exact(4).filter(|p| *p == wanted).count();
+                let total = (w * h) as usize;
+                println!("alias pool, SPARSE_ALIASED {aliased}, {name}: {good} of {total} texels as written");
+                d.free(&out);
+                for (img, view, place) in made {
+                    // SAFETY: idle (`once` waited); ours.
+                    unsafe {
+                        dv.destroy_image_view(view, None);
+                        dv.destroy_image(img, None);
+                    }
+                    arena.free(dv, place);
+                }
+                if aliased && good != total {
+                    failed.push(name);
+                }
+            }
+        }
+        assert!(failed.is_empty(), "SPARSE_ALIASED images over one tile disagree: {failed:?}");
+        k.vvl_check().unwrap();
+    }
+
     #[test]
     fn vk_gpu_budget_has_numbers_and_follows_an_allocation() {
         let Some(k) = Kit::for_test() else { return };

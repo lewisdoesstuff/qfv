@@ -505,8 +505,18 @@ fn make_image(
     Ok((image, place, info))
 }
 
+/// Whether alias-pool images are made `SPARSE_ALIASED`
+/// (`VICTORY_VK_ALIAS_SPARSE_ALIASED`, on; `=0` off).
+fn sparse_aliased() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_ALIAS_SPARSE_ALIASED").map_or(true, |v| v != "0")
+    })
+}
+
 /// Wave 10: creates a 2D single-mip single-layer render/depth/UAV target with
-/// `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | ALIAS_BIT` and binds its opaque 64 KiB
+/// `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | SPARSE_ALIASED_BIT | ALIAS_BIT`
+/// (`sparseResidencyAliased` required) and binds its opaque 64 KiB
 /// tiles into `ImageArena`'s [`AliasPool`] via `vkQueueBindSparse`. Returns
 /// `Ok(None)` if the image requirements or pool cannot take it (caller falls
 /// back to [`make_image`]).
@@ -518,6 +528,7 @@ fn make_image_aliased(
     keys: &[(usize, usize)],
 ) -> Result<Option<(vk::Image, ImagePlace, crate::fmt::FormatInfo)>> {
     if dev.feats.core.features.sparse_binding != vk::TRUE
+        || (sparse_aliased() && dev.feats.core.features.sparse_residency_aliased != vk::TRUE)
         || desc.image_type != vk::ImageType::TYPE_2D
         || desc.mips != 1
         || desc.layers != 1
@@ -534,7 +545,21 @@ fn make_image_aliased(
     if !list.is_empty() && !list.contains(&info.vk) {
         list.push(info.vk);
     }
+    // `SPARSE_ALIASED` (runs 1616/1619, main 12-07): the pool binds one card
+    // tile to every image over the same title page, so the bytes must mean
+    // the same through each of them. Without it the driver keeps each image
+    // compressible (NVIDIA: compression tags per image), and a target that
+    // takes tiles over from another reads or blends over the other's
+    // compressed blocks as its own: the 16x8 / 32x16 magenta checkerboard
+    // (one block-linear GOB / compression tile each) on the roof and water.
+    // With it, the bytes are consistent across aliases of identical create
+    // parameters, as on the console, and no metadata is left to go stale
+    // between owners (the title's own order keeps them apart, as there).
+    // `VICTORY_VK_ALIAS_SPARSE_ALIASED=0` (diagnostic) leaves it off.
     let mut flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS;
+    if sparse_aliased() {
+        flags |= vk::ImageCreateFlags::SPARSE_ALIASED;
+    }
     if !list.is_empty() {
         flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
     }

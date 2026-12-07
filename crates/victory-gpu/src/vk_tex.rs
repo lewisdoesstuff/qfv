@@ -2213,7 +2213,19 @@ impl Textures {
             let on = *ON.get_or_init(|| {
                 std::env::var("VICTORY_VK_ALIAS_TARGETS").map_or(true, |v| v != "0")
             });
-            let target_like = desc.flags & (1 | 2 | 4) != 0;
+            // Not a depth texture shaders also write (main 12-07, as D3D12's
+            // `resource.rs` keeps `flags & 6 == 6` off its pool): its colour
+            // twin (`twin.rs`) is copied back into it whole after each such
+            // dispatch, a write of every page the title's dispatch never
+            // made, over whichever target the title has handed those pages
+            // to (the 16x8 / 32x16 blocks of runs 1616/1619).
+            // `VICTORY_VK_ALIAS_DEPTH_UAV=1` (diagnostic) pools them again.
+            static DEPTH_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let depth_uav_ok = *DEPTH_UAV.get_or_init(|| {
+                std::env::var("VICTORY_VK_ALIAS_DEPTH_UAV").is_ok_and(|v| v == "1")
+            });
+            let twinned = desc.flags & 4 != 0 && is_depth_stencil(desc.flags, td.dxgi);
+            let target_like = desc.flags & (1 | 2 | 4) != 0 && (depth_uav_ok || !twinned);
             let shape_ok = td.image_type == vk::ImageType::TYPE_2D
                 && td.mips == 1
                 && td.layers == 1
