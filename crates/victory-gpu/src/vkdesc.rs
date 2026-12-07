@@ -60,6 +60,17 @@ use crate::descriptor::{Heap, View};
 use crate::object::This;
 use crate::vk_tex::{TexKey, VkTexture};
 
+/// B4: the sync's card path (`VICTORY_VK_GPU_DESC=1`).
+#[path = "vkdesc_gpu.rs"]
+pub(crate) mod gpu;
+
+/// B4's 10 s line and CHECK pass (nothing with the card path off).
+pub(crate) fn gpu_log_10s() {
+    if let Some(b) = active() {
+        gpu::log_10s(b);
+    }
+}
+
 /// Sampler slots kept apart for the title's heap (the backend's heap has
 /// 4,096; the title's has 128).
 const SAMPLER_SLOTS: usize = 4096;
@@ -1051,6 +1062,13 @@ pub(crate) fn sync_page_fast(
     // keep) and without the split's timers.
     let xlat_ok = !samplers && !timed && is_claimed && b.bda.is_none() && xlat_on();
     let (mut xlat_hits, mut xlat_fills) = (0u64, 0u64);
+    // B4: plain buffer slots go to the card as ops, pushed at the page's
+    // end (no lock is held across the CPU path's work).
+    let mut card = if !samplers && !timed && is_claimed && b.bda.is_none() {
+        gpu::Page::open(b)
+    } else {
+        None
+    };
     for index in indices {
         let handle = start + index * step;
         let Some(off) = (handle as usize).checked_sub(from) else {
@@ -1085,6 +1103,12 @@ pub(crate) fn sync_page_fast(
         if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0 {
             meta.seen.store(fp, Relaxed);
             unch_n += 1;
+            continue;
+        }
+        if let Some(p) = card.as_mut()
+            && p.take(b, index as u32, words, fp, meta)
+        {
+            chg_n += 1;
             continue;
         }
         // Wave 117: ultra-fast inline CBV overwrite path (handles ~55-60% of all
@@ -1179,6 +1203,9 @@ pub(crate) fn sync_page_fast(
             let _ = write_view(b, index as u32, view, snap.as_deref_mut());
         }
         meta.seen.store(fp, Relaxed);
+    }
+    if let Some(p) = card {
+        p.close(b, t, snap.as_deref_mut());
     }
     if xlat_hits | xlat_fills != 0 {
         XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
@@ -3823,6 +3850,13 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // indices clamp to (r1u), never written.
     let slots = u64::from(b.heap.slots.min(TITLE_SLOTS));
     if u64::from(to) + u64::from(count_) > slots || u64::from(from) + u64::from(count_) > slots {
+        return false;
+    }
+    // B4: a source slot the card wrote has no CPU copy of its descriptor
+    // (the shadow is stale): each destination decodes its record instead.
+    // Before anything follows the copy (reverse map, records, kinds).
+    if b.heap.gpu_owned_any(from, count_) {
+        gpu::count_copy_fallback(count_);
         return false;
     }
     // P3b: when a slot of either run names an image, the reverse map and the

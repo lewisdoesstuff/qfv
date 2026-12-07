@@ -15,6 +15,7 @@
 //! records.
 
 pub mod cache;
+pub mod gpu;
 pub mod heap;
 #[cfg(test)]
 mod test_shaders;

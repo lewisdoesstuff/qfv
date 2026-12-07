@@ -380,6 +380,28 @@ impl Backend {
         // submitter's lock (core review L6d).
         let waiter = engine.clone();
         submit.set_wait_read(Box::new(move |at, out| waiter.read_for_wait(at, out)));
+        // B4 (`VICTORY_VK_GPU_DESC=1`): plain buffer descriptors written on
+        // the card, in each release's prelude. Not with BDA records (their
+        // slots carry a record the card path does not keep).
+        let mut heap = heap;
+        if crate::desc::gpu::requested() {
+            if bda.is_some() {
+                eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 is off: BDA records are on");
+            } else {
+                match heap.enable_gpu_desc(&dev, submit.timeline_semaphores()) {
+                    Ok(true) => {
+                        if let Some(g) = heap.gpu_desc_shared() {
+                            submit.set_gpu_desc(g);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "vk: VICTORY_VK_GPU_DESC=1 could not start");
+                        eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 could not start: {e}");
+                    }
+                }
+            }
+        }
         Ok(Backend {
             dev,
             engine,
@@ -442,6 +464,11 @@ impl Backend {
         if let Some(vk) = gone {
             if let Some(bda) = &self.bda {
                 bda.arena_removed(id, vk.address, vk.address.saturating_add(vk.size));
+            }
+            // B4: the card's page table forgets the object's pages at once.
+            if let Some(g) = self.heap.gpu_desc() {
+                g.pages
+                    .arena_removed(vk.address, vk.address.saturating_add(vk.size));
             }
             say_arena("forgotten", id, &vk);
             self.say_stale_slots(id);
