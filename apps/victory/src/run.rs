@@ -160,8 +160,26 @@ pub fn run(
                 victory_loader::heap_feed_hook::BUMP.what,
                 &format!("{done:?}"),
             );
-            // Each fresh page of the pool, whole (its 0x18-byte header the
-            // bump never hands out), in both contexts' page takes.
+            // The pool's second bump (16-byte aligned; run 1632's missed
+            // descriptor slots).
+            // SAFETY: as above.
+            let done = unsafe {
+                victory_loader::heap_feed_hook::install_bump16(
+                    image.base(),
+                    size,
+                    head,
+                    slots,
+                    mask,
+                )
+            };
+            victory_gpu::heap_feed::said(
+                victory_loader::heap_feed_hook::BUMP16.what,
+                &format!("{done:?}"),
+            );
+            // Each fresh page's 0x18-byte header (the bumps never hand it
+            // out; VICTORY_VK_HEAP_FEED_PAGE=whole: the page whole), in both
+            // contexts' page takes.
+            let whole = victory_gpu::heap_feed::page_whole();
             for site in [
                 &victory_loader::heap_feed_hook::TAKE_GFX,
                 &victory_loader::heap_feed_hook::TAKE_COMPUTE,
@@ -175,6 +193,7 @@ pub fn run(
                         head,
                         slots,
                         mask,
+                        whole,
                     )
                 };
                 victory_gpu::heap_feed::said(site.what, &format!("{done:?}"));

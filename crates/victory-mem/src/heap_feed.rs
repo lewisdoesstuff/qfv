@@ -70,17 +70,34 @@ fn env_flag(name: &str) -> bool {
 }
 
 /// Drains an announcement is kept for (`VICTORY_VK_HEAP_FEED_HOLD`, default
-/// 16, 1..=64; run 1626 saw late writes up to 16 drains after the feed named
+/// 16, 1..=256; run 1626 saw late writes up to 16 drains after the feed named
 /// their page, none past): it is reported at the drain that takes it and the next
-/// `hold - 1`.
+/// `hold - 1`. Only the drain that takes a range marks its pages; the held
+/// ones are asked of the kernel, so a longer hold costs little.
+///
+/// The hold counts drains, not time: a run that drains more often (1632:
+/// ~8.7k drains / 10 s against 1626's ~5.2k) covers a shorter time with the
+/// same hold.
 pub fn hold_drains() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_VK_HEAP_FEED_HOLD")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| (1..=64).contains(n))
+            .filter(|n| (1..=256).contains(n))
             .unwrap_or(16)
+    })
+}
+
+/// Whether the fresh-page hooks announce each fresh page whole
+/// (`VICTORY_VK_HEAP_FEED_PAGE=whole`) rather than only the 0x18-byte
+/// header the pool writes at its top (`header`, the default: the rest of
+/// the page the bumps announce as they hand it out).
+pub fn page_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_HEAP_FEED_PAGE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("whole"))
     })
 }
 

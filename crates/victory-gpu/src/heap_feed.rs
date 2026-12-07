@@ -71,6 +71,12 @@ pub fn wanted() -> bool {
     hf::hooks_wanted()
 }
 
+/// Whether the fresh-page hooks announce pages whole
+/// (`VICTORY_VK_HEAP_FEED_PAGE=whole`) or only their headers (the default).
+pub fn page_whole() -> bool {
+    hf::page_whole()
+}
+
 /// Sites the loader put in, and the ones it could not.
 static HOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -84,6 +90,7 @@ pub fn said(what: &str, done: &str) {
             feed = hf::feed_on(),
             check = hf::check_on(),
             hold = hf::hold_drains(),
+            page = if hf::page_whole() { "whole" } else { "header" },
             "heap feed: hooked"
         );
     } else {
@@ -250,7 +257,11 @@ impl FeedState {
             })
             .collect();
         let check = hf::check_on().then(|| HeapCheck::new(base, len, OS_PAGE));
-        let ages = hf::check_on().then(|| PageAges::new(base, len, OS_PAGE));
+        // Also for the descriptor check: its misses say how long ago the
+        // feed named their page (run 1632's `page_fed_drains_ago=-1` was
+        // the missing table, not a page never fed).
+        let ages = (hf::check_on() || victory_mem::desc_feed::desc_check_on())
+            .then(|| PageAges::new(base, len, OS_PAGE));
         tracing::info!(
             ring = format_args!("{base:#x}+{len:#x}"),
             feed = hf::feed_on(),

@@ -34,7 +34,17 @@
 //! the profile). Its fresh-page path (+0x4d9f450 → +0x1400049b0 → the pool
 //! +0x144e9b470) writes a 0x18-byte page header at the top of each page,
 //! which the bump does not see: [`TAKE_GFX`] / [`TAKE_COMPUTE`] announce
-//! each fresh page whole.
+//! that header (or, with `VICTORY_VK_HEAP_FEED_PAGE=whole`, each fresh page
+//! whole).
+//!
+//! **The second bump** (run 1632: `missed_slots` at the same pool offsets
+//! in page after page): +0x4e3cc00 ([`BUMP16`]), a 65-byte leaf with the
+//! same shape but a fixed 16-byte alignment, `(rcx ctx, edx size)`, reached
+//! through the thunk +0x4e3cbf0 (`add rcx, 12780h; jmp`) and +0x2aadc0
+//! (`jmp` to the thunk). Its one caller, +0x517a480, bumps (+0x517a49c),
+//! takes a fresh page through +0x49b0 when that fails (+0x517a4ce), and
+//! bumps again (+0x517a4f6). It hands out the same pool's pages as
+//! [`BUMP`], so it gets the same kind of hook ([`install_bump16`]).
 //!
 //! **The hook.** The site's first 14 bytes become `jmp [rip+0]; dq stub`.
 //! The stub is the same code with the pool base read through an absolute
@@ -194,6 +204,132 @@ pub unsafe fn install(base: usize, size: usize, head: usize, slots: usize, mask:
     done
 }
 
+// ---- the second bump ---------------------------------------------------
+
+/// The pool's second bump allocator (see the module doc): [`BUMP`] with a
+/// fixed 16-byte alignment and other registers.
+///
+/// ```text
+/// mov  r9, [rcx+90h]           ; top
+/// mov  r10, [+0x75df1b8]       ; the page pool's base
+/// mov  edx, edx
+/// mov  r8d, [rcx+98h]          ; bytes left
+/// add  rdx, r10
+/// mov  rax, r9
+/// sub  rax, rdx
+/// and  rax, -16
+/// add  rax, r10                ; the new top: the allocation's start
+/// sub  r9d, eax                ; bytes taken
+/// sub  r8d, r9d
+/// jb   fail
+/// mov  [rcx+90h], rax
+/// mov  [rcx+98h], r8d
+/// ret
+/// fail: xor eax, eax ; ret
+/// ```
+///
+/// It does not touch r11, so its stub uses only rax, rdx and r8-r10.
+pub const BUMP16: Site = Site {
+    at: 0x4e3cc00,
+    what: "the GPU page pool's second bump allocator (heap feed)",
+    bytes: &[
+        0x4c, 0x8b, 0x89, 0x90, 0x00, 0x00, 0x00, // mov r9, [rcx+90h]
+        0x4c, 0x8b, 0x15, 0xaa, 0x25, 0x7a, 0x02, // mov r10, [rip+0x27a25aa]
+        0x89, 0xd2, // mov edx, edx
+        0x44, 0x8b, 0x81, 0x98, 0x00, 0x00, 0x00, // mov r8d, [rcx+98h]
+        0x4c, 0x01, 0xd2, // add rdx, r10
+        0x4c, 0x89, 0xc8, // mov rax, r9
+        0x48, 0x29, 0xd0, // sub rax, rdx
+        0x48, 0x83, 0xe0, 0xf0, // and rax, -16
+        0x4c, 0x01, 0xd0, // add rax, r10
+        0x41, 0x29, 0xc1, // sub r9d, eax
+        0x45, 0x29, 0xc8, // sub r8d, r9d
+        0x72, 0x0f, // jb fail
+        0x48, 0x89, 0x81, 0x90, 0x00, 0x00, 0x00, // mov [rcx+90h], rax
+        0x44, 0x89, 0x81, 0x98, 0x00, 0x00, 0x00, // mov [rcx+98h], r8d
+        0xc3, // ret
+        0x31, 0xc0, // fail: xor eax, eax
+        0xc3, // ret
+    ],
+};
+
+/// [`BUMP16`]'s instructions after the two loads, up to `jb` (exclusive).
+const BODY16: std::ops::Range<usize> = 14..45;
+/// [`BUMP16`]'s two stores and the `ret` of the success path.
+const STORES16: std::ops::Range<usize> = 47..62;
+
+/// [`stub_code`] for [`BUMP16`]: the same code with the pool base read
+/// through an absolute address, and on success `[rax, old top)` appended to
+/// the ring, in rax, rdx and r8-r10 only (what the original clobbers).
+pub fn bump16_stub_code(pool_base: usize, head: usize, slots: usize, mask: u32) -> Vec<u8> {
+    let b = BUMP16.bytes;
+    let mut c = Vec::with_capacity(160);
+    c.extend_from_slice(&b[..7]); // mov r9, [rcx+90h]
+    c.extend([0x49, 0xba]); // mov r10, imm64
+    c.extend((pool_base as u64).to_le_bytes());
+    c.extend([0x4d, 0x8b, 0x12]); // mov r10, [r10]
+    c.extend_from_slice(&b[BODY16]);
+    let jb = c.len();
+    c.extend([0x72, 0x00]);
+    let ok = c.len();
+    c.extend_from_slice(&b[STORES16.start..STORES16.end - 1]); // the two stores
+    c.extend([0x4e, 0x8d, 0x04, 0x08]); // lea r8, [rax+r9]: the old top
+    c.extend([0x49, 0xba]); // mov r10, head
+    c.extend((head as u64).to_le_bytes());
+    c.extend([0xba, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+    c.extend([0xf0, 0x49, 0x0f, 0xc1, 0x12]); // lock xadd [r10], rdx
+    c.extend([0x49, 0x89, 0xd1]); // mov r9, rdx (the ticket)
+    c.extend([0x81, 0xe2]); // and edx, mask
+    c.extend(mask.to_le_bytes());
+    c.extend([0x48, 0xc1, 0xe2, 0x05]); // shl rdx, 5
+    c.extend([0x49, 0xba]); // mov r10, slots
+    c.extend((slots as u64).to_le_bytes());
+    c.extend([0x49, 0x01, 0xd2]); // add r10, rdx
+    c.extend([0x49, 0x89, 0x02]); // mov [r10], rax       (start)
+    c.extend([0x4d, 0x89, 0x42, 0x08]); // mov [r10+8], r8  (end)
+    c.extend([0x49, 0xff, 0xc1]); // inc r9
+    c.extend([0x4d, 0x89, 0x4a, 0x10]); // mov [r10+16], r9 (seq, last)
+    c.push(0xc3); // ret
+    let skip = c.len() - ok;
+    c[jb + 1] = u8::try_from(skip).expect("the success block fits a rel8");
+    c.extend([0x31, 0xc0, 0xc3]); // fail: xor eax, eax ; ret
+    c
+}
+
+/// Puts [`BUMP16`]'s hook in, as [`install`] does [`BUMP`]'s.
+///
+/// # Safety
+/// As [`install`].
+#[cfg(windows)]
+pub unsafe fn install_bump16(
+    base: usize,
+    size: usize,
+    head: usize,
+    slots: usize,
+    mask: u32,
+) -> Patched {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    if POOL_BASE + 8 > size {
+        return Patched::Failed("outside the image");
+    }
+    // SAFETY: the caller's promise.
+    let found = unsafe { crate::resolution::matches(base, size, &BUMP16) };
+    if found != Patched::Done {
+        return found;
+    }
+    let code = bump16_stub_code(base + POOL_BASE, head, slots, mask);
+    let Some(stub) = executable(&code) else {
+        return Patched::Failed("no executable memory for the stub");
+    };
+    // SAFETY: the caller's promise.
+    let done = unsafe { crate::resolution::write(base, size, &BUMP16, &entry_code(stub)) };
+    if done != Patched::Done {
+        // SAFETY: nothing jumps to it.
+        unsafe { VirtualFree(stub as *mut _, 0, MEM_RELEASE) };
+    }
+    done
+}
+
 // ---- the fresh page ---------------------------------------------------
 
 /// The page take of the allocator's fresh-page path, after the pool handed
@@ -212,8 +348,10 @@ pub unsafe fn install(base: usize, size: usize, head: usize, slots: usize, mask:
 /// ```
 ///
 /// The 15 bytes become `jmp [rip+0]; dq stub; int3`. The stub runs the two
-/// instructions, announces `[begin, begin + page_size)` (the page size read
-/// from its global, +0x75df1cc) and jumps back. The only branches to the
+/// instructions, announces the header the pool wrote, `[begin + page_size -
+/// 0x18, begin + page_size)` (the page size read from its global,
+/// +0x75df1cc; the rest of the page the bumps announce as they hand it out),
+/// or with `whole` the page `[begin, begin + page_size)`, and jumps back. The only branches to the
 /// site's bytes (+0x4b21, +0x31d03) land on its first. It clobbers rcx,
 /// rdx, r8, r9, r11 and the flags, all written before they are read on the
 /// way out (`lea rdx, [rax+30h]`, `mov rcx, [rsi+121F8h]`, then `ret`), and
@@ -245,15 +383,21 @@ pub const PAGE_SIZE: usize = 0x75df1cc;
 /// and their product here.
 pub const POOL_TOTAL: usize = 0x75df1d0;
 
+/// The page header's size: the pool writes it at the top of each page it
+/// takes when the context asks for one.
+pub const PAGE_HEADER: u64 = 0x18;
+
 /// The fresh-page stub: the site's two instructions, the announce of the
-/// page (page-size global at `page_size`, an absolute address), then a jump
-/// to `back` (the site's end).
+/// page's header (or, with `whole`, the page; page-size global at
+/// `page_size`, an absolute address), then a jump to `back` (the site's
+/// end).
 pub fn take_stub_code(
     page_size: usize,
     head: usize,
     slots: usize,
     mask: u32,
     back: usize,
+    whole: bool,
 ) -> Vec<u8> {
     let mut c = Vec::with_capacity(96);
     c.extend_from_slice(&TAKE_BYTES);
@@ -262,6 +406,9 @@ pub fn take_stub_code(
     c.extend((page_size as u64).to_le_bytes());
     c.extend([0x45, 0x8b, 0x0b]); // mov r9d, [r11]
     c.extend([0x4d, 0x01, 0xc1]); // add r9, r8          (end)
+    if !whole {
+        c.extend([0x4d, 0x8d, 0x41, 0xe8]); // lea r8, [r9-18h] (the header)
+    }
     c.extend([0x49, 0xbb]); // mov r11, head
     c.extend((head as u64).to_le_bytes());
     c.extend([0xba, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
@@ -334,6 +481,7 @@ pub unsafe fn install_take(
     head: usize,
     slots: usize,
     mask: u32,
+    whole: bool,
 ) -> Patched {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
     if PAGE_SIZE + 4 > size {
@@ -345,7 +493,7 @@ pub unsafe fn install_take(
         return found;
     }
     let back = base + site.at + site.bytes.len();
-    let code = take_stub_code(base + PAGE_SIZE, head, slots, mask, back);
+    let code = take_stub_code(base + PAGE_SIZE, head, slots, mask, back, whole);
     let Some(stub) = executable(&code) else {
         return Patched::Failed("no executable memory for the stub");
     };
@@ -497,10 +645,17 @@ mod tests {
         assert_eq!(TAKE_GFX.bytes.len(), 15);
         assert_eq!(take_entry(0x1234_5678).len(), TAKE_BYTES.len());
         assert_eq!(*take_entry(0).last().unwrap(), 0xcc);
-        let c = take_stub_code(1, 2, 3, 7, 0xdead_beef);
-        assert_eq!(&c[..15], &TAKE_BYTES, "the site's own instructions first");
-        assert_eq!(&c[c.len() - 14..c.len() - 8], &[0xff, 0x25, 0, 0, 0, 0]);
-        assert_eq!(c[c.len() - 8..], 0xdead_beefu64.to_le_bytes());
+        for whole in [false, true] {
+            let c = take_stub_code(1, 2, 3, 7, 0xdead_beef, whole);
+            assert_eq!(&c[..15], &TAKE_BYTES, "the site's own instructions first");
+            assert_eq!(&c[c.len() - 14..c.len() - 8], &[0xff, 0x25, 0, 0, 0, 0]);
+            assert_eq!(c[c.len() - 8..], 0xdead_beefu64.to_le_bytes());
+        }
+        assert_eq!(
+            take_stub_code(1, 2, 3, 7, 0, false).len(),
+            take_stub_code(1, 2, 3, 7, 0, true).len() + 4,
+            "the header: one `lea` more"
+        );
     }
 
     /// The fresh-page stub run as the title runs it: the lock word and the
@@ -524,39 +679,40 @@ mod tests {
             assert!(!mem.is_null());
             mem.add(0x800).write(0xc3);
             let page_size: u32 = 0x1_0000;
-            let mut head = 5u64;
-            let mut slots = [[0u64; 4]; 4];
-            let stub = take_stub_code(
-                &raw const page_size as usize,
-                &raw mut head as usize,
-                slots.as_mut_ptr() as usize,
-                3,
-                mem.add(0x800) as usize,
-            );
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), mem, stub.len());
-            let mut lock: u32 = 0x0000_0201;
-            let mut record = [0u64; 8];
-            let begin: u64 = 0x6d65_0000;
-            let rec_ptr = record.as_mut_ptr() as u64;
-            let out: u64;
-            std::arch::asm!(
-                "call {f}",
-                f = in(reg) mem,
-                inout("rax") rec_ptr => out,
-                in("rdi") &raw mut lock,
-                in("r14") &raw const begin,
-                out("rcx") _, out("rdx") _, out("r8") _, out("r9") _,
-                out("r10") _, out("r11") _,
-            );
-            assert_eq!(out, rec_ptr, "rax (the record) kept");
-            assert_eq!(lock, 0x0000_0301);
-            assert_eq!(record[3], u64::MAX - 1, "[rax+18h] = -2");
-            assert_eq!(head, 6);
-            assert_eq!(
-                slots[1][..3],
-                [begin, begin + u64::from(page_size), 6],
-                "ticket 5: slot 5 & 3"
-            );
+            for whole in [false, true] {
+                let mut head = 5u64;
+                let mut slots = [[0u64; 4]; 4];
+                let stub = take_stub_code(
+                    &raw const page_size as usize,
+                    &raw mut head as usize,
+                    slots.as_mut_ptr() as usize,
+                    3,
+                    mem.add(0x800) as usize,
+                    whole,
+                );
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), mem, stub.len());
+                let mut lock: u32 = 0x0000_0201;
+                let mut record = [0u64; 8];
+                let begin: u64 = 0x6d65_0000;
+                let rec_ptr = record.as_mut_ptr() as u64;
+                let out: u64;
+                std::arch::asm!(
+                    "call {f}",
+                    f = in(reg) mem,
+                    inout("rax") rec_ptr => out,
+                    in("rdi") &raw mut lock,
+                    in("r14") &raw const begin,
+                    out("rcx") _, out("rdx") _, out("r8") _, out("r9") _,
+                    out("r10") _, out("r11") _,
+                );
+                assert_eq!(out, rec_ptr, "rax (the record) kept");
+                assert_eq!(lock, 0x0000_0301);
+                assert_eq!(record[3], u64::MAX - 1, "[rax+18h] = -2");
+                assert_eq!(head, 6);
+                let end = begin + u64::from(page_size);
+                let start = if whole { begin } else { end - PAGE_HEADER };
+                assert_eq!(slots[1][..3], [start, end, 6], "ticket 5: slot 5 & 3");
+            }
             VirtualFree(mem.cast(), 0, MEM_RELEASE);
         }
     }
@@ -599,6 +755,7 @@ mod tests {
                 &raw mut head as usize,
                 slots.as_mut_ptr() as usize,
                 1,
+                false,
             );
             assert_eq!(done, Patched::Done);
             assert_eq!(*site.add(14), 0xcc);
@@ -615,10 +772,10 @@ mod tests {
                 out("r10") _, out("r11") _,
             );
             assert_eq!((lock, record[3]), (0x100, u64::MAX - 1));
-            assert_eq!(slots[0][..3], [0x5000_0000, 0x5000_8000, 1]);
+            assert_eq!(slots[0][..3], [0x5000_8000 - PAGE_HEADER, 0x5000_8000, 1]);
             // Its bytes are ours now: a second install is refused.
             assert_eq!(
-                install_take(base as usize, size, &TAKE_GFX, 0, 0, 0),
+                install_take(base as usize, size, &TAKE_GFX, 0, 0, 0, false),
                 Patched::Differs
             );
             VirtualFree(base.cast(), 0, MEM_RELEASE);
@@ -686,6 +843,163 @@ mod tests {
                     slots.as_mut_ptr() as usize,
                     1
                 ),
+                Patched::Differs
+            );
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn the_second_site_is_the_titles_16_byte_bump() {
+        let b = BUMP16.bytes;
+        assert_eq!(b.len(), 65);
+        let d = i32::from_le_bytes(b[DISP_AT..DISP_END].try_into().unwrap());
+        assert_eq!(
+            (BUMP16.at + DISP_END) as i64 + i64::from(d),
+            POOL_BASE as i64
+        );
+        assert_eq!(b[BODY16.end], 0x72);
+        assert_eq!(BODY16.end + 2 + b[BODY16.end + 1] as usize, STORES16.end);
+        assert_eq!(&b[STORES16.end..], &[0x31, 0xc0, 0xc3]);
+        assert_eq!(b[STORES16.end - 1], 0xc3);
+        let c = bump16_stub_code(0x1111_2222_3333, 0x4444_5555_6666, 0x7777_8888_9999, 0xffff);
+        let jb = 7 + 10 + 3 + BODY16.len();
+        assert_eq!(c[jb], 0x72);
+        let fail = jb + 2 + c[jb + 1] as usize;
+        assert_eq!(&c[fail..], &[0x31, 0xc0, 0xc3]);
+        assert_eq!(&c[fail - 5..fail - 1], &[0x4d, 0x89, 0x4a, 0x10]);
+    }
+
+    /// [`BUMP16`]'s stub run against the title's own bytes: the same
+    /// results and context, each allocation announced, rcx and r11 kept.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn the_second_stub_bumps_as_the_title_does_and_announces() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const POOL: u64 = 0x3_0000_0000;
+        // SAFETY: fresh memory of our own: the original at 0, its pool-base
+        // pointer at 0x800, the stub at 0x1000.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                0x2000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            assert!(!mem.is_null());
+            let mut orig = BUMP16.bytes.to_vec();
+            orig[DISP_AT..DISP_END].copy_from_slice(&(0x800i32 - DISP_END as i32).to_le_bytes());
+            std::ptr::copy_nonoverlapping(orig.as_ptr(), mem, orig.len());
+            mem.add(0x800).cast::<u64>().write(POOL);
+            let mut head = 0u64;
+            let mut slots = [[0u64; 4]; 8];
+            let stub = bump16_stub_code(
+                mem.add(0x800) as usize,
+                &raw mut head as usize,
+                slots.as_mut_ptr() as usize,
+                7,
+            );
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(0x1000), stub.len());
+            let mut a = vec![0u8; 0xa0];
+            let mut b = vec![0u8; 0xa0];
+            let top = POOL + 0x2_0000 - 0x18;
+            for ctx in [&mut a, &mut b] {
+                ctx[0x90..0x98].copy_from_slice(&top.to_le_bytes());
+                ctx[0x98..0x9c].copy_from_slice(&(0x2_0000u32 - 0x18).to_le_bytes());
+            }
+            let asks: [u32; 10] = [
+                0x18, 0x40, 0x3, 0x100, 0x1_0000, 0x2_0000, 0x7, 0, 0x8000, 0x30,
+            ];
+            let mut announced = 0u64;
+            for (i, &size) in asks.iter().enumerate() {
+                let top_before = u64::from_le_bytes(b[0x90..0x98].try_into().unwrap());
+                let call = |f: *mut u8, ctx: &mut Vec<u8>| {
+                    let out: u64;
+                    let rcx_out: u64;
+                    let r11_out: u64;
+                    std::arch::asm!(
+                        "call {f}",
+                        f = in(reg) f,
+                        inout("rcx") ctx.as_mut_ptr() as u64 => rcx_out,
+                        inout("r11") 0x5a5a_1234u64 => r11_out,
+                        inout("rdx") u64::from(size) | 0xdead_0000_0000_0000 => _,
+                        out("rax") out, out("r8") _, out("r9") _, out("r10") _,
+                    );
+                    assert_eq!(rcx_out, ctx.as_mut_ptr() as u64, "ask {i}: rcx kept");
+                    assert_eq!(r11_out, 0x5a5a_1234, "ask {i}: r11 kept");
+                    out
+                };
+                let ra = call(mem, &mut a);
+                let rb = call(mem.add(0x1000), &mut b);
+                assert_eq!(ra, rb, "ask {i}: the same address");
+                assert_eq!(a, b, "ask {i}: the same context");
+                if ra != 0 {
+                    assert_eq!(ra % 16, 0);
+                    let s = &slots[(announced & 7) as usize];
+                    assert_eq!(s[2], announced + 1, "ask {i}: announced");
+                    assert_eq!((s[0], s[1]), (ra, top_before), "ask {i}: [new, old top)");
+                    assert!(s[1] - s[0] >= u64::from(size));
+                    announced += 1;
+                }
+                assert_eq!(head, announced, "ask {i}: one ticket per success");
+            }
+            assert_eq!(announced, 9, "all but the 0x2_0000 ask");
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// `install_bump16` on an image copy: the jump in, a call through the
+    /// site announces, a second install is refused.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn install_bump16_patches_only_the_titles_bytes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let size = POOL_BASE + 0x1000;
+        // SAFETY: fresh reserved memory; only the pages used committed.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                as *mut u8;
+            assert!(!base.is_null());
+            for at in [BUMP16.at & !0xfff, POOL_BASE & !0xfff] {
+                assert!(
+                    !VirtualAlloc(
+                        base.add(at).cast(),
+                        0x1000,
+                        MEM_COMMIT,
+                        PAGE_EXECUTE_READWRITE
+                    )
+                    .is_null()
+                );
+            }
+            std::ptr::copy_nonoverlapping(
+                BUMP16.bytes.as_ptr(),
+                base.add(BUMP16.at),
+                BUMP16.bytes.len(),
+            );
+            base.add(POOL_BASE).cast::<u64>().write(0x5000_0000);
+            let mut head = 0u64;
+            let mut slots = [[0u64; 4]; 2];
+            let done = install_bump16(
+                base as usize,
+                size,
+                &raw mut head as usize,
+                slots.as_mut_ptr() as usize,
+                1,
+            );
+            assert_eq!(done, Patched::Done);
+            let mut ctx = vec![0u8; 0xa0];
+            ctx[0x90..0x98].copy_from_slice(&0x5000_1000u64.to_le_bytes());
+            ctx[0x98..0x9c].copy_from_slice(&0x1000u32.to_le_bytes());
+            type Bump = unsafe extern "win64" fn(*mut u8, u32) -> u64;
+            let f: Bump = std::mem::transmute(base.add(BUMP16.at));
+            assert_eq!(f(ctx.as_mut_ptr(), 0x101), 0x5000_0ef0);
+            assert_eq!(slots[0][..3], [0x5000_0ef0, 0x5000_1000, 1]);
+            assert_eq!(
+                install_bump16(base as usize, size, 0, 0, 0),
                 Patched::Differs
             );
             VirtualFree(base.cast(), 0, MEM_RELEASE);
