@@ -303,6 +303,17 @@ pub trait PageBytes: Send + Sync {
     }
 }
 
+/// Whether a record from `producer` ends the final generation of the units
+/// it touches (`VICTORY_VK_FINAL_CHUNKS`): every producer that writes bytes.
+/// A map or remap changes no page's bytes; a guard record is the class's
+/// own (the verifier's push of a violation).
+fn ends_final(producer: Producer) -> bool {
+    !matches!(
+        producer,
+        Producer::Guard | Producer::XmemMap | Producer::XmemRemap
+    ) && crate::final_class::final_chunks_on_or_test()
+}
+
 /// A kernel write into title memory under way (WP-M20e;
 /// [`Engine::kernel_will_write`]). Pass it to [`Engine::kernel_wrote`] when
 /// the write has ended, or its units stay open for good.
@@ -312,6 +323,20 @@ pub struct KernelWrite {
     range: Range,
     /// The units this write pinned: `(page, units)`.
     pins: Vec<(PhysPage, u16)>,
+    /// Who writes (`final_class::with_source` at the announce, or
+    /// [`set_source`](KernelWrite::set_source) after).
+    source: crate::final_class::Source,
+}
+
+impl KernelWrite {
+    /// Who writes: an overlapped read kept until it completes says so here.
+    pub fn set_source(&mut self, source: crate::final_class::Source) {
+        self.source = source;
+    }
+
+    pub fn source(&self) -> crate::final_class::Source {
+        self.source
+    }
 }
 
 /// A CPU watch (WP-M19): handle of one watched title range.
@@ -419,6 +444,10 @@ pub struct Engine {
     /// Violations the verifier found, for the backend to report
     /// ([`Engine::take_final_violations`]).
     final_violations: Mutex<Vec<crate::final_class::Violation>>,
+    /// Per `final_class::Source`: units its writes made final-pending, and
+    /// units it filled whole that its source kept from the class.
+    final_by_source: [StdAtomicU64; 5],
+    final_skipped_source: [StdAtomicU64; 5],
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -503,6 +532,8 @@ impl Engine {
             hot_fetch: Mutex::new(Default::default()),
             final_check: Mutex::new(Default::default()),
             final_violations: Mutex::new(Vec::new()),
+            final_by_source: Default::default(),
+            final_skipped_source: Default::default(),
         }
     }
 
@@ -563,10 +594,17 @@ impl Engine {
 
     /// A producer wrote title `range` (resolved now; see `WriteLog::record`).
     pub fn record(&self, range: Range, producer: Producer) -> u64 {
+        if ends_final(producer) {
+            let runs = self.class_b_runs(&[range]);
+            self.guards.end_final_runs(&runs);
+        }
         self.with_ranges(|t| self.log.record(t, &self.pages, range, producer))
     }
 
     pub fn record_phys(&self, runs: &[PhysRange], producer: Producer) -> u64 {
+        if ends_final(producer) {
+            self.guards.end_final_runs(runs);
+        }
         self.log.record_phys(runs, producer)
     }
 
@@ -1059,6 +1097,17 @@ impl Engine {
             .zip(hashes)
             .map(|(&k, (_, h))| (k, h))
             .collect();
+        // A known write that ended a unit's generation while it was hashed
+        // (its bytes in, its record after): no longer final, not compared.
+        let masks = self.guards.final_masks(&pages);
+        let now: Vec<((PhysPage, u8), Option<u64>)> = now
+            .into_iter()
+            .filter(|((p, u), _)| {
+                pages
+                    .binary_search(p)
+                    .is_ok_and(|i| masks[i] & (1 << u) != 0)
+            })
+            .collect();
         let verdict = locked(&self.final_check).compare(&now);
         if verdict.violations.is_empty() {
             return;
@@ -1067,11 +1116,17 @@ impl Engine {
         let mut found = Vec::with_capacity(verdict.violations.len());
         for &(page, u) in &verdict.violations {
             let va = self.pages.aliases(page).first().copied();
+            let origin = locked(&self.final_check).take_origin(page, u);
+            let (page_faults, page_final) = self.guards.final_page_state(page);
             found.push(crate::final_class::Violation {
                 page,
                 unit: u,
                 va: va.map(|v| v + u64::from(u) * u64::from(UNIT)),
                 len: UNIT,
+                origin: origin.map(|o| o.0),
+                age: origin.map_or(0, |o| o.1),
+                page_faults,
+                page_final,
             });
             let ops = self.guards.unfinal(page, 1 << u);
             if let Some(protector) = self.protector.get() {
@@ -1903,7 +1958,11 @@ impl Engine {
             protector.protect(&ops);
             pins = held;
         }
-        KernelWrite { range, pins }
+        KernelWrite {
+            range,
+            pins,
+            source: crate::final_class::current_source(),
+        }
     }
 
     /// The kernel write [`kernel_will_write`](Engine::kernel_will_write)
@@ -1921,9 +1980,10 @@ impl Engine {
         if !w.range.is_empty() && self.with_ranges(|t| t.lookup(w.range.start).is_some()) {
             self.record(w.range, Producer::Hle);
             // VICTORY_VK_FINAL_CHUNKS: the whole units this write filled
-            // are final once the push just recorded has run.
+            // are final once the push just recorded has run, if its source
+            // is one `VICTORY_VK_FINAL_SOURCES` takes.
             if crate::final_class::final_chunks_on() {
-                self.mark_final(w.range);
+                self.mark_final_from(w.range, w.source);
             }
         }
     }
@@ -1933,8 +1993,55 @@ impl Engine {
     /// knows is complete; `kernel_wrote` calls it with
     /// `VICTORY_VK_FINAL_CHUNKS` on. Returns the units marked.
     pub fn mark_final(&self, range: Range) -> u64 {
+        self.mark_final_from(range, crate::final_class::Source::Other)
+    }
+
+    /// [`mark_final`](Engine::mark_final) for a write from `source`: none of
+    /// it becomes final unless `source` is eligible. With the verifier on,
+    /// the units' origin is kept for its report.
+    pub fn mark_final_from(&self, range: Range, source: crate::final_class::Source) -> u64 {
+        use crate::final_class::{Origin, final_check_on, source_eligible, whole_units};
         let runs = self.class_b_runs(&[range]);
-        self.guards.mark_final_pending(&runs)
+        let i = source as usize;
+        if !source_eligible(source) {
+            let n: u32 = whole_units(&runs).iter().map(|(_, m)| m.count_ones()).sum();
+            self.final_skipped_source[i]
+                .fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        }
+        let n = self.guards.mark_final_pending(&runs);
+        self.final_by_source[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        if n != 0 && (cfg!(test) || final_check_on()) {
+            let origin = Origin {
+                source,
+                va: range.start,
+                len: range.len(),
+                round: 0,
+            };
+            let mut fc = locked(&self.final_check);
+            for (page, mask) in whole_units(&runs) {
+                fc.note(page, mask, origin);
+            }
+        }
+        n
+    }
+
+    /// Per source, `name=made/skipped` units (the backend's 10 s line).
+    pub fn final_sources(&self) -> String {
+        use crate::final_class::Source;
+        let mut out = String::new();
+        for s in Source::ALL {
+            let made = self.final_by_source[s as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let skipped =
+                self.final_skipped_source[s as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if made != 0 || skipped != 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&format!("{}={made}/{skipped}", s.name()));
+            }
+        }
+        out
     }
 
     /// The exact counters of the texture-source guards.
@@ -2962,8 +3069,11 @@ mod tests {
             (4, 0),
             "totals: two comparisons of two units"
         );
-        // A store into unit 1 that no guard sees.
+        // A store into unit 1 that no guard sees: a suspect at the first
+        // comparison, a violation at the second.
         bytes.lock().unwrap()[0x1010] = 1;
+        e.check_final();
+        assert_eq!(e.take_final_violations().2, 0);
         e.check_final();
         let (v, _, n) = e.take_final_violations();
         assert_eq!(n, 1);
@@ -2972,6 +3082,12 @@ mod tests {
             (v[0].page, v[0].unit, v[0].va),
             (pg(0), 1, Some(A + 0x1000))
         );
+        let o = v[0].origin.expect("the write that made it final");
+        assert_eq!(
+            (o.source, o.va, o.len),
+            (crate::final_class::Source::Other, A, 0x2000)
+        );
+        assert_eq!((v[0].age, v[0].page_final), (4, 0b11));
         // Back on the guarded path: armed, and its bytes pushed next time.
         assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b01]);
         assert_eq!(
@@ -2990,6 +3106,61 @@ mod tests {
                 .any(|r| r.page == pg(0) && r.offset <= 0x1010 && 0x1010 < r.offset + r.len),
             "the changed unit is pushed: {:?}",
             plan.push.runs
+        );
+    }
+
+    /// Run 1625's one violation, the false kind: a DirectStorage write
+    /// through xmem's view (recorded, no kernel open) over a final unit ends
+    /// its generation, so the verifier never takes it for a title store.
+    #[test]
+    fn a_recorded_write_over_a_final_unit_is_no_violation() {
+        let e = engine();
+        e.set_protector(Box::new(P(Arc::new(Log::default()))));
+        let bytes = Arc::new(Mutex::new(vec![0u8; PAGE as usize]));
+        e.set_page_bytes(Box::new(Host(bytes.clone())));
+        back_page_0(&e);
+        let w = crate::final_class::with_source(crate::final_class::Source::ReadFile, || {
+            e.kernel_will_write(Range::new(A, 2 * u64::from(UNIT)))
+        });
+        assert_eq!(w.source(), crate::final_class::Source::ReadFile);
+        bytes.lock().unwrap()[..0x2000].fill(0x5a);
+        e.kernel_wrote(w);
+        e.mark_final(Range::new(A, 2 * u64::from(UNIT)));
+        e.arm(&e.begin_submission(2, &[]));
+        e.check_final();
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b11]);
+        // DirectStorage rewrites unit 0 through its own view.
+        bytes.lock().unwrap()[0x100] = 7;
+        e.record_phys(
+            &[PhysRange {
+                page: pg(0),
+                offset: 0,
+                len: 0x200,
+            }],
+            Producer::DirectStorage,
+        );
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b10]);
+        for _ in 0..3 {
+            e.check_final();
+        }
+        let (v, compared, n) = e.take_final_violations();
+        assert!(v.is_empty(), "{v:?}");
+        assert_eq!(n, 0);
+        assert!(compared >= 3);
+        // A map or a guard record ends nothing.
+        e.record_phys(
+            &[PhysRange {
+                page: pg(0),
+                offset: 0x1000,
+                len: 0x1000,
+            }],
+            Producer::XmemMap,
+        );
+        assert_eq!(e.guards.final_masks(&[pg(0)]), vec![0b10]);
+        assert!(
+            e.final_sources().contains("other="),
+            "{}",
+            e.final_sources()
         );
     }
 

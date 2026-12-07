@@ -26,13 +26,24 @@
 //!
 //! Turn the feed on only after a check run over the same cover shows zero
 //! `unfed` and `late` misses.
+//!
+//! **Reading the check.** Each miss printed in full gives its 4 KiB offset
+//! (`off4k`), its offset in the title's pool page (`pool_off`; the page
+//! take's header sits at `page_size - 0x18`), how many drains ago the feed
+//! last named its 4 KiB page (`-1`: never), and its old and new bytes. The
+//! 10 s line sorts late and unfed misses by that age (`never`: a page no hook
+//! names, a writer of its own; old: an allocation written in place long
+//! after it was handed out) and names the five most frequent unfed
+//! `(va + len @ pool_off / off4k x count)`.
 
 #![cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_mem::Range;
-use victory_mem::heap_feed::{self as hf, HeapCheck, Hold, MissSorter};
+use victory_mem::heap_feed::{
+    self as hf, AgeHist, HeapCheck, Hold, MissSorter, PageAges, TopMisses,
+};
 
 /// Covered stretches shorter than this are asked about anyway.
 const MIN_SKIP: u64 = 1 << 20;
@@ -78,6 +89,36 @@ pub fn said(what: &str, done: &str) {
     }
 }
 
+/// The addresses of the title's pool globals (its base pointer and its page
+/// size, a u32), for the misses' pool-page offsets; 0: not known.
+static POOL_GLOBALS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// The loader's word on where the pool's globals are (absolute addresses).
+pub fn set_pool_globals(pool_base_ptr: usize, page_size_ptr: usize) {
+    POOL_GLOBALS[0].store(pool_base_ptr, Relaxed);
+    POOL_GLOBALS[1].store(page_size_ptr, Relaxed);
+}
+
+/// The pool's base and page size now (`(0, 0)` if not known).
+fn pool_now() -> (u64, u64) {
+    let (b, s) = (POOL_GLOBALS[0].load(Relaxed), POOL_GLOBALS[1].load(Relaxed));
+    if b == 0 || s == 0 {
+        return (0, 0);
+    }
+    // SAFETY: two globals of the title's image, mapped for the process.
+    unsafe {
+        (
+            (b as *const u64).read_volatile(),
+            u64::from((s as *const u32).read_volatile()),
+        )
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// Whether every hook site was put in (the feed is trusted for a cover only
 /// then).
 fn hooked() -> bool {
@@ -99,6 +140,14 @@ pub(crate) struct FeedState {
     c: Counters,
     /// Unfed miss bytes by 16 MiB bucket since the last report.
     unfed_by_16m: std::collections::HashMap<u64, u64>,
+    /// The check's diagnostics: when each ring page was last fed, the
+    /// misses by that age, the most frequent unfed misses, and the old bytes
+    /// of the misses printed in full (by start).
+    ages: Option<PageAges>,
+    late_age: AgeHist,
+    unfed_age: AgeHist,
+    top_unfed: TopMisses,
+    old: std::collections::HashMap<u64, Vec<u8>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -147,6 +196,7 @@ impl FeedState {
             })
             .collect();
         let check = hf::check_on().then(|| HeapCheck::new(base, len, OS_PAGE));
+        let ages = hf::check_on().then(|| PageAges::new(base, len, OS_PAGE));
         tracing::info!(
             ring = format_args!("{base:#x}+{len:#x}"),
             feed = hf::feed_on(),
@@ -167,6 +217,11 @@ impl FeedState {
             held: Vec::new(),
             c: Counters::default(),
             unfed_by_16m: std::collections::HashMap::new(),
+            ages,
+            late_age: AgeHist::default(),
+            unfed_age: AgeHist::default(),
+            top_unfed: TopMisses::new(4096),
+            old: std::collections::HashMap::new(),
         })
     }
 
@@ -240,6 +295,9 @@ impl FeedState {
                 });
             }
         }
+        if let Some(a) = self.ages.as_mut() {
+            a.step(&fresh);
+        }
         self.held = self.hold.step(fresh);
         let n = hf::mark_pages(&self.held, self.base, OS_PAGE, pages, desc);
         hf::mark_pages(&self.held, self.base, OS_PAGE, pages, vram);
@@ -291,24 +349,49 @@ impl FeedState {
         // SAFETY: the caller's promise; the title may be writing it (a torn
         // byte is compared again at the next drain, its page dirty again).
         let live = unsafe { std::slice::from_raw_parts(self.base as *const u8, self.len as usize) };
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        chk.keep_old = SHOW_MISSES.saturating_sub(SHOWN.load(Relaxed)) as usize;
         let rep = chk.check(live, &cands, &region, &self.held);
+        self.old.extend(rep.old.iter().cloned());
         self.c.compared += rep.compared;
         self.c.changed += rep.changed;
         self.c.seeded += rep.seeded;
         let sorted = self.sorter.step(&self.held, rep.missed);
-        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        let (pool, page_size) = pool_now();
         for (kind, list) in [("late", &sorted.late), ("unfed", &sorted.unfed)] {
             for m in list.iter() {
+                let age = self.ages.as_ref().and_then(|a| a.age(m.start));
+                if kind == "late" {
+                    self.late_age.add(age);
+                } else {
+                    self.unfed_age.add(age);
+                    self.top_unfed.add(*m);
+                }
                 if SHOWN.fetch_add(1, Relaxed) < SHOW_MISSES {
+                    let n = (m.len() as usize).min(hf::OLD_BYTES);
+                    let at = (m.start - self.base) as usize;
+                    let old = self.old.remove(&m.start).map_or("?".into(), |b| hex(&b));
                     tracing::warn!(
                         kind,
                         va = format_args!("{:#x}", m.start),
                         len = m.len(),
                         ring_off = format_args!("{:#x}", m.start - self.base),
+                        off4k = format_args!("{:#05x}", m.start & 0xfff),
+                        pool_off = format_args!(
+                            "{:#x}",
+                            hf::pool_offset(m.start, pool, page_size).unwrap_or(u64::MAX)
+                        ),
+                        page_size = format_args!("{page_size:#x}"),
+                        page_fed_drains_ago = age.map_or(-1, |a| a as i64),
+                        old = %old,
+                        now = %hex(&live[at..at + n]),
                         "heap check: MISSED write (changed bytes no fed range covers)"
                     );
                 }
             }
+        }
+        if SHOWN.load(Relaxed) >= SHOW_MISSES {
+            self.old.clear();
         }
         let sum = |v: &Vec<Range>| v.iter().map(Range::len).sum::<u64>();
         self.c.raced += sorted.raced.len() as u64;
@@ -353,6 +436,22 @@ impl FeedState {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let (pool, page_size) = pool_now();
+        let top5 = self
+            .top_unfed
+            .take(5)
+            .iter()
+            .map(|&((va, len), n)| {
+                format!(
+                    "{va:#x}+{len}@{:#x}/{:#05x}x{n}",
+                    hf::pool_offset(va, pool, page_size).unwrap_or(u64::MAX),
+                    va & 0xfff
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let late_age = std::mem::take(&mut self.late_age).show();
+        let unfed_age = std::mem::take(&mut self.unfed_age).show();
         tracing::info!(
             hooked = hooked(),
             drains = c.drains,
@@ -373,6 +472,11 @@ impl FeedState {
             unfed = c.unfed,
             unfed_kb = c.unfed_bytes >> 10,
             unfed_top = %unfed_top,
+            unfed_top5 = %top5,
+            late_by_fed_age = %late_age,
+            unfed_by_fed_age = %unfed_age,
+            pool = format_args!("{pool:#x}"),
+            pool_page = format_args!("{page_size:#x}"),
             check_ms = c.check_ns / 1_000_000,
             "heap feed (10 s; with VICTORY_VK_HEAP_CHECK, late and unfed must be 0 before the feed is trusted)"
         );

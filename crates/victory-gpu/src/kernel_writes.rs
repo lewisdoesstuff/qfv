@@ -124,8 +124,14 @@ impl Drop for VkWrite {
 
 #[cfg(feature = "vk")]
 impl VkWrite {
-    /// Keeps this write until the `OVERLAPPED` at `overlapped` completes.
-    pub(crate) fn keep(self, overlapped: usize) {
+    /// Keeps this write until the `OVERLAPPED` at `overlapped` completes. Its
+    /// end is inferred from the `OVERLAPPED` (`reap_done`), not seen: the
+    /// final class keeps its units out unless `VICTORY_VK_FINAL_SOURCES`
+    /// names `async`.
+    pub(crate) fn keep(mut self, overlapped: usize) {
+        for w in &mut self.writes {
+            w.set_source(victory_mem::final_class::Source::ReadAsync);
+        }
         PENDING.keep(overlapped, self);
     }
 }

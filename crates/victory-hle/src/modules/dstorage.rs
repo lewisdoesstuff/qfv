@@ -2042,7 +2042,10 @@ fn into_destination(
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
         let writing = prof::timed(Phase::PlainOpen, 0, || {
-            victory_gpu::kernel_will_write(request.destination as usize, len)
+            victory_mem::final_class::with_source(
+                victory_mem::final_class::Source::DirectStorage,
+                || victory_gpu::kernel_will_write(request.destination as usize, len),
+            )
         });
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.

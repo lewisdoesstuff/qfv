@@ -564,7 +564,12 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    let writing = victory_gpu::kernel_will_write(buffer as usize, len as usize);
+    // The source the final class keys on (`VICTORY_VK_FINAL_SOURCES`); an
+    // overlapped read kept below says `async` instead.
+    let writing =
+        victory_mem::final_class::with_source(victory_mem::final_class::Source::ReadFile, || {
+            victory_gpu::kernel_will_write(buffer as usize, len as usize)
+        });
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
@@ -659,7 +664,10 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         let want = (total - done).min(CHUNK);
         let n = read(beside.as_mut_ptr(), 1, want, stream);
         if n > 0 {
-            let _writing = victory_gpu::kernel_will_write(buffer as usize + done, n);
+            let _writing = victory_mem::final_class::with_source(
+                victory_mem::final_class::Source::Fread,
+                || victory_gpu::kernel_will_write(buffer as usize + done, n),
+            );
             // SAFETY: the caller's buffer holds `size * count` bytes, and
             // `done + n` is at most that.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };

@@ -126,6 +126,12 @@ fn report_final_violations(engine: &victory_mem::Engine) {
                 section = v.page.section.0,
                 page = v.page.page,
                 unit = v.unit,
+                source = v.origin.map_or("unknown", |o| o.source.name()),
+                write_va = format_args!("{:#x}", v.origin.map_or(0, |o| o.va)),
+                write_len = v.origin.map_or(0, |o| o.len),
+                rounds_final = v.age,
+                page_faulted = format_args!("{:#06x}", v.page_faults),
+                page_final = format_args!("{:#06x}", v.page_final),
                 "final class VIOLATION: a final unit changed after its upload; back on the guarded path (VICTORY_VK_FINAL_CHECK)"
             );
         }
@@ -147,6 +153,9 @@ fn report_final_violations(engine: &victory_mem::Engine) {
             final_made = g.final_made,
             final_ended = g.final_ended,
             final_faults = g.final_faults,
+            final_known_ended = g.final_known_ended,
+            final_skipped_faulted = g.final_skipped_faulted,
+            by_source = %engine.final_sources(),
             units_compared = compared,
             violations = total,
             "final class check (10 s; violations must stay 0)"

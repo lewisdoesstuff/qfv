@@ -432,7 +432,13 @@ pub struct CheckReport {
     /// Changed byte runs no fed range covers, coalesced (absolute
     /// addresses): the feed's misses.
     pub missed: Vec<Range>,
+    /// The shadow's (old) bytes of the first [`HeapCheck::keep_old`] misses,
+    /// up to [`OLD_BYTES`] each: `(start, bytes)`.
+    pub old: Vec<(u64, Vec<u8>)>,
 }
+
+/// Old bytes kept per miss for the report.
+pub const OLD_BYTES: usize = 16;
 
 impl CheckReport {
     pub fn missed_bytes(&self) -> u64 {
@@ -447,6 +453,9 @@ pub struct HeapCheck {
     page: u64,
     shadow: Vec<u8>,
     seeded: Vec<u64>,
+    /// How many misses of the next check keep their old bytes
+    /// ([`CheckReport::old`]).
+    pub keep_old: usize,
 }
 
 impl HeapCheck {
@@ -459,6 +468,7 @@ impl HeapCheck {
             page,
             shadow: vec![0u8; len as usize],
             seeded: vec![0u64; pages.div_ceil(64)],
+            keep_old: 0,
         }
     }
 
@@ -507,6 +517,8 @@ impl HeapCheck {
         pages.sort_unstable();
         pages.dedup();
         let mut changed_runs: Vec<Range> = Vec::new();
+        // Pages to take into the shadow once the misses kept their old bytes.
+        let mut stale: Vec<(usize, usize)> = Vec::new();
         for p in pages {
             let off = p as u64 * self.page;
             let end = (off + self.page).min(len);
@@ -532,7 +544,7 @@ impl HeapCheck {
                 continue;
             }
             diff_runs(sh, lv, self.base + off, &mut changed_runs, &mut rep.changed);
-            sh.copy_from_slice(lv);
+            stale.push((o, e));
         }
         coalesce(&mut changed_runs, 0);
         let mut missed = subtract(&changed_runs, fed);
@@ -548,6 +560,14 @@ impl HeapCheck {
                     .collect::<Vec<_>>()
             })
             .collect();
+        for m in missed.iter().take(self.keep_old) {
+            let o = (m.start - self.base) as usize;
+            let n = (m.len() as usize).min(OLD_BYTES);
+            rep.old.push((m.start, self.shadow[o..o + n].to_vec()));
+        }
+        for (o, e) in stale {
+            self.shadow[o..e].copy_from_slice(&live[o..e]);
+        }
         rep.missed = missed;
         rep
     }
@@ -650,12 +670,206 @@ impl MissSorter {
     }
 }
 
+// ---- the check's diagnostics ----------------------------------------------
+
+/// The drain at which each ring page (`page` bytes) was last fed: how long
+/// ago the feed spoke of a page a miss lands in (never: a page the hooks do
+/// not see at all; long ago: a stale allocation written in place).
+pub struct PageAges {
+    base: u64,
+    page: u64,
+    /// Drain number + 1 of the last feed (0: never).
+    last: Vec<u64>,
+    drain: u64,
+}
+
+impl PageAges {
+    pub fn new(base: u64, len: u64, page: u64) -> PageAges {
+        PageAges {
+            base,
+            page,
+            last: vec![0; len.div_ceil(page) as usize],
+            drain: 0,
+        }
+    }
+
+    /// One drain: `fresh` its newly fed ranges.
+    pub fn step(&mut self, fresh: &[Range]) {
+        self.drain += 1;
+        let end = self.base + self.last.len() as u64 * self.page;
+        for r in fresh {
+            let s = r.start.max(self.base);
+            let e = r.end.min(end);
+            if s >= e {
+                continue;
+            }
+            let p0 = ((s - self.base) / self.page) as usize;
+            let p1 = (e - self.base).div_ceil(self.page) as usize;
+            for v in &mut self.last[p0..p1] {
+                *v = self.drain;
+            }
+        }
+    }
+
+    /// Drains since the page of `va` was last fed (`None`: never, or
+    /// outside the ring).
+    pub fn age(&self, va: u64) -> Option<u64> {
+        let i = usize::try_from(va.checked_sub(self.base)? / self.page).ok()?;
+        match *self.last.get(i)? {
+            0 => None,
+            d => Some(self.drain - d),
+        }
+    }
+}
+
+/// Late or unfed misses by the age of their page's last feed: `[0..=4]`,
+/// `5..=8`, `9..=16`, `17..=64`, `65..=256`, older, never.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgeHist(pub [u64; 7]);
+
+impl AgeHist {
+    pub const LABELS: [&'static str; 7] = ["0-4", "5-8", "9-16", "17-64", "65-256", "old", "never"];
+
+    pub fn add(&mut self, age: Option<u64>) {
+        let i = match age {
+            None => 6,
+            Some(0..=4) => 0,
+            Some(5..=8) => 1,
+            Some(9..=16) => 2,
+            Some(17..=64) => 3,
+            Some(65..=256) => 4,
+            Some(_) => 5,
+        };
+        self.0[i] += 1;
+    }
+
+    pub fn show(&self) -> String {
+        Self::LABELS
+            .iter()
+            .zip(self.0)
+            .filter(|(_, n)| *n != 0)
+            .map(|(l, n)| format!("{l}:{n}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The most frequent exact `(va, len)` misses (a bounded count: once
+/// `cap` distinct ones are kept, new ones are not counted).
+pub struct TopMisses {
+    counts: std::collections::HashMap<(u64, u64), u64>,
+    cap: usize,
+}
+
+impl TopMisses {
+    pub fn new(cap: usize) -> TopMisses {
+        TopMisses {
+            counts: std::collections::HashMap::new(),
+            cap,
+        }
+    }
+
+    pub fn add(&mut self, r: Range) {
+        let k = (r.start, r.len());
+        if let Some(n) = self.counts.get_mut(&k) {
+            *n += 1;
+        } else if self.counts.len() < self.cap {
+            self.counts.insert(k, 1);
+        }
+    }
+
+    /// The `n` most frequent (then lowest address first), emptied.
+    pub fn take(&mut self, n: usize) -> Vec<((u64, u64), u64)> {
+        let mut v: Vec<((u64, u64), u64)> = self.counts.drain().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+}
+
+/// `va`'s offset in its pool page: the pool starts at `pool` and its pages
+/// are `page_size` bytes (`None` if `va` is below the pool or the size is 0).
+pub fn pool_offset(va: u64, pool: u64, page_size: u64) -> Option<u64> {
+    (page_size != 0 && va >= pool).then(|| (va - pool) % page_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn r(start: u64, end: u64) -> Range {
         Range { start, end }
+    }
+
+    #[test]
+    fn the_check_keeps_the_old_bytes_of_its_first_misses() {
+        const BASE: u64 = 0x6d64_0000;
+        let mut chk = HeapCheck::new(BASE, 0x2000, 0x1000);
+        let mut live = vec![0u8; 0x2000];
+        let all = [r(BASE, BASE + 0x2000)];
+        chk.check(&live, &all, &all, &[]);
+        live[0xf1c..0xf20].copy_from_slice(&[1, 2, 3, 4]);
+        live[0x1f2e] = 9;
+        chk.keep_old = 1;
+        let rep = chk.check(&live, &all, &all, &[]);
+        assert_eq!(
+            rep.missed,
+            vec![
+                r(BASE + 0xf1c, BASE + 0xf20),
+                r(BASE + 0x1f2e, BASE + 0x1f2f)
+            ]
+        );
+        assert_eq!(rep.old, vec![(BASE + 0xf1c, vec![0, 0, 0, 0])]);
+        // The shadow took the new bytes all the same.
+        live[0xf1c] = 5;
+        chk.keep_old = 4;
+        let rep = chk.check(&live, &all, &all, &[]);
+        assert_eq!(rep.old, vec![(BASE + 0xf1c, vec![1])]);
+    }
+
+    #[test]
+    fn page_ages_hist_and_top_misses() {
+        let mut a = PageAges::new(0x1_0000, 0x4000, 0x1000);
+        assert_eq!(a.age(0x1_0010), None, "never fed");
+        a.step(&[r(0x1_0ff0, 0x1_1010)]);
+        a.step(&[]);
+        a.step(&[r(0x1_3000, 0x1_3001), r(0, 0x10)]);
+        assert_eq!(a.age(0x1_0000), Some(2));
+        assert_eq!(a.age(0x1_1fff), Some(2));
+        assert_eq!(a.age(0x1_2000), None);
+        assert_eq!(a.age(0x1_3800), Some(0));
+        assert_eq!(a.age(0x1_4000), None, "outside");
+        assert_eq!(a.age(0x10), None, "below");
+        let mut h = AgeHist::default();
+        for age in [
+            Some(0),
+            Some(4),
+            Some(5),
+            Some(16),
+            Some(64),
+            Some(256),
+            Some(257),
+            None,
+        ] {
+            h.add(age);
+        }
+        assert_eq!(h.0, [2, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(AgeHist::default().show(), "");
+        let mut t = TopMisses::new(2);
+        t.add(r(0x20, 0x24));
+        t.add(r(0x10, 0x12));
+        t.add(r(0x20, 0x24));
+        t.add(r(0x30, 0x31)); // over the cap: not counted
+        t.add(r(0x10, 0x12));
+        t.add(r(0x10, 0x12));
+        assert_eq!(t.take(5), vec![((0x10, 2), 3), ((0x20, 4), 2)]);
+        assert!(t.take(5).is_empty());
+        assert_eq!(
+            pool_offset(0x6d65_df1c, 0x6d64_0000, 0x1_0000),
+            Some(0xdf1c)
+        );
+        assert_eq!(pool_offset(1, 2, 0x1000), None);
+        assert_eq!(pool_offset(5, 0, 0), None);
     }
 
     #[test]

@@ -193,6 +193,13 @@ pub struct GuardCounters {
     /// Stores that faulted on a final unit still armed (each ends that
     /// unit's final generation).
     pub final_faults: u64,
+    /// Final or pending units a known write (`Engine::record`, a producer
+    /// that writes bytes) touched: their generation ended there, so the
+    /// verifier never takes our own write for a title store.
+    pub final_known_ended: u64,
+    /// Units a kernel write filled whole that were not made final because
+    /// the page faulted in the hot window (the title stores there).
+    pub final_skipped_faulted: u64,
 }
 
 const N: usize = UNITS as usize;
@@ -1282,19 +1289,58 @@ fn run_open_units() -> u32 {
     /// Returns the units marked.
     pub fn mark_final_pending(&self, runs: &[PhysRange]) -> u64 {
         let mut inner = self.lock();
+        let Inner { pages, c, .. } = &mut *inner;
         let mut n = 0;
         for (page, mask) in crate::final_class::whole_units(runs) {
-            let Some(g) = inner.pages.get_mut(&page) else {
+            let Some(g) = pages.get_mut(&page) else {
                 continue;
             };
             if g.protect != Protect::WriteGuard || !g.card {
                 continue;
             }
+            // A page the title stored into lately (any unit faulted in the
+            // hot window) is not write-once: none of it becomes final.
+            let faulted = g.hist.iter().fold(0u16, |a, h| a | h);
             let m = mask & !g.watched & !g.fin.fin;
+            if faulted != 0 {
+                c.final_skipped_faulted += u64::from(m.count_ones());
+                continue;
+            }
             g.fin.mark_pending(m);
             n += u64::from(m.count_ones());
         }
         n
+    }
+
+    /// A known write (ours or the kernel's, recorded) touched `runs`: the
+    /// final generation of every unit it touches, even in part, ends there
+    /// (pending ones too). Returns the units that were final or pending.
+    pub fn end_final_runs(&self, runs: &[PhysRange]) -> u64 {
+        let mut inner = self.lock();
+        let Inner { pages, c, .. } = &mut *inner;
+        let mut n = 0;
+        for r in runs {
+            let Some(g) = pages.get_mut(&r.page) else {
+                continue;
+            };
+            let m = unit_mask(r.offset, r.len) & (g.fin.fin | g.fin.pending);
+            if m == 0 {
+                continue;
+            }
+            end_final(c, g, m);
+            n += u64::from(m.count_ones());
+        }
+        c.final_known_ended += n;
+        n
+    }
+
+    /// A page's units that faulted in the hot window, and its final units
+    /// (the verifier's report).
+    pub fn final_page_state(&self, page: PhysPage) -> (u16, u16) {
+        let inner = self.lock();
+        inner.pages.get(&page).map_or((0, 0), |g| {
+            (g.hist.iter().fold(0u16, |a, h| a | h), g.fin.fin)
+        })
     }
 
     /// The units made final since the last call (filled only while the

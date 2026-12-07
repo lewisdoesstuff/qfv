@@ -160,6 +160,30 @@ pub fn run(
                 victory_loader::heap_feed_hook::BUMP.what,
                 &format!("{done:?}"),
             );
+            // Each fresh page of the pool, whole (its 0x18-byte header the
+            // bump never hands out), in both contexts' page takes.
+            for site in [
+                &victory_loader::heap_feed_hook::TAKE_GFX,
+                &victory_loader::heap_feed_hook::TAKE_COMPUTE,
+            ] {
+                // SAFETY: as above.
+                let done = unsafe {
+                    victory_loader::heap_feed_hook::install_take(
+                        image.base(),
+                        size,
+                        site,
+                        head,
+                        slots,
+                        mask,
+                    )
+                };
+                victory_gpu::heap_feed::said(site.what, &format!("{done:?}"));
+            }
+            // The pool's globals, for the check's page offsets.
+            victory_gpu::heap_feed::set_pool_globals(
+                image.base() + victory_loader::heap_feed_hook::POOL_BASE,
+                image.base() + victory_loader::heap_feed_hook::PAGE_SIZE,
+            );
         }
         // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
         if victory_gpu::writeback::on() {

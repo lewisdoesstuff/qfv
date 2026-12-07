@@ -40,6 +40,12 @@ pub fn final_chunks_on() -> bool {
     *ON.get_or_init(|| flag("VICTORY_VK_FINAL_CHUNKS"))
 }
 
+/// [`final_chunks_on`], or a test build (where the class's guard-table
+/// paths run without the switch).
+pub(crate) fn final_chunks_on_or_test() -> bool {
+    cfg!(test) || final_chunks_on()
+}
+
 /// `VICTORY_VK_FINAL_CHECK=1` (only meaningful with the class on).
 pub fn final_check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -64,6 +70,114 @@ fn flag(name: &str) -> bool {
         let v = v.trim();
         !v.is_empty() && v != "0"
     })
+}
+
+/// Which writer filled a unit (`VICTORY_VK_FINAL_SOURCES` picks the ones
+/// whose units may become final; run 1625 had one violation and no word of
+/// its writer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Source {
+    /// A kernel write whose caller did not say (`ReadFileEx`,
+    /// `ReadFileScatter` before they are kept, tests).
+    #[default]
+    Other = 0,
+    /// A synchronous `ReadFile` (the bytes are there when it returns).
+    ReadFile = 1,
+    /// An overlapped read kept until its `OVERLAPPED` stops saying pending
+    /// (`kernel_writes::reap_done`): the end is inferred, not seen; a title
+    /// that reuses the `OVERLAPPED` makes it end early.
+    ReadAsync = 2,
+    /// `fread`, copied in from beside.
+    Fread = 3,
+    /// A DirectStorage request into plain (not physical) memory.
+    DirectStorage = 4,
+}
+
+impl Source {
+    pub const ALL: [Source; 5] = [
+        Source::Other,
+        Source::ReadFile,
+        Source::ReadAsync,
+        Source::Fread,
+        Source::DirectStorage,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Source::Other => "other",
+            Source::ReadFile => "readfile",
+            Source::ReadAsync => "async",
+            Source::Fread => "fread",
+            Source::DirectStorage => "dstorage",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The sources `VICTORY_VK_FINAL_SOURCES` names (comma list of
+/// `other,readfile,async,fread,dstorage`, or `all`) as a bit set. The
+/// default is every source but `async`, whose end is only inferred.
+pub fn parse_sources(v: Option<&str>) -> u8 {
+    let default = Source::ALL
+        .iter()
+        .filter(|s| **s != Source::ReadAsync)
+        .fold(0, |a, s| a | s.bit());
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    let mut bits = 0;
+    for w in v.split(',').map(str::trim) {
+        if w.eq_ignore_ascii_case("all") {
+            bits |= Source::ALL.iter().fold(0, |a, s| a | s.bit());
+        } else if let Some(s) = Source::ALL
+            .iter()
+            .find(|s| s.name().eq_ignore_ascii_case(w))
+        {
+            bits |= s.bit();
+        }
+    }
+    bits
+}
+
+/// Whether units written by `s` may become final.
+pub fn source_eligible(s: Source) -> bool {
+    static BITS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let bits = *BITS
+        .get_or_init(|| parse_sources(std::env::var("VICTORY_VK_FINAL_SOURCES").ok().as_deref()));
+    bits & s.bit() != 0
+}
+
+thread_local! {
+    static SOURCE: std::cell::Cell<Source> = const { std::cell::Cell::new(Source::Other) };
+}
+
+/// Runs `f` (which announces a kernel write) with this thread's write source
+/// set to `s`; `Engine::kernel_will_write` takes it.
+pub fn with_source<R>(s: Source, f: impl FnOnce() -> R) -> R {
+    let was = SOURCE.with(|c| c.replace(s));
+    let r = f();
+    SOURCE.with(|c| c.set(was));
+    r
+}
+
+/// This thread's write source now ([`with_source`]).
+pub fn current_source() -> Source {
+    SOURCE.with(std::cell::Cell::get)
+}
+
+/// Where a final unit's bytes came from: the write that made it pending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub source: Source,
+    /// The kernel write's range.
+    pub va: u64,
+    pub len: u64,
+    /// The verifier's round when the write ended.
+    pub round: u64,
 }
 
 /// The 4 KiB units a run covers **whole** (a partly covered unit may hold
@@ -124,6 +238,15 @@ pub struct Violation {
     /// The unit's first title address (its page's first alias), if mapped.
     pub va: Option<u64>,
     pub len: u32,
+    /// The write that made it final (`None`: not known, the verifier was
+    /// off then).
+    pub origin: Option<Origin>,
+    /// Verifier rounds since it became final.
+    pub age: u64,
+    /// Units of the same page that faulted in the hot window (a title store
+    /// beside it), and units of the page final now.
+    pub page_faults: u16,
+    pub page_final: u16,
 }
 
 /// What the verifier found at one comparison.
@@ -135,12 +258,22 @@ pub struct FinalVerdict {
     pub violations: Vec<(PhysPage, u8)>,
     /// Units whose page has no bytes now (gone): forgotten.
     pub gone: u64,
+    /// Units that differ for the first time (reported if they still do at
+    /// the next comparison).
+    pub suspects: u64,
 }
 
 /// The verifier's record: each final unit's hash when it became final.
 #[derive(Default)]
 pub struct FinalCheck {
     hashes: HashMap<(PhysPage, u8), u64>,
+    /// The write behind each unit: pending (`note`), then final (`record`).
+    pending: HashMap<(PhysPage, u8), Origin>,
+    origins: HashMap<(PhysPage, u8), (Origin, u64)>,
+    /// Units that differed at the last comparison: a violation only if they
+    /// still do at the next (a known write racing the hash ends the unit's
+    /// generation meanwhile, and it is forgotten instead).
+    suspects: std::collections::HashSet<(PhysPage, u8)>,
     /// Comparisons made (for `final_check_every`).
     rounds: u64,
     /// Totals since start.
@@ -161,6 +294,30 @@ impl FinalCheck {
     /// Records `unit` of `page` final with `hash` (its bytes' hash).
     pub fn record(&mut self, page: PhysPage, unit: u8, hash: u64) {
         self.hashes.insert((page, unit), hash);
+        let origin = self.pending.remove(&(page, unit)).unwrap_or_default();
+        self.origins.insert((page, unit), (origin, self.rounds));
+    }
+
+    /// A write from `origin` made `mask` of `page` final-pending.
+    pub fn note(&mut self, page: PhysPage, mask: u16, origin: Origin) {
+        let origin = Origin {
+            round: self.rounds,
+            ..origin
+        };
+        for u in 0..16u8 {
+            if mask & (1 << u) != 0 {
+                self.pending.insert((page, u), origin);
+            }
+        }
+    }
+
+    /// The write behind a unit the verifier just reported, and the rounds
+    /// since it became final (taken: the unit is final no more).
+    pub fn take_origin(&mut self, page: PhysPage, unit: u8) -> Option<(Origin, u64)> {
+        let rounds = self.rounds;
+        self.origins
+            .remove(&(page, unit))
+            .map(|(o, at)| (o, rounds.saturating_sub(at)))
     }
 
     /// Forgets units whose generation ended (no longer final).
@@ -168,6 +325,8 @@ impl FinalCheck {
         for u in 0..16u8 {
             if units & (1 << u) != 0 {
                 self.hashes.remove(&(page, u));
+                self.origins.remove(&(page, u));
+                self.suspects.remove(&(page, u));
             }
         }
     }
@@ -186,7 +345,8 @@ impl FinalCheck {
     }
 
     /// Compares the units' current hashes (`None`: the page has no bytes).
-    /// A changed unit is a violation and is forgotten (the caller puts it
+    /// A unit changed at two comparisons in a row is a violation and is
+    /// forgotten (the caller puts it
     /// back on the guarded path); a gone one is forgotten.
     pub fn compare(&mut self, now: &[((PhysPage, u8), Option<u64>)]) -> FinalVerdict {
         let mut v = FinalVerdict::default();
@@ -197,13 +357,20 @@ impl FinalCheck {
             match h {
                 None => {
                     self.hashes.remove(&key);
+                    self.origins.remove(&key);
+                    self.suspects.remove(&key);
                     v.gone += 1;
                 }
                 Some(h) => {
                     v.compared += 1;
-                    if h != was {
+                    if h == was {
+                        self.suspects.remove(&key);
+                    } else if self.suspects.remove(&key) {
                         self.hashes.remove(&key);
                         v.violations.push(key);
+                    } else {
+                        self.suspects.insert(key);
+                        v.suspects += 1;
                     }
                 }
             }
@@ -338,17 +505,73 @@ mod tests {
             ((pg(1), 4), Some(0x1234)),
             ((pg(2), 0), None),
         ]);
+        assert_eq!((v.compared, v.suspects), (2, 1));
+        assert!(v.violations.is_empty(), "a first difference is a suspect");
+        let v = c.compare(&[((pg(1), 3), Some(0xaaaa)), ((pg(1), 4), Some(0x1234))]);
         assert_eq!(v.compared, 2);
         assert_eq!(v.violations, vec![(pg(1), 4)]);
-        assert_eq!(v.gone, 1);
+        assert_eq!(v.gone, 0, "pg(2) was forgotten at the first");
         assert_eq!(c.units(), vec![(pg(1), 3)]);
         // Forgotten on reset.
         c.forget(pg(1), 1 << 3);
         assert!(c.is_empty());
-        assert_eq!((c.total_compared, c.total_violations), (2, 1));
+        assert_eq!((c.total_compared, c.total_violations), (4, 1));
         let mut d = FinalCheck::default();
         assert!(!d.due(2));
         assert!(d.due(2));
         assert!(d.due(1));
+    }
+
+    #[test]
+    fn sources_default_to_all_but_async() {
+        let all = parse_sources(Some("all"));
+        let def = parse_sources(None);
+        assert_eq!(all, 0b1_1111);
+        assert_eq!(def, all & !Source::ReadAsync.bit());
+        assert_eq!(parse_sources(Some("")), def);
+        assert_eq!(
+            parse_sources(Some("dstorage, ReadFile,bogus")),
+            Source::DirectStorage.bit() | Source::ReadFile.bit()
+        );
+        assert_eq!(current_source(), Source::Other);
+        let inner = with_source(Source::Fread, || {
+            with_source(Source::DirectStorage, current_source)
+        });
+        assert_eq!(inner, Source::DirectStorage);
+        assert_eq!(current_source(), Source::Other, "restored");
+    }
+
+    #[test]
+    fn verifier_keeps_each_units_origin() {
+        let mut c = FinalCheck::default();
+        let o = Origin {
+            source: Source::DirectStorage,
+            va: 0x8_6cfe_0000,
+            len: 0x8000,
+            round: 99,
+        };
+        c.note(pg(1), 0b110, o);
+        assert!(c.due(1));
+        c.record(pg(1), 1, 0x11);
+        c.record(pg(1), 3, 0x33);
+        assert!(c.due(1));
+        let v = c.compare(&[((pg(1), 1), Some(0x12)), ((pg(1), 3), Some(0x33))]);
+        assert_eq!(v.suspects, 1);
+        let v = c.compare(&[((pg(1), 1), Some(0x12)), ((pg(1), 3), Some(0x33))]);
+        assert_eq!(v.violations, vec![(pg(1), 1)]);
+        let (got, age) = c.take_origin(pg(1), 1).unwrap();
+        assert_eq!(
+            (got.source, got.va, got.len, got.round, age),
+            (o.source, o.va, o.len, 0, 1)
+        );
+        assert_eq!(c.take_origin(pg(1), 1), None, "taken once");
+        assert_eq!(
+            c.take_origin(pg(1), 3).unwrap().0.source,
+            Source::Other,
+            "no note: unknown"
+        );
+        // Pending origins of unit 2 wait for its record.
+        c.record(pg(1), 2, 0x22);
+        assert_eq!(c.take_origin(pg(1), 2).unwrap().0.va, o.va);
     }
 }

@@ -136,7 +136,7 @@ fn backing_again_or_forgetting_frees_the_class() {
 }
 
 #[test]
-fn hot_units_become_final_and_stop_being_pushed() {
+fn a_page_the_title_stored_into_lately_is_not_made_final() {
     let g = GuardTable::new();
     g.after_push(&[pg(1)], &[]);
     // Unit 0 faults in two submissions: hot.
@@ -145,16 +145,40 @@ fn hot_units_become_final_and_stop_being_pushed() {
         g.after_push(&[], &[units(1, 0, 1)]);
     }
     assert_eq!(g.counters().hot_units, 1);
-    let (_ops, pins) = g.kernel_open(&[units(1, 0, 1)]);
+    // A kernel write over units 0 and 5 of that page: neither is made final
+    // (run 1625: one violation; a title that stores into a page is no
+    // write-once page).
+    let (_ops, pins) = g.kernel_open(&[units(1, 0, 1), units(1, 5, 1)]);
     g.kernel_done(&pins);
-    g.mark_final_pending(&[units(1, 0, 1)]);
-    let (_ops, hot) = g.after_push(&[], &[units(1, 0, 1)]);
-    assert!(
-        hot.is_empty(),
-        "a final unit is not pushed every submission"
-    );
+    assert_eq!(g.mark_final_pending(&[units(1, 0, 1), units(1, 5, 1)]), 0);
+    g.after_push(&[], &[units(1, 0, 1), units(1, 5, 1)]);
     let c = g.counters();
-    assert_eq!((c.hot_units, c.final_units), (0, 1));
+    assert_eq!((c.final_units, c.final_skipped_faulted), (0, 2));
+    // Another page, never stored into: final as usual.
+    streamed(&g, 2, 0, 1);
+    g.after_push(&[], &[units(2, 0, 1)]);
+    assert_eq!(g.counters().final_units, 1);
+}
+
+#[test]
+fn a_known_write_ends_the_generation_of_what_it_touches() {
+    let g = GuardTable::new();
+    streamed(&g, 1, 2, 3);
+    g.after_push(&[], &[units(1, 2, 3)]);
+    assert_eq!(g.final_masks(&[pg(1)]), vec![0b1_1100]);
+    // A DirectStorage write through a view (no kernel open) over part of
+    // unit 3: its generation ends, the others stay final.
+    let n = g.end_final_runs(&[PhysRange {
+        page: pg(1),
+        offset: 3 * UNIT + 0x10,
+        len: 0x20,
+    }]);
+    assert_eq!(n, 1);
+    assert_eq!(g.final_masks(&[pg(1)]), vec![0b1_0100]);
+    let c = g.counters();
+    assert_eq!((c.final_units, c.final_known_ended), (2, 1));
+    // Nothing final there: nothing to end.
+    assert_eq!(g.end_final_runs(&[units(1, 9, 1)]), 0);
 }
 
 #[test]
