@@ -695,7 +695,7 @@ pub(crate) fn alias_note(
     if !crate::vk_alias_own::on() {
         return;
     }
-    if alias.used(a.id, &a.tiles, || snap.clone()) {
+    if alias.used(a.slot, || snap.clone()) {
         if ahead {
             rec.alias_discard_images(&[(snap.image, a.aspect)]);
             crate::vk_alias_own::STATS[crate::vk_alias_own::IN_LIST].fetch_add(1, Relaxed);
@@ -4239,17 +4239,17 @@ pub(crate) fn execute_taken(
 /// that took tiles over (to be discarded ahead of the list).
 fn alias_claims(keep: &ListKeep) -> Vec<Arc<crate::vk_tex::TexImage>> {
     use crate::vk_alias_own as own;
-    let mut firsts = 0u64;
-    let hit = own::submit(&keep.alias, |img: &Arc<crate::vk_tex::TexImage>| {
-        let f = img.alias().is_some_and(own::first_claim);
-        firsts += u64::from(f);
-        f
-    });
-    own::STATS[own::FIRST].fetch_add(firsts, Relaxed);
-    hit.into_iter()
+    let hit: Vec<Arc<crate::vk_tex::TexImage>> = own::submit(&keep.alias)
+        .into_iter()
         .filter(|img| img.alias().is_some())
         .cloned()
-        .collect()
+        .collect();
+    let firsts = hit
+        .iter()
+        .filter(|img| img.alias().is_some_and(own::first_claim))
+        .count();
+    own::STATS[own::FIRST].fetch_add(firsts as u64, Relaxed);
+    hit
 }
 
 /// `recs` with the takeover discards of their lists' claims (made list by
@@ -4269,24 +4269,18 @@ fn alias_preludes_placed(
             .map(|(i, t)| if t.is_empty() { usize::MAX } else { i })
             .collect();
     }
-    let tiles: Vec<Vec<&[u32]>> = takes
+    let slots: Vec<Vec<u32>> = takes
         .iter()
-        .map(|t| {
-            t.iter()
-                .filter_map(|img| img.alias().map(|a| &a.tiles[..]))
-                .collect()
-        })
+        .map(|t| t.iter().filter_map(|img| img.alias().map(|a| a.slot)).collect())
         .collect();
-    crate::vk_alias_own::place(&tiles, |i, f| {
+    crate::vk_alias_own::place_live(&slots, |i, bits| {
         let k = &holds[i];
-        for ts in k.alias.tile_sets() {
-            f(ts);
-        }
+        bits.or(k.alias.used_bits());
         // Reads too (the textures the list holds): a discard must not move
         // ahead of a list that samples another image on its tiles.
         for h in k.held.iter() {
             if let Some(a) = h.snap.alias() {
-                f(&a.tiles);
+                bits.set(a.slot);
             }
         }
     })

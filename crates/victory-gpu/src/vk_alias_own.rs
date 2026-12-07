@@ -45,10 +45,21 @@
 //! - shortcut: a draw whose bound state did not change since the last draw
 //!   re-notes the table UAVs found then (no new scan).
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+//! - **Bitsets, not tiles** (main 12-08, runs 1633/1636: ~4-6 ms a frame
+//!   walking ~1,000 tiles per target at each use and each claim). An
+//!   image's tiles never change while it lives, so what the ownership
+//!   needs of them is which other live images share at least one
+//!   ([`Reg`]: a slot per live pooled image and its overlap bitset, kept
+//!   as images come and go). Per-tile ownership is then exactly "image X
+//!   still owns all its tiles" = no image overlapping X claimed or used
+//!   them since X did: one bit per image ([`Owners`]), cleared for every
+//!   peer in X's overlap set when X takes its tiles. Inside a recording the
+//!   same holds with the recording's own bits ([`InList`]). The per-tile
+//!   model stays in the tests as the reference the bitsets are checked
+//!   against, list by list and decision by decision.
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, RwLock};
 
 use ash::vk;
 
@@ -58,20 +69,184 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_TAKEOVER").map_or(true, |v| v != "0"))
 }
 
+/// A growable bitset over image slots.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Bits(Vec<u64>);
+
+impl Bits {
+    pub(crate) fn get(&self, i: u32) -> bool {
+        self.0
+            .get(i as usize / 64)
+            .is_some_and(|w| w >> (i % 64) & 1 != 0)
+    }
+
+    pub(crate) fn set(&mut self, i: u32) {
+        let w = i as usize / 64;
+        if w >= self.0.len() {
+            self.0.resize(w + 1, 0);
+        }
+        self.0[w] |= 1 << (i % 64);
+    }
+
+    pub(crate) fn clear(&mut self, i: u32) {
+        if let Some(w) = self.0.get_mut(i as usize / 64) {
+            *w &= !(1 << (i % 64));
+        }
+    }
+
+    /// `self |= o`.
+    pub(crate) fn or(&mut self, o: &Bits) {
+        if o.0.len() > self.0.len() {
+            self.0.resize(o.0.len(), 0);
+        }
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a |= b;
+        }
+    }
+
+    /// `self &= !o`.
+    pub(crate) fn and_not(&mut self, o: &Bits) {
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a &= !b;
+        }
+    }
+
+    pub(crate) fn intersects(&self, o: &Bits) -> bool {
+        self.0.iter().zip(&o.0).any(|(a, b)| a & b != 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    /// The set bits, ascending.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().enumerate().flat_map(|(wi, &w)| {
+            let mut w = w;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let b = w.trailing_zeros();
+                w &= w - 1;
+                Some(wi as u32 * 64 + b)
+            })
+        })
+    }
+}
+
+/// The live pooled images: a slot each, the slots on each pool tile, and
+/// for each slot the other slots that share at least one tile with it.
+/// Changed only when an image is made or dropped; read at every use whose
+/// answer is not already known, and at every claim.
+#[derive(Default)]
+pub(crate) struct Reg {
+    overlap: Vec<Bits>,
+    tiles_of: Vec<Option<std::sync::Arc<[u32]>>>,
+    on_tile: Vec<Vec<u32>>,
+    free: Vec<u32>,
+}
+
+impl Reg {
+    pub(crate) const fn new() -> Reg {
+        Reg {
+            overlap: Vec::new(),
+            tiles_of: Vec::new(),
+            on_tile: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    /// A new image on `tiles`: its slot (its overlap set and every peer's
+    /// are brought up to date).
+    pub(crate) fn add(&mut self, tiles: std::sync::Arc<[u32]>) -> u32 {
+        let s = self.free.pop().unwrap_or_else(|| {
+            self.overlap.push(Bits::default());
+            self.tiles_of.push(None);
+            (self.overlap.len() - 1) as u32
+        });
+        let mut mine = Bits::default();
+        for &t in tiles.iter() {
+            let t = t as usize;
+            if t >= self.on_tile.len() {
+                self.on_tile.resize(t + 1, Vec::new());
+            }
+            for &p in &self.on_tile[t] {
+                if p != s && !mine.get(p) {
+                    mine.set(p);
+                    self.overlap[p as usize].set(s);
+                }
+            }
+            if !self.on_tile[t].contains(&s) {
+                self.on_tile[t].push(s);
+            }
+        }
+        self.overlap[s as usize] = mine;
+        self.tiles_of[s as usize] = Some(tiles);
+        s
+    }
+
+    /// Image `s` is gone: its slot is free for the next one.
+    pub(crate) fn remove(&mut self, s: u32) {
+        let Some(tiles) = self.tiles_of.get_mut(s as usize).and_then(Option::take) else {
+            return;
+        };
+        for &t in tiles.iter() {
+            if let Some(v) = self.on_tile.get_mut(t as usize) {
+                v.retain(|&x| x != s);
+            }
+        }
+        let mine = std::mem::take(&mut self.overlap[s as usize]);
+        for p in mine.iter() {
+            self.overlap[p as usize].clear(s);
+        }
+        self.free.push(s);
+    }
+
+    /// The slots that share a tile with `s`.
+    pub(crate) fn overlap(&self, s: u32) -> &Bits {
+        static EMPTY: Bits = Bits(Vec::new());
+        self.overlap.get(s as usize).unwrap_or(&EMPTY)
+    }
+}
+
+/// The live pooled images (lock order: `REG`, then `OWNERS`; both leaves).
+static REG: RwLock<Reg> = RwLock::new(Reg::new());
+
+fn reg() -> std::sync::RwLockReadGuard<'static, Reg> {
+    REG.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A pooled image's place on the pool: its id (unique for good), its tiles,
-/// the aspects a discard names, and whether it has not claimed yet.
+/// its slot in [`Reg`] (while it lives), the aspects a discard names, and
+/// whether it has not been discarded ahead of a list yet (counted).
 pub(crate) struct Alias {
+    #[allow(dead_code)] // kept for debugging dumps
     pub(crate) id: u64,
-    pub(crate) tiles: Arc<[u32]>,
+    #[allow(dead_code)] // kept for debugging dumps
+    pub(crate) tiles: std::sync::Arc<[u32]>,
+    pub(crate) slot: u32,
     pub(crate) aspect: vk::ImageAspectFlags,
     unclaimed: AtomicBool,
 }
 
 impl Alias {
-    pub(crate) fn new(id: u64, tiles: Arc<[u32]>, aspect: vk::ImageAspectFlags) -> Alias {
+    pub(crate) fn new(
+        id: u64,
+        tiles: std::sync::Arc<[u32]>,
+        aspect: vk::ImageAspectFlags,
+    ) -> Alias {
+        let slot = REG
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(tiles.clone());
+        // A slot used before starts owning nothing.
+        owners().valid.clear(slot);
         Alias {
             id,
             tiles,
+            slot,
             aspect,
             unclaimed: AtomicBool::new(true),
         }
@@ -83,58 +258,40 @@ impl Alias {
     }
 }
 
-/// A multiplicative hash for the small dense numbers kept here (pool tiles,
-/// image ids): a recording notes every tile of each pooled image it uses
-/// (a 4K target is ~1,000), so SipHash would be most of the cost.
-#[derive(Default, Clone, Copy)]
-struct Mix(u64);
-
-impl Hasher for Mix {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(u64::from(v));
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+impl Drop for Alias {
+    fn drop(&mut self) {
+        // (Leaf locks: an image drops under the submitter's lock at times.)
+        REG.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.slot);
+        owners().valid.clear(self.slot);
     }
 }
-
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
 
 /// One image's first use in a recording.
 pub(crate) struct Use<T> {
     pub(crate) item: T,
-    id: u64,
-    tiles: Arc<[u32]>,
+    slot: u32,
     /// That first use took tiles over from another image of the recording
     /// (discarded inline then; no claim at submission).
     handed: bool,
 }
 
-/// A recording's uses of pooled images (D3D12's `InList`): which image last
-/// used each tile, a count of handovers (an image's tiles are looked at
-/// again only after one), the count each image was last looked at under,
-/// and the images in the order of their first use.
+/// A recording's uses of pooled images (D3D12's `InList`): the images it
+/// used, those that still own all their tiles within it (no image sharing
+/// one used since their own last use), and the images in the order of
+/// their first use.
 pub(crate) struct InList<T> {
-    handovers: u64,
-    tiles: Map<u32, u64>,
-    seen: Map<u64, u64>,
+    used: Bits,
+    valid: Bits,
     order: Vec<Use<T>>,
 }
 
 impl<T> Default for InList<T> {
     fn default() -> Self {
         InList {
-            handovers: 0,
-            tiles: Map::default(),
-            seen: Map::default(),
+            used: Bits::default(),
+            valid: Bits::default(),
             order: Vec::new(),
         }
     }
@@ -145,34 +302,42 @@ impl<T> InList<T> {
         self.order.is_empty()
     }
 
-    /// A use of the image `id` on `tiles` recorded now: whether it takes
-    /// tiles over from another image the recording used since this one's
-    /// last use (then the caller records the discard ahead of the use).
-    /// `item` is kept with the first use (what the submission-time claim
+    /// A use of the image in `slot` recorded now: whether it takes tiles
+    /// over from another image the recording used since this one's last
+    /// use (then the caller records the discard ahead of the use). `item`
+    /// is kept with the first use (what the submission-time claim
     /// discards).
-    pub(crate) fn used(&mut self, id: u64, tiles: &Arc<[u32]>, item: impl FnOnce() -> T) -> bool {
-        let first = match self.seen.get(&id) {
-            Some(&at) if at == self.handovers => return false,
-            Some(_) => false,
-            None => true,
-        };
-        let mut from = false;
-        for &t in tiles.iter() {
-            if let Some(o) = self.tiles.insert(t, id)
-                && o != id
-            {
-                from = true;
-            }
+    pub(crate) fn used(&mut self, slot: u32, item: impl FnOnce() -> T) -> bool {
+        if self.valid.get(slot) {
+            return false;
         }
-        if from {
-            self.handovers += 1;
+        let r = reg();
+        self.used_with(slot, r.overlap(slot), item)
+    }
+
+    /// [`InList::used`] with the image's overlap set given.
+    pub(crate) fn used_with(
+        &mut self,
+        slot: u32,
+        overlap: &Bits,
+        item: impl FnOnce() -> T,
+    ) -> bool {
+        if self.valid.get(slot) {
+            return false;
         }
-        self.seen.insert(id, self.handovers);
+        let first = !self.used.get(slot);
+        // Not valid: a first use, or another image on its tiles was used
+        // since its last. A handover iff some image sharing a tile was used
+        // in this recording (since: for a later use, that is why it is not
+        // valid; for a first use, ever).
+        let from = overlap.intersects(&self.used);
+        self.valid.and_not(overlap);
+        self.valid.set(slot);
+        self.used.set(slot);
         if first {
             self.order.push(Use {
                 item: item(),
-                id,
-                tiles: tiles.clone(),
+                slot,
                 handed: from,
             });
         }
@@ -184,11 +349,59 @@ impl<T> InList<T> {
         self.order.iter().map(|u| &u.item)
     }
 
-    /// The tiles of each image the recording used (together: every tile it
-    /// used, for [`place`]).
-    pub(crate) fn tile_sets(&self) -> impl Iterator<Item = &[u32]> {
-        self.order.iter().map(|u| &u.tiles[..])
+    /// The slots of the images it used.
+    pub(crate) fn used_bits(&self) -> &Bits {
+        &self.used
     }
+}
+
+/// Which images still own all their tiles: no image sharing one claimed or
+/// used it in a submitted list since they did (none, at first: an image's
+/// first claim discards it, whoever had its tiles).
+#[derive(Default)]
+pub(crate) struct Owners {
+    valid: Bits,
+}
+
+impl Owners {
+    /// A submitted list: its claims (the uses that were not handovers inside
+    /// it; they share no tile with one another, or the later would have been
+    /// one), then each image it used owns its tiles iff no image sharing one
+    /// was used after it in the list. Returns the items to discard ahead of
+    /// the list.
+    pub(crate) fn submit<'a, T>(&mut self, list: &'a InList<T>, reg: &Reg) -> Vec<&'a T> {
+        let out: Vec<&T> = list
+            .order
+            .iter()
+            .filter(|u| !u.handed && !self.valid.get(u.slot))
+            .map(|u| &u.item)
+            .collect();
+        for u in &list.order {
+            self.valid.and_not(reg.overlap(u.slot));
+        }
+        self.valid.or(&list.valid);
+        out
+    }
+}
+
+/// The owners, one for every queue (claims follow submission order).
+static OWNERS: Mutex<Owners> = Mutex::new(Owners {
+    valid: Bits(Vec::new()),
+});
+
+fn owners() -> std::sync::MutexGuard<'static, Owners> {
+    OWNERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`Owners::submit`] on the shared owners.
+pub(crate) fn submit<T>(list: &InList<T>) -> Vec<&T> {
+    let r = reg();
+    owners().submit(list, &r)
+}
+
+/// [`Alias::first_claim`], for `submit`'s callers (a count).
+pub(crate) fn first_claim(a: &Alias) -> bool {
+    a.first_claim()
 }
 
 /// One prelude for the takeover discards of a whole Execute
@@ -198,33 +411,33 @@ pub(crate) fn batch_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_PRELUDE_BATCH").map_or(true, |v| v != "0"))
 }
 
-type Set = std::collections::HashSet<u32, BuildHasherDefault<Mix>>;
-
 /// Where the takeover discards of one Execute go (vk-submit-opt 12-07, run
 /// 1624: ~480 recordings of ours a second, one per list that took tiles
-/// over). `takes[i]` holds the tiles of each image discarded ahead of list
-/// `i`; `touched(i, f)` gives `f` every tile list `i` uses (writes, targets,
-/// and reads of the pool images it holds). Returns, for each list with
-/// discards, the list whose prelude carries them (`usize::MAX` for the
-/// others).
+/// over). `takes[i]` holds the slots of the images discarded ahead of list
+/// `i`; `touched(i, b)` adds to `b` the slots of every pooled image list `i`
+/// uses (writes, targets, and reads of the pool images it holds). Returns,
+/// for each list with discards, the list whose prelude carries them
+/// (`usize::MAX` for the others).
 ///
 /// A discard moves ahead of earlier lists of the same Execute only when none
-/// of them touched any of its tiles: nothing between its new place and its
-/// old one reads, writes or holds those tiles, so it changes nothing those
-/// lists see, and the list it was for still finds it done. A later list
-/// whose discards meet a tile touched since the open prelude starts a new
-/// prelude right ahead of itself. The claims themselves are made list by
-/// list in submission order as before (`submit`); only the recording that
-/// carries the barriers changes. An Execute has no waits between its lists,
-/// so the other queues see the same order.
+/// of them touched any of its tiles (no image they touched is it or shares
+/// a tile with it): nothing between its new place and its old one reads,
+/// writes or holds those tiles, so it changes nothing those lists see, and
+/// the list it was for still finds it done. A later list whose discards
+/// meet a tile touched since the open prelude starts a new prelude right
+/// ahead of itself. The claims themselves are made list by list in
+/// submission order as before (`submit`); only the recording that carries
+/// the barriers changes. An Execute has no waits between its lists, so the
+/// other queues see the same order.
 pub(crate) fn place(
-    takes: &[Vec<&[u32]>],
-    mut touched: impl FnMut(usize, &mut dyn FnMut(&[u32])),
+    takes: &[Vec<u32>],
+    reg: &Reg,
+    mut touched: impl FnMut(usize, &mut Bits),
 ) -> Vec<usize> {
     let mut at = vec![usize::MAX; takes.len()];
-    let mut set = Set::default();
+    let mut set = Bits::default();
     // The open prelude (ahead of list `start`), and the lists from `start`
-    // up to `added` whose tiles are in `set`.
+    // up to `added` whose images are in `set`.
     let mut start: Option<usize> = None;
     let mut added = 0;
     for (i, take) in takes.iter().enumerate() {
@@ -233,89 +446,29 @@ pub(crate) fn place(
         }
         if let Some(s) = start {
             while added < i {
-                touched(added, &mut |ts: &[u32]| set.extend(ts.iter().copied()));
+                touched(added, &mut set);
                 added += 1;
             }
-            if !take.iter().any(|ts| ts.iter().any(|t| set.contains(t))) {
+            if !take
+                .iter()
+                .any(|&x| set.get(x) || reg.overlap(x).intersects(&set))
+            {
                 at[i] = s;
                 continue;
             }
         }
         start = Some(i);
-        set.clear();
+        set = Bits::default();
         added = i;
         at[i] = i;
     }
     at
 }
 
-/// The owner of each pool tile: the id of the image that last claimed or
-/// last used it in a submitted list (0: none yet).
-#[derive(Default)]
-pub(crate) struct Owners {
-    owner: Vec<u64>,
-}
-
-impl Owners {
-    fn slot(&mut self, t: u32) -> &mut u64 {
-        let t = t as usize;
-        if t >= self.owner.len() {
-            self.owner.resize((t + 1).next_power_of_two().max(1024), 0);
-        }
-        &mut self.owner[t]
-    }
-
-    /// At submission: the tiles of `id` are its own from here. Whether any
-    /// was another image's since `id` last claimed them, or `first` (its
-    /// first claim ever): then it needs the discard.
-    pub(crate) fn claim(&mut self, id: u64, tiles: &[u32], first: bool) -> bool {
-        let mut other = false;
-        for &t in tiles {
-            let o = self.slot(t);
-            if *o != id {
-                other |= *o != 0;
-                *o = id;
-            }
-        }
-        other || first
-    }
-
-    /// A submitted list's claims, in order (the uses that were not
-    /// handovers inside it), then each tile it used is its last user's.
-    /// Returns the items to discard ahead of the list. `first` says (and
-    /// clears) whether an item has never claimed.
-    pub(crate) fn submit<'a, T>(
-        &mut self,
-        list: &'a InList<T>,
-        mut first: impl FnMut(&T) -> bool,
-    ) -> Vec<&'a T> {
-        let mut out = Vec::new();
-        for u in list.order.iter().filter(|u| !u.handed) {
-            // (`first` is asked of every claim, so it is cleared by the first.)
-            let f = first(&u.item);
-            if self.claim(u.id, &u.tiles, f) {
-                out.push(&u.item);
-            }
-        }
-        for (&t, &id) in &list.tiles {
-            *self.slot(t) = id;
-        }
-        out
-    }
-}
-
-/// The owners, one for every queue (claims follow submission order).
-static OWNERS: Mutex<Option<Owners>> = Mutex::new(None);
-
-/// [`Owners::submit`] on the shared owners.
-pub(crate) fn submit<'a, T>(list: &'a InList<T>, first: impl FnMut(&T) -> bool) -> Vec<&'a T> {
-    let mut g = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Owners::default).submit(list, first)
-}
-
-/// [`Alias::first_claim`], for `submit`'s callers.
-pub(crate) fn first_claim(a: &Alias) -> bool {
-    a.first_claim()
+/// [`place`] on the live images.
+pub(crate) fn place_live(takes: &[Vec<u32>], touched: impl FnMut(usize, &mut Bits)) -> Vec<usize> {
+    let r = reg();
+    place(takes, &r, touched)
 }
 
 /// Since the last line: handovers inside recordings (discarded inline),
@@ -363,173 +516,372 @@ pub(crate) fn log_now() {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
     use super::*;
 
-    fn tiles(t: &[u32]) -> Arc<[u32]> {
-        t.into()
+    /// The per-tile model the bitsets replace (main 12-07..08), as it was:
+    /// the reference every decision of the bitsets is checked against.
+    mod tiles {
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        pub(super) struct InList {
+            handovers: u64,
+            tiles: HashMap<u32, u64>,
+            seen: HashMap<u64, u64>,
+            /// (image, its tiles, handed) in first-use order.
+            pub(super) order: Vec<(u64, Vec<u32>, bool)>,
+        }
+
+        impl InList {
+            pub(super) fn used(&mut self, id: u64, tiles: &[u32]) -> bool {
+                let first = match self.seen.get(&id) {
+                    Some(&at) if at == self.handovers => return false,
+                    Some(_) => false,
+                    None => true,
+                };
+                let mut from = false;
+                for &t in tiles {
+                    if let Some(o) = self.tiles.insert(t, id)
+                        && o != id
+                    {
+                        from = true;
+                    }
+                }
+                if from {
+                    self.handovers += 1;
+                }
+                self.seen.insert(id, self.handovers);
+                if first {
+                    self.order.push((id, tiles.to_vec(), from));
+                }
+                from
+            }
+        }
+
+        /// Tile owners, and the images that have owned tiles (an image
+        /// that never has is discarded at its first claim).
+        #[derive(Default)]
+        pub(super) struct Owners {
+            owner: HashMap<u32, u64>,
+            owned: std::collections::HashSet<u64>,
+        }
+
+        impl Owners {
+            pub(super) fn submit(&mut self, list: &InList) -> Vec<u64> {
+                let mut out = Vec::new();
+                for (id, tiles, handed) in &list.order {
+                    if *handed {
+                        continue;
+                    }
+                    let mut other = false;
+                    for &t in tiles {
+                        let o = self.owner.entry(t).or_insert(0);
+                        if *o != *id {
+                            other |= *o != 0;
+                            *o = *id;
+                        }
+                    }
+                    if other || !self.owned.contains(id) {
+                        out.push(*id);
+                    }
+                }
+                for (&t, &id) in &list.tiles {
+                    self.owner.insert(t, id);
+                }
+                // Owning: every tile its own after the list.
+                for (id, tiles, _) in &list.order {
+                    if tiles.iter().all(|t| self.owner.get(t) == Some(id)) {
+                        self.owned.insert(*id);
+                    }
+                }
+                out
+            }
+
+            /// A dropped image's tiles keep its id as their owner (as the
+            /// pool's did), so a later image on them sees another's.
+            pub(super) fn forget(&mut self, id: u64) {
+                self.owned.remove(&id);
+            }
+        }
+    }
+
+    /// A small xorshift for the randomised runs.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Both models side by side: images by id, with their tiles and slots.
+    struct Both {
+        reg: Reg,
+        owners: Owners,
+        ref_owners: tiles::Owners,
+        live: HashMap<u64, (Arc<[u32]>, u32)>,
+        next_id: u64,
+        /// Handovers and discards seen (the runs must have some).
+        handovers: usize,
+        discards: usize,
+    }
+
+    impl Both {
+        fn new() -> Both {
+            Both {
+                reg: Reg::new(),
+                owners: Owners::default(),
+                ref_owners: tiles::Owners::default(),
+                live: HashMap::new(),
+                next_id: 1,
+                handovers: 0,
+                discards: 0,
+            }
+        }
+
+        fn add(&mut self, tiles: &[u32]) -> u64 {
+            let t: Arc<[u32]> = tiles.into();
+            let slot = self.reg.add(t.clone());
+            self.owners.valid.clear(slot);
+            let id = self.next_id;
+            self.next_id += 1;
+            self.live.insert(id, (t, slot));
+            id
+        }
+
+        fn remove(&mut self, id: u64) {
+            let (_, slot) = self.live.remove(&id).unwrap();
+            self.reg.remove(slot);
+            self.owners.valid.clear(slot);
+            self.ref_owners.forget(id);
+        }
+
+        /// A list using `uses` in order: the handover answers of both models
+        /// per use, then what each discards ahead of it, compared; executed
+        /// `times` times.
+        fn list(&mut self, uses: &[u64], times: usize) {
+            let mut l = InList::<u64>::default();
+            let mut r = tiles::InList::default();
+            for &id in uses {
+                let (t, slot) = self.live[&id].clone();
+                let a = l.used_with(slot, self.reg.overlap(slot), || id);
+                let b = r.used(id, &t);
+                assert_eq!(a, b, "handover of {id} in {uses:?}");
+                self.handovers += usize::from(a);
+            }
+            for _ in 0..times {
+                let mut a: Vec<u64> = self
+                    .owners
+                    .submit(&l, &self.reg)
+                    .into_iter()
+                    .copied()
+                    .collect();
+                let mut b = self.ref_owners.submit(&r);
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "discards ahead of {uses:?}");
+                self.discards += a.len();
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_alias_bitsets_match_per_tile_ownership_on_partial_overlaps() {
+        // A shares tile 1 with B and tile 2 with C; B and C share nothing.
+        let mut m = Both::new();
+        let a = m.add(&[0, 1, 2]);
+        let b = m.add(&[1, 5]);
+        let c = m.add(&[2, 6]);
+        assert!(m.reg.overlap(m.live[&b].1).get(m.live[&a].1));
+        assert!(!m.reg.overlap(m.live[&b].1).get(m.live[&c].1));
+        m.list(&[a], 1); // A's first claim
+        m.list(&[a], 2); // its own: nothing
+        m.list(&[b], 1); // B takes tile 1 (and first)
+        m.list(&[c], 1); // C takes tile 2: B keeps its own
+        m.list(&[b], 1); // B: nothing
+        m.list(&[a], 1); // A: discarded (B and C took tiles)
+        m.list(&[b, c], 1); // both discarded (A took them back)
+        m.list(&[a, b], 1); // A claims; B is a handover inside
+        m.list(&[c], 1); // C: A took tile 2
+        m.list(&[b, a, b], 1); // handovers both ways inside
+    }
+
+    #[test]
+    fn vk_cpu_alias_bitsets_match_per_tile_ownership_on_random_runs() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut handovers, mut discards) = (0, 0);
+        for run in 0..200 {
+            let mut m = Both::new();
+            let pool = 24 + rng.below(40) as u32;
+            let mut ids: Vec<u64> = Vec::new();
+            for _ in 0..(4 + rng.below(12)) {
+                let n = 1 + rng.below(6) as usize;
+                let start = rng.below(u64::from(pool)) as u32;
+                let tiles: Vec<u32> = (0..n)
+                    .map(|k| (start + k as u32 * (1 + rng.below(3) as u32)) % pool)
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                ids.push(m.add(&tiles));
+            }
+            for step in 0..120 {
+                match rng.below(10) {
+                    // An image goes, another comes (slots are reused).
+                    0 if ids.len() > 2 => {
+                        let i = rng.below(ids.len() as u64) as usize;
+                        m.remove(ids.swap_remove(i));
+                        let n = 1 + rng.below(6) as u32;
+                        let start = rng.below(u64::from(pool)) as u32;
+                        let tiles: Vec<u32> = (0..n).map(|k| (start + k) % pool).collect();
+                        ids.push(m.add(&tiles));
+                    }
+                    _ => {
+                        let n = 1 + rng.below(6) as usize;
+                        let uses: Vec<u64> = (0..n)
+                            .map(|_| ids[rng.below(ids.len() as u64) as usize])
+                            .collect();
+                        let times = 1 + rng.below(2) as usize;
+                        let _ = (run, step);
+                        m.list(&uses, times);
+                    }
+                }
+            }
+            handovers += m.handovers;
+            discards += m.discards;
+        }
+        assert!(
+            handovers > 1000 && discards > 1000,
+            "{handovers} {discards}"
+        );
     }
 
     #[test]
     fn vk_cpu_alias_a_takeover_discards_the_taker_once_and_a_rewrite_does_not() {
-        let mut owners = Owners::default();
-        let a = tiles(&[0, 1, 2, 3]);
-        let b = tiles(&[2, 3, 4]);
-        let mut firsts: std::collections::HashSet<u64> = Default::default();
-        let mut first = |id: &u64| firsts.insert(*id);
-
-        // List 1 writes A: its first claim ever, discarded.
-        let mut l1 = InList::<u64>::default();
-        assert!(!l1.used(1, &a, || 1));
-        assert_eq!(owners.submit(&l1, &mut first), vec![&1]);
-        // List 2 writes A again: its own tiles, nothing.
-        let mut l2 = InList::<u64>::default();
-        assert!(!l2.used(1, &a, || 1));
-        assert!(owners.submit(&l2, &mut first).is_empty());
-        // Executed again: still nothing.
-        assert!(owners.submit(&l2, &mut first).is_empty());
-        // List 3: B takes tiles 2 and 3 (and its first claim).
-        let mut l3 = InList::<u64>::default();
-        assert!(!l3.used(2, &b, || 2));
-        assert_eq!(owners.submit(&l3, &mut first), vec![&2]);
-        // List 4: B again, its own: nothing.
-        assert!(owners.submit(&l3, &mut first).is_empty());
-        // List 5: A takes 2 and 3 back: discarded, not a first claim.
-        assert_eq!(owners.submit(&l2, &mut first), vec![&1]);
-        // List 6: B on tile 4 only would be its own, but 2 and 3 went to A.
-        assert_eq!(owners.submit(&l3, &mut first), vec![&2]);
+        let mut m = Both::new();
+        let a = m.add(&[0, 1, 2, 3]);
+        let b = m.add(&[2, 3, 4]);
+        let run = |m: &mut Both, uses: &[u64]| -> Vec<u64> {
+            let mut l = InList::<u64>::default();
+            for &id in uses {
+                let s = m.live[&id].1;
+                l.used_with(s, m.reg.overlap(s), || id);
+            }
+            m.owners.submit(&l, &m.reg).into_iter().copied().collect()
+        };
+        assert_eq!(run(&mut m, &[a]), vec![a], "A's first claim");
+        assert!(run(&mut m, &[a]).is_empty(), "A again: its own");
+        assert_eq!(run(&mut m, &[b]), vec![b], "B takes 2 and 3");
+        assert!(run(&mut m, &[b]).is_empty());
+        assert_eq!(run(&mut m, &[a]), vec![a], "A takes them back");
+        assert_eq!(run(&mut m, &[b]), vec![b]);
     }
 
     #[test]
     fn vk_cpu_alias_a_handover_inside_a_list_is_found_there_and_not_claimed_again() {
+        let mut reg = Reg::new();
+        let a = reg.add(Arc::from(&[0u32, 1][..]));
+        let b = reg.add(Arc::from(&[1u32, 2][..]));
+        let c = reg.add(Arc::from(&[7u32][..]));
         let mut owners = Owners::default();
-        let a = tiles(&[0, 1]);
-        let b = tiles(&[1, 2]);
-        let c = tiles(&[7]);
-        let mut first = |_: &u64| false;
-        // Prime: A owns 0 and 1, B owns 2.
-        let mut p = InList::<u64>::default();
-        p.used(1, &a, || 1);
-        owners.submit(&p, &mut first);
+        let mut p = InList::<u32>::default();
+        p.used_with(a, reg.overlap(a), || a);
+        owners.submit(&p, &reg);
 
-        let mut l = InList::<u64>::default();
+        let mut l = InList::<u32>::default();
+        assert!(!l.used_with(a, reg.overlap(a), || a), "A's first use");
         assert!(
-            !l.used(1, &a, || 1),
-            "A's first use: no other image in the list yet"
+            !l.used_with(a, reg.overlap(a), || a),
+            "A again, nothing since"
         );
         assert!(
-            !l.used(1, &a, || 1),
-            "A again, nothing since: not looked at again"
+            l.used_with(b, reg.overlap(b), || b),
+            "B takes tile 1 from A"
         );
-        assert!(l.used(2, &b, || 2), "B takes tile 1 from A inside the list");
-        assert!(!l.used(2, &b, || 2), "B again: its own now");
-        assert!(l.used(1, &a, || 1), "A takes tile 1 back: a handover again");
-        assert!(!l.used(3, &c, || 3), "C shares nothing");
-        // At submission: A claims (its own tiles: nothing), B was handed over
-        // inside the list (no claim), C's tile was nobody's (not a first claim
-        // here): nothing ahead of the list.
-        assert!(owners.submit(&l, &mut first).is_empty());
-        // After it, tile 1 is A's (its last user), tile 2 B's: a list that
-        // uses B alone discards it (tile 1 is A's).
-        let mut l2 = InList::<u64>::default();
-        l2.used(2, &b, || 2);
-        assert_eq!(owners.submit(&l2, &mut first), vec![&2]);
+        assert!(
+            !l.used_with(b, reg.overlap(b), || b),
+            "B again: its own now"
+        );
+        assert!(l.used_with(a, reg.overlap(a), || a), "A takes tile 1 back");
+        assert!(!l.used_with(c, reg.overlap(c), || c), "C shares nothing");
+        // A claims its own; B was handed over inside (no claim); C's first
+        // claim discards it.
+        assert_eq!(owners.submit(&l, &reg), vec![&c]);
+        // After it A owns its tiles (its last user), B does not.
+        let mut l2 = InList::<u32>::default();
+        l2.used_with(b, reg.overlap(b), || b);
+        assert_eq!(owners.submit(&l2, &reg), vec![&b]);
     }
 
-    /// `place` with list `i` touching `used[i]`.
-    fn placed(takes: &[&[&[u32]]], used: &[&[u32]]) -> Vec<usize> {
-        let takes: Vec<Vec<&[u32]>> = takes.iter().map(|t| t.to_vec()).collect();
-        place(&takes, |i, f| f(used[i]))
+    #[test]
+    fn vk_cpu_alias_a_dropped_image_leaves_its_peers_and_its_slot_starts_fresh() {
+        let mut m = Both::new();
+        let a = m.add(&[0, 1]);
+        let b = m.add(&[1, 2]);
+        let sb = m.live[&b].1;
+        m.list(&[a], 1);
+        m.list(&[b], 1);
+        m.remove(b);
+        assert!(m.reg.overlap(m.live[&a].1).is_empty(), "A has no peer left");
+        // The next image takes B's slot: not owning anything yet.
+        let c = m.add(&[5]);
+        assert_eq!(m.live[&c].1, sb);
+        m.list(&[c], 1);
+        m.list(&[a], 1);
+        m.list(&[c, a], 1);
+    }
+
+    /// `place` with images `0..` on the tiles given, and list `i` touching
+    /// the images in `used[i]`.
+    fn placed(images: &[&[u32]], takes: &[&[u32]], used: &[&[u32]]) -> Vec<usize> {
+        let mut reg = Reg::new();
+        for t in images {
+            reg.add(Arc::from(*t));
+        }
+        let takes: Vec<Vec<u32>> = takes.iter().map(|t| t.to_vec()).collect();
+        place(&takes, &reg, |i, b| {
+            for &s in used[i] {
+                b.set(s);
+            }
+        })
     }
 
     const NONE: usize = usize::MAX;
 
     #[test]
     fn vk_cpu_alias_discards_of_one_execute_share_a_prelude_when_nothing_between_touches_them() {
-        // Lists 0, 2 and 3 take over tiles nobody in the Execute touched
-        // before them: one prelude, ahead of list 0.
+        // Images 0..4 on tiles of their own; lists 0, 2 and 3 discard images
+        // nothing earlier in the Execute touched: one prelude, ahead of list 0.
+        let images: [&[u32]; 5] = [&[1, 2], &[3, 4], &[5, 6], &[7], &[8]];
         let at = placed(
-            &[&[&[1, 2]], &[], &[&[5]], &[&[7], &[8]]],
-            &[&[1, 2], &[3, 4], &[5, 6], &[7, 8]],
+            &images,
+            &[&[0], &[], &[2], &[3, 4]],
+            &[&[0], &[1], &[2], &[3, 4]],
         );
         assert_eq!(at, vec![0, NONE, 0, 0]);
-        // No discards at all: nothing placed, nothing asked of the lists.
-        let takes: Vec<Vec<&[u32]>> = vec![vec![], vec![]];
+        let reg = Reg::new();
         assert_eq!(
-            place(&takes, |_, _| panic!("nothing to place")),
+            place(&[vec![], vec![]], &reg, |_, _| panic!("nothing to place")),
             vec![NONE, NONE]
         );
     }
 
     #[test]
     fn vk_cpu_alias_a_discard_over_a_tile_an_earlier_list_touched_stays_with_its_list() {
-        // List 1 used tile 3; list 2 takes 3 over: its discard must not move
-        // ahead of list 1, so a second prelude starts ahead of list 2; list 3
-        // (tile 9, untouched since) joins that one, not the first.
-        let at = placed(&[&[&[1]], &[], &[&[3]], &[&[9]]], &[&[1], &[3], &[3], &[9]]);
+        // Image 1 (tile 3) used by list 1; list 2 discards image 2, which
+        // shares tile 3: a new prelude ahead of list 2; list 3 (image 3,
+        // tile 9) joins that one.
+        let images: [&[u32]; 4] = [&[1], &[3], &[3, 4], &[9]];
+        let at = placed(&images, &[&[0], &[], &[2], &[3]], &[&[0], &[1], &[2], &[3]]);
         assert_eq!(at, vec![0, NONE, 2, 2]);
-        // The open prelude's own list counts too: list 1 takes over a tile
-        // list 0 (with the open prelude) used.
-        assert_eq!(placed(&[&[&[4]], &[&[4, 5]]], &[&[4], &[4, 5]]), vec![0, 1]);
-        // A tile touched before the open prelude started does not count: list
-        // 1 takes tile 3 (list 0 used it: a new prelude); list 2's discard
-        // (tile 1, touched by list 0 only) joins list 1's prelude, as list 1
-        // does not touch tile 1.
-        assert_eq!(
-            placed(&[&[&[1]], &[&[3]], &[&[1]]], &[&[1, 3], &[3], &[1]]),
-            vec![0, 1, 1]
-        );
-    }
-
-    /// Runs 1627/1628 (the sun's shadow gone for a frame, magenta on the
-    /// sunlit highlights): a write the recording does not see (a UAV
-    /// through the resource heap) leaves the tiles with their old owner, so
-    /// the image it wrote is discarded at its next noted use, after that
-    /// write. Noted from the title's barrier, the write claims the tiles and
-    /// the next use keeps what it made.
-    #[test]
-    fn vk_cpu_alias_an_unseen_write_costs_its_image_its_contents_and_a_noted_one_does_not() {
-        let a = tiles(&[0, 1]);
-        let b = tiles(&[1, 2]);
-        let mut first = |_: &u64| false;
-        for noted in [false, true] {
-            let mut owners = Owners::default();
-            // A owns 0 and 1, then B takes 1.
-            let mut la = InList::<u64>::default();
-            la.used(1, &a, || 1);
-            owners.submit(&la, &mut first);
-            let mut lb = InList::<u64>::default();
-            lb.used(2, &b, || 2);
-            assert_eq!(owners.submit(&lb, &mut first), vec![&2]);
-            // List 3: A written by a shader through the heap (seen only if
-            // its barrier is noted).
-            let mut l3 = InList::<u64>::default();
-            if noted {
-                l3.used(1, &a, || 1);
-                assert_eq!(
-                    owners.submit(&l3, &mut first),
-                    vec![&1],
-                    "the write's takeover"
-                );
-            } else {
-                assert!(owners.submit(&l3, &mut first).is_empty());
-            }
-            // List 4: A bound as a target to blend over what list 3 wrote.
-            let mut l4 = InList::<u64>::default();
-            l4.used(1, &a, || 1);
-            let ahead = owners.submit(&l4, &mut first);
-            if noted {
-                assert!(ahead.is_empty(), "A's write in list 3 is kept");
-            } else {
-                assert_eq!(ahead, vec![&1], "unnoted: list 3's write is discarded");
-            }
-        }
-    }
-
-    #[test]
-    fn vk_cpu_alias_owners_grow_past_the_first_tiles() {
-        let mut owners = Owners::default();
-        assert!(!owners.claim(5, &[100_000], false));
-        assert!(owners.claim(6, &[100_000], false));
-        assert!(!owners.claim(6, &[100_000], false));
+        // The same image touched earlier counts too.
+        assert_eq!(placed(&[&[4]], &[&[0], &[0]], &[&[0], &[0]]), vec![0, 1]);
     }
 }
