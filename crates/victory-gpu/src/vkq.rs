@@ -361,7 +361,7 @@ enum VkSubmitJob {
         b: &'static Backend,
         kind: QueueKind,
         recs: Vec<victory_vk::submit::Executable>,
-        holds: Vec<std::sync::Arc<[crate::vklist::Held]>>,
+        holds: Vec<std::sync::Arc<crate::vklist::ListKeep>>,
         frame: u32,
     },
     Signal {
@@ -607,7 +607,7 @@ mod coalesce {
     pub(super) struct Pend {
         b: &'static Backend,
         recs: Vec<Executable>,
-        holds: Vec<Arc<[crate::vklist::Held]>>,
+        holds: Vec<Arc<crate::vklist::ListKeep>>,
         frame: u32,
     }
 

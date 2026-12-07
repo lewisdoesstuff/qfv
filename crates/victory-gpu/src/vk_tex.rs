@@ -1191,17 +1191,32 @@ pub(crate) struct TexImage {
     /// Set at the re-point; also tells `drop` which counters to move.
     replaced: AtomicBool,
     dead: Arc<DeadQueue>,
+    /// On the alias pool: its id and tiles there, for the per-tile
+    /// ownership of `vk_alias_own` (main 12-07).
+    alias: Option<crate::vk_alias_own::Alias>,
 }
 
 impl TexImage {
     fn new(tex: tex::Texture, dead: Arc<DeadQueue>) -> Arc<TexImage> {
+        let alias = (tex.place.block == victory_vk::mem::image_arena::ALIAS_BLOCK)
+            .then(|| victory_vk::mem::image_arena::alias_tiles(tex.place.offset))
+            .flatten()
+            .map(|tiles| {
+                crate::vk_alias_own::Alias::new(tex.place.offset, tiles, alias_aspect(tex.desc.dxgi))
+            });
         Arc::new(TexImage {
             tex: Some(tex),
             last: OnceLock::new(),
             until: Default::default(),
             replaced: AtomicBool::new(false),
             dead,
+            alias,
         })
+    }
+
+    /// Its id and tiles on the alias pool, if it is on it.
+    pub(crate) fn alias(&self) -> Option<&crate::vk_alias_own::Alias> {
+        self.alias.as_ref()
     }
 
     /// A holder (a list that recorded against this image) will use it until
@@ -1224,6 +1239,15 @@ impl TexImage {
     /// The epoch stored at Release or at the re-point, if any.
     pub(crate) fn last(&self) -> Option<GpuEpoch> {
         self.last.get().copied()
+    }
+}
+
+/// The aspects a discard of an alias-pool image of host format `dxgi` names.
+fn alias_aspect(dxgi: u32) -> vk::ImageAspectFlags {
+    match dxgi {
+        40 | 55 => vk::ImageAspectFlags::DEPTH,
+        20 | 45 => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        _ => vk::ImageAspectFlags::COLOR,
     }
 }
 
@@ -2405,11 +2429,7 @@ impl Textures {
         if snap.place.block != victory_vk::mem::image_arena::ALIAS_BLOCK {
             return None;
         }
-        let aspect = match snap.desc.dxgi {
-            40 | 55 => vk::ImageAspectFlags::DEPTH,
-            20 | 45 => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-            _ => vk::ImageAspectFlags::COLOR,
-        };
+        let aspect = alias_aspect(snap.desc.dxgi);
         let image = snap.image;
         Some((vk, image, aspect))
     }

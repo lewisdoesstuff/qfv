@@ -506,17 +506,20 @@ fn make_image(
 }
 
 /// Whether alias-pool images are made `SPARSE_ALIASED`
-/// (`VICTORY_VK_ALIAS_SPARSE_ALIASED`, on; `=0` off).
+/// (`VICTORY_VK_ALIAS_SPARSE_ALIASED=1`; off by default since run 1622, on
+/// with it the magenta blocks stayed: the takeover discards of
+/// `victory-gpu` `vk_alias_own` initialise a target that takes tiles over,
+/// and the flag may cost the card its compression on every pooled target).
 fn sparse_aliased() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORY_VK_ALIAS_SPARSE_ALIASED").map_or(true, |v| v != "0")
+        std::env::var("VICTORY_VK_ALIAS_SPARSE_ALIASED").is_ok_and(|v| v == "1")
     })
 }
 
 /// Wave 10: creates a 2D single-mip single-layer render/depth/UAV target with
-/// `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | SPARSE_ALIASED_BIT | ALIAS_BIT`
-/// (`sparseResidencyAliased` required) and binds its opaque 64 KiB
+/// `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | ALIAS_BIT` (and `SPARSE_ALIASED_BIT`
+/// with [`sparse_aliased`]) and binds its opaque 64 KiB
 /// tiles into `ImageArena`'s [`AliasPool`] via `vkQueueBindSparse`. Returns
 /// `Ok(None)` if the image requirements or pool cannot take it (caller falls
 /// back to [`make_image`]).
@@ -545,17 +548,10 @@ fn make_image_aliased(
     if !list.is_empty() && !list.contains(&info.vk) {
         list.push(info.vk);
     }
-    // `SPARSE_ALIASED` (runs 1616/1619, main 12-07): the pool binds one card
-    // tile to every image over the same title page, so the bytes must mean
-    // the same through each of them. Without it the driver keeps each image
-    // compressible (NVIDIA: compression tags per image), and a target that
-    // takes tiles over from another reads or blends over the other's
-    // compressed blocks as its own: the 16x8 / 32x16 magenta checkerboard
-    // (one block-linear GOB / compression tile each) on the roof and water.
-    // With it, the bytes are consistent across aliases of identical create
-    // parameters, as on the console, and no metadata is left to go stale
-    // between owners (the title's own order keeps them apart, as there).
-    // `VICTORY_VK_ALIAS_SPARSE_ALIASED=0` (diagnostic) leaves it off.
+    // `SPARSE_ALIASED` (diagnostic, [`sparse_aliased`]): the bytes mean the
+    // same through every alias of identical create parameters. Run 1622 had
+    // it on and still the 16x8 / 32x16 blocks: what a target that takes
+    // tiles over needs is the takeover discard (`vk_alias_own`).
     let mut flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::ALIAS;
     if sparse_aliased() {
         flags |= vk::ImageCreateFlags::SPARSE_ALIASED;

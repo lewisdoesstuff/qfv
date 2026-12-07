@@ -573,6 +573,29 @@ fn alias_capacity_tiles() -> u32 {
     })
 }
 
+/// Alias-pool image ids, unique across pools (an image's `ImagePlace::offset`
+/// when its block is [`ALIAS_BLOCK`]); 0 is never one.
+static ALIAS_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The pool tiles of each live alias-pool image, by id (main 12-07: the
+/// frontend's per-tile ownership, `victory-gpu` `vk_alias_own`).
+static ALIAS_TILES: std::sync::Mutex<Option<std::collections::HashMap<u64, std::sync::Arc<[u32]>>>> =
+    std::sync::Mutex::new(None);
+
+fn with_tiles<R>(
+    f: impl FnOnce(&mut std::collections::HashMap<u64, std::sync::Arc<[u32]>>) -> R,
+) -> R {
+    let mut g = ALIAS_TILES.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(std::collections::HashMap::new))
+}
+
+/// The pool tiles (host tile `i` of the image is pool tile `[i]`) of the
+/// live alias-pool image `id` (its place's `offset`), looked up once when
+/// its texture image is made.
+pub fn alias_tiles(id: u64) -> Option<std::sync::Arc<[u32]>> {
+    with_tiles(|m| m.get(&id).cloned())
+}
+
 /// Render targets sharing physical card memory where the title's physical
 /// pages overlap (Wave 10: Vulkan equivalent of `alias_targets.rs`).
 pub struct AliasPool {
@@ -583,7 +606,6 @@ pub struct AliasPool {
     free: Vec<u32>,
     keyed: std::collections::HashMap<(usize, usize), (u32, u32)>,
     live: std::collections::HashMap<u64, (Vec<(usize, usize)>, Vec<u32>, u64)>,
-    next_id: u64,
     placed_bytes: u64,
     made: u64,
 }
@@ -598,7 +620,6 @@ impl AliasPool {
             free: Vec::new(),
             keyed: std::collections::HashMap::new(),
             live: std::collections::HashMap::new(),
-            next_id: 1,
             placed_bytes: 0,
             made: 0,
         }
@@ -712,11 +733,11 @@ impl AliasPool {
                 });
             }
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = ALIAS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let bytes = u64::from(total) * ALIAS_TILE;
         self.placed_bytes += bytes;
         self.made += 1;
+        with_tiles(|m| m.insert(id, tiles.as_slice().into()));
         self.live.insert(id, (keys[..keyed].to_vec(), tiles, bytes));
         Ok(Some((id, binds)))
     }
@@ -725,6 +746,7 @@ impl AliasPool {
         let Some((keys, tiles, bytes)) = self.live.remove(&id) else {
             return;
         };
+        with_tiles(|m| m.remove(&id));
         self.placed_bytes = self.placed_bytes.saturating_sub(bytes);
         let keyed = keys.len().min(tiles.len());
         for key in &keys[..keyed] {

@@ -264,6 +264,11 @@ pub fn log_vk_at_crash() {
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_tex;
+// Main 12-07: per-tile ownership of the vk alias pool and the takeover
+// discard (`VICTORY_VK_ALIAS_TAKEOVER`).
+#[cfg(feature = "vk")]
+#[cfg_attr(not(all(windows, feature = "vk")), allow(dead_code))]
+mod vk_alias_own;
 // Page-mapping call counters under vk (P2c, Q09's held-work trigger).
 #[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]

@@ -654,11 +654,38 @@ enum Phase {
 pub(crate) enum Take {
     /// One execution, whether an earlier Execute already ran it, and the
     /// holds of the closed recording (for `used_until` at each Execute).
-    Ready(Executable, bool, Arc<[Held]>),
+    Ready(Executable, bool, Arc<ListKeep>),
     NotClosed,
     Failed(String),
     /// No recording (only between `discard` and `begin`).
     Gone,
+}
+
+/// What a closed recording keeps until its last execution has run: the
+/// textures it names (P2b) and its uses of alias-pool images, claimed at
+/// each execution (`vk_alias_own`, main 12-07).
+pub(crate) struct ListKeep {
+    pub(crate) held: Box<[Held]>,
+    pub(crate) alias: crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+}
+
+/// One use of a pooled image recorded now (`vk_alias_own`): a handover
+/// inside the recording gets its discard right here, ahead of the use.
+pub(crate) fn alias_use(
+    alias: &mut crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    rec: &mut Recorder,
+    snap: &Arc<crate::vk_tex::TexImage>,
+) {
+    let Some(a) = snap.alias() else {
+        return;
+    };
+    if !crate::vk_alias_own::on() {
+        return;
+    }
+    if alias.used(a.id, &a.tiles, || snap.clone()) {
+        rec.alias_discard_images(&[(snap.image, a.aspect)]);
+        crate::vk_alias_own::STATS[crate::vk_alias_own::IN_LIST].fetch_add(1, Relaxed);
+    }
 }
 
 /// What the title bound with `OMSetRenderTargets`, as the recorder and the
@@ -733,7 +760,13 @@ pub(crate) struct Side {
     /// The closed recording's holds, shared with its `Executable`s: Execute
     /// tells each snapshot the epoch of every execution. Cleared at Reset and
     /// Release.
-    closed: Arc<[Held]>,
+    closed: Arc<ListKeep>,
+    /// This recording's uses of alias-pool images (`vk_alias_own`); at
+    /// Close they move into `closed`.
+    alias: crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    /// The pooled images the last draw's table UAVs named (noted again at
+    /// each draw whose bound state did not change).
+    alias_draw_uavs: Vec<Arc<crate::vk_tex::TexImage>>,
     /// An Execute took this recording already.
     ran: bool,
     /// What the value, indirect and query calls keep (P7).
@@ -781,7 +814,9 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         vertex: [VertexView::default(); 32],
         targets: Targets::default(),
         holds: Vec::new(),
-        closed: Arc::from(Vec::new()),
+        closed: empty_keep(),
+        alias: Default::default(),
+        alias_draw_uavs: Vec::new(),
         ran: false,
         values: values::State::default(),
         last_gfx_pipe: None,
@@ -798,6 +833,14 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
     };
     side.begin();
     Some(side)
+}
+
+/// A keep with nothing in it.
+fn empty_keep() -> Arc<ListKeep> {
+    Arc::new(ListKeep {
+        held: Box::new([]),
+        alias: Default::default(),
+    })
 }
 
 /// Sets `roots[slot]`, growing the array.
@@ -835,7 +878,7 @@ impl Side {
     fn begin(&mut self) {
         self.snap = self.b.addr();
         self.ran = false;
-        self.closed = Arc::from(Vec::new());
+        self.closed = empty_keep();
         let heaps = self.b.heap.addrs(&self.b.samplers);
         self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
             Ok(r) => Phase::Open(r),
@@ -860,6 +903,8 @@ impl Side {
         drop(std::mem::replace(&mut self.phase, Phase::Submitted));
         // An open recording's: nothing will use the textures it named.
         self.holds.clear();
+        self.alias = Default::default();
+        self.alias_draw_uavs.clear();
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
@@ -928,7 +973,11 @@ impl Side {
         self.phase = match rec.finish() {
             Ok(r) => {
                 count(C::Recorded, 1);
-                let holds: Arc<[Held]> = std::mem::take(&mut self.holds).into();
+                let holds = Arc::new(ListKeep {
+                    held: std::mem::take(&mut self.holds).into(),
+                    alias: std::mem::take(&mut self.alias),
+                });
+                self.alias_draw_uavs.clear();
                 self.closed = holds.clone();
                 // The ray-tracing builds' scratch and structures live as long
                 // as the textures: until the last execution has run.
@@ -1022,6 +1071,7 @@ impl Side {
             pipeline,
             heaps,
             failed,
+            alias,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1089,11 +1139,12 @@ impl Side {
         // Main 12-04: depth textures written through UAVs go through their
         // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
         // program) come before the title's state is bound.
-        let twins = if crate::vk_tex::twin::twins_on() {
-            twin_uses(&roots[1], std::slice::from_ref(shader))
-        } else {
-            Vec::new()
-        };
+        let (twins, pooled) = twin_uses(&roots[1], std::slice::from_ref(shader));
+        // Main 12-07: pooled images it writes take their tiles (a handover
+        // inside the list is discarded here, ahead of the dispatch).
+        for p in &pooled {
+            alias_use(alias, rec, p);
+        }
         twins_before(b, rec, &twins);
         let args = Args {
             b,
@@ -1335,6 +1386,13 @@ impl Side {
             }
         }
         t.samples = t.samples.max(1);
+        if !t.bad
+            && let Phase::Open(rec) = &mut self.phase
+        {
+            for held in &made {
+                alias_use(&mut self.alias, rec, &held.snap);
+            }
+        }
         for held in made {
             // One hold per image: a texture swapped between two recordings of
             // the same list is held at both images.
@@ -1378,6 +1436,8 @@ impl Side {
             last_gfx_bind,
             last_vb_bound,
             last_ib_bound,
+            alias,
+            alias_draw_uavs,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1591,6 +1651,17 @@ impl Side {
                 *last_ib_bound = Some(*ib_gen);
             }
             rec.set_topology(primitive);
+        }
+        if !same_bind {
+            // Main 12-07: the pooled images its table UAVs name (kept for
+            // the draws after it with the same bound state).
+            alias_draw_uavs.clear();
+            if crate::vk_alias_own::on() {
+                *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
+            }
+        }
+        for p in alias_draw_uavs.iter() {
+            alias_use(alias, rec, p);
         }
         if !same_bind {
             keep_call(rec, "draw", shaders, &roots[0], heaps);
@@ -3452,14 +3523,13 @@ fn claim_table_uavs(
     complete
 }
 
-/// Main 12-04: the depth textures with colour twins (`vk_tex::twin`) that
-/// `shaders` name through table UAVs, each once, with the planes named.
-fn twin_uses(
+/// Main 12-07: the alias-pool images `shaders` name through table UAVs
+/// (`vk_alias_own`), each once.
+fn pooled_uavs(
     roots: &[Root],
     shaders: &[Arc<crate::pipeline::Shader>],
-) -> Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)> {
-    use crate::vk_tex::twin::Planes;
-    let mut out: Vec<(Arc<VkTexture>, Planes)> = Vec::new();
+) -> Vec<Arc<crate::vk_tex::TexImage>> {
+    let mut out: Vec<Arc<crate::vk_tex::TexImage>> = Vec::new();
     for shader in shaders {
         let Some(t) = shader.translated() else {
             continue;
@@ -3482,6 +3552,65 @@ fn twin_uses(
             let Some(tex) = crate::vkdesc::texture_of(&v) else {
                 continue;
             };
+            let img = tex.texture();
+            if img.alias().is_some() && !out.iter().any(|o| Arc::ptr_eq(o, &img)) {
+                out.push(img);
+            }
+        }
+    }
+    out
+}
+
+/// Main 12-04: the depth textures with colour twins (`vk_tex::twin`) that
+/// `shaders` name through table UAVs, each once, with the planes named
+/// (with twins on); and (main 12-07, with `vk_alias_own` on) the alias-pool
+/// images they name so, each once.
+fn twin_uses(
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+) -> (
+    Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)>,
+    Vec<Arc<crate::vk_tex::TexImage>>,
+) {
+    use crate::vk_tex::twin::Planes;
+    let twins_on = crate::vk_tex::twin::twins_on();
+    let alias_on = crate::vk_alias_own::on();
+    let mut out: Vec<(Arc<VkTexture>, Planes)> = Vec::new();
+    let mut pooled: Vec<Arc<crate::vk_tex::TexImage>> = Vec::new();
+    if !twins_on && !alias_on {
+        return (out, pooled);
+    }
+    for shader in shaders {
+        let Some(t) = shader.translated() else {
+            continue;
+        };
+        for u in t.used.iter().filter(|u| {
+            u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
+        }) {
+            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                continue;
+            };
+            if !matches!(
+                v,
+                crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
+            ) {
+                continue;
+            }
+            let Some(tex) = crate::vkdesc::texture_of(&v) else {
+                continue;
+            };
+            if alias_on {
+                let img = tex.texture();
+                if img.alias().is_some() && !pooled.iter().any(|o| Arc::ptr_eq(o, &img)) {
+                    pooled.push(img);
+                }
+            }
+            if !twins_on {
+                continue;
+            }
             let Some(tw) = tex.twin() else {
                 continue;
             };
@@ -3496,7 +3625,7 @@ fn twin_uses(
             }
         }
     }
-    out
+    (out, pooled)
 }
 
 /// Before a call that writes `uses`: each depth texture drawn into since its
@@ -3961,9 +4090,9 @@ fn wait_ticket_for(
 /// the backend, still open, failed, or named again) is skipped and counted.
 pub(crate) fn take_for_execute(
     lists: &[This],
-) -> (Vec<Executable>, Vec<Arc<[Held]>>) {
+) -> (Vec<Executable>, Vec<Arc<ListKeep>>) {
     let mut recs = Vec::new();
-    let mut holds: Vec<Arc<[Held]>> = Vec::new();
+    let mut holds: Vec<Arc<ListKeep>> = Vec::new();
     for &list in lists {
         if list.is_null() {
             continue;
@@ -3998,13 +4127,33 @@ pub(crate) fn execute_taken(
     b: &'static Backend,
     kind: QueueKind,
     recs: Vec<Executable>,
-    holds: Vec<Arc<[Held]>>,
+    holds: Vec<Arc<ListKeep>>,
     frame: u32,
 ) {
     if recs.is_empty() {
         return;
     }
     let n = recs.len() as u64;
+    // Main 12-07: each list's alias-pool images claim their tiles in
+    // submission order; one that takes tiles over is discarded just ahead
+    // of the list (`vk_alias_own`).
+    let recs = if recs.len() == holds.len()
+        && crate::vk_alias_own::on()
+        && holds.iter().any(|k| !k.alias.is_empty())
+    {
+        let mut out = Vec::with_capacity(recs.len() + 1);
+        for (e, k) in recs.into_iter().zip(&holds) {
+            if !k.alias.is_empty()
+                && let Some(pre) = alias_prelude(b, k)
+            {
+                out.push(pre);
+            }
+            out.push(e);
+        }
+        out
+    } else {
+        recs
+    };
     // r1z3: the recordings, for their watched calls (`watched_ran`).
     let seqs: Vec<u32> = recs.iter().map(|e| e.rec().seq).collect();
     // Each execution holds its list's `Executable` (and so its textures,
@@ -4017,8 +4166,11 @@ pub(crate) fn execute_taken(
             // replaced them) at the later of their `last` and the latest
             // epoch of any execution (WP-20b): `used_until` keeps the max, and
             // the last `Executable` clone drops once every execution passed.
-            for h in holds.iter().flat_map(|l| l.iter()) {
+            for h in holds.iter().flat_map(|l| l.held.iter()) {
                 h.used_until(epoch);
+            }
+            for img in holds.iter().flat_map(|l| l.alias.items()) {
+                img.used_until(epoch);
             }
         }
         Err(e) => {
@@ -4029,6 +4181,53 @@ pub(crate) fn execute_taken(
     log_now();
     values::log_now();
     crate::vk_mempath::log_after_fill();
+}
+
+/// The claims of `keep`'s alias-pool uses at this execution, and a recording
+/// of ours that discards (`UNDEFINED -> GENERAL`) the images that took tiles
+/// over, to run just ahead of the list on its queue (`None`: none took any).
+/// It holds the list's keep until it has run.
+fn alias_prelude(b: &'static Backend, keep: &Arc<ListKeep>) -> Option<Executable> {
+    use crate::vk_alias_own as own;
+    let take: Vec<(vk::Image, vk::ImageAspectFlags)> = {
+        let mut firsts = 0u64;
+        let hit = own::submit(&keep.alias, |img: &Arc<crate::vk_tex::TexImage>| {
+            let f = img.alias().is_some_and(own::first_claim);
+            firsts += u64::from(f);
+            f
+        });
+        own::STATS[own::FIRST].fetch_add(firsts, Relaxed);
+        hit.into_iter()
+            .filter_map(|img| img.alias().map(|a| (img.image, a.aspect)))
+            .collect()
+    };
+    own::log_now();
+    if take.is_empty() {
+        return None;
+    }
+    own::STATS[own::AHEAD].fetch_add(take.len() as u64, Relaxed);
+    let heaps = b.heap.addrs(&b.samplers);
+    let mut rec = match Recorder::begin(&b.dev, &b.arenas, &b.writer, heaps) {
+        Ok(r) => r,
+        Err(e) => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::error!(error = %e, "vk: an alias takeover discard cannot begin a recording");
+            }
+            return None;
+        }
+    };
+    rec.alias_discard_images(&take);
+    match rec.finish() {
+        Ok(r) => {
+            own::STATS[own::PRELUDES].fetch_add(1, Relaxed);
+            Some(b.submit.executable(r, Some(Box::new(keep.clone()))))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "vk: an alias takeover discard cannot finish");
+            None
+        }
+    }
 }
 
 pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {

@@ -793,6 +793,8 @@ struct Open<'a> {
     /// The textures the list names, at the images it records against
     /// (WP-20b snapshots): held until its recording has run.
     holds: &'a mut Vec<super::Held>,
+    /// The recording's uses of alias-pool images (`vk_alias_own`).
+    alias: &'a mut crate::vk_alias_own::InList<Arc<TexImage>>,
 }
 
 impl Side {
@@ -803,6 +805,7 @@ impl Side {
             phase,
             holds,
             failed,
+            alias,
             ..
         } = self;
         if failed.is_some() {
@@ -818,6 +821,7 @@ impl Side {
             snap,
             rec,
             holds,
+            alias,
         })
     }
 
@@ -1242,6 +1246,7 @@ impl Open<'_> {
         }
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
         super::flip::note_copy(u64::from(dt.id.0));
+        super::alias_use(self.alias, self.rec, &dt);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
         if !copy_compatible(s.desc.dxgi, s.format, d.format)
@@ -1301,6 +1306,7 @@ impl Open<'_> {
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst.resource)?, self.texture(src.resource)?);
         super::flip::note_copy(u64::from(dt.id.0));
+        super::alias_use(self.alias, self.rec, &dt);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let same = copy_compatible(s.desc.dxgi, s.format, d.format);
         let blocks = if same {
@@ -1506,6 +1512,7 @@ impl Open<'_> {
         let (vt, sub, aspect, layout) =
             self.footprint_side(dst.resource, dst.footprint.offset, &fp)?;
         super::flip::note_copy(u64::from(vt.id.0));
+        super::alias_use(self.alias, self.rec, &vt);
         let t: &Texture = &vt;
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
@@ -1581,6 +1588,7 @@ impl Open<'_> {
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
         super::flip::note_copy(u64::from(dt.id.0));
+        super::alias_use(self.alias, self.rec, &dt);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);
         if d.format != s.format || aspects_of(d.format) != vk::ImageAspectFlags::COLOR {
@@ -1671,6 +1679,7 @@ impl Open<'_> {
             mip: m.mip,
             first_layer: m.first_layer,
         };
+        super::alias_use(self.alias, self.rec, &m.snap);
         self.rec.clear_color(&target, *color, &cut);
         count(K::ColorClears, 1);
         Ok(())
@@ -1714,6 +1723,7 @@ impl Open<'_> {
             first_layer: m.first_layer,
             read_only: false,
         };
+        super::alias_use(self.alias, self.rec, &m.snap);
         self.rec.clear_depth(&target, depth, stencil, &cut);
         if let Some(tw) = m.tex.twin() {
             tw.mark_stale();
