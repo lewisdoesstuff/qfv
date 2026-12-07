@@ -792,6 +792,11 @@ struct RingDirtyHub {
     /// The hooks' feed (`VICTORY_VK_HEAP_FEED` / `VICTORY_VK_HEAP_CHECK`;
     /// `crate::heap_feed`), `None` with both off.
     feed: Option<crate::heap_feed::FeedState>,
+    /// `VICTORY_VK_DESC_FEED` / `_CHECK` (victory-mem `desc_feed`): inside
+    /// the feed's cover the descriptor sync takes exact ranges (`desc_fed`)
+    /// and the verifier's rest (`desc_rest`) instead of `desc_dirty` pages.
+    desc_fed: Vec<victory_mem::Range>,
+    desc_rest: Vec<victory_mem::Range>,
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -815,6 +820,8 @@ fn init_vk_ring_dirty_hub(at: usize, size: usize) {
         desc_drained_end: 0,
         desc_drained_at: None,
         feed: crate::heap_feed::FeedState::new(at as u64, size as u64),
+        desc_fed: Vec::new(),
+        desc_rest: Vec::new(),
     });
 }
 
@@ -842,6 +849,9 @@ impl RingDirtyHub {
             (f, t)
         };
         let plan = feed.plan(f as u64, t as u64);
+        // The descriptor sync's use of the feed: the page marks this drain
+        // makes in the cover are undone below (it takes ranges there).
+        let desc_snap = victory_mem::desc_feed::desc_wanted().then(|| self.desc_dirty.clone());
         let mut os = Vec::new();
         for a in &plan.ask {
             let keep = plan.keep_os_pages.then_some(&mut os);
@@ -856,8 +866,26 @@ impl RingDirtyHub {
             &mut self.vram_dirty,
             |r| again.push(r),
         );
+        let lost = !again.is_empty() || feed.last_lost();
         for r in again {
-            self.ww_range(r.start as usize, r.end as usize, None);
+            self.ww_range(r.start as usize, r.end as usize, Some(&mut os));
+        }
+        if let Some(snap) = desc_snap
+            && let Some(split) = feed.desc_split(&plan, &os, lost)
+        {
+            for c in feed.cover() {
+                let p0 = ((c.start - self.base as u64) / RING_OS_PAGE as u64) as usize;
+                let p1 =
+                    (((c.end - self.base as u64) / RING_OS_PAGE as u64) as usize).min(self.pages);
+                victory_mem::desc_feed::restore_bits(&mut self.desc_dirty, &snap, p0, p1);
+            }
+            self.desc_fed.extend(split.fed);
+            self.desc_rest.extend(split.rest);
+            for v in [&mut self.desc_fed, &mut self.desc_rest] {
+                if v.len() > 4096 {
+                    victory_mem::heap_feed::coalesce(v, 0);
+                }
+            }
         }
         if plan.keep_os_pages {
             feed.note_rest(&os);
@@ -940,11 +968,13 @@ fn ring_single_ww() -> bool {
 /// ring in one `GetWriteWatch` syscall so `take_vk_ring_vram_dirty_spans` needs
 /// no second syscall in the same ECL.
 #[cfg(all(windows, feature = "vk"))]
+/// The written ranges of `[o_from, o_to)` for the descriptor sync, each
+/// with its kind ([`DESC_PAGE`], [`DESC_FED`], [`DESC_REST`]).
 pub(crate) fn query_vk_ring_desc_dirty(
     o_from: usize,
     o_to: usize,
     drain_full: bool,
-    mut on_range: impl FnMut(usize, usize),
+    mut on_range: impl FnMut(usize, usize, u8),
 ) {
     if o_from >= o_to {
         return;
@@ -995,11 +1025,39 @@ pub(crate) fn query_vk_ring_desc_dirty(
             let pf = pa.max(f);
             let pt = (pa + RING_OS_PAGE).min(t);
             if pf < pt {
-                on_range(pf, pt);
+                on_range(pf, pt, DESC_PAGE);
             }
         }
     }
+    // The feed's exact ranges (and the verifier's rest) inside `[f, t)`;
+    // what lies outside waits for a query over it.
+    let within = victory_mem::Range {
+        start: f as u64,
+        end: t as u64,
+    };
+    for (v, kind) in [
+        (&mut hub.desc_fed, DESC_FED),
+        (&mut hub.desc_rest, DESC_REST),
+    ] {
+        if v.is_empty() {
+            continue;
+        }
+        victory_mem::heap_feed::coalesce(v, 0);
+        let inside = victory_mem::desc_feed::intersect(v, &[within]);
+        *v = victory_mem::heap_feed::subtract(v, &[within]);
+        for r in inside {
+            on_range(r.start as usize, r.end as usize, kind);
+        }
+    }
 }
+
+/// A whole written page (the write watch's, or outside the feed's cover).
+pub(crate) const DESC_PAGE: u8 = 0;
+/// An exact range the heap feed announced (`VICTORY_VK_DESC_FEED`).
+pub(crate) const DESC_FED: u8 = 1;
+/// The verifier's rest: written bytes no held range covers
+/// (`VICTORY_VK_DESC_FEED_CHECK`); a record that changed there is reported.
+pub(crate) const DESC_REST: u8 = 2;
 
 /// Clears any cached `RING_SINGLE_WW` drain at the end of an ECL so a held-back
 /// graphics ECL can never leave `desc_drained_end` armed for a subsequent ECL

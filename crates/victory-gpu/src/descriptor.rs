@@ -619,20 +619,8 @@ fn take_ring_write_watch_pages() -> Vec<SyncPage> {
             continue;
         }
         let step = u64::from(step);
-        query_ring_write_watch(o_from, o_to, false, |pf, pt| {
-            let mut page = pf & !(crate::watch::PAGE - 1);
-            while page < pt {
-                let from = page.max(pf);
-                let to = (page + crate::watch::PAGE).min(pt);
-                page += crate::watch::PAGE;
-                work.push(SyncPage {
-                    at,
-                    start,
-                    step,
-                    from,
-                    to,
-                });
-            }
+        query_ring_write_watch(o_from, o_to, false, |pf, pt, kind| {
+            push_sync_pages(&mut work, at, start, end, step, pf, pt, kind);
         });
     }
     work
@@ -643,9 +631,53 @@ fn query_ring_write_watch(
     o_from: usize,
     o_to: usize,
     drain_full: bool,
-    on_range: impl FnMut(usize, usize),
+    on_range: impl FnMut(usize, usize, u8),
 ) {
     crate::vram_home::query_vk_ring_desc_dirty(o_from, o_to, drain_full, on_range);
+}
+
+/// Splits the written range `[pf, pt)` of the heap at `at` (`[start, end)`,
+/// records of `step` bytes) into page-sized pieces for `sync_pages`. A range
+/// the heap feed announced (`DESC_FED`) is first grown to whole records: it
+/// may begin or end inside one.
+#[cfg(all(windows, feature = "vk"))]
+#[allow(clippy::too_many_arguments)]
+fn push_sync_pages(
+    work: &mut Vec<SyncPage>,
+    at: usize,
+    start: u64,
+    end: u64,
+    step: u64,
+    pf: usize,
+    pt: usize,
+    kind: u8,
+) {
+    let (pf, pt) = if kind == crate::vram_home::DESC_FED {
+        let r = victory_mem::Range {
+            start: pf as u64,
+            end: pt as u64,
+        };
+        match victory_mem::desc_feed::whole_records(r, start, step, end) {
+            Some(r) => (r.start as usize, r.end as usize),
+            None => return,
+        }
+    } else {
+        (pf, pt)
+    };
+    let mut page = pf & !(crate::watch::PAGE - 1);
+    while page < pt {
+        let from = page.max(pf);
+        let to = (page + crate::watch::PAGE).min(pt);
+        page += crate::watch::PAGE;
+        work.push(SyncPage {
+            at,
+            start,
+            step,
+            from,
+            to,
+            kind,
+        });
+    }
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -799,18 +831,26 @@ fn sync_heaps_vk_with(threads: usize) {
         // The written ranges: the kernel's write watch, or (H08, run 1118:
         // the title's heaps sit in section views it cannot watch) the memory
         // engine's CPU watch (vk-mem WP-M19).
-        let mut ranges: Vec<(usize, usize)> = match &heap.written {
-            Some(written) => written.take(start as usize, end as usize),
+        let mut ranges: Vec<(usize, usize, u8)> = match &heap.written {
+            Some(written) => written
+                .take(start as usize, end as usize)
+                .into_iter()
+                .map(|(f, t)| (f, t, crate::vram_home::DESC_PAGE))
+                .collect(),
             None => {
                 cpu_writes.clear();
-                let mut out: Vec<(usize, usize)> = if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
+                let mut out: Vec<(usize, usize, u8)> = if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
                     Vec::new()
                 } else {
                     cpu_writes
                         .iter()
                         .filter_map(|r| {
                             let (from, to) = (r.start.max(start), r.end.min(end));
-                            (from < to).then_some((from as usize, to as usize))
+                            (from < to).then_some((
+                                from as usize,
+                                to as usize,
+                                crate::vram_home::DESC_PAGE,
+                            ))
                         })
                         .collect()
                 };
@@ -835,8 +875,8 @@ fn sync_heaps_vk_with(threads: usize) {
                                 "vk sync_heaps_vk: watching descriptor heap ring overlap via GetWriteWatch"
                             );
                         }
-                        query_ring_write_watch(o_from, o_to, true, |pf, pt| {
-                            out.push((pf, pt));
+                        query_ring_write_watch(o_from, o_to, true, |pf, pt, kind| {
+                            out.push((pf, pt, kind));
                         });
                     }
                 }
@@ -844,15 +884,13 @@ fn sync_heaps_vk_with(threads: usize) {
             }
         };
         // B1 (Neon 12-03): the ranges a sync could not read come back.
-        ranges.extend(heap_retries(at));
-        for (range_from, range_end) in ranges {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                let from = page.max(range_from);
-                let to = (page + crate::watch::PAGE).min(range_end);
-                page += crate::watch::PAGE;
-                work.push(SyncPage { at, start, step, from, to });
-            }
+        ranges.extend(
+            heap_retries(at)
+                .into_iter()
+                .map(|(f, t)| (f, t, crate::vram_home::DESC_PAGE)),
+        );
+        for (range_from, range_end, kind) in ranges {
+            push_sync_pages(&mut work, at, start, end, step, range_from, range_end, kind);
         }
     }
     // `heaps` stays read-locked until the pages are done (a heap is not
@@ -948,6 +986,9 @@ struct SyncPage {
     step: u64,
     from: usize,
     to: usize,
+    /// `vram_home::DESC_PAGE`, `DESC_FED` or `DESC_REST` (the verifier's
+    /// rest: its changed records are reported).
+    kind: u8,
 }
 
 /// Fewest pages a sync splits over threads.
@@ -1010,6 +1051,46 @@ fn sync_pages(pages: &[SyncPage]) {
             continue;
         }
         let range = changed_slots(from, to, start as usize, step, heap.desc.count);
+        // VICTORY_VK_DESC_FEED_CHECK: a record that changed in the rest
+        // (written bytes no held fed range covers) is a miss or a race; its
+        // address goes to the next drain to tell (`heap_feed`).
+        if p.kind == crate::vram_home::DESC_REST {
+            let (mut u, mut c) = (0u64, 0u64);
+            let mut changed_at: Vec<u64> = Vec::new();
+            for index in range {
+                let handle = start + index * step;
+                let Some(off) = (handle as usize).checked_sub(from) else {
+                    continue;
+                };
+                if let Some(record) = page_bytes.get(off..off + step as usize) {
+                    let changed = crate::vkdesc::sync_record_with_snap(
+                        heap,
+                        index as u32,
+                        record,
+                        snap.as_mut(),
+                    );
+                    if changed {
+                        c += 1;
+                        changed_at.push(handle);
+                    } else {
+                        u += 1;
+                    }
+                }
+            }
+            unch_n += u;
+            chg_n += c;
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::heap_feed::DESC_SLOTS[2].fetch_add(u + c, Relaxed);
+            crate::heap_feed::DESC_SLOTS[3].fetch_add(c, Relaxed);
+            if !changed_at.is_empty() {
+                let mut v = crate::heap_feed::DESC_REST_CHANGED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let room = crate::heap_feed::DESC_REST_CAP.saturating_sub(v.len());
+                v.extend(changed_at.into_iter().take(room));
+            }
+            continue;
+        }
         if !timed {
             let (u, c) = crate::vkdesc::sync_page_fast(
                 heap,
@@ -1022,6 +1103,11 @@ fn sync_pages(pages: &[SyncPage]) {
             );
             unch_n += u;
             chg_n += c;
+            if p.kind == crate::vram_home::DESC_FED {
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::heap_feed::DESC_SLOTS[0].fetch_add(u + c, Relaxed);
+                crate::heap_feed::DESC_SLOTS[1].fetch_add(c, Relaxed);
+            }
             continue;
         }
         for index in range {

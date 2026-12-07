@@ -95,6 +95,19 @@ pub fn said(what: &str, done: &str) {
     }
 }
 
+/// The descriptor sync's records under the feed (`VICTORY_VK_DESC_FEED`),
+/// since the last report: records read in fed ranges, of them changed;
+/// records read in the verifier's rest, of them changed; and the rest's
+/// changed records sorted at the next drain into races and misses.
+pub(crate) static DESC_SLOTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The verifier's changed records in the rest (addresses), for the next
+/// drain to sort; capped.
+pub(crate) static DESC_REST_CHANGED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Most changed rest records kept between two drains.
+pub(crate) const DESC_REST_CAP: usize = 1 << 16;
+
 /// The addresses of the title's pool globals (its base pointer, its page
 /// size, a u32, and its pages' total bytes, a u64), for the misses'
 /// pool-page offsets and `VICTORY_VK_HEAP_FEED_COVER=pool`; 0: not known.
@@ -157,12 +170,25 @@ pub(crate) struct FeedState {
     /// region) since the last report, by 1 MiB: what else dirties the ring.
     rest_by_1m: std::collections::HashMap<u64, u64>,
     rest_pages: u64,
+    /// The descriptor sync's use of the feed (victory-mem `desc_feed`): the
+    /// last drain lost announcements; the cover's written pages at the drain
+    /// before; bytes it handed the sync as ranges and what a page walk would
+    /// have read, since the last report.
+    lost_now: bool,
+    desc_before: Vec<Range>,
+    desc_fed_bytes: u64,
+    desc_rest_bytes: u64,
+    desc_page_walk_bytes: u64,
+    desc_drains: u64,
+    desc_inactive: u64,
     /// The checked region when no cover is given: fed ranges' hull.
     learned: Option<Range>,
     check: Option<HeapCheck>,
     sorter: MissSorter,
     scratch: Vec<Range>,
     held: Vec<Range>,
+    /// The ranges announced at the last drain (coalesced).
+    fresh: Vec<Range>,
     c: Counters,
     /// Unfed miss bytes by 16 MiB bucket since the last report.
     unfed_by_16m: std::collections::HashMap<u64, u64>,
@@ -201,6 +227,8 @@ struct Counters {
 /// What the hub does at one drain: which parts of `[f, t)` to ask the
 /// kernel about.
 pub(crate) struct Plan {
+    /// The drain's span.
+    pub within: Range,
     pub ask: Vec<Range>,
     /// Whether the kernel's answer must be kept per page for the check.
     pub keep_os_pages: bool,
@@ -242,11 +270,19 @@ impl FeedState {
             pool: None,
             rest_by_1m: std::collections::HashMap::new(),
             rest_pages: 0,
+            lost_now: false,
+            desc_before: Vec::new(),
+            desc_fed_bytes: 0,
+            desc_rest_bytes: 0,
+            desc_page_walk_bytes: 0,
+            desc_drains: 0,
+            desc_inactive: 0,
             learned: None,
             check,
             sorter: MissSorter::new(256),
             scratch: Vec::new(),
             held: Vec::new(),
+            fresh: Vec::new(),
             c: Counters::default(),
             unfed_by_16m: std::collections::HashMap::new(),
             ages,
@@ -266,13 +302,33 @@ impl FeedState {
     pub(crate) fn plan(&mut self, f: u64, t: u64) -> Plan {
         self.follow_pool();
         let within = Range { start: f, end: t };
-        let skip = hf::feed_on() && self.check.is_none() && hooked() && !self.cover.is_empty();
+        // The descriptor verifier needs the kernel's word on the cover too.
+        let skip = hf::feed_on()
+            && self.check.is_none()
+            && !victory_mem::desc_feed::desc_check_on()
+            && hooked()
+            && !self.cover.is_empty();
         let ask = if skip {
-            hf::uncovered(within, &self.cover, MIN_SKIP, OS_PAGE)
+            // The held ranges' pages are asked about all the same: a late
+            // write into a held allocation is the kernel's to report, so no
+            // held page is marked again drain after drain (run 1631, hold 32:
+            // 16.9M fed pages / 10 s, sync 9 -> 17-20 ms/f).
+            let mut watched: Vec<Range> =
+                victory_mem::desc_feed::intersect(&self.held, &self.cover)
+                    .into_iter()
+                    .map(|r| Range {
+                        start: r.start / OS_PAGE * OS_PAGE,
+                        end: r.end.next_multiple_of(OS_PAGE),
+                    })
+                    .collect();
+            hf::coalesce(&mut watched, GRANULE);
+            let skippable = hf::subtract(&self.cover, &watched);
+            hf::uncovered(within, &skippable, MIN_SKIP, OS_PAGE)
         } else {
             vec![within]
         };
         Plan {
+            within,
             ask,
             // Kept always: the pages outside the cover are counted
             // (`note_rest`), the check compares them all.
@@ -315,6 +371,91 @@ impl FeedState {
         hf::coalesce(&mut self.cover, 0);
     }
 
+    /// Whether the last drain lost announcements (the ring lapped).
+    pub(crate) fn last_lost(&self) -> bool {
+        self.lost_now
+    }
+
+    /// The cover now (pool and given ranges).
+    pub(crate) fn cover(&self) -> &[Range] {
+        &self.cover
+    }
+
+    /// The descriptor sync's split of the cover at this drain (victory-mem
+    /// `desc_feed::split`), after [`take`](FeedState::take): `os` the pages
+    /// the kernel said were written. `None` (the pages are walked whole) with
+    /// the switches off, the hooks not all in, no cover yet, or a drain that
+    /// lost announcements. Also sorts the verifier's changed records of the
+    /// last rest into races and misses.
+    pub(crate) fn desc_split(
+        &mut self,
+        plan: &Plan,
+        os: &[usize],
+        lost: bool,
+    ) -> Option<victory_mem::desc_feed::Split> {
+        use victory_mem::desc_feed as df;
+        if !df::desc_wanted() {
+            return None;
+        }
+        self.sort_desc_rest();
+        if lost || !hooked() || self.cover.is_empty() {
+            // The pages are walked whole; the next drain starts afresh.
+            self.desc_before.clear();
+            self.desc_inactive += 1;
+            return None;
+        }
+        let now = df::page_ranges(os, self.base, OS_PAGE);
+        let mut asks = plan.ask.clone();
+        asks.sort_unstable_by_key(|r| r.start);
+        hf::coalesce(&mut asks, 0);
+        let split = df::split(
+            &self.fresh,
+            &self.held,
+            &self.cover,
+            plan.within,
+            &asks,
+            &now,
+            &self.desc_before,
+            df::desc_check_on(),
+        );
+        self.desc_before = split.before.clone();
+        self.desc_drains += 1;
+        self.desc_fed_bytes += split.fed.iter().map(Range::len).sum::<u64>();
+        self.desc_rest_bytes += split.rest.iter().map(Range::len).sum::<u64>();
+        self.desc_page_walk_bytes += split.page_walk;
+        Some(split)
+    }
+
+    /// The verifier: records that changed in the rest since the last drain
+    /// are races if a range held now covers them, misses otherwise.
+    fn sort_desc_rest(&mut self) {
+        let changed =
+            std::mem::take(&mut *DESC_REST_CHANGED.lock().unwrap_or_else(|e| e.into_inner()));
+        if changed.is_empty() {
+            return;
+        }
+        let (raced, missed) = victory_mem::desc_feed::sort_rest_changes(&changed, &self.held);
+        DESC_SLOTS[4].fetch_add(raced.len() as u64, Relaxed);
+        DESC_SLOTS[5].fetch_add(missed.len() as u64, Relaxed);
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        let (pool, page_size) = pool_now();
+        for a in missed {
+            if SHOWN.fetch_add(1, Relaxed) < SHOW_MISSES {
+                let age = self.ages.as_ref().and_then(|g| g.age(a));
+                tracing::warn!(
+                    va = format_args!("{a:#x}"),
+                    off4k = format_args!("{:#05x}", a & 0xfff),
+                    pool_off = format_args!(
+                        "{:#x}",
+                        hf::pool_offset(a, pool, page_size).unwrap_or(u64::MAX)
+                    ),
+                    page_fed_drains_ago = age.map_or(-1, |x| x as i64),
+                    "desc feed check: MISSED descriptor record (changed, no held fed range covers it; VICTORY_VK_DESC_FEED_CHECK)"
+                );
+            }
+        }
+    }
+
     /// The pages (indices) the kernel said were written at this drain: the
     /// ones outside the checked or covered region are counted by 1 MiB for
     /// the 10 s line (`rest_*`: what else of the ring is written).
@@ -351,6 +492,7 @@ impl FeedState {
         self.c.drains += 1;
         self.scratch.clear();
         let rep = hf::global().drain(&mut self.scratch, 256);
+        self.lost_now = rep.lost;
         if rep.lost {
             self.c.lost += 1;
         }
@@ -387,9 +529,14 @@ impl FeedState {
         if let Some(a) = self.ages.as_mut() {
             a.step(&fresh);
         }
+        // Only the newly announced ranges are marked: a held one written
+        // again later is on a page the kernel reports (`plan` asks about
+        // the held pages even where the feed skips the rest).
+        hf::coalesce(&mut fresh, 0);
+        self.fresh = fresh.clone();
         self.held = self.hold.step(fresh);
-        let n = hf::mark_pages(&self.held, self.base, OS_PAGE, pages, desc);
-        hf::mark_pages(&self.held, self.base, OS_PAGE, pages, vram);
+        let n = hf::mark_pages(&self.fresh, self.base, OS_PAGE, pages, desc);
+        hf::mark_pages(&self.fresh, self.base, OS_PAGE, pages, vram);
         self.c.fed_pages += n;
         let within = Range {
             start: within.0,
@@ -574,6 +721,19 @@ impl FeedState {
             unfed_top5 = %top5,
             rest_written_mb = %rest_mb,
             rest_top = %rest_top,
+            desc_feed = victory_mem::desc_feed::desc_feed_on(),
+            desc_check = victory_mem::desc_feed::desc_check_on(),
+            desc_drains = std::mem::take(&mut self.desc_drains),
+            desc_inactive = std::mem::take(&mut self.desc_inactive),
+            desc_fed_kb = std::mem::take(&mut self.desc_fed_bytes) >> 10,
+            desc_page_walk_kb = std::mem::take(&mut self.desc_page_walk_bytes) >> 10,
+            desc_rest_kb = std::mem::take(&mut self.desc_rest_bytes) >> 10,
+            slots_fed = DESC_SLOTS[0].swap(0, Relaxed),
+            slots_fed_changed = DESC_SLOTS[1].swap(0, Relaxed),
+            slots_rest = DESC_SLOTS[2].swap(0, Relaxed),
+            slots_rest_changed = DESC_SLOTS[3].swap(0, Relaxed),
+            rest_raced_slots = DESC_SLOTS[4].swap(0, Relaxed),
+            missed_slots = DESC_SLOTS[5].swap(0, Relaxed),
             late_by_fed_age = %late_age,
             unfed_by_fed_age = %unfed_age,
             pool = format_args!("{pool:#x}"),

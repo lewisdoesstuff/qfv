@@ -50,6 +50,7 @@
 
 pub mod budget;
 pub mod copy;
+pub mod desc_feed;
 pub mod engine;
 pub mod final_class;
 pub mod fxhash;

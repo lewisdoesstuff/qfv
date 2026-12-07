@@ -56,9 +56,10 @@ pub fn check_on() -> bool {
     *ON.get_or_init(|| env_flag("VICTORY_VK_HEAP_CHECK"))
 }
 
-/// Whether the hooks are wanted at all (either switch).
+/// Whether the hooks are wanted at all (either switch, or the descriptor
+/// sync's use of the feed, `desc_feed`).
 pub fn hooks_wanted() -> bool {
-    feed_on() || check_on()
+    feed_on() || check_on() || crate::desc_feed::desc_wanted()
 }
 
 fn env_flag(name: &str) -> bool {
@@ -96,9 +97,13 @@ pub fn cover_from_env() -> Vec<Range> {
         .unwrap_or_default()
 }
 
-/// Whether `VICTORY_VK_HEAP_FEED_COVER` names `pool`.
+/// Whether `VICTORY_VK_HEAP_FEED_COVER` names `pool` (or, unset, the
+/// descriptor sync's use of the feed wants it: `pool` is its default).
 pub fn cover_pool_from_env() -> bool {
-    std::env::var("VICTORY_VK_HEAP_FEED_COVER").is_ok_and(|s| cover_wants_pool(&s))
+    match std::env::var("VICTORY_VK_HEAP_FEED_COVER") {
+        Ok(s) => cover_wants_pool(&s),
+        Err(_) => crate::desc_feed::desc_wanted(),
+    }
 }
 
 /// Whether a cover spec names `pool` (one of its comma-separated parts).
