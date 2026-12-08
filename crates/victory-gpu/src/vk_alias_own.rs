@@ -571,25 +571,153 @@ pub(crate) const PRIV_MOVED: usize = 0;
 pub(crate) const PRIV_BYTES: usize = 1;
 pub(crate) const PRIV_CAPPED: usize = 2;
 
-/// Float HDR colour targets off the pool (`VICTORY_VK_ALIAS_EXCLUDE_HDR`,
-/// launch time, off; `=1` on): the formats of [`hdr_float`]. Since the
-/// start, their title footprints made on the pool and left off it are
-/// counted either way ([`HDR_BYTES`]), so a run with it off says what it
-/// would cost.
-pub(crate) fn exclude_hdr() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").as_deref() != Ok("0"))
+/// Float HDR colour targets off the pool ([`exclude_hdr_format`],
+/// `VICTORY_VK_ALIAS_EXCLUDE_HDR` at launch): unset or `=1` all the formats of [`hdr_float`] (the
+/// default since run 1653), `=0` none, or a comma-separated list of DXGI
+/// numbers or names (`=26`, `=r11g11b10`, `=26,10`; names in
+/// [`HDR_FORMATS`]) for only those. Since the start, their title footprints
+/// made on the pool and left off it are counted either way, in total
+/// ([`HDR_BYTES`]) and per format ([`HDR_FORMAT_BYTES`]), so a run says
+/// what each format costs.
+/// Whether `VICTORY_VK_ALIAS_EXCLUDE_HDR` leaves float HDR format `dxgi` off the pool.
+pub(crate) fn exclude_hdr_format(dxgi: u32) -> bool {
+    hdr_index(dxgi).is_some_and(|i| exclude_hdr_mask() & (1 << i) != 0)
 }
 
-/// A multi-channel float colour format (host DXGI): R32G32B32A32_FLOAT (2),
-/// R32G32B32_FLOAT (6), R16G16B16A16_FLOAT (10), R32G32_FLOAT (16),
-/// R11G11B10_FLOAT (26), R16G16_FLOAT (34), R9G9B9E5_SHAREDEXP (67).
+/// The [`HDR_FORMATS`] bits `VICTORY_VK_ALIAS_EXCLUDE_HDR` leaves off.
+fn exclude_hdr_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").ok();
+        let (mask, bad) = parse_exclude_hdr(v.as_deref());
+        if !bad.is_empty() {
+            tracing::warn!(
+                value = v.as_deref().unwrap_or(""),
+                unknown = %bad.join(","),
+                "vk VICTORY_VK_ALIAS_EXCLUDE_HDR: unknown formats ignored (an empty list excludes all)"
+            );
+        }
+        mask
+    })
+}
+
+/// All [`HDR_FORMATS`].
+const HDR_ALL: u8 = (1 << HDR_FORMATS.len()) - 1;
+
+/// `VICTORY_VK_ALIAS_EXCLUDE_HDR` as a mask of [`HDR_FORMATS`], and the
+/// tokens it did not know. Unset, `1`, or nothing known: all.
+fn parse_exclude_hdr(v: Option<&str>) -> (u8, Vec<String>) {
+    let v = v.map(str::trim).unwrap_or("1");
+    match v {
+        "" | "1" | "all" => return (HDR_ALL, Vec::new()),
+        "0" | "none" => return (0, Vec::new()),
+        _ => {}
+    }
+    let mut mask = 0u8;
+    let mut bad = Vec::new();
+    for t in v.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let lower = t.to_ascii_lowercase();
+        let found = HDR_FORMATS.iter().position(|&(dxgi, name)| {
+            lower == name || lower.parse::<u32>().is_ok_and(|n| n == dxgi)
+        });
+        match found {
+            Some(i) => mask |= 1 << i,
+            None => bad.push(t.to_string()),
+        }
+    }
+    if mask == 0 {
+        // Nothing known: the safe default (no magenta) rather than none.
+        mask = HDR_ALL;
+    }
+    (mask, bad)
+}
+
+/// The `VICTORY_VK_ALIAS_EXCLUDE_HDR` setting for the log line: `1` (all), `0`, or the
+/// DXGI numbers left off.
+fn exclude_hdr_text() -> String {
+    match exclude_hdr_mask() {
+        HDR_ALL => "1".into(),
+        0 => "0".into(),
+        m => HDR_FORMATS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| m & (1 << i) != 0)
+            .map(|(_, (d, _))| d.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+/// The multi-channel float colour formats (host DXGI) and their knob names:
+/// R32G32B32A32_FLOAT (2), R32G32B32_FLOAT (6), R16G16B16A16_FLOAT (10),
+/// R32G32_FLOAT (16), R11G11B10_FLOAT (26), R16G16_FLOAT (34),
+/// R9G9B9E5_SHAREDEXP (67).
+pub(crate) const HDR_FORMATS: [(u32, &str); 7] = [
+    (2, "rgba32f"),
+    (6, "rgb32f"),
+    (10, "rgba16f"),
+    (16, "rg32f"),
+    (26, "r11g11b10"),
+    (34, "rg16f"),
+    (67, "rgb9e5"),
+];
+
+fn hdr_index(dxgi: u32) -> Option<usize> {
+    HDR_FORMATS.iter().position(|&(d, _)| d == dxgi)
+}
+
+/// A multi-channel float colour format ([`HDR_FORMATS`]).
 pub(crate) fn hdr_float(dxgi: u32) -> bool {
-    matches!(dxgi, 2 | 6 | 10 | 16 | 26 | 34 | 67)
+    hdr_index(dxgi).is_some()
+}
+
+/// Since the start, per [`HDR_FORMATS`] entry: title footprint bytes left
+/// off the pool, bytes made on it, and the counts of each
+/// (`[excluded, pooled, excluded_n, pooled_n]`).
+pub(crate) static HDR_FORMAT_BYTES: [[AtomicU64; 4]; 7] =
+    [const { [const { AtomicU64::new(0) }; 4] }; 7];
+
+/// Counts one float HDR target of `dxgi` with `bytes` of footprint, left
+/// off the pool (`excluded`) or made on it; in total and per format.
+pub(crate) fn note_hdr(dxgi: u32, bytes: u64, excluded: bool) {
+    let (b, n) = if excluded {
+        (HDR_EXCLUDED, HDR_EXCLUDED_N)
+    } else {
+        (HDR_POOLED, HDR_POOLED_N)
+    };
+    HDR_BYTES[b].fetch_add(bytes, Relaxed);
+    HDR_BYTES[n].fetch_add(1, Relaxed);
+    if let Some(i) = hdr_index(dxgi) {
+        let k = usize::from(!excluded);
+        HDR_FORMAT_BYTES[i][k].fetch_add(bytes, Relaxed);
+        HDR_FORMAT_BYTES[i][k + 2].fetch_add(1, Relaxed);
+    }
+}
+
+/// `dxgi=26:412.0MB/120 off, 0.0MB/0 on; ...` for the formats seen.
+fn hdr_format_text() -> String {
+    let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
+    let mut out = Vec::new();
+    for (i, (dxgi, _)) in HDR_FORMATS.iter().enumerate() {
+        let [off, on, off_n, on_n] = std::array::from_fn(|k| HDR_FORMAT_BYTES[i][k].load(Relaxed));
+        if off_n + on_n == 0 {
+            continue;
+        }
+        out.push(format!(
+            "dxgi={dxgi}:{:.1}MB/{off_n} off,{:.1}MB/{on_n} on",
+            mb(off),
+            mb(on)
+        ));
+    }
+    if out.is_empty() {
+        "none seen".into()
+    } else {
+        out.join(" ")
+    }
 }
 
 /// Since the start: title footprint bytes of float HDR targets made on the
-/// pool, and of those left off it by [`exclude_hdr`]; and the counts.
+/// pool, and of those left off it by [`exclude_hdr_format`]; and the counts.
 pub(crate) static HDR_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) const HDR_POOLED: usize = 0;
 pub(crate) const HDR_EXCLUDED: usize = 1;
@@ -724,18 +852,19 @@ pub(crate) fn log_now() {
     );
     let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
     tracing::info!(
-        "vk alias readers (VICTORY_VK_ALIAS_READERS_PRIVATE={}): {:.1} per second queued to go private (read after a takeover); since the start {} textures moved off the pool ({:.1} MB, cap VICTORY_VK_ALIAS_PRIVATE_MB={:.0}), {} left on it at the cap; float HDR targets (VICTORY_VK_ALIAS_EXCLUDE_HDR={}) since the start: {} on the pool ({:.1} MB title footprint), {} left off it ({:.1} MB)",
+        "vk alias readers (VICTORY_VK_ALIAS_READERS_PRIVATE={}): {:.1} per second queued to go private (read after a takeover); since the start {} textures moved off the pool ({:.1} MB, cap VICTORY_VK_ALIAS_PRIVATE_MB={:.0}), {} left on it at the cap; float HDR targets (VICTORY_VK_ALIAS_EXCLUDE_HDR={}) since the start: {} on the pool ({:.1} MB title footprint), {} left off it ({:.1} MB); per format: {}",
         u8::from(readers_on()),
         r as f64 / secs,
         PRIVATE_NOW[PRIV_MOVED].load(Relaxed),
         mb(PRIVATE_NOW[PRIV_BYTES].load(Relaxed)),
         mb(private_cap_bytes()),
         PRIVATE_NOW[PRIV_CAPPED].load(Relaxed),
-        u8::from(exclude_hdr()),
+        exclude_hdr_text(),
         HDR_BYTES[HDR_POOLED_N].load(Relaxed),
         mb(HDR_BYTES[HDR_POOLED].load(Relaxed)),
         HDR_BYTES[HDR_EXCLUDED_N].load(Relaxed),
         mb(HDR_BYTES[HDR_EXCLUDED].load(Relaxed)),
+        hdr_format_text(),
     );
 }
 
@@ -1272,6 +1401,24 @@ mod tests {
         for f in [28, 24, 41, 40, 54] {
             assert!(!hdr_float(f), "{f}");
         }
+    }
+
+    #[test]
+    fn vk_cpu_alias_exclude_hdr_values() {
+        let p = |v: Option<&str>| parse_exclude_hdr(v).0;
+        assert_eq!(p(None), HDR_ALL);
+        assert_eq!(p(Some("1")), HDR_ALL);
+        assert_eq!(p(Some("0")), 0);
+        let bit = |d: u32| 1u8 << hdr_index(d).unwrap();
+        assert_eq!(p(Some("26")), bit(26));
+        assert_eq!(p(Some("r11g11b10")), bit(26));
+        assert_eq!(p(Some("R11G11B10")), bit(26));
+        assert_eq!(p(Some("26,10")), bit(26) | bit(10));
+        assert_eq!(p(Some(" 26 , rgba16f ")), bit(26) | bit(10));
+        // Unknown tokens are reported; nothing known excludes all.
+        let (m, bad) = parse_exclude_hdr(Some("26,28"));
+        assert_eq!((m, bad), (bit(26), vec!["28".to_string()]));
+        assert_eq!(p(Some("bogus")), HDR_ALL);
     }
 
     #[test]

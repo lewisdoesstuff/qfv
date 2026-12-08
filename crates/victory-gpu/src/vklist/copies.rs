@@ -972,13 +972,15 @@ impl Side {
                 });
             }
         }
-        if !alias_discards.is_empty() {
+        let discarded = !alias_discards.is_empty();
+        if discarded {
             o.rec.alias_discard_images(&alias_discards);
         }
         // Reads first: a barrier out of a read state into a write is both.
         for r in alias_reads {
             super::alias_read_note(o.alias, o.holds, r);
         }
+        // These record nothing but more alias discards (full barriers).
         for r in alias_writes {
             super::alias_barrier_note(o.alias, o.holds, o.rec, r, true);
         }
@@ -988,7 +990,11 @@ impl Side {
             &stack_buf[..stack_len]
         };
         if !slice_out.is_empty() {
-            o.rec.barrier(slice_out);
+            if discarded {
+                o.rec.barrier_after_discard(slice_out);
+            } else {
+                o.rec.barrier(slice_out);
+            }
             count(K::Barriers, slice_out.len() as u64);
         }
         if coarse_n > 0 {
@@ -1318,20 +1324,26 @@ impl Open<'_> {
             list.push(UAV);
             count(K::BufferBarriers, 1);
         }
-        if !alias_discards.is_empty() {
+        let discarded = !alias_discards.is_empty();
+        if discarded {
             self.rec.alias_discard_images(&alias_discards);
         }
         // Reads first: a barrier out of a read state into a write is both.
         for r in alias_reads {
             super::alias_read_note(self.alias, self.holds, r);
         }
+        // These record nothing but more alias discards (full barriers).
         for (r, ahead) in alias_writes {
             super::alias_barrier_note(self.alias, self.holds, self.rec, r, ahead);
         }
         if list.is_empty() {
             return;
         }
-        self.rec.barrier(&list);
+        if discarded {
+            self.rec.barrier_after_discard(&list);
+        } else {
+            self.rec.barrier(&list);
+        }
         count(K::Barriers, list.len() as u64);
     }
 

@@ -43,14 +43,119 @@ mod test_shaders;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-/// Bucket 3 GPU drain counters (10 s): `[end_pass, barriers, all_cmd_barriers, full_barriers, write_values]`.
-static DRAIN_COUNTERS: [AtomicU64; 5] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// Bucket 3 GPU drain counters (10 s): `[end_pass, barriers, all_cmd_barriers,
+/// full_barriers, write_values, narrowed, coalesced, dropped, all_cmd from the
+/// title, from value writes, from full barriers, from other sites, alias
+/// discards]` (T2.6(1): see [`barrier_opt_on`]).
+static DRAIN_COUNTERS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const DC_NARROWED: usize = 5;
+const DC_COALESCED: usize = 6;
+const DC_DROPPED: usize = 7;
+const DC_ALL_TITLE: usize = 8;
+const DC_DISCARDS: usize = 12;
+
+/// Where a queued barrier came from (`Recorder::pending_src` bits): the
+/// ALL_COMMANDS barriers are counted per source.
+const SRC_TITLE: u8 = 1;
+const SRC_VALUE: u8 = 2;
+const SRC_FULL: u8 = 4;
+
+/// T2.6(1) barrier narrowing, on unless `VICTORY_VK_BARRIER_OPT=0`:
+/// - a coalesced barrier whose source is `ALL_COMMANDS` is narrowed to the
+///   compute and transfer stages (and their writes) when no render pass has
+///   begun since the last barrier that waited for everything, in the same
+///   command buffer ([`StageTrack`]);
+/// - a title barrier recorded right after an alias discard (a full
+///   `ALL_COMMANDS` -> `ALL_COMMANDS` barrier with nothing in between) is
+///   dropped ([`Recorder::barrier_after_discard`]).
+///
+/// The alias discard barriers themselves are never narrowed.
+#[inline]
+pub fn barrier_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_BARRIER_OPT").as_deref() != Ok("0");
+        tracing::info!(on, "vk VICTORY_VK_BARRIER_OPT (barrier narrowing)");
+        on
+    })
+}
+
+/// The stages the recorder's own non-pass work runs in: compute (dispatches,
+/// the value writer, indirect clamps), transfers (copies, fills, clears,
+/// resolves, query copies) and indirect argument reads.
+const NON_GFX_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw()
+        | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw(),
+);
+
+/// What a command buffer may have run since its last barrier that waited for
+/// every earlier command (T2.6(1)). A barrier waiting for `ALL_COMMANDS`
+/// only needs the stages of that work, as long as the covering barrier's
+/// destination chains into them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageTrack {
+    /// Work of unknown stages may be pending: the start of a command buffer
+    /// (earlier submissions), or a frontend's own commands (`external`).
+    unknown: bool,
+    /// A render pass (graphics stages) began since the covering barrier.
+    gfx: bool,
+}
+
+impl StageTrack {
+    pub(crate) const START: StageTrack = StageTrack {
+        unknown: true,
+        gfx: false,
+    };
+
+    /// The barrier to record for `(ss, sa, ds, da)`, narrowed if it waits for
+    /// `ALL_COMMANDS` while only non-pass work can be pending, and whether it
+    /// was narrowed. Updates the track for the barrier recorded.
+    pub(crate) fn emit(
+        &mut self,
+        on: bool,
+        (ss, sa, ds, da): (
+            vk::PipelineStageFlags2,
+            vk::AccessFlags2,
+            vk::PipelineStageFlags2,
+            vk::AccessFlags2,
+        ),
+    ) -> (
+        (
+            vk::PipelineStageFlags2,
+            vk::AccessFlags2,
+            vk::PipelineStageFlags2,
+            vk::AccessFlags2,
+        ),
+        bool,
+    ) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let waits_all = ss.contains(S::ALL_COMMANDS);
+        let mut out = (ss, sa, ds, da);
+        let mut narrowed = false;
+        if on && waits_all && !self.unknown && !self.gfx {
+            // Only compute and transfer work ran since the cover: wait for
+            // those stages and make their writes available.
+            let mut sa2 = sa & (A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::TRANSFER_WRITE);
+            if sa.contains(A::MEMORY_WRITE) {
+                sa2 |= A::SHADER_WRITE | A::TRANSFER_WRITE;
+            }
+            out = (NON_GFX_STAGES, sa2, ds, da);
+            narrowed = true;
+        }
+        // A barrier waiting for everything covers the earlier work if later
+        // barriers chain into its destination: they wait for `NON_GFX_STAGES`
+        // at least, so the destination must meet them.
+        if waits_all && (ds.contains(S::ALL_COMMANDS) || ds.intersects(NON_GFX_STAGES)) {
+            *self = StageTrack {
+                unknown: false,
+                gfx: false,
+            };
+        }
+        (out, narrowed)
+    }
+}
 
 #[inline]
 fn report_drain_counters() {
@@ -67,23 +172,98 @@ fn report_drain_counters() {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let end_pass = DRAIN_COUNTERS[0].swap(0, Ordering::Relaxed);
-        let barriers = DRAIN_COUNTERS[1].swap(0, Ordering::Relaxed);
-        let all_cmd = DRAIN_COUNTERS[2].swap(0, Ordering::Relaxed);
-        let full_b = DRAIN_COUNTERS[3].swap(0, Ordering::Relaxed);
-        let write_val = DRAIN_COUNTERS[4].swap(0, Ordering::Relaxed);
+        let c: [u64; 13] = std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
         tracing::info!(
-            end_pass,
-            barriers,
-            all_cmd,
-            full_b,
-            write_val,
+            end_pass = c[0],
+            barriers = c[1],
+            all_cmd = c[2],
+            full_b = c[3],
+            write_val = c[4],
+            narrowed = c[DC_NARROWED],
+            coalesced = c[DC_COALESCED],
+            dropped = c[DC_DROPPED],
+            all_cmd_title = c[DC_ALL_TITLE],
+            all_cmd_value = c[DC_ALL_TITLE + 1],
+            all_cmd_full = c[DC_ALL_TITLE + 2],
+            all_cmd_other = c[DC_ALL_TITLE + 3],
+            discards = c[DC_DISCARDS],
+            opt = barrier_opt_on(),
             "vk Bucket 3 drain counters (10 s)"
         );
     }
 }
 
 use ash::vk;
+
+#[cfg(test)]
+mod stage_track_tests {
+    use super::*;
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+
+    const FULL: (S, A, S, A) = (
+        S::ALL_COMMANDS,
+        A::MEMORY_WRITE,
+        S::ALL_COMMANDS,
+        A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw()),
+    );
+
+    #[test]
+    fn vk_cpu_barrier_opt_narrows_only_after_a_cover_without_passes() {
+        let mut t = StageTrack::START;
+        // The start of a command buffer: earlier submissions, never narrowed.
+        let (b, n) = t.emit(true, FULL);
+        assert!(!n);
+        assert_eq!(b, FULL);
+        // Covered, nothing but compute and copies since: narrowed.
+        let (b, n) = t.emit(true, FULL);
+        assert!(n);
+        assert_eq!(b.0, NON_GFX_STAGES);
+        assert_eq!(b.1, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        assert_eq!((b.2, b.3), (FULL.2, FULL.3));
+        // A pass began: the next one waits for everything again.
+        t.gfx = true;
+        let (b, n) = t.emit(true, FULL);
+        assert!(!n);
+        assert_eq!(b, FULL);
+        // Off: never narrowed.
+        let (b, n) = t.emit(false, FULL);
+        assert!(!n);
+        assert_eq!(b, FULL);
+    }
+
+    #[test]
+    fn vk_cpu_barrier_opt_needs_a_cover_that_chains() {
+        let mut t = StageTrack::START;
+        // Waits for everything but only fragment shaders wait on it: later
+        // compute work does not chain from it, so it does not cover.
+        t.emit(
+            true,
+            (
+                S::ALL_COMMANDS,
+                A::MEMORY_WRITE,
+                S::FRAGMENT_SHADER,
+                A::SHADER_READ,
+            ),
+        );
+        assert!(t.unknown);
+        let (_, n) = t.emit(true, FULL);
+        assert!(!n);
+        // A narrow title barrier keeps the track as it was.
+        t.emit(
+            true,
+            (
+                S::COMPUTE_SHADER,
+                A::SHADER_WRITE,
+                S::COMPUTE_SHADER,
+                A::SHADER_READ,
+            ),
+        );
+        let (b, n) = t.emit(true, (S::ALL_COMMANDS, A::NONE, S::TRANSFER, A::NONE));
+        assert!(n);
+        assert_eq!((b.0, b.1), (NON_GFX_STAGES, A::NONE));
+    }
+}
 
 use crate::error::{Error, Result};
 use crate::mem::staging::Ticket;
@@ -1505,6 +1685,10 @@ pub struct Recorder {
         vk::PipelineStageFlags2,
         vk::AccessFlags2,
     )>,
+    /// `SRC_*` bits of the barriers merged into `pending_barrier`.
+    pending_src: u8,
+    /// What `cb` may have run since its last covering barrier (T2.6(1)).
+    stages: StageTrack,
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
 }
@@ -1589,6 +1773,8 @@ impl Recorder {
             pass_layers: 1,
             open_queries: 0,
             pending_barrier: None,
+            pending_src: 0,
+            stages: StageTrack::START,
             fail: None,
         })
         .map(|mut r: Recorder| {
@@ -1681,18 +1867,27 @@ impl Recorder {
         da: vk::AccessFlags2,
     ) {
         self.pending_barrier = Some(match self.pending_barrier {
-            Some((pss, psa, pds, pda)) => (pss | ss, psa | sa, pds | ds, pda | da),
+            Some((pss, psa, pds, pda)) => {
+                DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
+                (pss | ss, psa | sa, pds | ds, pda | da)
+            }
             None => (ss, sa, ds, da),
         });
     }
 
-    /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass).
+    /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass),
+    /// narrowed by [`StageTrack::emit`] under [`barrier_opt_on`].
     #[inline]
     fn flush_barrier(&mut self) {
-        let Some((ss, sa, ds, da)) = self.pending_barrier.take() else {
+        let Some(want) = self.pending_barrier.take() else {
             return;
         };
+        let src = std::mem::take(&mut self.pending_src);
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
+        let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
+        if narrowed {
+            DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+        }
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(ss)
             .src_access_mask(sa)
@@ -1711,6 +1906,14 @@ impl Recorder {
             || ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
         {
             DRAIN_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
+            for (i, bit) in [SRC_TITLE, SRC_VALUE, SRC_FULL].into_iter().enumerate() {
+                if src & bit != 0 {
+                    DRAIN_COUNTERS[DC_ALL_TITLE + i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if src == 0 {
+                DRAIN_COUNTERS[DC_ALL_TITLE + 3].fetch_add(1, Ordering::Relaxed);
+            }
         }
         report_drain_counters();
     }
@@ -1721,6 +1924,7 @@ impl Recorder {
             return;
         }
         self.flush_barrier();
+        self.stages.gfx = true;
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -2956,6 +3160,7 @@ impl Recorder {
             return;
         }
         // Rects can't be expressed by an image clear: a pass on this target alone.
+        self.stages.gfx = true;
         let (area, layers) = begin_rendering(
             &self.dev,
             self.cb,
@@ -3039,6 +3244,7 @@ impl Recorder {
             };
             return;
         }
+        self.stages.gfx = true;
         let (area, layers) = begin_rendering(&self.dev, self.cb, &[], Some(target), self.max_fb);
         let att = [vk::ClearAttachment::default()
             .aspect_mask(aspect)
@@ -3067,6 +3273,28 @@ impl Recorder {
             S::ALL_COMMANDS,
             A::MEMORY_READ | A::MEMORY_WRITE,
         );
+        self.pending_src |= SRC_FULL;
+    }
+
+    /// A barrier between two of the frontend's own commands whose stages and
+    /// accesses it knows (T2.6(1): the twin copies' staging round trips):
+    /// `(ss, sa) -> (ds, da)`; a [`Self::full_barrier`] when
+    /// `VICTORY_VK_BARRIER_OPT=0`. Ends an open pass.
+    pub fn own_barrier(
+        &mut self,
+        ss: vk::PipelineStageFlags2,
+        sa: vk::AccessFlags2,
+        ds: vk::PipelineStageFlags2,
+        da: vk::AccessFlags2,
+    ) {
+        if !barrier_opt_on() {
+            self.full_barrier();
+            return;
+        }
+        live!(self);
+        self.end_pass();
+        DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+        self.queue_barrier(ss, sa, ds, da);
     }
 
     /// Main 12-04: converts `pairs` pairs of 16-bit unorm depths at `half`
@@ -3123,7 +3351,27 @@ impl Recorder {
         if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
             self.end_pass();
             self.queue_barrier(ss, sa, ds, da);
+            self.pending_src |= SRC_TITLE;
         }
+    }
+
+    /// [`Self::barrier`] for a title barrier recorded right after
+    /// [`Self::alias_discard_images`] with nothing in between (the caller
+    /// knows): under [`barrier_opt_on`] it records nothing, as the discard's
+    /// `ALL_COMMANDS` -> `ALL_COMMANDS` memory barrier already orders and
+    /// makes visible everything this one would. True if it was dropped.
+    pub fn barrier_after_discard(&mut self, b: &[ConsoleBarrier]) -> bool {
+        if self.fail.is_some() {
+            return false;
+        }
+        if barrier_opt_on() && self.pending_barrier.is_none() && !self.pass_open {
+            if Tracker::dependency(b).is_some() {
+                DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+        self.barrier(b);
+        false
     }
 
     /// Transitions aliased render/depth/UAV targets from `UNDEFINED -> GENERAL`
@@ -3164,6 +3412,13 @@ impl Recorder {
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
+        // Every stage and write before it is waited for and made visible:
+        // later barriers chain from here (T2.6(1)).
+        self.stages = StageTrack {
+            unknown: false,
+            gfx: false,
+        };
     }
 
     /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the
@@ -3188,6 +3443,7 @@ impl Recorder {
             S::COMPUTE_SHADER,
             A::SHADER_READ | A::SHADER_WRITE,
         );
+        self.pending_src |= SRC_VALUE;
         self.flush_barrier();
         self.writer
             .record(&self.dev, self.cb, w.gpu, w.value, w.wide);
@@ -3199,6 +3455,7 @@ impl Recorder {
             S::ALL_COMMANDS | S::HOST,
             A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
         );
+        self.pending_src |= SRC_VALUE;
         // The helper bound its compute pipeline and layout and pushed its own
         // block: the title's compute state and push constants are gone.
         self.st.pipe_dirty[CMP] = true;
@@ -3235,6 +3492,7 @@ impl Recorder {
             S::TRANSFER,
             A::TRANSFER_WRITE,
         );
+        self.pending_src |= SRC_VALUE;
         self.flush_barrier();
         let bytes = w.value.to_le_bytes();
         let len = if w.wide { 8 } else { 4 };
@@ -3261,6 +3519,7 @@ impl Recorder {
                 | A::TRANSFER_READ
                 | A::TRANSFER_WRITE,
         );
+        self.pending_src |= SRC_VALUE;
         self.writes.push(w);
         self.gpu_writes.push(victory_mem::Range::new(
             w.address,
@@ -3297,6 +3556,9 @@ impl Recorder {
         self.card_mark(card_time::RT);
         let out = f(self.cb);
         self.card_mark(card_time::OWN);
+        // `f`'s stages are not known (structure builds): later barriers wait
+        // for everything until one covers it.
+        self.stages.unknown = true;
         // `vkrt::execute_op` emits its own `rt::barrier` / `refresh_slots`
         // barrier at the end of BLAS/TLAS builds, so no redundant full-GPU
         // `ALL_COMMANDS -> ALL_COMMANDS` stall is needed here.
@@ -3384,6 +3646,7 @@ impl Recorder {
         begin_cb(&self.dev, cb)?;
         self.cb = cb;
         self.wait = wait;
+        self.stages = StageTrack::START;
         self.st.reemit_all();
         self.card_mark(card_time::OWN);
         Ok(())

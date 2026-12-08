@@ -162,6 +162,13 @@ impl HostImport {
             }
             return Err(Error::Other(format!("host import: bind: {e}")));
         }
+        crate::vram::sys_made(
+            &dev.mem,
+            ty,
+            memory,
+            len,
+            crate::vram::SysSite::Named("host_import"),
+        );
         // SAFETY: a buffer with device-address usage.
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
@@ -191,6 +198,7 @@ impl HostImport {
         retire.after(
             last,
             Box::new(move || {
+                crate::vram::sys_freed(memory);
                 // SAFETY: ours; `last` has passed on every queue, so the card
                 // is done with both; each is freed once (`self` was consumed).
                 unsafe {
@@ -203,6 +211,7 @@ impl HostImport {
 
     /// Frees it now (the caller knows the card is done: tests, teardown).
     pub fn destroy(self, dev: &Device) {
+        crate::vram::sys_freed(self.memory);
         // SAFETY: ours; the caller knows the card is done with both.
         unsafe {
             dev.device.destroy_buffer(self.buffer, None);

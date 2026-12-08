@@ -54,6 +54,7 @@ impl Drop for CardBase {
             crate::mem::hostmem::host_buf(self.buf.size, false);
             crate::mem::hostmem::host_buf_site(self.buf.buffer, self.buf.size, None);
         }
+        crate::vram::sys_freed(self.buf.memory);
         // SAFETY: the last holder is the release's retire closure, which runs
         // after its epoch (see `register`), so the card is done with it.
         unsafe {

@@ -447,6 +447,8 @@ fn reclaim_cold(
             budget_mb = b.device_budget >> 20,
             pool_free_mb = pool_free >> 20,
             ours = %crate::vram::report(),
+            host_heap_usage_mb = b.host_usage >> 20,
+            sysmem = %crate::vram::sys_report(),
             named_sites = %crate::vram::named_sites_report(),
             hot_top = %engine.hot_report(),
             sub_phases = %take_rel_sub_report(),
@@ -1624,6 +1626,7 @@ impl MemRelease {
                 commit_at,
                 Box::new(move || {
                     claim_audit_compare(&a);
+                    crate::vram::sys_freed(a.buf.memory);
                     // SAFETY: the epoch passed; nothing else holds the buffer.
                     unsafe {
                         device.destroy_buffer(a.buf.buffer, None);
@@ -1660,6 +1663,7 @@ impl MemRelease {
                         if !b.mapped.is_null() {
                             super::hostmem::host_buf(b.size, false);
                         }
+                        crate::vram::sys_freed(b.memory);
                         // SAFETY: the epoch passed, so the card is done with
                         // the buffer; nothing else holds it.
                         unsafe {
