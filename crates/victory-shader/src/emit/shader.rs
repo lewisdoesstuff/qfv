@@ -252,6 +252,212 @@ pub const RECORD_GEN_BITS: u32 = 32 - RECORD_INDEX_BITS;
 /// `lower/record_index.rs`): the heap's title memory on the card (`c4push::gpu_va`).
 pub const SLOT_RECORDS: u8 = 251;
 
+/// `VICTORY_VK_BINDLESS_VIEWS=1` (T3.1, vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md §4;
+/// `lower/bindless.rs`): the vk host's view table. A view the code picks from the view heap or
+/// reads through a table is found by the title's 32-byte record at its slot (root SRV
+/// [`SLOT_RECORDS`], the card copy of the heap's ring) and, for a record of a table entry
+/// (kind 0), by entry `i` of the view table, not by the slot. The view table lives in the
+/// existing set-0 descriptor buffer (two banks per entry) and the existing [`SLOT_STRIDES`]
+/// buffer (a 16-byte record per entry). `victory-vk`'s `desc/view_table.rs` mirrors these
+/// constants and pins them with `const` asserts.
+///
+/// The first set-0 descriptor of the view table: bank `b` of entry `i` is descriptor
+/// `VT_DESC_BASE + 2 * i + b`. Past the title's slots, the null slot and the memory path's run
+/// of copy views (`victory_vk::desc::HOST_VIEW_SLOTS` = 1,245,184 + 4,096; the plan's
+/// 1,245,440 lay inside that run, W3 12-08).
+pub const VT_DESC_BASE: u32 = 1_249_280;
+/// Entries of the view table (3 x 2^18). A record naming an entry at or past it is read at its
+/// slot, as before (the host's sync keeps translating it; `vt_over`).
+pub const VT_CAP: u32 = 786_432;
+/// One past the view table's last descriptor: with the view table on, the view index clamp
+/// (`set_view_heap_limit`'s null slot otherwise) is `VT_DESC_END - 1`.
+pub const VT_DESC_END: u32 = VT_DESC_BASE + 2 * VT_CAP;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of the view table's records, [`VT_REC_BYTES`] a
+/// entry: `[genbank, stride, addr_lo, addr_hi]`. `genbank` is the entry's generation (bits
+/// 0-29, [`GEN_MASK`]; 0: free) with the active bank in bit [`VT_BANK_SHIFT`]; `stride` and
+/// `addr` (the 40-bit title address of a buffer view) are the fields the per-slot tables at 0
+/// and [`SLOT_ADDRESSES_AT`] hold for a slot. After vk's per-slot tables (24 MiB). The D3D12
+/// host's [`SLOT_VIEW_AT`] and [`RECORD_GEN_AT`] tables lie in the same bytes: their switches
+/// (`VICTORY_SLOT_VIEW`, `VICTORY_RECORD_INDEX`, `VICTORY_RECORD_VIEWS`) are never on with
+/// this one.
+pub const VT_REC_AT: u32 = 24 << 20;
+/// Bytes of a view table record ([`VT_REC_AT`]).
+pub const VT_REC_BYTES: u32 = 16;
+/// Byte offset in a view table record of its `stride` dword.
+pub const VT_REC_STRIDE: u32 = 4;
+/// Byte offset in a view table record of its `addr_lo`, `addr_hi` dwords.
+pub const VT_REC_ADDR: u32 = 8;
+/// Bytes of the [`SLOT_STRIDES`] buffer with the view table's records (36 MiB).
+pub const VT_STRIDES_BYTES: u32 = VT_REC_AT + VT_REC_BYTES * VT_CAP;
+/// A title record's generation (dword 2 below its kind) and a view table record's (`genbank`
+/// below its bank bit).
+pub const GEN_MASK: u32 = 0x3FFF_FFFF;
+/// The bit of a view table record's `genbank` that holds its active bank.
+pub const VT_BANK_SHIFT: u32 = 31;
+/// A title record's kind: dword 2 shifted right by this (0 a table entry, 1 `CONSTANT`, 2
+/// `PLACED`; `victory-gpu` `descriptor.rs` `KIND_SHIFT`).
+pub const RECORD_KIND_SHIFT: u32 = 30;
+/// `VICTORY_VK_BINDLESS_VERIFY=1`: the first dword of the counters in the root UAV
+/// [`super::SLOT_RECORD_VERIFY`] (past what the D3D12 host's verify switches use there):
+/// [`BINDLESS_VERIFY_COPIES`] copies of [`BINDLESS_VERIFY_CLASSES`] dwords, copy `slot % 32`
+/// taking a read at title slot `slot` (fewer lanes on one address). Dword
+/// `BINDLESS_VERIFY_AT + 8 * copy + class` counts the reads of class `class` (a
+/// [`BindlessVerify`] as `u32`); the host sums the copies.
+pub const BINDLESS_VERIFY_AT: u32 = 1792;
+/// See [`BINDLESS_VERIFY_AT`].
+pub const BINDLESS_VERIFY_CLASSES: u32 = 8;
+/// See [`BINDLESS_VERIFY_AT`].
+pub const BINDLESS_VERIFY_COPIES: u32 = 32;
+
+/// How a view at a title slot is found with the view table on (`lower/bindless.rs` emits the
+/// same rules; keep them together).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindlessRoute {
+    /// Through the view table: entry `entry`, bank `bank` (descriptor
+    /// `VT_DESC_BASE + 2 * entry + bank`; its stride and address in its record).
+    Table { entry: u32, bank: u32 },
+    /// A table entry's record whose entry the view table no longer holds at its generation:
+    /// the null slot, as the host's sync makes it for a dead record.
+    Null,
+    /// The slot heap at the slot, as without the switch (a constant or placed record, one not
+    /// ours, an entry at or past [`VT_CAP`], a slot past the title's heap).
+    Slot,
+}
+
+/// Whether the title record whose dwords 0-2 are `rec`, at a slot inside the title's heap, is
+/// the view table's: our tag, kind 0 with a non-zero generation, an entry below [`VT_CAP`].
+/// The vk host's heap sync skips exactly these with the switch on (Phase 1); shaders read them
+/// through the table.
+pub const fn vt_record(rec: [u32; 3]) -> bool {
+    rec[0] == super::RECORD_VIEW_TAG && rec[2].wrapping_sub(1) < GEN_MASK && rec[1] < VT_CAP
+}
+
+/// The route of the view whose record is `rec` at title slot `slot`, `genbank` being dword 0 of
+/// view table record `min(rec[1], VT_CAP - 1)`; `null_slot` is the view heap's null slot (the
+/// first slot past the title's).
+pub const fn bindless_route(
+    slot: u32,
+    rec: [u32; 3],
+    genbank: u32,
+    null_slot: u32,
+) -> BindlessRoute {
+    if slot >= null_slot || !vt_record(rec) {
+        BindlessRoute::Slot
+    } else if genbank & GEN_MASK == rec[2] {
+        BindlessRoute::Table {
+            entry: rec[1],
+            bank: genbank >> VT_BANK_SHIFT,
+        }
+    } else {
+        BindlessRoute::Null
+    }
+}
+
+/// The view heap index a shader reads the view at title slot `slot` at ([`bindless_route`]):
+/// the slot (at most the null slot) when not the table's.
+pub const fn bindless_index(slot: u32, rec: [u32; 3], genbank: u32, null_slot: u32) -> u32 {
+    match bindless_route(slot, rec, genbank, null_slot) {
+        BindlessRoute::Table { entry, bank } => VT_DESC_BASE + 2 * entry + bank,
+        BindlessRoute::Null => null_slot,
+        BindlessRoute::Slot => {
+            if slot < null_slot {
+                slot
+            } else {
+                null_slot
+            }
+        }
+    }
+}
+
+/// The byte in the [`SLOT_STRIDES`] buffer of field `field` ([`VT_REC_STRIDE`] or
+/// [`VT_REC_ADDR`]) of the view at heap index `index`: the view table record's for a view
+/// table descriptor, else `slot_byte` (the per-slot table's, as without the switch).
+pub const fn bindless_table_byte(index: u32, slot_byte: u32, field: u32) -> u32 {
+    if index >= VT_DESC_BASE {
+        let entry = (index - VT_DESC_BASE) >> 1;
+        let entry = if entry < VT_CAP { entry } else { VT_CAP - 1 };
+        VT_REC_AT + VT_REC_BYTES * entry + field
+    } else {
+        slot_byte
+    }
+}
+
+/// `VICTORY_VK_BINDLESS_VERIFY=1`: the class of one read, from the record, the view table
+/// record and the slot's own stride and address (the per-slot tables the host's sync keeps;
+/// the picture is the slot's). Only buffer views carry an address there: a texture's reads
+/// count as [`BindlessVerify::Unchecked`] or [`BindlessVerify::Dead`]
+/// (`VICTORY_VK_BINDLESS_CHECK` on the host compares descriptor bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BindlessVerify {
+    /// Through the table, and the slot holds a buffer view of the same stride and address.
+    Ok = 0,
+    /// Through the table, but the slot's stride or address differs (the gate: 0).
+    Wrong = 1,
+    /// Not through the table (its entry is dead or another generation's), but the slot holds a
+    /// buffer view (the gate: 0).
+    Missed = 2,
+    /// A table entry's record whose entry holds another generation now (a stale record), the
+    /// slot holding no buffer view.
+    Stale = 3,
+    /// Not the table's: a constant or placed record, one not ours, a slot past the heap.
+    Other = 4,
+    /// A table entry's record naming an entry at or past [`VT_CAP`].
+    Over = 5,
+    /// A table entry's record whose entry is free, the slot holding no buffer view.
+    Dead = 6,
+    /// Through the table, neither the slot nor the table holding an address (a texture or
+    /// null view: not compared on the card).
+    Unchecked = 7,
+}
+
+/// See [`BindlessVerify`]: `vt` is view table record `min(rec[1], VT_CAP - 1)`, `stride` and
+/// `addr` the slot's (at `min(slot, SLOT_STRIDES_COUNT - 1)`).
+pub const fn bindless_verify(
+    slot: u32,
+    rec: [u32; 3],
+    vt: [u32; 4],
+    stride: u32,
+    addr: [u32; 2],
+    null_slot: u32,
+) -> BindlessVerify {
+    let mine =
+        slot < null_slot && rec[0] == super::RECORD_VIEW_TAG && rec[2].wrapping_sub(1) < GEN_MASK;
+    if !mine {
+        return BindlessVerify::Other;
+    }
+    if rec[1] >= VT_CAP {
+        return BindlessVerify::Over;
+    }
+    let has = addr[0] | addr[1] != 0;
+    if vt[0] & GEN_MASK == rec[2] {
+        if stride != vt[1] || addr[0] != vt[2] || addr[1] != vt[3] {
+            BindlessVerify::Wrong
+        } else if has {
+            BindlessVerify::Ok
+        } else {
+            BindlessVerify::Unchecked
+        }
+    } else if has {
+        BindlessVerify::Missed
+    } else if vt[0] & GEN_MASK != 0 {
+        BindlessVerify::Stale
+    } else {
+        BindlessVerify::Dead
+    }
+}
+
+/// The index [`Shader::heap_handle`] clamps view indices to, for the view limit `limit` (0:
+/// none): with views read through the view table (`live`), its last descriptor, which lies
+/// past the null slot (`lower/bindless.rs` clamps the slots it gives itself to the null slot).
+pub(crate) const fn view_index_clamp(limit: u32, live: bool) -> u32 {
+    if limit != 0 && live {
+        VT_DESC_END - 1
+    } else {
+        limit
+    }
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -1027,7 +1233,10 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = view_index_clamp(
+            VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
+            super::lower::bindless::live(),
+        );
         self.heap_handle_to(block, index, sampler, nonuniform, props, limit)
     }
 

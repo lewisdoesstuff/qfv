@@ -191,6 +191,14 @@ pub use record_map::{
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
+// T3.1's view table ABI (`lower/bindless.rs`; `victory-vk` `desc/view_table.rs` mirrors it).
+pub(crate) use lower::bindless;
+pub use shader::{
+    BINDLESS_VERIFY_AT, BINDLESS_VERIFY_CLASSES, BINDLESS_VERIFY_COPIES, BindlessRoute,
+    BindlessVerify, GEN_MASK, RECORD_KIND_SHIFT, VT_BANK_SHIFT, VT_CAP, VT_DESC_BASE, VT_DESC_END,
+    VT_REC_ADDR, VT_REC_AT, VT_REC_BYTES, VT_REC_STRIDE, VT_STRIDES_BYTES, bindless_index,
+    bindless_route, bindless_table_byte, bindless_verify, vt_record,
+};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, RECORD_GEN_BITS, RECORD_INDEX_BITS,
     RECORD_TEXTURE_NULLS, RECORD_TEXTURES_AT, RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS,
@@ -474,6 +482,9 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_HOST_FLOAT",
     // fxceless 58de9bf4 (#927, upstream #3124; `halves.rs`).
     "VICTORY_HALVES_AS_BITS",
+    // T3.1 (`lower/bindless.rs`): views through the vk host's view table; its check mode.
+    "VICTORY_VK_BINDLESS_VIEWS",
+    "VICTORY_VK_BINDLESS_VERIFY",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -510,6 +521,23 @@ pub fn slot_view_on() -> bool {
 /// The host reads it too, to write records' indices and keep their copy.
 pub fn record_index_on() -> bool {
     lower::record_index::on()
+}
+
+/// Whether `VICTORY_VK_BINDLESS_VIEWS=1` (T3.1, `lower/bindless.rs`): views read through a
+/// table or picked from the heap are found by their record through the vk host's view table
+/// (or, with [`bindless_verify_on`], only checked against it). The host reads it too: it keeps
+/// the view table, binds root SRV [`SLOT_RECORDS`] to the card copy of the heap's records, and
+/// (unless verifying) skips the records [`vt_record`] names in its heap sync.
+pub fn bindless_views_on() -> bool {
+    lower::bindless::views()
+}
+
+/// Whether `VICTORY_VK_BINDLESS_VERIFY=1` (with [`bindless_views_on`]): shaders read views at
+/// their slots (the picture and the heap sync as without the switch) and count, in root UAV
+/// [`SLOT_RECORD_VERIFY`] from dword [`BINDLESS_VERIFY_AT`], what the view table would have
+/// given ([`BindlessVerify`]).
+pub fn bindless_verify_on() -> bool {
+    lower::bindless::verify()
 }
 
 /// Whether `VICTORY_RECORD_ROOTS=1` (with `VICTORY_SLOT_VIEW=1`): review3 step 4's shaders
