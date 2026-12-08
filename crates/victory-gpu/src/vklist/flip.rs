@@ -300,6 +300,9 @@ fn writes() -> MutexGuard<'static, Option<Writes>> {
 }
 
 fn note(id: u64, t: Option<&Target>, which: usize) {
+    if !crate::vk_tex::alias_watch::on() {
+        return;
+    }
     let frame = crate::frame::current();
     let mut w = writes();
     let e = w

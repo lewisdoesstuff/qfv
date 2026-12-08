@@ -35,6 +35,12 @@ fn watched() -> &'static [u64] {
     W.get_or_init(|| parse_ids(std::env::var("VICTORY_VK_ALIAS_WATCH").ok().as_deref()))
 }
 
+/// Whether `VICTORY_VK_ALIAS_WATCH` is active (at least one watched texture id).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !watched().is_empty())
+}
+
 /// `"1703, 12,x"` → `[1703, 12]` (what does not parse is left out).
 pub(super) fn parse_ids(v: Option<&str>) -> Vec<u64> {
     v.map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
