@@ -535,6 +535,8 @@ pub struct SpirvWriter {
     entry_func_id: u32,
     entry_interfaces: Vec<u32>,
     exec_modes: Vec<u32>,
+    /// `OpSourceExtension`s (debug section 7a, before the names).
+    source_exts: Vec<u32>,
     names: Vec<u32>,
     decorations: Vec<u32>,
     types_globals: Vec<u32>,
@@ -587,6 +589,7 @@ impl SpirvWriter {
             entry_func_id: 0,
             entry_interfaces: Vec::new(),
             exec_modes: Vec::new(),
+            source_exts: Vec::new(),
             names: Vec::new(),
             decorations: Vec::new(),
             types_globals: Vec::new(),
@@ -669,6 +672,13 @@ impl SpirvWriter {
         ops.push(mode);
         ops.extend_from_slice(literals);
         emit_raw(&mut self.exec_modes, spv::OP_EXECUTION_MODE, &ops);
+    }
+
+    /// `OpSourceExtension "text"` (a note the host can read; no meaning to the driver).
+    pub fn source_extension(&mut self, text: &str) {
+        let mut ops = Vec::new();
+        encode_string(&mut ops, text);
+        emit_raw(&mut self.source_exts, 4, &ops);
     }
 
     pub fn name(&mut self, id: u32, name: &str) {
@@ -1215,7 +1225,8 @@ impl SpirvWriter {
         // 6. ExecutionModes
         out.extend_from_slice(&self.exec_modes);
 
-        // 7. Debug names
+        // 7. Debug: source extensions, then names
+        out.extend_from_slice(&self.source_exts);
         out.extend_from_slice(&self.names);
 
         // 8. Decorations

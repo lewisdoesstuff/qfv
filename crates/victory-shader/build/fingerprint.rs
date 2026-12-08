@@ -441,11 +441,9 @@ blake3.workspace = true
                 (l.starts_with("file ") && !l.contains("victory-gpu")) || l.starts_with("package "),
                 "unexpected input {l}"
             );
-            // Dev and build dependencies stay out.
-            assert!(
-                !l.starts_with("package tempfile ") && !l.starts_with("package blake3 "),
-                "{l}"
-            );
+            // Dev and build dependencies stay out. (blake3 is a real dependency since
+            // T3.4 P4, `emit/overrides.rs`: overrides are keyed by the title hash.)
+            assert!(!l.starts_with("package tempfile "), "{l}");
         }
         assert_eq!(crate::TRANSLATOR_FINGERPRINT.len(), 64);
     }

@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# T3.4 P4: per-program overrides keyed by the container's title hash (`emit/overrides.rs`).
+blake3.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
 

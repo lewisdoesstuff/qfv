@@ -845,6 +845,8 @@ struct OptJob {
     push_bytes: u32,
     layout: vk::PipelineLayout,
     strip_cut: bool,
+    /// `Pipeline::robust` of the job (after P3's narrowing, [`gfx_robust`]).
+    robust: bool,
 }
 
 enum Job {
@@ -1193,6 +1195,10 @@ impl CompilePool {
         // (graphics keys carry the program hashes the choice follows from).
         if sh.pipe_exec.is_some() && stats::wanted(&spirv).is_some() {
             h.update(b"capture-statistics");
+        }
+        // T3.4 P3: a stage made without robustness is another pipeline.
+        if narrowed(&spirv) {
+            h.update(b"robust-narrow");
         }
         let key = *h.finalize().as_bytes();
         let id = {
@@ -1741,6 +1747,7 @@ fn run(sh: &Shared, job: Job) {
                             push_bytes: j.push_bytes,
                             layout: j.layout,
                             strip_cut: j.key.strip_cut,
+                            robust: gfx_robust(&j),
                         },
                         guard,
                     );
@@ -1760,7 +1767,7 @@ fn run(sh: &Shared, job: Job) {
                         optimised: true,
                         push: j.push,
                         push_bytes: j.push_bytes,
-                        robust: any_robust(&j.push),
+                        robust: j.robust,
                         strip_cut: j.strip_cut,
                     },
                     None,
@@ -1811,7 +1818,8 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
     let wave = j.spirv.wave_size;
     let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
         .required_subgroup_size(wave);
-    let mut rob = robustness(stage_robust(&j.push, Stage::Compute));
+    let robust = stage_robust_of(&j.push, Stage::Compute, &j.spirv);
+    let mut rob = robustness(robust);
     let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
@@ -1846,7 +1854,7 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         optimised: true,
         push: j.push,
         push_bytes: j.push_bytes,
-        robust: any_robust(&j.push),
+        robust,
         strip_cut: false,
     })
 }
@@ -1872,6 +1880,109 @@ fn stage_robust(push: &[StagePush; 6], stage: Stage) -> bool {
 /// Whether any stage is robust (`Pipeline::robust`).
 fn any_robust(push: &[StagePush; 6]) -> bool {
     push.iter().any(|p| p.bounded != 0)
+}
+
+/// `VICTORY_VK_ROBUST_NARROW=1` (T3.4 P3, default off): a stage whose program
+/// clamps its bounded root-view loads itself (direct SPIR-V, marked
+/// [`NARROW_MARKER`]) is made without robustness.
+pub fn robust_narrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_NARROW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The `OpSourceExtension` victory-shader's direct emitter puts in a program
+/// whose bounded root-view accesses are all clamped loads
+/// (`emit_spirv::options::NARROW_MARKER`; the same text).
+pub const NARROW_MARKER: &str = "victory-robust-narrow";
+
+/// Whether `words` carry [`NARROW_MARKER`] (searched in the module's debug
+/// section, before its annotations).
+pub(crate) fn has_narrow_marker(words: &[u32]) -> bool {
+    const OP_SOURCE_EXTENSION: u32 = 4;
+    let want: Vec<u8> = NARROW_MARKER.bytes().collect();
+    let mut i = 5;
+    while i < words.len() {
+        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if n == 0 {
+            return false;
+        }
+        match op {
+            OP_SOURCE_EXTENSION => {
+                let text: Vec<u8> = words[i + 1..(i + n).min(words.len())]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                if text == want {
+                    return true;
+                }
+            }
+            // OpDecorate onwards: past the debug section
+            71.. => return false,
+            _ => {}
+        }
+        i += n;
+    }
+    false
+}
+
+/// Whether P3 narrows `spirv`'s stage (the switch and the program's marker).
+fn narrowed(spirv: &Spirv) -> bool {
+    robust_narrow() && has_narrow_marker(&spirv.words)
+}
+
+/// [`stage_robust`] after P3: a narrowed program's stage is not robust.
+fn stage_robust_of(push: &[StagePush; 6], stage: Stage, spirv: &Spirv) -> bool {
+    stage_robust(push, stage) && !narrowed(spirv)
+}
+
+/// [`any_robust`] after P3, for a graphics job.
+fn gfx_robust(j: &GfxJob) -> bool {
+    j.programs
+        .iter()
+        .any(|(s, p)| stage_robust_of(&j.push, *s, p))
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    use super::*;
+
+    /// A module header, `OpCapability Shader`, `OpSourceExtension text` and
+    /// an `OpDecorate`.
+    fn module(text: &str, after_decorate: bool) -> Vec<u32> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.resize(bytes.len() / 4 * 4 + 4, 0);
+        let s: Vec<u32> = bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1];
+        let ext = |w: &mut Vec<u32>| {
+            w.push(((s.len() as u32 + 1) << 16) | 4);
+            w.extend(&s);
+        };
+        if !after_decorate {
+            ext(&mut w);
+        }
+        w.extend([3 << 16 | 71, 1, 2]);
+        if after_decorate {
+            ext(&mut w);
+        }
+        w
+    }
+
+    #[test]
+    fn vk_cpu_the_narrow_marker_is_read_from_the_debug_section() {
+        assert!(has_narrow_marker(&module(NARROW_MARKER, false)));
+        assert!(!has_narrow_marker(&module(
+            "victory-robust-narrower",
+            false
+        )));
+        assert!(!has_narrow_marker(&module("other", false)));
+        // (only in the debug section)
+        assert!(!has_narrow_marker(&module(NARROW_MARKER, true)));
+        assert!(!has_narrow_marker(&[0x0723_0203, 0, 0, 0, 0, 0]));
+    }
 }
 
 /// The flags every library is made with (the optimising link needs the
@@ -1959,7 +2070,7 @@ fn build_graphics_monolithic(
     let mut robs: Vec<_> = j
         .programs
         .iter()
-        .map(|(s, _)| robustness(stage_robust(&j.push, *s)))
+        .map(|(s, p)| robustness(stage_robust_of(&j.push, *s, p)))
         .collect();
     let mut stages = Vec::with_capacity(j.programs.len());
     for ((stage, spirv), rob) in j.programs.iter().zip(robs.iter_mut()) {
@@ -2108,7 +2219,7 @@ fn build_graphics_monolithic(
             optimised: true,
             push: j.push,
             push_bytes: j.push_bytes,
-            robust: any_robust(&j.push),
+            robust: gfx_robust(j),
             strip_cut: key.strip_cut,
         })),
         Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
@@ -2136,7 +2247,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         .programs
         .iter()
         .filter(|(s, _)| in_pre(*s))
-        .map(|(s, p)| (*s, &**p, stage_robust(&j.push, *s)))
+        .map(|(s, p)| (*s, &**p, stage_robust_of(&j.push, *s, p)))
         .collect();
     if pre_programs.is_empty() {
         return Err(Error::Other(
@@ -2168,7 +2279,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
     libs.push(lib_of(&sh.libs.pre, k, |k| pre_lib(sh, k, &pre_programs))?);
     let k = FragLib {
         program: pixel.map(|(_, p)| spirv_hash(p)),
-        robust: stage_robust(&j.push, Stage::Pixel),
+        robust: pixel.is_some_and(|(_, p)| stage_robust_of(&j.push, Stage::Pixel, p)),
         depth_stencil: key.depth_stencil,
         samples: key.samples,
         sample_mask: key.sample_mask,
@@ -2198,7 +2309,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         optimised: false,
         push: j.push,
         push_bytes: j.push_bytes,
-        robust: any_robust(&j.push),
+        robust: gfx_robust(j),
         strip_cut: key.strip_cut,
     };
     Ok((fast, libs))

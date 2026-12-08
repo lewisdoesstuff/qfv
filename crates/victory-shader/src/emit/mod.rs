@@ -120,6 +120,8 @@ mod lod_tests;
 mod lower;
 #[cfg(all(test, windows))]
 mod mesh_count_tests;
+// T3.4 P4: per-program overrides (`VICTORY_SHADER_OVERRIDES`).
+pub(crate) mod overrides;
 mod own_bits;
 mod quad_helpers;
 #[cfg(all(test, windows))]
@@ -474,6 +476,12 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_HOST_FLOAT",
     // fxceless 58de9bf4 (#927, upstream #3124; `halves.rs`).
     "VICTORY_HALVES_AS_BITS",
+    // T3.4 (all off unless `=1`): P1 waterfall loops half-local (`lower/waterfall.rs`), P2
+    // native f16 and P3 clamped bounded root views on the direct SPIR-V path
+    // (`emit_spirv/options.rs`). The overrides file (P4) is keyed by its content hash below.
+    "VICTORY_WAVE_WATERFALL_LOCAL",
+    "VICTORY_SHADER_F16_NATIVE",
+    "VICTORY_VK_ROBUST_NARROW",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -585,7 +593,7 @@ pub fn translation_settings() -> String {
         (false, _) => "",
         (true, true) => " hw-rt=1",
         (true, false) => " hw-rt=1 hw-rt-lift=0",
-    }
+    } + &overrides::settings_key()
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -766,6 +774,11 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // T3.4 P4: the program's own overrides, if the file names it.
+    overrides::with_program(container, || translate_here(container))
+}
+
+fn translate_here(container: &[u8]) -> Result<HostShader, ShaderError> {
     if !hw_rt() {
         return translate_budgeted(container);
     }
@@ -1207,6 +1220,26 @@ fn emit_plain(
                 report(name, &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
+                }
+            }
+        }
+        // T3.4 P1 (`VICTORY_WAVE_WATERFALL_LOCAL=1`): ties between halves that are all
+        // scalarisation idioms (`lower/waterfall.rs`): each host wave on its own, before the
+        // forms that add group barriers.
+        if local_on && !exact_only && lower::waterfall::on() {
+            match lower::waterfall::half_local(p, st) {
+                Ok(found) => {
+                    let local =
+                        lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (waterfall: {found})"), &local);
+                    if done(&local) {
+                        return local.map(|(shader, _)| shader);
+                    }
+                }
+                Err((offset, what)) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY waterfall: not half-local at {offset:#x}: {what}");
+                    }
                 }
             }
         }
@@ -1848,6 +1881,8 @@ mod tests {
             "VICTORY_VK_HW_RT",
             "VICTORY_BACKEND",
             "VICTORY_HW_RT_LIFT",
+            // T3.4 P4: ` overrides=<hash of the file>` (`overrides::settings_key`).
+            "VICTORY_SHADER_OVERRIDES",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[

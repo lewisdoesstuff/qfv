@@ -612,6 +612,7 @@ pub(crate) fn try_emit_dx_op(
         102 => dx_split_double(ctx, fname, ret_ty, operands)?,
         130 => dx_f32_to_f16(ctx, fname, ret_ty, operands)?,
         131 => dx_f16_to_f32(ctx, fname, ret_ty, operands)?,
+        super::options::PACKED_F16 => packed_f16(ctx, fname, ret_ty, operands)?,
         _ => return Ok(None),
     };
     Ok(Some(Some(r)))
@@ -865,6 +866,40 @@ fn dx_f32_to_f16(
         .emit_res(spv::OP_COMPOSITE_CONSTRUCT, vec2, &[f, zero]);
     let rty = ctx.spv_ty(ret)?;
     Ok(emit_glsl(ctx, None, rty, spv::GLSL_PACK_HALF_2X16, &[v]))
+}
+
+/// T3.4 P2: a packed f16 operation (`options::PACKED_F16`, from `lower/f16_native.rs`) as
+/// native `f16vec2` math: each packed word bitcast to two halves (low half first, as the
+/// console packs them), added, multiplied or fused, clamped to [0, 1] when asked, and the two
+/// halves bitcast back into one word. The operands' negations are already in their words.
+fn packed_f16(ctx: &mut EmitCtx<'_>, fname: &str, ret: Ty, operands: &[V]) -> Result<u32, String> {
+    let ops = need(fname, operands, 5)?;
+    let konst = |ctx: &EmitCtx<'_>, v: V, what: &str| {
+        ctx.const_u32_val(v)
+            .ok_or_else(|| format!("`{fname}`: packed f16 {what} is not constant"))
+    };
+    let (kind, clamp) = (konst(ctx, ops[0], "kind")?, konst(ctx, ops[1], "clamp")?);
+    let half = ctx.w.ty_float(16);
+    let v2 = ctx.w.ty_vec(half, 2);
+    let mut x = [0u32; 3];
+    for (k, slot) in x.iter_mut().enumerate() {
+        let w = ctx.val(ops[2 + k])?;
+        *slot = ctx.w.emit_res(spv::OP_BITCAST, v2, &[w]);
+    }
+    let mut r = match kind {
+        0 => ctx.w.emit_res(spv::OP_F_ADD, v2, &[x[0], x[1]]),
+        1 => ctx.w.emit_res(spv::OP_F_MUL, v2, &[x[0], x[1]]),
+        2 => emit_glsl(ctx, None, v2, spv::GLSL_FMA, &[x[0], x[1], x[2]]),
+        k => return Err(format!("`{fname}`: packed f16 kind {k}")),
+    };
+    if clamp != 0 {
+        let (zero, one) = (ctx.w.const_int32(half, 0), ctx.w.const_int32(half, 0x3C00));
+        let lo = ctx.w.const_composite(v2, &[zero, zero]);
+        let hi = ctx.w.const_composite(v2, &[one, one]);
+        r = emit_glsl(ctx, None, v2, spv::GLSL_N_CLAMP, &[r, lo, hi]);
+    }
+    let rty = ctx.spv_ty(ret)?;
+    Ok(ctx.w.emit_res(spv::OP_BITCAST, rty, &[r]))
 }
 
 /// `dx.op.legacyF16ToF32(h)`: component 0 of UnpackHalf2x16(h) (the low 16 bits).

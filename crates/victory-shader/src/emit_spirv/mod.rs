@@ -11,6 +11,8 @@
 pub mod alu;
 pub mod bda_records;
 mod cfg;
+/// T3.4 P2/P3 switches and their cache key.
+pub mod options;
 pub mod rayquery;
 pub mod resources;
 pub mod stages;
@@ -141,6 +143,11 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) push_u64_cache: HashMap<u32, u32>,
     /// Bounded root-view SSBO variables keyed by binding index (0..32) in set 2.
     pub(crate) bounded_vars: HashMap<u32, u32>,
+    /// T3.4 P3 (`options::robust_narrow`): bounded root-view loads clamped, and whether
+    /// some bounded-view access was not (a store or atomic): only a program with clamped
+    /// loads and nothing else gets [`options::NARROW_MARKER`].
+    pub(crate) narrow_clamped: u32,
+    pub(crate) narrow_unclamped: bool,
     /// Mutable heap SSBO runtime array (set 0 binding 0).
     pub(crate) heap_ssbo_var: Option<u32>,
     /// Mutable heap UBO runtime array (set 0 binding 0).
@@ -471,6 +478,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         push_u32_cache: HashMap::new(),
         push_u64_cache: HashMap::new(),
         bounded_vars: HashMap::new(),
+        narrow_clamped: 0,
+        narrow_unclamped: false,
         heap_ssbo_var: None,
         heap_ubo_var: None,
         heap_image_vars: HashMap::new(),
@@ -566,6 +575,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         ctx.w
             .patch_fn_body_word(word_idx, block_end_labels[pred_blk]);
     }
+    // T3.4 P3: every bounded root-view access is a clamped load.
+    if options::robust_narrow() && ctx.narrow_clamped > 0 && !ctx.narrow_unclamped {
+        ctx.w.source_extension(options::NARROW_MARKER);
+    }
 
     Ok(ctx.w.finish())
 }
@@ -648,6 +661,12 @@ pub(crate) fn maybe_capture_spirv(shader: &mut Shader) -> bool {
         *out = Some(res);
         true
     })
+}
+
+/// Whether this thread is lowering for [`translate_spirv`] (its module is never written as
+/// DXIL): forms only this emitter reads (`options::PACKED_F16`) may be used.
+pub(crate) fn capturing() -> bool {
+    SPIRV_HOOK.with(|slot| slot.borrow().is_some())
 }
 
 /// Translates a console DXBC/RDNA2 shader container directly to SPIR-V 1.6 words

@@ -68,6 +68,10 @@ pub(crate) mod slot_view;
 // `VICTORY_RECORD_INDEX`: heap-picked views by their record's host index (C2).
 pub(crate) mod record_index;
 pub(crate) mod record_views;
+// T3.4 P1 (`VICTORY_WAVE_WATERFALL_LOCAL`): waterfall loops are half-local.
+pub(super) mod waterfall;
+// T3.4 P2 (`VICTORY_SHADER_F16_NATIVE`): packed f16 math as native f16vec2 SPIR-V.
+mod f16_native;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -4059,6 +4063,10 @@ impl<'a> Lower<'a> {
                         _ => 0,
                     },
                 );
+            // T3.4 P4: this program's own choice (`overrides.rs`).
+            let mode = super::overrides::current()
+                .and_then(|o| o.mul_legacy)
+                .unwrap_or(mode);
             if mode == 2 || mode == 0 && self.halves_only.is_empty() {
                 return m;
             }
@@ -9421,6 +9429,10 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let float = op.ends_with("_f16");
+        // T3.4 P2: native f16 on the direct SPIR-V path (`lower/f16_native.rs`).
+        if float && self.packed16_native(inst, op, guard)? {
+            return Ok(());
+        }
         let n = match op {
             "fma_f16" | "mad_u16" | "mad_i16" => 3,
             "add_f16" | "mul_f16" | "min_f16" | "max_f16" | "add_u16" | "sub_u16" | "add_i16"

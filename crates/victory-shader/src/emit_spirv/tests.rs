@@ -2597,6 +2597,17 @@ fn hot_shader_report() {
             .unwrap_or("x")
             .to_string();
         eprintln!("== {short}: words={} wave={wave:?} histogram:", words.len());
+        // (T3.4: the structure checked; float16, narrowed stages)
+        if let Err(e) = validate_spirv_structure(&words) {
+            eprintln!("   INVALID: {e}");
+        }
+        eprintln!(
+            "   Float16: {} narrow-marker: {}",
+            has_capability(&words, CAP_FLOAT16),
+            source_extensions(&words)
+                .iter()
+                .any(|s| s == super::options::NARROW_MARKER)
+        );
         let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
         for (&op, &n) in &ops {
             let nm = name(op);
@@ -2616,6 +2627,156 @@ fn hot_shader_report() {
             let _ = std::fs::create_dir_all(&dir);
             let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = std::fs::write(dir.join(format!("{short}.spv")), b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// T3.4 P2 / P3 (`options.rs`)
+// ---------------------------------------------------------------------------------------
+
+/// The `OpSourceExtension` texts of a module.
+fn source_extensions(words: &[u32]) -> Vec<String> {
+    insts_of(words)
+        .iter()
+        .filter(|i| i.op == OP_SOURCE_EXTENSION)
+        .map(|i| string_of(&i.words[1..]))
+        .collect()
+}
+
+/// A compute program that loads one dword of bounded root SRV 0 (and, with `store`, writes
+/// it to bounded root UAV 1).
+fn bounded_load(store: bool) -> Vec<u32> {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    let e = s.entry;
+    let (i32t, f32t, void, res) = (s.t.i32, s.t.f32, s.t.void, s.t.res_ret);
+    let zero = s.m.i32(0);
+    let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    let two = s.m.i32(2);
+    let byte = s.m.bin(e, Bin::Shl, tid, two);
+    let src = s.root_srv_handle(0);
+    let undef_i = s.m.undef(i32t);
+    let undef_f = s.m.undef(f32t);
+    let (mask, align) = (s.m.i8(1), s.m.i32(4));
+    let load = s.op(
+        e,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[src, byte, undef_i, mask, align],
+    );
+    let x = s.m.extract(e, load, 0);
+    if store {
+        let dst = s.root_uav_handle(1);
+        s.op(
+            e,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[
+                dst, byte, undef_i, x, undef_f, undef_f, undef_f, mask, align,
+            ],
+        );
+    }
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
+        bounded: 0b11,
+        ..Default::default()
+    };
+    compile(&mut s, &layout)
+}
+
+#[test]
+fn narrow_clamps_bounded_loads_and_marks_a_read_only_program() {
+    const OP_ARRAY_LENGTH: u16 = 68;
+    let off = bounded_load(false);
+    assert!(source_extensions(&off).is_empty(), "switch off: no marker");
+    assert_eq!(count_op(&off, OP_ARRAY_LENGTH), 0);
+    super::options::TEST_NARROW.set(Some(true));
+    let on = bounded_load(false);
+    let stored = bounded_load(true);
+    super::options::TEST_NARROW.set(None);
+    assert_eq!(source_extensions(&on), vec![super::options::NARROW_MARKER]);
+    assert!(
+        count_op(&on, OP_ARRAY_LENGTH) >= 1,
+        "clamped against the view's length"
+    );
+    assert!(count_op(&on, OP_SELECT) >= 2, "index and value selected");
+    // a store to a bounded view keeps the stage robust
+    assert!(source_extensions(&stored).is_empty());
+    // the same text as the pipeline looks for
+    assert_eq!(
+        super::options::NARROW_MARKER,
+        victory_vk::shader::pipeline::NARROW_MARKER
+    );
+}
+
+/// A compute program writing `kind` (0 add, 1 mul, 2 fma) of packed user-data words 0..2
+/// to root UAV 0 through the packed f16 op.
+fn packed_f16_program(kind: u32, clamp: u32) -> Vec<u32> {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    s.user_data = 4;
+    let e = s.entry;
+    let (i32t, void, cbuf) = (s.t.i32, s.t.void, s.t.cbuf_ret);
+    let ud = s.user_data_handle();
+    let row = s.m.i32(0);
+    let cb = s.op(
+        e,
+        "cbufferLoadLegacy.i32",
+        Attr::ReadOnly,
+        cbuf,
+        59,
+        &[ud, row],
+    );
+    let w: Vec<V> = (0..3).map(|k| s.m.extract(e, cb, k)).collect();
+    let (k, c) = (s.m.i32(kind), s.m.i32(clamp));
+    let r = s.op(
+        e,
+        "victoryPackedF16",
+        Attr::ReadNone,
+        i32t,
+        super::options::PACKED_F16,
+        &[k, c, w[0], w[1], w[2]],
+    );
+    let dst = s.root_uav_handle(0);
+    let (zero, undef_i) = (s.m.i32(0), s.m.undef(i32t));
+    let (mask, align) = (s.m.i8(1), s.m.i32(4));
+    s.op(
+        e,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            dst, zero, undef_i, r, undef_i, undef_i, undef_i, mask, align,
+        ],
+    );
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        user_data_words: 4,
+        root_views: vec![(0, SpirvRootViewKind::Uav)],
+        ..Default::default()
+    };
+    compile(&mut s, &layout)
+}
+
+#[test]
+fn packed_f16_is_native_f16vec2_math() {
+    for (kind, clamp) in [(0, 0), (1, 1), (2, 0)] {
+        let words = packed_f16_program(kind, clamp);
+        assert!(has_capability(&words, CAP_FLOAT16), "kind {kind}");
+        // three operands in, one result out
+        assert!(count_op(&words, OP_BITCAST) >= 3, "kind {kind}");
+        let ext = count_op(&words, OP_EXT_INST);
+        match kind {
+            0 => assert!(count_op(&words, OP_F_ADD) >= 1),
+            1 => assert!(count_op(&words, OP_F_MUL) >= 1 && ext >= 1, "mul + clamp"),
+            _ => assert!(ext >= 1, "fma"),
         }
     }
 }
