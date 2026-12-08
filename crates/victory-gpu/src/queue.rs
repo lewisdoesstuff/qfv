@@ -1482,6 +1482,9 @@ pub(crate) fn record_vk_ecl(entry_ns: u64, sync_ns: u64, submit_ns: u64) {
 }
 
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    // T3.6: the submitting thread and the core it runs on (placement).
+    #[cfg(windows)]
+    crate::placement::note_submit();
     #[cfg(all(windows, feature = "vk"))]
     if !this.is_null()
         && let Some(vk) = &queue(this).vk
