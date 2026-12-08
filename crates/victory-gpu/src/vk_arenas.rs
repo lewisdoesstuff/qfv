@@ -1509,13 +1509,12 @@ static RING_VRAM_DMA: OnceLock<(ash::vk::Buffer, ash::vk::Buffer, u64)> = OnceLo
 /// `DEVICE_LOCAL` copy (`VICTORY_VK_RING_VRAM=1`).
 static RING_VRAM_AT: OnceLock<(u64, u64, u64)> = OnceLock::new();
 
-/// T3.1 (`VICTORY_VK_BINDLESS_VIEWS=1`, root SRV `t251`): the device address
-/// of `[start, start + len)` in the ring's VRAM copy, if the ring is homed
-/// there and holds the whole range (the view heap's records).
-pub(crate) fn ring_vram_address(start: u64, len: u64) -> Option<u64> {
-    let &(at, ring_len, vram) = RING_VRAM_AT.get()?;
-    let end = start.checked_add(len)?;
-    (start >= at && end <= at + ring_len).then(|| vram + (start - at))
+/// T3.1 (`VICTORY_VK_BINDLESS_VIEWS=1`, root SRV `t251`): the ring's title
+/// address, bytes and the device address of its VRAM copy, if the ring is
+/// homed there (`bindless::home_of` decides whether it holds the view
+/// heap's records whole).
+pub(crate) fn ring_vram_at() -> Option<(u64, u64, u64)> {
+    RING_VRAM_AT.get().copied()
 }
 
 /// Records dirty-page `vkCmdCopyBuffer` syncs from the `MEM_WRITE_WATCH` host

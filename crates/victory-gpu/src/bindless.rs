@@ -28,12 +28,14 @@
 //! records ([`skip_kind0`]), so the two never disagree.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use victory_mem::GpuEpoch;
 use victory_mem::fxhash::{FxHashMap, FxHashSet};
 use victory_vk::backend::Backend;
-use victory_vk::desc::view_table::{self as table, Banks, Buffers, Clock, Pick, Records, abi};
+use victory_vk::desc::view_table::{
+    self as table, Banks, Buffers, Clock, HeapCopy, Pick, Records, abi,
+};
 use victory_vk::desc::{BufferDesc, NullKind};
 
 use super::{Fill, Plan, Shape, buffer_kind, is_buffer_view};
@@ -1085,26 +1087,244 @@ pub(crate) fn pass(seq: Option<u64>) {
     v.service(seq);
 }
 
+// ---- t251's records: the ring's VRAM copy, or our own copy -------------------
+
+/// Where `t251` finds the view heap's records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Home {
+    /// The ring's VRAM copy holds the whole heap: the heap's device address
+    /// there (no extra memory, the ring's DMA sync keeps it).
+    Ring(u64),
+    /// It does not (run 1674: the heap's first 11 MB sit before the
+    /// `0x8404` ring, its last 27 MB in it): our own copy ([`Mirror`]).
+    Copy,
+}
+
+/// The heap `[start, start + bytes)` against the ring's VRAM copy (`ring`:
+/// its title address, bytes and device address).
+fn home_of(start: u64, bytes: u64, ring: Option<(u64, u64, u64)>) -> Home {
+    let Some((at, len, vram)) = ring else {
+        return Home::Copy;
+    };
+    match start.checked_add(bytes) {
+        Some(end) if start >= at && end <= at.saturating_add(len) => {
+            Home::Ring(vram + (start - at))
+        }
+        _ => Home::Copy,
+    }
+}
+
+/// Our copy of the view heap `[start, end)` (`HeapCopy`, ReBAR): filled
+/// whole when the heap is claimed, then written by the heap sync
+/// (`descriptor::sync_pages`) with every page it reads: the pages the
+/// memory engine's CPU watch reports (the part before the ring) and the
+/// ones the ring's `GetWriteWatch` reports (the part in it), on the submit
+/// thread or the background sync threads, always before the submit that
+/// follows. So the copy holds exactly the bytes the slot path translates.
+struct Mirror {
+    start: u64,
+    end: u64,
+    copy: &'static HeapCopy,
+}
+
+impl Mirror {
+    fn new(start: u64, bytes: u64, copy: &'static HeapCopy) -> Option<Mirror> {
+        let end = start.checked_add(bytes)?;
+        (copy.len() >= bytes).then_some(Mirror { start, end, copy })
+    }
+
+    /// Title bytes `bytes` at title address `from`: their part inside the
+    /// heap is copied. Whether anything was.
+    #[inline]
+    fn put(&self, from: u64, bytes: &[u8]) -> bool {
+        let to = from.saturating_add(bytes.len() as u64);
+        let (f, t) = (from.max(self.start), to.min(self.end));
+        if f >= t {
+            return false;
+        }
+        let part = &bytes[(f - from) as usize..(t - from) as usize];
+        self.copy.write(f - self.start, part) != 0
+    }
+
+    /// The whole heap from the title (`read`: title address, out -> read).
+    /// A chunk that can't be read is tried page by page; a page that still
+    /// can't is zeroed (a zero record is not ours: the shader takes the slot
+    /// path) and counted. Bytes read and zeroed.
+    fn fill(&self, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> (u64, u64) {
+        const CHUNK: usize = 64 << 10;
+        const PAGE: usize = 4096;
+        let mut buf = vec![0u8; CHUNK];
+        let (mut ok, mut zeroed) = (0u64, 0u64);
+        let mut at = self.start;
+        while at < self.end {
+            let n = ((self.end - at) as usize).min(CHUNK);
+            let b = &mut buf[..n];
+            if read(at, b) {
+                ok += n as u64;
+            } else {
+                for (k, page) in b.chunks_mut(PAGE).enumerate() {
+                    if read(at + (k * PAGE) as u64, page) {
+                        ok += page.len() as u64;
+                    } else {
+                        page.fill(0);
+                        zeroed += page.len() as u64;
+                    }
+                }
+            }
+            self.copy.write(at - self.start, b);
+            at += n as u64;
+        }
+        HeapCopy::fence();
+        (ok, zeroed)
+    }
+}
+
+/// The mirrored heap (`None`: `t251` reads the ring's VRAM copy or the zero
+/// page). The page writes take it shared; a fill or a release takes it
+/// alone, so no page write lands under a fill's older bytes.
+static MIRROR: RwLock<Option<Mirror>> = RwLock::new(None);
+/// [`MIRROR`] is `Some` (the page hook's lock-free gate).
+static MIRRORING: AtomicBool = AtomicBool::new(false);
+/// The copy made last (kept for the process: a later heap of no more
+/// bytes reuses it; a larger one gets a new copy and this one stays for
+/// the submissions that may still read it).
+static COPY: Mutex<Option<&'static HeapCopy>> = Mutex::new(None);
+/// Mirrored pages and bytes (the 10 s line).
+static MIRRORED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The heap sync read title bytes `bytes` at `from`: copied into our copy
+/// of the view heap if it is mirrored. Whether anything was (the caller
+/// fences once after its pages). A load and a return with the switch off.
+#[inline]
+pub(crate) fn mirror_page(from: usize, bytes: &[u8]) -> bool {
+    if !MIRRORING.load(Ordering::Acquire) {
+        return false;
+    }
+    let g = MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_ref() else {
+        return false;
+    };
+    let wrote = m.put(from as u64, bytes);
+    if wrote {
+        MIRRORED[0].fetch_add(1, Ordering::Relaxed);
+        MIRRORED[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    }
+    wrote
+}
+
+/// A copy of at least `bytes` (the last one if it is big enough).
+fn copy_for(b: &Backend, bytes: u64) -> Option<&'static HeapCopy> {
+    let mut c = COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = *c
+        && h.len() >= bytes
+    {
+        return Some(h);
+    }
+    match HeapCopy::new(&b.dev, bytes) {
+        Ok(h) => {
+            let h: &'static HeapCopy = Box::leak(Box::new(h));
+            *c = Some(h);
+            Some(h)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, mb = bytes >> 20, "vk bindless: no copy of the view heap's records");
+            None
+        }
+    }
+}
+
+/// Mirrors the view heap `[start, start + bytes)`: our copy, filled whole
+/// from the title under the lock, then published to the page hook. The
+/// copy's device address.
+fn mirror_heap(b: &Backend, start: u64, bytes: u64) -> Option<u64> {
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
+    MIRRORING.store(false, Ordering::Release);
+    *g = None;
+    let copy = copy_for(b, bytes)?;
+    let m = Mirror::new(start, bytes, copy)?;
+    // Published (and the gate opened) before the fill, the lock still held:
+    // a page the sync reads meanwhile waits for the lock and then writes its
+    // bytes over the fill's. With the gate shut it would be dropped, and the
+    // fill's older bytes kept.
+    let m = &*g.insert(m);
+    MIRRORING.store(true, Ordering::Release);
+    let t0 = std::time::Instant::now();
+    let (read, zeroed) = m.fill(|at, out| crate::descriptor::read_heap_bytes(at as usize, out));
+    let address = copy.address();
+    drop(g);
+    let ms = t0.elapsed().as_millis() as u64;
+    if zeroed == 0 {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            mb = bytes >> 20,
+            read_mb = read >> 20,
+            ms,
+            "vk bindless: the view heap's records copied whole into t251's own copy"
+        );
+    } else {
+        tracing::warn!(
+            start = format_args!("{start:#x}"),
+            mb = bytes >> 20,
+            read_mb = read >> 20,
+            zeroed_kb = zeroed >> 10,
+            ms,
+            "vk bindless: the view heap's records copied into t251's own copy; unreadable pages zeroed (their records take the slot path)"
+        );
+    }
+    Some(address)
+}
+
+/// Stops mirroring (the next claim mirrors again).
+fn drop_mirror() {
+    if !MIRRORING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
+    MIRRORING.store(false, Ordering::Release);
+    *g = None;
+}
+
+/// `t251` names `bytes` of records at `address` (the one flag set).
+fn bind(address: u64, bytes: u64) {
+    RECORDS[0].store(address, Ordering::Relaxed);
+    RECORDS[1].store(bytes, Ordering::Release);
+    BOUND.store(true, Ordering::Release);
+}
+
 /// The title's view heap is claimed (`vkdesc::heap_made`): its records
-/// (`placed`, `count` records of 32 bytes) are bound as `t251` when the
-/// ring's VRAM copy holds them; else the zero page.
+/// (`placed`, `count` records of 32 bytes) are bound as `t251`: in the
+/// ring's VRAM copy when it holds them whole, else in our own copy
+/// ([`Mirror`]); the zero page if neither can be had.
 pub(crate) fn heap_claimed(placed: Option<victory_mem::Range>, count_: u32) {
     let Some(v) = get() else {
         return;
     };
     let bytes = u64::from(count_) * u64::from(abi::RECORD_BYTES);
-    let at = placed
-        .filter(|_| v.usable())
-        .and_then(|r| crate::vk_arenas::ring_vram_address(r.start, bytes));
+    let home = placed.filter(|_| v.usable()).map(|r| {
+        (
+            r.start,
+            home_of(r.start, bytes, crate::vk_arenas::ring_vram_at()),
+        )
+    });
+    let at = match home {
+        None => {
+            drop_mirror();
+            None
+        }
+        Some((_, Home::Ring(address))) => {
+            drop_mirror();
+            Some((address, "the ring's VRAM copy"))
+        }
+        Some((start, Home::Copy)) => mirror_heap(v.b, start, bytes).map(|a| (a, "its own copy")),
+    };
     match at {
-        Some(address) => {
-            RECORDS[0].store(address, Ordering::Relaxed);
-            RECORDS[1].store(bytes, Ordering::Release);
-            BOUND.store(true, Ordering::Release);
+        Some((address, copy)) => {
+            bind(address, bytes);
             tracing::info!(
                 address = format_args!("{address:#x}"),
                 mb = bytes >> 20,
-                "vk bindless: t251 names the view heap's records in the ring's VRAM copy"
+                copy,
+                "vk bindless: t251 names the view heap's records"
             );
         }
         None => {
@@ -1114,7 +1334,7 @@ pub(crate) fn heap_claimed(placed: Option<victory_mem::Range>, count_: u32) {
             } else if placed.is_none() {
                 "the view heap is not placed"
             } else {
-                "the view heap is not in the ring's VRAM copy (VICTORY_VK_RING_VRAM=1)"
+                "no copy of the view heap's records could be made"
             };
             tracing::warn!(
                 why,
@@ -1136,6 +1356,7 @@ fn unbind(v: &Vt) {
 pub(crate) fn heap_released() {
     if let Some(v) = peek() {
         unbind(v);
+        drop_mirror();
     }
 }
 
@@ -1291,6 +1512,11 @@ pub(crate) fn log_10s() {
     tracing::info!(
         bound = BOUND.load(Ordering::Relaxed),
         usable = v.usable(),
+        mirrored = %format_args!(
+            "{} pages {:.1} MB",
+            MIRRORED[0].swap(0, Ordering::Relaxed),
+            MIRRORED[1].swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0)
+        ),
         entries = %format_args!("tex={} buf={} cbv={} null={}", kinds[0], kinds[1], kinds[2], kinds[3]),
         keys,
         regions,
@@ -1481,6 +1707,106 @@ mod tests {
         assert!(skips([tag, 5, 0]).is_none(), "generation 0: the slot's");
     }
 
+    // Run 1674's layout: the view heap (38 MB) starts 11 MB before the
+    // `0x8404` ring (174 MB) homed in VRAM.
+    const HEAP: u64 = 0x7106_0000;
+    const HEAP_END: u64 = 0x7366_0000;
+    const RING: u64 = 0x71b6_0000;
+    const RING_LEN: u64 = 0x7c96_0000 - RING;
+    const VRAM: u64 = 0x10_0000_0000;
+
+    #[test]
+    fn a_heap_the_ring_holds_whole_reads_the_rings_copy() {
+        let ring = Some((RING, RING_LEN, VRAM));
+        assert_eq!(
+            home_of(RING + 0x1000, 0x2000, ring),
+            Home::Ring(VRAM + 0x1000)
+        );
+        assert_eq!(home_of(RING, RING_LEN, ring), Home::Ring(VRAM));
+        assert_eq!(
+            home_of(RING, RING_LEN + 1, ring),
+            Home::Copy,
+            "past its end"
+        );
+        assert_eq!(home_of(RING, 0x1000, None), Home::Copy, "no ring in VRAM");
+        assert_eq!(home_of(u64::MAX - 4, 0x1000, ring), Home::Copy, "overflow");
+    }
+
+    #[test]
+    fn a_heap_straddling_the_rings_start_is_bound_from_its_own_copy() {
+        // Run 1674: heap_start < ring_start < heap_end.
+        let bytes = HEAP_END - HEAP;
+        assert_eq!(bytes, 38 << 20);
+        let ring = Some((RING, RING_LEN, VRAM));
+        assert_eq!(home_of(HEAP, bytes, ring), Home::Copy);
+
+        // The title's heap bytes (a pattern by address), read the way the
+        // sync reads them; one page refuses the first read (whole chunk) and
+        // the page-by-page retry, so it is zeroed.
+        let title = |at: u64| (at ^ (at >> 13)) as u8 | 1;
+        let bad_page = HEAP + (5 << 20);
+        let copy: &'static HeapCopy = Box::leak(Box::new(HeapCopy::owned(bytes)));
+        let m = Mirror::new(HEAP, bytes, copy).expect("the copy holds the heap");
+        assert!(
+            Mirror::new(HEAP, bytes + 1, copy).is_none(),
+            "too small a copy"
+        );
+        let (read, zeroed) = m.fill(|at, out| {
+            let end = at + out.len() as u64;
+            if at <= bad_page && bad_page < end {
+                return false;
+            }
+            for (k, b) in out.iter_mut().enumerate() {
+                *b = title(at + k as u64);
+            }
+            true
+        });
+        assert_eq!(zeroed, 4096);
+        assert_eq!(read, bytes - 4096);
+        let at = |a: u64| {
+            let mut b = [0u8];
+            copy.read(a - HEAP, &mut b);
+            b[0]
+        };
+        // The static prefix and the ring part were both copied whole.
+        for a in [HEAP, RING - 1, RING, RING + 0x1234, HEAP_END - 1] {
+            assert_eq!(at(a), title(a), "{a:#x}");
+        }
+        assert_eq!(at(bad_page), 0);
+        assert_eq!(at(bad_page + 4095), 0);
+        assert_eq!(at(bad_page + 4096), title(bad_page + 4096));
+
+        // Dirty pages from the sync: one in the prefix (the CPU watch), one
+        // in the ring part (GetWriteWatch), one across the heap's end (only
+        // its part inside lands), one outside.
+        let page = |v: u8| vec![v; 4096];
+        assert!(m.put(HEAP + 0x3000, &page(0xA1)));
+        assert!(m.put(RING + 0x5000, &page(0xB2)));
+        assert!(m.put(HEAP_END - 0x800, &page(0xC3)));
+        assert!(!m.put(HEAP_END, &page(0xD4)), "past the heap");
+        assert!(!m.put(HEAP - 0x1000, &page(0xD4)), "before the heap");
+        assert!(m.put(HEAP - 0x800, &page(0xE5)), "a page reaching into it");
+        assert_eq!(at(HEAP), 0xE5);
+        assert_eq!(at(HEAP + 0x7FF), 0xE5);
+        assert_eq!(at(HEAP + 0x800), title(HEAP + 0x800));
+        assert_eq!(at(HEAP + 0x3000), 0xA1);
+        assert_eq!(at(HEAP + 0x3FFF), 0xA1);
+        assert_eq!(at(RING + 0x5000), 0xB2);
+        assert_eq!(at(RING + 0x4FFF), title(RING + 0x4FFF));
+        assert_eq!(at(HEAP_END - 1), 0xC3);
+        assert_eq!(at(HEAP_END - 0x801), title(HEAP_END - 0x801));
+
+        // And t251 is bound to the copy, the whole heap (the one flag set).
+        let before = (records_view(), BOUND.load(Ordering::Acquire));
+        bind(copy.address(), bytes);
+        assert_eq!(records_view(), (copy.address(), bytes));
+        assert!(BOUND.load(Ordering::Acquire));
+        // Put the globals back (the switch is off in tests: nothing reads them).
+        RECORDS[0].store(before.0.0, Ordering::Relaxed);
+        RECORDS[1].store(before.0.1, Ordering::Release);
+        BOUND.store(before.1, Ordering::Release);
+    }
+
     #[test]
     fn off_by_default_binds_nothing() {
         // The tests run without the switch: nothing is made, bound or skipped.
@@ -1494,5 +1820,8 @@ mod tests {
         made(1, 1);
         forgot(1, 1);
         assert!(peek().is_none());
+        // No copy of the heap is made and the page hook copies nothing.
+        assert!(!mirror_page(HEAP as usize, &[1; 4096]));
+        assert!(COPY.lock().unwrap().is_none());
     }
 }
