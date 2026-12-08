@@ -47,6 +47,9 @@ pub struct PresentOp {
     /// A box copied onto the swapchain image after the blit (the stats
     /// overlay), if any.
     pub overlay: Option<OverlayCopy>,
+    /// The magenta watch's dispatch over `src`, recorded before the blit
+    /// (`VICTORY_VK_MAGENTA_WATCH=1`), if any.
+    pub watch: Option<crate::magenta::WatchDispatch>,
 }
 
 /// A box of B8G8R8A8 texels copied onto the swapchain image after the
@@ -129,8 +132,15 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
         .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
         .image(op.dst)
         .subresource_range(range)];
+    // With the magenta watch, the source's later writers also wait for its
+    // compute read.
+    let reads = if op.watch.is_some() {
+        FLIP_STAGE | S::COMPUTE_SHADER
+    } else {
+        FLIP_STAGE
+    };
     let after = [vk::MemoryBarrier2::default()
-        .src_stage_mask(FLIP_STAGE)
+        .src_stage_mask(reads)
         .src_access_mask(A::NONE)
         .dst_stage_mask(S::ALL_COMMANDS)
         .dst_access_mask(A::NONE)];
@@ -203,6 +213,10 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
             })];
         (ov.buffer, to_copy, box_in, region)
     });
+    // The magenta watch reads the source (in `GENERAL`) before the blit.
+    if let Some(w) = op.watch.as_ref() {
+        crate::magenta::record(d, cb, w);
+    }
     // SAFETY: `cb` is recording; the images are live until the flip's value
     // passes (the caller keeps the source; the swapchain outlives its
     // presents, `Backend::present`), the overlay's buffer is kept by the

@@ -139,6 +139,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         format,
         keep: None,
         overlay: None,
+        sampled: false,
     };
     let flipped = |e: GpuEpoch| h.wait_epoch(e, 10_000_000_000).unwrap();
 
