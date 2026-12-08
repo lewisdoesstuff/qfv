@@ -44,6 +44,21 @@
 //!   before, to bisect).
 //! - shortcut: a draw whose bound state did not change since the last draw
 //!   re-notes the table UAVs found then (no new scan).
+//! - **No creation transition** (alias fix, 12-08): with takeovers on, a
+//!   pooled image gets no `UNDEFINED -> GENERAL` at creation
+//!   (`victory_vk::tex::create_present_aliased`'s `claim_discards`). That
+//!   transition was recorded at the next submission with no source scope,
+//!   on whichever queue submitted next: a write of every tile of the new
+//!   image at an arbitrary point, concurrent with work still writing or
+//!   reading other targets' live data there. Its first claim (always a
+//!   discard) is the transition now, right ahead of its first use.
+//! - **Discards stay with their list** (alias fix, 12-08): [`batch_on`] is
+//!   off by default; see there.
+//! - **Compression** (alias fix, 12-08): where the card has
+//!   `VK_EXT_image_compression_control`, pooled targets are made without
+//!   compression (`victory_vk::device::Device::alias_no_dcc`); the 5070 Ti
+//!   has no way to do that for sparse images, so there the discards remain
+//!   what resets a taker's compression state.
 
 //! - **Bitsets, not tiles** (main 12-08, runs 1633/1636: ~4-6 ms a frame
 //!   walking ~1,000 tiles per target at each use and each claim). An
@@ -405,10 +420,21 @@ pub(crate) fn first_claim(a: &Alias) -> bool {
 }
 
 /// One prelude for the takeover discards of a whole Execute
-/// (`VICTORY_VK_ALIAS_PRELUDE_BATCH`, on; `=0` one per list as before).
+/// (`VICTORY_VK_ALIAS_PRELUDE_BATCH=1`; off by default since the alias fix,
+/// 12-08: one prelude right ahead of each list that has discards).
+///
+/// Why off: [`place`] moves a discard ahead of earlier lists of the Execute
+/// when none of them *touched* its tiles, but what a list touches is known
+/// only for its noted writes and the textures it holds (render and depth
+/// targets, copy operands, resources its barriers name). Sampled reads,
+/// through descriptor tables or the resource heap (SM 6.6), are never held,
+/// so a discard (a write of every tile of the image) could move ahead of a
+/// list that still reads another target's live data on those tiles. Run
+/// 1643 moved ~2,400 of ~5,000 discards a second that way (`moved`), and had
+/// one-frame dropouts (sunlight, water, leaves) and exposure blowouts.
 pub(crate) fn batch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_PRELUDE_BATCH").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_PRELUDE_BATCH").is_ok_and(|v| v == "1"))
 }
 
 /// Where the takeover discards of one Execute go (vk-submit-opt 12-07, run
@@ -502,16 +528,31 @@ pub(crate) fn log_now() {
     *g = Some(now);
     drop(g);
     let [a, b, c, d, e, f, g] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    let [made_bare, made_ordered] = victory_vk::tex::take_alias_creations();
     tracing::info!(
-        "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours ({:.1} of the images carried by an earlier list's, VICTORY_VK_ALIAS_PRELUDE_BATCH); {:.1} uses noted from the title's barriers, {:.1} handovers found after the write (UAV barriers, not discarded)",
+        "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours ({:.1} of the images carried by an earlier list's, VICTORY_VK_ALIAS_PRELUDE_BATCH={}); {:.1} uses noted from the title's barriers, {:.1} handovers found after the write (UAV barriers, not discarded); pooled images made: {} with no creation transition (the first claim's discard), {} with an ordered one; alias_no_dcc={}",
         a as f64 / secs,
         b as f64 / secs,
         d as f64 / secs,
         c as f64 / secs,
         e as f64 / secs,
+        u8::from(batch_on()),
         f as f64 / secs,
         g as f64 / secs,
+        made_bare,
+        made_ordered,
+        alias_no_dcc_text(victory_vk::tex::alias_no_dcc()),
     );
+}
+
+/// `alias_no_dcc` for the line: `true`, `false`, or `unknown` before the
+/// first pooled image.
+fn alias_no_dcc_text(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
 }
 
 #[cfg(test)]
@@ -883,5 +924,34 @@ mod tests {
         assert_eq!(at, vec![0, NONE, 2, 2]);
         // The same image touched earlier counts too.
         assert_eq!(placed(&[&[4]], &[&[0], &[0]], &[&[0], &[0]]), vec![0, 1]);
+    }
+
+    #[test]
+    fn vk_cpu_alias_a_sampled_read_is_invisible_to_place_so_batching_is_opt_in() {
+        // Alias fix (12-08): images 0 and 1 share tile 5. List 0 only samples
+        // image 0 (a table or heap read: not held, so not touched); list 1
+        // discards image 1. `place` moves that discard ahead of list 0, over
+        // the tile list 0 still reads: why `VICTORY_VK_ALIAS_PRELUDE_BATCH`
+        // is off unless asked for (each list's discards then run right
+        // ahead of it, after every earlier list of the queue).
+        let images: [&[u32]; 2] = [&[5], &[5, 6]];
+        assert_eq!(placed(&images, &[&[], &[1]], &[&[], &[1]]), vec![NONE, 1]);
+        // With a discard of its own (image 2, tile 9), list 0 opens a prelude.
+        let with_read_first: [&[u32]; 3] = [&[5], &[5, 6], &[9]];
+        assert_eq!(
+            placed(&with_read_first, &[&[2], &[1]], &[&[2], &[1]]),
+            vec![0, 0],
+            "list 1's discard joins list 0's prelude, ahead of list 0's read of tile 5"
+        );
+        if std::env::var_os("VICTORY_VK_ALIAS_PRELUDE_BATCH").is_none() {
+            assert!(!batch_on());
+        }
+    }
+
+    #[test]
+    fn vk_cpu_alias_no_dcc_reads_as_unknown_before_the_first_pooled_image() {
+        assert_eq!(alias_no_dcc_text(None), "unknown");
+        assert_eq!(alias_no_dcc_text(Some(true)), "true");
+        assert_eq!(alias_no_dcc_text(Some(false)), "false");
     }
 }

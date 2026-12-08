@@ -333,7 +333,21 @@ pub fn create_present(
     desc: &TextureDesc,
     present: Option<&[bool]>,
 ) -> Result<Texture> {
-    create_present_aliased(dev, arena, None, prelude, engine, policy, id, desc, present, None)
+    create_present_aliased(
+        dev, arena, None, prelude, engine, policy, id, desc, present, None, false,
+    )
+}
+
+/// Alias-pool images made without a creation transition (their first
+/// claim's discard is it; [`create_present_aliased`]'s `claim_discards`),
+/// and with an ordered one, since the last [`take_alias_creations`].
+static ALIAS_CREATED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `(without a creation transition, with an ordered one)` since the last
+/// call (alias fix, 12-08; for `victory-gpu`'s takeover line).
+pub fn take_alias_creations() -> [u64; 2] {
+    std::array::from_fn(|i| ALIAS_CREATED[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Wave 10: [`create_present`] with optional physical-page render-target
@@ -341,6 +355,15 @@ pub fn create_present(
 /// `vkQueueBindSparse` into `ImageArena`'s [`AliasPool`]. Falls back cleanly
 /// to a normal `ImageArena` allocation if `alias_keys` is `None` or the image
 /// cannot use the alias pool.
+///
+/// `claim_discards` (alias fix, 12-08): the caller discards (`UNDEFINED ->
+/// GENERAL`, after all earlier work on the queue) every pooled image ahead
+/// of its first use, so a pooled image gets no creation transition. That
+/// transition is a write of every tile the image is bound to, made at the
+/// next submission whatever the title is doing on those tiles then (other
+/// targets' live data). Without it, a pooled image's creation transition is
+/// ordered after the queue's earlier work ([`crate::sync::Prelude::
+/// add_aliased_image`]).
 #[allow(clippy::too_many_arguments)]
 pub fn create_present_aliased(
     dev: &Device,
@@ -353,6 +376,7 @@ pub fn create_present_aliased(
     desc: &TextureDesc,
     present: Option<&[bool]>,
     alias_keys: Option<&[(usize, usize)]>,
+    claim_discards: bool,
 ) -> Result<Texture> {
     let present = present
         .filter(|p| p.len() == desc.mips as usize && residency_eligible(desc.usage))
@@ -370,8 +394,16 @@ pub fn create_present_aliased(
     // The one UNDEFINED -> GENERAL transition, and the zero fill (block
     // compressed images are filled by their upload instead; aliased targets
     // skip the zero fill so creating target B doesn't clobber live pages of
-    // target A).
-    prelude.add_image(image, image_aspect(info.vk), !aliased && info.block == (1, 1));
+    // target A, and their transition is the first claim's discard or waits
+    // for the queue's earlier work: see `claim_discards`).
+    if !aliased {
+        prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
+    } else if claim_discards {
+        ALIAS_CREATED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        prelude.add_aliased_image(image, image_aspect(info.vk));
+        ALIAS_CREATED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if is_depth(info.vk) {
         say_depth_image("made", image, id, [0; 3]);
     }
@@ -520,6 +552,27 @@ fn sparse_aliased() -> bool {
     })
 }
 
+static ALIAS_NO_DCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether the alias pool's targets are made without compression, once the
+/// first was made (`None` before; [`Device::alias_no_dcc`]).
+pub fn alias_no_dcc() -> Option<bool> {
+    ALIAS_NO_DCC.get().copied()
+}
+
+/// One line at the first alias-pool image: whether pooled targets are made
+/// without compression ([`Device::alias_no_dcc`]).
+fn say_alias_no_dcc(no_dcc: bool) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let _ = ALIAS_NO_DCC.set(no_dcc);
+        tracing::info!(
+            alias_no_dcc = no_dcc,
+            "vk alias pool: targets made without compression (VK_IMAGE_COMPRESSION_DISABLED_EXT, VICTORY_VK_ALIAS_NO_DCC; needs VK_EXT_image_compression_control)"
+        );
+    });
+}
+
 /// Wave 10: creates a 2D single-mip single-layer render/depth/UAV target with
 /// `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | ALIAS_BIT` (and `SPARSE_ALIASED_BIT`
 /// with [`sparse_aliased`]) and binds its opaque 64 KiB
@@ -563,6 +616,12 @@ fn make_image_aliased(
         flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
     }
     let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&list);
+    // Alias fix (12-08): no compression state of the image's own over tiles
+    // other images write ([`Device::alias_no_dcc`]).
+    let no_dcc = dev.alias_no_dcc();
+    say_alias_no_dcc(no_dcc);
+    let mut compression =
+        vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
     let mut ci = vk::ImageCreateInfo::default()
         .flags(flags)
         .image_type(vk::ImageType::TYPE_2D)
@@ -577,6 +636,9 @@ fn make_image_aliased(
         .initial_layout(vk::ImageLayout::UNDEFINED);
     if !list.is_empty() {
         ci = ci.push_next(&mut format_list);
+    }
+    if no_dcc {
+        ci = ci.push_next(&mut compression);
     }
     let d = &dev.device;
     // SAFETY: valid create info; destroyed below on fallback/error.

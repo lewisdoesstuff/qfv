@@ -512,12 +512,29 @@ impl Tracker {
     }
 }
 
+/// The source scope of a creation transition: none for a fresh image of its
+/// own memory; for an alias-pool image ([`Prelude::add_aliased_image`]), all
+/// earlier work of the queue (the transition may write every tile the image
+/// is bound to, and other images' data was there).
+fn creation_src(ordered: bool) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    if ordered {
+        (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        )
+    } else {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    }
+}
+
 #[derive(Debug)]
 enum PreludeItem {
     Image {
         image: vk::Image,
         aspect: vk::ImageAspectFlags,
         zero: bool,
+        /// Waits for the queue's earlier work (an alias-pool image).
+        ordered: bool,
     },
     BufferZero {
         buffer: vk::Buffer,
@@ -546,6 +563,28 @@ impl Prelude {
                 image,
                 aspect,
                 zero,
+                ordered: false,
+            });
+    }
+
+    /// [`Prelude::add_image`] for an image on the alias pool's tiles (no
+    /// zero fill): its `UNDEFINED -> GENERAL` waits for all earlier work on
+    /// the queue that records it. A layout transition may write all memory
+    /// bound to the image, and other images may hold live data on these
+    /// tiles; the plain creation transition (no source scope) could run
+    /// concurrently with the work still writing or reading them (alias fix,
+    /// 12-08: run 1642's one frame of sunlight dropout with takeovers off).
+    /// With takeovers on, `victory-gpu` gives a pooled image no creation
+    /// transition at all: its first claim's discard is it.
+    pub fn add_aliased_image(&self, image: vk::Image, aspect: vk::ImageAspectFlags) {
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(PreludeItem::Image {
+                image,
+                aspect,
+                zero: false,
+                ordered: true,
             });
     }
 
@@ -619,10 +658,15 @@ impl Prelude {
         let to_general: Vec<_> = items
             .iter()
             .filter_map(|i| match *i {
-                PreludeItem::Image { image, aspect, .. } => Some(
+                PreludeItem::Image {
+                    image,
+                    aspect,
+                    ordered,
+                    ..
+                } => Some(
                     vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(S::NONE)
-                        .src_access_mask(A::NONE)
+                        .src_stage_mask(creation_src(ordered).0)
+                        .src_access_mask(creation_src(ordered).1)
                         .dst_stage_mask(S::CLEAR | S::ALL_COMMANDS)
                         .dst_access_mask(A::TRANSFER_WRITE)
                         .old_layout(vk::ImageLayout::UNDEFINED)
@@ -649,6 +693,7 @@ impl Prelude {
                         image,
                         aspect,
                         zero: true,
+                        ..
                     } => {
                         if aspect
                             .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
@@ -1179,6 +1224,29 @@ mod tests {
     use super::*;
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
+
+    #[test]
+    fn vk_cpu_an_alias_pool_creation_transition_waits_for_the_queue_and_others_do_not() {
+        // Alias fix (12-08): a pooled image's transition writes tiles other
+        // targets used; it waits for every earlier command of the queue.
+        let p = Prelude::default();
+        p.add_image(vk::Image::null(), vk::ImageAspectFlags::COLOR, true);
+        p.add_aliased_image(vk::Image::null(), vk::ImageAspectFlags::DEPTH);
+        let items = p.items.lock().unwrap();
+        let ordered: Vec<(bool, bool)> = items
+            .iter()
+            .map(|i| match *i {
+                PreludeItem::Image { zero, ordered, .. } => (zero, ordered),
+                PreludeItem::BufferZero { .. } => unreachable!(),
+            })
+            .collect();
+        // The plain image keeps its zero fill; the pooled one has none.
+        assert_eq!(ordered, [(true, false), (false, true)]);
+        assert_eq!(creation_src(false), (S::NONE, A::NONE));
+        let (s, a) = creation_src(true);
+        assert_eq!(s, S::ALL_COMMANDS);
+        assert!(a.contains(A::MEMORY_READ | A::MEMORY_WRITE));
+    }
 
     #[test]
     fn vk_cpu_the_loss_hook_runs_once_after_the_report() {

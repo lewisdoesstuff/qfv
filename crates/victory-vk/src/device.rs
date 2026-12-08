@@ -114,6 +114,10 @@ pub struct Feats {
     /// Per-stage robustness (D3, 12-02): only stages that read title root
     /// SRV/UAVs are robust; every other stage turns it off.
     pub prob: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
+    /// Per-image compression control (alias fix, 12-08): the alias pool's
+    /// targets are made with compression off where the card allows it
+    /// ([`Device::alias_no_dcc`]).
+    pub compress: vk::PhysicalDeviceImageCompressionControlFeaturesEXT<'static>,
     pub heap: DescriptorHeapFeatures,
 }
 
@@ -193,7 +197,7 @@ impl Feats {
             (&raw mut self.v12).cast(),
             (&raw mut self.v13).cast(),
         ];
-        let opt: [(&str, *mut c_void); 20] = [
+        let opt: [(&str, *mut c_void); 21] = [
             // The KHR extension (promoted from NV: same structure and sType; ash 0.38 names the NV one).
             (
                 "VK_KHR_compute_shader_derivatives",
@@ -245,6 +249,10 @@ impl Feats {
                 (&raw mut self.diag).cast(),
             ),
             ("VK_EXT_pipeline_robustness", (&raw mut self.prob).cast()),
+            (
+                "VK_EXT_image_compression_control",
+                (&raw mut self.compress).cast(),
+            ),
         ];
         for (name, p) in opt {
             if has(name) {
@@ -426,6 +434,7 @@ impl Feats {
             priority.memory_priority,
             pos_fetch.ray_tracing_position_fetch,
             diag.diagnostics_config,
+            compress.image_compression_control,
             heap.descriptor_heap,
         );
         on
@@ -475,7 +484,8 @@ impl Feats {
             priority,
             pos_fetch,
             diag,
-            prob
+            prob,
+            compress
         );
         out
     }
@@ -584,6 +594,10 @@ pub const WANTED: &[&str] = &[
     // Main 12-03 (run 1213): the title's conservative-raster pipelines were
     // refused ("not enabled"); `shader::pipeline` already chains the state.
     "VK_EXT_conservative_rasterization",
+    // Alias fix (12-08): the alias pool's targets with compression off
+    // (`Device::alias_no_dcc`). Not on the 5070 Ti (driver 621.40), so its
+    // cache key is unchanged there; a card that has it re-warms once.
+    "VK_EXT_image_compression_control",
 ];
 
 /// The resource descriptor buffers a recording binds at once: the heap and the
@@ -908,6 +922,11 @@ impl Device {
         }
         let pipe_exec = on("VK_KHR_pipeline_executable_properties")
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
+        tracing::info!(
+            extension = on("VK_EXT_image_compression_control"),
+            feature = feats.compress.image_compression_control == vk::TRUE,
+            "vk: VK_EXT_image_compression_control (alias pool targets without compression, VICTORY_VK_ALIAS_NO_DCC)"
+        );
         crate::sync::set_fault_source(crate::sync::FaultSource {
             device: device.clone(),
             fault: (on("VK_EXT_device_fault") && feats.fault.device_fault != 0)
@@ -953,6 +972,33 @@ impl Device {
 
     pub fn has(&self, ext: &str) -> bool {
         self.exts.contains(ext)
+    }
+
+    /// Whether the alias pool's targets are made with compression off
+    /// (`VkImageCompressionControlEXT`, `VK_IMAGE_COMPRESSION_DISABLED_EXT`):
+    /// `VICTORY_VK_ALIAS_NO_DCC` (on; `=0` off) and a device with
+    /// `VK_EXT_image_compression_control` enabled and its feature on.
+    ///
+    /// Why (alias fix, 12-08): two images on one pool tile share its bytes
+    /// but not the card's per-image compression state, so a target reading
+    /// or blending over tiles another target wrote reads them through stale
+    /// compression state (16x8 / 32x16 blocks, runs 1616-1643). Without
+    /// compression there is no such state, only bytes. The 5070 Ti (driver
+    /// 621.40) does not have the extension, and its `HOST_TRANSFER` usage
+    /// (which the spec ties to compression) is refused with
+    /// `SPARSE_BINDING` (`ERROR_FORMAT_NOT_SUPPORTED`, every pooled
+    /// format): there this is `false` and the takeover discards stay the
+    /// fix.
+    pub fn alias_no_dcc(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let wanted =
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_NO_DCC").map_or(true, |v| v != "0"));
+        wanted
+            && self
+                .enabled
+                .iter()
+                .any(|e| e == "VK_EXT_image_compression_control")
+            && self.feats.compress.image_compression_control == vk::TRUE
     }
 
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -1127,7 +1173,9 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    use super::{Feats, WANTED};
     use crate::testkit::Kit;
+    use ash::vk;
 
     /// The device comes up VVL-clean with the allowlist, the surface rule and
     /// the frozen extension set; prints what the card has that the allowlist
@@ -1167,6 +1215,33 @@ mod tests {
                 >= super::MIN_RESOURCE_DESCRIPTOR_BUFFER_BINDINGS
         );
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_image_compression_control_is_allowed_and_chained_only_with_its_extension() {
+        // Alias fix (12-08): the feature is on where the card has it, and its
+        // structure joins the feature chain only with the extension.
+        let mut have = Box::<Feats>::default();
+        have.compress.image_compression_control = vk::TRUE;
+        let on = Feats::allowed(&have);
+        assert_eq!(on.compress.image_compression_control, vk::TRUE);
+        assert!(Feats::dropped(&have, &on).is_empty());
+        let chained = |f: &mut Feats, with: bool| {
+            let has = move |n: &str| with && n == "VK_EXT_image_compression_control";
+            let mut p = f.link(&has, false) as *const vk::BaseOutStructure<'static>;
+            let want = (&raw const f.compress).cast::<vk::BaseOutStructure<'static>>();
+            let mut found = false;
+            while !p.is_null() {
+                found |= p == want;
+                // SAFETY: `link` chained `f`'s own structures.
+                p = unsafe { (*p).p_next }.cast_const();
+            }
+            found
+        };
+        let mut f = Box::<Feats>::default();
+        assert!(chained(&mut *f, true));
+        assert!(!chained(&mut *f, false));
+        assert!(WANTED.contains(&"VK_EXT_image_compression_control"));
     }
 }
 

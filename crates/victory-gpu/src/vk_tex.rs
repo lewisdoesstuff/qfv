@@ -844,6 +844,11 @@ impl TexCard for BackendTexCard {
             desc,
             present,
             alias_keys,
+            // Alias fix (12-08): with takeovers on, a pooled image's first
+            // claim discards it ahead of its first use, so it gets no
+            // creation transition (a write of its tiles at an arbitrary
+            // point, over other targets' live data).
+            crate::vk_alias_own::on(),
         )
         .map_err(|e| e.to_string())
     }

@@ -4276,8 +4276,10 @@ fn alias_preludes_placed(
     crate::vk_alias_own::place_live(&slots, |i, bits| {
         let k = &holds[i];
         bits.or(k.alias.used_bits());
-        // Reads too (the textures the list holds): a discard must not move
-        // ahead of a list that samples another image on its tiles.
+        // Reads too, as far as they are known (the textures the list holds:
+        // targets, copy operands, resources its barriers name). Sampled
+        // reads are not held, which is why this placement is off by
+        // default (`vk_alias_own::batch_on`).
         for h in k.held.iter() {
             if let Some(a) = h.snap.alias() {
                 bits.set(a.slot);
