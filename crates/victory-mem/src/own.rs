@@ -38,7 +38,7 @@
 //! at mission1's world entry. Internal mutex + condvar; every method takes
 //! `&self` (called from the submitting thread and from CPU readers).
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{SwitchHashMap as HashMap, SwitchHashSet as HashSet};
 use std::time::{Duration, Instant};
 
 use crate::log::WriteLog;
@@ -182,7 +182,7 @@ impl State {
 /// The pages `runs` cover from byte 0 to byte `PAGE` (the union of the runs
 /// on a page counts, so two halves make a whole page).
 fn whole_pages(runs: &[PhysRange]) -> HashSet<PhysPage> {
-    let mut by_page: HashMap<PhysPage, Vec<(u64, u64)>> = HashMap::new();
+    let mut by_page: HashMap<PhysPage, Vec<(u64, u64)>> = HashMap::default();
     for r in runs {
         if r.len > 0 {
             let start = u64::from(r.offset);
@@ -326,9 +326,9 @@ impl OwnershipTable {
             let covered = if overwrite {
                 whole_pages(runs)
             } else {
-                HashSet::new()
+                HashSet::default()
             };
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let mut st = self.lock();
             for r in runs {
                 if r.len == 0 || !seen.insert(r.page) {

@@ -64,7 +64,7 @@
 //!
 //! Counters are exact: they change under the same lock as the state.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{SwitchHashMap as HashMap, SwitchHashSet as HashSet};
 
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -634,8 +634,8 @@ impl GuardTable {
     pub fn new() -> GuardTable {
         GuardTable {
             inner: Mutex::new(Inner {
-                pages: HashMap::new(),
-                hot_pages: HashSet::new(),
+                pages: HashMap::default(),
+                hot_pages: HashSet::default(),
                 sub: 0,
                 frame: None,
                 sub_frame: None,

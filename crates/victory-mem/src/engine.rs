@@ -1377,11 +1377,10 @@ impl Engine {
         // card's keeps the hashes of its first claim: since then only the
         // card, and pushes of the title's own bytes, changed it).
         if block_hash_on() {
-            let fresh: Vec<PhysPage> = pages
-                .iter()
-                .copied()
-                .filter(|p| matches!(self.owners.owner(*p), crate::own::Owner::Cpu))
-                .collect();
+            // The CPU-owned ones, under one hold of the ownership lock (the
+            // title's fault handlers take it too).
+            let mut fresh: Vec<PhysPage> = pages.clone();
+            self.owners.retain_cpu_owned(&mut fresh);
             let (fresh, from_card): (Vec<PhysPage>, Vec<PhysPage>) = fresh
                 .into_iter()
                 .partition(|p| based.binary_search(p).is_err());
