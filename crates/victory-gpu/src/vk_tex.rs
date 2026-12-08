@@ -1328,6 +1328,10 @@ pub(crate) struct VkTexture {
     cur: RwLock<Arc<TexImage>>,
     /// Wave 23: raw handle of `cur.image`, readable lock-free by `texture_view_fast`.
     cur_image: AtomicU64,
+    /// T2.1b: [`VkTexture::swap_image`] calls so far (bumped before the
+    /// image changes). XLAT-2's texture entries keep it with the image they
+    /// wrote: a swap (even one back to a reused handle) drops them.
+    swaps: AtomicU32,
     /// `cur`'s `first_level`, readable without the lock (`note_use`'s test
     /// "not fully resident").
     first: AtomicU32,
@@ -1442,6 +1446,13 @@ impl VkTexture {
         vk::Handle::from_raw(self.cur_image.load(Relaxed))
     }
 
+    /// T2.1b: see the field (read before the image a translation is made
+    /// from: a swap between the two leaves an old count with a new image).
+    #[inline]
+    pub(crate) fn swap_gen(&self) -> u32 {
+        self.swaps.load(Acquire)
+    }
+
     /// The finest level the current image holds (0: every level).
     pub(crate) fn first_level(&self) -> u32 {
         self.first.load(Relaxed)
@@ -1455,6 +1466,7 @@ impl VkTexture {
         let first = new.first_level;
         let raw_img = vk::Handle::as_raw(new.image);
         let new = TexImage::new(new, self.dead.clone());
+        self.swaps.fetch_add(1, AcqRel);
         let old = std::mem::replace(
             &mut *self.cur.write().unwrap_or_else(|e| e.into_inner()),
             new,
@@ -2656,6 +2668,7 @@ impl Textures {
             key,
             first: AtomicU32::new(made.first_level),
             cur_image: AtomicU64::new(vk::Handle::as_raw(made.image)),
+            swaps: AtomicU32::new(0),
             queued: AtomicBool::new(false),
             cur: RwLock::new(TexImage::new(made, self.dead.clone())),
             last: OnceLock::new(),

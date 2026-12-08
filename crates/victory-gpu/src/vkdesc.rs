@@ -1070,6 +1070,8 @@ pub(crate) fn sync_page_fast(
     // XLAT-2 replaces the per-thread cache while on (the address epochs
     // are stamped from the first page it is on).
     let xlat2 = xlat_ok && xlat2_on();
+    // T2.1b: texture views too (`VICTORY_VK_XLAT2_TEX`, on with XLAT-2).
+    let xlat2_tex = xlat2 && xlat2_tex_on();
     if xlat2 && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
@@ -1173,11 +1175,21 @@ pub(crate) fn sync_page_fast(
             None
         };
         let mut checking: Option<Xlat> = None;
+        let mut checking_tex: Option<TexXlat> = None;
+        // Texture views are kept for view table entries only (a placed
+        // view's texture is looked up by its memory each time).
+        let tex_at = xlat2_tex && matches!(x2at, Some(xlat2::At::Dense(_)));
         if let (Some(key), Some(at)) = (xkey, x2at) {
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            // The buffer cache's miss, counted if the texture cache has
+            // nothing either; the texture cache is asked when the buffer one
+            // has nothing for the key.
+            let mut missed: Option<usize> = None;
+            let mut ask_tex = tex_at && tex_xlat_plain_before(before_raw);
             if xlat_plain_before(before_raw) {
                 match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
                     Ok(x) if crate::descriptor::record_still_names(words) => {
+                        ask_tex = false;
                         if xlat2_check_due() {
                             checking = Some(x);
                         } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
@@ -1188,14 +1200,45 @@ pub(crate) fn sync_page_fast(
                         }
                     }
                     Ok(_) => {
-                        m.x2[xlat2::MISSES] += 1;
-                        m.x2[xlat2::MISS_GONE] += 1;
+                        ask_tex = false;
+                        missed = Some(xlat2::MISS_GONE);
                     }
                     Err(why) => {
-                        m.x2[xlat2::MISSES] += 1;
-                        m.x2[why.counter()] += 1;
+                        ask_tex &= why == xlat2::Why::Absent;
+                        missed = Some(why.counter());
                     }
                 }
+            }
+            if ask_tex {
+                match XLAT2_TEX.lookup::<TexXlat>(at, key, |_, _, _| true) {
+                    Ok(x) if crate::descriptor::record_still_names(words) => {
+                        if xlat2_check_due() {
+                            checking_tex = Some(x);
+                        } else {
+                            match tex_xlat_apply(b, index as u32, words, &x) {
+                                Ok(()) => {
+                                    if before_raw & HAS_STRIDE != 0 {
+                                        b.strides.clear(index as u32);
+                                    }
+                                    meta.seen.store(fp, Relaxed);
+                                    m.x2[xlat2::TEX_HITS] += 1;
+                                    m.paths[P_XLAT2] += 1;
+                                    continue;
+                                }
+                                Err(TexMiss::Gone) => m.x2[xlat2::TEX_GONE] += 1,
+                                Err(TexMiss::Stale) => m.x2[xlat2::TEX_STALE] += 1,
+                                Err(TexMiss::Refused) => m.x2[xlat2::TEX_REFUSED] += 1,
+                            }
+                        }
+                    }
+                    Ok(_) => m.x2[xlat2::TEX_GONE] += 1,
+                    Err(xlat2::Why::Busy) => m.x2[xlat2::TEX_BUSY] += 1,
+                    Err(_) => {}
+                }
+            }
+            if let Some(c) = missed {
+                m.x2[xlat2::MISSES] += 1;
+                m.x2[c] += 1;
             }
         } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
             let owner = std::sync::Arc::as_ptr(s) as usize;
@@ -1237,12 +1280,30 @@ pub(crate) fn sync_page_fast(
             record_view_split(look_ns, bucket, t_w.elapsed().as_nanos() as u64);
         } else if let Some(key) = xkey {
             let mut out = None;
+            let mut tex_out = None;
             // The table the translation is made in (a resolve that binds a
             // missing arena keeps its number; one that changed it: not kept).
             let ver = snap.as_deref().map(|s| s.seq());
-            bucket = write_view_out(b, index as u32, view, snap.as_deref_mut(), Some(&mut out));
+            bucket = write_view_out(
+                b,
+                index as u32,
+                view,
+                snap.as_deref_mut(),
+                Some(&mut out),
+                tex_at.then_some(&mut tex_out),
+            );
             if let Some(kept) = checking {
                 xlat2_check(words, &kept, out.as_ref(), &mut m);
+            }
+            if let Some(kept) = checking_tex {
+                xlat2_tex_check(
+                    words,
+                    &kept,
+                    tex_out.as_ref(),
+                    meta.kind.load(Relaxed),
+                    meta.tex.load(Relaxed),
+                    &mut m,
+                );
             }
             // Kept for the address table the descriptor was resolved in (a
             // resolve may have taken a newer one), while the record still
@@ -1255,8 +1316,16 @@ pub(crate) fn sync_page_fast(
                     && XLAT2.put(at, key, ver, &x)
                 {
                     m.x2[xlat2::FILLS] += 1;
+                } else if let (Some(x), true) = (tex_out, tex_at)
+                    && crate::descriptor::record_still_names(words)
+                    && XLAT2_TEX.put(at, key, 0, &x)
+                {
+                    m.x2[xlat2::TEX_FILLS] += 1;
                 } else if out.is_none() {
                     m.x2[xlat2::UNKEPT_NONE] += 1;
+                    if bucket == 2 {
+                        m.x2[xlat2::TEX_UNKEPT] += 1;
+                    }
                 } else {
                     m.x2[xlat2::UNKEPT_OTHER] += 1;
                 }
@@ -1513,6 +1582,262 @@ fn xlat2_check(words: [u32; 3], kept: &Xlat, full: Option<&Xlat>, m: &mut SyncMe
     }
 }
 
+/// T2.1b: what [`texture_view_fast`] wrote for a texture view record, when
+/// that is the whole of it: the image descriptor of the texture made for
+/// resource `resource` (`vk_tex`'s `TexKey::Resource`), the texture's id
+/// and swap count, and the image the descriptor names. Its view (in the
+/// view cache) lives while the image is the texture's (`forget_image` runs
+/// only after a swap or the texture's end), so a hit checks, under the
+/// slot's reverse-map shard as the full path does, that the texture of the
+/// key is still this one, on this image, with no swap since; and then does
+/// the full path's bookkeeping (view index, reverse map, kind, `note_use`,
+/// `on_named`). Run 1660: 8.92M of 10.34M XLAT-2 misses per 10 s were
+/// texture views.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TexXlat {
+    resource: usize,
+    texture_id: u64,
+    swaps: u32,
+    image: vk::Image,
+    bytes: victory_vk::desc::DescBytes,
+    unordered: bool,
+}
+
+/// The swap count's bits a [`TexXlat`] keeps (a hit also needs the image).
+const TEX_SWAP_MASK: u32 = (1 << 24) - 1;
+/// The descriptor bytes a [`TexXlat`] keeps (the heap's stride, 16 B: the
+/// heap refuses a wider one).
+const TEX_DESC_MAX: usize = 16;
+
+impl TexXlat {
+    /// What a write of `t`'s current image would keep (tests: the sync
+    /// keeps what [`texture_view_fast`] wrote).
+    #[cfg(test)]
+    pub(crate) fn of(
+        resource: usize,
+        t: &VkTexture,
+        unordered: bool,
+        bytes: victory_vk::desc::DescBytes,
+    ) -> TexXlat {
+        let swaps = t.swap_gen();
+        TexXlat {
+            resource,
+            texture_id: t.id(),
+            swaps,
+            image: t.texture().image,
+            bytes,
+            unordered,
+        }
+    }
+
+    /// This, naming `image` (tests: a swap back to a reused handle).
+    #[cfg(test)]
+    pub(crate) fn with_image(self, image: vk::Image) -> TexXlat {
+        TexXlat { image, ..self }
+    }
+
+    /// Whether what was kept still holds for `t`, the texture its key has
+    /// now: the same texture (ids are never reused; a released key's next
+    /// texture is another), no swap since (WP-20b's grow and shrink, the
+    /// alias-private move: each is a [`VkTexture::swap_image`]), still on the
+    /// kept image, and no twin an unordered view would name instead. Asked
+    /// under the slot's reverse-map shard: a swap after it re-points the
+    /// slot, which waits for the shard.
+    pub(crate) fn holds_for(&self, t: &VkTexture) -> bool {
+        t.id() == self.texture_id
+            && t.swap_gen() & TEX_SWAP_MASK == self.swaps & TEX_SWAP_MASK
+            && t.current_image() == self.image
+            && !(self.unordered && t.twin().is_some())
+    }
+}
+
+impl PartialEq for TexXlat {
+    fn eq(&self, o: &Self) -> bool {
+        self.resource == o.resource
+            && self.texture_id == o.texture_id
+            && self.swaps & TEX_SWAP_MASK == o.swaps & TEX_SWAP_MASK
+            && self.image == o.image
+            && self.bytes.as_slice() == o.bytes.as_slice()
+            && self.unordered == o.unordered
+    }
+}
+
+/// XLAT-2's packing of a texture view: the span words carry the image and
+/// the resource, then `[texture id | swaps << 32 | len << 56 | unordered <<
+/// 61, descriptor bytes 0..8, 8..16]` (the swap count's low 24 bits).
+impl xlat2::Pack for TexXlat {
+    fn pack(&self) -> Option<(u64, u64, [u64; xlat2::WORDS])> {
+        let len = usize::from(self.bytes.len);
+        let id = u32::try_from(self.texture_id).ok()?;
+        if len > TEX_DESC_MAX || id == 0 {
+            return None;
+        }
+        // Only the descriptor's own bytes (what follows them is not kept).
+        let mut d = [0u8; TEX_DESC_MAX];
+        d[..len].copy_from_slice(self.bytes.as_slice());
+        let (a, b) = (
+            u64::from_le_bytes(d[..8].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(d[8..].try_into().unwrap_or([0; 8])),
+        );
+        Some((
+            vk::Handle::as_raw(self.image),
+            self.resource as u64,
+            [
+                u64::from(id)
+                    | u64::from(self.swaps & TEX_SWAP_MASK) << 32
+                    | (len as u64) << 56
+                    | u64::from(self.unordered) << 61,
+                a,
+                b,
+            ],
+        ))
+    }
+
+    fn unpack(start: u64, len: u64, w: [u64; xlat2::WORDS]) -> Option<Self> {
+        let n = ((w[0] >> 56) & 0x1F) as usize;
+        let id = w[0] as u32;
+        if n > TEX_DESC_MAX || id == 0 || start == 0 {
+            return None;
+        }
+        let mut bytes = victory_vk::desc::DescBytes {
+            bytes: [0; 32],
+            len: n as u8,
+        };
+        bytes.bytes[..8].copy_from_slice(&w[1].to_le_bytes());
+        bytes.bytes[8..16].copy_from_slice(&w[2].to_le_bytes());
+        bytes.bytes[n..].fill(0);
+        Some(TexXlat {
+            resource: usize::try_from(len).ok()?,
+            texture_id: u64::from(id),
+            swaps: ((w[0] >> 32) as u32) & TEX_SWAP_MASK,
+            image: vk::Handle::from_raw(start),
+            bytes,
+            unordered: (w[0] >> 61) & 1 != 0,
+        })
+    }
+}
+
+/// The process's XLAT-2 texture cache (view table entries only).
+static XLAT2_TEX: xlat2::DenseXlat = xlat2::DenseXlat::new();
+
+/// `VICTORY_VK_XLAT2_TEX=0` keeps texture views out of XLAT-2 (on with it
+/// by default; flippable in an in-run A/B: what was kept is checked against
+/// the texture at each hit).
+fn xlat2_tex_on() -> bool {
+    crate::toggled!("VICTORY_VK_XLAT2_TEX", on)
+}
+
+/// Whether a slot whose kind byte is `before_raw` can take a [`TexXlat`]
+/// without the slow path: it pins no title range and has no texel
+/// descriptor, BDA record or acceleration structure (an image or a buffer
+/// before is fine: the hit moves the view index and the reverse map as the
+/// full path does; a strides entry is cleared by the caller).
+#[inline]
+fn tex_xlat_plain_before(before_raw: u8) -> bool {
+    before_raw & (HAS_TITLE | HAS_TEXEL | HAS_REC | HAS_ACCEL) == 0
+}
+
+/// Why a kept texture translation was not written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TexMiss {
+    /// The record no longer names the view it was kept for.
+    Gone,
+    /// The key's texture is another, gone, swapped, or on another image.
+    Stale,
+    /// The heap refused the descriptor.
+    Refused,
+}
+
+/// Writes the kept `x` into view slot `slot` for record `words` (kind byte
+/// `before_raw`, [`tex_xlat_plain_before`]), as [`texture_view_fast`] would:
+/// the texture's use stamp, then under the slot's reverse-map shard the
+/// check that the key's texture is `x`'s on `x`'s image with no swap since,
+/// the view index, the descriptor, the reverse map and the slot's kind; the
+/// rest after the lock. Nothing written on an error.
+fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Result<(), TexMiss> {
+    let view = crate::descriptor::view_of_words(words).ok_or(TexMiss::Gone)?;
+    let names = match &view {
+        View::Shader(r, _) => !x.unordered && *r == x.resource,
+        View::Unordered(r, _, _) => x.unordered && *r == x.resource,
+        _ => false,
+    };
+    if !names {
+        return Err(TexMiss::Gone);
+    }
+    let key = TexKey::Resource(x.resource);
+    let t = crate::vk_tex::global().lookup(&key).ok_or(TexMiss::Stale)?;
+    if t.id() != x.texture_id {
+        return Err(TexMiss::Stale);
+    }
+    crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
+    let kind = image_kind(x.unordered);
+    let (slot_named, old) = {
+        let mut rev = rev_slot(slot);
+        if !x.holds_for(&t) {
+            return Err(TexMiss::Stale);
+        }
+        b.views.note_slot(x.image, slot, kind);
+        // The index moved on a refusal: the full path that follows writes
+        // the slot.
+        let old = b
+            .heap
+            .write_image_fast(slot, &x.bytes, false)
+            .map_err(|_| TexMiss::Refused)?;
+        let named = name_texture_slot(
+            &mut rev,
+            slot,
+            Some(key),
+            &view,
+            x.unordered,
+            t.id(),
+            Fill::Image(x.image),
+        );
+        (named, old)
+    };
+    finish_texture_slot(
+        b,
+        slot,
+        Some(key),
+        Some(&t),
+        Fill::Image(x.image),
+        slot_named,
+        old,
+    );
+    Ok(())
+}
+
+/// The checker's verdict on a texture hit `kept` whose full path gave
+/// `full` and left the slot's kind byte `raw` and texture id `tex_id`.
+fn xlat2_tex_check(
+    words: [u32; 3],
+    kept: &TexXlat,
+    full: Option<&TexXlat>,
+    raw: u8,
+    tex_id: u32,
+    m: &mut SyncMeters,
+) {
+    let same = full == Some(kept)
+        && raw == code(image_kind(kept.unordered))
+        && u64::from(tex_id) == kept.texture_id;
+    if same {
+        m.x2[xlat2::TEX_CHECK_OK] += 1;
+        return;
+    }
+    m.x2[xlat2::CHECK_BAD] += 1;
+    m.x2[xlat2::TEX_CHECK_BAD] += 1;
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(
+            ?words,
+            ?kept,
+            ?full,
+            raw,
+            tex_id,
+            "vk: XLAT-2 check: the kept texture translation differs from the full path's"
+        );
+    }
+}
+
 /// M6: changed-record paths of [`sync_page_fast`] (counts only).
 pub(crate) const CHG_PATHS: [&str; 13] = [
     "unch",
@@ -1592,8 +1917,9 @@ pub(crate) fn xlat2_line() -> Option<String> {
     let c: [u64; xlat2::N_COUNTS] = std::array::from_fn(|i| xlat2::COUNTS[i].swap(0, Relaxed));
     (c.iter().any(|&v| v != 0)).then(|| {
         format!(
-            "hits={} fills={} misses={} check_ok={} check_bad={} bad=[cbv={} storage={} texel={} none={}] \
-             miss=[absent={} stale={} busy={} gone={}] unkept=[none={} other={}]",
+            "hits={} fills={} misses={} check_ok={} check_bad={} bad=[cbv={} storage={} texel={} none={} tex={}] \
+             miss=[absent={} stale={} busy={} gone={}] unkept=[none={} other={}] \
+             tex=[hits={} fills={} stale={} gone={} busy={} refused={} unkept={} check_ok={} check_bad={}]",
             c[xlat2::HITS],
             c[xlat2::FILLS],
             c[xlat2::MISSES],
@@ -1603,12 +1929,22 @@ pub(crate) fn xlat2_line() -> Option<String> {
             c[xlat2::BAD_BY_KIND + 1],
             c[xlat2::BAD_BY_KIND + 2],
             c[xlat2::BAD_BY_KIND + 3],
+            c[xlat2::TEX_CHECK_BAD],
             c[xlat2::MISS_BY_WHY],
             c[xlat2::MISS_BY_WHY + 1],
             c[xlat2::MISS_BY_WHY + 2],
             c[xlat2::MISS_GONE],
             c[xlat2::UNKEPT_NONE],
             c[xlat2::UNKEPT_OTHER],
+            c[xlat2::TEX_HITS],
+            c[xlat2::TEX_FILLS],
+            c[xlat2::TEX_STALE],
+            c[xlat2::TEX_GONE],
+            c[xlat2::TEX_BUSY],
+            c[xlat2::TEX_REFUSED],
+            c[xlat2::TEX_UNKEPT],
+            c[xlat2::TEX_CHECK_OK],
+            c[xlat2::TEX_CHECK_BAD],
         )
     })
 }
@@ -3317,15 +3653,19 @@ fn fill(
 /// keeps the slot, and the next [`repoint`] of the key fills it), as
 /// unsupported when the texture cannot show the record.
 pub(crate) fn texture_view(b: &Backend, slot: u32, view: &View, unordered: bool) -> bool {
-    texture_view_fast(b, slot, view, unordered, true)
+    texture_view_fast(b, slot, view, unordered, true, None)
 }
 
+/// [`texture_view`]; `out` gets what was written when XLAT-2 can keep it
+/// ([`TexXlat`]: an image descriptor of a resource's texture, made on the
+/// pre-resolved path, no twin).
 fn texture_view_fast(
     b: &Backend,
     slot: u32,
     view: &View,
     unordered: bool,
     had_title: bool,
+    out: Option<&mut Option<TexXlat>>,
 ) -> bool {
     let source = texture_source(view);
     // The texture, made on first use, with no lock of ours held.
@@ -3336,6 +3676,10 @@ fn texture_view_fast(
             .lookup(&s.key)
             .or_else(|| table.get_or_create(s.key, &s.desc, s.address).ok())
     });
+    // T2.1b: the texture's swap count, read before its image (a swap in
+    // between keeps an old count with the new image: never a hit).
+    let swaps = texture.as_deref().map_or(0, |t| t.swap_gen());
+    let mut twinned = false;
     // Wave 8: pre-resolve the image view + descriptor bytes (sharded RwLock
     // read in `b.views.get`) and stamp `note_use` BEFORE acquiring the global
     // `rev()` mutex. Under `rev()`, we verify `t.texture().image == pre_image`
@@ -3348,6 +3692,7 @@ fn texture_view_fast(
         if unordered
             && let Some(tw) = t.twin()
         {
+            twinned = true;
             let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
             match tw.for_view(format) {
                 Some((img, _)) => tex = img.clone(),
@@ -3376,7 +3721,9 @@ fn texture_view_fast(
         (base_img, res)
     });
     let mut old = None;
-    let (filled, adopt, named, need_prune) = {
+    // The image and descriptor written on the pre-resolved path.
+    let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes)> = None;
+    let (filled, slot_named) = {
         let mut rev = rev_slot(slot);
         let filled = match (&texture, &pre) {
             (Some(t), Some((base_img, res))) if t.current_image() == *base_img => {
@@ -3387,6 +3734,7 @@ fn texture_view_fast(
                         match b.heap.write_image_fast(slot, bytes, had_title) {
                             Ok(o) => {
                                 old = o;
+                                wrote = Some((*img, *bytes));
                                 Fill::Image(*img)
                             }
                             Err(e) => {
@@ -3404,48 +3752,122 @@ fn texture_view_fast(
             }
             _ => fill(b, slot, view, unordered, texture.as_deref(), &mut old),
         };
-        let mut named = None;
-        match &source {
-            Some(s) => {
-                let texture_id = texture.as_ref().map_or(0, |t| t.id());
-                if rev.set(
-                    slot,
-                    Named {
-                        key: s.key,
-                        view: view.clone(),
-                        unordered,
-                        texture_id,
-                        image: match filled {
-                            Fill::Image(i) => Some(i),
-                            _ => None,
-                        },
-                    },
-                ) {
-                    named = Some((s.key, texture_id));
-                }
-            }
-            None => {
-                rev.remove(slot);
-            }
-        }
-        // Publish the image kind while holding `rev_slot(slot)` so a concurrent
-        // non-image `write_view` on this slot cannot observe `was_image == false`
-        // and leave a live descriptor in binding 2 (`heap.image`).
-        if let Some(meta) = table(false).slots.get(slot as usize) {
-            meta.kind.store(code(image_kind(unordered)), std::sync::atomic::Ordering::Release);
-        }
-        // Slots of this texture that waited for it are filled now.
-        let adopt = matches!(filled, Fill::Image(_))
-            && source.as_ref().is_some_and(|s| rev.has_pending(&s.key));
-        if rev.prune_at == 0 {
-            rev.prune_at = 512;
-        }
-        let need_prune = rev.by_slot.len() >= rev.prune_at;
-        (filled, adopt, named, need_prune)
+        let texture_id = texture.as_ref().map_or(0, |t| t.id());
+        let slot_named = name_texture_slot(
+            &mut rev,
+            slot,
+            source.as_ref().map(|s| s.key),
+            view,
+            unordered,
+            texture_id,
+            filled,
+        );
+        (filled, slot_named)
     };
-    // WP-M28: the reverse map's lock is let go; the texture may be stale (no
-    // slot named it until this write).
-    if let Some((key, id)) = named {
+    finish_texture_slot(
+        b,
+        slot,
+        source.as_ref().map(|s| s.key),
+        texture.as_ref(),
+        filled,
+        slot_named,
+        old,
+    );
+    if let (Some(out), Some((image, bytes)), Some(t), Some(s), false) =
+        (out, wrote, texture.as_deref(), source.as_ref(), twinned)
+        && let TexKey::Resource(resource) = s.key
+        && matches!(view, View::Shader(..) | View::Unordered(..))
+    {
+        *out = Some(TexXlat {
+            resource,
+            texture_id: t.id(),
+            swaps,
+            image,
+            bytes,
+            unordered,
+        });
+    }
+    matches!(filled, Fill::Image(_))
+}
+
+/// What [`name_texture_slot`] leaves for after the reverse map's lock: the
+/// key and texture a slot named first (WP-M28's `on_named`), whether slots
+/// waiting for the texture are filled now, and whether the shard is pruned.
+struct SlotNamed {
+    named: Option<(TexKey, u64)>,
+    adopt: bool,
+    need_prune: bool,
+}
+
+/// The reverse map's side of a texture view written into `slot` (`filled`,
+/// against texture `texture_id`, 0: none) for `view` of `key` (none: the view
+/// names no texture), under the slot's shard `rev`: the slot is kept under
+/// the key, and the slot's kind published while the lock is held (so a
+/// concurrent non-image `write_view` of this slot cannot see
+/// `was_image == false` and leave a live descriptor in binding 2,
+/// `heap.image`). The full path and XLAT-2's texture hits both come here.
+fn name_texture_slot(
+    rev: &mut Rev,
+    slot: u32,
+    key: Option<TexKey>,
+    view: &View,
+    unordered: bool,
+    texture_id: u64,
+    filled: Fill,
+) -> SlotNamed {
+    let mut named = None;
+    match key {
+        Some(key) => {
+            if rev.set(
+                slot,
+                Named {
+                    key,
+                    view: view.clone(),
+                    unordered,
+                    texture_id,
+                    image: match filled {
+                        Fill::Image(i) => Some(i),
+                        _ => None,
+                    },
+                },
+            ) {
+                named = Some((key, texture_id));
+            }
+        }
+        None => {
+            rev.remove(slot);
+        }
+    }
+    if let Some(meta) = table(false).slots.get(slot as usize) {
+        meta.kind.store(code(image_kind(unordered)), std::sync::atomic::Ordering::Release);
+    }
+    // Slots of this texture that waited for it are filled now.
+    let adopt = matches!(filled, Fill::Image(_)) && key.is_some_and(|k| rev.has_pending(&k));
+    if rev.prune_at == 0 {
+        rev.prune_at = 512;
+    }
+    let need_prune = rev.by_slot.len() >= rev.prune_at;
+    SlotNamed {
+        named,
+        adopt,
+        need_prune,
+    }
+}
+
+/// A texture view's write, after the reverse map's lock is let go: the
+/// first naming (WP-M28: the texture may be stale, no slot named it until
+/// this write), the unpin of the title range the slot held, the counts, the
+/// slots that waited for the texture, the shard's prune.
+fn finish_texture_slot(
+    b: &Backend,
+    slot: u32,
+    key: Option<TexKey>,
+    texture: Option<&std::sync::Arc<VkTexture>>,
+    filled: Fill,
+    s: SlotNamed,
+    old: Option<Range>,
+) {
+    if let Some((key, id)) = s.named {
         crate::vk_tex::on_named(key, id);
     }
     if let Some(o) = old {
@@ -3456,13 +3878,14 @@ fn texture_view_fast(
         Fill::Pending => count(TEXTURES_PENDING, 1),
         Fill::Unsupported => count_tex(T_UNSUPPORTED, 1),
     }
-    if adopt && let (Some(s), Some(t)) = (&source, &texture) {
-        repoint(s.key, t);
+    if s.adopt
+        && let (Some(k), Some(t)) = (key, texture)
+    {
+        repoint(k, t);
     }
-    if need_prune {
+    if s.need_prune {
         prune_shard(rev_shard_of(slot));
     }
-    matches!(filled, Fill::Image(_))
 }
 
 /// The texture of `key` is now `t` (WP-20b's grow and shrink: the same
@@ -3827,19 +4250,22 @@ fn write_view(
     view: Option<View>,
     snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
 ) -> usize {
-    write_view_out(b, index, view, snap, None)
+    write_view_out(b, index, view, snap, None, None)
 }
 
 /// [`write_view`], telling `out` the slot's whole outcome when it is a plain
 /// buffer one ([`Xlat`]: a buffer descriptor, no pin, texel, BDA record or
-/// acceleration structure), for the sync's translated-record cache.
+/// acceleration structure), for the sync's translated-record cache, and
+/// `tex_out` the same of a texture view ([`TexXlat`]).
 fn write_view_out(
     b: &Backend,
     index: u32,
     view: Option<View>,
     mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
     out: Option<&mut Option<Xlat>>,
+    tex_out: Option<&mut Option<TexXlat>>,
 ) -> usize {
+    let mut tex_kept: Option<TexXlat> = None;
     // The descriptor written, when no title range was pinned for it.
     let mut plain_desc: Option<BufferDesc> = None;
     let t = table(false);
@@ -4066,7 +4492,14 @@ fn write_view_out(
         }
         Plan::Texture { unordered } => {
             // The image descriptor, or a null of the kind (counted).
-            texture_view_fast(b, index, &view, unordered, had_title);
+            texture_view_fast(
+                b,
+                index,
+                &view,
+                unordered,
+                had_title,
+                tex_out.is_some().then_some(&mut tex_kept),
+            );
             (image_kind(unordered), None, false)
         }
         Plan::Sampler => {
@@ -4152,6 +4585,13 @@ fn write_view_out(
         | (if has_stride { HAS_STRIDE } else { 0 })
         | (if has_accel { HAS_ACCEL } else { 0 });
     kind_cell.store(code(now) | flags, std::sync::atomic::Ordering::Release);
+    // T2.1b: a texture view's outcome is whole when nothing but its image
+    // descriptor is left in the slot (no texel, record, strides or title).
+    if let (Some(tex_out), Some(x), 0, None) = (tex_out, tex_kept, flags, b.bda.as_ref())
+        && bucket == 2
+    {
+        *tex_out = Some(x);
+    }
     if let (Some(out), Some(desc), None, None) = (out, plain_desc, texel, b.bda.as_ref())
         && flags & !HAS_STRIDE == 0
         && bucket <= 1
@@ -4862,6 +5302,157 @@ mod tests {
         assert_eq!(m.x2[xlat2::CHECK_BAD], 2);
         assert_eq!(m.x2[xlat2::BAD_BY_KIND + 1], 1, "storage");
         assert_eq!(m.x2[xlat2::BAD_BY_KIND + 3], 1, "none from the full path");
+    }
+
+    // T2.1b: a texture view's outcome packs whole (descriptor bytes up to
+    // the heap's 16, the image, resource, texture id, the swap count's low
+    // bits, sampled or storage) and nothing it can't keep packs.
+    #[test]
+    fn vk_cpu_xlat2_texture_views_pack_whole() {
+        use xlat2::{At, DenseXlat, Pack};
+        let desc = |n: u8, len: u8| {
+            let mut bytes = [0u8; 32];
+            for (i, b) in bytes.iter_mut().take(usize::from(len)).enumerate() {
+                *b = n.wrapping_mul(31).wrapping_add(i as u8) | 1;
+            }
+            victory_vk::desc::DescBytes { bytes, len }
+        };
+        let x = |n: u64, unordered: bool, len: u8| TexXlat {
+            resource: 0x7FF0_1234_5000 + n as usize * 0x40,
+            texture_id: 1000 + n,
+            swaps: (n as u32) * 3,
+            image: vk::Handle::from_raw(0x0000_0201_DEAD_0000 + n * 0x100),
+            bytes: desc(n as u8, len),
+            unordered,
+        };
+        let all = [
+            x(1, false, 4),
+            x(2, true, 16),
+            x(3, false, 16),
+            x(4, true, 8),
+        ];
+        let c = DenseXlat::new();
+        for (i, v) in all.iter().enumerate() {
+            let (s, l, w) = v.pack().expect("packs");
+            assert_eq!(TexXlat::unpack(s, l, w), Some(*v), "round trip {i}");
+            assert!(c.put(At::Dense(i as u32), i as u64, 0, v));
+            assert_eq!(
+                c.get(At::Dense(i as u32), i as u64, |_, _, _| true),
+                Some(*v)
+            );
+        }
+        // The swap count is kept by its low 24 bits (with the image).
+        let wide = TexXlat {
+            swaps: 1 << 24 | 5,
+            ..all[0]
+        };
+        let (s, l, w) = wide.pack().unwrap();
+        let back = TexXlat::unpack(s, l, w).unwrap();
+        assert_eq!(back.swaps, 5);
+        assert_eq!(back, wide, "equal by the kept bits");
+        // Bytes past the descriptor's length are not part of it.
+        let mut tail = all[0];
+        tail.bytes.bytes[20] = 0xAA;
+        assert_eq!(tail, all[0]);
+        let (s, l, w) = tail.pack().unwrap();
+        assert_eq!(TexXlat::unpack(s, l, w).unwrap().bytes.bytes[20], 0);
+        // Not kept: wider than the heap's stride, no texture, an id past u32.
+        assert_eq!(x(5, false, 17).pack(), None);
+        assert_eq!(
+            TexXlat {
+                texture_id: 0,
+                ..all[0]
+            }
+            .pack(),
+            None
+        );
+        assert_eq!(
+            TexXlat {
+                texture_id: 1 << 32,
+                ..all[0]
+            }
+            .pack(),
+            None
+        );
+        // Every field counts.
+        assert_ne!(x(1, true, 4), all[0], "kind");
+        assert_ne!(
+            TexXlat {
+                resource: 1,
+                ..all[0]
+            },
+            all[0]
+        );
+        assert_ne!(TexXlat { swaps: 1, ..all[0] }, all[0]);
+        assert_ne!(
+            TexXlat {
+                image: vk::Image::null(),
+                ..all[0]
+            },
+            all[0]
+        );
+        assert_ne!(
+            TexXlat {
+                bytes: desc(9, 4),
+                ..all[0]
+            },
+            all[0]
+        );
+    }
+
+    // T2.1b: the checker compares a texture hit with the full path's
+    // outcome and the slot it left (kind byte, texture id), byte for byte.
+    #[test]
+    fn vk_cpu_xlat2_texture_check_catches_any_difference() {
+        let kept = TexXlat {
+            resource: 0x7FF0_0000_1000,
+            texture_id: 42,
+            swaps: 2,
+            image: vk::Handle::from_raw(0x5000),
+            bytes: victory_vk::desc::DescBytes {
+                bytes: [7; 32],
+                len: 16,
+            },
+            unordered: false,
+        };
+        let raw = code(NullKind::SampledImage);
+        let mut m = SyncMeters::default();
+        xlat2_tex_check([0; 3], &kept, Some(&kept), raw, 42, &mut m);
+        assert_eq!(m.x2[xlat2::TEX_CHECK_OK], 1);
+        assert_eq!(m.x2[xlat2::TEX_CHECK_BAD], 0);
+        let mut byte = kept;
+        byte.bytes.bytes[15] = 8;
+        let swapped = TexXlat { swaps: 3, ..kept };
+        let moved = TexXlat {
+            image: vk::Handle::from_raw(0x6000),
+            ..kept
+        };
+        for full in [Some(&byte), Some(&swapped), Some(&moved), None] {
+            xlat2_tex_check([0; 3], &kept, full, raw, 42, &mut m);
+        }
+        // The full path's slot: a storage kind, another texture.
+        xlat2_tex_check(
+            [0; 3],
+            &kept,
+            Some(&kept),
+            code(NullKind::StorageImage),
+            42,
+            &mut m,
+        );
+        xlat2_tex_check([0; 3], &kept, Some(&kept), raw, 43, &mut m);
+        assert_eq!(m.x2[xlat2::TEX_CHECK_OK], 1);
+        assert_eq!(m.x2[xlat2::TEX_CHECK_BAD], 6);
+        assert_eq!(m.x2[xlat2::CHECK_BAD], 6, "in the line's check_bad too");
+        assert!(xlat2::TEX_CHECK_BAD < xlat2::N_COUNTS);
+        // A slot a texture hit can take: no title range, texel, record or
+        // acceleration structure (an image or a strided buffer before is
+        // fine).
+        assert!(tex_xlat_plain_before(0));
+        assert!(tex_xlat_plain_before(code(NullKind::SampledImage)));
+        assert!(tex_xlat_plain_before(code(NullKind::Storage) | HAS_STRIDE));
+        for flag in [HAS_TITLE, HAS_TEXEL, HAS_REC, HAS_ACCEL] {
+            assert!(!tex_xlat_plain_before(code(NullKind::StorageImage) | flag));
+        }
     }
 
     // vk-desc-fast: the translated-record cache gives back what was put for a

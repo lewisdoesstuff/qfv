@@ -1158,3 +1158,47 @@ fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
     victory_vk::platform::host_free(mem);
     invariant(&t.counters());
 }
+
+// T2.1b: XLAT-2's texture entries hold for the texture they were made from
+// only until it swaps images (a grow here; a shrink and the alias-private
+// move are the same `swap_image`) or its key is released (the key's next
+// texture is another, with a new id), and only for that texture: another
+// texture's swap leaves them be.
+#[test]
+fn xlat2_texture_entries_drop_on_a_swap_or_a_release_of_their_own_texture() {
+    use crate::vkdesc::TexXlat;
+    let (t, card) = setup();
+    let bytes = victory_vk::desc::DescBytes {
+        bytes: [3; 32],
+        len: 16,
+    };
+    let a = partial(&t, &card, 1, 2);
+    let b = partial(&t, &card, 2, 2);
+    let kept_a = TexXlat::of(1, &a, false, bytes);
+    let kept_b = TexXlat::of(2, &b, false, bytes);
+    assert!(kept_a.holds_for(&a));
+    assert!(kept_b.holds_for(&b));
+    assert!(!kept_a.holds_for(&b), "another texture");
+    // `a` grows: one swap, a new image; `a`'s entry goes, `b`'s stays.
+    let before = a.swap_gen();
+    let (old, new) = grow_once(&t, &card, &a);
+    assert_ne!(old, new);
+    assert_eq!(a.swap_gen(), before + 1);
+    assert!(!kept_a.holds_for(&a), "swapped");
+    assert!(kept_b.holds_for(&b), "another texture's swap");
+    // Made again after the swap, it holds.
+    let again = TexXlat::of(1, &a, false, bytes);
+    assert!(again.holds_for(&a));
+    // An entry from before the swap naming the image the texture has now
+    // (a swap back to a reused handle) still goes: the swap count.
+    assert!(!kept_a.with_image(a.current_image()).holds_for(&a));
+    // `b`'s key is released: the table has no texture for it, and the
+    // key's next texture is another.
+    assert!(t.release(&key(2), || {}, || {}, || {}));
+    assert!(t.lookup(&key(2)).is_none());
+    let b2 = partial(&t, &card, 2, 2);
+    assert_ne!(b2.id(), b.id());
+    assert!(!kept_b.holds_for(&b2), "the key's next texture");
+    assert!(again.holds_for(&a), "another key's release");
+    assert_eq!(card.violations.load(Relaxed), 0);
+}

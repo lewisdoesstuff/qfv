@@ -275,8 +275,10 @@ unsafe impl Send for DenseXlat {}
 
 /// Counters of the 10 s line: `[hits, fills, misses, check_ok, check_bad,
 /// bad_cbv, bad_storage, bad_texel, bad_other, miss_absent, miss_stale,
-/// miss_busy, miss_gone, unkept_none, unkept_other]`.
-pub(crate) const N_COUNTS: usize = 15;
+/// miss_busy, miss_gone, unkept_none, unkept_other]`, then the texture
+/// cache's (T2.1b) `[hits, fills, stale, gone, busy, refused, unkept,
+/// check_ok, check_bad]`.
+pub(crate) const N_COUNTS: usize = 24;
 pub(crate) static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 pub(crate) const HITS: usize = 0;
 pub(crate) const FILLS: usize = 1;
@@ -295,6 +297,30 @@ pub(crate) const MISS_GONE: usize = MISS_BY_WHY + 3;
 /// during the resolve, record gone, entry busy, past the array).
 pub(crate) const UNKEPT_NONE: usize = 13;
 pub(crate) const UNKEPT_OTHER: usize = 14;
+/// T2.1b, texture views (their own cache, entries only): written from what
+/// was kept. Not in `hits`; `misses` counts the records that took the full
+/// path after both caches were asked.
+pub(crate) const TEX_HITS: usize = 15;
+/// Texture outcomes kept (not in `unkept`).
+pub(crate) const TEX_FILLS: usize = 16;
+/// A kept texture whose key now has another texture (or none), or whose
+/// texture was swapped or is on another image: the full path writes it.
+pub(crate) const TEX_STALE: usize = 17;
+/// A kept texture whose record no longer names its view.
+pub(crate) const TEX_GONE: usize = 18;
+/// The texture entry had a writer in.
+pub(crate) const TEX_BUSY: usize = 19;
+/// The heap refused the kept descriptor.
+pub(crate) const TEX_REFUSED: usize = 20;
+/// A texture view's full-path outcome that wasn't kept (a placed view, a
+/// twin, the texture swapped during the write, a null; also in
+/// `unkept_none`).
+pub(crate) const TEX_UNKEPT: usize = 21;
+/// Texture hits the checker took: equal to the full path's (descriptor
+/// bytes, image, texture id and swaps, resource, kind byte, slot's texture),
+/// and not (also in `check_bad`).
+pub(crate) const TEX_CHECK_OK: usize = 22;
+pub(crate) const TEX_CHECK_BAD: usize = 23;
 
 impl Why {
     /// Its counter in [`COUNTS`].
