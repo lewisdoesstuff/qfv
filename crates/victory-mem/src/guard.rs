@@ -64,7 +64,7 @@
 //!
 //! Counters are exact: they change under the same lock as the state.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{SwitchHashMap as HashMap, SwitchHashSet as HashSet};
 
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -241,6 +241,103 @@ fn unchanged_cool_step() -> u16 {
     })
 }
 
+/// The fault history kept per page: [`HOT_WINDOW_LONG`] submissions (frames,
+/// per frame). Everything but the keep-open hot decision reads the first
+/// [`HOT_WINDOW`] of them, as before.
+pub const HOT_WINDOW_LONG: u32 = 16;
+const WL: usize = HOT_WINDOW_LONG as usize;
+const _: () = assert!(HOT_WINDOW_LONG >= HOT_WINDOW);
+
+/// `VICTORY_VK_KEEP_OPEN` (default on; `=0` as before): fewer protection
+/// changes on the steady path (main 12-08: every `VirtualProtect` is an IPI
+/// TLB shootdown on all 12 threads). A write-guarded unit that faults twice
+/// within [`HOT_WINDOW_LONG`] frames (not [`HOT_WINDOW`]) stays open and is
+/// hashed at each push instead of re-armed; a hot unit with no byte change
+/// cools one step a frame from [`keep_open_recheck`] frames (not 4 steps
+/// from 12) before its probe re-arm; at most [`keep_open_max`] units are
+/// hot at once (each is hashed at every release). Hashing a 4 KiB unit is
+/// ~0.5 us; a fault, its open and its re-arm ~15-50 us with the shootdowns.
+///
+/// Flips at run time ([`set_keep_open`]; the backend sets it at each
+/// release from its in-run A/B switch); a flip changes only later
+/// decisions (hot units in flight cool by the rule in force).
+pub fn keep_open_on() -> bool {
+    match KEEP_OPEN_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => keep_open_env(),
+    }
+}
+
+fn keep_open_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(test) && std::env::var("VICTORY_VK_KEEP_OPEN").map_or(true, |v| v != "0")
+    })
+}
+
+/// 0: the environment decides; 1: off; 2: on.
+static KEEP_OPEN_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`keep_open_on`] (the backend's in-run A/B).
+pub fn set_keep_open(on: bool) {
+    KEEP_OPEN_SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Keep-open's re-check countdown (`VICTORY_VK_KEEP_OPEN_RECHECK`, frames,
+/// default 32).
+pub fn keep_open_recheck() -> u16 {
+    static R: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("VICTORY_VK_KEEP_OPEN_RECHECK")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(32)
+    })
+}
+
+/// Keep-open's cap on hot units (`VICTORY_VK_KEEP_OPEN_MAX`, default 2048 =
+/// 8 MiB hashed per release at most).
+pub fn keep_open_max() -> u64 {
+    static M: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("VICTORY_VK_KEEP_OPEN_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2048)
+    })
+}
+
+/// The hot policy in force for one `after_push` (read once per call).
+#[derive(Clone, Copy)]
+struct HotRule {
+    keep: bool,
+    recheck: u16,
+    cool: u16,
+    max: u64,
+}
+
+impl HotRule {
+    fn now(keep: bool) -> HotRule {
+        if keep {
+            HotRule {
+                keep,
+                recheck: keep_open_recheck(),
+                cool: 1,
+                max: keep_open_max(),
+            }
+        } else {
+            HotRule {
+                keep,
+                recheck: recheck_period(),
+                cool: unchanged_cool_step(),
+                max: u64::MAX,
+            }
+        }
+    }
+}
+
 const ALL: u16 = u16::MAX;
 /// The re-check countdown start (fits the per-unit `u16` age).
 const RECHECK: u16 = HOT_RECHECK as u16;
@@ -268,8 +365,8 @@ struct PageGuard {
     /// current frame (cleared on each frame roll in `after_push`).
     changed_frame: u16,
     /// Fault bits per submission: `hist[0]` is submission `hist_sub`,
-    /// `hist[i]` the one `i` before it.
-    hist: [u16; W],
+    /// `hist[i]` the one `i` before it ([`HOT_WINDOW_LONG`] kept).
+    hist: [u16; WL],
     hist_sub: u64,
     /// Submissions until a hot unit is re-armed.
     age: [u16; N],
@@ -295,7 +392,7 @@ impl PageGuard {
             probe: 0,
             hashed: 0,
             changed_frame: 0,
-            hist: [0; W],
+            hist: [0; WL],
             hist_sub: sub,
             age: [0; N],
             hashes: [0; N],
@@ -311,11 +408,11 @@ impl PageGuard {
         if d == 0 {
             return;
         }
-        if d >= W as u64 {
-            self.hist = [0; W];
+        if d >= WL as u64 {
+            self.hist = [0; WL];
         } else {
             let d = d as usize;
-            for i in (d..W).rev() {
+            for i in (d..WL).rev() {
                 self.hist[i] = self.hist[i - d];
             }
             for h in &mut self.hist[..d] {
@@ -325,8 +422,14 @@ impl PageGuard {
         self.hist_sub = now;
     }
 
-    /// In how many of the remembered submissions unit `u` faulted.
+    /// In how many of the last [`HOT_WINDOW`] submissions unit `u` faulted.
     fn hits(&self, u: u32) -> u32 {
+        self.hist[..W].iter().map(|h| ((*h >> u) & 1) as u32).sum()
+    }
+
+    /// In how many of the last [`HOT_WINDOW_LONG`] submissions unit `u`
+    /// faulted (keep-open's hot decision).
+    fn hits_long(&self, u: u32) -> u32 {
         self.hist.iter().map(|h| ((*h >> u) & 1) as u32).sum()
     }
 }
@@ -352,6 +455,8 @@ struct Inner {
     /// Units made final since the last [`GuardTable::take_finalized`] (for
     /// the verifier; filled only while `VICTORY_VK_FINAL_CHECK` is on).
     finalized: Vec<(PhysPage, u16)>,
+    /// This table's keep-open rule, over [`keep_open_on`] (tests).
+    keep_force: Option<bool>,
 }
 
 /// Changes a page's protection, keeping `guarded_pages` exact.
@@ -634,16 +739,22 @@ impl GuardTable {
     pub fn new() -> GuardTable {
         GuardTable {
             inner: Mutex::new(Inner {
-                pages: HashMap::new(),
-                hot_pages: HashSet::new(),
+                pages: HashMap::default(),
+                hot_pages: HashSet::default(),
                 sub: 0,
                 frame: None,
                 sub_frame: None,
                 c: GuardCounters::default(),
                 watch: watch::WatchSet::default(),
                 finalized: Vec::new(),
+                keep_force: None,
             }),
         }
+    }
+
+    /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
+    pub fn force_keep_open(&self, on: bool) {
+        self.lock().keep_force = Some(on);
     }
 
     /// The frame of the submissions to come: from now on the hot history
@@ -858,7 +969,9 @@ impl GuardTable {
             frame,
             sub_frame,
             finalized,
+            keep_force,
         } = &mut *inner;
+        let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
         // Per frame: `sub` moves at the first submission of a new frame, and
         // the hot units age only then.
         let per_frame = frame.is_some();
@@ -923,7 +1036,7 @@ impl GuardTable {
                         g.probe &= !bit;
                         if since_rearm & bit != 0 {
                             // Faulted since the re-arm: still hot (and open).
-                            g.age[u] = recheck_period();
+                            g.age[u] = rule.recheck;
                         } else {
                             g.hot &= !bit;
                             c.hot_units -= 1;
@@ -932,9 +1045,11 @@ impl GuardTable {
                         if g.changed_frame & bit != 0 {
                             // Wave 50: genuinely active this frame — refresh age
                             // and avoid unnecessary probe faults.
-                            g.age[u] = recheck_period();
+                            g.age[u] = rule.recheck;
                         } else {
-                            g.age[u] = g.age[u].saturating_sub(unchanged_cool_step());
+                            // A countdown set under the other rule may be
+                            // longer than this one's: never past it.
+                            g.age[u] = g.age[u].min(rule.recheck).saturating_sub(rule.cool);
                             if g.age[u] == 0 {
                                 g.armed |= bit;
                                 g.probe |= bit;
@@ -991,9 +1106,14 @@ impl GuardTable {
                 let u = open.trailing_zeros();
                 let bit = 1u16 << u;
                 open &= open - 1;
-                if g.hits(u) >= HOT_HITS {
+                let hot = if rule.keep {
+                    g.hits_long(u) >= HOT_HITS && c.hot_units < rule.max
+                } else {
+                    g.hits(u) >= HOT_HITS
+                };
+                if hot {
                     g.hot |= bit;
-                    g.age[u as usize] = recheck_period();
+                    g.age[u as usize] = rule.recheck;
                     c.hot_units += 1;
                     hot_pages.insert(r.page);
                 } else {
@@ -1320,7 +1440,7 @@ impl GuardTable {
             }
             // A page the title stored into lately (any unit faulted in the
             // hot window) is not write-once: none of it becomes final.
-            let faulted = g.hist.iter().fold(0u16, |a, h| a | h);
+            let faulted = g.hist[..W].iter().fold(0u16, |a, h| a | h);
             let mut m = mask & !g.watched & !g.fin.fin;
             if faulted != 0 {
                 c.final_skipped_faulted += u64::from(m.count_ones());
@@ -1392,7 +1512,7 @@ impl GuardTable {
     pub fn final_page_state(&self, page: PhysPage) -> (u16, u16) {
         let inner = self.lock();
         inner.pages.get(&page).map_or((0, 0), |g| {
-            (g.hist.iter().fold(0u16, |a, h| a | h), g.fin.fin)
+            (g.hist[..W].iter().fold(0u16, |a, h| a | h), g.fin.fin)
         })
     }
 
@@ -2225,6 +2345,91 @@ mod tests {
         }
         assert_eq!(g.counters().hot_units, 0);
         assert_eq!(g.counters().write_faults, 40);
+    }
+
+    /// One fault on unit 0 of page 1, pushed, then `gap - 1` quiet
+    /// submissions; the hot runs of the push.
+    fn fault_then_quiet(g: &GuardTable, gap: u32) -> Vec<PhysRange> {
+        g.on_touch(pg(1), 0, true);
+        let (_, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        for _ in 1..gap {
+            g.after_push(&[], &[]);
+        }
+        hot
+    }
+
+    #[test]
+    fn keep_open_makes_a_unit_written_every_tenth_submission_hot() {
+        // Off: one fault every 10 submissions is never two in HOT_WINDOW.
+        let g = GuardTable::new();
+        g.force_keep_open(false);
+        g.after_push(&[pg(1)], &[]);
+        for _ in 0..4 {
+            assert!(fault_then_quiet(&g, 10).is_empty());
+        }
+        assert_eq!(g.counters().hot_units, 0);
+        assert_eq!(g.counters().write_faults, 4);
+        // On: the second fault within HOT_WINDOW_LONG makes it hot, and it
+        // faults no more while it stays open.
+        let g = GuardTable::new();
+        g.force_keep_open(true);
+        g.after_push(&[pg(1)], &[]);
+        assert!(fault_then_quiet(&g, 10).is_empty());
+        assert_eq!(fault_then_quiet(&g, 1), vec![unit_run(1, 0)]);
+        assert_eq!(g.counters().hot_units, 1);
+        assert_eq!(g.counters().write_faults, 2);
+        // Open: its next push re-arms nothing and keeps it in the hot runs.
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        assert!(ops.is_empty());
+        assert_eq!(hot, vec![unit_run(1, 0)]);
+    }
+
+    #[test]
+    fn keep_open_re_arms_an_unchanged_hot_unit_after_its_recheck() {
+        let g = GuardTable::new();
+        g.force_keep_open(true);
+        g.after_push(&[pg(1)], &[]);
+        fault_then_quiet(&g, 1);
+        fault_then_quiet(&g, 1);
+        assert_eq!(g.counters().hot_units, 1);
+        let mut rearmed_at = None;
+        for i in 1..=u32::from(keep_open_recheck()) + 1 {
+            let (ops, _) = g.after_push(&[], &[]);
+            if ops.iter().any(|o| o.to == Protect::WriteGuard) {
+                rearmed_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(rearmed_at, Some(u32::from(keep_open_recheck())));
+        // The probe: no fault since the re-arm, so it cools.
+        g.after_push(&[], &[]);
+        assert_eq!(g.counters().hot_units, 0);
+    }
+
+    #[test]
+    fn keep_open_caps_the_hot_units() {
+        let g = GuardTable::new();
+        g.force_keep_open(true);
+        let max = keep_open_max();
+        let pages = (max / u64::from(UNITS)) as u32 + 2;
+        let all: Vec<PhysPage> = (0..pages).map(pg).collect();
+        g.after_push(&all, &[]);
+        let runs: Vec<PhysRange> = (0..pages)
+            .map(|p| PhysRange {
+                page: pg(p),
+                offset: 0,
+                len: crate::PAGE as u32,
+            })
+            .collect();
+        for _ in 0..HOT_HITS {
+            for p in 0..pages {
+                for u in 0..UNITS {
+                    g.on_touch(pg(p), u * UNIT, true);
+                }
+            }
+            g.after_push(&[], &runs);
+        }
+        assert_eq!(g.counters().hot_units, max);
     }
 
     #[test]

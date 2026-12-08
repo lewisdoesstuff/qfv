@@ -61,6 +61,99 @@ pub type FxBuild = BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
 pub type FxHashSet<T> = std::collections::HashSet<T, FxBuild>;
 
+/// `VICTORY_MEM_FX_TABLES` (default on; `=0`: SipHash as before): the guard
+/// and ownership tables hash with [`FxHasher`]. Run 1676: their locks are
+/// taken per page and per run by the submit thread's arm, judge, plan and
+/// claim, and per fault by the title's threads; SipHash-1-3 on an 8-byte
+/// page key is several times the Fx multiply, all of it inside those locks.
+pub fn fx_tables_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_FX_TABLES").map_or(true, |v| v != "0"))
+}
+
+/// Builds [`FxHasher`]s, or std's SipHash with `VICTORY_MEM_FX_TABLES=0`
+/// (decided per table, at its `default()`).
+#[derive(Clone)]
+pub struct SwitchBuild(Option<std::collections::hash_map::RandomState>);
+
+impl Default for SwitchBuild {
+    fn default() -> Self {
+        SwitchBuild((!fx_tables_on()).then(std::collections::hash_map::RandomState::new))
+    }
+}
+
+/// [`SwitchBuild`]'s hasher.
+pub enum SwitchHasher {
+    Fx(FxHasher),
+    Sip(std::collections::hash_map::DefaultHasher),
+}
+
+impl std::hash::BuildHasher for SwitchBuild {
+    type Hasher = SwitchHasher;
+    #[inline]
+    fn build_hasher(&self) -> SwitchHasher {
+        match &self.0 {
+            None => SwitchHasher::Fx(FxHasher::default()),
+            Some(s) => SwitchHasher::Sip(s.build_hasher()),
+        }
+    }
+}
+
+impl Hasher for SwitchHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            SwitchHasher::Fx(h) => h.write(bytes),
+            SwitchHasher::Sip(h) => h.write(bytes),
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        match self {
+            SwitchHasher::Fx(h) => h.write_u8(i),
+            SwitchHasher::Sip(h) => h.write_u8(i),
+        }
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        match self {
+            SwitchHasher::Fx(h) => h.write_u16(i),
+            SwitchHasher::Sip(h) => h.write_u16(i),
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        match self {
+            SwitchHasher::Fx(h) => h.write_u32(i),
+            SwitchHasher::Sip(h) => h.write_u32(i),
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        match self {
+            SwitchHasher::Fx(h) => h.write_u64(i),
+            SwitchHasher::Sip(h) => h.write_u64(i),
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        match self {
+            SwitchHasher::Fx(h) => h.write_usize(i),
+            SwitchHasher::Sip(h) => h.write_usize(i),
+        }
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        match self {
+            SwitchHasher::Fx(h) => h.finish(),
+            SwitchHasher::Sip(h) => h.finish(),
+        }
+    }
+}
+
+pub type SwitchHashMap<K, V> = std::collections::HashMap<K, V, SwitchBuild>;
+pub type SwitchHashSet<T> = std::collections::HashSet<T, SwitchBuild>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

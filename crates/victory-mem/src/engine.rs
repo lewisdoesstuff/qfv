@@ -267,6 +267,84 @@ pub trait Protector: Send + Sync {
     fn protect(&self, ops: &[GuardOp]);
 }
 
+/// Who asked for a protection change (the per-source counters of
+/// [`take_vp_counts`]: each op is one page's run of units, protected at
+/// every CPU view of the page, one `VirtualProtect` per view and run).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vp {
+    /// `arm`: newly backed pages, pushed units re-armed, hot units probed.
+    Arm,
+    /// A title store on a write-guarded unit opening it (`on_touch`).
+    Fault,
+    /// A claim: no access (`end_submission`).
+    Claim,
+    /// A copy-back finished: write-guarded again.
+    Fetch,
+    /// Parked or given-up pages opened.
+    GiveBack,
+    /// The final class's verifier.
+    Final,
+    /// CPU watches (WP-M19).
+    Watch,
+    /// Texture sources guarded, replaced or released.
+    TexGuard,
+    /// Texture sources re-armed after their upload.
+    TexRearm,
+    /// A kernel write opening units.
+    Kernel,
+    /// The budget's reclaim and the texture bypass.
+    Reclaim,
+}
+
+/// Number of [`Vp`] sources.
+pub const VP_SOURCES: usize = 11;
+/// Names of the [`Vp`] sources, in order.
+pub const VP_NAMES: [&str; VP_SOURCES] = [
+    "arm",
+    "fault",
+    "claim",
+    "fetch",
+    "give_back",
+    "final",
+    "watch",
+    "tex_guard",
+    "tex_rearm",
+    "kernel",
+    "reclaim",
+];
+
+/// Per source: protect calls with ops, ops (page runs), units.
+static VP_COUNTS: [[StdAtomicU64; 3]; VP_SOURCES] =
+    [const { [const { StdAtomicU64::new(0) }; 3] }; VP_SOURCES];
+
+/// The per-source protection counters since the last call, reset
+/// (`[calls, ops, units]` per [`Vp`], in [`VP_NAMES`] order).
+pub fn take_vp_counts() -> [[u64; 3]; VP_SOURCES] {
+    std::array::from_fn(|s| {
+        std::array::from_fn(|i| VP_COUNTS[s][i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+/// [`Protector::protect`], counted by source.
+pub(crate) trait ProtectAs {
+    fn protect_as(&self, src: Vp, ops: &[GuardOp]);
+}
+
+impl<P: Protector + ?Sized> ProtectAs for P {
+    #[inline]
+    fn protect_as(&self, src: Vp, ops: &[GuardOp]) {
+        if !ops.is_empty() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let c = &VP_COUNTS[src as usize];
+            let units: u64 = ops.iter().map(|o| u64::from(o.units.count_ones())).sum();
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(ops.len() as u64, Relaxed);
+            c[2].fetch_add(units, Relaxed);
+        }
+        self.protect(ops);
+    }
+}
+
 /// The host bytes of class B physical pages (xmem in victory-hle registers
 /// it; WP-M7b): each page through its section's own view, which is never
 /// protected. The backend reads fills and pushes and writes copy-backs only
@@ -1094,7 +1172,7 @@ impl Engine {
             // A page under a CPU watch stays guarded for it.
             let ops = self.guards.unback(&pages);
             if let Some(protector) = self.protector.get() {
-                protector.protect(&ops);
+                protector.protect_as(Vp::GiveBack, &ops);
             }
         }
         let mut carry = locked(&self.carry);
@@ -1115,7 +1193,7 @@ impl Engine {
         };
         let _p = self.lock_protect_pages(&backed);
         let (ops, hot) = self.guards.after_push(&backed, &plan.push.runs);
-        protector.protect(&ops);
+        protector.protect_as(Vp::Arm, &ops);
         drop(_p);
         locked(&self.carry).hot = hot;
     }
@@ -1217,7 +1295,7 @@ impl Engine {
             let ops = self.guards.unfinal(page, 1 << u);
             if let Some(protector) = self.protector.get() {
                 let _p = self.lock_protect_pages(&[page]);
-                protector.protect(&ops);
+                protector.protect_as(Vp::Final, &ops);
             }
             runs.push(PhysRange {
                 page,
@@ -1377,11 +1455,10 @@ impl Engine {
         // card's keeps the hashes of its first claim: since then only the
         // card, and pushes of the title's own bytes, changed it).
         if block_hash_on() {
-            let fresh: Vec<PhysPage> = pages
-                .iter()
-                .copied()
-                .filter(|p| matches!(self.owners.owner(*p), crate::own::Owner::Cpu))
-                .collect();
+            // The CPU-owned ones, under one hold of the ownership lock (the
+            // title's fault handlers take it too).
+            let mut fresh: Vec<PhysPage> = pages.clone();
+            self.owners.retain_cpu_owned(&mut fresh);
             let (fresh, from_card): (Vec<PhysPage>, Vec<PhysPage>) = fresh
                 .into_iter()
                 .partition(|p| based.binary_search(p).is_err());
@@ -1432,7 +1509,7 @@ impl Engine {
         let _p = protector.map(|_| self.lock_protect_pages(&pages));
         self.owners.note_gpu_write(&runs, epoch);
         if let Some(protector) = protector {
-            protector.protect(&self.guards.claimed(&pages));
+            protector.protect_as(Vp::Claim, &self.guards.claimed(&pages));
         }
         drop(_p);
         drop(pushed);
@@ -1615,7 +1692,7 @@ impl Engine {
             return;
         };
         let _p = self.lock_protect_page(page);
-        protector.protect(&self.guards.forget(&[page]));
+        protector.protect_as(Vp::GiveBack, &self.guards.forget(&[page]));
     }
 
     /// A CPU touch of `page` at `offset` faulted (xmem's handler, title
@@ -1658,7 +1735,7 @@ impl Engine {
                     len: count * UNIT,
                 };
                 self.log.record_phys(&[run], Producer::Guard);
-                protector.protect(&[op]);
+                protector.protect_as(Vp::Fault, &[op]);
                 Touch::Opened(op)
             }
             Hit::Watched { op, push } => {
@@ -1670,7 +1747,7 @@ impl Engine {
                     };
                     self.log.record_phys(&[unit], Producer::Guard);
                 }
-                protector.protect(&[op]);
+                protector.protect_as(Vp::Fault, &[op]);
                 if !marks.is_empty() {
                     // Still under `protect`, before the store retries: a
                     // re-arm (which takes `protect`) comes after the mark.
@@ -1723,7 +1800,7 @@ impl Engine {
                 .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
                 .collect();
             if let Some(protector) = protector {
-                protector.protect(&self.guards.finish_fetch(&ready));
+                protector.protect_as(Vp::Fetch, &self.guards.finish_fetch(&ready));
             }
             if !ok {
                 return Touch::Failed;
@@ -1744,7 +1821,7 @@ impl Engine {
                 .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
                 .collect();
             if let Some(protector) = protector {
-                protector.protect(&self.guards.finish_fetch(&ready));
+                protector.protect_as(Vp::Fetch, &self.guards.finish_fetch(&ready));
             }
         }
         Touch::Fetch(plan)
@@ -1815,7 +1892,7 @@ impl Engine {
             .copied()
             .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
             .collect();
-        protector.protect(&self.guards.finish_fetch(&ready));
+        protector.protect_as(Vp::Fetch, &self.guards.finish_fetch(&ready));
         if ok {
             PREFETCH_PAGES.fetch_add(n as u64, Ordering::Relaxed);
             n
@@ -1858,7 +1935,7 @@ impl Engine {
         }
         let _p = self.lock_protect_all();
         let (id, ops) = self.guards.watch_add(range, &self.pages);
-        protector.protect(&ops);
+        protector.protect_as(Vp::Watch, &ops);
         CpuWatch(id)
     }
 
@@ -1873,7 +1950,7 @@ impl Engine {
             return;
         }
         let _p = self.lock_protect_all();
-        protector.protect(&self.guards.watch_remove(w.0));
+        protector.protect_as(Vp::Watch, &self.guards.watch_remove(w.0));
     }
 
     /// Appends to `out` the title ranges written since the last take, in
@@ -1914,7 +1991,7 @@ impl Engine {
                 let Some((ops, more)) = self.guards.watch_take_chunk(&mut take) else {
                     return;
                 };
-                protector.protect(&ops);
+                protector.protect_as(Vp::Watch, &ops);
                 more
             };
             if !more {
@@ -2016,7 +2093,7 @@ impl Engine {
         if let Some((_p, mask)) = self.lock_protect_some(&hint) {
             let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
             if let Some(ops) = self.guards.tex_replace(id, ranges, &self.pages, &held) {
-                protector.protect(&ops);
+                protector.protect_as(Vp::TexGuard, &ops);
                 return true;
             }
         }
@@ -2024,7 +2101,7 @@ impl Engine {
         // Registered again: the old guard goes first, in the same call.
         let mut ops = self.guards.tex_remove(id);
         ops.extend(self.guards.tex_add(id, ranges, &self.pages));
-        protector.protect(&ops);
+        protector.protect_as(Vp::TexGuard, &ops);
         true
     }
 
@@ -2045,12 +2122,12 @@ impl Engine {
         if let Some((_p, mask)) = self.lock_protect_some(&hint) {
             let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
             if let Some(ops) = self.guards.tex_rearm_held(id, &held) {
-                protector.protect(&ops);
+                protector.protect_as(Vp::TexRearm, &ops);
                 return;
             }
         }
         let _p = self.lock_protect_all();
-        protector.protect(&self.guards.tex_rearm(id));
+        protector.protect_as(Vp::TexRearm, &self.guards.tex_rearm(id));
     }
 
     /// Ends texture `id`'s guard (WP-M20b): its pages are opened (a page
@@ -2063,7 +2140,7 @@ impl Engine {
             return;
         };
         let _p = self.lock_protect_all();
-        protector.protect(&self.guards.tex_remove(id));
+        protector.protect_as(Vp::TexGuard, &self.guards.tex_remove(id));
     }
 
     // ---- T3.2: what the card reads outside class B (`engine/gpu_read.rs`) ----
@@ -2118,7 +2195,7 @@ impl Engine {
             }
             let _p = self.lock_protect_all();
             let (ops, held) = self.guards.kernel_open(&runs);
-            protector.protect(&ops);
+            protector.protect_as(Vp::Kernel, &ops);
             pins = held;
         }
         KernelWrite {
@@ -2267,7 +2344,7 @@ impl Engine {
             return;
         };
         let _p = self.lock_protect_all();
-        protector.protect(&self.guards.watch_remap(va, new));
+        protector.protect_as(Vp::Watch, &self.guards.watch_remap(va, new));
     }
 
     // ---- budget -------------------------------------------------------------
@@ -2293,7 +2370,7 @@ impl Engine {
         let _p = self.lock_protect_pages(&pages);
         let ops = self.guards.unback(&pages);
         if let Some(protector) = self.protector.get() {
-            protector.protect(&ops);
+            protector.protect_as(Vp::Reclaim, &ops);
         }
         (freed, split.copy_back_first)
     }

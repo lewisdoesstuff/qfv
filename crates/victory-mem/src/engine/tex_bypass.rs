@@ -51,7 +51,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::{Engine, SubmissionPlan, locked};
+use super::{Engine, ProtectAs, SubmissionPlan, locked};
 use crate::page::Backing;
 use crate::{PAGE, PhysPage, Range};
 
@@ -182,7 +182,7 @@ impl Engine {
             let _p = self.lock_protect_pages(&list);
             let ops = self.guards.unback(&list);
             if let Some(protector) = self.protector.get() {
-                protector.protect(&ops);
+                protector.protect_as(super::Vp::Reclaim, &ops);
             }
         }
         {
