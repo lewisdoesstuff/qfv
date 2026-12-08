@@ -676,6 +676,12 @@ impl Heap {
         if slots == 0 {
             return Err(Error::Exhausted("descriptor heap slots"));
         }
+        // T3.1 (`VICTORY_VK_BINDLESS_VIEWS=1`): the host view heap grows by
+        // the view table's two banks per entry (`view_table::VT_SLOTS_END`).
+        // Translated shaders clamp view indices to that end with the switch
+        // on, so the heap must reach it: no fallback to the smaller heap.
+        let asked = slots;
+        let slots = crate::desc::view_table::heap_slots(slots);
         let props = dbuf_props(dev);
         let sizes = BufferSizes {
             sampled: props.sampled_image_descriptor_size,
@@ -786,6 +792,26 @@ impl Heap {
             return Err(undo(Error::Unsupported(
                 "the heap's layout is smaller than slots times the stride",
             )));
+        }
+        if slots != asked {
+            let range = props.max_resource_descriptor_buffer_range;
+            tracing::info!(
+                asked,
+                slots,
+                layout_mb = layout_size >> 20,
+                max_range_mb = range >> 20,
+                "vk: the view heap grows for the bindless view table (VICTORY_VK_BINDLESS_VIEWS=1)"
+            );
+            eprintln!(
+                "victory-vk: bindless view table: view heap {asked} -> {slots} slots, layout {} MB (device range limit {} MB)",
+                layout_size >> 20,
+                range >> 20
+            );
+            if layout_size > range {
+                return Err(undo(Error::Unsupported(
+                    "VICTORY_VK_BINDLESS_VIEWS=1: the grown view heap passes maxResourceDescriptorBufferRange",
+                )));
+            }
         }
         if texel_stride > SLOT_BYTES
             || texel_base.is_some_and(|t| layout_size < t + u64::from(slots) * texel_stride)
@@ -1172,6 +1198,19 @@ impl Heap {
     /// Whether this heap has the image array ([`IMAGE_BINDING`]).
     pub fn has_image_array(&self) -> bool {
         self.image.is_some()
+    }
+
+    /// The image array's bytes at `slot` (the bindless checker); `None`
+    /// without the array or past the end.
+    pub fn image_slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
+        self.image?;
+        let i = (slot as usize).checked_mul(2)?;
+        let lo = self.image_shadow.get(i)?.load(Ordering::Acquire);
+        let hi = self.image_shadow.get(i + 1)?.load(Ordering::Acquire);
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&lo.to_le_bytes());
+        b[8..].copy_from_slice(&hi.to_le_bytes());
+        Some(b)
     }
 
     /// Writes a side-array slot's two words (binding 1 or 2) to the heap's
@@ -2253,6 +2292,10 @@ pub struct StridesTable {
     buf: Buf,
     /// Whether `buf` is ReBAR card memory.
     vram: bool,
+    /// Bytes of the buffer: [`STRIDES_BYTES`], or with the bindless view
+    /// table its records after the tables
+    /// (`view_table::STRIDES_BYTES_VT`, `VICTORY_VK_BINDLESS_VIEWS=1`).
+    bytes: u64,
     /// The CPU's copy of the strides (`STRIDES_COUNT`).
     strides_shadow: Box<[AtomicU32]>,
     /// The CPU's copy of the title addresses (`STRIDES_COUNT`).
@@ -2272,29 +2315,29 @@ impl StridesTable {
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // T3.1: the view table's records follow the tables with the switch
+        // on (`STRIDES_BYTES` otherwise, as before).
+        let bytes = crate::desc::view_table::strides_bytes();
         // M9: ReBAR when it can be; else system memory, HOST_CACHED if the
         // card has it (the CPU reads the shadow either way).
         let (buf, vram) = if desc_heap_vram() && rebar(dev) {
-            heap_buffer(dev, STRIDES_BYTES, usage, host, "strides table")
+            heap_buffer(dev, bytes, usage, host, "strides table")
         } else {
-            match dev.buffer(
-                STRIDES_BYTES,
-                usage,
-                host | vk::MemoryPropertyFlags::HOST_CACHED,
-            ) {
+            match dev.buffer(bytes, usage, host | vk::MemoryPropertyFlags::HOST_CACHED) {
                 Ok(b) => Ok((b, false)),
-                Err(_) => heap_buffer(dev, STRIDES_BYTES, usage, host, "strides table"),
+                Err(_) => heap_buffer(dev, bytes, usage, host, "strides table"),
             }
         }
         .map_err(buf_err)?;
         // Every allocation is zero-filled before first use.
-        // SAFETY: mapped, `STRIDES_BYTES` bytes, ours.
-        unsafe { std::ptr::write_bytes(buf.mapped, 0, STRIDES_BYTES as usize) };
+        // SAFETY: mapped, `bytes` bytes, ours.
+        unsafe { std::ptr::write_bytes(buf.mapped, 0, bytes as usize) };
         Ok(StridesTable {
             buffer: buf.buffer,
             address: buf.address,
             buf,
             vram,
+            bytes,
             strides_shadow: zeroed_atomics32(STRIDES_COUNT as usize),
             addresses_shadow: zeroed_atomics(STRIDES_COUNT as usize),
         })
@@ -2360,6 +2403,40 @@ impl StridesTable {
     /// A slot that is no longer a buffer reads 0 stride, 0 address.
     pub fn clear(&self, slot: u32) {
         self.set(slot, 0, 0);
+    }
+
+    /// Bytes of the buffer (what a root view of it binds).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// `slot`'s stride and title address (the shadow; 0, 0 past the table).
+    pub fn get(&self, slot: u32) -> (u32, u64) {
+        if slot >= STRIDES_COUNT {
+            return (0, 0);
+        }
+        (
+            self.stride_shadow(slot).load(Ordering::Relaxed),
+            self.address_shadow(slot).load(Ordering::Relaxed),
+        )
+    }
+
+    /// The bindless view table's records in this buffer, if it has them
+    /// (`VICTORY_VK_BINDLESS_VIEWS=1`).
+    pub fn vt_records(&self) -> Option<crate::desc::view_table::Records> {
+        use crate::desc::view_table::{STRIDES_BYTES_VT, abi};
+        if self.bytes < STRIDES_BYTES_VT || self.buf.mapped.is_null() {
+            return None;
+        }
+        // SAFETY: the buffer is mapped for `bytes >= VT_REC_AT + VT_CAP * 16`
+        // bytes and lives as long as `self` (the backend's, for the process;
+        // the caller keeps the records no longer). `VT_REC_AT` is 16-aligned.
+        Some(unsafe {
+            crate::desc::view_table::Records::from_mapping(
+                self.buf.mapped.add(abi::VT_REC_AT as usize),
+                abi::VT_CAP,
+            )
+        })
     }
 
     /// Mirrors [`Heap::copy_slots`] (a copied buffer record keeps its stride).

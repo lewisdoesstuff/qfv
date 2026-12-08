@@ -19,6 +19,7 @@ pub mod gpu;
 pub mod heap;
 #[cfg(test)]
 mod test_shaders;
+pub mod view_table;
 
 pub use cache::{DescBytes, SamplerDesc, ViewCache, ViewDesc};
 pub use heap::{

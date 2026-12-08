@@ -71,11 +71,18 @@ pub(crate) mod gpu;
 #[path = "vkdesc_xlat2.rs"]
 pub(crate) mod xlat2;
 
-/// B4's 10 s line and CHECK pass (nothing with the card path off).
+/// T3.1 Phase 1: the bindless view table's events
+/// (`VICTORY_VK_BINDLESS_VIEWS=1`, default off).
+#[path = "bindless.rs"]
+pub(crate) mod bindless;
+
+/// B4's 10 s line and CHECK pass (nothing with the card path off), and
+/// T3.1's (nothing with `VICTORY_VK_BINDLESS_VIEWS` off).
 pub(crate) fn gpu_log_10s() {
     if let Some(b) = active() {
         gpu::log_10s(b);
     }
+    bindless::log_10s();
 }
 
 /// Sampler slots kept apart for the title's heap (the backend's heap has
@@ -413,6 +420,10 @@ pub(crate) fn heap_made(
         watched,
         "vk: a shader-visible heap gets vk slots"
     );
+    // T3.1: the view heap's records, bound as t251 if the card has them.
+    if !samplers && bindless::on() {
+        bindless::heap_claimed(placed, count_);
+    }
     if !tracked && !watched {
         count(UNTRACKED_HEAPS, 1);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -443,6 +454,7 @@ pub(crate) fn heap_gone(at: usize) {
         .is_ok();
     if views {
         release_slots();
+        bindless::heap_released();
     }
     if views || samplers {
         tracing::info!(samplers, counts = ?counts(), textures = ?tex_counts(), "vk: a heap with vk slots is gone");
@@ -1083,6 +1095,12 @@ pub(crate) fn sync_page_fast(
     if xlat2 && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
+    // T3.1: kind-0 records the view table holds are skipped (one flag with
+    // t251's binding); the table's queued work and remaps first.
+    let vt_skip = !samplers && is_claimed && bindless::skip_kind0();
+    if !samplers && bindless::on() {
+        bindless::pass(snap.as_deref().map(|s| s.seq()));
+    }
     let mut m = SyncMeters::default();
     // B4: plain buffer slots go to the card as ops, pushed at the page's
     // end (no lock is held across the CPU path's work).
@@ -1129,6 +1147,28 @@ pub(crate) fn sync_page_fast(
             meta.seen.store(fp, Relaxed);
             unch_n += 1;
             m.paths[P_EMPTY] += 1;
+            continue;
+        }
+        // T3.1: the shader finds a kind-0 record's view in the view table, not
+        // in this slot: no translation. The slot keeps the entry's texture id
+        // for the use stamps of the unchanged path above. Every `n`-th one
+        // (`VICTORY_VK_BINDLESS_CHECK=n`) is translated the old way and
+        // compared with the table.
+        if vt_skip && let Some(tex_id) = bindless::skips(words) {
+            chg_n += 1;
+            if bindless::check_due() {
+                let view = crate::descriptor::view_of_words(words);
+                if view.is_none() {
+                    count_no_view(words);
+                }
+                let _ = write_view(b, index as u32, view, snap.as_deref_mut());
+                bindless::check(b, index as u32, words);
+            } else if resid && tex_id != 0 {
+                crate::vk_tex::note_use(victory_mem::TextureId(tex_id), frame);
+            }
+            meta.tex.store(tex_id, Relaxed);
+            meta.seen.store(fp, Relaxed);
+            m.paths[P_VT] += 1;
             continue;
         }
         if let Some(p) = card.as_mut()
@@ -1849,7 +1889,7 @@ fn xlat2_tex_check(
 }
 
 /// M6: changed-record paths of [`sync_page_fast`] (counts only).
-pub(crate) const CHG_PATHS: [&str; 13] = [
+pub(crate) const CHG_PATHS: [&str; 14] = [
     "unch",
     "empty",
     "card",
@@ -1863,6 +1903,7 @@ pub(crate) const CHG_PATHS: [&str; 13] = [
     "not_ours",
     "sampler",
     "unclaimed",
+    "vt",
 ];
 const P_UNCH: usize = 0;
 const P_EMPTY: usize = 1;
@@ -1875,15 +1916,18 @@ const P_NULL: usize = 9;
 const P_NOT_OURS: usize = 10;
 const P_SAMPLER: usize = 11;
 const P_UNCLAIMED: usize = 12;
+/// T3.1: kind-0 records the view table holds (`VICTORY_VK_BINDLESS_VIEWS=1`
+/// with `t251` bound to the records): skipped, a 12-byte header check.
+const P_VT: usize = 13;
 
 /// Since the last split line: records by [`CHG_PATHS`] (M6).
-pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// A page's meters, summed per thread and added to the shared ones every
 /// ~64K records (no shared line written per page).
 #[derive(Clone, Copy, Default)]
 struct SyncMeters {
-    paths: [u64; 13],
+    paths: [u64; 14],
     x2: [u64; xlat2::N_COUNTS],
 }
 
@@ -3897,6 +3941,13 @@ fn finish_texture_slot(
         Fill::Pending => count(TEXTURES_PENDING, 1),
         Fill::Unsupported => count_tex(T_UNSUPPORTED, 1),
     }
+    // T3.1: view-table entries that waited for this texture.
+    if bindless::on()
+        && matches!(filled, Fill::Image(_))
+        && let (Some(k), Some(t)) = (key, texture)
+    {
+        bindless::texture_filled(k, t);
+    }
     if s.adopt
         && let (Some(k), Some(t)) = (key, texture)
     {
@@ -3916,6 +3967,12 @@ fn finish_texture_slot(
 /// alive; it takes no lock but the reverse map's.
 pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let Some(b) = active() else { return };
+    // T3.1: the view table's entries of the key go to their other bank
+    // (none of them is in the reverse map), before the caller retires the
+    // old image.
+    if bindless::on() {
+        bindless::repoint(key, t);
+    }
     if KEY_REFS[key_ref_bucket(&key)].load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
@@ -3983,6 +4040,10 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
 /// slots that name it now (0: none). One lock per shard for the whole slice.
 pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
     let mut totals = vec![0u32; keys.len()];
+    // T3.1: entries of the view table name textures too (no slot does).
+    if bindless::on() {
+        bindless::naming(keys, &mut totals);
+    }
     // A key in no bucket of `KEY_REFS` is in no shard: 0 without a lookup.
     let asked: Vec<usize> = (0..keys.len())
         .filter(|&i| {
