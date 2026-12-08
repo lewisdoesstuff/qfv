@@ -621,10 +621,123 @@ fn push_threads() -> usize {
     })
 }
 
+/// T2.3 v2 fix (run 1670): what [`run_parallel`] callers met at the pool
+/// (cumulative): calls that found it busy and waited for it, calls that ran
+/// inline because it stayed busy past [`pool_wait`], and nested calls (from a
+/// pool job, or from a caller that holds the pool) that ran inline at once.
+static POOL_WAITED: AtomicU64 = AtomicU64::new(0);
+static POOL_INLINE: AtomicU64 = AtomicU64::new(0);
+static POOL_NESTED: AtomicU64 = AtomicU64::new(0);
+/// The OS thread id of the caller that holds the pool now (0: none), for the
+/// pipe's hang dump.
+static POOL_OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+thread_local! {
+    /// This thread is a pool worker, or a caller that holds the pool: a
+    /// `run_parallel` from here runs inline (the pool is this call's).
+    static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`run_parallel`]'s counters: `(waited, inline, nested)` since the start.
+pub fn pool_stats() -> (u64, u64, u64) {
+    (
+        POOL_WAITED.load(Ordering::Relaxed),
+        POOL_INLINE.load(Ordering::Relaxed),
+        POOL_NESTED.load(Ordering::Relaxed),
+    )
+}
+
+/// The OS thread id of the [`run_parallel`] caller that holds the pool now
+/// (0: none).
+pub fn pool_owner() -> u32 {
+    POOL_OWNER.load(Ordering::Relaxed)
+}
+
+/// How long a [`run_parallel`] call waits for a pool another caller holds
+/// before it runs its job inline (`VICTORY_VK_POOL_WAIT_US`, default 1000).
+/// Never forever: run 1670 hung on the pool's lock. `vk-pipe-submit` held
+/// the submitter's `st` in a release and waited for the pool. The title side
+/// of the next flush held the pool in `sync_heaps` (`sync_pages` jobs), and
+/// one of its jobs met a texture's first use (`vk_tex::get_or_create` ->
+/// `drain_dead` -> `submitted()`) and waited for `st`.
+fn pool_wait() -> std::time::Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("VICTORY_VK_POOL_WAIT_US")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1000)
+    }))
+}
+
+/// The pool's lock: at once, or once the caller that holds it lets go within
+/// `wait`; `None` past that.
+fn take_pool(m: &Mutex<()>, wait: std::time::Duration) -> Option<MutexGuard<'_, ()>> {
+    let mut t0 = None;
+    loop {
+        match m.try_lock() {
+            Ok(g) => {
+                if t0.is_some() {
+                    POOL_WAITED.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(g);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let since = *t0.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() >= wait {
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// The job without the pool, on the calling thread: every share in turn,
+/// cut as the pool would cut them (`f(tid, active)` for each `tid`), so a
+/// result that depends on the cut (a hash of `active` parts) is the same. A
+/// `run_parallel` inside the job runs inline too.
+fn run_inline(f: &(dyn Fn(usize, usize) + Sync), active: usize) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_POOL.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_POOL.with(|c| c.replace(true)));
+    for tid in 0..active {
+        f(tid, active);
+    }
+}
+
+/// Marks the calling thread as holding the pool (and names it the owner)
+/// until dropped.
+struct PoolHeld;
+
+impl PoolHeld {
+    fn take() -> PoolHeld {
+        IN_POOL.with(|c| c.set(true));
+        POOL_OWNER.store(crate::lockrank::os_tid(), Ordering::Relaxed);
+        PoolHeld
+    }
+}
+
+impl Drop for PoolHeld {
+    fn drop(&mut self) {
+        POOL_OWNER.store(0, Ordering::Relaxed);
+        IN_POOL.with(|c| c.set(false));
+    }
+}
+
 /// Wave 30: hybrid spin-before-park fork-join worker pool.
 /// Workers spin briefly (~50 us) on an atomic generation before parking on a
 /// Condvar, eliminating ~300k+ Windows wake/sleep context switches/50 s across
 /// `sync_pages` and `hash_slice` while staying 0% CPU when idle.
+///
+/// One caller uses the pool at a time. A caller that finds it busy waits at
+/// most [`pool_wait`], then runs its job inline; a nested call runs inline at
+/// once. So the pool's lock is never a wait that can close a cycle with the
+/// locks callers hold around it (run 1670: the submitter's `st`).
 pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     if threads <= 1 {
@@ -674,6 +787,9 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
                     // Wave 35: match the title's own priority (THREAD_PRIORITY_HIGHEST = 2 -> prio 10)
                     // so fork-join sync/hash workers aren't preempted by title threads on 6c/12t CPUs.
                     crate::set_current_thread_priority(2);
+                    // A job's own `run_parallel` runs inline (the pool is
+                    // busy with this one).
+                    IN_POOL.with(|c| c.set(true));
                     let mut seen_gen = 0u64;
                     loop {
                         // Brief spin (~3 us) before parking on Condvar so
@@ -729,7 +845,17 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
     });
 
     let active = threads.min(pool.workers + 1);
-    let _guard = pool.run_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if IN_POOL.with(std::cell::Cell::get) {
+        POOL_NESTED.fetch_add(1, Ordering::Relaxed);
+        run_inline(&f, active);
+        return;
+    }
+    let Some(_guard) = take_pool(&pool.run_lock, pool_wait()) else {
+        POOL_INLINE.fetch_add(1, Ordering::Relaxed);
+        run_inline(&f, active);
+        return;
+    };
+    let _held = PoolHeld::take();
     let trait_ref: &(dyn Fn(usize, usize) + Sync) = &f;
     // SAFETY: fat pointer to `&(dyn Fn(usize, usize) + Sync)` has two `usize` words.
     let [fn_data, fn_vtable]: [usize; 2] = unsafe { std::mem::transmute(trait_ref) };
@@ -766,6 +892,140 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
             pool.caller_parked.store(false, Ordering::SeqCst);
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Every index of `0..n` covered once by `f`'s shares (as the release's
+    /// fills cut them: `n.div_ceil(nthreads)` each), and the cut `f` saw.
+    fn covering(n: usize) -> (Vec<AtomicUsize>, AtomicUsize) {
+        (
+            (0..n).map(|_| AtomicUsize::new(0)).collect(),
+            AtomicUsize::new(0),
+        )
+    }
+
+    fn share(hits: &[AtomicUsize], cut: &AtomicUsize, tid: usize, nthreads: usize) {
+        cut.store(nthreads, Ordering::SeqCst);
+        let n = hits.len();
+        let step = n.div_ceil(nthreads);
+        let lo = (tid * step).min(n);
+        let hi = (lo + step).min(n);
+        for h in &hits[lo..hi] {
+            h.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn all_once(hits: &[AtomicUsize]) -> bool {
+        hits.iter().all(|h| h.load(Ordering::SeqCst) == 1)
+    }
+
+    /// Run 1670's hang, on the pool alone. "W" (`vk-pipe-submit` in a
+    /// release) holds a lock (the submitter's `st`) and calls `run_parallel`.
+    /// The "title side" (`sync_heaps`) holds the pool, and its job waits for
+    /// that lock (a `sync_pages` job reaching `submitted()`). Before the fix
+    /// W waited for the pool forever: here the job's wait is bounded (5 s) so
+    /// a failure cannot wedge the pool for the other tests, and the test
+    /// fails because W took that long. With the fix W runs its job inline
+    /// after `pool_wait()`, every share cut as the pool would cut it.
+    #[test]
+    fn vk_cpu_pool_a_busy_pool_never_holds_a_caller_that_holds_a_lock() {
+        // "W lets go of st": the title side's job may go on.
+        let (st_free_tx, st_free_rx) = mpsc::channel::<()>();
+        let (in_job_tx, in_job_rx) = mpsc::channel::<()>();
+        let title = std::thread::spawn(move || {
+            let gave_up = AtomicUsize::new(0);
+            // A pool job is `Sync`; the receiver is not.
+            let st_free_rx = Mutex::new(st_free_rx);
+            run_parallel(2, |tid, _| {
+                if tid == 0 {
+                    in_job_tx.send(()).unwrap();
+                    let rx = st_free_rx.lock().unwrap();
+                    if rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                        gave_up.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            gave_up.load(Ordering::SeqCst)
+        });
+        // The title side holds the pool, its job waiting for `st`.
+        in_job_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the title side's job started");
+        let (before_waited, before_inline, _) = pool_stats();
+        let w = std::thread::spawn(move || {
+            let st = Mutex::new(());
+            let _st = st.lock().unwrap();
+            let (hits, cut) = covering(40);
+            let t = Instant::now();
+            run_parallel(4, |tid, nthreads| share(&hits, &cut, tid, nthreads));
+            let took = t.elapsed();
+            drop(_st);
+            let _ = st_free_tx.send(());
+            (took, all_once(&hits), cut.load(Ordering::SeqCst))
+        });
+        let (took, covered, cut) = w.join().unwrap();
+        let gave_up = title.join().unwrap();
+        assert_eq!(
+            gave_up, 0,
+            "the title side's job waited 5 s for st: W sat behind the pool \
+             holding it (run 1670's deadlock)"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "W waited {took:?} for a pool held by a caller waiting on W"
+        );
+        assert!(covered, "every share of W's job ran exactly once inline");
+        // The pool's own cut (W asked for 4; at most workers + 1).
+        assert!((2..=4).contains(&cut), "cut {cut}");
+        let (waited, inline, _) = pool_stats();
+        assert!(
+            inline > before_inline || waited > before_waited,
+            "W met a busy pool: counted"
+        );
+    }
+
+    /// A `run_parallel` inside a pool job (on a worker, and on the caller
+    /// that holds the pool) runs inline at once; before the fix it waited for
+    /// the pool its own caller holds.
+    #[test]
+    fn vk_cpu_pool_a_nested_call_runs_inline() {
+        let outer = AtomicUsize::new(0);
+        let inner_ok = AtomicUsize::new(0);
+        let (_, inline0, nested0) = pool_stats();
+        let t = Instant::now();
+        run_parallel(2, |_tid, _| {
+            outer.fetch_add(1, Ordering::SeqCst);
+            let (hits, cut) = covering(33);
+            run_parallel(3, |tid, nthreads| share(&hits, &cut, tid, nthreads));
+            if all_once(&hits) {
+                inner_ok.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(outer.load(Ordering::SeqCst), 2);
+        assert_eq!(inner_ok.load(Ordering::SeqCst), 2);
+        // Both nested calls ran inline: at once (nested) when the outer call
+        // held the pool, or past the wait if another test's call held it
+        // and the outer one ran inline itself.
+        let (_, inline, nested) = pool_stats();
+        assert!(
+            (nested - nested0) + (inline - inline0) >= 2,
+            "nested {} inline {}",
+            nested - nested0,
+            inline - inline0
+        );
+        // The pool is free again for a plain call.
+        let (hits, cut) = covering(17);
+        run_parallel(3, |tid, nthreads| share(&hits, &cut, tid, nthreads));
+        assert!(all_once(&hits));
     }
 }
 

@@ -1034,7 +1034,10 @@ impl BcpackGpu {
     /// records), `Ok(false)` on a timeout (the batch may still run: the
     /// decoder must not be used again, nor destroyed).
     pub fn run(&mut self, dev: &Device, staged: &Staged, timeout_ns: u64) -> Result<bool, String> {
-        let mut lane = self.lane.take().ok_or("the decoder has no lane of its own")?;
+        let mut lane = self
+            .lane
+            .take()
+            .ok_or("the decoder has no lane of its own")?;
         let submitted = self.submit(dev, &mut lane, staged);
         self.lane = Some(lane);
         let value = submitted?;
@@ -1120,7 +1123,13 @@ impl BcpackGpu {
     /// `cb` is recording on `d`, the device the decoder was made on; the
     /// batch's work must finish before the lane's next stage, or a read of
     /// its blocks or records.
-    pub unsafe fn record(&self, d: &ash::Device, cb: vk::CommandBuffer, lane: &Lane, staged: &Staged) {
+    pub unsafe fn record(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        lane: &Lane,
+        staged: &Staged,
+    ) {
         if staged.streams == 0 {
             return;
         }
@@ -1290,14 +1299,22 @@ impl BcpackGpu {
     /// has finished on the card, or `None` if the card found the stream
     /// corrupt.
     pub fn records(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
-        self.lane_records(self.lane.as_ref().expect("the decoder's own lane"), staged, i)
+        self.lane_records(
+            self.lane.as_ref().expect("the decoder's own lane"),
+            staged,
+            i,
+        )
     }
 
     /// Stream `i`'s BC blocks once a [`Want::Blocks`] batch of the own lane
     /// has finished on the card, or `None` if the card failed the stream
     /// (decode it on the CPU, which reports the error).
     pub fn blocks(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
-        self.lane_blocks(self.lane.as_ref().expect("the decoder's own lane"), staged, i)
+        self.lane_blocks(
+            self.lane.as_ref().expect("the decoder's own lane"),
+            staged,
+            i,
+        )
     }
 
     /// [`BcpackGpu::records`] of a batch of `lane`.
@@ -1903,7 +1920,11 @@ mod tests {
                     bc == 7,
                     0x5eed ^ i,
                 );
-                (bc, testing::stream(&t, layout.widths, layout.per, &records), blocks)
+                (
+                    bc,
+                    testing::stream(&t, layout.widths, layout.per, &records),
+                    blocks,
+                )
             })
             .collect();
         let streams: Vec<Stream> = srcs
@@ -1959,12 +1980,21 @@ mod tests {
         assert!(gpu.wait(dev, value, 10_000_000_000).unwrap());
         assert_eq!(gpu.lane_raw(&lanes[1], &staged).unwrap(), raw.as_slice());
         let back = gpu
-            .copy_out(dev, &mut lanes[3], 12 << 20, raw.len() as u64, 10_000_000_000)
+            .copy_out(
+                dev,
+                &mut lanes[3],
+                12 << 20,
+                raw.len() as u64,
+                10_000_000_000,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(back, raw);
         // Too long for the lane, or past the slab: nothing.
-        assert!(gpu.stage_raw(&mut lanes[1], &raw, (16 << 20) - 1024).is_none());
+        assert!(
+            gpu.stage_raw(&mut lanes[1], &raw, (16 << 20) - 1024)
+                .is_none()
+        );
         assert_eq!(
             gpu.copy_out(dev, &mut lanes[3], 0, 5 << 20, 1_000_000_000)
                 .unwrap(),

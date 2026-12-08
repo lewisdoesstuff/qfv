@@ -631,6 +631,24 @@ struct Waiter {
     slot: FenceSlot,
     value: u64,
     wake: Wake,
+    /// When it was registered (`Shared::now_ms`).
+    at_ms: u64,
+}
+
+/// T2.3 v2 (run 1670): a completion waiter that has waited long with the
+/// card idle ([`Submitter::stuck_waiter`]): its fence's signal never reached
+/// the submitter.
+#[derive(Clone, Debug)]
+pub struct StuckWaiter {
+    pub slot: u32,
+    pub generation: u32,
+    /// The value waited for, and the slot's value now.
+    pub value: u64,
+    pub now: u64,
+    pub waited_ms: u64,
+    /// Waiters registered now.
+    pub waiters: usize,
+    pub handed: [u64; 3],
 }
 
 /// A list the core knows (one execution), with what the driver needs of it.
@@ -2089,9 +2107,15 @@ impl Submitter {
     }
 
     fn waiter(&self, slot: FenceSlot, value: u64, wake: Wake) {
+        let at_ms = self.sh.now_ms();
         {
             let mut st = lock(&self.sh.st);
-            st.waiters.push(Waiter { slot, value, wake });
+            st.waiters.push(Waiter {
+                slot,
+                value,
+                wake,
+                at_ms,
+            });
             st.kick = true;
         }
         self.sh.cv.notify_all();
@@ -2145,6 +2169,35 @@ impl Submitter {
                 done.0
             ),
         }
+    }
+
+    /// T2.3 v2 (run 1670): the completion waiter registered longest ago, if
+    /// it has waited `older_ms` or more while nothing handed to Vulkan is
+    /// still running (the card idle: its signal is not in the submitter).
+    /// Never blocks: `None` also when `st` is taken.
+    pub fn stuck_waiter(&self, older_ms: u64) -> Option<StuckWaiter> {
+        let done = self.sh.retire.done();
+        let st = self.sh.st.try_lock().ok()?;
+        let handed = st.core.handed();
+        if (0..3).any(|q| handed[q] > done.0[q]) {
+            return None;
+        }
+        let now_ms = self.sh.now_ms();
+        let w = st
+            .waiters
+            .iter()
+            .filter(|w| w.slot.value() < w.value)
+            .min_by_key(|w| w.at_ms)?;
+        let waited_ms = now_ms.saturating_sub(w.at_ms);
+        (waited_ms >= older_ms).then(|| StuckWaiter {
+            slot: w.slot.id,
+            generation: w.slot.generation,
+            value: w.value,
+            now: w.slot.value(),
+            waited_ms,
+            waiters: st.waiters.len(),
+            handed,
+        })
     }
 
     pub fn stats(&self) -> SubmitStats {

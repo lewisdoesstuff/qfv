@@ -261,9 +261,7 @@ pub fn bcpack_census_save() -> String {
             " ds_census_writes={writes} ds_census_reads={reads} ds_census_stray={stray} ds_census_allowed={allowed}"
         );
     }
-    {
-        String::new()
-    }
+    { String::new() }
 }
 
 /// The pool's figures since the last line, then the `produced` registry's
@@ -296,13 +294,7 @@ pub fn bcpack_produced_line() -> String {
             if victory_vk::produced::early_asked() {
                 line += &format!(
                     " early={} early_on_evict={} early_on_fault={} early_on_write={} early_on_replace={} early_failed={} early_pinned={}",
-                    c.early,
-                    c.on_evict,
-                    c.on_fault,
-                    c.on_write,
-                    c.on_replace,
-                    c.failed,
-                    c.pinned
+                    c.early, c.on_evict, c.on_fault, c.on_write, c.on_replace, c.failed, c.pinned
                 );
             }
         }
@@ -585,7 +577,10 @@ mod tests {
             ready: 17,
         };
         let t = s.sub(0x1_0000, 0x1_0000).unwrap();
-        assert_eq!((t.seq, t.offset, t.len, t.ready), (3, 0x1_0100, 0x1_0000, 17));
+        assert_eq!(
+            (t.seq, t.offset, t.len, t.ready),
+            (3, 0x1_0100, 0x1_0000, 17)
+        );
         assert_eq!(s.sub(0x1_0000, 0x1_0001), None);
         assert_eq!(s.sub(0, 0), None);
         assert_eq!(s.sub(usize::MAX, 2), None);
@@ -659,8 +654,12 @@ mod tests {
         let submitted = Arc::new(std::sync::Mutex::new(0u64));
         let (tx, rx) = std::sync::mpsc::channel::<(usize, u64, (u64, u64))>();
         let completer = {
-            let (pool, ring, reached, in_flight) =
-                (pool.clone(), ring.clone(), reached.clone(), in_flight.clone());
+            let (pool, ring, reached, in_flight) = (
+                pool.clone(),
+                ring.clone(),
+                reached.clone(),
+                in_flight.clone(),
+            );
             std::thread::spawn(move || {
                 let mut last = 0;
                 for (lane, value, _span) in rx {
@@ -687,7 +686,11 @@ mod tests {
             most.fetch_max(n, Ordering::SeqCst);
             let (start, wait) = {
                 let r = ring.lock().unwrap();
-                let start = if r.cursor + len > (64 << 10) { 0 } else { r.cursor };
+                let start = if r.cursor + len > (64 << 10) {
+                    0
+                } else {
+                    r.cursor
+                };
                 (start, r.wait_for(start, start + len))
             };
             // Wait until the card passed whatever is still over the span.
@@ -818,8 +821,7 @@ mod imp {
             want,
             OUTPUT_BYTES,
         );
-        let on_card = env("VICTORY_VK_GPU_BCPACK_INPUT_BAR")
-            .map_or(want > 1, |v| v.trim() == "1");
+        let on_card = env("VICTORY_VK_GPU_BCPACK_INPUT_BAR").map_or(want > 1, |v| v.trim() == "1");
         let gpu = match BcpackGpu::new_shared(dev, tables, slab) {
             Ok(gpu) => gpu,
             Err(e) => {
@@ -904,7 +906,10 @@ mod imp {
         let Some(d) = made() else {
             return String::new();
         };
-        let g: Vec<u64> = POOL10.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+        let g: Vec<u64> = POOL10
+            .iter()
+            .map(|n| n.swap(0, Ordering::Relaxed))
+            .collect();
         let secs = SPAN_START
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -915,7 +920,10 @@ mod imp {
             " v2_lanes={} v2_busy_now={} v2_ring_in_flight={} v2_busy_mean={:.2} v2_busy_most={} v2_batches={} v2_streams_per_batch={:.1} v2_in_mb={:.1} v2_out_mb={:.1} v2_submit_ms={:.2} v2_lane_wait_ms={:.1} v2_card_wait_ms={:.1} v2_mb_s={:.0} v2_ring_waits={} v2_given_up={} v2_evict_copybacks={}",
             d.lanes.total(),
             d.lanes.busy(),
-            d.ring.lock().unwrap_or_else(PoisonError::into_inner).in_flight(),
+            d.ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .in_flight(),
             g[7] as f64 / batches,
             g[8],
             g[0],
@@ -1165,7 +1173,14 @@ mod imp {
         unsafe impl Send for OnLane<'_> {}
         impl produced::Materializer for OnLane<'_> {
             fn read_slab(&self, offset: u64, ready: u64, out: &mut [u8]) -> bool {
-                read_slab_with(self.d, self.dev, &mut self.lane.borrow_mut(), offset, ready, out)
+                read_slab_with(
+                    self.d,
+                    self.dev,
+                    &mut self.lane.borrow_mut(),
+                    offset,
+                    ready,
+                    out,
+                )
             }
             fn write_title(&self, va: u64, bytes: &[u8]) -> bool {
                 write_title(va, bytes)
@@ -1290,7 +1305,9 @@ mod imp {
             }
             Err(e) => {
                 BROKEN.store(true, Ordering::Relaxed);
-                tracing::warn!("dstorage: a BCPack batch could not be submitted ({e}); the CPU decodes from now on");
+                tracing::warn!(
+                    "dstorage: a BCPack batch could not be submitted ({e}); the CPU decodes from now on"
+                );
                 None
             }
         }

@@ -625,6 +625,15 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   never) logs the worker's phase and the lock holders once and writes a
 //   minidump (`VICTORY_VK_PIPE_HANG_DUMP`: a directory, default
 //   `D:/victory-data/dumps`; `0` = none);
+// - run 1670 (a hang with no thread waiting on the pipe): the title side's
+//   `sync_heaps` held the vk-par pool while one of its jobs waited for the
+//   submitter's `st` (a texture's first use: `get_or_create` -> `drain_dead`
+//   -> `submitted()`), and `vk-pipe-submit`, holding `st` in a release,
+//   waited for the pool. `run_parallel` now never waits for the pool past
+//   `VICTORY_VK_POOL_WAIT_US` (default 1000): it runs the job inline. And a
+//   watchdog (`vk-pipe-watch`) reports a stall no pipe wait sees: the
+//   worker in one job, `CO` taken, or a CPU fence wait with the card idle,
+//   past the hang limit;
 // - phase B (`VICTORY_VK_PIPE_PRESENT=1`, default off): a present's flip is
 //   a light job too, one present in flight at most.
 //
@@ -1348,6 +1357,7 @@ mod coalesce {
                         let hang_ms = super::env_u64("VICTORY_VK_PIPE_HANG_MS", 3000);
                         if hang_ms > 0 {
                             q.set_hang(Duration::from_millis(hang_ms), Box::new(on_hang));
+                            start_watch(Duration::from_millis(hang_ms));
                         }
                         tracing::info!(
                             depth = 1,
@@ -1517,11 +1527,79 @@ mod coalesce {
             }
         }
 
+        /// Run 1670 fix's watchdog (`vk-pipe-watch`, with the hang limit
+        /// on): in 1670 no thread waited on the pipe, so its waits' hang
+        /// check never ran. Every tick it looks, without blocking, for
+        /// - the worker in one job past the limit (`worker_job`);
+        /// - `CO` taken at every look for that long (`co_held`: title
+        ///   threads block on it in ECL, `Signal`, `Wait` and `Present`);
+        /// - a CPU fence waiter (`SetEventOnCompletion`) unmet for that long
+        ///   with the card idle (`fence_waiter`: its signal never reached
+        ///   the submitter).
+        ///
+        /// The first one found runs the queue's hang hook (`on_hang`: the
+        /// state and a minidump), once; then the watchdog stops.
+        fn start_watch(after: Duration) {
+            let tick = (after / 4).clamp(Duration::from_millis(50), Duration::from_millis(500));
+            let after_ms = after.as_millis() as u64;
+            let _ = std::thread::Builder::new()
+                .name("vk-pipe-watch".into())
+                .spawn(move || {
+                    let mut co_busy: Option<Instant> = None;
+                    loop {
+                        std::thread::sleep(tick);
+                        let Some(p) = q() else {
+                            return;
+                        };
+                        if let Some((_, ms)) = p.running()
+                            && ms >= after_ms
+                        {
+                            p.report_hang("worker_job", ms);
+                            return;
+                        }
+                        match super::CO.try_lock() {
+                            Ok(g) => {
+                                drop(g);
+                                co_busy = None;
+                            }
+                            Err(_) => {
+                                let since = *co_busy.get_or_insert_with(Instant::now);
+                                let ms = since.elapsed().as_millis() as u64;
+                                if ms >= after_ms {
+                                    p.report_hang("co_held", ms);
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(b) = crate::backend::vk()
+                            && let Some(w) = b.submit.stuck_waiter(after_ms)
+                        {
+                            tracing::error!(
+                                slot = w.slot,
+                                generation = w.generation,
+                                value = w.value,
+                                now = w.now,
+                                waited_ms = w.waited_ms,
+                                waiters = w.waiters,
+                                handed = ?w.handed,
+                                "vk pipe_submit: a CPU fence wait has waited past \
+                                 VICTORY_VK_PIPE_HANG_MS with the card idle (its signal is \
+                                 not in the submitter)"
+                            );
+                            p.report_hang("fence_waiter", w.waited_ms);
+                            return;
+                        }
+                    }
+                });
+        }
+
         /// The hang hook (`VICTORY_VK_PIPE_HANG_MS`): once, on the thread
-        /// whose wait ran long. Reads atomics and `try_lock`s only.
+        /// whose wait ran long (or the watchdog). Reads atomics and
+        /// `try_lock`s only.
         fn on_hang(h: &Hang) {
             use victory_vk::lockrank::owner;
             let submitter = crate::backend::vk().map(|b| b.submit.hang_summary());
+            let (pool_waited, pool_inline, pool_nested) = victory_vk::mem::release::pool_stats();
             tracing::error!(
                 waiter = h.waiter,
                 waiter_tid = h.waiter_tid,
@@ -1538,10 +1616,15 @@ mod coalesce {
                 co_owner = owner(Rank::Co),
                 hub_owner = owner(Rank::Hub),
                 gfx_queue_owner = owner(Rank::GfxQueue),
+                pool_owner = victory_vk::mem::release::pool_owner(),
+                pool_waited,
+                pool_inline,
+                pool_nested,
                 submitter = submitter.as_deref().unwrap_or("-"),
                 lockrank_violations = victory_vk::lockrank::violations(),
-                "vk pipe_submit: HANG: a wait on vk-pipe-submit passed VICTORY_VK_PIPE_HANG_MS \
-                 (said once; a minidump follows; tids are OS thread ids)"
+                "vk pipe_submit: HANG: a wait on vk-pipe-submit, or the watchdog, passed \
+                 VICTORY_VK_PIPE_HANG_MS (said once; a minidump follows; tids are OS thread \
+                 ids; pool = the vk-par pool's caller)"
             );
             if let Some(path) = dump::write() {
                 tracing::error!(
@@ -1686,6 +1769,8 @@ mod coalesce {
             entry_drains: u64,
             refused: u64,
             violations: u64,
+            /// The vk-par pool's `(waited, inline, nested)` (run 1670 fix).
+            pool: (u64, u64, u64),
         }
 
         fn glue() -> Glue {
@@ -1695,6 +1780,7 @@ mod coalesce {
                 entry_drains: super::ENTRY_DRAINS.load(Ordering::Relaxed),
                 refused: REFUSED.load(Ordering::Relaxed),
                 violations: victory_vk::lockrank::violations(),
+                pool: victory_vk::mem::release::pool_stats(),
             }
         }
 
@@ -1761,9 +1847,13 @@ mod coalesce {
                 lockrank = n.violations - n0.violations,
                 errors = s.errors - s0.errors,
                 inline = s.inline - s0.inline,
+                pool_waited = n.pool.0 - n0.pool.0,
+                pool_inline = n.pool.1 - n0.pool.1,
+                pool_nested = n.pool.2 - n0.pool.2,
                 "vk pipe_submit: flushes on vk-pipe-submit (10 s; *_ms per frame; overlap = \
                  worker - wait - drain; drain_by = time in drains by why; light_by = light \
-                 jobs by kind)"
+                 jobs by kind; pool_* = vk-par pool calls that waited for it, ran inline \
+                 past VICTORY_VK_POOL_WAIT_US, or ran inline nested)"
             );
             *g = Some((Instant::now(), frame, s, n));
         }
