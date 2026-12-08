@@ -1853,6 +1853,9 @@ impl Views {
                 }
                 self.index.insert(view, i);
                 set_live(i, self.list[i as usize].1);
+                // T3.1: noted only (under this lock nothing is translated);
+                // `record` or the next sync makes the view table's entry.
+                bindless::made(i, self.list[i as usize].1);
                 i
             }
         };
@@ -2385,7 +2388,17 @@ fn record(handle: u64, view: View) {
     };
     #[cfg(not(windows))]
     let texture = 0u32;
+    // T3.1 (`VICTORY_VK_BINDLESS_VIEWS=1`): the view, kept for its view
+    // table entry (nothing kept with the switch off).
+    let for_table = (!sampler && bindless::on()).then(|| view.clone());
     let [i, generation] = words_for(view);
+    // A table entry's view is translated into the view table now, outside
+    // the view lock and before the title can submit anything naming it.
+    if let Some(v) = for_table
+        && generation >> KIND_SHIFT == 0
+    {
+        bindless::recorded(i, generation, &v);
+    }
     // `VICTORY_FILL_INDEX`: the view the entry's records name.
     #[cfg(windows)]
     if texture != 0 && host::fill_index::launch_on() {
@@ -2473,6 +2486,9 @@ pub(crate) fn forget(resource: usize) {
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         set_live(i, 0);
+        // T3.1: the view table's entry names nothing from now (lock-free:
+        // this runs under the view lock).
+        bindless::forgot(i, generation);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -2573,6 +2589,83 @@ pub(crate) fn view_at_line(frames: f64) {
         c[4],
         c[5]
     );
+}
+
+/// T3.1's hooks into the view table (`crate::vkdesc::bindless`): nothing in
+/// a build without vk, nothing with `VICTORY_VK_BINDLESS_VIEWS` off.
+mod bindless {
+    #[cfg(all(windows, feature = "vk"))]
+    const _: () = assert!(
+        super::GENERATIONS == victory_vk::desc::view_table::abi::GEN_MASK,
+        "the view table's generation bits are the records'"
+    );
+
+    #[inline]
+    pub(super) fn on() -> bool {
+        #[cfg(all(windows, feature = "vk"))]
+        {
+            crate::vkdesc::bindless::on()
+        }
+        #[cfg(not(all(windows, feature = "vk")))]
+        {
+            false
+        }
+    }
+
+    /// `Views::entry` made entry `i` (under the view lock: noted only).
+    #[inline]
+    pub(super) fn made(i: u32, generation: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        crate::vkdesc::bindless::made(i, generation);
+        #[cfg(not(all(windows, feature = "vk")))]
+        let _ = (i, generation);
+    }
+
+    /// `forget` let entry `i` at `generation` go (under the view lock).
+    #[inline]
+    pub(super) fn forgot(i: u32, generation: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        crate::vkdesc::bindless::forgot(i, generation);
+        #[cfg(not(all(windows, feature = "vk")))]
+        let _ = (i, generation);
+    }
+
+    /// `record` wrote a record naming entry `i` (no lock held).
+    #[inline]
+    pub(super) fn recorded(i: u32, generation: u32, view: &super::View) {
+        #[cfg(all(windows, feature = "vk"))]
+        crate::vkdesc::bindless::recorded(i, generation, view);
+        #[cfg(not(all(windows, feature = "vk")))]
+        let _ = (i, generation, view);
+    }
+}
+
+/// Entry `i`'s generation while it holds a view, from [`LIVE`] without
+/// the lock (0: free or not kept). The view table's publish check, which
+/// may run under a lock `forget` takes, so it must take none.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn entry_live(i: u32) -> u32 {
+    live(i).unwrap_or(0)
+}
+
+/// Entry `i`'s view if `generation` is still its own (the view table's
+/// rewrites; takes the view lock to read).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn entry_view(i: u32, generation: u32) -> Option<View> {
+    view_at_locked(i, generation)
+}
+
+/// Every entry below `cap` that holds a view now, with its generation (the
+/// view table's first sweep).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn live_entries(cap: u32) -> Vec<(u32, u32)> {
+    let views = views_read();
+    views
+        .index
+        .values()
+        .filter(|&&i| i < cap)
+        .filter_map(|&i| views.list.get(i as usize).map(|&(_, g)| (i, g)))
+        .collect()
 }
 
 /// The view of entry `i` if `generation` is still its own, under the lock.

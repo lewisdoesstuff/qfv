@@ -36,7 +36,6 @@ use victory_shader::emit::{
 use victory_vk::addr::AddrTable;
 use victory_vk::backend::Backend;
 use victory_vk::desc::ViewDesc;
-use victory_vk::desc::heap::STRIDES_BYTES;
 use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorder};
 use victory_vk::shader::dxil::{RootLayout, RootViewKind, Stage};
 use victory_vk::shader::pipeline::{Pipeline, Ticket};
@@ -588,11 +587,16 @@ fn view_slots(host: &HostShader) -> [(RootViewKind, &[u8]); 3] {
 /// Whether the stage reads a host-owned root view this build cannot give:
 /// the memory directory is the unsupported path, the others (records, rows,
 /// verification) are options of the D3D12 host that are off. The strides
-/// table (`SLOT_STRIDES`) is ours to give.
+/// table (`SLOT_STRIDES`) is ours to give, and with the bindless view table
+/// (`VICTORY_VK_BINDLESS_VIEWS=1`, T3.1) the records (`t251`) and the verify
+/// counters (`u249`).
 pub(crate) fn host_views(host: &HostShader, memory: bool) -> Result<(), Skip> {
     for (_, slots) in view_slots(host) {
         for &slot in slots {
             if slot < HOST_SLOTS || slot == SLOT_STRIDES {
+                continue;
+            }
+            if crate::vkdesc::bindless::binds(slot) {
                 continue;
             }
             // `VICTORY_VK_HW_RT=1`: a lifted traversal loop's top-level
@@ -3280,14 +3284,19 @@ impl Args<'_> {
                     continue;
                 }
                 if slot >= HOST_SLOTS {
-                    // The strides table (`host_views` let nothing else by).
-                    rec.set_root_view_range(
-                        self.bind,
-                        stage,
-                        index,
-                        self.b.strides.address,
-                        STRIDES_BYTES,
-                    );
+                    // T3.1 (`host_views` let these by only with the switch):
+                    // the view heap's records on the card (or the zero
+                    // page), and the verify counters.
+                    let (address, bytes) = if slot == victory_shader::emit::SLOT_RECORDS {
+                        crate::vkdesc::bindless::records_view()
+                    } else if slot == victory_shader::emit::SLOT_RECORD_VERIFY {
+                        crate::vkdesc::bindless::verify_view()
+                    } else {
+                        // The strides table (and the view table's records
+                        // after it, with the switch).
+                        (self.b.strides.address, self.b.strides.bytes())
+                    };
+                    rec.set_root_view_range(self.bind, stage, index, address, bytes);
                     continue;
                 }
                 let biased = host
