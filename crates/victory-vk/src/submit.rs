@@ -866,6 +866,15 @@ impl Shared {
     /// marks the swapchain stale for the next `Backend::present`; a lost
     /// device fails the submitter; anything else is counted and skipped.
     fn queue_present(&self, qi: usize, op: &crate::device::present::PresentOp) -> Result<()> {
+        self.queue_present_on(qi, self.queue(qi), op)
+    }
+
+    fn queue_present_on(
+        &self,
+        qi: usize,
+        queue: vk::Queue,
+        op: &crate::device::present::PresentOp,
+    ) -> Result<()> {
         let fns = self
             .swapchain_fns
             .get_or_init(|| ash::khr::swapchain::Device::new(&self.dev.instance, &self.dev.device));
@@ -876,13 +885,14 @@ impl Shared {
             .wait_semaphores(&waits)
             .swapchains(&swaps)
             .image_indices(&indices);
-        // SAFETY: the queue is used under the submitter's lock; the swapchain
-        // and the semaphore are live (`Backend::present` re-makes or drops a
-        // swapchain only once its flips have passed), and `info` and its
-        // arrays outlive the call.
+        // SAFETY: `queue` is either under `gfx_queue` or the dedicated
+        // `present` queue owned exclusively by the `vk-present` thread; the
+        // swapchain and the semaphore are live (`Backend::present` re-makes or
+        // drops a swapchain only once its flips have passed), and `info` and
+        // its arrays outlive the call.
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
         let t_khr = std::time::Instant::now();
-        let res = unsafe { fns.queue_present(self.queue(qi), &info) };
+        let res = unsafe { fns.queue_present(queue, &info) };
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let after_khr = self.tl[qi].completed(&self.dev).unwrap_or(0);
         PRES_GPU_DIAG[0].fetch_add(1, Ordering::Relaxed);
@@ -1727,14 +1737,23 @@ impl Submitter {
         };
         if let Some(pq) = s.sh.present_q.clone() {
             let w = s.sh.clone();
+            let dedicated = w.dev.queues.present;
+            tracing::info!(
+                dedicated_queue = dedicated.is_some(),
+                "vk: present thread started"
+            );
             let t = std::thread::Builder::new()
                 .name("vk-present".into())
                 .spawn(move || {
                     // As the title's submitting thread it stands in for.
                     crate::set_current_thread_priority(1);
                     crate::submit_present::run(&pq, |(qi, op)| {
-                        let _gq = lock(&w.gfx_queue);
-                        w.queue_present(qi, &op).map_err(|e| e.to_string())
+                        if let Some(pres_q) = dedicated {
+                            w.queue_present_on(qi, pres_q, &op).map_err(|e| e.to_string())
+                        } else {
+                            let _gq = lock(&w.gfx_queue);
+                            w.queue_present(qi, &op).map_err(|e| e.to_string())
+                        }
                     })
                 })
                 .map_err(|e| Error::Other(format!("present thread: {e}")))?;

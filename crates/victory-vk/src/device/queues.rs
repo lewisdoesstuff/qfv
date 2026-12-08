@@ -34,6 +34,11 @@ pub struct Queues {
     /// Queue family index of [`Queues::background`] (equals [`Queues::family`]
     /// when using the 4th-queue fallback or when `background` is `None`).
     pub background_family: u32,
+    /// Optional 4th queue of [`Queues::family`] dedicated to `vkQueuePresentKHR`
+    /// (available when `background` uses a separate compute-only family and
+    /// `family` has at least 4 queues). Lets the `vk-present` thread present
+    /// without locking `gfx_queue` against `vkQueueSubmit2`.
+    pub present: Option<vk::Queue>,
 }
 
 /// Queues asked of the family when it has them (when no dedicated compute-only
@@ -105,9 +110,13 @@ impl Queues {
     ) -> Queues {
         // SAFETY: queues the device was made with.
         let q = |i: u32| unsafe { device.get_device_queue(family, i.min(count.max(1) - 1)) };
-        let (background, background_family) = match bg_family {
-            Some(bf) => (Some(unsafe { device.get_device_queue(bf, 0) }), bf),
-            None => ((count >= WANTED).then(|| q(3)), family),
+        let (background, background_family, present) = match bg_family {
+            Some(bf) => (
+                Some(unsafe { device.get_device_queue(bf, 0) }),
+                bf,
+                (count >= WANTED).then(|| q(3)),
+            ),
+            None => ((count >= WANTED).then(|| q(3)), family, None),
         };
         Queues {
             family,
@@ -117,6 +126,7 @@ impl Queues {
             count: count.min(3),
             background,
             background_family,
+            present,
         }
     }
 }

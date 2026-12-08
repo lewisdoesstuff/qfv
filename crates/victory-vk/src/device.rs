@@ -803,17 +803,18 @@ impl Device {
         let (family, count) =
             queues::Queues::find(&instance, pdev).map_err(|e| format!("queues: {e}"))?;
         let bg_family = queues::Queues::find_compute_only(&instance, pdev, family);
-        // When a dedicated compute-only queue family exists, take 3 title
-        // queues on `family` and 1 background compute queue at priority 0.0 on
-        // `bg_family` so it runs concurrently with graphics rather than
-        // time-slicing on family 0. Otherwise take 4 queues on `family` with
-        // the 4th at priority 0.0.
-        let main_count = if bg_family.is_some() {
-            count.min(3)
+        // When a dedicated compute-only queue family exists, take up to 4
+        // queues on `family` (3 title queues + optional dedicated present
+        // queue at priority 1.0) and 1 background compute queue at priority
+        // 0.0 on `bg_family` so it runs concurrently with graphics. Otherwise
+        // take 4 queues on `family` with the 4th at priority 0.0 for
+        // background compute.
+        let main_count = count;
+        let prio = if bg_family.is_some() {
+            [1.0f32, 1.0, 1.0, 1.0]
         } else {
-            count
+            [1.0f32, 1.0, 1.0, 0.0]
         };
-        let prio = [1.0f32, 1.0, 1.0, 0.0];
         let bg_prio = [0.0f32];
         let mut qci = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
