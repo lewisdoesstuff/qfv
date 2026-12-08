@@ -117,8 +117,9 @@ fn name(which: C) -> &'static str {
     }
 }
 
+/// Batched on the recording thread (`victory_vk::tally`, as `vklist::count`).
 fn count(which: C, n: u64) {
-    COUNTS[which as usize].fetch_add(n, Relaxed);
+    victory_vk::tally::add(&COUNTS[which as usize], n);
 }
 
 /// Counts a skip and says it the first time, per reason.
@@ -189,6 +190,7 @@ pub(crate) struct Counts {
 
 /// The counters.
 pub(crate) fn counts() -> Counts {
+    victory_vk::tally::flush();
     let c = |w: C| COUNTS[w as usize].load(Relaxed);
     Counts {
         writes: c(C::Writes),

@@ -610,6 +610,10 @@ pub struct CmdArena {
     recorded: u32,
     /// Resets of the pool so far (`trim`: every 64th releases its memory).
     reuses: u32,
+    /// vk-delete-rec: the pool was reset and its first command buffer begun
+    /// by the pool's reset thread ([`CmdArenaPool::give_back`]): the next
+    /// recording starts on it with no driver call ([`Recorder::begin`]).
+    begun: Option<vk::CommandBuffer>,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -686,6 +690,7 @@ impl CmdArena {
             rv_global: None,
             recorded: 0,
             reuses: 0,
+            begun: None,
         }
     }
 
@@ -829,7 +834,7 @@ impl CmdArena {
         unsafe {
             std::ptr::copy_nonoverlapping(shadow.as_ptr(), dst.add(at as usize), shadow.len());
         }
-        rv_ring::RECORD_BYTES.fetch_add(size, Ordering::Relaxed);
+        crate::tally::add(&rv_ring::RECORD_BYTES, size);
         Ok((self.rv_key_of(ring), base + at))
     }
 
@@ -1001,13 +1006,163 @@ fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     }
 }
 
-/// The arenas of one device (owned by the backend; re-review 2 C-new-5):
-/// free arenas wait here, unreset; the retire queue returns used ones.
-pub struct CmdArenaPool {
+/// What a pool shares with its reset thread (vk-delete-rec, 12-08; WPR
+/// `1684`: `vkResetCommandPool` and `vkBeginCommandBuffer` were ~90% of
+/// `Recorder::begin`, 21% of the title's serial render coordinator). An
+/// arena whose lists have run goes to `dirty`; the thread resets its pool,
+/// begins its first command buffer and puts it in `free`, so a checkout is
+/// a pop. A checkout that finds `free` empty resets a `dirty` one itself.
+struct Resets {
+    /// Arenas ready for a recording: reset with their first command buffer
+    /// begun ([`CmdArena::begun`]), or (a failed reset) to be reset again.
     free: Mutex<Vec<CmdArena>>,
-    made: AtomicUsize,
+    /// Arenas back from their lists, not reset yet.
+    dirty: Mutex<Vec<CmdArena>>,
+    /// Wakes the thread (with `dirty`'s lock).
+    wake: std::sync::Condvar,
+    /// Wakes a checkout waiting for the arena the thread holds (with
+    /// `free`'s lock).
+    ready: std::sync::Condvar,
+    /// Arenas the thread holds between `dirty` and `free` (changed under
+    /// `dirty`'s lock going out and `free`'s coming back).
+    inflight: AtomicUsize,
+    stop: std::sync::atomic::AtomicBool,
     /// `VICTORY_VK_CMD_POOL` (T1.3).
     mode: CmdPoolMode,
+    release_resets: AtomicU64,
+    /// Resets by the thread and by checkouts (the 10 s line).
+    by_thread: AtomicU64,
+    by_checkout: AtomicU64,
+    device: ash::Device,
+    /// `timestampPeriod` (card-time marks are harvested at the reset).
+    period: f64,
+}
+
+impl Resets {
+    /// Resets `a`'s pool (the card is done with its lists and nobody else
+    /// holds it) and begins its first command buffer. On an error the arena
+    /// is left to be reset again ([`CmdArena::begun`] `None`).
+    fn reset(&self, a: &mut CmdArena) -> Result<()> {
+        let d = &self.device;
+        a.begun = None;
+        // Main 12-03 (run 1194's driver report: 1.1-1.4 GB of command
+        // memory in system memory, 118 MB on the card):
+        // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
+        // reset, to see whether NVIDIA's driver returns it.
+        static RELEASE: OnceLock<bool> = OnceLock::new();
+        let release = match self.mode {
+            CmdPoolMode::Default => *RELEASE
+                .get_or_init(|| std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1")),
+            CmdPoolMode::Release => true,
+            // T1.3: the memory goes back only after a big recording (its
+            // buffers or calls) and on every 64th reuse; otherwise the
+            // driver keeps it for the next recording.
+            CmdPoolMode::Trim => {
+                a.reuses = a.reuses.wrapping_add(1);
+                a.used > 4 || a.recorded > 4096 || a.reuses % 64 == 0
+            }
+        };
+        let flags = if release {
+            self.release_resets.fetch_add(1, Ordering::Relaxed);
+            vk::CommandPoolResetFlags::RELEASE_RESOURCES
+        } else {
+            vk::CommandPoolResetFlags::empty()
+        };
+        // SAFETY: the arena's lists have finished on the card and only this
+        // thread holds it.
+        let reset = unsafe { d.reset_command_pool(a.pool, flags) };
+        if let Some(m) = a.marks.as_mut() {
+            m.harvest(d, self.period);
+        }
+        reset.map_err(|r| Error::vk("vkResetCommandPool", r))?;
+        a.used = 0;
+        a.ts_used = 0;
+        let cb = a.next_cb(d)?;
+        if let Err(e) = begin_cb(d, cb) {
+            a.used = 0;
+            return Err(e);
+        }
+        a.begun = Some(cb);
+        Ok(())
+    }
+
+    /// The reset thread: resets `dirty` arenas into `free` until stopped.
+    fn run(&self) {
+        loop {
+            let mut a = {
+                let mut dirty = lock(&self.dirty);
+                loop {
+                    if self.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(a) = dirty.pop() {
+                        self.inflight.fetch_add(1, Ordering::Relaxed);
+                        break a;
+                    }
+                    dirty = self.wake.wait(dirty).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            if let Err(e) = self.reset(&mut a) {
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "vk: an arena reset failed on the reset thread (the checkout tries again)");
+                }
+            }
+            self.by_thread.fetch_add(1, Ordering::Relaxed);
+            let mut free = lock(&self.free);
+            free.push(a);
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+            drop(free);
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// A pool's reset thread, made at the first [`CmdArenaPool::give_back`];
+/// stopped and joined when the pool goes (or at its `destroy`).
+struct ResetThread {
+    resets: Arc<Resets>,
+    handle: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl ResetThread {
+    fn ensure(&self) {
+        self.handle.get_or_init(|| {
+            let r = self.resets.clone();
+            let made = std::thread::Builder::new()
+                .name("vk-arena-reset".into())
+                .spawn(move || r.run());
+            if let Err(e) = &made {
+                // Without it every checkout resets an arena itself.
+                tracing::warn!(error = %e, "vk: no arena reset thread");
+            }
+            Mutex::new(made.ok())
+        });
+    }
+
+    fn stop(&self) {
+        self.resets.stop.store(true, Ordering::Release);
+        drop(lock(&self.resets.dirty));
+        self.resets.wake.notify_all();
+        if let Some(h) = self.handle.get().and_then(|m| lock(m).take()) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ResetThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The arenas of one device (owned by the backend; re-review 2 C-new-5):
+/// free arenas wait here, reset by the pool's reset thread; the retire queue
+/// returns used ones.
+pub struct CmdArenaPool {
+    resets: ResetThread,
+    made: AtomicUsize,
     /// Arenas checked out now, the most at once in this 10 s window and in
     /// the last one (`trim` caps the free list at twice that).
     live: AtomicUsize,
@@ -1018,7 +1173,6 @@ pub struct CmdArenaPool {
     doomed: Mutex<Vec<CmdArena>>,
     doomed_n: AtomicUsize,
     destroyed: AtomicUsize,
-    release_resets: AtomicU64,
     /// The 10 s `vk cmd arenas` line: the start and the last line's ms.
     started: std::time::Instant,
     report_ms: AtomicU64,
@@ -1036,16 +1190,30 @@ impl CmdArenaPool {
         let mesh = (dev.has("VK_EXT_mesh_shader") && dev.feats.mesh.mesh_shader == vk::TRUE)
             .then(|| ash::ext::mesh_shader::Device::new(&dev.instance, &dev.device));
         CmdArenaPool {
-            free: Mutex::new(Vec::new()),
+            resets: ResetThread {
+                resets: Arc::new(Resets {
+                    free: Mutex::new(Vec::new()),
+                    dirty: Mutex::new(Vec::new()),
+                    wake: std::sync::Condvar::new(),
+                    ready: std::sync::Condvar::new(),
+                    inflight: AtomicUsize::new(0),
+                    stop: std::sync::atomic::AtomicBool::new(false),
+                    mode: CmdPoolMode::from_env(),
+                    release_resets: AtomicU64::new(0),
+                    by_thread: AtomicU64::new(0),
+                    by_checkout: AtomicU64::new(0),
+                    device: dev.device.clone(),
+                    period: f64::from(dev.props.limits.timestamp_period),
+                }),
+                handle: OnceLock::new(),
+            },
             made: AtomicUsize::new(0),
-            mode: CmdPoolMode::from_env(),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             peak_last: AtomicUsize::new(0),
             doomed: Mutex::new(Vec::new()),
             doomed_n: AtomicUsize::new(0),
             destroyed: AtomicUsize::new(0),
-            release_resets: AtomicU64::new(0),
             started: std::time::Instant::now(),
             report_ms: AtomicU64::new(0),
             mesh,
@@ -1092,42 +1260,43 @@ impl CmdArenaPool {
     }
 
     fn checkout_inner(&self, dev: &crate::device::Device) -> Result<CmdArena> {
-        let taken = lock(&self.free).pop();
-        if let Some(mut a) = taken {
-            // SAFETY: the arena came back after its lists finished on the card
-            // and nobody else holds it; the reset is on this thread.
-            // Main 12-03 (run 1194's driver report: 1.1-1.4 GB of command
-            // memory in system memory, 118 MB on the card):
-            // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
-            // reset, to see whether NVIDIA's driver returns it.
-            static RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let release = match self.mode {
-                CmdPoolMode::Default => *RELEASE.get_or_init(|| {
-                    std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1")
-                }),
-                CmdPoolMode::Release => true,
-                // T1.3: the memory goes back only after a big recording (its
-                // buffers or calls) and on every 64th reuse; otherwise the
-                // driver keeps it for the next recording.
-                CmdPoolMode::Trim => {
-                    a.reuses = a.reuses.wrapping_add(1);
-                    a.used > 4 || a.recorded > 4096 || a.reuses % 64 == 0
+        let rs = &self.resets.resets;
+        // A ready arena (the reset thread's), else one still to reset (the
+        // thread is behind): reset here, as before the thread. One the
+        // thread is resetting now is waited for (microseconds), not
+        // replaced by a new arena.
+        let taken = {
+            let mut free = lock(&rs.free);
+            loop {
+                if let Some(a) = free.pop() {
+                    break Some(a);
                 }
-            };
-            let flags = if release {
-                self.release_resets.fetch_add(1, Ordering::Relaxed);
-                vk::CommandPoolResetFlags::RELEASE_RESOURCES
-            } else {
-                vk::CommandPoolResetFlags::empty()
-            };
-            let reset = unsafe { dev.device.reset_command_pool(a.pool, flags) };
-            if let Some(m) = a.marks.as_mut() {
-                m.harvest(&dev.device, f64::from(dev.props.limits.timestamp_period));
+                if let Some(a) = lock(&rs.dirty).pop() {
+                    break Some(a);
+                }
+                if rs.inflight.load(Ordering::Relaxed) == 0 {
+                    break None;
+                }
+                // (Bounded: should the thread never come back, a new arena.)
+                let (f, waited) = rs
+                    .ready
+                    .wait_timeout(free, std::time::Duration::from_millis(20))
+                    .unwrap_or_else(|p| p.into_inner());
+                free = f;
+                if waited.timed_out() {
+                    break free.pop();
+                }
             }
+        };
+        if let Some(mut a) = taken {
+            let reset = if a.begun.is_some() {
+                Ok(())
+            } else {
+                rs.by_checkout.fetch_add(1, Ordering::Relaxed);
+                rs.reset(&mut a)
+            };
             return match reset {
                 Ok(()) => {
-                    a.used = 0;
-                    a.ts_used = 0;
                     for r in &mut a.rings {
                         r.reset();
                     }
@@ -1163,9 +1332,9 @@ impl CmdArenaPool {
                     a.rv_at = 0;
                     Ok(a)
                 }
-                Err(r) => {
-                    lock(&self.free).push(a);
-                    Err(Error::vk("vkResetCommandPool", r))
+                Err(e) => {
+                    lock(&rs.free).push(a);
+                    Err(e)
                 }
             };
         }
@@ -1192,34 +1361,38 @@ impl CmdArenaPool {
             rv_global: self.rv_global(dev),
             recorded: 0,
             reuses: 0,
+            begun: None,
         })
     }
 
-    /// An arena whose list has finished on the card (from the retire queue).
-    /// It is not reset here: the next owner resets it on its own thread.
-    /// `trim`: one over the free list's cap (twice the most arenas out at
-    /// once in the last 10-20 s, at least 16) is destroyed instead, at the
-    /// next checkout.
+    /// An arena whose list has finished on the card (from the retire queue),
+    /// or that was never submitted. It is not reset here: the pool's reset
+    /// thread resets it (else the next checkout does). `trim`: one over the
+    /// free list's cap (twice the most arenas out at once in the last
+    /// 10-20 s, at least 16) is destroyed instead, at the next checkout.
     pub fn give_back(&self, mut a: CmdArena) {
         // T3.2 A1: the card is done with the arena's list, so its chunks of
         // the global ring are free now, not when the arena is next used
         // (arenas waiting in the free list hold none).
         a.rv_return_chunks();
+        a.begun = None;
         self.live.fetch_sub(1, Ordering::Relaxed);
-        let mut free = lock(&self.free);
-        if self.mode == CmdPoolMode::Trim {
+        let rs = &self.resets.resets;
+        if rs.mode == CmdPoolMode::Trim {
             let peak = self
                 .peak
                 .load(Ordering::Relaxed)
                 .max(self.peak_last.load(Ordering::Relaxed));
-            if free.len() > 16.max(2 * peak) {
-                drop(free);
+            let back = lock(&rs.free).len() + lock(&rs.dirty).len();
+            if back > 16.max(2 * peak) {
                 lock(&self.doomed).push(a);
                 self.doomed_n.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
-        free.push(a);
+        lock(&rs.dirty).push(a);
+        rs.wake.notify_one();
+        self.resets.ensure();
     }
 
     /// Every 10 s: rolls the peak window and logs `vk cmd arenas`.
@@ -1237,14 +1410,18 @@ impl CmdArenaPool {
         let live = self.live.load(Ordering::Relaxed);
         let peak = self.peak.swap(live, Ordering::Relaxed);
         self.peak_last.store(peak, Ordering::Relaxed);
+        let rs = &self.resets.resets;
         tracing::info!(
-            mode = ?self.mode,
+            mode = ?rs.mode,
             made = self.made.load(Ordering::Relaxed),
             live,
             peak,
-            free = lock(&self.free).len(),
+            free = lock(&rs.free).len(),
+            dirty = lock(&rs.dirty).len(),
             destroyed = self.destroyed.load(Ordering::Relaxed),
-            release_resets = self.release_resets.swap(0, Ordering::Relaxed),
+            release_resets = rs.release_resets.swap(0, Ordering::Relaxed),
+            resets_thread = rs.by_thread.swap(0, Ordering::Relaxed),
+            resets_checkout = rs.by_checkout.swap(0, Ordering::Relaxed),
             "vk cmd arenas"
         );
     }
@@ -1266,17 +1443,29 @@ impl CmdArenaPool {
             .ok_or_else(|| Error::Other("clamp program missing".into()))
     }
 
-    /// (arenas that exist, arenas back: free or waiting to be destroyed).
+    /// (arenas that exist, arenas back: free, waiting for or in their reset,
+    /// or waiting to be destroyed).
     pub fn counts(&self) -> (usize, usize) {
+        let rs = &self.resets.resets;
+        // Both queues held: the reset thread is not between them, so
+        // `inflight` counts the one it holds exactly once.
+        let free = lock(&rs.free);
+        let dirty = lock(&rs.dirty);
+        let back = free.len() + dirty.len() + rs.inflight.load(Ordering::Relaxed);
+        drop((free, dirty));
         (
             self.made.load(Ordering::Relaxed) - self.destroyed.load(Ordering::Relaxed),
-            lock(&self.free).len() + lock(&self.doomed).len(),
+            back + lock(&self.doomed).len(),
         )
     }
 
     /// Destroys every arena (after a device wait; all must be back).
     pub fn destroy(self, dev: &crate::device::Device) {
-        let mut free = std::mem::take(&mut *lock(&self.free));
+        // The reset thread first: it may hold an arena (and calls the device).
+        self.resets.stop();
+        let rs = &self.resets.resets;
+        let mut free = std::mem::take(&mut *lock(&rs.free));
+        free.append(&mut lock(&rs.dirty));
         free.append(&mut lock(&self.doomed));
         debug_assert_eq!(
             free.len(),
@@ -1556,6 +1745,10 @@ struct Shadow {
     pipe_dirty: [bool; 2],
     /// The arguments of a bind point changed since they were last pushed.
     args_dirty: [bool; 2],
+    /// A root view's address or range, or the pipeline, of a bind point
+    /// changed since `root_views_ready` last looked (its set-2 record may
+    /// be out of date).
+    rv_dirty: [bool; 2],
     /// Whose push block the command buffer's push constants hold (they are
     /// one block for every bind point).
     push_owner: Option<usize>,
@@ -1589,6 +1782,7 @@ impl Shadow {
             vertex: [None; MAX_VERTEX_SLOTS],
             pipe_dirty: [true; 2],
             args_dirty: [true; 2],
+            rv_dirty: [true; 2],
             push_owner: None,
             heap_layout: [None; 2],
             rv_buf: None,
@@ -1919,9 +2113,13 @@ impl Recorder {
             return Err(Error::Unsupported("VK_EXT_descriptor_buffer"));
         };
         let mut arena = arenas.checkout(dev)?;
-        let started = arena
-            .next_cb(&dev.device)
-            .and_then(|cb| begin_cb(&dev.device, cb).map(|()| cb));
+        // A reused arena's first command buffer was begun at its reset.
+        let started = match arena.begun.take() {
+            Some(cb) => Ok(cb),
+            None => arena
+                .next_cb(&dev.device)
+                .and_then(|cb| begin_cb(&dev.device, cb).map(|()| cb)),
+        };
         let cb = match started {
             Ok(cb) => cb,
             Err(e) => {
@@ -2046,7 +2244,7 @@ impl Recorder {
             // SAFETY: a pass we began on `cb` is open.
             unsafe { self.dev.cmd_end_rendering(self.cb) };
             self.pass_open = false;
-            DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAIN_COUNTERS[0], 1);
         }
     }
 
@@ -2062,7 +2260,7 @@ impl Recorder {
     ) {
         self.pending_barrier = Some(match self.pending_barrier {
             Some((pss, psa, pds, pda)) => {
-                DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&DRAIN_COUNTERS[DC_COALESCED], 1);
                 (pss | ss, psa | sa, pds | ds, pda | da)
             }
             None => (ss, sa, ds, da),
@@ -2090,7 +2288,7 @@ impl Recorder {
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
         let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
         if narrowed {
-            DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAIN_COUNTERS[DC_NARROWED], 1);
         }
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(ss)
@@ -2105,21 +2303,20 @@ impl Recorder {
             );
         }
         self.tracker.recorded += 1;
-        DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[1], 1);
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
             || ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
         {
-            DRAIN_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAIN_COUNTERS[2], 1);
             for (i, bit) in [SRC_TITLE, SRC_VALUE, SRC_FULL].into_iter().enumerate() {
                 if src & bit != 0 {
-                    DRAIN_COUNTERS[DC_ALL_TITLE + i].fetch_add(1, Ordering::Relaxed);
+                    crate::tally::add(&DRAIN_COUNTERS[DC_ALL_TITLE + i], 1);
                 }
             }
             if src == 0 {
-                DRAIN_COUNTERS[DC_ALL_TITLE + 3].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&DRAIN_COUNTERS[DC_ALL_TITLE + 3], 1);
             }
         }
-        report_drain_counters();
     }
 
     /// Begins the pass over the shadowed targets (`LOAD`) unless one is open.
@@ -2169,10 +2366,21 @@ impl Recorder {
         if !p.robust {
             return true;
         }
-        // What each bounded view should be now, against what the record holds.
-        let mut want = [(0u32, 0u64, 0u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize];
-        let mut n = 0;
-        let rec = &self.rv[b];
+        let rec = &mut self.rv[b];
+        let in_bound_ring = rec.have && rec.ring == arena.rv_key();
+        // vk-delete-rec: nothing the record is made from changed since the
+        // last call (no root view, range or pipeline of this bind point), and
+        // it is in the bound ring: it is what this call would make.
+        if !self.st.rv_dirty[b] && in_bound_ring {
+            return true;
+        }
+        self.st.rv_dirty[b] = false;
+        // Each bounded view as it should be now, written into the shadow
+        // where the record holds something else.
+        if rec.shadow.len() != layout.size as usize {
+            rec.shadow.resize(layout.size as usize, 0);
+        }
+        let mut n = 0u32;
         for (s, sp) in p.push.iter().enumerate() {
             let mut bits = sp.bounded;
             while bits != 0 {
@@ -2195,23 +2403,15 @@ impl Recorder {
                 if rec.valid & (1 << binding) == 0
                     || rec.content[binding as usize] != (address, range)
                 {
-                    want[n] = (binding, address, range);
+                    layout.write(&self.dbuf, &mut rec.shadow, binding, address, range);
+                    rec.valid |= 1 << binding;
+                    rec.content[binding as usize] = (address, range);
                     n += 1;
                 }
             }
         }
-        let in_bound_ring = rec.have && rec.ring == arena.rv_key();
         if n == 0 && in_bound_ring {
             return true;
-        }
-        let rec = &mut self.rv[b];
-        if rec.shadow.len() != layout.size as usize {
-            rec.shadow.resize(layout.size as usize, 0);
-        }
-        for &(binding, address, range) in &want[..n] {
-            layout.write(&self.dbuf, &mut rec.shadow, binding, address, range);
-            rec.valid |= 1 << binding;
-            rec.content[binding as usize] = (address, range);
         }
         let (ring, at) = match arena.rv_record_from_shadow(dev, layout.align, &rec.shadow) {
             Ok(r) => r,
@@ -2219,7 +2419,7 @@ impl Recorder {
         };
         (rec.have, rec.ring, rec.at) = (true, ring, at);
         self.counters.root_view_sets += 1;
-        self.counters.root_view_writes += n as u32;
+        self.counters.root_view_writes += n;
         true
     }
 
@@ -2440,6 +2640,7 @@ impl Recorder {
             self.st.pipe_dirty[b] = true;
             // Another pipeline: its layout and part offsets may differ.
             self.st.args_dirty[b] = true;
+            self.st.rv_dirty[b] = true;
         }
     }
 
@@ -2485,10 +2686,14 @@ impl Recorder {
         if args.views[i] != address {
             args.views[i] = address;
             self.st.args_dirty[b] = true;
+            self.st.rv_dirty[b] = true;
         }
         // Its length isn't known: a bounded descriptor over it is as long as
         // the card allows (raw-address behaviour, as before D3).
-        args.ranges[i] = RANGE_UNKNOWN;
+        if args.ranges[i] != RANGE_UNKNOWN {
+            args.ranges[i] = RANGE_UNKNOWN;
+            self.st.rv_dirty[b] = true;
+        }
     }
 
     /// Root view `index` of `stage` = `address`, `range` bytes long (the
@@ -2522,10 +2727,14 @@ impl Recorder {
         if args.views[i] != address {
             args.views[i] = address;
             self.st.args_dirty[b] = true;
+            self.st.rv_dirty[b] = true;
         }
         // The descriptor is written at the next draw or dispatch that needs it
         // (`root_views_ready`), and only if (address, range) changed there.
-        args.ranges[i] = range;
+        if args.ranges[i] != range {
+            args.ranges[i] = range;
+            self.st.rv_dirty[b] = true;
+        }
     }
 
     pub fn set_targets(&mut self, colors: &[ColorTarget], depth: Option<DepthTarget>) {
@@ -2949,7 +3158,7 @@ impl Recorder {
         } else {
             None
         };
-        CLAMP_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add(&CLAMP_DIAG[2], 1);
         self.crumb();
         let (args_buf, args_off) = args;
         match kind {
@@ -3050,10 +3259,10 @@ impl Recorder {
         };
         let inline = self.may_write || (hoist_ranges_on() && !range_clear);
         let at = if inline {
-            CLAMP_DIAG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(&CLAMP_DIAG[1], 1);
             indirect::ClampAt::Inline
         } else {
-            CLAMP_DIAG[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(&CLAMP_DIAG[0], 1);
             indirect::ClampAt::Hoisted
         };
         let entry = ClampEntry {
@@ -3485,7 +3694,7 @@ impl Recorder {
     /// copies between a depth texture and its colour twin). Ends an open pass.
     pub fn full_barrier(&mut self) {
         live!(self);
-        DRAIN_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[3], 1);
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -3516,7 +3725,7 @@ impl Recorder {
         }
         live!(self);
         self.end_pass();
-        DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[DC_NARROWED], 1);
         self.queue_barrier(ss, sa, ds, da);
     }
 
@@ -3585,7 +3794,7 @@ impl Recorder {
         }
         if barrier_opt_on() && self.pending_barrier.is_none() && !self.pass_open {
             if Tracker::dependency(b).is_some() {
-                DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&DRAIN_COUNTERS[DC_DROPPED], 1);
             }
             return true;
         }
@@ -3631,7 +3840,7 @@ impl Recorder {
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
-        DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[DC_DISCARDS], 1);
         // Every stage and write before it is waited for and made visible:
         // later barriers chain from here (T2.6(1)).
         self.stages = StageTrack {
@@ -3649,7 +3858,7 @@ impl Recorder {
         live!(self);
         // Stores to one address stay in title order.
         self.flush_values();
-        DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[4], 1);
         self.may_write = true;
         self.end_pass();
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
@@ -3701,11 +3910,11 @@ impl Recorder {
             return;
         }
         live!(self);
-        DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[4], 1);
         self.may_write = true;
         if value_defer_on() {
             // T2.6b: no drain and no pass break here; see `flush_values`.
-            DRAIN_COUNTERS[DC_VALUE_DEFERRED].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAIN_COUNTERS[DC_VALUE_DEFERRED], 1);
             self.deferred_values.push((buffer, offset, w));
             self.writes.push(w);
             self.gpu_writes.push(victory_mem::Range::new(
@@ -3768,7 +3977,7 @@ impl Recorder {
         if self.deferred_values.is_empty() || self.fail.is_some() {
             return;
         }
-        DRAIN_COUNTERS[DC_VALUE_FLUSHES].fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DRAIN_COUNTERS[DC_VALUE_FLUSHES], 1);
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -3984,7 +4193,12 @@ impl Recorder {
 
     pub fn finish(self) -> Result<Recorded> {
         let mut this = self;
-        this.finish_inner()
+        let done = this.finish_inner();
+        // Once a recording, not once a barrier or a draw: this thread's
+        // batched counters, and the 10 s drain line.
+        crate::tally::flush();
+        report_drain_counters();
+        done
     }
 
     fn finish_inner(&mut self) -> Result<Recorded> {

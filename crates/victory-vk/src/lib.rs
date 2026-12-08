@@ -50,6 +50,7 @@ pub(crate) mod submit_core;
 pub(crate) mod submit_present;
 pub(crate) mod submit_pump;
 pub mod sync;
+pub mod tally;
 pub mod testkit;
 pub mod tex;
 pub mod vram;
