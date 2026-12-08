@@ -271,6 +271,92 @@ pub fn named_sites_report() -> String {
     out
 }
 
+/// T3.2 Phase 0: `VICTORY_VK_NAMED_A=1` turns on the class A GPU-read meter
+/// (`Engine::set_named_meter`): bytes of class A title memory the released
+/// lists name, by 16 MiB bucket, printed as `named_a=` on the memory line.
+/// Off by default (a pass over the named ranges per submission).
+pub fn named_a_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_NAMED_A").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `[0x…:MB/f …]`: the top 16 buckets of `(bucket start, named bytes)` over
+/// `frames` frames, most first, MB a frame with one decimal; `[]` for none.
+pub fn named_a_format(buckets: &[(u64, u64)], frames: u64) -> String {
+    let mut v: Vec<(u64, u64)> = buckets.iter().copied().filter(|b| b.1 > 0).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let frames = frames.max(1) as f64;
+    let mut s = String::from("[");
+    for (i, (at, bytes)) in v.iter().take(16).enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!(
+            "{at:#x}:{:.1}",
+            *bytes as f64 / f64::from(1u32 << 20) / frames
+        ));
+    }
+    s.push(']');
+    s
+}
+
+/// T3.2 class C texture refresh (`VICTORY_VK_CLASS_C_TEX=copy`, default
+/// off): the GPU detile of a class C texture source reads the BAR arena on
+/// the card (no CPU read of write-combined memory), and a CPU-detiled
+/// subresource reads only its own bytes. The engine side (which textures
+/// are refreshed) is `Engine::set_class_c_refresh`.
+pub fn class_c_tex_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_CLASS_C_TEX").is_ok_and(|v| v.trim().eq_ignore_ascii_case("copy"))
+    })
+}
+
+/// `VICTORY_VK_CLASS_C_TEX_MB` (default 64): the most class C texture bytes
+/// refreshed in one release.
+pub fn class_c_tex_cap() -> u64 {
+    std::env::var("VICTORY_VK_CLASS_C_TEX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(64)
+        .saturating_mul(1 << 20)
+}
+
+/// Class C subresources the GPU detiled straight from the BAR arena, and
+/// bytes read on the CPU for the class C subresources it could not take.
+pub static CLASS_C_CARD_SUBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CLASS_C_CPU_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Placed class C arenas (BAR homes): title start → (end, device address).
+static BAR_HOMES: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A BAR arena is placed at title `[at, at + len)`, `address` on the card.
+pub fn bar_home_add(at: u64, len: u64, address: u64) {
+    BAR_HOMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(at, (at.saturating_add(len), address));
+}
+
+/// The arena at `at` is going (call before its retire).
+pub fn bar_home_remove(at: u64) {
+    BAR_HOMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&at);
+}
+
+/// The device address of title byte `start` when `[start, end)` lies whole
+/// in one placed BAR arena.
+pub fn bar_home_address(start: u64, end: u64) -> Option<u64> {
+    let homes = BAR_HOMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (&at, &(home_end, address)) = homes.range(..=start).next_back()?;
+    (end <= home_end && start < end).then(|| address + (start - at))
+}
+
 #[derive(Default)]
 struct Driver {
     /// memory object id → (heap, object type, bytes).
@@ -352,6 +438,39 @@ mod sys_tests {
             s,
             "sys=576MB/42 top: host_import=512.0MB/40 staging=64.0MB/2"
         );
+    }
+
+    #[test]
+    fn vk_cpu_named_a_lists_top_buckets_in_mb_per_frame() {
+        assert_eq!(named_a_format(&[], 10), "[]");
+        let b = [
+            (0x1_0000_0000u64, 20u64 << 20),
+            (0x2_0000_0000, 40 << 20),
+            (0x3_0000_0000, 0),
+        ];
+        assert_eq!(named_a_format(&b, 10), "[0x200000000:4.0 0x100000000:2.0]");
+        let many: Vec<(u64, u64)> = (0..20u64).map(|i| (i << 24, (i + 1) << 20)).collect();
+        let s = named_a_format(&many, 1);
+        assert_eq!(s.matches(':').count(), 16, "{s}");
+        assert!(s.starts_with("[0x13000000:20.0"), "{s}");
+    }
+
+    #[test]
+    fn vk_cpu_bar_homes_resolve_whole_ranges_only() {
+        // Made-up title addresses no other test uses.
+        let at = 0x7f00_0000_0000u64;
+        bar_home_add(at, 64 << 20, 0xdead_0000);
+        assert_eq!(bar_home_address(at + 0x100, at + 0x200), Some(0xdead_0100));
+        assert_eq!(bar_home_address(at, at + (64 << 20)), Some(0xdead_0000));
+        assert_eq!(
+            bar_home_address(at + 0x100, at + (65 << 20)),
+            None,
+            "past the end"
+        );
+        assert_eq!(bar_home_address(at - 1, at + 1), None, "before the start");
+        assert_eq!(bar_home_address(at + 8, at + 8), None, "empty");
+        bar_home_remove(at);
+        assert_eq!(bar_home_address(at + 0x100, at + 0x200), None);
     }
 
     #[test]

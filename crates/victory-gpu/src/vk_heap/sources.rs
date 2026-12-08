@@ -30,7 +30,13 @@ pub(crate) enum SourceClass {
     /// A class B placeholder (the pool): the guards see the CPU's writes.
     ClassB,
     /// A class C arena (the card's BAR, mapped write-combined at the title's
-    /// address): a CPU read of it is very slow.
+    /// address): a CPU read of it is very slow, and it cannot be guarded
+    /// (`VirtualProtect` is refused there) or harvested ([`watched`] is
+    /// `None`). T3.2's refresh (`VICTORY_VK_CLASS_C_TEX=copy`,
+    /// `vk_tex/class_c.rs`) re-uploads such a texture on the card whenever a
+    /// submission names it.
+    ///
+    /// [`watched`]: SourceClass::watched
     ClassC,
     /// A source address no recorded reservation and no heap region covers
     /// (the Rust heap, or memory the glue was never told of).

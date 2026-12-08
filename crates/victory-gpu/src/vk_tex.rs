@@ -217,6 +217,7 @@ const CLASS_LOGGED: u32 = 16;
 
 pub(crate) mod alias_watch;
 mod audit;
+mod class_c;
 mod feed;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
@@ -993,12 +994,9 @@ impl TexCard for BackendTexCard {
         crate::vk_heap::forget_texture(id)
     }
     fn guard_source(&self, id: TextureId, source: &tex::Source) -> bool {
-        let ranges: Vec<Range> = source
-            .subresources
-            .iter()
-            .map(|&(offset, len)| Range::new(source.address + offset, len))
-            .collect();
-        self.backend.engine.guard_texture_source(id, &ranges)
+        // T3.2: class B is guarded; class C is registered for the card-side
+        // refresh under `VICTORY_VK_CLASS_C_TEX=copy` (`vk_tex/class_c.rs`).
+        class_c::guard(&self.backend.engine, id, source)
     }
     fn rearm_source(&self, id: TextureId) {
         self.backend.engine.rearm_texture_source(id);

@@ -96,7 +96,9 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+mod gpu_read;
 mod tex_bypass;
+pub use gpu_read::ClassCCounters;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
@@ -453,6 +455,9 @@ pub struct Engine {
     final_skipped_source: [StdAtomicU64; 5],
     /// Roadmap B3's state and counters (`engine/tex_bypass.rs`).
     tex_bypass: tex_bypass::TexBypass,
+    /// T3.2: the class A named meter and the class C texture refresh
+    /// (`engine/gpu_read.rs`).
+    gpu_read: gpu_read::GpuRead,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -571,6 +576,7 @@ impl Engine {
             final_by_source: Default::default(),
             final_skipped_source: Default::default(),
             tex_bypass: Default::default(),
+            gpu_read: Default::default(),
         }
     }
 
@@ -862,25 +868,52 @@ impl Engine {
         // scan them as unmapped on every submission.
         let t0 = std::time::Instant::now();
         self.pages.start_frame(frame);
+        // T3.2 (`engine/gpu_read.rs`): the class A names for the meter and
+        // the class C names for the texture refresh, each clamped to its
+        // home, collected only while that part is on.
+        let meter = self.gpu_read.meter.is_on();
+        let class_c = self.gpu_read.class_c.any();
+        let mut named_a: Vec<Range> = Vec::new();
+        let mut named_c: Vec<Range> = Vec::new();
         self.with_ranges(|t| {
             let mut last: Option<(Range, crate::Class)> = None;
             for &r in named {
-                if let Some((hr, cls)) = last
+                let home = if let Some((hr, cls)) = last
                     && r.start >= hr.start
                     && r.end <= hr.end
                 {
-                    if cls != crate::Class::Section {
-                        continue;
-                    }
+                    Some((hr, cls))
                 } else if let Some((hr, h)) = t.lookup(r.start) {
                     last = Some((hr, h.class));
-                    if h.class != crate::Class::Section && r.end <= hr.end {
+                    Some((hr, h.class))
+                } else {
+                    None
+                };
+                if let Some((hr, cls)) = home {
+                    let clamped = || Range {
+                        start: r.start,
+                        end: r.end.min(hr.end),
+                    };
+                    match cls {
+                        crate::Class::InPlace if meter => named_a.push(clamped()),
+                        crate::Class::CardArena if class_c => named_c.push(clamped()),
+                        _ => {}
+                    }
+                    if cls != crate::Class::Section && r.end <= hr.end {
                         continue;
                     }
                 }
                 self.pages.name(r);
             }
         });
+        if meter {
+            self.gpu_read.meter.note(frame, &named_a);
+        }
+        let class_c_marks = if named_c.is_empty() {
+            Vec::new()
+        } else {
+            self.gpu_read.class_c.select(&named_c)
+        };
         let t_name = t0.elapsed().as_nanos() as u64;
         // Hot units stay open, so their writes are pushed every submission
         // unless `skip_hot` (back-to-back batch in the same `pump_batches`).
@@ -936,13 +969,14 @@ impl Engine {
         BEGIN_SUB_NS[2].fetch_add(t_plan, Ordering::Relaxed);
         BEGIN_SUB_NS[3].fetch_add(t_take, Ordering::Relaxed);
         BEGIN_SUB_NS[4].fetch_add(t_parked, Ordering::Relaxed);
-        let (free, marked) = {
+        let (free, mut marked) = {
             let mut carry = locked(&self.carry);
             (
                 std::mem::take(&mut carry.free),
                 std::mem::take(&mut carry.marked),
             )
         };
+        marked.extend(class_c_marks);
         let mut dirty_textures = drained.dirty_textures;
         if !marked.is_empty() {
             dirty_textures.extend(marked);
@@ -1921,8 +1955,16 @@ impl Engine {
     /// Guards the title-written source of texture `id` (WP-M20b): `ranges`
     /// are its title ranges (a texture's subresources; empty ones are
     /// skipped). Only class B memory (section views of physical pages) is
-    /// guarded: the kernel's write watch covers the rest. Returns whether it
-    /// is guarded; a texture guarded again has its first guard replaced.
+    /// guarded. The rest is refused (counted by class,
+    /// [`class_c_counters`](Engine::class_c_counters)): the kernel's write
+    /// watch covers write-watched class A (M20a's harvest), but **not class
+    /// C** (a BAR arena: `VirtualProtect` is refused there and a CPU read is
+    /// 3-11 MB/s, `vk/mem-M20c-class-c-design.md`), so a class C source
+    /// never learns of the title's writes. With the class C refresh on
+    /// ([`set_class_c_refresh`](Engine::set_class_c_refresh), T3.2) such a
+    /// texture is registered instead and re-uploaded, on the card, whenever
+    /// a submission names it. Returns whether it is guarded; a texture
+    /// guarded again has its first guard replaced.
     ///
     /// The ranges' physical pages are write-guarded through the protector,
     /// never backed and never pushed, and the guard follows
@@ -1943,15 +1985,28 @@ impl Engine {
     /// `protect` shards of the pages it changes (all of them if it would
     /// take more than half), then the guard table's.
     pub fn guard_texture_source(&self, id: TextureId, ranges: &[Range]) -> bool {
-        let Some(protector) = self.protector.get() else {
-            return false;
-        };
         let Some(first) = ranges.iter().find(|r| !r.is_empty()) else {
             return false;
         };
         // Class B only (as `levels_present`): the home of its first byte.
-        if self.with_ranges(|t| t.class_of(first.start)) != Some(Class::Section) {
+        let class = self.with_ranges(|t| t.class_of(first.start));
+        if self.gpu_read.class_c.is_on() {
+            if class == Some(Class::CardArena) {
+                // T3.2: refreshed when named instead (`engine/gpu_read.rs`).
+                let live = || ranges.iter().filter(|r| !r.is_empty());
+                let start = live().map(|r| r.start).min().unwrap_or(first.start);
+                let end = live().map(|r| r.end).max().unwrap_or(first.end);
+                self.gpu_read.class_c.register(id, Range { start, end });
+            } else {
+                self.gpu_read.class_c.forget(id);
+            }
+        }
+        let Some(protector) = self.protector.get() else {
+            return false;
+        };
+        if class != Some(Class::Section) {
             self.guards.tex_refused();
+            self.gpu_read.class_c.refused(class);
             return false;
         }
         // Only the shards of the pages it changes (T1.8): those of the old
@@ -2003,11 +2058,38 @@ impl Engine {
     /// guarded is ignored. Locks as
     /// [`guard_texture_source`](Engine::guard_texture_source).
     pub fn unguard_texture_source(&self, id: TextureId) {
+        self.gpu_read.class_c.forget(id);
         let Some(protector) = self.protector.get() else {
             return;
         };
         let _p = self.lock_protect_all();
         protector.protect(&self.guards.tex_remove(id));
+    }
+
+    // ---- T3.2: what the card reads outside class B (`engine/gpu_read.rs`) ----
+
+    /// Turns the class A named meter on or off (the backend's
+    /// `VICTORY_VK_NAMED_A=1`).
+    pub fn set_named_meter(&self, on: bool) {
+        self.gpu_read.meter.set_on(on);
+    }
+
+    /// The class A bytes named since the last call, by 16 MiB bucket
+    /// `(bucket start, bytes)`, and the frames they cover.
+    pub fn take_named_class_a(&self) -> (Vec<(u64, u64)>, u64) {
+        self.gpu_read.meter.take()
+    }
+
+    /// The class C texture refresh: at most `cap_bytes` of class C texture
+    /// sources marked dirty a submission (0 = off, the default). Textures
+    /// guarded from now on are registered (`guard_texture_source`).
+    pub fn set_class_c_refresh(&self, cap_bytes: u64) {
+        self.gpu_read.class_c.set_cap(cap_bytes);
+    }
+
+    /// The class C refresh's counters and the texture-guard refusals by class.
+    pub fn class_c_counters(&self) -> ClassCCounters {
+        self.gpu_read.class_c.counters()
     }
 
     /// The kernel is about to write title memory `range` (WP-M20e: a
@@ -2538,6 +2620,61 @@ mod tests {
             "class C in the window"
         );
         assert_eq!(e.home_class(0x2_0000_0000), None, "no home");
+    }
+
+    /// T3.2: the class A meter counts clamped class A names only, and the
+    /// class C refresh marks a registered class C texture when it is named.
+    #[test]
+    fn t32_named_class_a_meter_and_class_c_texture_refresh() {
+        let e = Engine::new(Range::new(0, 1 << 37));
+        let home = |class| Home {
+            class,
+            kind: Kind::PcCached,
+            arena: ArenaId(2),
+            offset: 0,
+        };
+        let a = 0x1_0000_0000;
+        let c = 0x2_0000_0000;
+        e.edit_ranges(|t| {
+            t.insert(Range::new(a, 0x40_0000), home(Class::InPlace))
+                .unwrap();
+            t.insert(Range::new(c, 0x40_0000), home(Class::CardArena))
+                .unwrap();
+        });
+        // Off: nothing collected, nothing marked.
+        let tex = TextureId(9);
+        assert!(!e.guard_texture_source(tex, &[Range::new(c + 0x1000, 0x2000)]));
+        let plan = e.begin_submission(1, &[Range::new(c, 0x10_0000)]);
+        assert!(plan.dirty_textures.is_empty());
+        assert_eq!(e.take_named_class_a(), (Vec::new(), 0));
+        assert_eq!(e.class_c_counters().registered, 0);
+        // On.
+        e.set_named_meter(true);
+        e.set_class_c_refresh(64 << 20);
+        assert!(!e.guard_texture_source(tex, &[Range::new(c + 0x1000, 0x2000)]));
+        assert_eq!(e.class_c_counters().registered, 1);
+        let plan = e.begin_submission(
+            2,
+            &[
+                // Past the class A home's end: clamped to it.
+                Range::new(a + 0x3f_f000, 0x10_0000),
+                Range::new(c + 0x2000, 0x10),
+            ],
+        );
+        assert_eq!(
+            plan.dirty_textures,
+            vec![(tex, Range::new(c + 0x2000, 0x10))]
+        );
+        let (buckets, frames) = e.take_named_class_a();
+        assert_eq!((buckets, frames), (vec![(a, 0x1000)], 1));
+        // A submission that does not name it marks nothing.
+        let plan = e.begin_submission(3, &[Range::new(c + 0x10_0000, 0x10)]);
+        assert!(plan.dirty_textures.is_empty());
+        // Released: forgotten.
+        e.unguard_texture_source(tex);
+        assert_eq!(e.class_c_counters().registered, 0);
+        let plan = e.begin_submission(4, &[Range::new(c + 0x2000, 0x10)]);
+        assert!(plan.dirty_textures.is_empty());
     }
 
     use crate::guard::{GuardOp, Protect};
