@@ -165,7 +165,7 @@ pub fn on_slow_core() -> bool {
         let sets = cpu_sets();
         let best = sets.iter().map(|c| c.2).max().unwrap_or(0);
         let mut slow = vec![false; sets.iter().map(|c| c.1 as usize + 1).max().unwrap_or(0)];
-        for (_, processor, class) in &sets {
+        for (_, processor, class, _) in &sets {
             slow[*processor as usize] = *class < best;
         }
         tracing::info!(
@@ -182,8 +182,9 @@ pub fn on_slow_core() -> bool {
 }
 
 /// The system's processor sets of group 0: each one's id, its logical
-/// processor and its efficiency class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// processor, its efficiency class (higher is faster) and its core (the
+/// system's `CoreIndex`: SMT siblings share it).
+pub(crate) fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
     };
@@ -221,7 +222,12 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.LogicalProcessorIndex, set.EfficiencyClass));
+            sets.push((
+                set.Id,
+                set.LogicalProcessorIndex,
+                set.EfficiencyClass,
+                set.CoreIndex,
+            ));
         }
         at += info.Size as usize;
     }

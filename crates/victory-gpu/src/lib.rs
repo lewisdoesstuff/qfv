@@ -211,6 +211,8 @@ pub mod heap_feed;
 mod home_consts;
 #[cfg(windows)]
 mod home_copies;
+#[cfg(windows)]
+mod placement;
 mod r1dirty;
 #[cfg(windows)]
 pub mod samestores;
