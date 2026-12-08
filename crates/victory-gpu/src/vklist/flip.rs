@@ -644,7 +644,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     }
     // The alias watch (`VICTORY_VK_ALIAS_WATCH`; off: returns at once).
     crate::vk_tex::alias_watch_tick(frame);
-    let queued = flip(b, frame, &t);
+    let queued = flip(b, frame, &t, true);
     if victory_vk::magenta::on() {
         magenta_watch(b, frame);
     }
@@ -660,6 +660,65 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         capture_targets(b, after, frame, t.id());
         say_small(b, after, frame);
     }
+}
+
+/// T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): what the title's half of
+/// a present left to do.
+pub(crate) enum PresentSplit {
+    /// Nothing (skipped, as [`present`] skips).
+    Done,
+    /// Run [`present`] here instead (a captured frame: its read-back
+    /// follows the flip; or no window attached yet: the window is made on
+    /// the title's thread).
+    Inline,
+    /// The flip: the swapchain and the submitter (`Backend::present`), then
+    /// the magenta watch, for `vk-pipe-submit`.
+    Job(Box<dyn FnOnce() + Send>),
+}
+
+/// T2.3 v2 phase B: [`present`] with the flip handed back as a job. The
+/// title's half keeps the texture lookup and the frame accounting (the
+/// drawn counts, the overlay's frame time, the frame line); the job holds
+/// the texture.
+pub(crate) fn present_split(graphics: bool, frame: u64, resource: Option<This>) -> PresentSplit {
+    let Some(b) = super::active() else {
+        return PresentSplit::Done;
+    };
+    if crate::capture::wanted(frame) || attached_window().is_none() {
+        return PresentSplit::Inline;
+    }
+    if !graphics {
+        if NOT_GRAPHICS.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                "vk: a present on a queue that is not the direct one is skipped (said once)"
+            );
+        }
+        return PresentSplit::Done;
+    }
+    let Some(resource) = resource else {
+        skip("the present lists no resource");
+        return PresentSplit::Done;
+    };
+    let Some(t) = texture_of(resource) else {
+        skip("the first resource is not a texture the card made");
+        return PresentSplit::Done;
+    };
+    say_writes(frame, resource, &t);
+    note_presented(t.id());
+    if crate::stats::level() > 0 {
+        vk_overlay_note();
+    }
+    crate::vk_tex::alias_watch_tick(frame);
+    meter_present();
+    crate::capture::vk_frame_drew(frame, crate::draw::drawn());
+    PresentSplit::Job(Box::new(move || {
+        // The window is attached (checked above); one detached since is
+        // skipped, never re-made here.
+        flip(b, frame, &t, false);
+        if victory_vk::magenta::on() {
+            magenta_watch(b, frame);
+        }
+    }))
 }
 
 /// The magenta watch's totals between summaries.
@@ -931,8 +990,10 @@ pub(crate) fn vram_bytes() -> (u64, u64, u64) {
     }
 }
 
-/// Queues the flip of `t`; its epoch if it was queued.
-fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
+/// Queues the flip of `t`; its epoch if it was queued. `attach`: the window
+/// may be made and attached here (the title's thread); otherwise one not
+/// attached skips the flip (phase B's job on `vk-pipe-submit`).
+fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>, attach: bool) -> Option<GpuEpoch> {
     if !flat(t) {
         skip("the source is not a flat single-sample image");
         return None;
@@ -942,7 +1003,12 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
     // The stats overlay's `RES`: the frame's internal resolution (the
     // widescreen viewport with depth that took the most draws) and this.
     crate::res_meter::presented(extent.width, extent.height);
-    if !ensure_window(b, frame, extent) {
+    let ready = if attach {
+        ensure_window(b, frame, extent)
+    } else {
+        attached_window().is_some()
+    };
+    if !ready {
         skip("no window");
         return None;
     }

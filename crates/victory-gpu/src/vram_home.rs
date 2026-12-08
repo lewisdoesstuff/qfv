@@ -798,8 +798,12 @@ struct RingDirtyHub {
     desc_rest: Vec<victory_mem::Range>,
 }
 
+/// Ranked `Hub` (T2.3 v2, `victory_vk::lockrank`): its holder's thread id is
+/// in the pipe's hang dump. Taken under the submitter's `st` (the release's
+/// ring sync); nothing that takes a lower rank is called under it.
 #[cfg(all(windows, feature = "vk"))]
-static VK_RING_DIRTY_HUB: std::sync::Mutex<Option<RingDirtyHub>> = std::sync::Mutex::new(None);
+static VK_RING_DIRTY_HUB: victory_vk::lockrank::Ranked<Option<RingDirtyHub>> =
+    victory_vk::lockrank::Ranked::new(victory_vk::lockrank::Rank::Hub, None);
 
 #[cfg(all(windows, feature = "vk"))]
 const RING_OS_PAGE: usize = 4096;
@@ -808,7 +812,7 @@ const RING_OS_PAGE: usize = 4096;
 fn init_vk_ring_dirty_hub(at: usize, size: usize) {
     let pages = size.div_ceil(RING_OS_PAGE);
     let words = pages.div_ceil(64);
-    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = VK_RING_DIRTY_HUB.lock();
     *g = Some(RingDirtyHub {
         base: at,
         len: size,
@@ -967,16 +971,48 @@ fn ring_single_ww() -> bool {
 #[cfg(all(windows, feature = "vk"))]
 /// The written ranges of `[o_from, o_to)` for the descriptor sync, each
 /// with its kind ([`DESC_PAGE`], [`DESC_FED`], [`DESC_REST`]).
+///
+/// T2.3 v2 (`STRUCTURAL-REWRITES-PLAN-2026-12-08` §3.2 A6): the ranges are
+/// collected under the hub lock and `on_range` runs after it is dropped.
+/// The sync's callback takes the descriptor locks (`VIEWS`, the reverse
+/// map), while a release on `vk-pipe-submit` takes the hub under the
+/// submitter's lock (its ring sync): calling back under the hub was the
+/// reverse order (candidate cycle C1).
 pub(crate) fn query_vk_ring_desc_dirty(
     o_from: usize,
     o_to: usize,
     drain_full: bool,
     mut on_range: impl FnMut(usize, usize, u8),
 ) {
+    thread_local! {
+        /// The ranges of the last query (kept for their capacity).
+        static RANGES: std::cell::Cell<Vec<(usize, usize, u8)>> =
+            const { std::cell::Cell::new(Vec::new()) };
+    }
     if o_from >= o_to {
         return;
     }
-    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    // Taken out (not borrowed): a callback that queries again starts empty.
+    let mut ranges = RANGES.with(std::cell::Cell::take);
+    ranges.clear();
+    collect_vk_ring_desc_dirty(o_from, o_to, drain_full, &mut ranges);
+    for &(from, to, kind) in &ranges {
+        on_range(from, to, kind);
+    }
+    RANGES.with(|r| r.set(ranges));
+}
+
+/// [`query_vk_ring_desc_dirty`]'s part under the hub lock: the ranges, in
+/// the order the callback was called before v2.
+#[cfg(all(windows, feature = "vk"))]
+fn collect_vk_ring_desc_dirty(
+    o_from: usize,
+    o_to: usize,
+    drain_full: bool,
+    out: &mut Vec<(usize, usize, u8)>,
+) {
+    let mut on_range = |from: usize, to: usize, kind: u8| out.push((from, to, kind));
+    let mut g = VK_RING_DIRTY_HUB.lock();
     let Some(hub) = g.as_mut() else {
         return;
     };
@@ -1062,7 +1098,7 @@ pub(crate) const DESC_REST: u8 = 2;
 /// ring buffers).
 #[cfg(all(windows, feature = "vk"))]
 pub(crate) fn clear_vk_ring_ww_cache() {
-    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = VK_RING_DIRTY_HUB.lock();
     if let Some(hub) = g.as_mut() {
         hub.desc_drained_end = 0;
         hub.desc_drained_at = None;
@@ -1073,7 +1109,7 @@ pub(crate) fn clear_vk_ring_ww_cache() {
 /// dirty spans for the contiguous VRAM ring shadow, clearing `vram_dirty` (leaving `desc_dirty` intact).
 #[cfg(all(windows, feature = "vk"))]
 pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
-    let mut g = VK_RING_DIRTY_HUB.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = VK_RING_DIRTY_HUB.lock();
     let Some(hub) = g.as_mut() else {
         return Vec::new();
     };

@@ -1,5 +1,6 @@
 //! T2.3: a bounded pipelined submit queue (`MASTER-60FPS-PLAN-2026-12-08.md`
-//! §4 T2.3; the glue is `victory-gpu`'s `vkq::coalesce::pipe`).
+//! §4 T2.3; v2: `STRUCTURAL-REWRITES-PLAN-2026-12-08.md` §3; the glue is
+//! `victory-gpu`'s `vkq::coalesce::pipe`).
 //!
 //! One worker thread runs jobs in push order. A *flush* job (a coalesced
 //! `ExecuteCommandLists` batch: `release`, `vkQueueSubmit2`, `after`) may be
@@ -7,25 +8,182 @@
 //! waits until the previous one has finished, so the title runs at most one
 //! flush ahead and nothing piles up across frames (the old
 //! `VICTORY_VK_ASYNC_SUBMIT` FIFO ran unbounded ahead: run 1581, +1.4 GB).
-//! A *light* job (a queue `Signal` that must stay behind the flushes given
-//! before it) never waits for room.
+//! A *light* job (a queue `Signal` or `Wait`, a present: [`JobKind`]) never
+//! waits for room. [`PipeQueue::try_push_flush`] refuses instead of waiting.
 //!
-//! [`PipeQueue::drain`] is the barrier: it returns once every job pushed
-//! before the call has run. A job that fails or panics does not stop the
-//! worker; its error is kept and handed to the next `push` or `drain`
-//! caller (to log). Called on the worker itself (a job's nested call),
-//! `push` runs the job inline and `drain` returns at once, so the worker
-//! never waits for itself. Dropping the queue runs what is queued, then
-//! joins the worker.
+//! Each pushed job gets a sequence number (1, 2, ...; [`Pushed::seq`]);
+//! [`PipeQueue::wait_done`] returns once that job has run, and
+//! [`PipeQueue::drain`] once every job pushed before the call has run. A job
+//! that fails or panics does not stop the worker; its error is kept and
+//! handed to the next `push` or wait caller (to log). Called on the worker
+//! itself (a job's nested call), `push` runs the job inline and the waits
+//! return at once, so the worker never waits for itself. Dropping the
+//! queue runs what is queued, then joins the worker.
+//!
+//! v2 (§3.3): every wait on the queue asks [`crate::lockrank`] first (I2: no
+//! lock the worker can take is held), and waits in [`TICK`] slices: once one
+//! wait has lasted the hang limit ([`PipeQueue::set_hang`]), the hang hook
+//! runs (once per queue) with what the queue and its worker were doing
+//! ([`Hang`]; the worker's [`Phase`], which the glue and the submitter set).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// A job: `Err` is logged by whoever next pushes or drains.
+/// A job: `Err` is logged by whoever next pushes or waits.
 pub type PipeJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// What a job is: a flush is bounded by the depth; the others are light
+/// (counted by kind in [`PipeStats::light_by`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum JobKind {
+    /// A coalesced `ExecuteCommandLists` batch (heavy).
+    Flush = 0,
+    /// Queue `Signal`s behind the flushes.
+    Signal,
+    /// A queue `Wait` behind the flushes (v2 phase A).
+    Wait,
+    /// A present's flip (v2 phase B).
+    Present,
+    /// Anything else light.
+    Light,
+}
+
+impl JobKind {
+    pub const COUNT: usize = 5;
+    pub const ALL: [JobKind; Self::COUNT] = [
+        JobKind::Flush,
+        JobKind::Signal,
+        JobKind::Wait,
+        JobKind::Present,
+        JobKind::Light,
+    ];
+
+    /// A flush: bounded by the depth, counted in `heavy_out`.
+    pub fn heavy(self) -> bool {
+        matches!(self, JobKind::Flush)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            JobKind::Flush => "flush",
+            JobKind::Signal => "sig",
+            JobKind::Wait => "wait",
+            JobKind::Present => "present",
+            JobKind::Light => "light",
+        }
+    }
+}
+
+/// Where the worker is (the hang dump's "phase"): set at about a dozen
+/// points by the worker loop, the glue's jobs and the submitter. Only the
+/// worker of a `PipeQueue` stores it ([`phase`] is a no-op elsewhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Phase {
+    /// Waiting for a job.
+    Idle = 0,
+    /// A job was taken.
+    JobStart,
+    /// The glue's flush job: `vklist::execute_taken` (the alias preludes,
+    /// then the submitter).
+    ExecTaken,
+    /// `Submitter::execute` holds `st`.
+    ExecLocked,
+    /// The submitter's pump (under `st`).
+    Pump,
+    /// The release hook runs (under `st`).
+    HookBegin,
+    /// The release hook returned.
+    HookEnd,
+    /// `vkQueueSubmit2`: waiting for the queue lock or in the driver.
+    QueueSubmit,
+    /// `vkQueueSubmit2` returned.
+    QueueSubmitted,
+    /// The release's `after` (under `st`).
+    After,
+    /// `vkQueuePresentKHR` of pumped flips (under `gfx_queue`).
+    FlipPresents,
+    /// The glue's parked signals go to the submitter.
+    Signals,
+    /// A queue `Wait` goes to the submitter.
+    Wait,
+    /// A present's flip (`Backend::present`).
+    Present,
+    /// The job returned.
+    JobEnd,
+}
+
+impl Phase {
+    const ALL: [Phase; 15] = [
+        Phase::Idle,
+        Phase::JobStart,
+        Phase::ExecTaken,
+        Phase::ExecLocked,
+        Phase::Pump,
+        Phase::HookBegin,
+        Phase::HookEnd,
+        Phase::QueueSubmit,
+        Phase::QueueSubmitted,
+        Phase::After,
+        Phase::FlipPresents,
+        Phase::Signals,
+        Phase::Wait,
+        Phase::Present,
+        Phase::JobEnd,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Idle => "idle",
+            Phase::JobStart => "job_start",
+            Phase::ExecTaken => "execute_taken",
+            Phase::ExecLocked => "execute_locked_st",
+            Phase::Pump => "pump",
+            Phase::HookBegin => "release_hook",
+            Phase::HookEnd => "release_hook_done",
+            Phase::QueueSubmit => "vkQueueSubmit2",
+            Phase::QueueSubmitted => "vkQueueSubmit2_done",
+            Phase::After => "after",
+            Phase::FlipPresents => "flip_presents",
+            Phase::Signals => "signals",
+            Phase::Wait => "queue_wait",
+            Phase::Present => "present",
+            Phase::JobEnd => "job_end",
+        }
+    }
+
+    fn from_raw(v: u32) -> Phase {
+        Phase::ALL.get(v as usize).copied().unwrap_or(Phase::Idle)
+    }
+}
+
+thread_local! {
+    /// On a `PipeQueue` worker: its queue's phase (null elsewhere). The
+    /// worker's closure holds the queue's `Inner` for as long as the thread
+    /// runs jobs, so the pointer outlives every [`phase`] call.
+    static WORKER_PHASE: Cell<*const AtomicU32> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Notes where the worker is (no-op off a worker: the submitter runs on
+/// title threads too). One thread-local read and one relaxed store.
+pub fn phase(p: Phase) {
+    let at = WORKER_PHASE.with(Cell::get);
+    if !at.is_null() {
+        // SAFETY: set by `PipeQueue::new`'s worker to its own queue's
+        // phase, which lives while the worker runs (see `WORKER_PHASE`).
+        unsafe { (*at).store(p as u32, Ordering::Relaxed) };
+    }
+}
+
+/// How long one slice of a wait on the queue is (the hang check runs
+/// between slices).
+pub const TICK: Duration = Duration::from_millis(500);
 
 /// Cumulative counters (the glue logs differences every 10 s).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,15 +192,24 @@ pub struct PipeStats {
     pub flushes: u64,
     /// Light jobs pushed.
     pub light: u64,
+    /// Light jobs pushed by kind (`JobKind as usize`; `Flush`'s stays 0).
+    pub light_by: [u64; JobKind::COUNT],
     /// Flush jobs that had to wait for room (depth reached).
     pub waited: u64,
+    /// `try_push_flush` calls refused (depth reached).
+    pub refused: u64,
     /// Drains called, and those that found work to wait for.
     pub drains: u64,
     pub drained: u64,
+    /// `wait_done` calls, and those that had to wait.
+    pub done_waits: u64,
+    pub done_waited: u64,
     /// ns pushers waited for room (the depth bound).
     pub wait_ns: u64,
     /// ns drainers waited.
     pub drain_ns: u64,
+    /// ns `wait_done` callers waited.
+    pub done_wait_ns: u64,
     /// ns the worker spent running jobs.
     pub worker_ns: u64,
     /// Jobs that returned `Err` or panicked.
@@ -51,13 +218,51 @@ pub struct PipeStats {
     pub inline: u64,
 }
 
+/// What a push gave back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pushed {
+    /// The job's sequence number ([`PipeQueue::wait_done`]); 0 for a job
+    /// run inline on the worker (it has run).
+    pub seq: u64,
+    /// An earlier job's failure not yet reported.
+    pub failed: Option<String>,
+}
+
+/// What the hang hook is told.
+#[derive(Clone, Debug)]
+pub struct Hang {
+    /// The wait that ran long: `push_flush`, `drain` or `wait_done`.
+    pub waiter: &'static str,
+    /// The waiting thread's OS id.
+    pub waiter_tid: u32,
+    pub waited_ms: u64,
+    /// Jobs pushed and finished so far; flush jobs queued or running; jobs
+    /// queued (not running).
+    pub pushed: u64,
+    pub done: u64,
+    pub heavy_out: usize,
+    pub queued: usize,
+    /// The running job's kind and how long it has run (ms).
+    pub running: Option<(JobKind, u64)>,
+    /// The worker's last phase and its OS id.
+    pub phase: Phase,
+    pub worker_tid: u32,
+}
+
+/// Runs once, on the waiting thread (no queue lock held), when a wait on
+/// the queue first passes the hang limit.
+pub type HangHook = Box<dyn Fn(&Hang) + Send + Sync>;
+
 struct St {
-    jobs: VecDeque<(PipeJob, bool)>,
+    jobs: VecDeque<(PipeJob, JobKind)>,
     /// Flush jobs queued or running.
     heavy_out: usize,
-    /// Jobs pushed and jobs finished (`drain` waits on these).
+    /// Jobs pushed and jobs finished (`drain` and `wait_done` wait on these;
+    /// a job's sequence number is `pushed` after its push).
     pushed: u64,
     done: u64,
+    /// The running job: its kind and when it started.
+    running: Option<(JobKind, Instant)>,
     closed: bool,
     /// The first failure not yet handed to a caller.
     failed: Option<String>,
@@ -69,6 +274,12 @@ struct Inner {
     /// Signalled when a job finishes (room, drains) and when one is pushed.
     cv: Condvar,
     depth: usize,
+    /// The hang limit and hook ([`PipeQueue::set_hang`]), and whether it ran.
+    hang: OnceLock<(Duration, HangHook)>,
+    hung: AtomicBool,
+    worker_tid: AtomicU32,
+    /// The worker's [`Phase`] (stored through [`phase`]).
+    phase: AtomicU32,
 }
 
 impl Inner {
@@ -98,19 +309,28 @@ impl PipeQueue {
                 heavy_out: 0,
                 pushed: 0,
                 done: 0,
+                running: None,
                 closed: false,
                 failed: None,
                 stats: PipeStats::default(),
             }),
             cv: Condvar::new(),
             depth: depth.max(1),
+            hang: OnceLock::new(),
+            hung: AtomicBool::new(false),
+            worker_tid: AtomicU32::new(0),
+            phase: AtomicU32::new(Phase::Idle as u32),
         });
         let w = inner.clone();
         let worker = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                WORKER_PHASE.with(|c| c.set(&w.phase));
+                w.worker_tid
+                    .store(crate::lockrank::os_tid(), Ordering::Relaxed);
                 setup();
                 work(&w);
+                WORKER_PHASE.with(|c| c.set(std::ptr::null()));
             })?;
         let worker_id = worker.thread().id();
         Ok(PipeQueue {
@@ -124,51 +344,133 @@ impl PipeQueue {
         std::thread::current().id() == self.worker_id
     }
 
+    /// The hang hook: runs once, on the first wait on this queue that lasts
+    /// `after` (once; `false` if already set).
+    pub fn set_hang(&self, after: Duration, hook: HangHook) -> bool {
+        self.inner.hang.set((after, hook)).is_ok()
+    }
+
     /// Pushes a flush job: waits first while `depth` flush jobs are queued
     /// or running. Returns an earlier job's failure not yet reported.
     pub fn push_flush(&self, job: PipeJob) -> Option<String> {
-        self.push(job, true)
+        self.push(job, JobKind::Flush).failed
     }
 
     /// Pushes a light job (never waits for room). Returns an earlier job's
     /// failure not yet reported.
     pub fn push_light(&self, job: PipeJob) -> Option<String> {
-        self.push(job, false)
+        self.push(job, JobKind::Light).failed
     }
 
-    fn push(&self, job: PipeJob, heavy: bool) -> Option<String> {
+    /// Pushes a job of `kind` (a flush waits for room first).
+    pub fn push(&self, job: PipeJob, kind: JobKind) -> Pushed {
         if self.on_worker() {
-            // A nested call from a running job: it is part of that job.
-            let r = run_one(job);
-            let mut st = self.inner.lock();
-            st.stats.inline += 1;
-            if let Err(e) = r {
-                st.stats.errors += 1;
-                st.failed.get_or_insert(e);
-            }
-            return st.failed.take();
+            return self.inline(job);
+        }
+        if kind.heavy() {
+            crate::lockrank::may_wait_on_pipe("push_flush");
         }
         let mut st = self.inner.lock();
-        if heavy {
+        if kind.heavy() && st.heavy_out >= self.inner.depth {
+            st.stats.waited += 1;
+            let t = Instant::now();
+            let depth = self.inner.depth;
+            st = self.wait_while(st, "push_flush", |s| s.heavy_out >= depth);
+            st.stats.wait_ns += t.elapsed().as_nanos() as u64;
+        }
+        self.enqueue(st, job, kind)
+    }
+
+    /// Pushes a flush job if there is room now; otherwise hands it back
+    /// (never waits). `Ok`: an earlier job's failure not yet reported.
+    pub fn try_push_flush(&self, job: PipeJob) -> Result<Option<String>, PipeJob> {
+        if self.on_worker() {
+            return Ok(self.inline(job).failed);
+        }
+        let mut st = self.inner.lock();
+        if st.heavy_out >= self.inner.depth {
+            st.stats.refused += 1;
+            return Err(job);
+        }
+        Ok(self.enqueue(st, job, JobKind::Flush).failed)
+    }
+
+    fn inline(&self, job: PipeJob) -> Pushed {
+        // A nested call from a running job: it is part of that job.
+        let r = run_one(job);
+        let mut st = self.inner.lock();
+        st.stats.inline += 1;
+        if let Err(e) = r {
+            st.stats.errors += 1;
+            st.failed.get_or_insert(e);
+        }
+        Pushed {
+            seq: 0,
+            failed: st.failed.take(),
+        }
+    }
+
+    fn enqueue(&self, mut st: MutexGuard<'_, St>, job: PipeJob, kind: JobKind) -> Pushed {
+        if kind.heavy() {
             st.stats.flushes += 1;
-            if st.heavy_out >= self.inner.depth {
-                st.stats.waited += 1;
-                let t = Instant::now();
-                while st.heavy_out >= self.inner.depth {
-                    st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-                st.stats.wait_ns += t.elapsed().as_nanos() as u64;
-            }
             st.heavy_out += 1;
         } else {
             st.stats.light += 1;
+            st.stats.light_by[kind as usize] += 1;
         }
         st.pushed += 1;
-        st.jobs.push_back((job, heavy));
+        let seq = st.pushed;
+        st.jobs.push_back((job, kind));
         let failed = st.failed.take();
         drop(st);
         self.inner.cv.notify_all();
-        failed
+        Pushed { seq, failed }
+    }
+
+    /// Waits (in [`TICK`] slices) while `cond`; runs the hang hook once if
+    /// the wait passes the hang limit.
+    fn wait_while<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, St>,
+        waiter: &'static str,
+        mut cond: impl FnMut(&St) -> bool,
+    ) -> MutexGuard<'a, St> {
+        let t = Instant::now();
+        let slice = self.inner.hang.get().map_or(TICK, |(after, _)| {
+            (*after / 4).clamp(Duration::from_millis(1), TICK)
+        });
+        while cond(&st) {
+            st = self
+                .inner
+                .cv
+                .wait_timeout(st, slice)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            if let Some((after, hook)) = self.inner.hang.get()
+                && cond(&st)
+                && t.elapsed() >= *after
+                && !self.inner.hung.swap(true, Ordering::AcqRel)
+            {
+                let info = Hang {
+                    waiter,
+                    waiter_tid: crate::lockrank::os_tid(),
+                    waited_ms: t.elapsed().as_millis() as u64,
+                    pushed: st.pushed,
+                    done: st.done,
+                    heavy_out: st.heavy_out,
+                    queued: st.jobs.len(),
+                    running: st
+                        .running
+                        .map(|(k, at)| (k, at.elapsed().as_millis() as u64)),
+                    phase: self.phase(),
+                    worker_tid: self.inner.worker_tid.load(Ordering::Relaxed),
+                };
+                drop(st);
+                hook(&info);
+                st = self.inner.lock();
+            }
+        }
+        st
     }
 
     /// Returns once every job pushed before this call has run (at once on
@@ -177,18 +479,51 @@ impl PipeQueue {
         if self.on_worker() {
             return None;
         }
+        crate::lockrank::may_wait_on_pipe("drain");
         let mut st = self.inner.lock();
         st.stats.drains += 1;
         let target = st.pushed;
         if st.done < target {
             st.stats.drained += 1;
             let t = Instant::now();
-            while st.done < target {
-                st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
+            st = self.wait_while(st, "drain", |s| s.done < target);
             st.stats.drain_ns += t.elapsed().as_nanos() as u64;
         }
         st.failed.take()
+    }
+
+    /// Returns once job `seq` ([`Pushed::seq`]) has run (at once on the
+    /// worker, and for 0). Returns an earlier job's failure not yet
+    /// reported.
+    pub fn wait_done(&self, seq: u64) -> Option<String> {
+        if self.on_worker() {
+            return None;
+        }
+        crate::lockrank::may_wait_on_pipe("wait_done");
+        let mut st = self.inner.lock();
+        st.stats.done_waits += 1;
+        if st.done < seq {
+            st.stats.done_waited += 1;
+            let t = Instant::now();
+            st = self.wait_while(st, "wait_done", |s| s.done < seq);
+            st.stats.done_wait_ns += t.elapsed().as_nanos() as u64;
+        }
+        st.failed.take()
+    }
+
+    /// Whether job `seq` has run (never waits).
+    pub fn is_done(&self, seq: u64) -> bool {
+        self.inner.lock().done >= seq
+    }
+
+    /// Flush jobs queued or running.
+    pub fn heavy_out(&self) -> usize {
+        self.inner.lock().heavy_out
+    }
+
+    /// Flush jobs in flight at most.
+    pub fn depth(&self) -> usize {
+        self.inner.depth
     }
 
     /// Jobs queued or running (lock-free callers use it only as a hint).
@@ -200,6 +535,16 @@ impl PipeQueue {
     /// Whether the calling thread is the worker.
     pub fn is_worker(&self) -> bool {
         self.on_worker()
+    }
+
+    /// The worker's OS thread id (0 until it has started).
+    pub fn worker_tid(&self) -> u32 {
+        self.inner.worker_tid.load(Ordering::Relaxed)
+    }
+
+    /// The worker's last [`phase`].
+    pub fn phase(&self) -> Phase {
+        Phase::from_raw(self.inner.phase.load(Ordering::Relaxed))
     }
 
     pub fn stats(&self) -> PipeStats {
@@ -236,10 +581,11 @@ fn run_one(job: PipeJob) -> Result<(), String> {
 
 fn work(inner: &Inner) {
     loop {
-        let (job, heavy) = {
+        let (job, kind) = {
             let mut st = inner.lock();
             loop {
                 if let Some(j) = st.jobs.pop_front() {
+                    st.running = Some((j.1, Instant::now()));
                     break j;
                 }
                 if st.closed {
@@ -248,20 +594,24 @@ fn work(inner: &Inner) {
                 st = inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
+        phase(Phase::JobStart);
         let t = Instant::now();
         let r = run_one(job);
         let ns = t.elapsed().as_nanos() as u64;
+        phase(Phase::JobEnd);
         let mut st = inner.lock();
         st.stats.worker_ns += ns;
         if let Err(e) = r {
             st.stats.errors += 1;
             st.failed.get_or_insert(e);
         }
-        if heavy {
+        if kind.heavy() {
             st.heavy_out -= 1;
         }
+        st.running = None;
         st.done += 1;
         drop(st);
+        phase(Phase::Idle);
         inner.cv.notify_all();
     }
 }
@@ -328,6 +678,12 @@ mod tests {
             p2.push_flush(note(&l2, 3));
             f2.store(true, Ordering::SeqCst);
         });
+        // Once the push is waiting for room (counted before it waits; a
+        // loaded test run may start the thread late), it stays blocked.
+        let t0 = Instant::now();
+        while p.stats().waited == 0 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             !pushed.load(Ordering::SeqCst),
@@ -436,14 +792,17 @@ mod tests {
             // A flush from inside a flush (depth is full): inline.
             p2.push_flush(note(&l2, 2));
             assert_eq!(p2.drain(), None);
+            // try_push and wait_done on the worker: inline, at once.
+            assert!(p2.try_push_flush(note(&l2, 3)).is_ok());
+            assert_eq!(p2.wait_done(u64::MAX), None);
             assert!(p2.is_worker());
-            l2.lock().unwrap().push(3);
+            l2.lock().unwrap().push(4);
             Ok(())
         }));
-        p.push_flush(note(&log, 4));
+        p.push_flush(note(&log, 5));
         p.drain();
-        assert_eq!(*log.lock().unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(p.stats().inline, 1);
+        assert_eq!(*log.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(p.stats().inline, 2);
         // The job holds a clone of the queue only while it runs.
         drop(p);
     }
@@ -508,6 +867,277 @@ mod tests {
         assert_eq!(most.load(Ordering::SeqCst), 1);
         assert_eq!(p.stats().flushes, 100);
         assert_eq!(p.outstanding(), 0);
+    }
+
+    // ---- v2 (STRUCTURAL-REWRITES-PLAN-2026-12-08 §3.4 step 4) ----------
+
+    #[test]
+    fn vk_cpu_pipe_try_push_flush_refuses_at_depth() {
+        let p = q(1);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(p.try_push_flush(gated(&log, 1, rx)).ok(), Some(None));
+        // Full: handed back, never queued, counted.
+        let back = p.try_push_flush(note(&log, 2)).expect_err("refused");
+        assert_eq!(p.stats().refused, 1);
+        // Light jobs still go in behind the flush.
+        p.push(note(&log, 3), JobKind::Signal);
+        tx.send(()).unwrap();
+        p.drain();
+        // The refused job is the caller's: run it now (as a blocking push).
+        assert_eq!(p.push_flush(back), None);
+        p.drain();
+        assert_eq!(*log.lock().unwrap(), vec![1, 3, 2]);
+        // With room again it goes in.
+        assert!(p.try_push_flush(note(&log, 4)).is_ok());
+        p.drain();
+        assert_eq!(log.lock().unwrap().last(), Some(&4));
+        assert_eq!(p.stats().refused, 1);
+        assert_eq!(p.stats().waited, 0, "try_push never waits");
+    }
+
+    #[test]
+    fn vk_cpu_pipe_wait_done_waits_for_that_job_only() {
+        let p = Arc::new(q(1));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let a = p.push(gated(&log, 1, rx1), JobKind::Present);
+        let b = p.push(gated(&log, 2, rx2), JobKind::Present);
+        assert_eq!((a.seq, b.seq), (1, 2));
+        assert!(!p.is_done(a.seq));
+        // A waiter for job 1 blocks while job 1 is gated.
+        let returned = Arc::new(AtomicBool::new(false));
+        let t = std::thread::spawn({
+            let (p, returned) = (p.clone(), returned.clone());
+            move || {
+                let r = p.wait_done(1);
+                returned.store(true, Ordering::SeqCst);
+                r
+            }
+        });
+        // Once it is waiting (counted before it waits), it stays blocked.
+        let t0 = Instant::now();
+        while p.stats().done_waited == 0 && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!returned.load(Ordering::SeqCst), "wait_done returned early");
+        tx1.send(()).unwrap();
+        assert_eq!(t.join().unwrap(), None);
+        assert!(p.is_done(a.seq));
+        // Job 2 has not run: it is still gated.
+        assert!(!p.is_done(b.seq));
+        assert_eq!(*log.lock().unwrap(), vec![1]);
+        tx2.send(()).unwrap();
+        assert_eq!(p.wait_done(b.seq), None);
+        assert_eq!(*log.lock().unwrap(), vec![1, 2]);
+        // Done already, and 0: at once.
+        assert_eq!(p.wait_done(a.seq), None);
+        assert_eq!(p.wait_done(0), None);
+        let s = p.stats();
+        assert_eq!(s.done_waits, 4);
+        // The first waited for sure; the second may find job 2 done.
+        assert!((1..=2).contains(&s.done_waited), "{s:?}");
+        assert!(s.done_wait_ns >= 50_000_000, "{s:?}");
+        assert_eq!(s.light_by[JobKind::Present as usize], 2);
+    }
+
+    #[test]
+    fn vk_cpu_pipe_heavy_out_counts_flushes_queued_or_running() {
+        let p = q(2);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        assert_eq!(p.heavy_out(), 0);
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        p.push_flush(gated(&log, 1, rx1));
+        assert_eq!(p.heavy_out(), 1);
+        // Light jobs are not counted.
+        p.push(note(&log, 2), JobKind::Wait);
+        p.push(note(&log, 3), JobKind::Signal);
+        assert_eq!(p.heavy_out(), 1);
+        p.push_flush(gated(&log, 4, rx2));
+        assert_eq!(p.heavy_out(), 2);
+        assert_eq!(p.depth(), 2);
+        tx1.send(()).unwrap();
+        // The first flush and the two light jobs run; the second flush is
+        // still gated.
+        let t = Instant::now();
+        while p.heavy_out() != 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(p.heavy_out(), 1);
+        tx2.send(()).unwrap();
+        p.drain();
+        assert_eq!(p.heavy_out(), 0);
+        assert_eq!(*log.lock().unwrap(), vec![1, 2, 3, 4]);
+        let s = p.stats();
+        assert_eq!(s.light_by[JobKind::Wait as usize], 1);
+        assert_eq!(s.light_by[JobKind::Signal as usize], 1);
+        assert_eq!(s.light_by[JobKind::Flush as usize], 0);
+        assert_eq!((s.flushes, s.light), (2, 2));
+    }
+
+    #[test]
+    fn vk_cpu_pipe_hang_hook_fires_once_after_the_timeout() {
+        let p = Arc::new(q(1));
+        let hangs: Arc<Mutex<Vec<Hang>>> = Arc::new(Mutex::new(Vec::new()));
+        let h2 = hangs.clone();
+        assert!(p.set_hang(
+            Duration::from_millis(50),
+            Box::new(move |h| h2.lock().unwrap().push(h.clone()))
+        ));
+        assert!(!p.set_hang(Duration::from_millis(1), Box::new(|_| {})));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let (in_tx, in_rx) = mpsc::channel();
+        let l2 = log.clone();
+        p.push_flush(Box::new(move || {
+            phase(Phase::Pump);
+            in_tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            l2.lock().unwrap().push(1);
+            Ok(())
+        }));
+        in_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Two waits that both pass the limit: the hook runs once (the
+        // first, the drain: each is counted before it waits).
+        let until = |f: &dyn Fn(PipeStats) -> bool| {
+            let t0 = Instant::now();
+            while !f(p.stats()) && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let p2 = p.clone();
+        let t = std::thread::spawn(move || p2.drain());
+        until(&|s| s.drained == 1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hangs.lock().unwrap().len(), 1, "the drain's hang was said");
+        let p3 = p.clone();
+        let t2 = std::thread::spawn(move || p3.wait_done(1));
+        until(&|s| s.done_waited == 1);
+        std::thread::sleep(Duration::from_millis(200));
+        tx.send(()).unwrap();
+        assert_eq!(t.join().unwrap(), None);
+        assert_eq!(t2.join().unwrap(), None);
+        let hs = hangs.lock().unwrap();
+        assert_eq!(hs.len(), 1, "{hs:?}");
+        let h = &hs[0];
+        assert_eq!(h.waiter, "drain");
+        assert!(h.waited_ms >= 50, "{h:?}");
+        assert_eq!((h.pushed, h.done, h.heavy_out), (1, 0, 1));
+        assert_eq!(h.running.map(|r| r.0), Some(JobKind::Flush));
+        assert_eq!(h.phase, Phase::Pump);
+        assert_eq!(h.worker_tid, p.worker_tid());
+        assert_ne!(h.worker_tid, 0);
+        assert_ne!(h.waiter_tid, h.worker_tid);
+        assert_eq!(*log.lock().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn vk_cpu_pipe_a_wait_under_a_worker_lock_is_reported() {
+        use crate::lockrank::{Rank, Ranked};
+        let p = Arc::new(q(1));
+        let st = Arc::new(Ranked::new(Rank::St, ()));
+        let before = crate::lockrank::violations();
+        let r = std::thread::spawn({
+            let (p, st) = (p.clone(), st.clone());
+            move || {
+                crate::lockrank::check_here(true);
+                // I2 holds with CO alone.
+                let co = Ranked::new(Rank::Co, ());
+                let g = co.lock();
+                p.push_flush(Box::new(|| Ok(())));
+                p.drain();
+                drop(g);
+                // The C1 shape: a drain while holding the submitter's lock.
+                let _s = st.lock();
+                p.drain();
+            }
+        })
+        .join();
+        let e = r.expect_err("the I2 violation panics in tests");
+        let e = e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        assert!(
+            e.contains("I2") && e.contains("drain") && e.contains("st"),
+            "{e}"
+        );
+        assert!(crate::lockrank::violations() > before);
+        // The queue is fine afterwards.
+        assert_eq!(p.drain(), None);
+    }
+
+    /// 100 passes of a mixed load from 3 threads: each thread's jobs run in
+    /// its push order, flushes never overlap, every seq is waited for, and
+    /// nothing is left over.
+    #[test]
+    fn vk_cpu_pipe_repeated_passes_stay_clean() {
+        for pass in 0..100 {
+            let p = Arc::new(q(1));
+            let live = Arc::new(AtomicUsize::new(0));
+            let most = Arc::new(AtomicUsize::new(0));
+            let logs: Vec<Arc<Mutex<Vec<u32>>>> =
+                (0..3).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+            let ts: Vec<_> = (0..3)
+                .map(|t| {
+                    let (p, live, most, log) =
+                        (p.clone(), live.clone(), most.clone(), logs[t].clone());
+                    std::thread::spawn(move || {
+                        let mut last = 0;
+                        for i in 0..12u32 {
+                            let (live, most, log) = (live.clone(), most.clone(), log.clone());
+                            let kind = JobKind::ALL[(i as usize + t) % JobKind::COUNT];
+                            let job: PipeJob = Box::new(move || {
+                                if kind.heavy() {
+                                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                                    most.fetch_max(n, Ordering::SeqCst);
+                                    std::thread::yield_now();
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                }
+                                log.lock().unwrap().push(i);
+                                Ok(())
+                            });
+                            if kind.heavy() && i % 2 == 0 {
+                                match p.try_push_flush(job) {
+                                    Ok(f) => assert_eq!(f, None),
+                                    Err(job) => assert_eq!(p.push_flush(job), None),
+                                }
+                            } else {
+                                let r = p.push(job, kind);
+                                assert_eq!(r.failed, None);
+                                assert!(r.seq > last);
+                                last = r.seq;
+                            }
+                            if i % 5 == 4 {
+                                assert_eq!(p.wait_done(last), None);
+                                assert!(p.is_done(last));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for t in ts {
+                t.join().unwrap();
+            }
+            assert_eq!(p.drain(), None);
+            assert_eq!(most.load(Ordering::SeqCst), 1, "pass {pass}");
+            for log in &logs {
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    (0..12).collect::<Vec<_>>(),
+                    "pass {pass}"
+                );
+            }
+            let s = p.stats();
+            assert_eq!(s.flushes + s.light, 36, "pass {pass}");
+            assert_eq!(s.errors, 0);
+            assert_eq!(p.outstanding(), 0);
+            assert_eq!(p.heavy_out(), 0);
+        }
     }
 
     impl PipeQueue {

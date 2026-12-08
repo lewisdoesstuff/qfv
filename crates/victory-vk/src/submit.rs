@@ -263,9 +263,49 @@ impl FenceSlot {
 }
 
 /// A lock that a panicked holder does not poison (the guarded state is
-/// consistent between statements).
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+/// consistent between statements). T2.3 v2: `st` and `gfx_queue` are
+/// [`crate::lockrank::Ranked`]: their holder's thread id is noted for the
+/// pipe's hang dump, and the rank checker (`VICTORY_LOCK_RANK=1`) sees them.
+fn lock<L: Lock + ?Sized>(m: &L) -> L::Guard<'_> {
+    m.take()
+}
+
+/// What [`lock`] takes: a plain mutex, a ranked one, or either in an `Arc`.
+trait Lock {
+    type Guard<'a>
+    where
+        Self: 'a;
+    fn take(&self) -> Self::Guard<'_>;
+}
+
+impl<T> Lock for Mutex<T> {
+    type Guard<'a>
+        = MutexGuard<'a, T>
+    where
+        Self: 'a;
+    fn take(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl<T> Lock for crate::lockrank::Ranked<T> {
+    type Guard<'a>
+        = crate::lockrank::RankedGuard<'a, T>
+    where
+        Self: 'a;
+    fn take(&self) -> crate::lockrank::RankedGuard<'_, T> {
+        self.lock()
+    }
+}
+
+impl<L: Lock + ?Sized> Lock for Arc<L> {
+    type Guard<'a>
+        = L::Guard<'a>
+    where
+        Self: 'a;
+    fn take(&self) -> L::Guard<'_> {
+        (**self).take()
+    }
 }
 
 /// GPU-visible title-fence values: 8-byte slots in one host-visible,
@@ -791,7 +831,8 @@ struct Shared {
     dev: DevRef,
     queues: crate::device::queues::Queues,
     tl: [Timeline; 3],
-    st: Mutex<State>,
+    /// Ranked `St` (T2.3 v2; see [`lock`]).
+    st: crate::lockrank::Ranked<State>,
     cv: Condvar,
     retire: Retire,
     mem: Option<MemRelease>,
@@ -842,8 +883,9 @@ struct Shared {
     /// on qi=0, `queue_present`, `with_queue(Graphics)`, `with_idle`) so
     /// `vkQueuePresentKHR` can run *after* dropping `self.st`, unblocking
     /// Transfer-queue `copy_back` (`run_item_ex`) and watcher progress.
-    /// Lock order: `st` -> `gfx_queue` (never the reverse).
-    gfx_queue: Mutex<()>,
+    /// Lock order: `st` -> `gfx_queue` (never the reverse). Ranked
+    /// `GfxQueue`, the last rank (a leaf).
+    gfx_queue: crate::lockrank::Ranked<()>,
     /// T1.4 (`submit_present::present_thread_on`): flips go to the
     /// `vk-present` thread, pushed under `st` by `pump` in release order.
     /// The thread takes only `gfx_queue` (and the queue's own leaf lock),
@@ -1003,6 +1045,7 @@ impl Shared {
     /// [`flip_presents`](Self::flip_presents). A failure is kept: every later
     /// call returns it.
     fn pump(&self, st: &mut State) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
+        crate::pipe::phase(crate::pipe::Phase::Pump);
         if let Some(pq) = &self.present_q
             && let Some(e) = pq.take_failed()
         {
@@ -1092,6 +1135,7 @@ impl Shared {
         if ops.is_empty() {
             return Ok(());
         }
+        crate::pipe::phase(crate::pipe::Phase::FlipPresents);
         let _gq = lock(&self.gfx_queue);
         for (qi, op) in ops {
             if let Err(e) = self.queue_present(qi, &op) {
@@ -1200,7 +1244,9 @@ impl Shared {
             let t_hook = std::time::Instant::now();
             if let Some(h) = self.on_release.get() {
                 let before = p.uploads.len();
+                crate::pipe::phase(crate::pipe::Phase::HookBegin);
                 h(d, pre, &mut p);
+                crate::pipe::phase(crate::pipe::Phase::HookEnd);
                 prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1349,6 +1395,7 @@ impl Shared {
         // semaphore wait in a vkQueueSubmit2 batch also orders every later
         // command in submission order, so later items stay behind it.
         let t_qsub = std::time::Instant::now();
+        crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
         {
             let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
             let _tq = (qi == 2).then(|| lock(&self.dev.transfer_queue));
@@ -1365,6 +1412,7 @@ impl Shared {
             r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        crate::pipe::phase(crate::pipe::Phase::QueueSubmitted);
         let last = b.items[b.items.len() - 1].item.value;
         st.sent[qi] = last;
         if prep_wrote {
@@ -1394,6 +1442,7 @@ impl Shared {
             let commit_at = epoch_with(st, qi, last);
             let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
             let t_after = std::time::Instant::now();
+            crate::pipe::phase(crate::pipe::Phase::After);
             mem.after(p, &refs, claim_at, commit_at, &self.retire);
             SUBMIT_SUB_NS[2].fetch_add(t_after.elapsed().as_nanos() as u64, Ordering::Relaxed);
             maybe_log_submit_sub();
@@ -1615,7 +1664,7 @@ fn watch(sh: Arc<Shared>) {
         } else {
             let st = lock(&sh.st);
             if !st.kick && !sh.stop.load(Ordering::Acquire) {
-                let _ = sh.cv.wait_timeout(st, timeout);
+                let _ = st.wait_timeout(&sh.cv, timeout);
             }
         }
     }
@@ -1685,7 +1734,7 @@ impl Submitter {
             queues: dev.queues,
             dev,
             tl,
-            st: Mutex::new(State::default()),
+            st: crate::lockrank::Ranked::new(crate::lockrank::Rank::St, State::default()),
             cv: Condvar::new(),
             retire: Retire::new(),
             mem: deps.mem,
@@ -1714,7 +1763,7 @@ impl Submitter {
             stale: AtomicBool::new(false),
             flips: AtomicU64::new(0),
             flip_errors: AtomicU64::new(0),
-            gfx_queue: Mutex::new(()),
+            gfx_queue: crate::lockrank::Ranked::new(crate::lockrank::Rank::GfxQueue, ()),
             present_q: crate::submit_present::present_thread_on()
                 .then(|| Arc::new(PresentQueue::new())),
         });
@@ -1846,6 +1895,7 @@ impl Submitter {
         let sh = &*self.sh;
         let qi = queue as usize;
         let mut st = lock(&sh.st);
+        crate::pipe::phase(crate::pipe::Phase::ExecLocked);
         sh.check(&st)?;
         let now = sh.now_ms();
         // Executions with nothing to run: dropped after the lock, as their
@@ -2062,6 +2112,31 @@ impl Submitter {
     /// Title items held on `queue` now.
     pub fn held(&self, queue: QueueKind) -> usize {
         lock(&self.sh.st).core.held(queue as usize)
+    }
+
+    /// T2.3 v2: the submitter's part of the pipe's hang dump. Never blocks
+    /// (the hung thread may hold `st`): per queue the values handed to
+    /// Vulkan, completed and held, and the completion waiters; or, with `st`
+    /// taken, who holds it.
+    pub fn hang_summary(&self) -> String {
+        let done = self.sh.retire.done();
+        match self.sh.st.try_lock() {
+            Ok(st) => format!(
+                "handed {:?} completed {:?} held [{} {} {}] waiters {} failed {:?}",
+                st.core.handed(),
+                done.0,
+                st.core.held(0),
+                st.core.held(1),
+                st.core.held(2),
+                st.waiters.len(),
+                st.failed
+            ),
+            Err(_) => format!(
+                "st is held by tid {} (completed {:?})",
+                crate::lockrank::owner(crate::lockrank::Rank::St),
+                done.0
+            ),
+        }
     }
 
     pub fn stats(&self) -> SubmitStats {
