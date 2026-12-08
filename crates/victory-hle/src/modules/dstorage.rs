@@ -890,7 +890,10 @@ fn v2(i: usize, n: u64) {
 
 /// The 10 s line's v2 figures (see [`GPU_V2`]); resets them.
 fn gpu_v2_line() -> String {
-    let g: Vec<u64> = GPU_V2.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    let g: Vec<u64> = GPU_V2
+        .iter()
+        .map(|n| n.swap(0, Ordering::Relaxed))
+        .collect();
     let mut line = format!(
         " gpu_v2_sent_full={} gpu_v2_sent_age={} gpu_v2_sent_bytes={} gpu_v2_sent_urgent={} gpu_v2_done_ms={:.2} gpu_v2_backlog_most={}",
         g[0],
@@ -1231,7 +1234,9 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
     let tx = match completer {
         Ok(_) => Some(tx),
         Err(e) => {
-            tracing::warn!("dstorage: no GPU BCPack completer thread ({e}); batches finish one at a time");
+            tracing::warn!(
+                "dstorage: no GPU BCPack completer thread ({e}); batches finish one at a time"
+            );
             None
         }
     };
@@ -1282,16 +1287,15 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
         let at = std::time::Instant::now();
         // A panic in the card's path must not strand the batch's requests
         // (they would never complete): they go to the CPU instead.
-        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            gpu_send(tables, &streams)
-        }))
-        .unwrap_or_else(|_| {
-            tracing::warn!(
-                requests = streams.len(),
-                "dstorage: the GPU BCPack batch panicked; the CPU decodes it"
-            );
-            GpuSent::Done(None)
-        });
+        let sent =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu_send(tables, &streams)))
+                .unwrap_or_else(|_| {
+                    tracing::warn!(
+                        requests = streams.len(),
+                        "dstorage: the GPU BCPack batch panicked; the CPU decodes it"
+                    );
+                    GpuSent::Done(None)
+                });
         drop(streams);
         early_complete(&mut batch, &sent, scheduler);
         let s = Sent { batch, sent, at };
@@ -1312,7 +1316,11 @@ fn run_batches(batcher: &GpuBatcher, scheduler: &'static Scheduler) {
 /// The completer's part (in send order): waits for the card, puts what it
 /// made beside each request, and hands the requests to the workers.
 fn complete_batch(s: Sent, scheduler: &'static Scheduler) {
-    let Sent { mut batch, sent, at } = s;
+    let Sent {
+        mut batch,
+        sent,
+        at,
+    } = s;
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu_finish(sent)))
         .unwrap_or_else(|_| {
             tracing::warn!(

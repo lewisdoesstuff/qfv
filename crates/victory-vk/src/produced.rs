@@ -483,9 +483,10 @@ impl Produced {
 
     /// Whether `slot` is a live slot of a region claimed and not reused.
     fn live(&self, len: u64, slot: &Slot) -> bool {
-        self.regions.iter().any(|r| {
-            r.seq == slot.seq && slot.offset >= r.start && slot.offset + slot.len <= r.end
-        }) && len != 0
+        self.regions
+            .iter()
+            .any(|r| r.seq == slot.seq && slot.offset >= r.start && slot.offset + slot.len <= r.end)
+            && len != 0
             && len == slot.len
             && self.address != 0
     }
@@ -1224,7 +1225,9 @@ mod tests {
         fn early(&mut self, va: u64, bytes: &[u8]) {
             let a = self.at(va);
             self.truth[a..a + bytes.len()].copy_from_slice(bytes);
-            self.valid[a..a + bytes.len()].iter_mut().for_each(|v| *v = false);
+            self.valid[a..a + bytes.len()]
+                .iter_mut()
+                .for_each(|v| *v = false);
         }
 
         /// The title writes (after the write, as the GPU side is told).
@@ -1232,7 +1235,9 @@ mod tests {
             let a = self.at(va);
             self.title[a..a + bytes.len()].copy_from_slice(bytes);
             self.truth[a..a + bytes.len()].copy_from_slice(bytes);
-            self.valid[a..a + bytes.len()].iter_mut().for_each(|v| *v = true);
+            self.valid[a..a + bytes.len()]
+                .iter_mut()
+                .for_each(|v| *v = true);
         }
 
         fn holds(&self, p: &Produced) -> bool {
@@ -1263,7 +1268,9 @@ mod tests {
     }
 
     fn pattern(seed: u8, n: usize) -> Vec<u8> {
-        (0..n).map(|i| seed.wrapping_mul(31).wrapping_add(i as u8)).collect()
+        (0..n)
+            .map(|i| seed.wrapping_mul(31).wrapping_add(i as u8))
+            .collect()
     }
 
     #[test]
@@ -1372,7 +1379,10 @@ mod tests {
         assert!(w.holds(&p) && w.consistent());
         assert_eq!(&w.title[..0x2_0000], a.as_slice());
         // Untouched: the plain entry still serves uploads.
-        assert!(p.lease(BASE + 0x3_0000, BASE + 0x3_0100, Ticket(1)).is_some());
+        assert!(
+            p.lease(BASE + 0x3_0000, BASE + 0x3_0100, Ticket(1))
+                .is_some()
+        );
         assert_eq!(p.touch(BASE + 0x3_0000, 4).0, Vec::new());
     }
 
@@ -1405,7 +1415,8 @@ mod tests {
         assert!(w.holds(&p) && w.consistent());
         // The newer one is served, and is still early.
         assert_eq!(
-            p.lease(BASE + 0x1_0000, BASE + 0x2_0000, Ticket(1)).map(|l| l.0),
+            p.lease(BASE + 0x1_0000, BASE + 0x2_0000, Ticket(1))
+                .map(|l| l.0),
             Some(0x1_0000_0000 + 0x2_0000)
         );
         assert_eq!(p.early_len(), 1);
