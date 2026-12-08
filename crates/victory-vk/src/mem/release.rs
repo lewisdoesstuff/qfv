@@ -1291,6 +1291,11 @@ impl MemRelease {
         }
         let engine = &*self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
+        // Weak names first, as names: the take below guarantees only what
+        // was named before it.
+        for l in lists {
+            engine.name_weak(&l.named_weak);
+        }
         let mut plan = {
             let _t = Meter(&BEGIN_NS, std::time::Instant::now());
             engine.begin_submission_opts(frame, &named, skip_hot)
@@ -2256,6 +2261,7 @@ pub(crate) mod tests {
             hoisted: None,
             gpu_writes: gpu_writes.to_vec(),
             named: named.iter().chain(gpu_writes).copied().collect(),
+            named_weak: vec![],
             staged: vec![],
             counters: Default::default(),
             arena: CmdArena::detached(),

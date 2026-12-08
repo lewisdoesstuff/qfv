@@ -20,20 +20,37 @@
 //! Watch and forget run on texture create and destroy (title threads);
 //! lookups run on the submitting thread's drain. Internal lock, `&self`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::fxhash::FxHashMap;
-use crate::{Range, TextureId};
+use crate::{PAGE, Range, TextureId};
 
 /// Wave 27: `addr >> REGION_SHIFT` is the bucket key: 64 KiB pages (32×
 /// finer than 2 MiB) + inline `(TextureId, Range)` per bucket + FxHashMap.
 const REGION_SHIFT: u32 = 16;
+
+/// The 64 KiB pages [`TextureIndex::full_bits`] answers for: title
+/// addresses below 2^37 (the sparse pool's range), 2^21 pages, a 256 KiB
+/// bitmap.
+const FULL_PAGES: u64 = 1 << (37 - 16);
 
 #[derive(Default)]
 struct Inner {
     extents: FxHashMap<TextureId, Range>,
     /// 64 KiB region → `(texture, extent)` pairs whose extent touches it.
     buckets: FxHashMap<u64, Vec<(TextureId, Range)>>,
+    /// 64 KiB page → how many extents cover all of it (pages with none are
+    /// left out). Mirrored in `TextureIndex::full`.
+    cover: FxHashMap<u64, u32>,
+}
+
+/// The pages `extent` covers whole, as `[first, end)` page numbers (empty
+/// when it covers none), clipped to [`FULL_PAGES`].
+fn whole_pages(extent: Range) -> (u64, u64) {
+    let first = extent.start.div_ceil(PAGE);
+    let end = (extent.end / PAGE).min(FULL_PAGES);
+    (first, end.max(first))
 }
 
 impl Inner {
@@ -69,12 +86,17 @@ impl Inner {
 
 pub struct TextureIndex {
     inner: Mutex<Inner>,
+    /// One bit per 64 KiB page below 2^37: some watched extent covers all of
+    /// it (`Inner::cover` above 0). Written under `inner`'s lock, read
+    /// without it ([`full_bits`](TextureIndex::full_bits)).
+    full: Box<[AtomicU64]>,
 }
 
 impl TextureIndex {
     pub fn new() -> TextureIndex {
         TextureIndex {
             inner: Mutex::new(Inner::default()),
+            full: (0..FULL_PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -84,15 +106,57 @@ impl TextureIndex {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Counts `extent`'s whole pages in or out of `g.cover`, and sets or
+    /// clears their bits in `full` as a count leaves or reaches 0.
+    fn cover(&self, g: &mut Inner, extent: Range, add: bool) {
+        let (first, end) = whole_pages(extent);
+        for p in first..end {
+            let bit = 1u64 << (p % 64);
+            let word = &self.full[(p / 64) as usize];
+            if add {
+                let n = g.cover.entry(p).or_default();
+                *n += 1;
+                if *n == 1 {
+                    word.fetch_or(bit, Ordering::Release);
+                }
+            } else if let Some(n) = g.cover.get_mut(&p) {
+                *n -= 1;
+                if *n == 0 {
+                    g.cover.remove(&p);
+                    word.fetch_and(!bit, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Pages `first_page..first_page + 64` (64 KiB page numbers, `va >> 16`)
+    /// as bits, bit `k` for page `first_page + k`: set when some watched
+    /// extent covers all of the page. Pages at or past 2^37 read 0. Lock-free.
+    pub fn full_bits(&self, first_page: u64) -> u64 {
+        let word = |w: u64| {
+            self.full
+                .get(usize::try_from(w).unwrap_or(usize::MAX))
+                .map_or(0, |a| a.load(Ordering::Acquire))
+        };
+        let (w, s) = (first_page / 64, first_page % 64);
+        if s == 0 {
+            word(w)
+        } else {
+            word(w) >> s | word(w + 1) << (64 - s)
+        }
+    }
+
     /// Texture `t` lies over title memory `extent` (its whole placed size).
     /// Watching a texture already watched replaces its extent.
     pub fn watch(&self, t: TextureId, extent: Range) {
         let mut g = self.lock();
         if let Some(old) = g.extents.remove(&t) {
             g.unbucket(t, old);
+            self.cover(&mut g, old, false);
         }
         g.extents.insert(t, extent);
         g.bucket(t, extent);
+        self.cover(&mut g, extent, true);
     }
 
     /// Texture `t` is gone. Forgetting one never watched is a no-op.
@@ -100,6 +164,7 @@ impl TextureIndex {
         let mut g = self.lock();
         if let Some(old) = g.extents.remove(&t) {
             g.unbucket(t, old);
+            self.cover(&mut g, old, false);
         }
     }
 
@@ -233,6 +298,35 @@ mod tests {
             ]
         );
         assert!(x.over(Range::new(0x8000, 0x1000)).is_empty());
+    }
+
+    /// vk-cut-sparse-dup: a page's bit is set while some extent covers all
+    /// of it; partly covered pages stay clear; overlapping extents count.
+    #[test]
+    fn full_bits_mark_pages_wholly_under_textures() {
+        let x = TextureIndex::new();
+        let p = |n: u64| n * PAGE;
+        // Texture 1: from the middle of page 64 to the end of page 67:
+        // pages 65..=67 whole.
+        x.watch(TextureId(1), Range::new(p(64) + 0x100, p(4) - 0x100));
+        assert_eq!(x.full_bits(64), 0b1110);
+        // Unaligned reads see the same bits.
+        assert_eq!(x.full_bits(63), 0b1110 << 1);
+        assert_eq!(x.full_bits(66), 0b11);
+        // Texture 2 over pages 66..=69 whole: the overlap counts twice.
+        x.watch(TextureId(2), Range::new(p(66), p(4)));
+        assert_eq!(x.full_bits(64), 0b11_1110);
+        x.forget(TextureId(1));
+        assert_eq!(x.full_bits(64), 0b11_1100);
+        // A re-watch to a smaller extent drops the old pages.
+        x.watch(TextureId(2), Range::new(p(69), p(1)));
+        assert_eq!(x.full_bits(64), 0b10_0000);
+        x.forget(TextureId(2));
+        assert_eq!(x.full_bits(64), 0);
+        // Past 2^37: nothing, and no panic.
+        x.watch(TextureId(3), Range::new(1 << 37, p(2)));
+        assert_eq!(x.full_bits(FULL_PAGES), 0);
+        assert_eq!(x.full_bits(FULL_PAGES - 1), 0);
     }
 
     #[test]

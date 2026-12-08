@@ -2875,6 +2875,7 @@ mod tests {
                 hoisted: None,
                 gpu_writes: Vec::new(),
                 named: Vec::new(),
+                named_weak: Vec::new(),
                 staged: Vec::new(),
                 counters: Default::default(),
                 arena,

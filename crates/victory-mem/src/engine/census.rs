@@ -135,6 +135,28 @@ mod tests {
         }
     }
 
+    /// vk-cut-sparse-dup: a weak name backs the pages of its range that no
+    /// texture covers whole, and leaves out the rest; a strong name of a
+    /// left-out page still backs it.
+    #[test]
+    fn a_weak_name_leaves_out_pages_wholly_under_textures() {
+        let e = engine();
+        for i in 0..4u32 {
+            e.map(A + u64::from(i) * PAGE, pg(i));
+        }
+        // A texture over all of page 1 and half of page 2.
+        e.textures
+            .watch(TextureId(9), Range::new(A + PAGE, PAGE + PAGE / 2));
+        e.name_weak(&[Range::new(A, 4 * PAGE)]);
+        let plan = e.begin_submission(1, &[]);
+        let mut back: Vec<u32> = plan.back.iter().map(|p| p.page).collect();
+        back.sort_unstable();
+        assert_eq!(back, vec![0, 2, 3], "page 1 is wholly under the texture");
+        // The same page named strongly is backed.
+        let plan = e.begin_submission(2, &[Range::new(A + PAGE, 16)]);
+        assert_eq!(plan.back, vec![pg(1)]);
+    }
+
     #[test]
     fn the_census_splits_backed_pages_by_age_and_textures() {
         let e = engine();

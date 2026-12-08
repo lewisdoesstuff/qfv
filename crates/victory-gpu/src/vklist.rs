@@ -3399,7 +3399,17 @@ impl Args<'_> {
             (RootViewKind::Uav, true) => "root-uav",
             (RootViewKind::Uav, false) => "root-uav-unknown",
         };
-        rec.note_named_as(named, site);
+        if site == "root-srv-unknown" && root_srv_weak() {
+            // Past the D3D12 host's 4 MiB window, the pages under live
+            // textures are left unbacked (`unknown_srv_split`).
+            let (strong, weak) = unknown_srv_split(named);
+            rec.note_named_as(strong, site);
+            if let Some(weak) = weak {
+                rec.note_named_weak_as(weak, "root-srv-unknown-weak");
+            }
+        } else {
+            rec.note_named_as(named, site);
+        }
         if site == "root-srv-unknown" {
             crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash);
         }
@@ -4114,6 +4124,50 @@ fn root_view_cap() -> u64 {
     })
 }
 
+/// A root SRV in no known title buffer, named to its home's end (`named`),
+/// split into what is named as before (`strong`: up to the end of its 4 MiB
+/// cell, what the D3D12 host gives such a view: "a root view reads from its
+/// address to its window's end", `shadow::WINDOW`) and the rest, named
+/// weakly (`Engine::name_weak`: every page but those live texture sources
+/// cover whole).
+///
+/// vk-cut-sparse-dup (12-08). Run 1712's census (`VICTORY_VK_SPARSE_DUP`):
+/// of the sparse pool's 1,916 MB of backed pages lying wholly under live
+/// texture sources (bytes on the card twice: the texture's own image, and the
+/// raw page as a buffer), 1,539 MB were named by `root-srv-unknown` alone
+/// (8,613 addresses, 308 shaders), each view named to its home's end, GiBs
+/// over the textures placed after it. Cutting those views short at the first
+/// texture past the cell (run 1715) took the sparse pool from ~3.9 to 1.85 GB
+/// but turned the house dark (the 12-03 16 MiB cap did too): some shaders do
+/// read buffer pages far past their address, between textures. A weak name
+/// still backs every one of those pages; it leaves out only the texture
+/// pages, which the title reads through the textures' images.
+///
+/// `VICTORY_VK_ROOT_SRV_WEAK=0` names it all strongly, as before.
+fn unknown_srv_split(named: Range) -> (Range, Option<Range>) {
+    const CELL: u64 = 4 << 20;
+    let cell_end = (named.start | (CELL - 1)).saturating_add(1);
+    if named.end <= cell_end {
+        return (named, None);
+    }
+    (
+        Range {
+            start: named.start,
+            end: cell_end,
+        },
+        Some(Range {
+            start: cell_end,
+            end: named.end,
+        }),
+    )
+}
+
+/// `VICTORY_VK_ROOT_SRV_WEAK` (on; `=0` off): [`unknown_srv_split`].
+fn root_srv_weak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ROOT_SRV_WEAK").as_deref() != Ok("0"))
+}
+
 /// `VICTORY_VK_ROOT_BY_BUFFER` (on; `=0` off): a root view is named and
 /// claimed up to its title buffer's end.
 fn root_by_buffer() -> bool {
@@ -4519,6 +4573,34 @@ mod tests {
     use crate::queue::for_tests::{execute_lists, queue};
 
     const MIB: usize = 1 << 20;
+
+    /// vk-cut-sparse-dup: an unknown root SRV is named strongly to its
+    /// 4 MiB cell's end and weakly past it.
+    #[test]
+    fn unknown_root_srvs_are_weak_past_their_4_mib_cell() {
+        let cell = 4u64 << 20;
+        let a = 0x7_0000_0000u64 + 0x1000;
+        let r = |s: u64, e: u64| Range { start: s, end: e };
+        assert_eq!(
+            unknown_srv_split(r(a, a + (1 << 30))),
+            (
+                r(a, 0x7_0000_0000 + cell),
+                Some(r(0x7_0000_0000 + cell, a + (1 << 30)))
+            )
+        );
+        // Within the cell: all strong.
+        assert_eq!(unknown_srv_split(r(a, a + 0x800)), (r(a, a + 0x800), None));
+        assert_eq!(
+            unknown_srv_split(r(a, 0x7_0000_0000 + cell)),
+            (r(a, 0x7_0000_0000 + cell), None)
+        );
+        // At a cell's start: the whole cell is strong.
+        let b = 0x7_0000_0000u64;
+        assert_eq!(
+            unknown_srv_split(r(b, b + 2 * cell)),
+            (r(b, b + cell), Some(r(b + cell, b + 2 * cell)))
+        );
+    }
 
     // --- fixtures ----------------------------------------------------------------------------
 
