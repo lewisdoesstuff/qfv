@@ -574,6 +574,14 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   second poll without the value moving). `sig_parked=` / `sig_polls=` in
 //   the 10 s line.
 //
+// T1.5 (`VICTORY_VK_ECL_COALESCE_PERQ=1`, default off; `diff_q` was 55-60%
+// of flushes): one batch per queue in the core; another queue's call never
+// flushes. Every `flush` (`Wait` on any queue, `Present`, CPU wait, pages,
+// release) runs all queues' batches, oldest first; polls and the stall
+// breaker each queue past its limit. `perq_parallel_parks=` in the 10 s
+// line. M10: `ecl_tids=` / `flush_tids=` there count the OS threads that
+// made coalesced ECL calls and ran flushes (16 threads, then `other`).
+//
 // Not ASYNC_SUBMIT (1581): nothing runs ahead on another thread and nothing
 // crosses a frame (`Present` flushes). The one extra thread is the stall
 // breaker (`VICTORY_VK_ECL_COALESCE_STALL_MS`, default 20, 0 = none): it
@@ -626,8 +634,48 @@ mod coalesce {
         }
     }
 
+    /// M10: calls per OS thread id, for the 16 first threads seen (the rest
+    /// counted together), since the last 10 s line.
+    #[derive(Default)]
+    struct TidHist {
+        slots: [(u32, u64); 16],
+        other: u64,
+    }
+
+    impl TidHist {
+        fn note(&mut self) {
+            // SAFETY: no arguments; the calling thread's id.
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            // Thread ids are never 0: 0 marks a free slot.
+            for s in &mut self.slots {
+                if s.0 == tid || s.0 == 0 {
+                    *s = (tid, s.1 + 1);
+                    return;
+                }
+            }
+            self.other += 1;
+        }
+
+        /// `[tid:n ...]`, most calls first, then `other=n` when any; and
+        /// empties it for the next line.
+        fn take_line(&mut self) -> String {
+            let mut v: Vec<(u32, u64)> = self.slots.iter().copied().filter(|s| s.0 != 0).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut out: Vec<String> = v.iter().map(|(t, n)| format!("{t}:{n}")).collect();
+            if self.other > 0 {
+                out.push(format!("other={}", self.other));
+            }
+            *self = TidHist::default();
+            format!("[{}]", out.join(" "))
+        }
+    }
+
     struct Co {
         core: EclCoalesce<Pend, SigPend>,
+        /// M10: the threads that made coalesced ECL calls, and those that
+        /// ran flushes (a flush runs on whichever thread triggers it).
+        ecl_tids: TidHist,
+        flush_tids: TidHist,
         /// ns spent parking calls (take + decide), since the start.
         park_ns: u64,
         /// The last 10 s line: when, at which frame, the stats, park ns and
@@ -691,6 +739,8 @@ mod coalesce {
                 hold_writes,
                 park_signals: std::env::var("VICTORY_VK_ECL_COALESCE_SIGNALS").as_deref()
                     != Ok("0"),
+                // T1.5: one batch per queue (no `diff_q` flushes).
+                per_queue: std::env::var("VICTORY_VK_ECL_COALESCE_PERQ").as_deref() == Ok("1"),
             };
             let idle = std::env::var("VICTORY_VK_ECL_COALESCE_IDLE").as_deref() == Ok("1");
             let sig_poll_ns = env_u64("VICTORY_VK_ECL_COALESCE_SIG_POLL_US", 0) * 1000;
@@ -701,6 +751,7 @@ mod coalesce {
                     max_age_us = cfg.max_age_ns / 1000,
                     hold_writes,
                     park_signals = cfg.park_signals,
+                    per_queue = cfg.per_queue,
                     sig_poll_us = sig_poll_ns / 1000,
                     stall_ms,
                     idle,
@@ -733,6 +784,8 @@ mod coalesce {
     fn co(g: &mut Option<Co>) -> &mut Co {
         g.get_or_insert_with(|| Co {
             core: EclCoalesce::new(env().cfg),
+            ecl_tids: TidHist::default(),
+            flush_tids: TidHist::default(),
             park_ns: 0,
             line: None,
         })
@@ -748,8 +801,9 @@ mod coalesce {
 
     /// The pipeline the uncoalesced `ExecuteCommandLists` runs per call,
     /// once for `f`'s calls, then `f`'s parked signals in title order on
-    /// the same queue (under `CO`).
-    fn run(f: CoalesceFlush<Pend, SigPend>) {
+    /// the same queue (under `CO`; `tids`: the flush thread histogram).
+    fn run(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>) {
+        tids.note();
         let kind = kind_of(f.qi);
         IN_FLUSH.with(|c| c.set(true));
         let mut it = f.items.into_iter();
@@ -825,6 +879,9 @@ mod coalesce {
             .iter()
             .map(|&r| format!("{}={}", r.name(), s.reasons[r as usize] - s0.reasons[r as usize]))
             .collect();
+        // M10: taken here (not in the macro), so they reset every line.
+        let ecl_tids = c.ecl_tids.take_line();
+        let flush_tids = c.flush_tids.take_line();
         tracing::info!(
             frames = frames as u64,
             queued = s.parked - s0.parked,
@@ -840,7 +897,10 @@ mod coalesce {
             park_ms = format!("{:.2}", (c.park_ns - p0) as f64 / 1e6 / frames),
             sig_parked = s.sig_parked - s0.sig_parked,
             sig_polls = sig_polls - q0,
+            perq_parallel_parks = s.perq_parallel_parks - s0.perq_parallel_parks,
             reasons = format!("[{}]", reasons.join(" ")),
+            ecl_tids,
+            flush_tids,
             "ecl_coalesce: ExecuteCommandLists calls parked and flushed (10 s; park_ms per frame)"
         );
         c.line = Some((Instant::now(), frame, s, c.park_ns, sig_polls));
@@ -869,7 +929,7 @@ mod coalesce {
                         continue;
                     };
                     let c = co(&mut g);
-                    if let Some(f) = c.core.flush_if_older(FlushReason::Stall, stall, clock()) {
+                    for f in c.core.flush_if_older(FlushReason::Stall, stall, clock()) {
                         static SAID: AtomicU64 = AtomicU64::new(0);
                         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                             tracing::warn!(
@@ -880,7 +940,7 @@ mod coalesce {
                                  (no title call flushed them; said 8 times)"
                             );
                         }
-                        run(f);
+                        run(&mut c.flush_tids, f);
                     }
                     publish(c);
                 }
@@ -919,10 +979,11 @@ mod coalesce {
             frame: crate::frame::current() as u32,
         };
         let c = co(&mut g);
+        c.ecl_tids.note();
         let flushes = c.core.execute(kind as usize, pend, n, writes, force, clock());
         c.park_ns += t.elapsed().as_nanos() as u64;
         for f in flushes {
-            run(f);
+            run(&mut c.flush_tids, f);
         }
         publish(c);
         drop(g);
@@ -961,7 +1022,7 @@ mod coalesce {
             }
             SignalPark::Now(flush, _) => {
                 if let Some(fl) = flush {
-                    run(fl);
+                    run(&mut c.flush_tids, fl);
                 }
                 false
             }
@@ -977,8 +1038,9 @@ mod coalesce {
         }
         let mut g = lock();
         let c = co(&mut g);
-        if let Some(f) = c.core.flush(reason) {
-            run(f);
+        // T1.5: one flush per queue with parked lists, oldest first.
+        for f in c.core.flush(reason) {
+            run(&mut c.flush_tids, f);
         }
         publish(c);
     }
@@ -1004,8 +1066,8 @@ mod coalesce {
             return;
         };
         let c = co(&mut g);
-        if let Some(f) = c.core.flush_if_older(FlushReason::Poll, age, clock()) {
-            run(f);
+        for f in c.core.flush_if_older(FlushReason::Poll, age, clock()) {
+            run(&mut c.flush_tids, f);
         }
         publish(c);
     }
