@@ -279,8 +279,11 @@ mod vk_pages;
 // without the vk feature (nothing is taken without it).
 mod vk_bcpack;
 pub use vk_bcpack::{
-    BcpackSlot, BcpackStream, bcpack_gpu_direct, bcpack_gpu_lanes, bcpack_gpu_lanes_slots,
-    bcpack_gpu_takes, bcpack_produced, bcpack_produced_line,
+    BcpackInFlight, BcpackSlot, BcpackStream, bcpack_census_note_write, bcpack_census_save,
+    bcpack_gpu_direct, bcpack_gpu_early, bcpack_gpu_lane_input_bytes, bcpack_gpu_lanes,
+    bcpack_gpu_lanes_slots, bcpack_gpu_raw_submit, bcpack_gpu_raw_vram, bcpack_gpu_submit,
+    bcpack_gpu_takes, bcpack_produced, bcpack_produced_early, bcpack_produced_line,
+    bcpack_set_title_writer,
 };
 
 /// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the

@@ -1218,6 +1218,11 @@ impl Shared {
         if let Some(g) = self.gpu_desc.get() {
             prep_wrote |= g.record(pre, qi as u32, b.items[0].item.value);
         }
+        // T2.5: texture uploads the hook served from the BCPack decoder's
+        // slab (`crate::produced`) wait for the decoder's batch that wrote
+        // what they read (its own timeline, on the background queue; a
+        // value Vulkan has: inserted after its submit, so no cycle).
+        let decoded_wait = crate::produced::take_upload_wait();
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
@@ -1280,6 +1285,9 @@ impl Shared {
                 if let Some(v) = binds_at {
                     given(st, 2, v);
                     w.push(sem(self.tl[2].semaphore, v));
+                }
+                if let Some((s, v)) = decoded_wait {
+                    w.push(sem(s, v));
                 }
                 // Bug B: behind every other queue's last prelude that wrote
                 // memory (once per value; a value Vulkan has, so no cycle).
