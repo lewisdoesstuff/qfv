@@ -3303,7 +3303,7 @@ impl Args<'_> {
                     .user_data
                     .iter()
                     .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
-                self.bind_view(snap, rec, stage, index, slot, kind, biased);
+                self.bind_view(snap, rec, stage, index, slot, kind, biased, &shader.hash);
             }
         }
         if memory.is_some() {
@@ -3350,6 +3350,7 @@ impl Args<'_> {
         slot: u8,
         kind: RootViewKind,
         biased: bool,
+        hash: &str,
     ) {
         let null = |rec: &mut Recorder| match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, 0),
@@ -3399,6 +3400,9 @@ impl Args<'_> {
             (RootViewKind::Uav, false) => "root-uav-unknown",
         };
         rec.note_named_as(named, site);
+        if site == "root-srv-unknown" {
+            crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash);
+        }
         // Main 12-03 (Neon review item 2): root SRV/UAVs below
         // minStorageBufferOffsetAlignment (16) when the shader adds no bias.
         if at % 16 != 0 && !matches!(kind, RootViewKind::Cbv) {

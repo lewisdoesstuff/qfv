@@ -101,7 +101,7 @@ impl TexBypass {
 }
 
 /// Whether the extents of `textures` (parts of `page_range`) cover all of it.
-fn covered(page_range: Range, mut parts: Vec<Range>) -> bool {
+pub(super) fn covered(page_range: Range, mut parts: Vec<Range>) -> bool {
     parts.sort_unstable_by_key(|r| r.start);
     let mut at = page_range.start;
     for p in parts {

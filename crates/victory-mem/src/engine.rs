@@ -96,8 +96,10 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+mod census;
 mod gpu_read;
 mod tex_bypass;
+pub use census::BackedCensus;
 pub use gpu_read::ClassCCounters;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;

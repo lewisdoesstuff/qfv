@@ -2285,6 +2285,9 @@ fn put_buffer_fast(
         .write_buffer_fast(&b.dev, slot, desc, title, was_image, had_title)
     {
         Ok(old) => {
+            if title.is_some() {
+                crate::vk_tex::sparse_dup::stamp(slot, crate::vk_tex::sparse_dup::kind_of(desc));
+            }
             if old != title {
                 // Wave 19E: `PageTable::pin`/`unpin` operate at 64 KiB page
                 // granularity (`Range::start >> 16 .. (end - 1) >> 16`). Skip
@@ -4862,6 +4865,7 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     if touch_accel {
         crate::vkrt::copy_slots(to, from, count_);
     }
+    crate::vk_tex::sparse_dup::copy_stamps(to, from, count_);
     // The copies name their ranges again; what they replaced is let go of.
     for slot in to..to + count_ {
         if let Some(r) = b.heap.title_of(slot) {

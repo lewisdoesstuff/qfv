@@ -1535,6 +1535,26 @@ impl PageTable {
         out
     }
 
+    /// VRAM census (`Engine::backed_census`): every backed page with its age
+    /// in frames since it was last named (against the latest take) and its
+    /// aliases, flattened (`(page, age, first alias index, alias count)` into
+    /// `vas`). One pass under the lock, no per-page allocation; the caller
+    /// does the slow part (pins, textures, owners) with the lock dropped.
+    pub fn backed_snapshot(&self) -> (Vec<(PhysPage, u32, u32, u32)>, Vec<u64>) {
+        let inner = self.lock();
+        let mut out = Vec::with_capacity(inner.backed.len());
+        let mut vas = Vec::with_capacity(inner.backed.len() + inner.backed.len() / 8);
+        for (phys, info) in &inner.backed {
+            let age = inner.frame.wrapping_sub(info.stamp);
+            let first = vas.len() as u32;
+            if let Some(a) = inner.aliases.get(phys) {
+                vas.extend_from_slice(a.as_slice());
+            }
+            out.push((*phys, age, first, vas.len() as u32 - first));
+        }
+        (out, vas)
+    }
+
     pub fn counters(&self) -> PageCounters {
         let inner = self.lock();
         PageCounters {

@@ -187,6 +187,11 @@ impl TextureIndex {
         out
     }
 
+    /// Texture `t`'s watched extent (`None`: not watched).
+    pub fn extent(&self, t: TextureId) -> Option<Range> {
+        self.lock().extents.get(&t).copied()
+    }
+
     /// Textures watched.
     pub fn len(&self) -> usize {
         self.lock().extents.len()

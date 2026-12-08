@@ -255,6 +255,28 @@ pub fn note_named_site(at: u64, len: u64, site: &'static str) {
     }
 }
 
+/// Of the 64 KiB title pages `pages` (`va >> 16`): per site, how many it
+/// has named, and how many no site named. Diagnostic (`vk sparse dup`).
+pub fn named_sites_split(pages: &[u64]) -> (Vec<(&'static str, u64)>, u64) {
+    let s = sites().lock().unwrap_or_else(|e| e.into_inner());
+    let mut per: Vec<(&'static str, u64)> = s.keys().map(|&k| (k, 0)).collect();
+    let mut none = 0u64;
+    for p in pages {
+        let mut any = false;
+        for (i, (_, (set, _))) in s.iter().enumerate() {
+            if set.contains(p) {
+                per[i].1 += 1;
+                any = true;
+            }
+        }
+        if !any {
+            none += 1;
+        }
+    }
+    per.retain(|e| e.1 > 0);
+    (per, none)
+}
+
 /// `site=MB …` and the union, or empty when off.
 pub fn named_sites_report() -> String {
     if !named_sites_on() {
