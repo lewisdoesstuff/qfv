@@ -52,12 +52,16 @@ impl Slot {
         w: [const { AtomicU64::new(0) }; WORDS],
     };
 
-    /// The value kept for `key`, if one is whole and `valid(start, len, ver)`.
+    /// The value kept for `key`, if one is whole and `valid(start, len, ver)`;
+    /// else why not.
     #[inline]
-    fn read<V: Pack>(&self, key: u64, valid: impl Fn(u64, u64, u64) -> bool) -> Option<V> {
+    fn read<V: Pack>(&self, key: u64, valid: impl Fn(u64, u64, u64) -> bool) -> Result<V, Why> {
         let s1 = self.seq.load(Ordering::Acquire);
-        if s1 == 0 || s1 & 1 != 0 {
-            return None;
+        if s1 == 0 {
+            return Err(Why::Absent);
+        }
+        if s1 & 1 != 0 {
+            return Err(Why::Busy);
         }
         let k = self.key.load(Ordering::Relaxed);
         let ver = self.ver.load(Ordering::Relaxed);
@@ -65,13 +69,16 @@ impl Slot {
         let len = self.len.load(Ordering::Relaxed);
         let w: [u64; WORDS] = std::array::from_fn(|i| self.w[i].load(Ordering::Relaxed));
         fence(Ordering::Acquire);
-        if self.seq.load(Ordering::Relaxed) != s1 || k != key {
-            return None;
+        if self.seq.load(Ordering::Relaxed) != s1 {
+            return Err(Why::Busy);
+        }
+        if k != key {
+            return Err(Why::Absent);
         }
         if !valid(start, len, ver) {
-            return None;
+            return Err(Why::Stale);
         }
-        V::unpack(start, len, w)
+        V::unpack(start, len, w).ok_or(Why::Absent)
     }
 
     /// Keeps `(start, len, w)` for `key` made at `ver`; false if another
@@ -107,6 +114,17 @@ const CHUNK: usize = 1 << CHUNK_BITS;
 pub(crate) const MAX_CHUNKS: usize = 1024;
 /// Entries of the direct-mapped table (constant and placed views; 1 MiB).
 pub(crate) const HASHED_BITS: u32 = 14;
+
+/// Why a lookup found nothing to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Nothing kept for this key (never filled, or another key's value).
+    Absent,
+    /// Kept for this key, but its span's address mapping changed since.
+    Stale,
+    /// A writer was in (or came in during the read).
+    Busy,
+}
 
 /// Where a record's translation is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,14 +214,27 @@ impl DenseXlat {
 
     /// The translation kept for the record of key `key` at `at`, if one is
     /// and `valid(start, len, ver)` holds for it.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get<V: Pack>(
         &self,
         at: At,
         key: u64,
         valid: impl Fn(u64, u64, u64) -> bool,
     ) -> Option<V> {
-        self.slot(at, key, false)?.read(key, valid)
+        self.lookup(at, key, valid).ok()
+    }
+
+    /// [`get`](Self::get), with why nothing came back.
+    #[inline]
+    pub(crate) fn lookup<V: Pack>(
+        &self,
+        at: At,
+        key: u64,
+        valid: impl Fn(u64, u64, u64) -> bool,
+    ) -> Result<V, Why> {
+        self.slot(at, key, false)
+            .ok_or(Why::Absent)?
+            .read(key, valid)
     }
 
     /// Keeps `v` for the record of key `key` at `at`, made in a table of
@@ -243,8 +274,10 @@ unsafe impl Sync for DenseXlat {}
 unsafe impl Send for DenseXlat {}
 
 /// Counters of the 10 s line: `[hits, fills, misses, check_ok, check_bad,
-/// bad_cbv, bad_storage, bad_texel, bad_other]`.
-pub(crate) static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// bad_cbv, bad_storage, bad_texel, bad_other, miss_absent, miss_stale,
+/// miss_busy, miss_gone, unkept_none, unkept_other]`.
+pub(crate) const N_COUNTS: usize = 15;
+pub(crate) static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 pub(crate) const HITS: usize = 0;
 pub(crate) const FILLS: usize = 1;
 pub(crate) const MISSES: usize = 2;
@@ -253,6 +286,27 @@ pub(crate) const CHECK_BAD: usize = 4;
 /// `CHECK_BAD + 1 + n`: mismatches by the cached descriptor's kind
 /// (0 constant, 1 storage, 2 texel, 3 none from the full path).
 pub(crate) const BAD_BY_KIND: usize = 5;
+/// `MISS_BY_WHY + n`: misses by [`Why`] (0 absent, 1 stale, 2 busy), and
+/// (3) a kept value for a record that no longer names its view.
+pub(crate) const MISS_BY_WHY: usize = 9;
+pub(crate) const MISS_GONE: usize = MISS_BY_WHY + 3;
+/// A full-path outcome that wasn't kept: no buffer descriptor (an image,
+/// a null, a refusal), or not keepable (span too wide, the table moved
+/// during the resolve, record gone, entry busy, past the array).
+pub(crate) const UNKEPT_NONE: usize = 13;
+pub(crate) const UNKEPT_OTHER: usize = 14;
+
+impl Why {
+    /// Its counter in [`COUNTS`].
+    pub(crate) fn counter(self) -> usize {
+        MISS_BY_WHY
+            + match self {
+                Why::Absent => 0,
+                Why::Stale => 1,
+                Why::Busy => 2,
+            }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -417,6 +471,28 @@ mod tests {
         }
         // Not asserted > 0 (scheduling), but the check above ran on each.
         let _ = seen;
+    }
+
+    // The miss meter's reasons: nothing kept (or another key's value), a
+    // kept value whose span changed, a writer in.
+    #[test]
+    fn vk_cpu_xlat2_lookup_says_why_it_missed() {
+        let c = DenseXlat::new();
+        assert_eq!(c.lookup::<V>(At::Dense(3), 3, ANY), Err(Why::Absent));
+        assert_eq!(c.lookup::<V>(At::Hashed, 3, ANY), Err(Why::Absent));
+        assert!(c.put(At::Dense(3), 3, 7, &v(1)));
+        assert_eq!(c.lookup(At::Dense(3), 3, ANY), Ok(v(1)));
+        assert_eq!(c.lookup::<V>(At::Dense(3), 4, ANY), Err(Why::Absent));
+        let newer = |_, _, ver: u64| ver >= 8;
+        assert_eq!(c.lookup::<V>(At::Dense(3), 3, newer), Err(Why::Stale));
+        let s = c.slot(At::Dense(3), 3, false).unwrap();
+        let seq = s.seq.load(Ordering::Relaxed);
+        s.seq.store(seq + 1, Ordering::Relaxed);
+        assert_eq!(c.lookup::<V>(At::Dense(3), 3, ANY), Err(Why::Busy));
+        s.seq.store(seq, Ordering::Relaxed);
+        assert_eq!(Why::Absent.counter(), MISS_BY_WHY);
+        assert_eq!(Why::Busy.counter(), MISS_GONE - 1);
+        assert!(UNKEPT_OTHER < N_COUNTS);
     }
 
     // A writer that finds an entry busy skips it rather than wait.

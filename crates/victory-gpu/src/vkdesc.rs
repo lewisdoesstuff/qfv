@@ -1176,8 +1176,8 @@ pub(crate) fn sync_page_fast(
         if let (Some(key), Some(at)) = (xkey, x2at) {
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
             if xlat_plain_before(before_raw) {
-                match XLAT2.get::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
-                    Some(x) if crate::descriptor::record_still_names(words) => {
+                match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
+                    Ok(x) if crate::descriptor::record_still_names(words) => {
                         if xlat2_check_due() {
                             checking = Some(x);
                         } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
@@ -1187,7 +1187,14 @@ pub(crate) fn sync_page_fast(
                             continue;
                         }
                     }
-                    _ => m.x2[xlat2::MISSES] += 1,
+                    Ok(_) => {
+                        m.x2[xlat2::MISSES] += 1;
+                        m.x2[xlat2::MISS_GONE] += 1;
+                    }
+                    Err(why) => {
+                        m.x2[xlat2::MISSES] += 1;
+                        m.x2[why.counter()] += 1;
+                    }
                 }
             }
         } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
@@ -1240,14 +1247,18 @@ pub(crate) fn sync_page_fast(
             // Kept for the address table the descriptor was resolved in (a
             // resolve may have taken a newer one), while the record still
             // names its view.
-            if xlat2 {
-                if let (Some(at), Some(x), Some(ver), Some(s)) = (x2at, out, ver, snap.as_deref())
+            if xlat2 && let Some(at) = x2at {
+                if let (Some(x), Some(ver), Some(s)) = (out, ver, snap.as_deref())
                     && s.seq() == ver
                     && victory_vk::addr::epoch::Epochs::trackable(x.title, x.card().1)
                     && crate::descriptor::record_still_names(words)
                     && XLAT2.put(at, key, ver, &x)
                 {
                     m.x2[xlat2::FILLS] += 1;
+                } else if out.is_none() {
+                    m.x2[xlat2::UNKEPT_NONE] += 1;
+                } else {
+                    m.x2[xlat2::UNKEPT_OTHER] += 1;
                 }
             } else if let (Some(x), Some(s)) = (out, snap.as_deref())
                 && crate::descriptor::record_still_names(words)
@@ -1538,7 +1549,7 @@ pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) 
 #[derive(Clone, Copy, Default)]
 struct SyncMeters {
     paths: [u64; 13],
-    x2: [u64; 9],
+    x2: [u64; xlat2::N_COUNTS],
 }
 
 std::thread_local! {
@@ -1578,10 +1589,11 @@ fn flush_meters(m: &SyncMeters) {
 
 /// The XLAT-2 line of the 10 s split (nothing while it was never on).
 pub(crate) fn xlat2_line() -> Option<String> {
-    let c: [u64; 9] = std::array::from_fn(|i| xlat2::COUNTS[i].swap(0, Relaxed));
+    let c: [u64; xlat2::N_COUNTS] = std::array::from_fn(|i| xlat2::COUNTS[i].swap(0, Relaxed));
     (c.iter().any(|&v| v != 0)).then(|| {
         format!(
-            "hits={} fills={} misses={} check_ok={} check_bad={} bad=[cbv={} storage={} texel={} none={}]",
+            "hits={} fills={} misses={} check_ok={} check_bad={} bad=[cbv={} storage={} texel={} none={}] \
+             miss=[absent={} stale={} busy={} gone={}] unkept=[none={} other={}]",
             c[xlat2::HITS],
             c[xlat2::FILLS],
             c[xlat2::MISSES],
@@ -1591,6 +1603,12 @@ pub(crate) fn xlat2_line() -> Option<String> {
             c[xlat2::BAD_BY_KIND + 1],
             c[xlat2::BAD_BY_KIND + 2],
             c[xlat2::BAD_BY_KIND + 3],
+            c[xlat2::MISS_BY_WHY],
+            c[xlat2::MISS_BY_WHY + 1],
+            c[xlat2::MISS_BY_WHY + 2],
+            c[xlat2::MISS_GONE],
+            c[xlat2::UNKEPT_NONE],
+            c[xlat2::UNKEPT_OTHER],
         )
     })
 }
@@ -1755,12 +1773,24 @@ fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &
     true
 }
 
-/// Wave 32: 4-entry thread-local cache of `(snap_ptr, lo, hi, base_card, class)`
+/// Wave 32: 4-entry thread-local cache of `(seq, lo, hi, base_card, class)`
 /// so consecutive buffer/CBV descriptor resolves in `sync_page_fast` hit in L1
 /// registers instead of binary-searching `AddrTable` 12M+ times / 10 s.
+///
+/// Entries are keyed by the table's sequence number ([`AddrTable::seq`]:
+/// never reused, new for every change of the mapping), not by the
+/// snapshot's pointer. Run 1648 (`VICTORY_VK_XLAT2=1`, device lost on an
+/// invalid card read): nothing held the snapshots any more (the per-thread
+/// `XLAT` did, by owning the last one it filled under), so a freed table's
+/// allocation came back as a newer table and its stale entries passed for
+/// it: card addresses of arenas already gone, written into descriptors and
+/// kept by XLAT-2.
+///
+/// [`AddrTable::seq`]: victory_vk::addr::AddrTable::seq
 #[derive(Clone, Copy)]
 struct AddrCacheEntry {
-    snap_ptr: usize,
+    /// The table's sequence number; 0 (no table has it): empty.
+    seq: u64,
     lo: u64,
     hi: u64,
     base_card: u64,
@@ -1769,7 +1799,7 @@ struct AddrCacheEntry {
 
 impl AddrCacheEntry {
     const EMPTY: Self = Self {
-        snap_ptr: 0,
+        seq: 0,
         lo: 0,
         hi: 0,
         base_card: 0,
@@ -1782,6 +1812,40 @@ std::thread_local! {
         const { std::cell::Cell::new(([AddrCacheEntry::EMPTY; 4], 0)) };
 }
 
+/// `[address, address + len)` in `s` through [`ADDR_CACHE`]: a hit, or the
+/// table's own lookup (kept for the next); `None` if the table can't
+/// translate it as it is (the resolver's hook may still bind its arena).
+fn resolve_cached(
+    s: &victory_vk::addr::AddrTable,
+    address: u64,
+    len: u64,
+) -> Option<(u64, victory_mem::Class)> {
+    let end = address.saturating_add(len);
+    let seq = s.seq();
+    if let Ok(Some(hit)) = ADDR_CACHE.try_with(|c| {
+        let (entries, _) = c.get();
+        entries
+            .iter()
+            .find(|e| e.seq == seq && address >= e.lo && end <= e.hi)
+            .map(|e| (e.base_card + (address - e.lo), e.class))
+    }) {
+        return Some(hit);
+    }
+    let (r, lo, hi, base_card) = s.resolve_with_bounds(address, len).ok()?;
+    let _ = ADDR_CACHE.try_with(|c| {
+        let (mut entries, next) = c.get();
+        entries[next & 3] = AddrCacheEntry {
+            seq,
+            lo,
+            hi,
+            base_card,
+            class: r.class,
+        };
+        c.set((entries, next.wrapping_add(1)));
+    });
+    Some((r.address, r.class))
+}
+
 /// The card address range `[address, address + len)` in `snap` (or a fresh
 /// snapshot if `None`); a miss is counted (here and by the resolver).
 fn resolve_with(
@@ -1790,33 +1854,9 @@ fn resolve_with(
     address: u64,
     len: u64,
 ) -> Option<(u64, victory_mem::Class)> {
-    let end = address.saturating_add(len);
     if let Some(s) = snap {
-        let ptr = std::sync::Arc::as_ptr(s) as usize;
-        if let Ok(Some(hit)) = ADDR_CACHE.try_with(|c| {
-            let (entries, _) = c.get();
-            for e in &entries {
-                if e.snap_ptr == ptr && address >= e.lo && end <= e.hi {
-                    return Some((e.base_card + (address - e.lo), e.class));
-                }
-            }
-            None
-        }) {
+        if let Some(hit) = resolve_cached(s, address, len) {
             return Some(hit);
-        }
-        if let Ok((r, lo, hi, base_card)) = s.resolve_with_bounds(address, len) {
-            let _ = ADDR_CACHE.try_with(|c| {
-                let (mut entries, next) = c.get();
-                entries[next & 3] = AddrCacheEntry {
-                    snap_ptr: ptr,
-                    lo,
-                    hi,
-                    base_card,
-                    class: r.class,
-                };
-                c.set((entries, next.wrapping_add(1)));
-            });
-            return Some((r.address, r.class));
         }
         match b.resolve(s, address, Some(len)) {
             Ok(r) => Some((r.address, r.class)),
@@ -4676,6 +4716,74 @@ mod tests {
         );
         assert_eq!(plan(&View::Sampler([0; 13]), none), Plan::Sampler);
         assert_eq!(plan(&View::ConsoleSampler([0; 27]), none), Plan::Sampler);
+    }
+
+    // Run 1648 (XLAT-2 on, device lost on an invalid card read): the
+    // address cache must follow the table, not the allocation it sits in.
+    // A table whose mapping changed in the same allocation (as a freed
+    // snapshot's memory coming back as a newer one) never answers from
+    // what the older one cached.
+    #[test]
+    fn vk_cpu_addr_cache_follows_the_table_not_its_allocation() {
+        use victory_mem::{ArenaId, Class, Home, Kind, Range, RangeTable};
+        use victory_vk::addr::{AddrTable, ArenaVk};
+        let title = 0x5_0000_0000u64;
+        let ranges = |arena: Option<u32>| {
+            let mut r = RangeTable::default();
+            if let Some(id) = arena {
+                r.insert(
+                    Range::new(title, 0x10_0000),
+                    Home {
+                        class: Class::Section,
+                        kind: Kind::CardOnly,
+                        arena: ArenaId(id),
+                        offset: 0,
+                    },
+                )
+                .unwrap();
+            }
+            std::sync::Arc::new(r)
+        };
+        let obj = |n: u64| ArenaVk {
+            buffer: vk::Buffer::from_raw(n),
+            address: n << 32,
+            size: 0x10_0000,
+        };
+        let mut t = AddrTable::new(ranges(Some(1)));
+        t.add_arena(ArenaId(1), obj(1));
+        t.add_arena(ArenaId(2), obj(2));
+        let mut snap = std::sync::Arc::new(t);
+        let at = std::sync::Arc::as_ptr(&snap);
+        let first = resolve_cached(&snap, title + 0x100, 0x40);
+        assert_eq!(first, Some((1 << 32 | 0x100, Class::Section)));
+        // Cached: the same answer again.
+        assert_eq!(
+            resolve_cached(&snap, title + 0x200, 0x40).unwrap().0,
+            1 << 32 | 0x200
+        );
+        // The home moves to arena 2 and arena 1 goes, in the same allocation.
+        let t = std::sync::Arc::get_mut(&mut snap).unwrap();
+        t.set_ranges(ranges(Some(2)));
+        t.remove_arena(ArenaId(1)).unwrap();
+        assert_eq!(std::sync::Arc::as_ptr(&snap), at, "same allocation");
+        assert_eq!(
+            resolve_cached(&snap, title + 0x100, 0x40),
+            Some((2 << 32 | 0x100, Class::Section)),
+            "never arena 1's address from the older table's entry"
+        );
+        // Unmapped (same allocation again): no translation at all.
+        std::sync::Arc::get_mut(&mut snap)
+            .unwrap()
+            .set_ranges(ranges(None));
+        assert_eq!(resolve_cached(&snap, title + 0x100, 0x40), None);
+        // An arena's object replaced in place: the new object's address.
+        let t = std::sync::Arc::get_mut(&mut snap).unwrap();
+        t.set_ranges(ranges(Some(2)));
+        assert_eq!(resolve_cached(&snap, title, 4).unwrap().0, 2 << 32);
+        std::sync::Arc::get_mut(&mut snap)
+            .unwrap()
+            .add_arena(ArenaId(2), obj(3));
+        assert_eq!(resolve_cached(&snap, title, 4).unwrap().0, 3 << 32);
     }
 
     // XLAT-2: every plain buffer outcome packs whole (round trip through the
