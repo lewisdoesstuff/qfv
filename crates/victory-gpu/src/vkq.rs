@@ -279,6 +279,11 @@ pub(crate) fn signal(q: &QueueVk, fence: This, value: u64) -> HRESULT {
     if coalesce::signal(q.b, q.kind, fence, f, value) {
         return S_OK;
     }
+    // T2.3: behind flushes `vk-pipe-submit` has not submitted yet.
+    #[cfg(windows)]
+    if coalesce::signal_behind_pipe(q.b, q.kind, fence, f, value) {
+        return S_OK;
+    }
     #[cfg(windows)]
     if async_submit_on() {
         crate::object::add_ref(fence);
@@ -591,6 +596,10 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 // parked list would write (no API call to see) waits at most that long.
 // Its count is `stall=` in the 10 s line; it should stay 0.
 //
+// T2.3 (`VICTORY_VK_PIPE_SUBMIT=1`, default off; `coalesce::pipe`): the
+// submit side of a flush runs on `vk-pipe-submit`, one flush in flight at
+// most; every `coalesce_flush` drains it, so still nothing crosses a frame.
+//
 // Lock order: `CO` before anything the pipeline takes (the submitter's
 // lock, the descriptor and texture locks). Nothing under those calls back
 // into this module; a nested call on the flushing thread (`IN_FLUSH`)
@@ -807,8 +816,12 @@ mod coalesce {
         tids.note();
         let kind = kind_of(f.qi);
         IN_FLUSH.with(|c| c.set(true));
+        // The title side: the dirty snapshot of title memory (texture
+        // harvest) and the descriptor sync for the records the lists name
+        // stay on the calling thread (T2.3: they read memory the title goes
+        // on writing once the call returns).
         let mut it = f.items.into_iter();
-        if let Some(first) = it.next() {
+        let taken = it.next().map(|first| {
             let Pend {
                 b,
                 mut recs,
@@ -828,17 +841,35 @@ mod coalesce {
             let t_sync = Instant::now();
             crate::descriptor::sync_heaps();
             let sync_ns = t_sync.elapsed().as_nanos() as u64;
-            let t_submit = Instant::now();
-            crate::vklist::execute_taken(b, kind, recs, holds, frame);
-            crate::vram_home::clear_vk_ring_ww_cache();
-            let submit_ns = t_submit.elapsed().as_nanos() as u64;
-            crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
-        }
-        // B1.2: every list given before these signals on `kind` is in the
-        // submitter's line now (`execute_taken` above, or an earlier
-        // flush): each signal goes behind them, as `vkq::signal` does.
-        for s in f.signals {
-            signal_now(&s);
+            (b, recs, holds, frame, entry_ns, sync_ns)
+        });
+        let heavy = taken.is_some();
+        let signals = f.signals;
+        // The submit side: `release` (ring take, hash, copy, binds,
+        // uploads, `vkQueueSubmit2`, `after`), then the parked signals.
+        let work = move || {
+            if let Some((b, recs, holds, frame, entry_ns, sync_ns)) = taken {
+                let t_submit = Instant::now();
+                crate::vklist::execute_taken(b, kind, recs, holds, frame);
+                crate::vram_home::clear_vk_ring_ww_cache();
+                let submit_ns = t_submit.elapsed().as_nanos() as u64;
+                crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
+            }
+            // B1.2: every list given before these signals on `kind` is in
+            // the submitter's line now (`execute_taken` above, or an
+            // earlier flush): each signal goes behind them, as
+            // `vkq::signal` does.
+            for s in signals {
+                signal_now(&s);
+            }
+        };
+        match pipe::q() {
+            // T2.3: on `vk-pipe-submit`, behind the previous flush (which
+            // this waits for: one in flight at most). Signals alone go
+            // behind what is in flight, or at once when nothing is.
+            Some(p) if heavy => pipe::push(p, true, work),
+            Some(p) if p.outstanding() > 0 => pipe::push(p, false, work),
+            _ => work(),
         }
         IN_FLUSH.with(|c| c.set(false));
     }
@@ -1043,18 +1074,178 @@ mod coalesce {
         parked
     }
 
-    /// Everything parked goes now (`Wait`, `Present`, ...).
+    /// Everything parked goes now (`Wait`, `Present`, ...); with T2.3 on,
+    /// it has also been given to the submitter when this returns (every
+    /// reason is a barrier: a queue `Wait`, a present, a CPU wait, a page
+    /// mapping change, a queue's last release).
     pub(super) fn flush(reason: FlushReason) {
-        if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
+        if IN_FLUSH.with(Cell::get) {
             return;
         }
-        let mut g = lock();
-        let c = co(&mut g);
-        // T1.5: one flush per queue with parked lists, oldest first.
-        for f in c.core.flush(reason) {
-            run(&mut c.flush_tids, f);
+        if PENDING.load(Ordering::Acquire) != 0 {
+            let mut g = lock();
+            let c = co(&mut g);
+            // T1.5: one flush per queue with parked lists, oldest first.
+            for f in c.core.flush(reason) {
+                run(&mut c.flush_tids, f);
+            }
+            publish(c);
         }
-        publish(c);
+        // Outside `CO`: other title threads may park meanwhile; the drain
+        // waits only for what was pushed before it.
+        pipe::drain();
+    }
+
+    /// T2.3: a queue `Signal` that did not park, while `vk-pipe-submit`
+    /// holds flushes not yet given to the submitter: it goes behind them
+    /// (a light job), so the title never sees the fence pass before the
+    /// work given ahead of it is submitted. Whether it went (the caller
+    /// returns).
+    pub(super) fn signal_behind_pipe(
+        b: &'static Backend,
+        kind: QueueKind,
+        fence: This,
+        f: &super::FenceVk,
+        value: u64,
+    ) -> bool {
+        if IN_FLUSH.with(Cell::get) {
+            return false;
+        }
+        let Some(p) = pipe::q().filter(|p| p.outstanding() > 0) else {
+            return false;
+        };
+        // Kept until the worker signals it (`signal_now` gives both back).
+        crate::object::add_ref(fence);
+        f.parked.fetch_add(1, Ordering::AcqRel);
+        let s = SigPend {
+            b,
+            kind,
+            fence: fence as usize,
+            value,
+        };
+        pipe::push(p, false, move || signal_now(&s));
+        true
+    }
+
+    /// T2.3 (`VICTORY_VK_PIPE_SUBMIT=1`, default off; only with coalescing
+    /// on): the submit side of each coalesced flush runs on one
+    /// `vk-pipe-submit` thread, at most one flush in flight
+    /// (`victory_vk::pipe`). The worker is marked `IN_FLUSH` for good, so
+    /// anything it calls back into here goes straight through and it never
+    /// takes `CO` (a title thread may hold `CO` while it waits for room).
+    ///
+    /// What moved and why it is safe: the ring take inside `release` now
+    /// runs after the title has gone on. Under D3D12 rules the title does
+    /// not overwrite memory a list it executed reads until a fence says the
+    /// card is done, and those fences pass only once the worker has
+    /// submitted (their signals queue behind it). Writes it makes for later
+    /// lists may be taken into this flush's copy, as they already are when
+    /// another title thread writes while one flushes; other queues' batches
+    /// wait on that prelude (`VICTORY_VK_PREP_WAIT`, on by default).
+    mod pipe {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        use victory_vk::pipe::{PipeQueue, PipeStats};
+
+        pub(super) fn q() -> Option<&'static PipeQueue> {
+            static Q: OnceLock<Option<PipeQueue>> = OnceLock::new();
+            Q.get_or_init(|| {
+                if !super::on() || std::env::var("VICTORY_VK_PIPE_SUBMIT").as_deref() != Ok("1") {
+                    return None;
+                }
+                match PipeQueue::new("vk-pipe-submit", 1, || {
+                    super::IN_FLUSH.with(|c| c.set(true));
+                }) {
+                    Ok(q) => {
+                        tracing::info!(
+                            depth = 1,
+                            "vk: pipelined submit on (VICTORY_VK_PIPE_SUBMIT=1): coalesced \
+                             flushes are submitted on vk-pipe-submit"
+                        );
+                        Some(q)
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "vk: no vk-pipe-submit thread; submitting inline");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+        }
+
+        /// Pushes `work` (a flush when `heavy`), logs a job's failure.
+        pub(super) fn push(p: &PipeQueue, heavy: bool, work: impl FnOnce() + Send + 'static) {
+            let job: victory_vk::pipe::PipeJob = Box::new(move || {
+                work();
+                Ok(())
+            });
+            let failed = if heavy {
+                p.push_flush(job)
+            } else {
+                p.push_light(job)
+            };
+            report(failed);
+            line(p);
+        }
+
+        /// The barrier: every job pushed so far has run (nothing when off).
+        pub(super) fn drain() {
+            if let Some(p) = q() {
+                report(p.drain());
+            }
+        }
+
+        fn report(failed: Option<String>) {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if let Some(e) = failed
+                && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
+            {
+                tracing::error!(error = %e, "vk: a pipelined submit job failed (said 16 times)");
+            }
+        }
+
+        /// The 10 s line: ms per frame.
+        fn line(p: &PipeQueue) {
+            static LINE: Mutex<Option<(Instant, u64, PipeStats)>> = Mutex::new(None);
+            let Ok(mut g) = LINE.try_lock() else {
+                return;
+            };
+            let frame = crate::frame::current();
+            let s = p.stats();
+            let Some((t0, f0, s0)) = *g else {
+                *g = Some((Instant::now(), frame, s));
+                return;
+            };
+            if t0.elapsed() < Duration::from_secs(10) {
+                return;
+            }
+            let frames = frame.saturating_sub(f0).max(1) as f64;
+            let ms = |ns: u64| ns as f64 / 1e6 / frames;
+            let wait = s.wait_ns - s0.wait_ns;
+            let drain = s.drain_ns - s0.drain_ns;
+            let worker = s.worker_ns - s0.worker_ns;
+            tracing::info!(
+                frames = frames as u64,
+                flushes = s.flushes - s0.flushes,
+                queued = s.light - s0.light,
+                waited = s.waited - s0.waited,
+                drains = s.drains - s0.drains,
+                drained = s.drained - s0.drained,
+                wait_ms = format!("{:.2}", ms(wait)),
+                drain_ms = format!("{:.2}", ms(drain)),
+                worker_ms = format!("{:.2}", ms(worker)),
+                overlap_ms = format!(
+                    "{:.2}",
+                    ms(worker.saturating_sub(wait).saturating_sub(drain))
+                ),
+                errors = s.errors - s0.errors,
+                inline = s.inline - s0.inline,
+                "vk pipe_submit: flushes on vk-pipe-submit (10 s; *_ms per frame; overlap = \
+                 worker - wait - drain)"
+            );
+            *g = Some((Instant::now(), frame, s));
+        }
     }
 
     /// A fence poll: parked lists older than the age limit go, if no other

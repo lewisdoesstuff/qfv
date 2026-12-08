@@ -35,6 +35,7 @@ pub mod list;
 pub mod magenta;
 pub mod mem;
 pub mod mempath;
+pub mod pipe;
 pub mod platform;
 pub mod produced;
 pub mod query;
