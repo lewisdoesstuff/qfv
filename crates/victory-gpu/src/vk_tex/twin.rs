@@ -223,19 +223,19 @@ impl Twin {
                     let full_r = [region(full, aspect, layer, mip, e)];
                     if into_twin {
                         rec.copy_image_to_buffer(buffer, depth.image, &full_r);
-                        rec.full_barrier();
+                        copy_to_compute(rec);
                         if !rec.depth24(address, address + full, pairs, false) {
                             return;
                         }
-                        rec.full_barrier();
+                        compute_to_copy(rec);
                         rec.copy_buffer_to_image(twin.image, buffer, &half_r);
                     } else {
                         rec.copy_image_to_buffer(buffer, twin.image, &half_r);
-                        rec.full_barrier();
+                        copy_to_compute(rec);
                         if !rec.depth24(address, address + full, pairs, true) {
                             return;
                         }
-                        rec.full_barrier();
+                        compute_to_copy(rec);
                         rec.copy_buffer_to_image(depth.image, buffer, &full_r);
                     }
                     rec.full_barrier();
@@ -253,17 +253,53 @@ impl Twin {
             }
             if into_twin {
                 rec.copy_image_to_buffer(buffer, depth.image, &depth_regions);
-                rec.full_barrier();
+                copy_to_copy(rec);
                 rec.copy_buffer_to_image(twin.image, buffer, &twin_regions);
             } else {
                 rec.copy_image_to_buffer(buffer, twin.image, &twin_regions);
-                rec.full_barrier();
+                copy_to_copy(rec);
                 rec.copy_buffer_to_image(depth.image, buffer, &depth_regions);
             }
             rec.full_barrier();
         }
         TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
     }
+}
+
+/// T2.6(1): the staging round trip of [`Twin::record_copy`] orders its own
+/// steps with narrow barriers (copy -> depth24 compute -> copy); the full
+/// barriers before and after the whole conversion stay.
+fn copy_to_compute(rec: &mut victory_vk::list::Recorder) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    rec.own_barrier(
+        S::ALL_TRANSFER,
+        A::TRANSFER_WRITE,
+        S::COMPUTE_SHADER,
+        A::SHADER_READ | A::SHADER_WRITE,
+    );
+}
+
+fn compute_to_copy(rec: &mut victory_vk::list::Recorder) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    rec.own_barrier(
+        S::COMPUTE_SHADER,
+        A::SHADER_WRITE,
+        S::ALL_TRANSFER,
+        A::TRANSFER_READ,
+    );
+}
+
+fn copy_to_copy(rec: &mut victory_vk::list::Recorder) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    rec.own_barrier(
+        S::ALL_TRANSFER,
+        A::TRANSFER_WRITE,
+        S::ALL_TRANSFER,
+        A::TRANSFER_READ,
+    );
 }
 
 /// The twins of a depth texture of host format `td.dxgi` the title made

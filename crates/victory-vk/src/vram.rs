@@ -105,6 +105,114 @@ pub fn report() -> String {
     s
 }
 
+/// M9 (master plan T2.6(3)): where a GPU-visible allocation in system
+/// memory was made. Named allocators, or the caller of `Device::buffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SysSite {
+    Named(&'static str),
+    At(&'static std::panic::Location<'static>),
+}
+
+impl std::fmt::Display for SysSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SysSite::Named(n) => f.write_str(n),
+            SysSite::At(at) => {
+                // The file's last two parts are enough to find it.
+                let file = at.file().replace('\\', "/");
+                let mut parts = file.rsplit('/');
+                let name = parts.next().unwrap_or("");
+                match parts.next() {
+                    Some(dir) => write!(f, "{dir}/{name}:{}", at.line()),
+                    None => write!(f, "{name}:{}", at.line()),
+                }
+            }
+        }
+    }
+}
+
+/// Live allocations in memory types without `DEVICE_LOCAL` (what WDDM shows
+/// as the process's "shared" GPU memory, read by the card over PCIe), by
+/// `VkDeviceMemory` handle: site and bytes.
+static SYS: std::sync::Mutex<Option<std::collections::HashMap<u64, (SysSite, u64)>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether memory type `ty` of `mem` lives in system memory (no
+/// `DEVICE_LOCAL`).
+pub fn sys_type(mem: &ash::vk::PhysicalDeviceMemoryProperties, ty: u32) -> bool {
+    mem.memory_types.get(ty as usize).is_some_and(|t| {
+        !t.property_flags
+            .contains(ash::vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    })
+}
+
+/// `memory` (`bytes`, of type `ty`) was made by `site`: counted for M9 if
+/// the type is in system memory.
+pub fn sys_made(
+    mem: &ash::vk::PhysicalDeviceMemoryProperties,
+    ty: u32,
+    memory: ash::vk::DeviceMemory,
+    bytes: u64,
+    site: SysSite,
+) {
+    if !sys_type(mem, ty) {
+        return;
+    }
+    let mut m = SYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.get_or_insert_with(Default::default)
+        .insert(ash::vk::Handle::as_raw(memory), (site, bytes));
+}
+
+/// `memory` is being freed (a no-op unless [`sys_made`] counted it).
+pub fn sys_freed(memory: ash::vk::DeviceMemory) {
+    let mut m = SYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(m) = m.as_mut() {
+        m.remove(&ash::vk::Handle::as_raw(memory));
+    }
+}
+
+/// `sys=MB/n top: site=MB/n ...`: the live system-memory allocations of
+/// ours by site, largest first (M9: the GPU-read buffers to move to VRAM).
+pub fn sys_report() -> String {
+    let g = SYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(m) = g.as_ref() else {
+        return "sys=0MB/0".into();
+    };
+    let mut by: std::collections::HashMap<SysSite, (u64, u64)> = Default::default();
+    let mut total = 0u64;
+    for &(site, bytes) in m.values() {
+        let e = by.entry(site).or_default();
+        e.0 += bytes;
+        e.1 += 1;
+        total += bytes;
+    }
+    drop(g);
+    sys_format(total, by.values().map(|v| v.1).sum(), by)
+}
+
+fn sys_format(total: u64, n: u64, by: std::collections::HashMap<SysSite, (u64, u64)>) -> String {
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| {
+        b.1.0
+            .cmp(&a.1.0)
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
+    let mut s = format!("sys={}MB/{n} top:", total >> 20);
+    for (site, (bytes, count)) in v.iter().take(8) {
+        s.push_str(&format!(
+            " {site}={:.1}MB/{count}",
+            *bytes as f64 / f64::from(1u32 << 20)
+        ));
+    }
+    s
+}
+
 /// `VICTORY_VK_NAMED_SITES=1` (main 12-03, run 1215: the sparse pool held
 /// 5.8 GB): the distinct 64 KiB title pages each naming site has named, in
 /// MB, on the memory line. Diagnostic: a hash set per site.
@@ -221,5 +329,46 @@ pub unsafe extern "system" fn driver_report(
             d.imported.remove(&e.memory_object_id);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod sys_tests {
+    use super::*;
+
+    #[test]
+    fn vk_cpu_sys_report_orders_sites_by_bytes() {
+        let mut by = std::collections::HashMap::new();
+        by.insert(SysSite::Named("staging"), (64u64 << 20, 2u64));
+        by.insert(SysSite::Named("host_import"), (512 << 20, 40));
+        let s = sys_format(576 << 20, 42, by);
+        assert_eq!(
+            s,
+            "sys=576MB/42 top: host_import=512.0MB/40 staging=64.0MB/2"
+        );
+    }
+
+    #[test]
+    fn vk_cpu_sys_only_counts_memory_without_device_local() {
+        use ash::vk;
+        let mut mem = vk::PhysicalDeviceMemoryProperties::default();
+        mem.memory_type_count = 2;
+        mem.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        mem.memory_types[1].property_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        assert!(!sys_type(&mem, 0));
+        assert!(sys_type(&mem, 1));
+        // A made-up handle no other test uses: counted, then gone.
+        let h = <vk::DeviceMemory as vk::Handle>::from_raw(0x5157_0000_0001);
+        sys_made(&mem, 0, h, 1 << 20, SysSite::Named("local"));
+        assert!(!sys_report().contains("local="));
+        sys_made(&mem, 1, h, 3 << 20, SysSite::Named("sys_test_site"));
+        assert!(
+            sys_report().contains("sys_test_site=3.0MB/1"),
+            "{}",
+            sys_report()
+        );
+        sys_freed(h);
+        assert!(!sys_report().contains("sys_test_site"));
     }
 }

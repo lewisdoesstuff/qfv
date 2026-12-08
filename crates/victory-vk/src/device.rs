@@ -1040,6 +1040,13 @@ impl Device {
         let memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| e.to_string())?;
         // SAFETY: fresh buffer and memory.
         unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| e.to_string())?;
+        crate::vram::sys_made(
+            &self.mem,
+            ty,
+            memory,
+            req.size,
+            crate::vram::SysSite::At(std::panic::Location::caller()),
+        );
         let host_visible = self.mem.memory_types[ty as usize]
             .property_flags
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
@@ -1071,6 +1078,7 @@ impl Device {
     }
 
     pub fn free(&self, b: &Buf) {
+        crate::vram::sys_freed(b.memory);
         if !b.mapped.is_null() {
             crate::mem::hostmem::host_buf(b.size, false);
             crate::mem::hostmem::host_buf_site(b.buffer, b.size, None);

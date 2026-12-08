@@ -2525,18 +2525,14 @@ impl Textures {
                 0
             };
             // Magenta fix (12-08): float HDR colour targets off the pool
-            // (`VICTORY_VK_ALIAS_EXCLUDE_HDR=1`); counted either way.
+            // (`VICTORY_VK_ALIAS_EXCLUDE_HDR`, all or chosen formats);
+            // counted either way, per format.
             let fp = if fp > 0 && crate::vk_alias_own::hdr_float(td.dxgi) {
                 use crate::vk_alias_own as own;
                 let bytes = fp.div_ceil(64 << 10) * (64 << 10);
-                let (b, n) = if own::exclude_hdr() {
-                    (own::HDR_EXCLUDED, own::HDR_EXCLUDED_N)
-                } else {
-                    (own::HDR_POOLED, own::HDR_POOLED_N)
-                };
-                own::HDR_BYTES[b].fetch_add(bytes, Relaxed);
-                own::HDR_BYTES[n].fetch_add(1, Relaxed);
-                if own::exclude_hdr() { 0 } else { fp }
+                let excluded = own::exclude_hdr_format(td.dxgi);
+                own::note_hdr(td.dxgi, bytes, excluded);
+                if excluded { 0 } else { fp }
             } else {
                 fp
             };

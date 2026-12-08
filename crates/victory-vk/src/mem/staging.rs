@@ -216,6 +216,16 @@ impl StagingRing {
         // too, and `Device::free` (in `destroy`) takes it off again.
         super::hostmem::host_buf(self.slab, true);
         super::hostmem::staging_slab(dir_index(dir), self.slab, true);
+        crate::vram::sys_made(
+            &self.mem,
+            ty,
+            memory,
+            req.size,
+            crate::vram::SysSite::Named(match dir_index(dir) {
+                0 => "staging_up",
+                _ => "staging_down",
+            }),
+        );
         Ok(Buf {
             buffer,
             memory,
