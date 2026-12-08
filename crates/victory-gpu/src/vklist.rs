@@ -735,6 +735,31 @@ pub(crate) fn alias_barrier_note(
     }
 }
 
+/// Magenta fix (12-08): a barrier of the title names `resource` with a read
+/// state before it: if it is a pooled image, the list finds it as something
+/// to read (`vk_alias_own::InList::read_before`; readers after a takeover go
+/// private at submission). Holds the image like the other barrier notes.
+pub(crate) fn alias_read_note(
+    alias: &mut crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    holds: &mut Vec<Held>,
+    resource: usize,
+) {
+    if resource == 0 || !crate::vk_alias_own::readers_on() {
+        return;
+    }
+    let Some((vk, _, _)) = crate::vk_tex::global().aliased_target(resource) else {
+        return;
+    };
+    let held = Held::new(&vk);
+    let Some(a) = held.snap.alias() else {
+        return;
+    };
+    alias.read_before(a.slot, || held.snap.clone());
+    if !holds.iter().any(|h| Arc::ptr_eq(&h.snap, &held.snap)) {
+        holds.push(held);
+    }
+}
+
 /// What the title bound with `OMSetRenderTargets`, as the recorder and the
 /// pipeline key take it.
 #[derive(Default)]
@@ -4239,7 +4264,15 @@ pub(crate) fn execute_taken(
 /// that took tiles over (to be discarded ahead of the list).
 fn alias_claims(keep: &ListKeep) -> Vec<Arc<crate::vk_tex::TexImage>> {
     use crate::vk_alias_own as own;
-    let hit: Vec<Arc<crate::vk_tex::TexImage>> = own::submit(&keep.alias)
+    let (hit, readers) = own::submit_readers(&keep.alias);
+    // Readers after a takeover go private (claimed before: one never
+    // claimed read nothing of its own). Before the first claims below.
+    for img in readers {
+        if img.alias().is_some_and(own::ever_claimed) {
+            own::queue_private(img.id.0);
+        }
+    }
+    let hit: Vec<Arc<crate::vk_tex::TexImage>> = hit
         .into_iter()
         .filter(|img| img.alias().is_some())
         .cloned()

@@ -300,6 +300,12 @@ pub(crate) struct InList<T> {
     used: Bits,
     valid: Bits,
     order: Vec<Use<T>>,
+    /// Images whose first mention in the recording was a barrier out of a
+    /// read state (the list starts them as something to read: [`readers_on`]),
+    /// with no noted use before it, whether an image sharing a tile was used
+    /// earlier in the recording (taken over inside it), and their items.
+    readers: Bits,
+    read_order: Vec<(u32, bool, T)>,
 }
 
 impl<T> Default for InList<T> {
@@ -308,13 +314,38 @@ impl<T> Default for InList<T> {
             used: Bits::default(),
             valid: Bits::default(),
             order: Vec::new(),
+            readers: Bits::default(),
+            read_order: Vec::new(),
         }
     }
 }
 
 impl<T> InList<T> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.order.is_empty() && self.read_order.is_empty()
+    }
+
+    /// A barrier of the title names the image in `slot` with a read state
+    /// before it (it was left to be read, and this list finds it so). Only a
+    /// first mention counts: after a noted use in the recording, the list
+    /// reads what it wrote itself. Changes no ownership (a read takes
+    /// nothing over); [`Owners::submit`] checks it.
+    pub(crate) fn read_before(&mut self, slot: u32, item: impl FnOnce() -> T) {
+        if self.used.get(slot) || self.readers.get(slot) {
+            return;
+        }
+        let r = reg();
+        self.read_before_with(slot, r.overlap(slot), item);
+    }
+
+    /// [`InList::read_before`] with the image's overlap set given.
+    pub(crate) fn read_before_with(&mut self, slot: u32, overlap: &Bits, item: impl FnOnce() -> T) {
+        if self.used.get(slot) || self.readers.get(slot) {
+            return;
+        }
+        self.readers.set(slot);
+        let taken = overlap.intersects(&self.used);
+        self.read_order.push((slot, taken, item()));
     }
 
     /// A use of the image in `slot` recorded now: whether it takes tiles
@@ -384,7 +415,30 @@ impl Owners {
     /// one), then each image it used owns its tiles iff no image sharing one
     /// was used after it in the list. Returns the items to discard ahead of
     /// the list.
+    #[cfg(test)]
     pub(crate) fn submit<'a, T>(&mut self, list: &'a InList<T>, reg: &Reg) -> Vec<&'a T> {
+        self.submit_readers(list, reg).0
+    }
+
+    /// [`Owners::submit`], and the list's readers after a takeover: images
+    /// the list finds in a read state ([`InList::read_before`]) whose tiles
+    /// another image claimed or used since they last did (in an earlier
+    /// list, or earlier in this one). What they read is
+    /// another target's bytes through their own layout and compression
+    /// (D3D12's "readers go private", alias5 / run 992); the caller moves
+    /// them off the pool. (An image that never owned its tiles is among them
+    /// too; the caller leaves out those never claimed.)
+    pub(crate) fn submit_readers<'a, T>(
+        &mut self,
+        list: &'a InList<T>,
+        reg: &Reg,
+    ) -> (Vec<&'a T>, Vec<&'a T>) {
+        let readers: Vec<&T> = list
+            .read_order
+            .iter()
+            .filter(|(s, taken, _)| *taken || !self.valid.get(*s))
+            .map(|(_, _, item)| item)
+            .collect();
         let out: Vec<&T> = list
             .order
             .iter()
@@ -395,7 +449,7 @@ impl Owners {
             self.valid.and_not(reg.overlap(u.slot));
         }
         self.valid.or(&list.valid);
-        out
+        (out, readers)
     }
 }
 
@@ -408,16 +462,139 @@ fn owners() -> std::sync::MutexGuard<'static, Owners> {
     OWNERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// [`Owners::submit`] on the shared owners.
-pub(crate) fn submit<T>(list: &InList<T>) -> Vec<&T> {
+/// [`Owners::submit_readers`] on the shared owners.
+pub(crate) fn submit_readers<T>(list: &InList<T>) -> (Vec<&T>, Vec<&T>) {
     let r = reg();
-    owners().submit(list, &r)
+    owners().submit_readers(list, &r)
 }
 
 /// [`Alias::first_claim`], for `submit`'s callers (a count).
 pub(crate) fn first_claim(a: &Alias) -> bool {
     a.first_claim()
 }
+
+/// Whether the image has been claimed at least once (it has owned its
+/// tiles; a reader never claimed read nothing of its own).
+pub(crate) fn ever_claimed(a: &Alias) -> bool {
+    !a.unclaimed.load(Relaxed)
+}
+
+/// Readers go private (magenta fix, 12-08; `VICTORY_VK_ALIAS_READERS_PRIVATE`,
+/// launch time, on with takeovers; `=0` off).
+///
+/// Runs 1649 (pool on, `c79ed6be9`): 16x8 magenta blocks on the roof in
+/// `house` only; 1644 (pool off) clean. Uses of pooled images were noted only
+/// when they write, so a target the title reads after another took some of
+/// its tiles kept them: it read the other's bytes (or its bytes through the
+/// other's compression state) through its own layout. The host's layout is
+/// not the console's: where the console's pages of the two only meet in a
+/// part the title no longer reads (a partial overlap, the rows under a
+/// dynamic-resolution viewport), the host's tiles of that part hold other
+/// pixels, scattered in GOB-sized blocks (16x8 at 4 bytes a texel). D3D12
+/// found the same (alias5, run 992: 9.5 takeovers a frame began with a read)
+/// and moves such a copy off the shared tiles for good (`alias_targets::
+/// go_private`; run 1294: 45 copies, 384 MB). Here the barrier that finds an
+/// image in a read state is noted ([`InList::read_before`]); at submission a
+/// reader whose tiles were taken since it last claimed them, and which was
+/// claimed before, is queued ([`queue_private`]); the next title entry gives
+/// its texture an image of its own off the pool (`vk_tex`'s
+/// `alias_private_step`, the residency swap's re-point). The list already
+/// recorded reads the old image once more.
+///
+/// A barrier out of `COMMON` is not taken as a read (the title may park
+/// targets there between writes; each false reader costs its bytes of VRAM):
+/// `VICTORY_VK_ALIAS_READERS_PRIVATE=common` counts it too, as D3D12's
+/// `alias_targets::reads` does.
+pub(crate) fn readers_on() -> bool {
+    readers_mode() > 0
+}
+
+/// 0 off, 1 on, 2 on with `COMMON` as a read ([`readers_on`]).
+fn readers_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !on() {
+            return 0;
+        }
+        match std::env::var("VICTORY_VK_ALIAS_READERS_PRIVATE").as_deref() {
+            Ok("0") => 0,
+            Ok("common") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// Whether a barrier out of `COMMON` counts as a read ([`readers_on`]).
+pub(crate) fn readers_common() -> bool {
+    readers_mode() == 2
+}
+
+/// The most bytes of pooled images moved off the pool this way
+/// (`VICTORY_VK_ALIAS_PRIVATE_MB`, default 400): past it, readers stay
+/// (counted). The pool saves ~1.5 GB (1644 vs 1649); D3D12 moved 384 MB.
+pub(crate) fn private_cap_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_VK_ALIAS_PRIVATE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(400)
+    }) << 20
+}
+
+/// Textures (engine ids) waiting to go private, deduped.
+static PRIVATE_QUEUE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Queues texture `id` to go private at the next title entry (a leaf lock;
+/// callable under the submitter's lock).
+pub(crate) fn queue_private(id: u32) {
+    let mut q = PRIVATE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !q.contains(&id) {
+        q.push(id);
+        STATS[READERS].fetch_add(1, Relaxed);
+    }
+}
+
+/// The queued textures (and the queue emptied).
+pub(crate) fn take_private() -> Vec<u32> {
+    let mut q = PRIVATE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    std::mem::take(&mut *q)
+}
+
+/// Since the start: textures moved off the pool, their bytes, and readers
+/// left on it because the cap was reached.
+pub(crate) static PRIVATE_NOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) const PRIV_MOVED: usize = 0;
+pub(crate) const PRIV_BYTES: usize = 1;
+pub(crate) const PRIV_CAPPED: usize = 2;
+
+/// Float HDR colour targets off the pool (`VICTORY_VK_ALIAS_EXCLUDE_HDR`,
+/// launch time, off; `=1` on): the formats of [`hdr_float`]. Since the
+/// start, their title footprints made on the pool and left off it are
+/// counted either way ([`HDR_BYTES`]), so a run with it off says what it
+/// would cost.
+pub(crate) fn exclude_hdr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").is_ok_and(|v| v == "1"))
+}
+
+/// A multi-channel float colour format (host DXGI): R32G32B32A32_FLOAT (2),
+/// R32G32B32_FLOAT (6), R16G16B16A16_FLOAT (10), R32G32_FLOAT (16),
+/// R11G11B10_FLOAT (26), R16G16_FLOAT (34), R9G9B9E5_SHAREDEXP (67).
+pub(crate) fn hdr_float(dxgi: u32) -> bool {
+    matches!(dxgi, 2 | 6 | 10 | 16 | 26 | 34 | 67)
+}
+
+/// Since the start: title footprint bytes of float HDR targets made on the
+/// pool, and of those left off it by [`exclude_hdr`]; and the counts.
+pub(crate) static HDR_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) const HDR_POOLED: usize = 0;
+pub(crate) const HDR_EXCLUDED: usize = 1;
+pub(crate) const HDR_POOLED_N: usize = 2;
+pub(crate) const HDR_EXCLUDED_N: usize = 3;
 
 /// One prelude for the takeover discards of a whole Execute
 /// (`VICTORY_VK_ALIAS_PRELUDE_BATCH=1`; off by default since the alias fix,
@@ -502,8 +679,9 @@ pub(crate) fn place_live(takes: &[Vec<u32>], touched: impl FnMut(usize, &mut Bit
 /// them, first claims among those, and those of them carried by the prelude
 /// of an earlier list of the same Execute ([`place`]); uses noted from the
 /// title's barriers (`vklist::alias_barrier_note`), and handovers found
-/// after the write (a UAV barrier: not discarded).
-pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// after the write (a UAV barrier: not discarded); readers after a
+/// takeover queued to go private ([`readers_on`]).
+pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(crate) const IN_LIST: usize = 0;
 pub(crate) const AHEAD: usize = 1;
 pub(crate) const PRELUDES: usize = 2;
@@ -511,6 +689,7 @@ pub(crate) const FIRST: usize = 3;
 pub(crate) const MOVED: usize = 4;
 pub(crate) const BARRIER: usize = 5;
 pub(crate) const LATE: usize = 6;
+pub(crate) const READERS: usize = 7;
 
 /// A line every ~5 s with the counts since the last.
 pub(crate) fn log_now() {
@@ -527,7 +706,7 @@ pub(crate) fn log_now() {
     }
     *g = Some(now);
     drop(g);
-    let [a, b, c, d, e, f, g] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    let [a, b, c, d, e, f, g, r] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
     let [made_bare, made_ordered] = victory_vk::tex::take_alias_creations();
     tracing::info!(
         "vk alias takeovers (VICTORY_VK_ALIAS_TAKEOVER) per second: {:.1} handovers inside lists (discarded there), {:.1} images discarded ahead of their list ({:.1} of them first claims) in {:.1} recordings of ours ({:.1} of the images carried by an earlier list's, VICTORY_VK_ALIAS_PRELUDE_BATCH={}); {:.1} uses noted from the title's barriers, {:.1} handovers found after the write (UAV barriers, not discarded); pooled images made: {} with no creation transition (the first claim's discard), {} with an ordered one; alias_no_dcc={}",
@@ -542,6 +721,21 @@ pub(crate) fn log_now() {
         made_bare,
         made_ordered,
         alias_no_dcc_text(victory_vk::tex::alias_no_dcc()),
+    );
+    let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
+    tracing::info!(
+        "vk alias readers (VICTORY_VK_ALIAS_READERS_PRIVATE={}): {:.1} per second queued to go private (read after a takeover); since the start {} textures moved off the pool ({:.1} MB, cap VICTORY_VK_ALIAS_PRIVATE_MB={:.0}), {} left on it at the cap; float HDR targets (VICTORY_VK_ALIAS_EXCLUDE_HDR={}) since the start: {} on the pool ({:.1} MB title footprint), {} left off it ({:.1} MB)",
+        u8::from(readers_on()),
+        r as f64 / secs,
+        PRIVATE_NOW[PRIV_MOVED].load(Relaxed),
+        mb(PRIVATE_NOW[PRIV_BYTES].load(Relaxed)),
+        mb(private_cap_bytes()),
+        PRIVATE_NOW[PRIV_CAPPED].load(Relaxed),
+        u8::from(exclude_hdr()),
+        HDR_BYTES[HDR_POOLED_N].load(Relaxed),
+        mb(HDR_BYTES[HDR_POOLED].load(Relaxed)),
+        HDR_BYTES[HDR_EXCLUDED_N].load(Relaxed),
+        mb(HDR_BYTES[HDR_EXCLUDED].load(Relaxed)),
     );
 }
 
@@ -945,6 +1139,138 @@ mod tests {
         );
         if std::env::var_os("VICTORY_VK_ALIAS_PRELUDE_BATCH").is_none() {
             assert!(!batch_on());
+        }
+    }
+
+    /// Magenta fix (12-08): a list that finds an image in a read state
+    /// after another image took some of its tiles names it a reader; one
+    /// that finds it still owning them, or writes it first, does not.
+    #[test]
+    fn vk_cpu_alias_a_reader_after_a_partial_takeover_is_named_and_others_are_not() {
+        let mut m = Both::new();
+        // A: a big target; B takes two of its tiles (a partial overlap).
+        let a = m.add(&[0, 1, 2, 3, 4, 5]);
+        let b = m.add(&[4, 5, 6]);
+        let (sa, sb) = (m.live[&a].1, m.live[&b].1);
+        let run = |m: &mut Both, writes: &[u64], reads: &[u64]| -> (Vec<u64>, Vec<u64>) {
+            let mut l = InList::<u64>::default();
+            for &id in reads {
+                let s = m.live[&id].1;
+                l.read_before_with(s, m.reg.overlap(s), || id);
+            }
+            for &id in writes {
+                let s = m.live[&id].1;
+                l.used_with(s, m.reg.overlap(s), || id);
+            }
+            let (d, r) = m.owners.submit_readers(&l, &m.reg);
+            (
+                d.into_iter().copied().collect(),
+                r.into_iter().copied().collect(),
+            )
+        };
+        assert_eq!(
+            run(&mut m, &[a], &[]),
+            (vec![a], vec![]),
+            "A written: first claim"
+        );
+        assert_eq!(
+            run(&mut m, &[], &[a]),
+            (vec![], vec![]),
+            "A read, still its own"
+        );
+        assert_eq!(
+            run(&mut m, &[b], &[]),
+            (vec![b], vec![]),
+            "B takes tiles 4 and 5"
+        );
+        assert_eq!(
+            run(&mut m, &[], &[a]),
+            (vec![], vec![a]),
+            "A read after the takeover"
+        );
+        // A read-then-write list (SRV -> RT) is a reader and a claim both.
+        assert_eq!(run(&mut m, &[a], &[a]), (vec![a], vec![a]));
+        assert_eq!(
+            run(&mut m, &[], &[a]),
+            (vec![], vec![]),
+            "A owns them again"
+        );
+        // B read: A took its tiles back.
+        assert_eq!(run(&mut m, &[], &[b]), (vec![], vec![b]));
+        // A write before the read in the list: it reads its own write.
+        let mut l = InList::<u64>::default();
+        l.used_with(sb, m.reg.overlap(sb), || b);
+        l.read_before_with(sb, m.reg.overlap(sb), || b);
+        l.read_before_with(sa, m.reg.overlap(sa), || a);
+        assert!(!l.is_empty());
+        let (d, r) = m.owners.submit_readers(&l, &m.reg);
+        assert_eq!(d.into_iter().copied().collect::<Vec<_>>(), vec![b]);
+        assert_eq!(
+            r.into_iter().copied().collect::<Vec<_>>(),
+            vec![a],
+            "B was written first in the list; A's tiles were taken by B in it"
+        );
+    }
+
+    /// A read note changes no ownership: the discards of the per-tile
+    /// model are the same with reads sprinkled in.
+    #[test]
+    fn vk_cpu_alias_read_notes_leave_the_claims_as_they_were() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        for _ in 0..100 {
+            let mut with = Both::new();
+            let mut without = Both::new();
+            let pool = 16 + rng.below(24) as u32;
+            let mut ids = Vec::new();
+            for _ in 0..(3 + rng.below(8)) {
+                let n = 1 + rng.below(5) as u32;
+                let start = rng.below(u64::from(pool)) as u32;
+                let tiles: Vec<u32> = (0..n).map(|k| (start + k) % pool).collect();
+                let id = with.add(&tiles);
+                assert_eq!(without.add(&tiles), id);
+                ids.push(id);
+            }
+            for _ in 0..80 {
+                let pick = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
+                let writes: Vec<u64> = (0..rng.below(4)).map(|_| pick(&mut rng)).collect();
+                let reads: Vec<u64> = (0..rng.below(4)).map(|_| pick(&mut rng)).collect();
+                let mut l1 = InList::<u64>::default();
+                let mut l2 = InList::<u64>::default();
+                for &id in &reads {
+                    let s = with.live[&id].1;
+                    l1.read_before_with(s, with.reg.overlap(s), || id);
+                }
+                for &id in &writes {
+                    let s = with.live[&id].1;
+                    l1.used_with(s, with.reg.overlap(s), || id);
+                    l2.used_with(s, without.reg.overlap(s), || id);
+                }
+                let d1: Vec<u64> = with
+                    .owners
+                    .submit_readers(&l1, &with.reg)
+                    .0
+                    .into_iter()
+                    .copied()
+                    .collect();
+                let d2: Vec<u64> = without
+                    .owners
+                    .submit(&l2, &without.reg)
+                    .into_iter()
+                    .copied()
+                    .collect();
+                assert_eq!(d1, d2);
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_alias_hdr_float_formats() {
+        for f in [2, 6, 10, 16, 26, 34, 67] {
+            assert!(hdr_float(f), "{f}");
+        }
+        // RGBA8, RGB10A2, R32_FLOAT, D32, R16_FLOAT: not multi-channel float colour.
+        for f in [28, 24, 41, 40, 54] {
+            assert!(!hdr_float(f), "{f}");
         }
     }
 

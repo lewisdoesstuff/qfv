@@ -889,6 +889,10 @@ impl Side {
         let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
         // Main 12-07: textures this barrier hands to a write (`alias_barrier_note`).
         let mut alias_writes: Vec<usize> = Vec::new();
+        // Magenta fix: textures found in a read layout (`alias_read_note`).
+        let mut alias_reads: Vec<usize> = Vec::new();
+        let readers = crate::vk_alias_own::readers_on();
+        let common = crate::vk_alias_own::readers_common();
         for g in slice {
             let num = g.NumBarriers as usize;
             if num == 0 {
@@ -933,6 +937,9 @@ impl Side {
                         let fl = *(elem.add(56) as *const u32);
                         (lb, la, rp, fl)
                     };
+                    if readers && res_ptr != 0 && enhanced_reads_before(layout_before, common) {
+                        alias_reads.push(res_ptr);
+                    }
                     if res_ptr != 0 && enhanced_writes(layout_after, hdr.access_after) {
                         alias_writes.push(res_ptr);
                     }
@@ -967,6 +974,10 @@ impl Side {
         }
         if !alias_discards.is_empty() {
             o.rec.alias_discard_images(&alias_discards);
+        }
+        // Reads first: a barrier out of a read state into a write is both.
+        for r in alias_reads {
+            super::alias_read_note(o.alias, o.holds, r);
         }
         for r in alias_writes {
             super::alias_barrier_note(o.alias, o.holds, o.rec, r, true);
@@ -1110,6 +1121,40 @@ fn enhanced_writes(layout_after: i32, access_after: u32) -> bool {
         || (access_after & no_access == 0 && access_after & writes as u32 != 0)
 }
 
+/// Magenta fix (12-08): whether a legacy transition's state before it is
+/// one to read (no write state; `COMMON` only with `common`):
+/// `vk_alias_own::readers_on`.
+fn legacy_reads_before(before: u32, common: bool) -> bool {
+    before & WRITE_STATES == 0 && (before != 0 || common)
+}
+
+/// [`legacy_reads_before`] for an enhanced texture barrier's layout before
+/// it (`UNDEFINED` is not one: nothing is read).
+fn enhanced_reads_before(layout_before: i32, common: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let reads = [
+        D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE,
+        D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE,
+    ];
+    let commons = [
+        D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+    ];
+    reads.iter().any(|l| l.0 == layout_before)
+        || (common && commons.iter().any(|l| l.0 == layout_before))
+}
+
 /// Counts a skip, if there was one.
 fn done(r: Result<(), Why>, what: &str) {
     if let Err(why) = r {
@@ -1211,6 +1256,10 @@ impl Open<'_> {
         // Main 12-07: textures handed to a write (`true`) or whose shader
         // writes a UAV barrier orders (`false`): `alias_barrier_note`.
         let mut alias_writes: Vec<(usize, bool)> = Vec::new();
+        // Magenta fix: textures found in a read state (`alias_read_note`).
+        let mut alias_reads: Vec<usize> = Vec::new();
+        let readers = crate::vk_alias_own::readers_on();
+        let common = crate::vk_alias_own::readers_common();
         for t in barriers {
             if t.orders_writes_to().is_some()
                 && crate::resource::buffer_bytes(t.first as usize as This).is_some()
@@ -1218,6 +1267,18 @@ impl Open<'_> {
                 buffers = true;
             }
             let d = t.decode();
+            if readers
+                && let Decoded::Transition {
+                    resource,
+                    before,
+                    begin_only: false,
+                    ..
+                } = d
+                && resource != 0
+                && legacy_reads_before(before, common)
+            {
+                alias_reads.push(resource as usize);
+            }
             match d {
                 Decoded::Transition {
                     resource,
@@ -1259,6 +1320,10 @@ impl Open<'_> {
         }
         if !alias_discards.is_empty() {
             self.rec.alias_discard_images(&alias_discards);
+        }
+        // Reads first: a barrier out of a read state into a write is both.
+        for r in alias_reads {
+            super::alias_read_note(self.alias, self.holds, r);
         }
         for (r, ahead) in alias_writes {
             super::alias_barrier_note(self.alias, self.holds, self.rec, r, ahead);

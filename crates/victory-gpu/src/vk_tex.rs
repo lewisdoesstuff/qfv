@@ -774,6 +774,15 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         let _ = t;
         Err("no relocation on this card".into())
     }
+
+    /// Magenta fix (12-08, `vk_alias_own::readers_on`): an image of `t`'s
+    /// description off the alias pool, with the plain creation transition
+    /// and zero fill queued in the prelude (as any new texture's). Its
+    /// contents are not `t`'s: `t` read another target's bytes anyway.
+    fn create_private(&self, t: &tex::Texture) -> Result<tex::Texture, String> {
+        let _ = t;
+        Err("no private images on this card".into())
+    }
 }
 
 /// The real card, over the process's backend.
@@ -1119,6 +1128,14 @@ impl TexCard for BackendTexCard {
         };
         let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
         r.relocate(&cx, t).map_err(|e| e.to_string())
+    }
+    fn create_private(&self, t: &tex::Texture) -> Result<tex::Texture, String> {
+        let b = self.backend;
+        let new =
+            tex::create_levels(&b.dev, &b.images, t.id, &t.desc, 0).map_err(|e| e.to_string())?;
+        b.prelude
+            .add_image(new.image, alias_aspect(new.desc.dxgi), true);
+        Ok(new)
     }
 }
 
@@ -2507,6 +2524,22 @@ impl Textures {
             } else {
                 0
             };
+            // Magenta fix (12-08): float HDR colour targets off the pool
+            // (`VICTORY_VK_ALIAS_EXCLUDE_HDR=1`); counted either way.
+            let fp = if fp > 0 && crate::vk_alias_own::hdr_float(td.dxgi) {
+                use crate::vk_alias_own as own;
+                let bytes = fp.div_ceil(64 << 10) * (64 << 10);
+                let (b, n) = if own::exclude_hdr() {
+                    (own::HDR_EXCLUDED, own::HDR_EXCLUDED_N)
+                } else {
+                    (own::HDR_POOLED, own::HDR_POOLED_N)
+                };
+                own::HDR_BYTES[b].fetch_add(bytes, Relaxed);
+                own::HDR_BYTES[n].fetch_add(1, Relaxed);
+                if own::exclude_hdr() { 0 } else { fp }
+            } else {
+                fp
+            };
             if fp > 0 {
                 let pages = fp.div_ceil(64 << 10) as usize;
                 let keys = crate::resource::physical_pages(address, fp);
@@ -2799,6 +2832,75 @@ impl Textures {
         }
         drop(live);
         (report, pending_textures, pending_subs)
+    }
+
+    /// Magenta fix (12-08, `vk_alias_own::readers_on`): the textures queued
+    /// at submission as readers after a takeover get an image of their own
+    /// off the alias pool, as a residency swap's phase 2 does (swap, re-point,
+    /// `last`, the old image retires when its last holder lets go), with no
+    /// copy: the old image held another target's bytes. Lists recorded from
+    /// here name the new image; one recorded before reads the old once more.
+    /// Up to `VICTORY_VK_ALIAS_PRIVATE_MB` in all; past it, counted. A title
+    /// entry point, no backend lock held.
+    pub(crate) fn alias_private_step(&self) {
+        use crate::vk_alias_own as own;
+        let ids = own::take_private();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(card) = self.card.get() else {
+            return;
+        };
+        let card: &dyn TexCard = &**card;
+        for id in ids {
+            let Some(vk) = self.by_id(TextureId(id)) else {
+                continue;
+            };
+            let cur = vk.texture();
+            if cur.alias().is_none() {
+                continue;
+            }
+            let bytes = cur.place.size;
+            let moved = own::PRIVATE_NOW[own::PRIV_BYTES].load(Relaxed);
+            if moved.saturating_add(bytes) > own::private_cap_bytes() {
+                let n = own::PRIVATE_NOW[own::PRIV_CAPPED].fetch_add(1, Relaxed);
+                if n == 0 {
+                    tracing::warn!(
+                        texture = id,
+                        mb = bytes >> 20,
+                        moved_mb = moved >> 20,
+                        "vk alias readers: the private cap is reached (VICTORY_VK_ALIAS_PRIVATE_MB); readers stay on the pool"
+                    );
+                }
+                continue;
+            }
+            let new = match card.create_private(&cur) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(texture = id, error = %e, "vk alias readers: no private image");
+                    continue;
+                }
+            };
+            drop(cur);
+            let old = vk.swap_image(new);
+            card.repoint(vk.key(), &vk);
+            // After the re-point: a list submitted before it read the old image.
+            let last = card.submitted();
+            old.replace_at(last);
+            let n = own::PRIVATE_NOW[own::PRIV_MOVED].fetch_add(1, Relaxed) + 1;
+            own::PRIVATE_NOW[own::PRIV_BYTES].fetch_add(bytes, Relaxed);
+            if n <= 64 {
+                tracing::info!(
+                    texture = id,
+                    format = old.desc.dxgi,
+                    width = old.desc.extent.width,
+                    height = old.desc.extent.height,
+                    mb = format_args!("{:.1}", bytes as f64 / f64::from(1u32 << 20)),
+                    "vk alias readers: a target read after another took its tiles goes off the pool"
+                );
+            }
+            drop(old);
+        }
     }
 
     /// The release hook's lookup: the live texture with this engine id.
@@ -4728,6 +4830,9 @@ pub fn title_entry() {
             global().retire_drops(retire::drops_per_entry());
         }
         global().drain_dead();
+        if crate::vk_alias_own::readers_on() {
+            global().alias_private_step();
+        }
         let t1 = std::time::Instant::now();
         if residency_on() {
             if BAKE_SEEN.swap(false, Relaxed) {
