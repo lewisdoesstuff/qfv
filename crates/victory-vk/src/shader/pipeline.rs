@@ -111,6 +111,277 @@ pub fn robust_all() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_ALL").is_ok_and(|v| v == "1"))
 }
 
+/// T3.4 (§7.2): the driver's statistics of chosen pipelines at run time.
+///
+/// `VICTORY_VK_PIPE_STATS=1` (with `VK_KHR_pipeline_executable_properties`,
+/// `device.rs`) and `VICTORY_VK_PIPE_STATS_FILTER=<a>,<b>;...` (substrings of
+/// the program's name or prefixes of its title hash; `*` every program;
+/// default the ten hot programs of run 1661, [`DEFAULT_FILTER`]). The front
+/// end names each program it prepares ([`note_program`]); a pipeline of a named
+/// program is made with `CAPTURE_STATISTICS_KHR` (only those, so the driver's
+/// cache stays warm for the rest; the flag is in the pool's keys) and its
+/// executables' statistics are logged (`vk pipe stats: ...`) and appended to
+/// `D:/victory-data/pipe-stats/<exe>.csv` (`VICTORY_VK_PIPE_STATS_DIR`).
+/// A graphics pipeline of a named program is made monolithic (no libraries,
+/// whose flags would have to agree).
+pub mod stats {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    use ash::vk;
+
+    use super::{Spirv, spirv_hash};
+
+    /// The hot programs of run 1661 (`VICTORY_VK_CARD_TIME=1`), by name.
+    pub const DEFAULT_FILTER: &[&str] = &[
+        "CS_ProjDecalResolve_Scalarized",
+        "CS_ShadowRenderTiledCascades",
+        "PS_VehicleLiveryOffDetailMapsOffDeferred_NoDeform",
+        "CS_FinalGather_1_1_1_0",
+        "CS_Gather_Classified_0",
+        "CS_ScreenProbes_TemporalResolve_ReflectiveCaustics",
+        "CS_TAA2_Resolve",
+        "CS_ReconstructRaymarchClassifiedNoAlpha",
+        "CS_2GBufFixupAndClearTemp",
+        "PS_DeferredTexturedStdNC_48fb7423",
+    ];
+
+    /// Whether `VICTORY_VK_PIPE_STATS=1`.
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_STATS").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    fn filter() -> &'static [String] {
+        static F: OnceLock<Vec<String>> = OnceLock::new();
+        F.get_or_init(|| {
+            parse_filter(
+                std::env::var("VICTORY_VK_PIPE_STATS_FILTER")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+
+    /// The filter's terms: `value` split at `,` and `;`, or [`DEFAULT_FILTER`]
+    /// when it is unset or empty. Pure, for testing.
+    pub(crate) fn parse_filter(value: Option<&str>) -> Vec<String> {
+        let terms: Vec<String> = value
+            .unwrap_or("")
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
+        if terms.is_empty() {
+            DEFAULT_FILTER.iter().map(|s| s.to_string()).collect()
+        } else {
+            terms
+        }
+    }
+
+    /// Whether a program named `name` (title hash `hash`) is one of `terms`.
+    /// Pure, for testing.
+    pub(crate) fn matches(terms: &[String], name: Option<&str>, hash: &str) -> bool {
+        terms.iter().any(|t| {
+            t == "*"
+                || name.is_some_and(|n| n.contains(t.as_str()))
+                || (t.len() >= 4
+                    && t.chars().all(|c| c.is_ascii_hexdigit())
+                    && hash
+                        .to_ascii_lowercase()
+                        .starts_with(&t.to_ascii_lowercase()))
+        })
+    }
+
+    /// The chosen programs: their label by the hash the pool keys SPIR-V by.
+    fn chosen() -> &'static Mutex<HashMap<[u8; 32], String>> {
+        static C: OnceLock<Mutex<HashMap<[u8; 32], String>>> = OnceLock::new();
+        C.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// The front end's note of a program it prepared: `spirv` is program
+    /// `name` (if its container names it), title hash `hash`. Free unless
+    /// [`on`]; call it before the program's pipeline is asked for.
+    pub fn note_program(spirv: &Spirv, name: Option<&str>, hash: &str) {
+        if !on() || !matches(filter(), name, hash) {
+            return;
+        }
+        let label = format!("{hash} {}", name.unwrap_or("-"));
+        super::lock(chosen()).insert(spirv_hash(spirv), label);
+    }
+
+    /// The label of `spirv` if its pipelines capture statistics.
+    pub fn wanted(spirv: &Spirv) -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let chosen = super::lock(chosen());
+        if chosen.is_empty() {
+            return None;
+        }
+        chosen.get(&spirv_hash(spirv)).cloned()
+    }
+
+    fn value(s: &vk::PipelineExecutableStatisticKHR<'_>) -> String {
+        // SAFETY: the union member the statistic's format names.
+        unsafe {
+            match s.format {
+                vk::PipelineExecutableStatisticFormatKHR::BOOL32 => (s.value.b32 != 0).to_string(),
+                vk::PipelineExecutableStatisticFormatKHR::INT64 => s.value.i64.to_string(),
+                vk::PipelineExecutableStatisticFormatKHR::UINT64 => s.value.u64.to_string(),
+                vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => format!("{:.3}", s.value.f64),
+                _ => "?".into(),
+            }
+        }
+    }
+
+    /// A statistic's name as one CSV/log token.
+    fn token(raw: &[std::ffi::c_char]) -> String {
+        let bytes: Vec<u8> = raw
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes)
+            .trim()
+            .replace([' ', ',', '='], "_")
+    }
+
+    fn csv_path() -> std::path::PathBuf {
+        let dir = std::env::var_os("VICTORY_VK_PIPE_STATS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "D:/victory-data/pipe-stats".into()
+                } else {
+                    std::env::temp_dir().join("victory-pipe-stats")
+                }
+            });
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "victory".into());
+        dir.join(format!("{exe}.csv"))
+    }
+
+    /// Logs and appends to the CSV the statistics of each executable of
+    /// `pipeline` (made with `CAPTURE_STATISTICS_KHR`). Failures are said once.
+    pub(super) fn dump(
+        pe: &ash::khr::pipeline_executable_properties::Device,
+        pipeline: vk::Pipeline,
+        label: &str,
+        kind: &str,
+    ) {
+        static FILE: Mutex<()> = Mutex::new(());
+        // (once per program: an evicted pipeline is made again)
+        static DONE: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        let done = DONE.get_or_init(Default::default);
+        if !super::lock(done).insert(format!("{kind} {label}")) {
+            return;
+        }
+        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        // SAFETY: a pipeline made with CAPTURE_STATISTICS_KHR on this device.
+        let props = match unsafe { pe.get_pipeline_executable_properties(&info) } {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("vk pipe stats: {label} {kind}: no executables ({e:?})");
+                return;
+            }
+        };
+        let mut rows = Vec::new();
+        for (i, p) in props.iter().enumerate() {
+            let exec = token(&p.name);
+            let ei = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline)
+                .executable_index(i as u32);
+            // SAFETY: as above; `i` is one of its executables.
+            let stats = match unsafe { pe.get_pipeline_executable_statistics(&ei) } {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("vk pipe stats: {label} {kind} {exec}: no statistics ({e:?})");
+                    continue;
+                }
+            };
+            let mut line = format!(
+                "vk pipe stats: {label} kind={kind} exec={exec} subgroup={}",
+                p.subgroup_size
+            );
+            for s in &stats {
+                let (name, v) = (token(&s.name), value(s));
+                line.push_str(&format!(" {name}={v}"));
+                rows.push(format!(
+                    "{label},{kind},{exec},{},{name},{v}",
+                    p.subgroup_size
+                ));
+            }
+            tracing::info!("{line}");
+        }
+        let path = csv_path();
+        let _g = super::lock(&FILE);
+        let new = !path.exists();
+        let wrote = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))
+            .and_then(|()| {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)?;
+                if new {
+                    writeln!(f, "program,kind,executable,subgroup,statistic,value")?;
+                }
+                for r in &rows {
+                    writeln!(f, "{r}")?;
+                }
+                Ok(())
+            });
+        if let Err(e) = wrote {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("vk pipe stats: {} not written: {e}", path.display()));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn vk_cpu_pipe_stats_filter_defaults_to_the_hot_ten() {
+            assert_eq!(parse_filter(None).len(), 10);
+            assert_eq!(parse_filter(Some(" ; ")).len(), 10);
+            assert_eq!(
+                parse_filter(Some("CS_TAA2, e4a9f58e;x")),
+                vec!["CS_TAA2", "e4a9f58e", "x"]
+            );
+        }
+
+        #[test]
+        fn vk_cpu_pipe_stats_filter_matches_names_and_hash_prefixes() {
+            let t = parse_filter(Some("CS_ProjDecal,E4A9F58E"));
+            assert!(matches(
+                &t,
+                Some("CS_ProjDecalResolve_Vectorized_466256e5"),
+                "0"
+            ));
+            assert!(matches(&t, None, "e4a9f58e3acfcf7b"));
+            assert!(!matches(&t, Some("CS_TAA2_Resolve"), "191ecaed66eea3b1"));
+            // a short or non-hex term is a name, never a hash prefix
+            assert!(!matches(
+                &parse_filter(Some("e4a")),
+                None,
+                "e4a9f58e3acfcf7b"
+            ));
+            assert!(matches(&parse_filter(Some("*")), None, "0"));
+            let d = parse_filter(None);
+            assert!(matches(
+                &d,
+                Some("CS_ShadowRenderTiledCascadesCB_9945271c_Wrapped"),
+                "0"
+            ));
+        }
+    }
+}
+
 /// The fixed-function state baked into a graphics pipeline (everything
 /// else is dynamic: [`DYNAMIC_STATES`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -574,6 +845,8 @@ struct OptJob {
     push_bytes: u32,
     layout: vk::PipelineLayout,
     strip_cut: bool,
+    /// `Pipeline::robust` of the job (after P3's narrowing, [`gfx_robust`]).
+    robust: bool,
 }
 
 enum Job {
@@ -645,6 +918,8 @@ struct Shared {
     evicted_total: AtomicU64,
     mono_hits: AtomicU64,
     cache_control: bool,
+    /// `VICTORY_VK_PIPE_STATS=1`: the executables' statistics ([`stats`]).
+    pipe_exec: Option<ash::khr::pipeline_executable_properties::Device>,
     work: Condvar,
     /// The urgent worker sleeps here ([`CompilePool::hurry`] wakes it).
     urgent_work: Condvar,
@@ -865,6 +1140,7 @@ impl CompilePool {
             evicted_total: AtomicU64::new(0),
             mono_hits: AtomicU64::new(0),
             cache_control: dev.feats.v13.pipeline_creation_cache_control == vk::TRUE,
+            pipe_exec: dev.pipe_exec.clone().filter(|_| stats::on()),
             work: Condvar::new(),
             urgent_work: Condvar::new(),
             done: Mutex::new(()),
@@ -915,6 +1191,15 @@ impl CompilePool {
         h.update(&(spirv.words.len() as u64).to_le_bytes());
         hash_words(&mut h, &spirv.words);
         h.update(&root.key_bytes());
+        // T3.4: a pipeline made with CAPTURE_STATISTICS_KHR is another pipeline
+        // (graphics keys carry the program hashes the choice follows from).
+        if sh.pipe_exec.is_some() && stats::wanted(&spirv).is_some() {
+            h.update(b"capture-statistics");
+        }
+        // T3.4 P3: a stage made without robustness is another pipeline.
+        if narrowed(&spirv) {
+            h.update(b"robust-narrow");
+        }
         let key = *h.finalize().as_bytes();
         let id = {
             let mut seen = lock(&sh.seen);
@@ -1431,7 +1716,8 @@ fn run(sh: &Shared, job: Job) {
             // (e.g. `warm --vk`) or `VkPipelineCache` already has a monolithic
             // hit (`FAIL_ON_PIPELINE_COMPILE_REQUIRED`), skip GPL libraries and
             // `slot.fast` completely.
-            let mono = if force_monolithic() || !sh.gpl {
+            // T3.4: a pipeline whose statistics are captured is made whole.
+            let mono = if force_monolithic() || !sh.gpl || gfx_stats(sh, &j).is_some() {
                 build_graphics_monolithic(sh, &j, false)
             } else if sh.cache_control {
                 build_graphics_monolithic(sh, &j, true)
@@ -1461,6 +1747,7 @@ fn run(sh: &Shared, job: Job) {
                             push_bytes: j.push_bytes,
                             layout: j.layout,
                             strip_cut: j.key.strip_cut,
+                            robust: gfx_robust(&j),
                         },
                         guard,
                     );
@@ -1480,7 +1767,7 @@ fn run(sh: &Shared, job: Job) {
                         optimised: true,
                         push: j.push,
                         push_bytes: j.push_bytes,
-                        robust: any_robust(&j.push),
+                        robust: j.robust,
                         strip_cut: j.strip_cut,
                     },
                     None,
@@ -1531,7 +1818,8 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
     let wave = j.spirv.wave_size;
     let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
         .required_subgroup_size(wave);
-    let mut rob = robustness(stage_robust(&j.push, Stage::Compute));
+    let robust = stage_robust_of(&j.push, Stage::Compute, &j.spirv);
+    let mut rob = robustness(robust);
     let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
@@ -1540,8 +1828,13 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
     if wave != 0 {
         stage = stage.push_next(&mut size);
     }
+    let stats = sh.pipe_exec.as_ref().and(stats::wanted(&j.spirv));
+    let mut flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    if stats.is_some() {
+        flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+    }
     let ci = [vk::ComputePipelineCreateInfo::default()
-        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+        .flags(flags)
         .stage(stage)
         .layout(j.layout)];
     // SAFETY: a valid create info; `module`, `size` and `rob` live past the
@@ -1550,6 +1843,9 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
     let pipeline = made
         .map_err(|(_, e)| Error::vk("vkCreateComputePipelines", e))?
         .remove(0);
+    if let (Some(label), Some(pe)) = (&stats, &sh.pipe_exec) {
+        stats::dump(pe, pipeline, label, "compute");
+    }
     Ok(Pipeline {
         pipeline,
         layout: j.layout,
@@ -1558,9 +1854,21 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         optimised: true,
         push: j.push,
         push_bytes: j.push_bytes,
-        robust: any_robust(&j.push),
+        robust,
         strip_cut: false,
     })
+}
+
+/// T3.4: the label of a graphics job whose statistics are captured (some
+/// program of it is chosen, [`stats::wanted`]), if the device can give them.
+fn gfx_stats(sh: &Shared, j: &GfxJob) -> Option<String> {
+    sh.pipe_exec.as_ref()?;
+    let labels: Vec<String> = j
+        .programs
+        .iter()
+        .filter_map(|(s, p)| stats::wanted(p).map(|l| format!("{s:?}:{l}")))
+        .collect();
+    (!labels.is_empty()).then(|| labels.join("|"))
 }
 
 /// Whether `stage`'s program reads a bounded root view (D3): its stage gets
@@ -1572,6 +1880,109 @@ fn stage_robust(push: &[StagePush; 6], stage: Stage) -> bool {
 /// Whether any stage is robust (`Pipeline::robust`).
 fn any_robust(push: &[StagePush; 6]) -> bool {
     push.iter().any(|p| p.bounded != 0)
+}
+
+/// `VICTORY_VK_ROBUST_NARROW=1` (T3.4 P3, default off): a stage whose program
+/// clamps its bounded root-view loads itself (direct SPIR-V, marked
+/// [`NARROW_MARKER`]) is made without robustness.
+pub fn robust_narrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_NARROW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The `OpSourceExtension` victory-shader's direct emitter puts in a program
+/// whose bounded root-view accesses are all clamped loads
+/// (`emit_spirv::options::NARROW_MARKER`; the same text).
+pub const NARROW_MARKER: &str = "victory-robust-narrow";
+
+/// Whether `words` carry [`NARROW_MARKER`] (searched in the module's debug
+/// section, before its annotations).
+pub(crate) fn has_narrow_marker(words: &[u32]) -> bool {
+    const OP_SOURCE_EXTENSION: u32 = 4;
+    let want: Vec<u8> = NARROW_MARKER.bytes().collect();
+    let mut i = 5;
+    while i < words.len() {
+        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if n == 0 {
+            return false;
+        }
+        match op {
+            OP_SOURCE_EXTENSION => {
+                let text: Vec<u8> = words[i + 1..(i + n).min(words.len())]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                if text == want {
+                    return true;
+                }
+            }
+            // OpDecorate onwards: past the debug section
+            71.. => return false,
+            _ => {}
+        }
+        i += n;
+    }
+    false
+}
+
+/// Whether P3 narrows `spirv`'s stage (the switch and the program's marker).
+fn narrowed(spirv: &Spirv) -> bool {
+    robust_narrow() && has_narrow_marker(&spirv.words)
+}
+
+/// [`stage_robust`] after P3: a narrowed program's stage is not robust.
+fn stage_robust_of(push: &[StagePush; 6], stage: Stage, spirv: &Spirv) -> bool {
+    stage_robust(push, stage) && !narrowed(spirv)
+}
+
+/// [`any_robust`] after P3, for a graphics job.
+fn gfx_robust(j: &GfxJob) -> bool {
+    j.programs
+        .iter()
+        .any(|(s, p)| stage_robust_of(&j.push, *s, p))
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    use super::*;
+
+    /// A module header, `OpCapability Shader`, `OpSourceExtension text` and
+    /// an `OpDecorate`.
+    fn module(text: &str, after_decorate: bool) -> Vec<u32> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.resize(bytes.len() / 4 * 4 + 4, 0);
+        let s: Vec<u32> = bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1];
+        let ext = |w: &mut Vec<u32>| {
+            w.push(((s.len() as u32 + 1) << 16) | 4);
+            w.extend(&s);
+        };
+        if !after_decorate {
+            ext(&mut w);
+        }
+        w.extend([3 << 16 | 71, 1, 2]);
+        if after_decorate {
+            ext(&mut w);
+        }
+        w
+    }
+
+    #[test]
+    fn vk_cpu_the_narrow_marker_is_read_from_the_debug_section() {
+        assert!(has_narrow_marker(&module(NARROW_MARKER, false)));
+        assert!(!has_narrow_marker(&module(
+            "victory-robust-narrower",
+            false
+        )));
+        assert!(!has_narrow_marker(&module("other", false)));
+        // (only in the debug section)
+        assert!(!has_narrow_marker(&module(NARROW_MARKER, true)));
+        assert!(!has_narrow_marker(&[0x0723_0203, 0, 0, 0, 0, 0]));
+    }
 }
 
 /// The flags every library is made with (the optimising link needs the
@@ -1659,7 +2070,7 @@ fn build_graphics_monolithic(
     let mut robs: Vec<_> = j
         .programs
         .iter()
-        .map(|(s, _)| robustness(stage_robust(&j.push, *s)))
+        .map(|(s, p)| robustness(stage_robust_of(&j.push, *s, p)))
         .collect();
     let mut stages = Vec::with_capacity(j.programs.len());
     for ((stage, spirv), rob) in j.programs.iter().zip(robs.iter_mut()) {
@@ -1770,6 +2181,10 @@ fn build_graphics_monolithic(
     if fail_on_compile {
         flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
     }
+    let stats = gfx_stats(sh, j);
+    if stats.is_some() {
+        flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+    }
     let mut ci = vk::GraphicsPipelineCreateInfo::default()
         .flags(flags)
         .stages(&stages)
@@ -1790,6 +2205,11 @@ fn build_graphics_monolithic(
         sh.device
             .create_graphics_pipelines(sh.vk_cache, std::slice::from_ref(&ci), None)
     };
+    if let (Ok(v), Some(label), Some(pe)) = (&made, &stats, &sh.pipe_exec)
+        && v[0] != vk::Pipeline::null()
+    {
+        stats::dump(pe, v[0], label, "graphics");
+    }
     match made {
         Ok(v) if v[0] == vk::Pipeline::null() && fail_on_compile => Ok(None),
         Ok(v) => Ok(Some(Pipeline {
@@ -1799,7 +2219,7 @@ fn build_graphics_monolithic(
             optimised: true,
             push: j.push,
             push_bytes: j.push_bytes,
-            robust: any_robust(&j.push),
+            robust: gfx_robust(j),
             strip_cut: key.strip_cut,
         })),
         Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
@@ -1827,7 +2247,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         .programs
         .iter()
         .filter(|(s, _)| in_pre(*s))
-        .map(|(s, p)| (*s, &**p, stage_robust(&j.push, *s)))
+        .map(|(s, p)| (*s, &**p, stage_robust_of(&j.push, *s, p)))
         .collect();
     if pre_programs.is_empty() {
         return Err(Error::Other(
@@ -1859,7 +2279,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
     libs.push(lib_of(&sh.libs.pre, k, |k| pre_lib(sh, k, &pre_programs))?);
     let k = FragLib {
         program: pixel.map(|(_, p)| spirv_hash(p)),
-        robust: stage_robust(&j.push, Stage::Pixel),
+        robust: pixel.is_some_and(|(_, p)| stage_robust_of(&j.push, Stage::Pixel, p)),
         depth_stencil: key.depth_stencil,
         samples: key.samples,
         sample_mask: key.sample_mask,
@@ -1889,7 +2309,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         optimised: false,
         push: j.push,
         push_bytes: j.push_bytes,
-        robust: any_robust(&j.push),
+        robust: gfx_robust(j),
         strip_cut: key.strip_cut,
     };
     Ok((fast, libs))

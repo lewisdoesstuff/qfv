@@ -877,15 +877,19 @@ fn convert_with_container(
     let rev = if bda {
         REV_BDA.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v12 bda-rec-v2",
-                victory_vk::shader::dxil::extra_options_key()
+                "{CONVERTER_REV} {} direct-spv-v12 bda-rec-v2{}",
+                victory_vk::shader::dxil::extra_options_key(),
+                // T3.4 P2/P3/P4 (empty with them off)
+                victory_shader::emit_spirv::options::options_key()
             )
         })
     } else if direct {
         REV_DIRECT.get_or_init(|| {
             format!(
-                "{CONVERTER_REV} {} direct-spv-v12",
-                victory_vk::shader::dxil::extra_options_key()
+                "{CONVERTER_REV} {} direct-spv-v12{}",
+                victory_vk::shader::dxil::extra_options_key(),
+                // T3.4 P2/P3/P4 (empty with them off)
+                victory_shader::emit_spirv::options::options_key()
             )
         })
     } else {
@@ -991,6 +995,11 @@ fn prepare(
     root.static_samplers = static_samplers(b, host)?;
     let (spirv, hash) =
         convert_with_container(b, Some(&shader.container), &host.dxil, stage, &root)?;
+    // T3.4: names the program for `VICTORY_VK_PIPE_STATS_FILTER`.
+    if victory_vk::shader::pipeline::stats::on() {
+        let name = shader.program_name();
+        victory_vk::shader::pipeline::stats::note_program(&spirv, name.as_deref(), &shader.hash);
+    }
     // Main 12-03 (run 1186): compute SPIR-V of 175k-225k words took 1-5 s
     // each in the driver. Big ones are said (DXIL bytes beside SPIR-V
     // words) and, with `VICTORY_VK_DUMP_BIG=<dir>`, their DXIL and SPIR-V

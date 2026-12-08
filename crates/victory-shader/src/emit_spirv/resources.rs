@@ -827,6 +827,8 @@ enum Access {
         nu: bool,
         widx0: u32,
         wide: bool,
+        /// A bounded root view (set 2; T3.4 P3 clamps its loads).
+        bounded: bool,
     },
     /// 64-bit device address of the first word.
     Bda { addr0: u32, wide: bool },
@@ -901,6 +903,7 @@ fn begin_access(
                 nu: false,
                 widx0,
                 wide,
+                bounded: true,
             })
         }
         HandleKind::RootView {
@@ -940,6 +943,7 @@ fn begin_access(
                 nu: non_uniform,
                 widx0,
                 wide,
+                bounded: false,
             })
         }
         ref other => Err(format!(
@@ -957,6 +961,7 @@ fn word_ptr(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
             nu,
             widx0,
             wide,
+            ..
         } => {
             let idx = iadd_const(ctx, widx0, delta);
             let elem = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
@@ -980,7 +985,41 @@ fn word_ptr(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
     }
 }
 
+/// T3.4 P3: word `delta` of a bounded root view as `robustBufferAccess2` reads it, without
+/// robustness: zero past the view's end (`OpArrayLength`), the read itself at word 0 then.
+// shortcut: a view shorter than one word (length 0) still reads its word 0; Vulkan binds no
+// empty range, and the title's bounded views are whole structures.
+fn clamped_load(ctx: &mut EmitCtx<'_>, var: u32, widx0: u32, delta: u32) -> u32 {
+    const OP_ARRAY_LENGTH: u16 = 68;
+    let (u32_ty, bool_ty) = (ctx.w.ty_u32(), ctx.w.ty_bool());
+    let idx = iadd_const(ctx, widx0, delta);
+    let len = ctx.w.emit_res(OP_ARRAY_LENGTH, u32_ty, &[var, 0]);
+    let inside = ctx.w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[idx, len]);
+    let zero = ctx.w.const_u32(0);
+    let at = ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[inside, idx, zero]);
+    let ptr_ty = ctx.w.ty_ptr(spv::SC_STORAGE_BUFFER, u32_ty);
+    let ptr = ctx
+        .w
+        .emit_res(spv::OP_ACCESS_CHAIN, ptr_ty, &[var, zero, at]);
+    let v = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr]);
+    ctx.narrow_clamped += 1;
+    ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[inside, v, zero])
+}
+
 fn load_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
+    if let Access::Ssbo {
+        bounded: true,
+        var,
+        widx0,
+        wide,
+        ..
+    } = *a
+    {
+        if !wide && super::options::robust_narrow() {
+            return clamped_load(ctx, var, widx0, delta);
+        }
+        ctx.narrow_unclamped = true;
+    }
     let ptr = word_ptr(ctx, a, delta);
     let u32_ty = ctx.w.ty_u32();
     match *a {
@@ -995,6 +1034,10 @@ fn load_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
 }
 
 fn store_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32, value: u32) {
+    // (P3: a store past a bounded view's end is dropped only by robustness)
+    if matches!(a, Access::Ssbo { bounded: true, .. }) {
+        ctx.narrow_unclamped = true;
+    }
     let ptr = word_ptr(ctx, a, delta);
     match *a {
         Access::Ssbo { .. } => ctx.w.emit_void(spv::OP_STORE, &[ptr, value]),
@@ -1311,6 +1354,10 @@ fn buffer_atomic(
         return Ok(Some(Some(id)));
     }
     let access = begin_access(ctx, &handle, byte, wide, fname)?;
+    // (P3: an atomic on a bounded view keeps its stage robust)
+    if matches!(access, Access::Ssbo { bounded: true, .. }) {
+        ctx.narrow_unclamped = true;
+    }
     let nu = matches!(access, Access::Ssbo { nu: true, .. });
     let ptr = word_ptr(ctx, &access, 0);
     let res_ty = elem_spv(ctx, elem);
