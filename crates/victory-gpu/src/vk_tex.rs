@@ -310,7 +310,7 @@ pub(crate) fn texture_desc(
             );
         }
     }
-    let samples =|n: u32| match n {
+    let samples = |n: u32| match n {
         1 | 2 | 4 | 8 | 16 | 32 | 64 => Ok(vk::SampleCountFlags::from_raw(n)),
         _ => Err(NoSource::NoLayout),
     };
@@ -1233,7 +1233,11 @@ impl TexImage {
             .then(|| victory_vk::mem::image_arena::alias_tiles(tex.place.offset))
             .flatten()
             .map(|tiles| {
-                crate::vk_alias_own::Alias::new(tex.place.offset, tiles, alias_aspect(tex.desc.dxgi))
+                crate::vk_alias_own::Alias::new(
+                    tex.place.offset,
+                    tiles,
+                    alias_aspect(tex.desc.dxgi),
+                )
             });
         Arc::new(TexImage {
             tex: Some(tex),
@@ -1691,7 +1695,11 @@ impl TexHookStats {
 
     fn maybe_report(&self) {
         static START: OnceLock<std::time::Instant> = OnceLock::new();
-        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let now = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+            + 1;
         let prev = self.last_ms.load(Relaxed);
         if now.saturating_sub(prev) < 10_000 {
             return;
@@ -2083,7 +2091,8 @@ pub(crate) struct StepReport {
 }
 
 /// Dirty re-uploads skipped over card-written bytes (see `visit`), all time.
-pub(crate) static CARD_WRITTEN_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CARD_WRITTEN_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn keep_card_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2806,8 +2815,10 @@ impl Textures {
                         let age = now.wrapping_sub(l);
                         age >= cold_super_frames && age <= i32::MAX as u32
                     });
-                a.superseded_unslotted
-                    .store(it.superseded && (it.slots == Some(0) || cold_super), Relaxed);
+                a.superseded_unslotted.store(
+                    it.superseded && (it.slots == Some(0) || cold_super),
+                    Relaxed,
+                );
             }
             report.sup = audit::tally(&items, now);
             if super_shrink_on() {
@@ -3171,9 +3182,7 @@ impl Textures {
         };
         let tex_par_on = {
             static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_TEX_PAR").as_deref() == Ok("1")
-            })
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR").as_deref() == Ok("1"))
         };
         let use_batch = card.supports_batch_upload() && tex_par_on && !budget_active;
         if use_batch {
@@ -3360,9 +3369,7 @@ impl Textures {
         }
         let stale_all_super = {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_STALE_SUPERSEDED").as_deref() != Ok("0")
-            })
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_STALE_SUPERSEDED").as_deref() != Ok("0"))
         };
         let mut stale = lock(&t.stale);
         if t.last.get().is_some() {
@@ -3777,12 +3784,7 @@ impl Textures {
     }
 
     /// Collects and re-arms one texture for parallel batch staging.
-    fn prepare_batch_item(
-        &self,
-        card: &dyn TexCard,
-        seq: u64,
-        item: Work,
-    ) -> Option<BatchItem> {
+    fn prepare_batch_item(&self, card: &dyn TexCard, seq: u64, item: Work) -> Option<BatchItem> {
         let Some(t) = self.by_id(item.id) else {
             if item.dirty {
                 self.counts.hook_skips.fetch_add(1, Relaxed);
@@ -3952,9 +3954,7 @@ impl Textures {
                     back.entry(entry.id).or_default().extend(entry.subs);
                 }
                 Some(Ok((
-                    tex::Uploaded {
-                        not_done: rest, ..
-                    },
+                    tex::Uploaded { not_done: rest, .. },
                     new_hashes,
                     hash_skipped,
                     hash_skipped_b,
@@ -4256,14 +4256,14 @@ impl Textures {
                     }
                     let started =
                         match self.try_grow(card, id, to, budget, &mut spent, &mut active_room) {
-                        Grow::Started(s) => s,
-                        // No room under the low watermark, or the byte cap:
-                        // still a candidate, flag kept.
-                        Grow::Cap | Grow::NoRoom => {
-                            back.push(id);
-                            continue;
-                        }
-                    };
+                            Grow::Started(s) => s,
+                            // No room under the low watermark, or the byte cap:
+                            // still a candidate, flag kept.
+                            Grow::Cap | Grow::NoRoom => {
+                                back.push(id);
+                                continue;
+                            }
+                        };
                     match started {
                         // Not this step: still a candidate, flag kept.
                         Started::Waits => {
@@ -4409,7 +4409,9 @@ impl Textures {
                     if !may(done) {
                         break;
                     }
-                    let Some((id, to, freed)) = q.pop_front() else { break };
+                    let Some((id, to, freed)) = q.pop_front() else {
+                        break;
+                    };
                     match self.start_swap(card, id, to, freed) {
                         Started::Yes => {
                             rep.shrinks += 1;
@@ -4452,14 +4454,38 @@ impl Textures {
             self.drain_step(card, &may, &mut done);
         }
         let ts8 = std::time::Instant::now();
-        RESID_SUB_NS[0].fetch_add(ts1.saturating_duration_since(ts0).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[1].fetch_add(ts2.saturating_duration_since(ts1).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[2].fetch_add(ts3.saturating_duration_since(ts2).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[3].fetch_add(ts4.saturating_duration_since(ts3).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[4].fetch_add(ts5.saturating_duration_since(ts4).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[5].fetch_add(ts6.saturating_duration_since(ts5).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[6].fetch_add(ts7.saturating_duration_since(ts6).as_nanos() as u64, Relaxed);
-        RESID_SUB_NS[7].fetch_add(ts8.saturating_duration_since(ts7).as_nanos() as u64, Relaxed);
+        RESID_SUB_NS[0].fetch_add(
+            ts1.saturating_duration_since(ts0).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[1].fetch_add(
+            ts2.saturating_duration_since(ts1).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[2].fetch_add(
+            ts3.saturating_duration_since(ts2).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[3].fetch_add(
+            ts4.saturating_duration_since(ts3).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[4].fetch_add(
+            ts5.saturating_duration_since(ts4).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[5].fetch_add(
+            ts6.saturating_duration_since(ts5).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[6].fetch_add(
+            ts7.saturating_duration_since(ts6).as_nanos() as u64,
+            Relaxed,
+        );
+        RESID_SUB_NS[7].fetch_add(
+            ts8.saturating_duration_since(ts7).as_nanos() as u64,
+            Relaxed,
+        );
         // The images this step replaced retire now unless a list holds them.
         self.drain_dead();
         rep
@@ -4471,7 +4497,8 @@ impl Textures {
         let now_ms = card.now_ms();
         let repick = {
             let mut r = lock(&self.resid);
-            let due = r.drain_queue.is_empty() && now_ms.wrapping_sub(r.drain_pick_ms) >= DRAIN_PICK_MS;
+            let due =
+                r.drain_queue.is_empty() && now_ms.wrapping_sub(r.drain_pick_ms) >= DRAIN_PICK_MS;
             if due {
                 r.drain_pick_ms = now_ms;
             }
@@ -4490,7 +4517,8 @@ impl Textures {
                     for (id, w) in weak {
                         let Some(v) = w.upgrade() else { continue };
                         let t = v.texture();
-                        if blocks.contains(&t.place.block) && tex::residency_eligible(t.desc.usage) {
+                        if blocks.contains(&t.place.block) && tex::residency_eligible(t.desc.usage)
+                        {
                             ids.push_back(id);
                         }
                     }
@@ -4533,7 +4561,14 @@ impl Textures {
     }
 
     /// `start_swap`, or with `mv` a move: same levels, another place.
-    fn start_swap_as(&self, card: &dyn TexCard, id: TextureId, to: u32, freed: u64, mv: bool) -> Started {
+    fn start_swap_as(
+        &self,
+        card: &dyn TexCard,
+        id: TextureId,
+        to: u32,
+        freed: u64,
+        mv: bool,
+    ) -> Started {
         let Some(vk) = self.by_id(id) else {
             return Started::Skipped;
         };
@@ -4589,7 +4624,11 @@ impl Textures {
                 not_done: Vec::new(),
             });
         }
-        let begun = if mv { card.relocate_begin(&cur) } else { card.swap_begin(&cur, to) };
+        let begun = if mv {
+            card.relocate_begin(&cur)
+        } else {
+            card.swap_begin(&cur, to)
+        };
         match begun {
             Ok(swap) => {
                 let mut r = lock(&self.resid);
@@ -4909,7 +4948,9 @@ pub(crate) fn note_bake_draw() {
     if !BAKE_SEEN.swap(true, Relaxed) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
-            tracing::info!("vk: a decoration-bake draw was recorded: the textures' grows run before its submit");
+            tracing::info!(
+                "vk: a decoration-bake draw was recorded: the textures' grows run before its submit"
+            );
         }
     }
 }
@@ -5193,7 +5234,9 @@ pub(crate) fn stale_on() -> bool {
 pub(crate) fn on_named(key: TexKey, texture_id: u64) {
     let t = global();
     if super_shrink_on()
-        && let Some(v) = u32::try_from(texture_id).ok().and_then(|i| t.by_id(TextureId(i)))
+        && let Some(v) = u32::try_from(texture_id)
+            .ok()
+            .and_then(|i| t.by_id(TextureId(i)))
         && v.key == key
         && v.held_small.swap(false, Relaxed)
     {

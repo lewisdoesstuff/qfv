@@ -103,7 +103,9 @@ pub(crate) fn host_buf_site(
     at: Option<&'static std::panic::Location<'static>>,
 ) {
     use ash::vk::Handle;
-    let mut m = SITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut m = SITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let m = m.get_or_insert_with(Default::default);
     match at {
         Some(at) => {
@@ -117,13 +119,17 @@ pub(crate) fn host_buf_site(
 
 /// The live mapped buffers by call site, largest first: `file:line=MB/count`.
 pub fn host_buf_sites() -> String {
-    let m = SITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = SITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(m) = m.as_ref() else {
         return String::new();
     };
     let mut by: std::collections::HashMap<String, (u64, u64)> = Default::default();
     for (at, bytes) in m.values() {
-        let e = by.entry(format!("{}:{}", at.file(), at.line())).or_default();
+        let e = by
+            .entry(format!("{}:{}", at.file(), at.line()))
+            .or_default();
         e.0 += bytes;
         e.1 += 1;
     }

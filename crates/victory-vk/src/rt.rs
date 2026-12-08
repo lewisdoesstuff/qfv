@@ -632,7 +632,11 @@ impl AccelSlabPool {
             .alloc(aligned)
             .expect("aligned <= ACCEL_SLAB_MAX_ALLOC < ACCEL_SLAB_BYTES");
         let handle = buf.buffer;
-        slabs.push(AccelSlab { id: slab_id, buf, list });
+        slabs.push(AccelSlab {
+            id: slab_id,
+            buf,
+            list,
+        });
         Ok((
             handle,
             offset,

@@ -781,7 +781,14 @@ impl Shader {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let f = self.m.i32(const_ray_flags);
         let i32t = self.t.i32;
-        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, rq_op::ALLOCATE, &[f])
+        self.op(
+            block,
+            "allocateRayQuery",
+            Attr::NoUnwind,
+            i32t,
+            rq_op::ALLOCATE,
+            &[f],
+        )
     }
 
     /// Starts an inline ray traversal (`dx.op.rayQuery_TraceRayInline`).
@@ -827,14 +834,28 @@ impl Shader {
     pub fn ray_query_proceed(&mut self, block: usize, rq: V) -> V {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let i1t = self.t.i1;
-        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, rq_op::PROCEED, &[rq])
+        self.op(
+            block,
+            "rayQuery_Proceed.i1",
+            Attr::NoUnwind,
+            i1t,
+            rq_op::PROCEED,
+            &[rq],
+        )
     }
 
     /// Aborts traversal (`dx.op.rayQuery_Abort`).
     pub fn ray_query_abort(&mut self, block: usize, rq: V) {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let void = self.t.void;
-        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, rq_op::ABORT, &[rq]);
+        self.op(
+            block,
+            "rayQuery_Abort",
+            Attr::NoUnwind,
+            void,
+            rq_op::ABORT,
+            &[rq],
+        );
     }
 
     /// Commits the current non-opaque triangle candidate (`dx.op.rayQuery_CommitNonOpaqueTriangleHit`).
@@ -855,21 +876,42 @@ impl Shader {
     pub fn ray_query_state_i32(&mut self, block: usize, rq: V, opcode: u32) -> V {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let i32t = self.t.i32;
-        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq])
+        self.op(
+            block,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            i32t,
+            opcode,
+            &[rq],
+        )
     }
 
     /// Scalar `i1` state getter (`dx.op.rayQuery_StateScalar.i1`).
     pub fn ray_query_state_i1(&mut self, block: usize, rq: V, opcode: u32) -> V {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let i1t = self.t.i1;
-        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, opcode, &[rq])
+        self.op(
+            block,
+            "rayQuery_StateScalar.i1",
+            Attr::ReadOnly,
+            i1t,
+            opcode,
+            &[rq],
+        )
     }
 
     /// Scalar `f32` state getter (`dx.op.rayQuery_StateScalar.f32`).
     pub fn ray_query_state_f32(&mut self, block: usize, rq: V, opcode: u32) -> V {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let f32t = self.t.f32;
-        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, opcode, &[rq])
+        self.op(
+            block,
+            "rayQuery_StateScalar.f32",
+            Attr::ReadOnly,
+            f32t,
+            opcode,
+            &[rq],
+        )
     }
 
     /// Vector `f32` component state getter (`dx.op.rayQuery_StateVector.f32`).
@@ -877,7 +919,14 @@ impl Shader {
         self.flags |= flags::RAYTRACING_TIER_1_1;
         let f32t = self.t.f32;
         let c = self.m.i8(comp);
-        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, opcode, &[rq, c])
+        self.op(
+            block,
+            "rayQuery_StateVector.f32",
+            Attr::ReadOnly,
+            f32t,
+            opcode,
+            &[rq, c],
+        )
     }
 
     /// Matrix `f32` (3x4) element state getter (`dx.op.rayQuery_StateMatrix.f32`).
@@ -893,7 +942,14 @@ impl Shader {
         let f32t = self.t.f32;
         let r = self.m.i32(u32::from(row));
         let c = self.m.i8(col);
-        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, r, c])
+        self.op(
+            block,
+            "rayQuery_StateMatrix.f32",
+            Attr::ReadOnly,
+            f32t,
+            opcode,
+            &[rq, r, c],
+        )
     }
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:

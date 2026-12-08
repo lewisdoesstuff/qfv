@@ -691,64 +691,72 @@ fn ensure_vk_sync_thread() {
         for wid in 0..n {
             let _ = std::thread::Builder::new()
                 .name(format!("vk-heap-sync-{wid}"))
-                .spawn(move || loop {
-                    let batch = {
-                        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(b) = st.batch.as_ref()
-                            && b.cursor.load(std::sync::atomic::Ordering::Relaxed) < b.pages.len()
-                        {
-                            Some(b.clone())
-                        } else if wid == 0 && !st.submit_waiting && !st.taking && st.batch.is_none() {
-                            if crate::vkdesc::selected()
-                                && crate::vram_home::vk_ring_bounds().is_some()
+                .spawn(move || {
+                    loop {
+                        let batch = {
+                            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(b) = st.batch.as_ref()
+                                && b.cursor.load(std::sync::atomic::Ordering::Relaxed)
+                                    < b.pages.len()
                             {
-                                st.taking = true;
-                                drop(st);
-                                let pages = take_ring_write_watch_pages();
-                                let mut st =
-                                    BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.taking = false;
-                                if !pages.is_empty() {
-                                    let b = std::sync::Arc::new(BgBatch {
-                                        pages,
-                                        cursor: std::sync::atomic::AtomicUsize::new(0),
-                                        active: std::sync::atomic::AtomicUsize::new(0),
-                                    });
-                                    st.batch = Some(b.clone());
-                                    BG_SYNC.wake_bg.notify_all();
-                                    BG_SYNC.done_cv.notify_all();
-                                    Some(b)
+                                Some(b.clone())
+                            } else if wid == 0
+                                && !st.submit_waiting
+                                && !st.taking
+                                && st.batch.is_none()
+                            {
+                                if crate::vkdesc::selected()
+                                    && crate::vram_home::vk_ring_bounds().is_some()
+                                {
+                                    st.taking = true;
+                                    drop(st);
+                                    let pages = take_ring_write_watch_pages();
+                                    let mut st =
+                                        BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.taking = false;
+                                    if !pages.is_empty() {
+                                        let b = std::sync::Arc::new(BgBatch {
+                                            pages,
+                                            cursor: std::sync::atomic::AtomicUsize::new(0),
+                                            active: std::sync::atomic::AtomicUsize::new(0),
+                                        });
+                                        st.batch = Some(b.clone());
+                                        BG_SYNC.wake_bg.notify_all();
+                                        BG_SYNC.done_cv.notify_all();
+                                        Some(b)
+                                    } else {
+                                        BG_SYNC.done_cv.notify_all();
+                                        let poll_us: u64 = {
+                                            static US: std::sync::OnceLock<u64> =
+                                                std::sync::OnceLock::new();
+                                            *US.get_or_init(|| {
+                                                std::env::var("VICTORY_VK_SYNC_BG_POLL_US")
+                                                    .ok()
+                                                    .and_then(|v| v.trim().parse().ok())
+                                                    .unwrap_or(1500)
+                                            })
+                                        };
+                                        let _ = BG_SYNC.wake_bg.wait_timeout(
+                                            st,
+                                            std::time::Duration::from_micros(poll_us),
+                                        );
+                                        None
+                                    }
                                 } else {
-                                    BG_SYNC.done_cv.notify_all();
-                                    let poll_us: u64 = {
-                                        static US: std::sync::OnceLock<u64> =
-                                            std::sync::OnceLock::new();
-                                        *US.get_or_init(|| {
-                                            std::env::var("VICTORY_VK_SYNC_BG_POLL_US")
-                                                .ok()
-                                                .and_then(|v| v.trim().parse().ok())
-                                                .unwrap_or(1500)
-                                        })
-                                    };
-                                    let _ = BG_SYNC
-                                        .wake_bg
-                                        .wait_timeout(st, std::time::Duration::from_micros(poll_us));
+                                    drop(st);
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
                                     None
                                 }
                             } else {
-                                drop(st);
-                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                let _ = BG_SYNC
+                                    .wake_bg
+                                    .wait_timeout(st, std::time::Duration::from_millis(2));
                                 None
                             }
-                        } else {
-                            let _ = BG_SYNC
-                                .wake_bg
-                                .wait_timeout(st, std::time::Duration::from_millis(2));
-                            None
+                        };
+                        if let Some(b) = batch {
+                            drain_bg_batch(&b, true);
                         }
-                    };
-                    if let Some(b) = batch {
-                        drain_bg_batch(&b, true);
                     }
                 });
         }
@@ -839,21 +847,22 @@ fn sync_heaps_vk_with(threads: usize) {
                 .collect(),
             None => {
                 cpu_writes.clear();
-                let mut out: Vec<(usize, usize, u8)> = if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
-                    Vec::new()
-                } else {
-                    cpu_writes
-                        .iter()
-                        .filter_map(|r| {
-                            let (from, to) = (r.start.max(start), r.end.min(end));
-                            (from < to).then_some((
-                                from as usize,
-                                to as usize,
-                                crate::vram_home::DESC_PAGE,
-                            ))
-                        })
-                        .collect()
-                };
+                let mut out: Vec<(usize, usize, u8)> =
+                    if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
+                        Vec::new()
+                    } else {
+                        cpu_writes
+                            .iter()
+                            .filter_map(|r| {
+                                let (from, to) = (r.start.max(start), r.end.min(end));
+                                (from < to).then_some((
+                                    from as usize,
+                                    to as usize,
+                                    crate::vram_home::DESC_PAGE,
+                                ))
+                            })
+                            .collect()
+                    };
                 // Wave 39: if a shader-visible heap straddles into the Vulkan
                 // Class A `MEM_WRITE_WATCH` ring (`VICTORY_VK_RING_HOME=1`),
                 // query hardware PTE dirty pages on the ring overlap via
@@ -906,12 +915,14 @@ fn sync_heaps_vk_with(threads: usize) {
         // A dynamic cursor (chunks of 8 pages, as `drain_bg_batch`): a thread
         // that draws slow pages doesn't hold the rest up.
         let cursor = std::sync::atomic::AtomicUsize::new(0);
-        victory_vk::mem::release::run_parallel(threads, |_tid, _nthreads| loop {
-            let lo = cursor.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
-            if lo >= len {
-                break;
+        victory_vk::mem::release::run_parallel(threads, |_tid, _nthreads| {
+            loop {
+                let lo = cursor.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                if lo >= len {
+                    break;
+                }
+                sync_pages(&work[lo..(lo + 8).min(len)]);
             }
-            sync_pages(&work[lo..(lo + 8).min(len)]);
         });
     } else {
         sync_pages(&work);
@@ -1037,7 +1048,8 @@ fn sync_pages(pages: &[SyncPage]) {
     let mut stack_buf = [0u8; crate::watch::PAGE];
     let mut heap_buf: Vec<u8> = Vec::new();
     let mut snap = crate::vkdesc::addr_snapshot();
-    let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     for p in pages {
         // SAFETY: registered heaps are live (removed when dropped); the
         // caller holds the list's read lock until every page is done.
@@ -1135,12 +1147,8 @@ fn sync_pages(pages: &[SyncPage]) {
             };
             if let Some(record) = page_bytes.get(off..off + step as usize) {
                 let ts = std::time::Instant::now();
-                let changed = crate::vkdesc::sync_record_with_snap(
-                    heap,
-                    index as u32,
-                    record,
-                    snap.as_mut(),
-                );
+                let changed =
+                    crate::vkdesc::sync_record_with_snap(heap, index as u32, record, snap.as_mut());
                 let dt = ts.elapsed().as_nanos() as u64;
                 if changed {
                     chg_ns += dt;

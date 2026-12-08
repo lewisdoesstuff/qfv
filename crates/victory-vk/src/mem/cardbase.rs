@@ -12,8 +12,8 @@
 //! later). `VICTORY_VK_CARD_BASE=0` turns it off.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 use victory_mem::{PAGE, PhysPage};
@@ -110,7 +110,10 @@ type Pending = HashMap<PhysPage, (Arc<CardBase>, usize)>;
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// Makes the read for `pages` (pool offsets known), or `None`.
-pub(crate) fn make(dev: &crate::device::Device, mut pages: Vec<(PhysPage, u64)>) -> Option<Arc<CardBase>> {
+pub(crate) fn make(
+    dev: &crate::device::Device,
+    mut pages: Vec<(PhysPage, u64)>,
+) -> Option<Arc<CardBase>> {
     if pages.is_empty() {
         return None;
     }
@@ -187,9 +190,11 @@ fn keep_bytes(b: &CardBase, i: usize, p: PhysPage) {
         return;
     }
     // SAFETY: as `hashes`.
-    let bytes = unsafe { std::slice::from_raw_parts(b.buf.mapped.add(i * PAGE as usize), PAGE as usize) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(b.buf.mapped.add(i * PAGE as usize), PAGE as usize) };
     let mut g = BYTES.lock().unwrap_or_else(PoisonError::into_inner);
-    g.get_or_insert_with(Default::default).insert(p, bytes.into());
+    g.get_or_insert_with(Default::default)
+        .insert(p, bytes.into());
 }
 
 /// The card's bytes of `p` at its last claim, if kept (`words_on`).

@@ -256,7 +256,9 @@ const _: fn() = || {
 impl ViewCache {
     pub fn new() -> ViewCache {
         ViewCache {
-            shards: (0..SHARDS).map(|_| RwLock::new(Default::default())).collect(),
+            shards: (0..SHARDS)
+                .map(|_| RwLock::new(Default::default()))
+                .collect(),
             index: (0..INDEX_SHARDS)
                 .map(|_| PaddedIndex(Mutex::new(Index::default())))
                 .collect(),

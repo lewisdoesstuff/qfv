@@ -3029,7 +3029,13 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a slice-P root SRV in the TLAS slots"));
         }
         // (the lifted queries' structures are root SRVs too, [`SLOT_TLAS_BASE`])
-        let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
+        let root_srvs = self
+            .s
+            .root_srvs
+            .iter()
+            .chain(&self.s.root_tlas)
+            .map(|r| r.0)
+            .collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let mut record_srvs = std::mem::take(&mut self.s.record_srvs);
@@ -5481,7 +5487,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if self.rq.attr_loads.contains_key(&(b, i)) {
-            return self.emit_rq_attr_load(b, i).map_err(|w| unsupported(offset, w));
+            return self
+                .emit_rq_attr_load(b, i)
+                .map_err(|w| unsupported(offset, w));
         }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")

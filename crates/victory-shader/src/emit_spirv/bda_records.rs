@@ -214,7 +214,9 @@ fn psb_ptr(ctx: &mut EmitCtx<'_>, addr: u32, wide: bool) -> u32 {
     };
     let elem = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
     let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, elem);
-    let blk = ctx.w.emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
     let zero = ctx.w.const_u32(0);
     ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero])
 }
@@ -233,7 +235,9 @@ pub(crate) fn load_uvec4_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32) -> u32
     let u32_ty = ctx.w.ty_u32();
     let v4_ty = ctx.w.ty_vec(u32_ty, 4);
     let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, v4_ty);
-    let blk = ctx.w.emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
     let zero = ctx.w.const_u32(0);
     let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
     ctx.w
@@ -621,7 +625,8 @@ pub(crate) fn emit_bda_heap_load_words_masked(
     word_mask: u32,
 ) -> Vec<u32> {
     let view = emit_decode_heap_record(ctx, hdr.heap_base, slot, false);
-    let words = emit_resolve_words_masked(ctx, hdr.page_table, view, byte_offset, nwords, word_mask);
+    let words =
+        emit_resolve_words_masked(ctx, hdr.page_table, view, byte_offset, nwords, word_mask);
     words
         .into_iter()
         .enumerate()
@@ -678,7 +683,8 @@ pub(crate) fn emit_bda_heap_store_words(
     for &(i, _) in values {
         word_mask |= 1u32 << i;
     }
-    let words = emit_resolve_words_masked(ctx, hdr.page_table, view, byte_offset, last + 1, word_mask);
+    let words =
+        emit_resolve_words_masked(ctx, hdr.page_table, view, byte_offset, last + 1, word_mask);
     for &(i, value) in values {
         let w = words[i as usize];
         let a = pick(ctx, w.valid, w.addr, hdr.sink_write);
@@ -843,7 +849,6 @@ pub(crate) fn emit_bda_heap_cmpxchg_u32(
     emit_bda_heap_cmpxchg(ctx, hdr, slot, byte_offset, compare, new, false)
 }
 
-
 // ---------------------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------------------
@@ -897,7 +902,11 @@ mod tests {
             0x11 => 0xBBBB_0000_0000,
             _ => 0,
         };
-        let view = Decoded { addr: 0x10_0100, size: 0x1_0000, stride: 0 };
+        let view = Decoded {
+            addr: 0x10_0100,
+            size: 0x1_0000,
+            stride: 0,
+        };
         let some = Some(view);
         assert_eq!(resolve_host(some, 0, 4, table), Some(0xAAAA_0000_0100));
         // Past the page: the next page's own address, not a contiguous one.
@@ -905,24 +914,65 @@ mod tests {
         // Last dword in, first dword out.
         assert_eq!(resolve_host(some, 0xFFFC, 4, table), Some(0xBBBB_0000_00FC));
         assert_eq!(resolve_host(some, 0x1_0000, 4, table), None);
-        assert_eq!(resolve_host(some, u32::MAX - 1, 4, table), None, "no overflow");
+        assert_eq!(
+            resolve_host(some, u32::MAX - 1, 4, table),
+            None,
+            "no overflow"
+        );
         // Unmapped page, size 0, page index past the table.
-        assert_eq!(resolve_host(Some(Decoded { addr: 0x12_0000, ..view }), 0, 4, table), None);
-        assert_eq!(resolve_host(Some(Decoded { size: 0, ..view }), 0, 4, table), None);
+        assert_eq!(
+            resolve_host(
+                Some(Decoded {
+                    addr: 0x12_0000,
+                    ..view
+                }),
+                0,
+                4,
+                table
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_host(Some(Decoded { size: 0, ..view }), 0, 4, table),
+            None
+        );
         // (the title's heaps at 0x20_0000_0000 and 0x28_0000_0000 are inside the 512 GiB table)
         for inside in [0x20_0000_0000u64, 0x28_0000_0000] {
-            assert!(resolve_host(Some(Decoded { addr: inside, ..view }), 0, 4, |_| 1).is_some());
+            assert!(
+                resolve_host(
+                    Some(Decoded {
+                        addr: inside,
+                        ..view
+                    }),
+                    0,
+                    4,
+                    |_| 1
+                )
+                .is_some()
+            );
         }
-        let far = Decoded { addr: 1 << 39, ..view };
+        let far = Decoded {
+            addr: 1 << 39,
+            ..view
+        };
         assert_eq!(resolve_host(Some(far), 0, 4, |_| 1), None);
         assert_eq!(resolve_host(None, 0, 4, table), None);
         // A whole 16-byte span that would straddle a page is invalid (rows are
         // 16-aligned, so it never does); a vec4 read dword by dword is exact:
         // two dwords in page 0x10, two in page 0x11.
-        let near = Decoded { addr: 0x10_FFF8, size: 64, stride: 0 };
+        let near = Decoded {
+            addr: 0x10_FFF8,
+            size: 64,
+            stride: 0,
+        };
         assert_eq!(resolve_host(Some(near), 0, 16, table), None);
-        assert_eq!(resolve_host(Some(near), 0, 4, table), Some(0xAAAA_0000_FFF8));
-        let words: Vec<_> = (0..4).map(|k| resolve_word_host(Some(near), 0, k, table)).collect();
+        assert_eq!(
+            resolve_host(Some(near), 0, 4, table),
+            Some(0xAAAA_0000_FFF8)
+        );
+        let words: Vec<_> = (0..4)
+            .map(|k| resolve_word_host(Some(near), 0, k, table))
+            .collect();
         assert_eq!(
             words,
             [

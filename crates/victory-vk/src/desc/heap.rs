@@ -379,9 +379,7 @@ struct FastBufDesc {
 impl FastBufDesc {
     fn enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("VICTORY_VK_FAST_BUF_DESC").map_or(true, |v| v != "0")
-        })
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_FAST_BUF_DESC").map_or(true, |v| v != "0"))
     }
 
     #[inline]
@@ -1116,17 +1114,25 @@ impl Heap {
         // Wave 19B: per-thread 256-entry direct-mapped cache (~10 KiB, L1-resident)
         // for `(address, len, format_raw, writable)` -> descriptor bytes, avoiding
         // repeated `vkGetDescriptorEXT` driver calls for hot typed buffer views.
-        let key = (address, len, (format.as_raw() as u64) << 1 | u64::from(writable));
-        let idx = ((address >> 4) ^ (len >> 4) ^ key.2.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize
+        let key = (
+            address,
+            len,
+            (format.as_raw() as u64) << 1 | u64::from(writable),
+        );
+        let idx = ((address >> 4) ^ (len >> 4) ^ key.2.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            as usize
             & 255;
         thread_local! {
             static TEXEL_CACHE: std::cell::RefCell<Box<[((u64, u64, u64), [u8; 16])]>> =
                 std::cell::RefCell::new(vec![((0, 0, 0), [0u8; 16]); 256].into_boxed_slice());
         }
-        let cached = TEXEL_CACHE.try_with(|c| {
-            let e = c.borrow()[idx];
-            (e.0 == key).then_some(e.1)
-        }).ok().flatten();
+        let cached = TEXEL_CACHE
+            .try_with(|c| {
+                let e = c.borrow()[idx];
+                (e.0 == key).then_some(e.1)
+            })
+            .ok()
+            .flatten();
         if let Some(hit) = cached {
             return hit;
         }
@@ -1269,12 +1275,15 @@ impl Heap {
                         v[2] += 1;
                     }
                     if v[0] >= 256 {
-                        CBV_ALIGN_STATS[0].fetch_add(u64::from(v[0]), std::sync::atomic::Ordering::Relaxed);
+                        CBV_ALIGN_STATS[0]
+                            .fetch_add(u64::from(v[0]), std::sync::atomic::Ordering::Relaxed);
                         if v[1] != 0 {
-                            CBV_ALIGN_STATS[1].fetch_add(u64::from(v[1]), std::sync::atomic::Ordering::Relaxed);
+                            CBV_ALIGN_STATS[1]
+                                .fetch_add(u64::from(v[1]), std::sync::atomic::Ordering::Relaxed);
                         }
                         if v[2] != 0 {
-                            CBV_ALIGN_STATS[2].fetch_add(u64::from(v[2]), std::sync::atomic::Ordering::Relaxed);
+                            CBV_ALIGN_STATS[2]
+                                .fetch_add(u64::from(v[2]), std::sync::atomic::Ordering::Relaxed);
                         }
                         c.set([0, 0, 0]);
                     } else {
@@ -1314,7 +1323,11 @@ impl Heap {
                 }
             }
             BufferDesc::Cbv { .. } => tmp = self.nulls[NullKind::Uniform.index()],
-            BufferDesc::Storage { address, len, writable } if len > 0 => {
+            BufferDesc::Storage {
+                address,
+                len,
+                writable,
+            } if len > 0 => {
                 if address % 16 != 0 {
                     let i = usize::from(writable);
                     thread_local! {
@@ -1328,7 +1341,10 @@ impl Heap {
                                 let delta = u64::from(v[i]);
                                 v[i] = 0;
                                 c.set(v);
-                                Some(MISALIGNED_SSBO[i].fetch_add(delta, std::sync::atomic::Ordering::Relaxed))
+                                Some(
+                                    MISALIGNED_SSBO[i]
+                                        .fetch_add(delta, std::sync::atomic::Ordering::Relaxed),
+                                )
                             } else {
                                 c.set(v);
                                 None
@@ -2146,7 +2162,11 @@ impl StridesTable {
         // Prefer HOST_CACHED so `copy_slots` and unchanged-skip in `set` read
         // from CPU L1/L2/L3 cache instead of uncached write-combined BAR memory.
         let buf = dev
-            .buffer(STRIDES_BYTES, usage, host | vk::MemoryPropertyFlags::HOST_CACHED)
+            .buffer(
+                STRIDES_BYTES,
+                usage,
+                host | vk::MemoryPropertyFlags::HOST_CACHED,
+            )
             .or_else(|_| dev.buffer(STRIDES_BYTES, usage, host))
             .map_err(buf_err)?;
         // Every allocation is zero-filled before first use.

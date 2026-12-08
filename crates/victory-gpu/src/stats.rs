@@ -1113,7 +1113,10 @@ mod tests {
         for level in 2..=3 {
             lines(&snap(), level, AbSlot::Off, &mut out);
             // Every line from the third on but the graph's and RES is a line of two cells.
-            for l in out[2..out.len() - 1].iter().filter(|l| !l.text.starts_with("RES")) {
+            for l in out[2..out.len() - 1]
+                .iter()
+                .filter(|l| !l.text.starts_with("RES"))
+            {
                 let second = l.text.char_indices().find(|&(i, c)| i >= COL2 && c != ' ');
                 let (at, _) = second.unwrap();
                 assert_eq!(at, COL2, "{:?}", l.text);

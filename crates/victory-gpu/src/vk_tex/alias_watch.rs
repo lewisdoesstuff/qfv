@@ -115,8 +115,9 @@ fn span_of(a: &VkTexture) -> Option<Span> {
     if g.address == 0 {
         return None;
     }
-    let bytes = victory_vk::fmt::from_dxgi(g.dxgi)
-        .map_or(0, |f| victory_vk::fmt::level_bytes(&f, g.extent.0, g.extent.1, 1));
+    let bytes = victory_vk::fmt::from_dxgi(g.dxgi).map_or(0, |f| {
+        victory_vk::fmt::level_bytes(&f, g.extent.0, g.extent.1, 1)
+    });
     Some(Span {
         start: g.address,
         end: g.address + bytes.max(1),
@@ -169,19 +170,28 @@ fn list(t: &Textures, frame: u64) {
         };
         let wphys = phys_pages(ws);
         let mut hits: Vec<usize> = (0..live.len())
-            .filter(|&i| i != w && spans[i].is_some_and(|s| overlaps((s.start, s.end), (ws.start, ws.end))))
+            .filter(|&i| {
+                i != w && spans[i].is_some_and(|s| overlaps((s.start, s.end), (ws.start, ws.end)))
+            })
             .collect();
         hits.sort_by_key(|&i| spans[i].map_or(0, |s| s.start));
         tracing::info!(
             "alias watch frame {frame}: {} | {} overlapping live textures{}",
             describe(card, &live[w], ws, &wphys, &wphys),
             hits.len(),
-            if hits.len() > MAX_LISTED { format!(" (first {MAX_LISTED} listed)") } else { String::new() }
+            if hits.len() > MAX_LISTED {
+                format!(" (first {MAX_LISTED} listed)")
+            } else {
+                String::new()
+            }
         );
         for &i in hits.iter().take(MAX_LISTED) {
             let s = spans[i].expect("filtered");
             let phys = phys_pages(s);
-            tracing::info!("alias watch frame {frame}:   {}", describe(card, &live[i], s, &phys, &wphys));
+            tracing::info!(
+                "alias watch frame {frame}:   {}",
+                describe(card, &live[i], s, &phys, &wphys)
+            );
         }
     }
 }
@@ -200,9 +210,16 @@ fn describe(
     let d = &image.desc;
     let shared = phys.intersection(watched_phys).count();
     let capped = (s.end - s.start).div_ceil(PAGE) > MAX_PAGES;
-    let (writes, last) = crate::vklist::flip::writes_detail(a.id()).map_or(([0; 3], [0; 3]), |(_, n, f)| (n, f));
+    let (writes, last) =
+        crate::vklist::flip::writes_detail(a.id()).map_or(([0; 3], [0; 3]), |(_, n, f)| (n, f));
     let sampled = card
-        .and_then(|c| c.policy().last_uses(&[a.texture_id()]).first().copied().flatten())
+        .and_then(|c| {
+            c.policy()
+                .last_uses(&[a.texture_id()])
+                .first()
+                .copied()
+                .flatten()
+        })
         .map_or("never".to_string(), |u| u.to_string());
     format!(
         "t{} key {:?} dxgi {} {}x{}x{} mips {} layers {} usage {:#x} range {:#x}..{:#x} ({}) {} \

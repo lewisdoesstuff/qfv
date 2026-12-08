@@ -308,7 +308,11 @@ impl GpuDetileParams {
     /// destination. Both are 4-byte aligned.
     ///
     /// [`words`]: GpuDetileParams::words
-    pub fn to_bytes_bda(&self, src_address: u64, dst_address: u64) -> [u8; PUSH_BYTES_BDA as usize] {
+    pub fn to_bytes_bda(
+        &self,
+        src_address: u64,
+        dst_address: u64,
+    ) -> [u8; PUSH_BYTES_BDA as usize] {
         let mut out = [0u8; PUSH_BYTES_BDA as usize];
         let tail = [
             src_address as u32,
@@ -316,7 +320,10 @@ impl GpuDetileParams {
             dst_address as u32,
             (dst_address >> 32) as u32,
         ];
-        for (chunk, w) in out.chunks_exact_mut(4).zip(self.words().into_iter().chain(tail)) {
+        for (chunk, w) in out
+            .chunks_exact_mut(4)
+            .zip(self.words().into_iter().chain(tail))
+        {
             chunk.copy_from_slice(&w.to_ne_bytes());
         }
         out
@@ -1291,7 +1298,8 @@ mod tests {
                     for mip in 0..layout.mips.len() as u32 {
                         let m = layout.mips[mip as usize];
                         let pitch = (m.width * bpp).next_multiple_of(4);
-                        let mut p = GpuDetileParams::for_layout(&layout, mip, 0, 0, 0, pitch).unwrap();
+                        let mut p =
+                            GpuDetileParams::for_layout(&layout, mip, 0, 0, 0, pitch).unwrap();
                         p.swizzle_mode = formats::Swizzle::SW_64KB_S_X.0;
                         p.pipe_bank_xor = xor;
                         let gpu = ref_detile(&p, &permuted);
@@ -1302,7 +1310,11 @@ mod tests {
                         let n = (m.width * bpp) as usize;
                         for y in 0..m.height as usize {
                             let row = y * pitch as usize;
-                            assert_eq!(&gpu[row..row + n], &cpu[row..row + n], "xor {xor} mip {mip} row {y}");
+                            assert_eq!(
+                                &gpu[row..row + n],
+                                &cpu[row..row + n],
+                                "xor {xor} mip {mip} row {y}"
+                            );
                         }
                     }
                 }
@@ -1354,7 +1366,10 @@ mod tests {
         let mut max_result = 0;
         while at < w.len() {
             let (count, opcode) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
-            assert!(count >= 1 && at + count <= w.len(), "instruction at word {at}");
+            assert!(
+                count >= 1 && at + count <= w.len(),
+                "instruction at word {at}"
+            );
             match opcode {
                 17 => caps += 1,
                 15 => entries += 1,
@@ -1373,7 +1388,10 @@ mod tests {
         assert_eq!(at, w.len(), "instruction stream ends on a word boundary");
         assert_eq!(last, 56, "ends with OpFunctionEnd");
         assert_eq!((caps, entries, local_size), (want_caps, 1, true));
-        assert!(max_result < bound, "ids {max_result} below the bound {bound}");
+        assert!(
+            max_result < bound,
+            "ids {max_result} below the bound {bound}"
+        );
     }
 
     #[test]
@@ -1382,6 +1400,9 @@ mod tests {
         let layout = make_layout(formats::Swizzle::SW_4KB_D, 40, 9, 1, 1, 8);
         let p = GpuDetileParams::for_layout(&layout, 0, 0, 0, 0, 320).unwrap();
         assert_eq!(p.groups(), [10, 2]);
-        assert_eq!(u32::from_ne_bytes(p.to_bytes()[12..16].try_into().unwrap()), 8);
+        assert_eq!(
+            u32::from_ne_bytes(p.to_bytes()[12..16].try_into().unwrap()),
+            8
+        );
     }
 }

@@ -102,12 +102,7 @@ impl Queues {
     /// The queues of a device made with `find`'s answer (`count` queues of
     /// `family`, plus an optional dedicated compute-only `bg_family` with 1
     /// queue).
-    pub fn get(
-        device: &ash::Device,
-        family: u32,
-        count: u32,
-        bg_family: Option<u32>,
-    ) -> Queues {
+    pub fn get(device: &ash::Device, family: u32, count: u32, bg_family: Option<u32>) -> Queues {
         // SAFETY: queues the device was made with.
         let q = |i: u32| unsafe { device.get_device_queue(family, i.min(count.max(1) - 1)) };
         let (background, background_family, present) = match bg_family {

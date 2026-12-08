@@ -17,10 +17,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use super::{
+    HEAP_SET, ROOT_VIEW_SET, SAMPLER_HEAP_SET, SpirvLayout, SpirvRootViewKind, emit_shader,
+};
 use crate::emit::bitcode::{Attr, Bin, Cast, Term, Ty, V, pred};
 use crate::emit::container::SigElement;
 use crate::emit::shader::Shader;
-use super::{HEAP_SET, ROOT_VIEW_SET, SAMPLER_HEAP_SET, SpirvLayout, SpirvRootViewKind, emit_shader};
 
 /// SPIR-V 1.6 registry values, independent of `writer.rs`.
 mod reg {
@@ -224,8 +226,13 @@ fn module_section(opcode: u16) -> Option<Section> {
         OP_EXECUTION_MODE | OP_EXECUTION_MODE_ID => ExecutionMode,
         OP_SOURCE_CONTINUED | OP_SOURCE | OP_SOURCE_EXTENSION | OP_NAME | OP_MEMBER_NAME
         | OP_STRING => Debug,
-        OP_DECORATE | OP_MEMBER_DECORATE | OP_DECORATION_GROUP | OP_GROUP_DECORATE
-        | OP_GROUP_MEMBER_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING => Annotation,
+        OP_DECORATE
+        | OP_MEMBER_DECORATE
+        | OP_DECORATION_GROUP
+        | OP_GROUP_DECORATE
+        | OP_GROUP_MEMBER_DECORATE
+        | OP_DECORATE_ID
+        | OP_DECORATE_STRING => Annotation,
         19..=39 | 41..=52 | OP_TYPE_RAY_QUERY_KHR | OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
             TypesGlobals
         }
@@ -248,15 +255,48 @@ enum Res {
 
 fn result_kind(opcode: u16) -> Res {
     match opcode {
-        OP_NOP | OP_SOURCE_CONTINUED | OP_SOURCE | OP_SOURCE_EXTENSION | OP_NAME
-        | OP_MEMBER_NAME | OP_LINE | OP_EXTENSION | OP_MEMORY_MODEL | OP_ENTRY_POINT
-        | OP_EXECUTION_MODE | OP_CAPABILITY | OP_TYPE_FORWARD_POINTER | OP_FUNCTION_END
-        | OP_STORE | 63 | 64 | OP_DECORATE | OP_MEMBER_DECORATE | OP_GROUP_DECORATE
-        | OP_GROUP_MEMBER_DECORATE | OP_IMAGE_WRITE | OP_EMIT_VERTEX | OP_END_PRIMITIVE
-        | 220 | 221 | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER | OP_ATOMIC_STORE
-        | OP_LOOP_MERGE | OP_SELECTION_MERGE | OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH
-        | OP_KILL | OP_RETURN | OP_RETURN_VALUE | OP_UNREACHABLE | OP_EXECUTION_MODE_ID
-        | OP_DECORATE_ID | OP_DECORATE_STRING | OP_SET_MESH_OUTPUTS_EXT
+        OP_NOP
+        | OP_SOURCE_CONTINUED
+        | OP_SOURCE
+        | OP_SOURCE_EXTENSION
+        | OP_NAME
+        | OP_MEMBER_NAME
+        | OP_LINE
+        | OP_EXTENSION
+        | OP_MEMORY_MODEL
+        | OP_ENTRY_POINT
+        | OP_EXECUTION_MODE
+        | OP_CAPABILITY
+        | OP_TYPE_FORWARD_POINTER
+        | OP_FUNCTION_END
+        | OP_STORE
+        | 63
+        | 64
+        | OP_DECORATE
+        | OP_MEMBER_DECORATE
+        | OP_GROUP_DECORATE
+        | OP_GROUP_MEMBER_DECORATE
+        | OP_IMAGE_WRITE
+        | OP_EMIT_VERTEX
+        | OP_END_PRIMITIVE
+        | 220
+        | 221
+        | OP_CONTROL_BARRIER
+        | OP_MEMORY_BARRIER
+        | OP_ATOMIC_STORE
+        | OP_LOOP_MERGE
+        | OP_SELECTION_MERGE
+        | OP_BRANCH
+        | OP_BRANCH_CONDITIONAL
+        | OP_SWITCH
+        | OP_KILL
+        | OP_RETURN
+        | OP_RETURN_VALUE
+        | OP_UNREACHABLE
+        | OP_EXECUTION_MODE_ID
+        | OP_DECORATE_ID
+        | OP_DECORATE_STRING
+        | OP_SET_MESH_OUTPUTS_EXT
         | OP_DEMOTE_TO_HELPER_INVOCATION
         | OP_RAY_QUERY_INITIALIZE_KHR
         | OP_RAY_QUERY_TERMINATE_KHR
@@ -273,9 +313,26 @@ fn result_kind(opcode: u16) -> Res {
         | OP_RAY_QUERY_PROCEED_KHR
         | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
         | 6016..=6032 => Res::Typed,
-        OP_UNDEF | OP_EXT_INST | 41..=46 | 48..=52 | OP_FUNCTION | OP_FUNCTION_PARAMETER
-        | 57 | 59..=61 | 65..=70 | 77..=84 | 86..=98 | 100..=107 | 109..=124 | 126..=152
-        | 154..=157 | 164..=215 | 227 | 229..=242 | OP_PHI | 333..=368
+        OP_UNDEF
+        | OP_EXT_INST
+        | 41..=46
+        | 48..=52
+        | OP_FUNCTION
+        | OP_FUNCTION_PARAMETER
+        | 57
+        | 59..=61
+        | 65..=70
+        | 77..=84
+        | 86..=98
+        | 100..=107
+        | 109..=124
+        | 126..=152
+        | 154..=157
+        | 164..=215
+        | 227
+        | 229..=242
+        | OP_PHI
+        | 333..=368
         | OP_IS_HELPER_INVOCATION_EXT => Res::Typed,
         _ => Res::Unknown,
     }
@@ -302,9 +359,10 @@ struct Inst<'a> {
 }
 
 fn word(ins: &Inst, i: usize) -> Result<u32, String> {
-    ins.words.get(i).copied().ok_or_else(|| {
-        format!("word {}: opcode {} has no operand {i}", ins.at, ins.op)
-    })
+    ins.words
+        .get(i)
+        .copied()
+        .ok_or_else(|| format!("word {}: opcode {} has no operand {i}", ins.at, ins.op))
 }
 
 /// Splits the stream after the header into instructions, checking that each
@@ -325,7 +383,11 @@ fn decode(words: &[u32]) -> Result<Vec<Inst<'_>>, String> {
                 words.len() - at
             ));
         }
-        out.push(Inst { at, op: opcode, words: &words[at..at + count] });
+        out.push(Inst {
+            at,
+            op: opcode,
+            words: &words[at..at + count],
+        });
         at += count;
     }
     Ok(out)
@@ -336,10 +398,16 @@ fn decode(words: &[u32]) -> Result<Vec<Inst<'_>>, String> {
 fn define(ids: &mut HashSet<u32>, ins: &Inst, typed: bool, bound: u32) -> Result<(), String> {
     let id = word(ins, if typed { 2 } else { 1 })?;
     if id == 0 || id >= bound {
-        return Err(format!("word {}: result id {id} is outside 1..{bound}", ins.at));
+        return Err(format!(
+            "word {}: result id {id} is outside 1..{bound}",
+            ins.at
+        ));
     }
     if !ids.insert(id) {
-        return Err(format!("word {}: result id {id} defined twice (SSA)", ins.at));
+        return Err(format!(
+            "word {}: result id {id} defined twice (SSA)",
+            ins.at
+        ));
     }
     Ok(())
 }
@@ -357,7 +425,9 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
         .count();
     let rest = &body[1 + params..body.len() - 1];
     if rest.first().map(|i| i.op) != Some(OP_LABEL) {
-        return Err(format!("function %{fn_id}: body does not start with OpLabel"));
+        return Err(format!(
+            "function %{fn_id}: body does not start with OpLabel"
+        ));
     }
 
     let mut blocks: Vec<(u32, Vec<&Inst>)> = Vec::new();
@@ -365,11 +435,17 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
         match ins.op {
             OP_LABEL => blocks.push((word(ins, 1)?, Vec::new())),
             OP_FUNCTION_PARAMETER => {
-                return Err(format!("word {}: OpFunctionParameter inside a block", ins.at));
+                return Err(format!(
+                    "word {}: OpFunctionParameter inside a block",
+                    ins.at
+                ));
             }
             _ => {
                 let Some(cur) = blocks.last_mut() else {
-                    return Err(format!("word {}: instruction before the first OpLabel", ins.at));
+                    return Err(format!(
+                        "word {}: instruction before the first OpLabel",
+                        ins.at
+                    ));
                 };
                 cur.1.push(ins);
             }
@@ -382,7 +458,9 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
 
     for (label, insts) in &blocks {
         let Some(term) = insts.last() else {
-            return Err(format!("block %{label} has no instructions, so no terminator"));
+            return Err(format!(
+                "block %{label} has no instructions, so no terminator"
+            ));
         };
         if !is_terminator(term.op) {
             return Err(format!(
@@ -411,7 +489,10 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
         for ins in insts.iter() {
             if ins.op == OP_PHI {
                 if body_started {
-                    return Err(format!("word {}: OpPhi after a non-phi instruction in %{label}", ins.at));
+                    return Err(format!(
+                        "word {}: OpPhi after a non-phi instruction in %{label}",
+                        ins.at
+                    ));
                 }
             } else {
                 body_started = true;
@@ -453,7 +534,10 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
                 let mut t = vec![word(term, 2)?];
                 let pairs = term.words.len() - 3;
                 if pairs % 2 != 0 {
-                    return Err(format!("word {}: OpSwitch literal without a target", term.at));
+                    return Err(format!(
+                        "word {}: OpSwitch literal without a target",
+                        term.at
+                    ));
                 }
                 let mut j = 4;
                 while j < term.words.len() {
@@ -472,7 +556,10 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
                 ));
             }
             if t == entry {
-                return Err(format!("word {}: the entry block %{entry} is a branch target", term.at));
+                return Err(format!(
+                    "word {}: the entry block %{entry} is a branch target",
+                    term.at
+                ));
             }
             preds.entry(t).or_default().insert(*label);
         }
@@ -484,14 +571,20 @@ fn validate_function(body: &[Inst]) -> Result<(), String> {
         for ins in insts.iter().filter(|i| i.op == OP_PHI) {
             let n = ins.words.len();
             if n < 5 || (n - 3) % 2 != 0 {
-                return Err(format!("word {}: OpPhi needs one or more (value, parent) pairs", ins.at));
+                return Err(format!(
+                    "word {}: OpPhi needs one or more (value, parent) pairs",
+                    ins.at
+                ));
             }
             let mut parents = BTreeSet::new();
             let mut j = 4;
             while j < n {
                 let p = ins.words[j];
                 if !labels.contains(&p) {
-                    return Err(format!("word {}: OpPhi parent %{p} is not a label of this function", ins.at));
+                    return Err(format!(
+                        "word {}: OpPhi parent %{p} is not a label of this function",
+                        ins.at
+                    ));
                 }
                 if !parents.insert(p) {
                     return Err(format!("word {}: OpPhi lists parent %{p} twice", ins.at));
@@ -582,14 +675,19 @@ fn validate_ray_query(insts: &[Inst], caps: &BTreeSet<u32>) -> Result<(), String
 /// structural error; `Err` names the first one found, with its word offset.
 pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
     if words.len() < 5 {
-        return Err(format!("module is {} words; the header alone is 5", words.len()));
+        return Err(format!(
+            "module is {} words; the header alone is 5",
+            words.len()
+        ));
     }
     let (magic, version, bound, schema) = (words[0], words[1], words[3], words[4]);
     if magic != MAGIC {
         return Err(format!("bad magic 0x{magic:08x}, want 0x{MAGIC:08x}"));
     }
     if version != VERSION_1_6 {
-        return Err(format!("version 0x{version:08x}, want SPIR-V 1.6 (0x{VERSION_1_6:08x})"));
+        return Err(format!(
+            "version 0x{version:08x}, want SPIR-V 1.6 (0x{VERSION_1_6:08x})"
+        ));
     }
     if bound == 0 {
         return Err("bound is 0: result IDs run from 1".into());
@@ -678,9 +776,8 @@ pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
                 }
                 Section::TypesGlobals
             }
-            other => module_section(other).ok_or_else(|| {
-                format!("word {}: opcode {other} outside any function", ins.at)
-            })?,
+            other => module_section(other)
+                .ok_or_else(|| format!("word {}: opcode {other} outside any function", ins.at))?,
         };
         if let Some(prev) = section {
             if sec < prev {
@@ -709,12 +806,18 @@ pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
         }
     }
     if let Some(start) = open {
-        return Err(format!("OpFunction at word {} has no OpFunctionEnd", insts[start].at));
+        return Err(format!(
+            "OpFunction at word {} has no OpFunctionEnd",
+            insts[start].at
+        ));
     }
 
     // Module-wide requirements.
     if addressing.len() != 1 {
-        return Err(format!("{} OpMemoryModel instructions, want exactly 1", addressing.len()));
+        return Err(format!(
+            "{} OpMemoryModel instructions, want exactly 1",
+            addressing.len()
+        ));
     }
     if !caps.contains(&CAP_SHADER) {
         return Err("no Shader capability".into());
@@ -735,7 +838,9 @@ pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
             _ => continue,
         };
         if !caps.contains(&need) {
-            return Err(format!("word {at}: OpTypeInt {width} needs capability {need}"));
+            return Err(format!(
+                "word {at}: OpTypeInt {width} needs capability {need}"
+            ));
         }
     }
     for &(at, width) in &float_types {
@@ -745,13 +850,17 @@ pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
             _ => continue,
         };
         if !caps.contains(&need) {
-            return Err(format!("word {at}: OpTypeFloat {width} needs capability {need}"));
+            return Err(format!(
+                "word {at}: OpTypeFloat {width} needs capability {need}"
+            ));
         }
     }
     validate_ray_query(&insts, &caps)?;
     for &(at, set) in &ext_refs {
         if !ext_sets.contains(&set) {
-            return Err(format!("word {at}: OpExtInst uses set id {set}, which no OpExtInstImport defines"));
+            return Err(format!(
+                "word {at}: OpExtInst uses set id {set}, which no OpExtInstImport defines"
+            ));
         }
     }
     if entry_points.is_empty() {
@@ -759,7 +868,9 @@ pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
     }
     for &(at, func) in &entry_points {
         if !functions.contains(&func) {
-            return Err(format!("word {at}: OpEntryPoint names %{func}, which is not an OpFunction"));
+            return Err(format!(
+                "word {at}: OpEntryPoint names %{func}, which is not an OpFunction"
+            ));
         }
     }
 
@@ -863,7 +974,10 @@ fn diamond_module(phi_operands: &[u32]) -> Vec<u32> {
 fn assert_invalid(words: &[u32], needle: &str) {
     match validate_spirv_structure(words) {
         Ok(()) => panic!("accepted an invalid module; expected an error mentioning {needle:?}"),
-        Err(e) => assert!(e.contains(needle), "error {e:?} does not mention {needle:?}"),
+        Err(e) => assert!(
+            e.contains(needle),
+            "error {e:?} does not mention {needle:?}"
+        ),
     }
 }
 
@@ -1092,7 +1206,10 @@ fn validator_checks_declared_capabilities() {
         5,
         &[
             op_words(OP_CAPABILITY, &[CAP_SHADER]),
-            op_words(OP_MEMORY_MODEL, &[ADDR_PHYSICAL_STORAGE_BUFFER_64, MEM_GLSL450]),
+            op_words(
+                OP_MEMORY_MODEL,
+                &[ADDR_PHYSICAL_STORAGE_BUFFER_64, MEM_GLSL450],
+            ),
             entry_point(EXEC_GL_COMPUTE, 1, "main"),
             op_words(OP_TYPE_VOID, &[2]),
             op_words(OP_TYPE_FUNCTION, &[3, 2]),
@@ -1169,7 +1286,14 @@ fn store_output(s: &mut Shader, block: usize, sig_id: u32, col: u8, value: V) {
     let sig = s.m.i32(sig_id);
     let row = s.m.i32(0);
     let c = s.m.i8(col);
-    s.op(block, "storeOutput.f32", Attr::NoUnwind, void, 5, &[sig, row, c, value]);
+    s.op(
+        block,
+        "storeOutput.f32",
+        Attr::NoUnwind,
+        void,
+        5,
+        &[sig, row, c, value],
+    );
 }
 
 /// Emits `s` and checks the result is structurally valid SPIR-V.
@@ -1188,7 +1312,10 @@ fn count_op(words: &[u32], opcode: u16) -> usize {
 }
 
 fn entry_model(words: &[u32]) -> Option<u32> {
-    insts_of(words).iter().find(|i| i.op == OP_ENTRY_POINT).and_then(|i| i.words.get(1).copied())
+    insts_of(words)
+        .iter()
+        .find(|i| i.op == OP_ENTRY_POINT)
+        .and_then(|i| i.words.get(1).copied())
 }
 
 fn exec_mode_literals(words: &[u32], mode: u32) -> Option<Vec<u32>> {
@@ -1199,17 +1326,21 @@ fn exec_mode_literals(words: &[u32], mode: u32) -> Option<Vec<u32>> {
 }
 
 fn has_const_bits(words: &[u32], bits: u32) -> bool {
-    insts_of(words).iter().any(|i| i.op == OP_CONSTANT && i.words.len() == 4 && i.words[3] == bits)
+    insts_of(words)
+        .iter()
+        .any(|i| i.op == OP_CONSTANT && i.words.len() == 4 && i.words[3] == bits)
 }
 
 fn has_capability(words: &[u32], cap: u32) -> bool {
-    insts_of(words).iter().any(|i| i.op == OP_CAPABILITY && i.words.get(1) == Some(&cap))
+    insts_of(words)
+        .iter()
+        .any(|i| i.op == OP_CAPABILITY && i.words.get(1) == Some(&cap))
 }
 
 fn has_decoration(words: &[u32], dec: u32, value: u32) -> bool {
-    insts_of(words)
-        .iter()
-        .any(|i| i.op == OP_DECORATE && i.words.get(2) == Some(&dec) && i.words.get(3) == Some(&value))
+    insts_of(words).iter().any(|i| {
+        i.op == OP_DECORATE && i.words.get(2) == Some(&dec) && i.words.get(3) == Some(&value)
+    })
 }
 
 // ---- Emitter tests ----
@@ -1232,9 +1363,13 @@ fn spirv_writer_header_smoke() {
 #[test]
 fn emit_pixel_constant_color() {
     let mut s = Shader::new(true);
-    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
     let entry = s.entry;
-    for (col, bits) in [F32_ONE, F32_HALF, F32_QUARTER, F32_ONE].into_iter().enumerate() {
+    for (col, bits) in [F32_ONE, F32_HALF, F32_QUARTER, F32_ONE]
+        .into_iter()
+        .enumerate()
+    {
         let value = s.m.f32(bits);
         store_output(&mut s, entry, 0, col as u8, value);
     }
@@ -1243,9 +1378,15 @@ fn emit_pixel_constant_color() {
     let words = compile(&mut s, &SpirvLayout::default());
     assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
     for bits in [F32_ONE, F32_HALF, F32_QUARTER] {
-        assert!(has_const_bits(&words, bits), "constant 0x{bits:08x} missing");
+        assert!(
+            has_const_bits(&words, bits),
+            "constant 0x{bits:08x} missing"
+        );
     }
-    assert!(count_op(&words, OP_STORE) >= 1, "no OpStore to the colour output");
+    assert!(
+        count_op(&words, OP_STORE) >= 1,
+        "no OpStore to the colour output"
+    );
 }
 
 /// `out[tid] = in[tid] + bitcast<f32>(user_data[0])`, with `in` the root SRV
@@ -1267,7 +1408,14 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
     // user data dword 0, read through the user-data CBV, reinterpreted as f32
     let ud = s.user_data_handle();
     let row = s.m.i32(0);
-    let cb = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf, 59, &[ud, row]);
+    let cb = s.op(
+        e,
+        "cbufferLoadLegacy.i32",
+        Attr::ReadOnly,
+        cbuf,
+        59,
+        &[ud, row],
+    );
     let word0 = s.m.extract(e, cb, 0);
     let addend = s.m.cast(e, Cast::Bitcast, word0, f32t);
 
@@ -1293,7 +1441,9 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
         Attr::NoUnwind,
         void,
         140,
-        &[dst, byte, undef_i, sum, undef_f, undef_f, undef_f, mask, align],
+        &[
+            dst, byte, undef_i, sum, undef_f, undef_f, undef_f, mask, align,
+        ],
     );
     s.m.terminate(e, Term::Ret);
 
@@ -1313,8 +1463,14 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
 fn emit_compute_add_buffer_bda() {
     let words = compute_add_buffer(false);
     assert_eq!(entry_model(&words), Some(EXEC_GL_COMPUTE));
-    assert_eq!(exec_mode_literals(&words, MODE_LOCAL_SIZE), Some(vec![64, 1, 1]));
-    assert!(count_op(&words, OP_F_ADD) >= 1, "Bin::Add on f32 should be OpFAdd");
+    assert_eq!(
+        exec_mode_literals(&words, MODE_LOCAL_SIZE),
+        Some(vec![64, 1, 1])
+    );
+    assert!(
+        count_op(&words, OP_F_ADD) >= 1,
+        "Bin::Add on f32 should be OpFAdd"
+    );
     assert!(
         count_op(&words, OP_CONVERT_U_TO_PTR) >= 1,
         "unbounded root views should be reached through PhysicalStorageBuffer addresses"
@@ -1325,8 +1481,14 @@ fn emit_compute_add_buffer_bda() {
 fn emit_compute_add_buffer_bounded() {
     let words = compute_add_buffer(true);
     assert_eq!(entry_model(&words), Some(EXEC_GL_COMPUTE));
-    assert_eq!(exec_mode_literals(&words, MODE_LOCAL_SIZE), Some(vec![64, 1, 1]));
-    assert!(count_op(&words, OP_F_ADD) >= 1, "Bin::Add on f32 should be OpFAdd");
+    assert_eq!(
+        exec_mode_literals(&words, MODE_LOCAL_SIZE),
+        Some(vec![64, 1, 1])
+    );
+    assert!(
+        count_op(&words, OP_F_ADD) >= 1,
+        "Bin::Add on f32 should be OpFAdd"
+    );
     assert!(
         has_decoration(&words, DEC_DESCRIPTOR_SET, ROOT_VIEW_SET),
         "bounded root views should be set-2 descriptors"
@@ -1341,9 +1503,12 @@ fn emit_compute_add_buffer_bounded() {
 #[test]
 fn emit_vertex_passthrough() {
     let mut s = Shader::new(false);
-    s.inputs.push(sig("POSITION", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
-    s.inputs.push(sig("SV_VertexID", 1, KIND_VERTEX_ID, COMP_I32, 1, 0b1));
-    s.outputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("POSITION", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("SV_VertexID", 1, KIND_VERTEX_ID, COMP_I32, 1, 0b1));
+    s.outputs
+        .push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let (f32t, i32t) = (s.t.f32, s.t.i32);
 
@@ -1362,19 +1527,28 @@ fn emit_vertex_passthrough() {
 
     let words = compile(&mut s, &SpirvLayout::default());
     assert_eq!(entry_model(&words), Some(EXEC_VERTEX));
-    assert!(has_decoration(&words, DEC_BUILTIN, BI_POSITION), "SV_Position is BuiltIn Position");
     assert!(
-        has_decoration(&words, DEC_BUILTIN, BI_VERTEX_INDEX) || has_decoration(&words, DEC_BUILTIN, BI_VERTEX_ID),
+        has_decoration(&words, DEC_BUILTIN, BI_POSITION),
+        "SV_Position is BuiltIn Position"
+    );
+    assert!(
+        has_decoration(&words, DEC_BUILTIN, BI_VERTEX_INDEX)
+            || has_decoration(&words, DEC_BUILTIN, BI_VERTEX_ID),
         "SV_VertexID needs a vertex-index BuiltIn"
     );
-    assert!(count_op(&words, OP_CONVERT_S_TO_F) >= 1, "SV_VertexID is converted to float");
+    assert!(
+        count_op(&words, OP_CONVERT_S_TO_F) >= 1,
+        "SV_VertexID is converted to float"
+    );
 }
 
 #[test]
 fn emit_control_flow_phi() {
     let mut s = Shader::new(true);
-    s.inputs.push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 2, 0b11));
-    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 2, 0b11));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let f32t = s.t.f32;
     let x = load_input(&mut s, e, f32t, 0, 0);
@@ -1407,7 +1581,10 @@ fn emit_control_flow_phi() {
     assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
     assert!(count_op(&words, OP_PHI) >= 1);
     assert_eq!(count_op(&words, OP_BRANCH_CONDITIONAL), 1);
-    assert!(count_op(&words, OP_F_ORD_GREATER_THAN) >= 1, "OGT compare should be OpFOrdGreaterThan");
+    assert!(
+        count_op(&words, OP_F_ORD_GREATER_THAN) >= 1,
+        "OGT compare should be OpFOrdGreaterThan"
+    );
     assert!(count_op(&words, OP_SELECT) >= 1);
 }
 
@@ -1422,9 +1599,24 @@ fn emit_subgroup_wave_ops() {
     let lane = s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
     let limit = s.m.i32(16);
     let low_lanes = s.m.cmp(e, pred::IULT, lane, limit);
-    let ballot_ty = s.m.named_struct("dx.types.fouri32", vec![i32t, i32t, i32t, i32t]);
-    let ballot = s.op(e, "waveActiveBallot", Attr::NoUnwind, ballot_ty, 116, &[low_lanes]);
-    let first = s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+    let ballot_ty =
+        s.m.named_struct("dx.types.fouri32", vec![i32t, i32t, i32t, i32t]);
+    let ballot = s.op(
+        e,
+        "waveActiveBallot",
+        Attr::NoUnwind,
+        ballot_ty,
+        116,
+        &[low_lanes],
+    );
+    let first = s.op(
+        e,
+        "waveReadLaneFirst.i32",
+        Attr::NoUnwind,
+        i32t,
+        118,
+        &[lane],
+    );
     // DXIL barrier mode 9 = SyncThreadGroup (1) | GroupSharedMemoryFence (8).
     let mode = s.m.i32(9);
     s.op(e, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -1445,7 +1637,9 @@ fn emit_subgroup_wave_ops() {
         Attr::NoUnwind,
         void,
         140,
-        &[uav, byte, undef_i, sum, undef_i, undef_i, undef_i, mask, align],
+        &[
+            uav, byte, undef_i, sum, undef_i, undef_i, undef_i, mask, align,
+        ],
     );
     s.m.terminate(e, Term::Ret);
 
@@ -1470,8 +1664,10 @@ fn emit_subgroup_wave_ops() {
 #[test]
 fn emit_texture_sample() {
     let mut s = Shader::new(true);
-    s.inputs.push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 2, 0b11));
-    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 2, 0b11));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
     s.samplers = 1;
     let e = s.entry;
     let (f32t, i32t, res) = (s.t.f32, s.t.i32, s.t.res_ret);
@@ -1505,8 +1701,14 @@ fn emit_texture_sample() {
     assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
     assert!(count_op(&words, OP_SAMPLED_IMAGE) >= 1);
     assert!(count_op(&words, OP_IMAGE_SAMPLE_IMPLICIT_LOD) >= 1);
-    assert!(has_decoration(&words, DEC_DESCRIPTOR_SET, HEAP_SET), "texture heap is set 0");
-    assert!(has_decoration(&words, DEC_DESCRIPTOR_SET, SAMPLER_HEAP_SET), "static sampler is in set 1");
+    assert!(
+        has_decoration(&words, DEC_DESCRIPTOR_SET, HEAP_SET),
+        "texture heap is set 0"
+    );
+    assert!(
+        has_decoration(&words, DEC_DESCRIPTOR_SET, SAMPLER_HEAP_SET),
+        "static sampler is in set 1"
+    );
 }
 
 #[test]
@@ -1677,12 +1879,18 @@ fn corpus_sweep_200() {
                         if let Err(e) = kit.validate_spirv_module(&words) {
                             let msg = e
                                 .lines()
-                                .find(|l| !l.contains("validation error") && !l.contains("vkCreateShaderModule") && !l.trim().is_empty())
+                                .find(|l| {
+                                    !l.contains("validation error")
+                                        && !l.contains("vkCreateShaderModule")
+                                        && !l.trim().is_empty()
+                                })
                                 .unwrap_or(&e)
                                 .chars()
                                 .take(100)
                                 .collect::<String>();
-                            *vvl_errs.entry(format!("{:?}: {msg}", host.stage)).or_default() += 1;
+                            *vvl_errs
+                                .entry(format!("{:?}: {msg}", host.stage))
+                                .or_default() += 1;
                             continue;
                         }
                     }
@@ -1722,9 +1930,12 @@ fn corpus_sweep_200() {
 #[test]
 fn emit_vertex_invariant_position_and_instance_id_base() {
     let mut s = Shader::new(false);
-    s.inputs.push(sig("POSITION", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
-    s.inputs.push(sig("SV_InstanceID", 1, KIND_INSTANCE_ID, COMP_I32, 1, 0b1));
-    s.outputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("POSITION", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("SV_InstanceID", 1, KIND_INSTANCE_ID, COMP_I32, 1, 0b1));
+    s.outputs
+        .push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let (f32t, i32t) = (s.t.f32, s.t.i32);
     let mut p = Vec::new();
@@ -1748,10 +1959,18 @@ fn emit_vertex_invariant_position_and_instance_id_base() {
         .filter(|i| i.op == OP_DECORATE && i.words.get(2) == Some(&DEC_INVARIANT))
         .map(|i| i.words[1])
         .collect();
-    assert_eq!(invariant.len(), 1, "exactly the Position output is Invariant");
+    assert_eq!(
+        invariant.len(),
+        1,
+        "exactly the Position output is Invariant"
+    );
     let pos_var = insts
         .iter()
-        .find(|i| i.op == OP_DECORATE && i.words.get(2) == Some(&DEC_BUILTIN) && i.words.get(3) == Some(&BI_POSITION))
+        .find(|i| {
+            i.op == OP_DECORATE
+                && i.words.get(2) == Some(&DEC_BUILTIN)
+                && i.words.get(3) == Some(&BI_POSITION)
+        })
         .map(|i| i.words[1])
         .expect("BuiltIn Position variable");
     assert_eq!(invariant[0], pos_var);
@@ -1759,7 +1978,10 @@ fn emit_vertex_invariant_position_and_instance_id_base() {
     assert!(has_decoration(&words, DEC_BUILTIN, BI_INSTANCE_INDEX));
     assert!(has_decoration(&words, DEC_BUILTIN, BI_BASE_INSTANCE));
     assert!(has_capability(&words, CAP_DRAW_PARAMETERS));
-    assert!(count_op(&words, OP_I_SUB) >= 1, "SV_InstanceID = InstanceIndex - BaseInstance");
+    assert!(
+        count_op(&words, OP_I_SUB) >= 1,
+        "SV_InstanceID = InstanceIndex - BaseInstance"
+    );
 }
 
 /// `SV_VertexID` excludes `BaseVertex` (`VertexIndex - BaseVertex`), matching
@@ -1767,8 +1989,10 @@ fn emit_vertex_invariant_position_and_instance_id_base() {
 #[test]
 fn emit_vertex_id_subtracts_base_vertex() {
     let mut s = Shader::new(false);
-    s.inputs.push(sig("SV_VertexID", 0, KIND_VERTEX_ID, COMP_I32, 1, 0b1));
-    s.outputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("SV_VertexID", 0, KIND_VERTEX_ID, COMP_I32, 1, 0b1));
+    s.outputs
+        .push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let (f32t, i32t) = (s.t.f32, s.t.i32);
     let vid = load_input(&mut s, e, i32t, 0, 0);
@@ -1785,7 +2009,10 @@ fn emit_vertex_id_subtracts_base_vertex() {
     assert!(has_decoration(&words, DEC_BUILTIN, BI_VERTEX_INDEX));
     assert!(has_decoration(&words, DEC_BUILTIN, BI_BASE_VERTEX));
     assert!(has_capability(&words, CAP_DRAW_PARAMETERS));
-    assert!(count_op(&words, OP_I_SUB) >= 1, "SV_VertexID = VertexIndex - BaseVertex");
+    assert!(
+        count_op(&words, OP_I_SUB) >= 1,
+        "SV_VertexID = VertexIndex - BaseVertex"
+    );
 }
 
 /// Pixel `SV_Position.w` is clip-space `w` (`1.0 / gl_FragCoord.w`), matching
@@ -1793,8 +2020,10 @@ fn emit_vertex_id_subtracts_base_vertex() {
 #[test]
 fn emit_pixel_sv_position_w_inverts_frag_coord_w() {
     let mut s = Shader::new(true);
-    s.inputs.push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
-    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("SV_Position", 0, KIND_POSITION, COMP_F32, 4, 0b1111));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let f32t = s.t.f32;
     let x = load_input(&mut s, e, f32t, 0, 0);
@@ -1807,7 +2036,10 @@ fn emit_pixel_sv_position_w_inverts_frag_coord_w() {
 
     let words = compile(&mut s, &SpirvLayout::default());
     assert!(has_decoration(&words, DEC_BUILTIN, BI_FRAG_COORD));
-    assert!(count_op(&words, OP_F_DIV) >= 1, "SV_Position.w = 1.0 / FragCoord.w");
+    assert!(
+        count_op(&words, OP_F_DIV) >= 1,
+        "SV_Position.w = 1.0 / FragCoord.w"
+    );
 }
 
 /// `FirstbitHi` / `FirstbitSHi` return bit index from MSB (`31 - Find*Msb`,
@@ -1816,8 +2048,10 @@ fn emit_pixel_sv_position_w_inverts_frag_coord_w() {
 #[test]
 fn emit_firstbit_hi_and_nan_ignoring_min_max_clamp() {
     let mut s = Shader::new(true);
-    s.inputs.push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
-    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let (f32t, i32t) = (s.t.f32, s.t.i32);
     let a = load_input(&mut s, e, f32t, 0, 0);
@@ -1845,8 +2079,14 @@ fn emit_firstbit_hi_and_nan_ignoring_min_max_clamp() {
         .collect();
     assert!(ext_ops.contains(&75), "FindUMsb (75)");
     assert!(ext_ops.contains(&74), "FindSMsb (74)");
-    assert!(count_op(&words, OP_I_SUB) >= 2, "31 - msb for both FirstbitHi/SHi");
-    assert!(count_op(&words, OP_SELECT) >= 2, "-1 select for both FirstbitHi/SHi");
+    assert!(
+        count_op(&words, OP_I_SUB) >= 2,
+        "31 - msb for both FirstbitHi/SHi"
+    );
+    assert!(
+        count_op(&words, OP_SELECT) >= 2,
+        "-1 select for both FirstbitHi/SHi"
+    );
     assert!(ext_ops.contains(&81), "NClamp (81) for Saturate");
     assert!(ext_ops.contains(&80), "NMax (80) for FMax");
     assert!(ext_ops.contains(&79), "NMin (79) for FMin");
@@ -1860,16 +2100,32 @@ fn emit_firstbit_hi_and_nan_ignoring_min_max_clamp() {
 #[test]
 fn emit_wave_read_lane_at_shuffle_and_broadcast() {
     let mut s = Shader::new(true);
-    s.inputs.push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
-    s.outputs.push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    s.inputs
+        .push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 4, 0b1111));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
     let e = s.entry;
     let (f32t, i32t) = (s.t.f32, s.t.i32);
     let a = load_input(&mut s, e, f32t, 0, 0);
     let b = load_input(&mut s, e, f32t, 0, 1);
     let dyn_lane = s.m.cast(e, Cast::FpToUi, b, i32t);
     let const_lane = s.m.i32(3);
-    let shuf = s.op(e, "waveReadLaneAt.f32", Attr::ReadNone, f32t, 117, &[a, dyn_lane]);
-    let bcast = s.op(e, "waveReadLaneAt.f32", Attr::ReadNone, f32t, 117, &[a, const_lane]);
+    let shuf = s.op(
+        e,
+        "waveReadLaneAt.f32",
+        Attr::ReadNone,
+        f32t,
+        117,
+        &[a, dyn_lane],
+    );
+    let bcast = s.op(
+        e,
+        "waveReadLaneAt.f32",
+        Attr::ReadNone,
+        f32t,
+        117,
+        &[a, const_lane],
+    );
     store_output(&mut s, e, 0, 0, shuf);
     store_output(&mut s, e, 0, 1, bcast);
     store_output(&mut s, e, 0, 2, a);
@@ -1908,7 +2164,9 @@ fn store_word(s: &mut Shader, dst: V, byte: u32, value: V, float: bool) {
             Attr::NoUnwind,
             void,
             140,
-            &[dst, byte, undef_i, value, undef_f, undef_f, undef_f, mask, align],
+            &[
+                dst, byte, undef_i, value, undef_f, undef_f, undef_f, mask, align,
+            ],
         );
     } else {
         s.op(
@@ -1917,7 +2175,9 @@ fn store_word(s: &mut Shader, dst: V, byte: u32, value: V, float: bool) {
             Attr::NoUnwind,
             void,
             140,
-            &[dst, byte, undef_i, value, undef_i, undef_i, undef_i, mask, align],
+            &[
+                dst, byte, undef_i, value, undef_i, undef_i, undef_i, mask, align,
+            ],
         );
     }
 }
@@ -1946,8 +2206,16 @@ fn ray_query_compute(heap: bool, template_flags: u32) -> Vec<u32> {
     let flags = s.m.i32(template_flags);
     let q = s.op(e, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
     let (ray_flags, mask) = (s.m.i32(0x20), s.m.i32(0xff));
-    let o = [fconst(&mut s, 1.0), fconst(&mut s, 2.0), fconst(&mut s, 3.0)];
-    let d = [fconst(&mut s, 0.0), fconst(&mut s, 0.0), fconst(&mut s, 1.0)];
+    let o = [
+        fconst(&mut s, 1.0),
+        fconst(&mut s, 2.0),
+        fconst(&mut s, 3.0),
+    ];
+    let d = [
+        fconst(&mut s, 0.0),
+        fconst(&mut s, 0.0),
+        fconst(&mut s, 1.0),
+    ];
     let (tmin, tmax) = (fconst(&mut s, 0.25), fconst(&mut s, 100.0));
     s.op(
         e,
@@ -1955,26 +2223,91 @@ fn ray_query_compute(heap: bool, template_flags: u32) -> Vec<u32> {
         Attr::NoUnwind,
         void,
         179,
-        &[q, tlas, ray_flags, mask, o[0], o[1], o[2], tmin, d[0], d[1], d[2], tmax],
+        &[
+            q, tlas, ray_flags, mask, o[0], o[1], o[2], tmin, d[0], d[1], d[2], tmax,
+        ],
     );
     let more = s.op(e, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[q]);
     let (one, zero) = (s.m.i32(1), s.m.i32(0));
     let more = s.m.select(e, more, one, zero);
 
-    let cand_type = s.op(e, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 185, &[q]);
-    let cand_t = s.op(e, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[q]);
-    s.op(e, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[q]);
+    let cand_type = s.op(
+        e,
+        "rayQuery_StateScalar.i32",
+        Attr::ReadOnly,
+        i32t,
+        185,
+        &[q],
+    );
+    let cand_t = s.op(
+        e,
+        "rayQuery_StateScalar.f32",
+        Attr::ReadOnly,
+        f32t,
+        199,
+        &[q],
+    );
+    s.op(
+        e,
+        "rayQuery_CommitNonOpaqueTriangleHit",
+        Attr::NoUnwind,
+        void,
+        182,
+        &[q],
+    );
     s.op(e, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[q]);
 
-    let status = s.op(e, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[q]);
-    let inst_index = s.op(e, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 207, &[q]);
-    let inst_id = s.op(e, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 208, &[q]);
-    let t_hit = s.op(e, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[q]);
+    let status = s.op(
+        e,
+        "rayQuery_StateScalar.i32",
+        Attr::ReadOnly,
+        i32t,
+        184,
+        &[q],
+    );
+    let inst_index = s.op(
+        e,
+        "rayQuery_StateScalar.i32",
+        Attr::ReadOnly,
+        i32t,
+        207,
+        &[q],
+    );
+    let inst_id = s.op(
+        e,
+        "rayQuery_StateScalar.i32",
+        Attr::ReadOnly,
+        i32t,
+        208,
+        &[q],
+    );
+    let t_hit = s.op(
+        e,
+        "rayQuery_StateScalar.f32",
+        Attr::ReadOnly,
+        f32t,
+        200,
+        &[q],
+    );
     // `CommittedObjectToWorld3x4()[1][2]`: row 1, column 2.
     let (row, col) = (s.m.i32(1), s.m.i8(2));
-    let m12 = s.op(e, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, 188, &[q, row, col]);
+    let m12 = s.op(
+        e,
+        "rayQuery_StateMatrix.f32",
+        Attr::ReadOnly,
+        f32t,
+        188,
+        &[q, row, col],
+    );
     let comp = s.m.i8(1);
-    let bary_y = s.op(e, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[q, comp]);
+    let bary_y = s.op(
+        e,
+        "rayQuery_StateVector.f32",
+        Attr::ReadOnly,
+        f32t,
+        194,
+        &[q, comp],
+    );
     let front = s.op(e, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[q]);
     let front = s.m.select(e, front, one, zero);
 
@@ -2004,8 +2337,14 @@ fn ray_query_compute(heap: bool, template_flags: u32) -> Vec<u32> {
 /// What both TLAS sources share: one query, its lowering, and the declarations it needs.
 fn assert_ray_query_lowering(words: &[u32]) {
     assert_eq!(entry_model(words), Some(EXEC_GL_COMPUTE));
-    assert!(has_capability(words, CAP_RAY_QUERY_KHR), "RayQueryKHR capability");
-    assert!(has_extension(words, EXT_SPV_KHR_RAY_QUERY), "SPV_KHR_ray_query extension");
+    assert!(
+        has_capability(words, CAP_RAY_QUERY_KHR),
+        "RayQueryKHR capability"
+    );
+    assert!(
+        has_extension(words, EXT_SPV_KHR_RAY_QUERY),
+        "SPV_KHR_ray_query extension"
+    );
     assert_eq!(count_op(words, OP_TYPE_RAY_QUERY_KHR), 1);
     assert_eq!(count_op(words, OP_TYPE_ACCELERATION_STRUCTURE_KHR), 1);
     // One query variable, in the entry block (the validator checks the placement).
@@ -2022,9 +2361,21 @@ fn assert_ray_query_lowering(words: &[u32]) {
     assert_eq!(count_op(words, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR), 2);
     assert_eq!(count_op(words, OP_RAY_QUERY_GET_INTERSECTION_T_KHR), 2);
     // DXIL InstanceIndex is SPIR-V's InstanceId, DXIL InstanceID its custom index.
-    assert_eq!(count_op(words, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR), 1);
-    assert_eq!(count_op(words, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR), 1);
-    assert_eq!(count_op(words, OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR), 1);
+    assert_eq!(
+        count_op(words, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR),
+        1
+    );
+    assert_eq!(
+        count_op(
+            words,
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+        ),
+        1
+    );
+    assert_eq!(
+        count_op(words, OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR),
+        1
+    );
 
     // The 3x4 element [row 1][col 2] is `mat4x3[2][1]`: column first.
     let insts = insts_of(words);
@@ -2048,9 +2399,16 @@ fn emit_ray_query_with_root_srv_tlas() {
     let words = ray_query_compute(false, 0);
     assert_ray_query_lowering(&words);
     // The TLAS is the address in the push block, converted.
-    assert_eq!(count_op(&words, OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR), 1);
+    assert_eq!(
+        count_op(&words, OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR),
+        1
+    );
     assert!(has_capability(&words, CAP_INT64), "the address is a u64");
-    assert_eq!(count_op(&words, OP_TYPE_RUNTIME_ARRAY), 0, "no descriptor array");
+    assert_eq!(
+        count_op(&words, OP_TYPE_RUNTIME_ARRAY),
+        0,
+        "no descriptor array"
+    );
     assert!(
         !has_decoration(&words, DEC_DESCRIPTOR_SET, HEAP_SET),
         "a root SRV TLAS binds no descriptor"
@@ -2063,8 +2421,14 @@ fn emit_ray_query_with_heap_tlas() {
     // RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES in the template: ORed into the trace's ray flags.
     let words = ray_query_compute(true, 0x200);
     assert_ray_query_lowering(&words);
-    assert_eq!(count_op(&words, OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR), 0);
-    assert!(has_const_bits(&words, 0x200), "the template's flags are ORed in");
+    assert_eq!(
+        count_op(&words, OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR),
+        0
+    );
+    assert!(
+        has_const_bits(&words, 0x200),
+        "the template's flags are ORed in"
+    );
     // A runtime array of acceleration structures at set 0 binding 0.
     let insts = insts_of(&words);
     let accel = insts
@@ -2087,7 +2451,10 @@ fn emit_ray_query_with_heap_tlas() {
         .iter()
         .filter(|i| i.op == OP_DECORATE && i.words.get(2) == Some(&DEC_NON_UNIFORM))
         .count();
-    assert!(nu >= 2, "NonUniform on the access chain and the load, got {nu}");
+    assert!(
+        nu >= 2,
+        "NonUniform on the access chain and the load, got {nu}"
+    );
 }
 
 #[test]

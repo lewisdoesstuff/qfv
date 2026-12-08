@@ -152,7 +152,10 @@ fn mapped_zeroed(dev: &Device, size: u64) -> Result<Buf> {
     use vk::MemoryPropertyFlags as M;
     let host = std::env::var("VICTORY_VK_BDA_HOST").is_ok_and(|v| v == "1");
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
-    let wants = [M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT, M::HOST_VISIBLE | M::HOST_COHERENT];
+    let wants = [
+        M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+        M::HOST_VISIBLE | M::HOST_COHERENT,
+    ];
     let mut last = String::from("no memory type");
     for want in wants.iter().skip(usize::from(host)) {
         match dev.buffer(size, usage, *want) {
@@ -334,7 +337,10 @@ impl BdaState {
     /// The page span `[address, address + len)` covers, if it lies in the table.
     fn span(address: u64, len: u64) -> Option<(usize, usize)> {
         let last = address.checked_add(len.checked_sub(1)?)?;
-        let (first, last) = ((address >> PAGE_SHIFT) as usize, (last >> PAGE_SHIFT) as usize);
+        let (first, last) = (
+            (address >> PAGE_SHIFT) as usize,
+            (last >> PAGE_SHIFT) as usize,
+        );
         (last < PAGE_ENTRIES).then_some((first, last))
     }
 
@@ -349,7 +355,11 @@ impl BdaState {
             let (w, bit) = (p / 64, p % 64);
             // The bits of this word inside [p, end).
             let n = (64 - bit).min(end - p);
-            let mask = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << bit };
+            let mask = if n == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << n) - 1) << bit
+            };
             if self.published[w].load(Relaxed) & mask != mask {
                 return false;
             }
@@ -544,9 +554,15 @@ mod tests {
         assert_eq!(BdaState::span(0x1_0000, 0x1_0000), Some((1, 1)));
         assert_eq!(BdaState::span(0x1_0000, 0), None);
         // the title's heaps at 0x20_0000_0000 and 0x28_0000_0000 fit the 512 GiB table
-        assert_eq!(BdaState::span(0x20_0000_0000, 1), Some((0x20_0000_0000 >> 16, 0x20_0000_0000 >> 16)));
+        assert_eq!(
+            BdaState::span(0x20_0000_0000, 1),
+            Some((0x20_0000_0000 >> 16, 0x20_0000_0000 >> 16))
+        );
         assert!(BdaState::span(0x28_0000_0000, 0x1000_0000).is_some());
-        assert_eq!(BdaState::span((1 << 39) - 1, 1), Some((PAGE_ENTRIES - 1, PAGE_ENTRIES - 1)));
+        assert_eq!(
+            BdaState::span((1 << 39) - 1, 1),
+            Some((PAGE_ENTRIES - 1, PAGE_ENTRIES - 1))
+        );
         assert_eq!(BdaState::span(1 << 39, 1), None, "past 512 GiB");
         assert_eq!(BdaState::span(u64::MAX, 2), None, "no overflow");
     }

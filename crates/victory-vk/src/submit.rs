@@ -1047,9 +1047,8 @@ impl Shared {
         // OR explicitly waits on a timeline value `>= hot_flushed_val[wq]`
         // (guaranteed ordered after that queue's staging copies on the GPU).
         static SKIP_HOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skip_hot_on = *SKIP_HOT.get_or_init(|| {
-            std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0")
-        });
+        let skip_hot_on = *SKIP_HOT
+            .get_or_init(|| std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0"));
         let mut hot_flushed_val = [0u64; 3];
         let mut ring_flushed_val = [0u64; 3];
         for b in batches {
@@ -1749,7 +1748,8 @@ impl Submitter {
                     crate::set_current_thread_priority(1);
                     crate::submit_present::run(&pq, |(qi, op)| {
                         if let Some(pres_q) = dedicated {
-                            w.queue_present_on(qi, pres_q, &op).map_err(|e| e.to_string())
+                            w.queue_present_on(qi, pres_q, &op)
+                                .map_err(|e| e.to_string())
                         } else {
                             let _gq = lock(&w.gfx_queue);
                             w.queue_present(qi, &op).map_err(|e| e.to_string())
@@ -1879,7 +1879,9 @@ impl Submitter {
             }
         }
         let last = st.core.reserved(qi);
-        let r = sh.pump(&mut st).map(|flips| (epoch_with(&st, qi, last), flips));
+        let r = sh
+            .pump(&mut st)
+            .map(|flips| (epoch_with(&st, qi, last), flips));
         drop(st);
         drop(idle);
         match r {
@@ -1915,7 +1917,9 @@ impl Submitter {
         st.presents.insert(id, op);
         let now = sh.now_ms();
         let value = st.core.push(qi, None, Work::Present { id }, now);
-        let r = sh.pump(&mut st).map(|flips| (epoch_with(&st, qi, value), flips));
+        let r = sh
+            .pump(&mut st)
+            .map(|flips| (epoch_with(&st, qi, value), flips));
         drop(st);
         let r = match r {
             Ok((epoch, flips)) => sh.flip_presents(flips).map(|()| epoch),

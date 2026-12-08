@@ -31,6 +31,7 @@ pub mod net;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
+pub mod xboxbvh;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -38,7 +39,6 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
-pub mod xboxbvh;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;

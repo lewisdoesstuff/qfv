@@ -153,10 +153,7 @@ fn dump_compute_pipeline_stats() {
     let pipe_layout = layouts.for_push_bytes(&dev.device, 256).expect("layout");
 
     // Standard compute SpirvLayout matching game defaults (CBV_SSBO=1, BDA_RECORDS=0).
-    let mut root_views = vec![
-        (254, SpirvRootViewKind::Srv),
-        (255, SpirvRootViewKind::Srv),
-    ];
+    let mut root_views = vec![(254, SpirvRootViewKind::Srv), (255, SpirvRootViewKind::Srv)];
     for r in 0..16 {
         root_views.push((r, SpirvRootViewKind::Cbv));
         root_views.push((r, SpirvRootViewKind::Srv));
@@ -185,16 +182,46 @@ fn dump_compute_pipeline_stats() {
     };
 
     let targets: &[(&str, &str)] = &[
-        ("982f3cccd5c04294", "CS_ReconstructRaymarchClassifiedNoAlpha (90x: 0.11->9.90ms)"),
-        ("d9978c76c746d809", "CS_ReconstructRaymarchClassifiedFull    (29x: 0.06->1.73ms)"),
-        ("fdd56d97a806bcca", "CS_Prop_BatchNoCull                     (>69x: <0.02->1.38ms)"),
-        ("84eafa50504bc9ef", "CS_Gather_Classified_16                 (>54x: <0.02->1.09ms)"),
-        ("c47e03e0e3946741", "CS_SolvePerVertConstraint               (14x: 0.03->0.42ms)"),
-        ("348e1e8c414c7eca", "CS_SkyMain                              (9.1x: 0.06->0.55ms)"),
-        ("be6ce5d849d51127", "CS_ShadowRenderTiledCascadesCB          (7.7x: 0.06->0.46ms)"),
-        ("4fb416369fc50b6e", "CS_BatchCullBatchCSMeshlets             (5.5x: 0.10->0.55ms)"),
-        ("f22a76fcb967ee59", "CS_ScreenProbes_TraceRays (CONTROL 0.9x: 0.55->0.49ms)"),
-        ("34fb51b8a0312e82", "CS_ScreenProbes_TempRes   (CONTROL 0.9x: 0.41->0.38ms)"),
+        (
+            "982f3cccd5c04294",
+            "CS_ReconstructRaymarchClassifiedNoAlpha (90x: 0.11->9.90ms)",
+        ),
+        (
+            "d9978c76c746d809",
+            "CS_ReconstructRaymarchClassifiedFull    (29x: 0.06->1.73ms)",
+        ),
+        (
+            "fdd56d97a806bcca",
+            "CS_Prop_BatchNoCull                     (>69x: <0.02->1.38ms)",
+        ),
+        (
+            "84eafa50504bc9ef",
+            "CS_Gather_Classified_16                 (>54x: <0.02->1.09ms)",
+        ),
+        (
+            "c47e03e0e3946741",
+            "CS_SolvePerVertConstraint               (14x: 0.03->0.42ms)",
+        ),
+        (
+            "348e1e8c414c7eca",
+            "CS_SkyMain                              (9.1x: 0.06->0.55ms)",
+        ),
+        (
+            "be6ce5d849d51127",
+            "CS_ShadowRenderTiledCascadesCB          (7.7x: 0.06->0.46ms)",
+        ),
+        (
+            "4fb416369fc50b6e",
+            "CS_BatchCullBatchCSMeshlets             (5.5x: 0.10->0.55ms)",
+        ),
+        (
+            "f22a76fcb967ee59",
+            "CS_ScreenProbes_TraceRays (CONTROL 0.9x: 0.55->0.49ms)",
+        ),
+        (
+            "34fb51b8a0312e82",
+            "CS_ScreenProbes_TempRes   (CONTROL 0.9x: 0.41->0.38ms)",
+        ),
     ];
 
     for &(hash, label) in targets {
@@ -246,7 +273,11 @@ fn dump_compute_pipeline_stats() {
 
         let pi = vk::PipelineInfoKHR::default().pipeline(pipe);
         let props = unsafe { pe.get_pipeline_executable_properties(&pi) }.expect("exec props");
-        println!("\n=== {hash} | {label} (spv_words={}, wave={}) ===", words.len(), wave);
+        println!(
+            "\n=== {hash} | {label} (spv_words={}, wave={}) ===",
+            words.len(),
+            wave
+        );
         inspect_private_vars(&words);
         for (ei, ep) in props.iter().enumerate() {
             println!(
@@ -380,7 +411,11 @@ fn probe_nvidia_const_array_cutoff() {
             let mut elems = Vec::with_capacity(len as usize);
             for k in 0..len {
                 let cid = alloc();
-                emit(&mut types, 43, &[id_f32, cid, ((k as f32) * 0.125 + 1.0).to_bits()]);
+                emit(
+                    &mut types,
+                    43,
+                    &[id_f32, cid, ((k as f32) * 0.125 + 1.0).to_bits()],
+                );
                 elems.push(cid);
             }
             let mut cc_ops = Vec::with_capacity(2 + elems.len());

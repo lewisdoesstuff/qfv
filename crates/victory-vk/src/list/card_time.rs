@@ -44,11 +44,17 @@ struct Seg {
 /// last end, calls, top programs).
 fn timeline_from() -> Option<f64> {
     static T: OnceLock<Option<f64>> = OnceLock::new();
-    *T.get_or_init(|| std::env::var("VICTORY_VK_CARD_TIMELINE").ok().and_then(|v| v.parse().ok()))
+    *T.get_or_init(|| {
+        std::env::var("VICTORY_VK_CARD_TIMELINE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
 }
 
 fn timeline_due(b: &mut Books) -> bool {
-    let Some(from) = timeline_from() else { return false };
+    let Some(from) = timeline_from() else {
+        return false;
+    };
     if b.timeline_done {
         return false;
     }
@@ -68,15 +74,24 @@ fn timeline_due(b: &mut Books) -> bool {
 fn dump_timeline(b: &mut Books) {
     let mut segs = std::mem::take(&mut b.segs);
     segs.sort_by_key(|s| s.start);
-    let Some(t0) = segs.first().map(|s| s.start) else { return };
+    let Some(t0) = segs.first().map(|s| s.start) else {
+        return;
+    };
     let period = PERIOD_NS.get().copied().unwrap_or(1.0);
     let ms = |t: u64| t.saturating_sub(t0) as f64 * period / 1e6;
     let mut last_end = t0;
     let mut busy_to = t0;
     let mut idle = 0.0;
-    tracing::info!(segments = segs.len(), "vk card timeline (VICTORY_VK_CARD_TIMELINE): start ms, length ms, gap ms (card idle before it), calls, top programs");
+    tracing::info!(
+        segments = segs.len(),
+        "vk card timeline (VICTORY_VK_CARD_TIMELINE): start ms, length ms, gap ms (card idle before it), calls, top programs"
+    );
     for s in &segs {
-        let gap = if s.start > busy_to { (s.start - busy_to) as f64 * period / 1e6 } else { 0.0 };
+        let gap = if s.start > busy_to {
+            (s.start - busy_to) as f64 * period / 1e6
+        } else {
+            0.0
+        };
         idle += gap;
         let names: Vec<String> = s
             .top
@@ -84,7 +99,11 @@ fn dump_timeline(b: &mut Books) {
             .map(|(l, m)| {
                 let n = match *l {
                     OWN => "own".to_string(),
-                    l => b.names.get(&l).map(|n| n.chars().take(40).collect()).unwrap_or_else(|| format!("{l:x}")),
+                    l => b
+                        .names
+                        .get(&l)
+                        .map(|n| n.chars().take(40).collect())
+                        .unwrap_or_else(|| format!("{l:x}")),
                 };
                 format!("{n}:{m:.2}")
             })
@@ -100,7 +119,11 @@ fn dump_timeline(b: &mut Books) {
         last_end = last_end.max(s.end);
         busy_to = busy_to.max(s.end);
     }
-    tracing::info!(span_ms = format!("{:.1}", ms(last_end)), idle_ms = format!("{idle:.1}"), "vk card timeline: end");
+    tracing::info!(
+        span_ms = format!("{:.1}", ms(last_end)),
+        idle_ms = format!("{idle:.1}"),
+        "vk card timeline: end"
+    );
 }
 
 static PERIOD_NS: OnceLock<f64> = OnceLock::new();
@@ -196,7 +219,8 @@ impl Marks {
                     let mut by: HashMap<u64, f64> = HashMap::new();
                     for j in first..i {
                         if t[j + 1] >= t[j] {
-                            *by.entry(self.labels[j]).or_default() += (t[j + 1] - t[j]) as f64 * period_ns / 1e6;
+                            *by.entry(self.labels[j]).or_default() +=
+                                (t[j + 1] - t[j]) as f64 * period_ns / 1e6;
                         }
                     }
                     let mut v: Vec<(u64, f64)> = by.into_iter().collect();

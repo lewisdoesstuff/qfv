@@ -830,9 +830,11 @@ impl Device {
             [1.0f32, 1.0, 1.0, 0.0]
         };
         let bg_prio = [0.0f32];
-        let mut qci = vec![vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&prio[..main_count as usize])];
+        let mut qci = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&prio[..main_count as usize]),
+        ];
         if let Some(bf) = bg_family {
             qci.push(
                 vk::DeviceQueueCreateInfo::default()

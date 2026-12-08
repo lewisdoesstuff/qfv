@@ -149,7 +149,11 @@ pub(crate) fn log_validation() {
     if errors == 0 && warnings == 0 {
         return;
     }
-    tracing::warn!(errors, warnings, "vk validation: messages since the last line (the first 40 follow)");
+    tracing::warn!(
+        errors,
+        warnings,
+        "vk validation: messages since the last line (the first 40 follow)"
+    );
     for m in first {
         tracing::warn!("vk validation: {m}");
     }
@@ -464,7 +468,8 @@ fn say_small(b: &Backend, after: GpuEpoch, frame: u64) {
             tracing::info!(frame, id = t.id(), format = ?tex.format, "vk: a small texture not read (format or shape)");
             continue;
         };
-        let bytes = match b.read_back_aspect(tex.image, extent, texel, after, aspect_of(tex.format)) {
+        let bytes = match b.read_back_aspect(tex.image, extent, texel, after, aspect_of(tex.format))
+        {
             Ok(bytes) => bytes,
             Err(e) => {
                 tracing::info!(frame, id = t.id(), error = %e, "vk: a small texture's read-back failed");
@@ -535,7 +540,13 @@ pub(crate) fn note_bake_targets(targets: &[Target]) {
     let mut g = BAKE_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     for t in targets {
         if !g.contains(&t.id) {
-            tracing::info!(id = t.id, width = t.extent.0, height = t.extent.1, dxgi = t.dxgi, "vk: a decoration bake drew into a target");
+            tracing::info!(
+                id = t.id,
+                width = t.extent.0,
+                height = t.extent.1,
+                dxgi = t.dxgi,
+                "vk: a decoration bake drew into a target"
+            );
             g.push(t.id);
         }
     }
@@ -1060,7 +1071,12 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
                     };
                     unorm8(f)
                 };
-                [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5), 255]
+                [
+                    small(v & 0x7ff, 6),
+                    small((v >> 11) & 0x7ff, 6),
+                    small(v >> 22, 5),
+                    255,
+                ]
             })
             .collect(),
         // Main 12-03 (run 1226): the sky LUTs are R32_UINT the title writes
@@ -1097,7 +1113,8 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
             .collect(),
         F::R16G16_SFLOAT => texels
             .flat_map(|t| {
-                let c = |i: usize| unorm8(half_to_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])));
+                let c =
+                    |i: usize| unorm8(half_to_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])));
                 [c(0), c(1), 0, 255]
             })
             .collect(),
@@ -1163,7 +1180,14 @@ fn read_rgba(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) -> Option<
         .count() as u64
         * 1000
         / (bytes.len() as u64 / u64::from(texel)).max(1);
-    tracing::info!(frame, raw_nonzero_per_mille = raw_nonzero, format = tex.format.as_raw(), width, height, "vk: a read-back's raw texels");
+    tracing::info!(
+        frame,
+        raw_nonzero_per_mille = raw_nonzero,
+        format = tex.format.as_raw(),
+        width,
+        height,
+        "vk: a read-back's raw texels"
+    );
     let Some(rgba) = to_rgba8(tex.format, &bytes) else {
         not_saved("the source's format is not converted");
         return None;
@@ -1344,7 +1368,10 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         drop(w);
         if uav_targets_on() {
             let (named, rest) = uav_picks(frame);
-            for id in named.into_iter().chain(rest.into_iter().take(n.unwrap_or(3))) {
+            for id in named
+                .into_iter()
+                .chain(rest.into_iter().take(n.unwrap_or(3)))
+            {
                 if !picks.contains(&id) {
                     picks.push(id);
                 }
@@ -1352,7 +1379,13 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         }
         picks
     };
-    let bakes: Vec<u64> = BAKE_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().take(8).copied().collect();
+    let bakes: Vec<u64> = BAKE_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .take(8)
+        .copied()
+        .collect();
     let tagged = picks
         .into_iter()
         .map(|id| (id, "t"))
@@ -1381,7 +1414,10 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
                 t.texture().format.as_raw()
             ),
             crate::vk_tex::TexKey::Placed { address, .. } => {
-                format!("frame-{frame}-{tag}{id}-p{address:#x}-{}x{}", e.width, e.height)
+                format!(
+                    "frame-{frame}-{tag}{id}-p{address:#x}-{}x{}",
+                    e.width, e.height
+                )
             }
         };
         say_texels(&name, &rgba);

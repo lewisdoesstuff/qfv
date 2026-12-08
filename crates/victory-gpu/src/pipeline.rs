@@ -156,9 +156,8 @@ pub(crate) struct Translated {
 impl Shader {
     /// Lifted hardware ray-query TLAS bindings `(tlas_root_slot, table_root_slot, table_dword)`.
     pub(crate) fn tlas_srvs(&self) -> &[(u8, u8, u32)] {
-        self.tlas_srvs.get_or_init(|| {
-            victory_shader::emit::ray_queries(&self.container).tlas_srvs
-        })
+        self.tlas_srvs
+            .get_or_init(|| victory_shader::emit::ray_queries(&self.container).tlas_srvs)
     }
 
     /// Whether its program is the one that resolves the probes' indirect
@@ -173,7 +172,10 @@ impl Shader {
             if !(p == b"CS_" || p == b"PS_" || p == b"VS_") || (i > 0 && ident(c[i - 1])) {
                 return None;
             }
-            let end = c[i..].iter().position(|&b| !ident(b)).map_or(c.len(), |n| i + n);
+            let end = c[i..]
+                .iter()
+                .position(|&b| !ident(b))
+                .map_or(c.len(), |n| i + n);
             (end - i >= 8).then(|| String::from_utf8_lossy(&c[i..end]).into_owned())
         })
     }
@@ -999,10 +1001,10 @@ mod make;
 pub(crate) mod sampler_order;
 #[cfg(windows)]
 mod slot;
-#[cfg(windows)]
-pub mod warm;
 #[cfg(all(windows, feature = "vk"))]
 pub mod vk_warm;
+#[cfg(windows)]
+pub mod warm;
 
 /// `victory warm --vk`: compiles the vk pipelines the last vk runs recorded
 /// into the driver's blob ([`vk_warm::run`]), and says what it did. Needs
@@ -1028,7 +1030,9 @@ pub fn warm_vk(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<String
     #[cfg(not(feature = "vk"))]
     {
         let _ = progress;
-        Err(std::io::Error::other("this build has no vk backend (--features victory-gpu/vk)"))
+        Err(std::io::Error::other(
+            "this build has no vk backend (--features victory-gpu/vk)",
+        ))
     }
 }
 

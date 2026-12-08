@@ -1159,12 +1159,22 @@ mod tests {
             heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, true, true),
             TEXEL_BINDING
         );
-        assert_eq!(heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, false, false), 0);
+        assert_eq!(
+            heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, false, false),
+            0
+        );
         for kind in [KIND_RAW, KIND_STRUCTURED, KIND_AS, 13, 14] {
-            assert_eq!(heap_binding_index(HEAP_SET, kind, true, true), 0, "kind {kind}");
+            assert_eq!(
+                heap_binding_index(HEAP_SET, kind, true, true),
+                0,
+                "kind {kind}"
+            );
         }
         for kind in 1..=9 {
-            assert_eq!(heap_binding_index(HEAP_SET, kind, true, true), IMAGE_BINDING);
+            assert_eq!(
+                heap_binding_index(HEAP_SET, kind, true, true),
+                IMAGE_BINDING
+            );
             assert_eq!(heap_binding_index(HEAP_SET, kind, true, false), 0);
         }
         assert_eq!(

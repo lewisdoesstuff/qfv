@@ -201,7 +201,8 @@ pub(crate) fn emit_op(
             if let V::Global(g_idx) = *ptr
                 && ctx.split_globals.contains_key(&g_idx)
             {
-                ctx.split_geps.insert(V::Inst(inst_idx), (g_idx, indices[1]));
+                ctx.split_geps
+                    .insert(V::Inst(inst_idx), (g_idx, indices[1]));
                 return Ok(None);
             }
             emit_gep(ctx, me, *ptr, indices, ret_ty)?
@@ -466,9 +467,13 @@ fn emit_split_global_load(
     let c_chunk = ctx.w.const_u32(chunk_elems);
 
     // Chunk 0: in-bounds when idx < chunk_elems.
-    let in0 = ctx.w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[idx_u32, c_chunk]);
+    let in0 = ctx
+        .w
+        .emit_res(spv::OP_U_LESS_THAN, bool_ty, &[idx_u32, c_chunk]);
     let i0 = ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[in0, idx_u32, c0]);
-    let p0 = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, elem_ptr_ty, &[vars[0], i0]);
+    let p0 = ctx
+        .w
+        .emit_res(spv::OP_ACCESS_CHAIN, elem_ptr_ty, &[vars[0], i0]);
     let mut acc = ctx.w.emit_res(spv::OP_LOAD, elem_ty, &[p0]);
 
     let k = vars.len();
@@ -481,10 +486,14 @@ fn emit_split_global_load(
         let ge = ctx
             .w
             .emit_res(spv::OP_U_GREATER_THAN_EQUAL, bool_ty, &[idx_u32, c_base]);
-        let lt = ctx.w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[sub, c_len_j]);
+        let lt = ctx
+            .w
+            .emit_res(spv::OP_U_LESS_THAN, bool_ty, &[sub, c_len_j]);
         let in_j = ctx.w.emit_res(spv::OP_LOGICAL_AND, bool_ty, &[ge, lt]);
         let ij = ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[in_j, sub, c0]);
-        let pj = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, elem_ptr_ty, &[var_id, ij]);
+        let pj = ctx
+            .w
+            .emit_res(spv::OP_ACCESS_CHAIN, elem_ptr_ty, &[var_id, ij]);
         let vj = ctx.w.emit_res(spv::OP_LOAD, elem_ty, &[pj]);
         acc = if j + 1 == k {
             emit_into(ctx, inst, spv::OP_SELECT, elem_ty, &[in_j, vj, acc])

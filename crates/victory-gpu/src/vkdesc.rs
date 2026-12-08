@@ -43,7 +43,9 @@
 //! the address, comparison and filter decoding.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ash::vk;
@@ -524,15 +526,17 @@ fn code(k: NullKind) -> u8 {
 }
 
 fn kind_from(code: u8) -> Option<NullKind> {
-    Some(match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC | HAS_STRIDE | HAS_ACCEL) {
-        1 => NullKind::SampledImage,
-        2 => NullKind::StorageImage,
-        3 => NullKind::UniformTexel,
-        4 => NullKind::StorageTexel,
-        5 => NullKind::Uniform,
-        6 => NullKind::Storage,
-        _ => return None,
-    })
+    Some(
+        match code & !(HAS_TEXEL | HAS_TITLE | HAS_REC | HAS_STRIDE | HAS_ACCEL) {
+            1 => NullKind::SampledImage,
+            2 => NullKind::StorageImage,
+            3 => NullKind::UniformTexel,
+            4 => NullKind::StorageTexel,
+            5 => NullKind::Uniform,
+            6 => NullKind::Storage,
+            _ => return None,
+        },
+    )
 }
 
 /// Whether a slot of this kind has an entry in the strides table.
@@ -1058,7 +1062,11 @@ pub(crate) fn sync_page_fast(
     let is_claimed = claimed(heap as *const Heap as usize, samplers);
     let t = table(samplers);
     let resid = !samplers && crate::vk_tex::residency_on();
-    let frame = if resid { crate::frame::current() as u32 } else { 0 };
+    let frame = if resid {
+        crate::frame::current() as u32
+    } else {
+        0
+    };
     let timed = view_split_on();
     let step_us = step as usize;
     let (mut unch_n, mut chg_n, mut extra_n, mut refused_n) = (0u64, 0u64, 0u64, 0u64);
@@ -1150,8 +1158,10 @@ pub(crate) fn sync_page_fast(
                     .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
             {
                 if before_raw == 0 {
-                    meta.kind
-                        .store(code(NullKind::Uniform), std::sync::atomic::Ordering::Release);
+                    meta.kind.store(
+                        code(NullKind::Uniform),
+                        std::sync::atomic::Ordering::Release,
+                    );
                 }
                 meta.seen.store(fp, Relaxed);
                 chg_n += 1;
@@ -2034,7 +2044,9 @@ pub(crate) mod xlat {
                 return None;
             }
             let e = self.entries.get(at(key))?;
-            (e.generation == self.generation && e.key == key).then_some(e.val).flatten()
+            (e.generation == self.generation && e.key == key)
+                .then_some(e.val)
+                .flatten()
         }
 
         #[inline]
@@ -2505,7 +2517,11 @@ fn stencil_components(c: [vk::ComponentSwizzle; 4]) -> [vk::ComponentSwizzle; 4]
     let identity = [C::R, C::G, C::B, C::A];
     let mut out = c;
     for (k, slot) in out.iter_mut().enumerate() {
-        let from = if *slot == C::IDENTITY { identity[k] } else { *slot };
+        let from = if *slot == C::IDENTITY {
+            identity[k]
+        } else {
+            *slot
+        };
         *slot = match from {
             C::G => C::R,
             C::R | C::B => C::ZERO,
@@ -3001,8 +3017,7 @@ impl Rev {
         // and insertion (eliminates hashing the 72-byte `TexKey` twice).
         let ent = self.by_key.entry(n.key).or_default();
         let was_absent = ent.slots.is_empty();
-        let first = n.texture_id != 0
-            && !((ent.id == 0 || ent.id == n.texture_id) && !was_absent);
+        let first = n.texture_id != 0 && !((ent.id == 0 || ent.id == n.texture_id) && !was_absent);
         if n.texture_id != 0 {
             if ent.id != 0 && ent.id != n.texture_id {
                 // Another texture of this key: the slots of the one that went
@@ -3424,7 +3439,12 @@ fn say_unsupported_of(
 ) {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let words = view_words(view);
-    let key = format!("{why} {} {:?} {unordered} {:?}", desc.dxgi, desc.usage, words.map(|w| w[0]));
+    let key = format!(
+        "{why} {} {:?} {unordered} {:?}",
+        desc.dxgi,
+        desc.usage,
+        words.map(|w| w[0])
+    );
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() >= 64 || g.contains(&key) {
         return;
@@ -3597,9 +3617,7 @@ fn fill(
     let mut texture = t.texture();
     // Main 12-04: an unordered view of a depth texture names its colour
     // twin (`vk_tex::twin`).
-    if unordered
-        && let Some(tw) = t.twin()
-    {
+    if unordered && let Some(tw) = t.twin() {
         let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
         match tw.for_view(format) {
             Some((img, _)) => texture = img.clone(),
@@ -3689,9 +3707,7 @@ fn texture_view_fast(
         crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
         let mut tex = t.texture();
         let base_img = tex.image;
-        if unordered
-            && let Some(tw) = t.twin()
-        {
+        if unordered && let Some(tw) = t.twin() {
             twinned = true;
             let format = view_words(view).map_or(0, |w| victory_decode::format::pc_format(w[0]));
             match tw.for_view(format) {
@@ -3839,7 +3855,10 @@ fn name_texture_slot(
         }
     }
     if let Some(meta) = table(false).slots.get(slot as usize) {
-        meta.kind.store(code(image_kind(unordered)), std::sync::atomic::Ordering::Release);
+        meta.kind.store(
+            code(image_kind(unordered)),
+            std::sync::atomic::Ordering::Release,
+        );
     }
     // Slots of this texture that waited for it are filled now.
     let adopt = matches!(filled, Fill::Image(_)) && key.is_some_and(|k| rev.has_pending(&k));
@@ -4177,7 +4196,12 @@ fn bda_publish(
         } else {
             chunk
         };
-        if !bda.publish(cur, chunk_span, r.address, r.class == victory_mem::Class::Section) {
+        if !bda.publish(
+            cur,
+            chunk_span,
+            r.address,
+            r.class == victory_mem::Class::Section,
+        ) {
             bda_publish_failed(address, len, span, "span past the page table");
             return None;
         }
@@ -4366,7 +4390,9 @@ fn write_view_out(
                         count(BDA_SKIPPED_CBVS, 1);
                         static SAID: AtomicBool = AtomicBool::new(false);
                         once(&SAID, || {
-                            tracing::info!("vk: BDA records: the first constant buffer view's descriptor skipped")
+                            tracing::info!(
+                                "vk: BDA records: the first constant buffer view's descriptor skipped"
+                            )
                         });
                         let new_raw = code(NullKind::Uniform) | HAS_REC;
                         if before_raw != new_raw {
@@ -4384,20 +4410,22 @@ fn write_view_out(
                 }
             }
             let wrote = len > 0
-                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|(card_addr, class)| {
-                    let desc = BufferDesc::Cbv {
-                        address: card_addr,
-                        len,
-                    };
-                    let pin = (class == victory_mem::Class::Section)
-                        .then_some(Range::new(address, len));
-                    pinned = pin.is_some();
-                    let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                    if ok && !pinned {
-                        plain_desc = Some(desc);
-                    }
-                    ok
-                });
+                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(
+                    |(card_addr, class)| {
+                        let desc = BufferDesc::Cbv {
+                            address: card_addr,
+                            len,
+                        };
+                        let pin = (class == victory_mem::Class::Section)
+                            .then_some(Range::new(address, len));
+                        pinned = pin.is_some();
+                        let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
+                        if ok && !pinned {
+                            plain_desc = Some(desc);
+                        }
+                        ok
+                    },
+                );
             if !wrote {
                 pinned = false;
                 put_null(b, index, NullKind::Uniform);
@@ -4431,7 +4459,9 @@ fn write_view_out(
                         count(BDA_SKIPPED_BUFFERS, 1);
                         static SAID: AtomicBool = AtomicBool::new(false);
                         once(&SAID, || {
-                            tracing::info!("vk: BDA records: the first buffer view's descriptor skipped")
+                            tracing::info!(
+                                "vk: BDA records: the first buffer view's descriptor skipped"
+                            )
                         });
                         let new_raw = code(kind) | HAS_REC | HAS_STRIDE;
                         if before_raw != new_raw {
@@ -4447,42 +4477,44 @@ fn write_view_out(
                 }
             }
             let wrote = len > 0
-                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(|(card_addr, class)| {
-                    let desc = match shape {
-                        Shape::Texel(format) if both => {
-                            texel = Some(BufferDesc::Texel {
+                && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(
+                    |(card_addr, class)| {
+                        let desc = match shape {
+                            Shape::Texel(format) if both => {
+                                texel = Some(BufferDesc::Texel {
+                                    address: card_addr,
+                                    len,
+                                    format,
+                                    writable,
+                                });
+                                BufferDesc::Storage {
+                                    address: card_addr,
+                                    len,
+                                    writable,
+                                }
+                            }
+                            Shape::Storage => BufferDesc::Storage {
+                                address: card_addr,
+                                len,
+                                writable,
+                            },
+                            Shape::Texel(format) => BufferDesc::Texel {
                                 address: card_addr,
                                 len,
                                 format,
                                 writable,
-                            });
-                            BufferDesc::Storage {
-                                address: card_addr,
-                                len,
-                                writable,
-                            }
+                            },
+                        };
+                        let pin = (class == victory_mem::Class::Section)
+                            .then_some(Range::new(address, len));
+                        pinned = pin.is_some();
+                        let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
+                        if ok && !pinned {
+                            plain_desc = Some(desc);
                         }
-                        Shape::Storage => BufferDesc::Storage {
-                            address: card_addr,
-                            len,
-                            writable,
-                        },
-                        Shape::Texel(format) => BufferDesc::Texel {
-                            address: card_addr,
-                            len,
-                            format,
-                            writable,
-                        },
-                    };
-                    let pin = (class == victory_mem::Class::Section)
-                        .then_some(Range::new(address, len));
-                    pinned = pin.is_some();
-                    let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                    if ok && !pinned {
-                        plain_desc = Some(desc);
-                    }
-                    ok
-                });
+                        ok
+                    },
+                );
             if !wrote {
                 pinned = false;
                 texel = None;
@@ -5545,7 +5577,11 @@ mod tests {
             crate::descriptor::record_key(b)
         );
         assert!(crate::descriptor::record_still_names(a));
-        assert!(!crate::descriptor::record_still_names([tag, 0x0FFF_FFFF, 7]));
+        assert!(!crate::descriptor::record_still_names([
+            tag,
+            0x0FFF_FFFF,
+            7
+        ]));
         assert!(!crate::descriptor::record_still_names([0x1234_5678, 1, 2]));
     }
 

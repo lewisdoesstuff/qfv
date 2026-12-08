@@ -91,10 +91,7 @@ pub(crate) enum HandleKind {
         props: Option<(u32, u32)>,
     },
     /// Dynamic sampler from `SamplerDescriptorHeap[index]` (set 1 binding 0).
-    HeapSampler {
-        index_spv: u32,
-        non_uniform: bool,
-    },
+    HeapSampler { index_spv: u32, non_uniform: bool },
 }
 
 /// A read-only `Private` constant array global (> 16 KiB / 4096 elements) split
@@ -566,7 +563,8 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         ctx.w.patch_fn_body_word(word_idx, resolved);
     }
     for (word_idx, pred_blk) in phi_label_patches {
-        ctx.w.patch_fn_body_word(word_idx, block_end_labels[pred_blk]);
+        ctx.w
+            .patch_fn_body_word(word_idx, block_end_labels[pred_blk]);
     }
 
     Ok(ctx.w.finish())
@@ -583,7 +581,9 @@ fn emit_phi_patchable(
 ) -> Result<(), String> {
     let inst = ctx.shader.m.insts[phi_idx as usize].clone();
     let Op::Phi(incoming) = inst.op else {
-        return Err(format!("instruction {phi_idx} in block.phis is not Op::Phi"));
+        return Err(format!(
+            "instruction {phi_idx} in block.phis is not Op::Phi"
+        ));
     };
     let result_id = ctx.vals[&V::Inst(phi_idx)];
     let is_handle = matches!(

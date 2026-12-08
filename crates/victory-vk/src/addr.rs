@@ -450,9 +450,10 @@ impl AddrTable {
             .address
             .checked_add(home.offset)
             .ok_or(Miss::Homeless(addr))?;
-        let valid_hi = r
-            .end
-            .min(r.start.saturating_add(arena.size.saturating_sub(home.offset)));
+        let valid_hi = r.end.min(
+            r.start
+                .saturating_add(arena.size.saturating_sub(home.offset)),
+        );
         let res = Resolved {
             arena: home.arena,
             class: home.class,

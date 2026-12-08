@@ -8,11 +8,11 @@
 //! elements into one array, in list order). `loadInput`/`storeOutput`/...
 //! `col` operands are relative to the element's first column.
 
-use super::writer::spv;
 use super::EmitCtx;
+use super::writer::spv;
 use crate::emit::bitcode::{Const, Op, Ty, TypeDef, V};
 use crate::emit::container::SigElement;
-use crate::emit::shader::{flags, Shader};
+use crate::emit::shader::{Shader, flags};
 
 /// A DXIL `ShaderKind` -> SPIR-V execution model.
 pub(crate) fn execution_model(shader: &Shader) -> u32 {
@@ -104,12 +104,7 @@ fn outer_len(ctx: &EmitCtx<'_>, e: &SigElement, dir: Dir) -> Option<u32> {
     }
 }
 
-fn elem_info(
-    ctx: &EmitCtx<'_>,
-    list: &[SigElement],
-    idx: usize,
-    dir: Dir,
-) -> Result<Elem, String> {
+fn elem_info(ctx: &EmitCtx<'_>, list: &[SigElement], idx: usize, dir: Dir) -> Result<Elem, String> {
     let e = list
         .get(idx)
         .ok_or_else(|| format!("signature element {idx} out of range"))?;
@@ -388,19 +383,31 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
     match execution_model(shader) {
         spv::EXEC_FRAGMENT => {
             ctx.w.exec_mode(spv::MODE_ORIGIN_UPPER_LEFT, &[]);
-            let kinds = |k: std::ops::RangeInclusive<u8>| shader.outputs.iter().any(|e| k.contains(&e.kind));
+            let kinds = |k: std::ops::RangeInclusive<u8>| {
+                shader.outputs.iter().any(|e| k.contains(&e.kind))
+            };
             if kinds(17..=19) {
                 ctx.w.exec_mode(spv::MODE_DEPTH_REPLACING, &[]);
                 // DepthLE / DepthGE promise a direction.
-                if shader.outputs.iter().all(|e| !(17..=19).contains(&e.kind) || e.kind == 18) {
+                if shader
+                    .outputs
+                    .iter()
+                    .all(|e| !(17..=19).contains(&e.kind) || e.kind == 18)
+                {
                     ctx.w.exec_mode(spv::MODE_DEPTH_LESS, &[]);
-                } else if shader.outputs.iter().all(|e| !(17..=19).contains(&e.kind) || e.kind == 19) {
+                } else if shader
+                    .outputs
+                    .iter()
+                    .all(|e| !(17..=19).contains(&e.kind) || e.kind == 19)
+                {
                     ctx.w.exec_mode(spv::MODE_DEPTH_GREATER, &[]);
                 }
             }
         }
         spv::EXEC_GL_COMPUTE => {
-            let [x, y, z] = shader.threads.ok_or("compute shader without a thread-group size")?;
+            let [x, y, z] = shader
+                .threads
+                .ok_or("compute shader without a thread-group size")?;
             ctx.w.exec_mode(spv::MODE_LOCAL_SIZE, &[x, y, z]);
             // M0 (NVIDIA 621.40): subgroup size 32 is requested at Vulkan
             // pipeline creation (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`),
@@ -415,11 +422,14 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
         spv::EXEC_MESH_EXT => {
             // (never compute derivatives here, `quad_derivatives` or not)
             let mesh = shader.mesh.ok_or("mesh shader without its declaration")?;
-            let [x, y, z] = shader.threads.ok_or("mesh shader without a thread-group size")?;
+            let [x, y, z] = shader
+                .threads
+                .ok_or("mesh shader without a thread-group size")?;
             ctx.w.capability(spv::CAP_MESH_SHADING_EXT);
             ctx.w.extension("SPV_EXT_mesh_shader");
             ctx.w.exec_mode(spv::MODE_LOCAL_SIZE, &[x, y, z]);
-            ctx.w.exec_mode(spv::MODE_OUTPUT_VERTICES, &[mesh.max_vertices]);
+            ctx.w
+                .exec_mode(spv::MODE_OUTPUT_VERTICES, &[mesh.max_vertices]);
             ctx.w
                 .exec_mode(spv::MODE_OUTPUT_PRIMITIVES_EXT, &[mesh.max_primitives]);
             ctx.w.exec_mode(
@@ -432,9 +442,12 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
             );
         }
         spv::EXEC_GEOMETRY => {
-            let g = shader.geometry.ok_or("geometry shader without its declaration")?;
+            let g = shader
+                .geometry
+                .ok_or("geometry shader without its declaration")?;
             ctx.w.capability(spv::CAP_GEOMETRY);
-            ctx.w.exec_mode(spv::MODE_INVOCATIONS, &[g.instances.max(1)]);
+            ctx.w
+                .exec_mode(spv::MODE_INVOCATIONS, &[g.instances.max(1)]);
             ctx.w.exec_mode(
                 match g.input {
                     1 => spv::MODE_INPUT_POINTS,
@@ -453,7 +466,8 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
                 },
                 &[],
             );
-            ctx.w.exec_mode(spv::MODE_OUTPUT_VERTICES, &[g.max_vertices]);
+            ctx.w
+                .exec_mode(spv::MODE_OUTPUT_VERTICES, &[g.max_vertices]);
         }
         _ => {}
     }
@@ -461,8 +475,12 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
     // Pixel inputs read with `attributeAtVertex` (opcode 137).
     if shader.pixel {
         for inst in &shader.m.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
-            let Some(func) = shader.m.funcs.get(*f as usize) else { continue };
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            let Some(func) = shader.m.funcs.get(*f as usize) else {
+                continue;
+            };
             if !func.name.starts_with("dx.op.attributeAtVertex") {
                 continue;
             }
@@ -641,7 +659,9 @@ fn attribute_at_vertex(ctx: &mut EmitCtx<'_>, ret_ty: Ty, args: &[V]) -> Result<
     let id = const_arg(ctx, args, 1, "attributeAtVertex element")?;
     let c = const_arg(ctx, args, 3, "attributeAtVertex column")?;
     if !ctx.per_vertex_inputs.contains(&id) {
-        return Err(format!("attributeAtVertex of element {id}, not a per-vertex input"));
+        return Err(format!(
+            "attributeAtVertex of element {id}, not a per-vertex input"
+        ));
     }
     let vertex = *args.get(4).ok_or("attributeAtVertex without a vertex")?;
     let vertex = match ctx.const_u32_val(vertex) {
@@ -690,7 +710,9 @@ pub(crate) fn try_emit_dx_op(
     let done = Ok(Some(None));
     match opcode {
         4 if fname.starts_with("loadInput") => Ok(Some(load_input(ctx, ret_ty, args)?)),
-        137 if fname.starts_with("attributeAtVertex") => res(attribute_at_vertex(ctx, ret_ty, args)?),
+        137 if fname.starts_with("attributeAtVertex") => {
+            res(attribute_at_vertex(ctx, ret_ty, args)?)
+        }
         5 if fname.starts_with("storeOutput") => {
             store_output(ctx, Dir::Out, args)?;
             done
@@ -729,7 +751,10 @@ pub(crate) fn try_emit_dx_op(
                 _ => spv::OP_DPDY_FINE,
             };
             ctx.w.capability(spv::CAP_DERIVATIVE_CONTROL);
-            let (t, x) = (ctx.spv_ty(ret_ty)?, arg_id(ctx, args, 1, "derivative value")?);
+            let (t, x) = (
+                ctx.spv_ty(ret_ty)?,
+                arg_id(ctx, args, 1, "derivative value")?,
+            );
             res(ctx.w.emit_res(op, t, &[x]))
         }
         87..=89 => res(eval(ctx, opcode, args)?),
@@ -753,7 +778,8 @@ pub(crate) fn try_emit_dx_op(
             };
             let var = builtin_input(ctx, builtin, Scalar::U32, 3, None);
             let u = ctx.w.ty_u32();
-            let idx = match ctx.const_u32_val(*args.get(1).ok_or("thread id without a component")?) {
+            let idx = match ctx.const_u32_val(*args.get(1).ok_or("thread id without a component")?)
+            {
                 Some(c) => ctx.w.const_u32(c),
                 None => arg_id(ctx, args, 1, "thread id component")?,
             };
@@ -766,9 +792,10 @@ pub(crate) fn try_emit_dx_op(
             let u = ctx.w.ty_u32();
             res(ctx.w.emit_res(spv::OP_LOAD, u, &[var]))
         }
-        97..=99 if fname.starts_with("emitStream")
-            || fname.starts_with("cutStream")
-            || fname.starts_with("emitThenCutStream") =>
+        97..=99
+            if fname.starts_with("emitStream")
+                || fname.starts_with("cutStream")
+                || fname.starts_with("emitThenCutStream") =>
         {
             gs_stream(ctx, opcode, args)?;
             done
@@ -795,9 +822,11 @@ pub(crate) fn try_emit_dx_op(
 fn helper_lane(ctx: &mut EmitCtx<'_>) -> Result<Option<Option<u32>>, String> {
     ctx.w.capability(spv::CAP_DEMOTE_TO_HELPER_INVOCATION);
     let b = ctx.w.ty_bool();
-    Ok(Some(Some(
-        ctx.w.emit_res(spv::OP_IS_HELPER_INVOCATION_EXT, b, &[]),
-    )))
+    Ok(Some(Some(ctx.w.emit_res(
+        spv::OP_IS_HELPER_INVOCATION_EXT,
+        b,
+        &[],
+    ))))
 }
 
 /// `dx.op.barrier(mode)`: bit 0 sync thread group, 1 UAV fence (global),
@@ -844,7 +873,8 @@ fn discard(ctx: &mut EmitCtx<'_>, args: &[V]) -> Result<(), String> {
             let c = ctx.val(cond)?;
             let (then, merge) = (ctx.w.alloc_id(), ctx.w.alloc_id());
             ctx.w.emit_void(spv::OP_SELECTION_MERGE, &[merge, 0]);
-            ctx.w.emit_void(spv::OP_BRANCH_CONDITIONAL, &[c, then, merge]);
+            ctx.w
+                .emit_void(spv::OP_BRANCH_CONDITIONAL, &[c, then, merge]);
             ctx.w.label(then);
             ctx.w.emit_void(spv::OP_DEMOTE_TO_HELPER_INVOCATION, &[]);
             ctx.w.emit_void(spv::OP_BRANCH, &[merge]);
@@ -884,8 +914,7 @@ fn eval(ctx: &mut EmitCtx<'_>, opcode: u32, args: &[V]) -> Result<u32, String> {
         }
         88 => {
             let s = arg_id(ctx, args, 4, "eval sample index")?;
-            ctx.w
-                .glsl_op(f, spv::GLSL_INTERPOLATE_AT_SAMPLE, &[ptr, s])
+            ctx.w.glsl_op(f, spv::GLSL_INTERPOLATE_AT_SAMPLE, &[ptr, s])
         }
         _ => ctx.w.glsl_op(f, spv::GLSL_INTERPOLATE_AT_CENTROID, &[ptr]),
     })
@@ -1095,14 +1124,22 @@ fn wave_op(
             let (t, x) = (ctx.spv_ty(ret_ty)?, arg_id(ctx, args, 1, "value")?);
             if let Some(lane) = args.get(2).and_then(|&v| ctx.const_u32_val(v)) {
                 let l = ctx.w.const_u32(lane & 3);
-                return Ok(ctx
-                    .w
-                    .emit_res(spv::OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, t, &[scope, x, l]));
+                return Ok(ctx.w.emit_res(
+                    spv::OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                    t,
+                    &[scope, x, l],
+                ));
             }
             // A lane known at run time: shuffle within this lane's quad.
             ctx.w.capability(spv::CAP_GROUP_NON_UNIFORM_SHUFFLE);
             let lane = arg_id(ctx, args, 2, "lane")?;
-            let id_var = builtin_input(ctx, spv::BI_SUBGROUP_LOCAL_INVOCATION_ID, Scalar::U32, 1, None);
+            let id_var = builtin_input(
+                ctx,
+                spv::BI_SUBGROUP_LOCAL_INVOCATION_ID,
+                Scalar::U32,
+                1,
+                None,
+            );
             let me = ctx.w.emit_res(spv::OP_LOAD, u, &[id_var]);
             let (not3, three) = (ctx.w.const_u32(!3u32), ctx.w.const_u32(3));
             let quad = ctx.w.emit_res(spv::OP_BITWISE_AND, u, &[me, not3]);

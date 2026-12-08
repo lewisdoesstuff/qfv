@@ -223,7 +223,10 @@ impl State {
         // with no copy reads slot 0 of the run, so every one of them could
         // fault; they hold the storage null now (reads 0, stores dropped).
         for n in 0..RUN {
-            if let Err(e) = b.heap.write_null(NULL_VIEW_SLOT + n, victory_vk::desc::NullKind::Storage) {
+            if let Err(e) = b
+                .heap
+                .write_null(NULL_VIEW_SLOT + n, victory_vk::desc::NullKind::Storage)
+            {
                 tracing::error!(error = %e, n, "vk memory path: a run slot's storage null was refused");
             }
         }
@@ -233,7 +236,11 @@ impl State {
         // directory (16 MiB) and the faults buffer are.
         tracing::info!(
             max_storage_buffer_range = range,
-            directory = format_args!("{:#x}..{:#x}", directory.address, directory.address + DIRECTORY_BYTES),
+            directory = format_args!(
+                "{:#x}..{:#x}",
+                directory.address,
+                directory.address + DIRECTORY_BYTES
+            ),
             faults = format_args!("{:#x}", faults.address),
             "vk memory path: a shader reads or writes title memory by address"
         );
@@ -258,7 +265,8 @@ impl State {
         // numbered 64 copies); vk's holds every home. `=1` leaves it empty:
         // the path's reads give 0 and its stores drop, as D3D12 mostly does.
         static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let empty = *EMPTY.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_EMPTY").is_ok_and(|v| v == "1"));
+        let empty =
+            *EMPTY.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_EMPTY").is_ok_and(|v| v == "1"));
         let homes = if empty {
             Vec::new()
         } else if dir_named() {
@@ -479,7 +487,10 @@ pub(crate) fn name_for_directory(table: &AddrTable, addresses: &[u64]) {
     let mut add = written_windows(table, addresses);
     for &a in addresses {
         if let Some((s, len)) = crate::shadow::extent(a) {
-            add.push(Range { start: s, end: s + len });
+            add.push(Range {
+                start: s,
+                end: s + len,
+            });
         }
     }
     if add.is_empty() {
@@ -488,7 +499,8 @@ pub(crate) fn name_for_directory(table: &AddrTable, addresses: &[u64]) {
     let mut g = DIR_NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let covered = |r: &Range, have: &[Range]| {
         let i = have.partition_point(|h| h.end <= r.start);
-        have.get(i).is_some_and(|h| h.start <= r.start && h.end >= r.end)
+        have.get(i)
+            .is_some_and(|h| h.start <= r.start && h.end >= r.end)
     };
     if add.iter().all(|r| covered(r, &g.0)) {
         return;
@@ -509,7 +521,11 @@ pub(crate) fn name_for_directory(table: &AddrTable, addresses: &[u64]) {
 
 /// The homes cut to the named ranges, as `fill` takes them.
 fn named_homes(table: &AddrTable) -> Vec<(Range, victory_mem::ArenaId, u64)> {
-    let named = DIR_NAMED.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+    let named = DIR_NAMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .clone();
     let mut out = Vec::new();
     for r in named {
         for (hr, h) in table.ranges().overlapping(r) {

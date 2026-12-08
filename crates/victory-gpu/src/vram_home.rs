@@ -641,8 +641,7 @@ pub fn ring_place(at: usize, size: usize) -> bool {
     #[cfg(feature = "vk")]
     if crate::backend::selected() == crate::backend::Backend::Vk {
         static VK_RING_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*VK_RING_ON
-            .get_or_init(|| std::env::var("VICTORY_VK_RING_HOME").as_deref() != Ok("0"))
+        if !*VK_RING_ON.get_or_init(|| std::env::var("VICTORY_VK_RING_HOME").as_deref() != Ok("0"))
         {
             return false;
         }
@@ -711,9 +710,7 @@ static VK_RING_CACHED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// that PCIe reads stall `pres_khr_ms` (run 1394).
 pub fn ring_place_cached(at: usize, size: usize) -> bool {
     #[cfg(feature = "vk")]
-    if crate::vk_arenas::active()
-        && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1")
-    {
+    if crate::vk_arenas::active() && std::env::var("VICTORY_VK_RING_CACHED").as_deref() == Ok("1") {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -958,9 +955,7 @@ impl RingDirtyHub {
 #[cfg(all(windows, feature = "vk"))]
 fn ring_single_ww() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_VK_RING_SINGLE_WW").map_or(true, |v| v.trim() != "0")
-    })
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_SINGLE_WW").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Drains OS write-watch bits and reports dirty ranges overlapping `[o_from, o_to)`
@@ -1084,9 +1079,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
     };
     let skip_desc_ww = {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("VICTORY_VK_RING_SKIP_DESC_WW").map_or(true, |v| v != "0")
-        })
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_SKIP_DESC_WW").map_or(true, |v| v != "0"))
     };
     let end = hub.base.saturating_add(hub.len);
     if ring_single_ww()
@@ -1122,7 +1115,10 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
         let mut bits = *slot;
         if bits == 0 {
             if let Some(s) = run_start.take() {
-                spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+                spans.push((
+                    (s * RING_OS_PAGE) as u64,
+                    ((run_end - s) * RING_OS_PAGE) as u64,
+                ));
             }
             continue;
         }
@@ -1134,7 +1130,10 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
             match run_start {
                 Some(_) if run_end == p0 => run_end = p1,
                 Some(s) => {
-                    spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+                    spans.push((
+                        (s * RING_OS_PAGE) as u64,
+                        ((run_end - s) * RING_OS_PAGE) as u64,
+                    ));
                     run_start = Some(p0);
                     run_end = p1;
                 }
@@ -1155,7 +1154,10 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
             match run_start {
                 Some(_) if run_end == p => run_end = p + 1,
                 Some(s) => {
-                    spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+                    spans.push((
+                        (s * RING_OS_PAGE) as u64,
+                        ((run_end - s) * RING_OS_PAGE) as u64,
+                    ));
                     run_start = Some(p);
                     run_end = p + 1;
                 }
@@ -1167,7 +1169,10 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<(u64, u64)> {
         }
     }
     if let Some(s) = run_start {
-        spans.push(((s * RING_OS_PAGE) as u64, ((run_end - s) * RING_OS_PAGE) as u64));
+        spans.push((
+            (s * RING_OS_PAGE) as u64,
+            ((run_end - s) * RING_OS_PAGE) as u64,
+        ));
     }
     spans
 }

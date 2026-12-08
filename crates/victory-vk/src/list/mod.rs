@@ -34,8 +34,8 @@
 //! vk-lead contract and clamp shader, Haiku the five signatures); queries
 //! call into [`crate::query`] (WP-18).
 
-pub mod indirect;
 pub mod card_time;
+pub mod indirect;
 mod programs;
 #[cfg(test)]
 mod test_shaders;
@@ -2760,9 +2760,9 @@ impl Recorder {
                             (false, Some((cbuf, coff))) => self.dev.cmd_draw_indirect_count(
                                 self.cb, args_buf, args_off, cbuf, coff, max_count, stride,
                             ),
-                            (false, None) => self.dev.cmd_draw_indirect(
-                                self.cb, args_buf, args_off, max_count, stride,
-                            ),
+                            (false, None) => self
+                                .dev
+                                .cmd_draw_indirect(self.cb, args_buf, args_off, max_count, stride),
                         }
                     }
                 }
@@ -2784,7 +2784,10 @@ impl Recorder {
                 }
             }
             Indirect::Dispatch | Indirect::DispatchSingle => {
-                debug_assert!(count.is_none(), "indirect_direct dispatch requires no count buffer");
+                debug_assert!(
+                    count.is_none(),
+                    "indirect_direct dispatch requires no count buffer"
+                );
                 if self.flush_compute() {
                     for i in 0..u64::from(max_count) {
                         unsafe {
@@ -2859,7 +2862,12 @@ impl Recorder {
             // own barrier only reaches the indirect stage).
             use vk::AccessFlags2 as A;
             use vk::PipelineStageFlags2 as S;
-            self.queue_barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, S::COMPUTE_SHADER, A::SHADER_READ);
+            self.queue_barrier(
+                S::ALL_COMMANDS,
+                A::MEMORY_WRITE,
+                S::COMPUTE_SHADER,
+                A::SHADER_READ,
+            );
             self.flush_barrier();
             let clamp = match self.pool.clamp(dev) {
                 Ok(c) => c,
@@ -3104,8 +3112,13 @@ impl Recorder {
         // SAFETY: recording outside a pass; the image is live for the list
         // and rests in GENERAL.
         unsafe {
-            self.dev
-                .cmd_clear_color_image(self.cb, image, vk::ImageLayout::GENERAL, &value, &[range]);
+            self.dev.cmd_clear_color_image(
+                self.cb,
+                image,
+                vk::ImageLayout::GENERAL,
+                &value,
+                &[range],
+            );
         }
         self.queue_barrier(
             vk::PipelineStageFlags2::CLEAR,
@@ -3329,13 +3342,8 @@ impl Recorder {
         unsafe {
             self.dev
                 .cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-            self.dev.cmd_push_constants(
-                self.cb,
-                p.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                &push,
-            );
+            self.dev
+                .cmd_push_constants(self.cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             self.dev.cmd_dispatch(self.cb, x, y, 1);
         }
         // Our pipeline and push block replaced the title's compute state.
@@ -3507,11 +3515,7 @@ impl Recorder {
         self.queue_barrier(
             S::TRANSFER,
             A::TRANSFER_WRITE,
-            S::HOST
-                | S::COMPUTE_SHADER
-                | S::FRAGMENT_SHADER
-                | S::DRAW_INDIRECT
-                | S::TRANSFER,
+            S::HOST | S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::DRAW_INDIRECT | S::TRANSFER,
             A::HOST_READ
                 | A::SHADER_READ
                 | A::SHADER_WRITE
@@ -4774,7 +4778,14 @@ mod tests {
             let mut r = w.recorder(dev);
             r.set_pipeline(&count);
             r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
-            r.indirect(Indirect::Dispatch, args.address, 16, 3, Some(count_at), true);
+            r.indirect(
+                Indirect::Dispatch,
+                args.address,
+                16,
+                3,
+                Some(count_at),
+                true,
+            );
             let rec = r.finish().unwrap();
             assert_eq!(rec.clamps[0].at, indirect::ClampAt::Hoisted);
             assert_eq!(rec.clamps[0].count_at, Some(count_at));

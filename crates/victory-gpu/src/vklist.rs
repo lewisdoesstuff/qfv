@@ -1169,7 +1169,10 @@ impl Side {
         // built, onto the title's neighbouring objects. D3D12 drops them
         // unless `VICTORY_BVH_BUILDER=1` (D3D12 run 98); so does vk.
         if crate::pipeline::is_builder(this) && !crate::pipeline::builder_runs() {
-            skip(Skip::Builder, "a stage of the ray-tracing structure builder, which is off");
+            skip(
+                Skip::Builder,
+                "a stage of the ray-tracing structure builder, which is off",
+            );
             return;
         }
         let Some(vk) = crate::pipeline::vk_of(this) else {
@@ -1760,8 +1763,11 @@ impl Side {
             // SRV/UAV logging and readback as named dispatches.
             if flip::uav_targets_on() && !flip::capture_programs().is_empty() {
                 for s in shaders.iter().filter(|s| {
-                    s.program_name()
-                        .is_some_and(|n| flip::capture_programs().iter().any(|w| n.contains(w.as_str())))
+                    s.program_name().is_some_and(|n| {
+                        flip::capture_programs()
+                            .iter()
+                            .any(|w| n.contains(w.as_str()))
+                    })
                 }) {
                     note_uav_targets(&roots[0], s);
                 }
@@ -3185,7 +3191,10 @@ impl Args<'_> {
             let tag = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);
             rec.tag_calls(tag);
             if victory_vk::list::card_time::on() {
-                victory_vk::list::card_time::name(tag, shader.program_name().as_deref().unwrap_or(""));
+                victory_vk::list::card_time::name(
+                    tag,
+                    shader.program_name().as_deref().unwrap_or(""),
+                );
             }
         }
         let words = user_words(
@@ -3246,7 +3255,9 @@ impl Args<'_> {
                                 crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11 => {
                                     Some(u64::from(d[4]) | (u64::from(d[5]) << 32))
                                 }
-                                other => crate::descriptor::host::buffer_range(other).map(|(a, _)| a),
+                                other => {
+                                    crate::descriptor::host::buffer_range(other).map(|(a, _)| a)
+                                }
                             }
                         })
                         .unwrap_or(0);
@@ -3299,7 +3310,8 @@ impl Args<'_> {
             // root UAVs); 8 MiB claims copy stale card bytes over the
             // title's CPU data.
             static CLAIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let claim = *CLAIM.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_CLAIM").as_deref() != Ok("0"));
+            let claim = *CLAIM
+                .get_or_init(|| std::env::var("VICTORY_VK_MEMORY_CLAIM").as_deref() != Ok("0"));
             for r in &windows {
                 rec.note_named_as(*r, "root-window");
                 if t.stores && claim {
@@ -3354,8 +3366,7 @@ impl Args<'_> {
         // copied back stale (Neon review 12-03, runs 1172-1175).
         // `VICTORY_VK_ROOT_BY_BUFFER=0`: to the home's end, as before.
         let left = if root_by_buffer() {
-            crate::shadow::extent(address)
-                .map_or(r.room, |(s, len)| r.room.min(s + len - address))
+            crate::shadow::extent(address).map_or(r.room, |(s, len)| r.room.min(s + len - address))
         } else {
             r.room
         };
@@ -3431,7 +3442,10 @@ impl Args<'_> {
                         rec.set_root_view_range(self.bind, stage, index, at, room)
                     }
                     _ => {
-                        rec.note_gpu_write_as(Range::new(address, left.min(root_uav_cap())), "root-uav");
+                        rec.note_gpu_write_as(
+                            Range::new(address, left.min(root_uav_cap())),
+                            "root-uav",
+                        );
                         rec.set_root_view_range(self.bind, stage, index, at, room);
                     }
                 }
@@ -3554,14 +3568,17 @@ fn claim_table_uavs(
             complete = false;
             continue;
         };
-        for u in t.used.iter().filter(|u| {
-            u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
-        }) {
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        {
             let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 complete = false;
                 continue;
             };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            else {
                 complete = false;
                 continue;
             };
@@ -3619,13 +3636,16 @@ fn pooled_uavs(
         let Some(t) = shader.translated() else {
             continue;
         };
-        for u in t.used.iter().filter(|u| {
-            u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
-        }) {
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        {
             let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            else {
                 continue;
             };
             if !matches!(
@@ -3669,13 +3689,16 @@ fn twin_uses(
         let Some(t) = shader.translated() else {
             continue;
         };
-        for u in t.used.iter().filter(|u| {
-            u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
-        }) {
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        {
             let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            else {
                 continue;
             };
             if !matches!(
@@ -3764,21 +3787,34 @@ fn describe_programs() -> &'static [String] {
     static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         std::env::var("VICTORY_VK_DESCRIBE_PROGRAMS")
-            .map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
+            .map(|v| {
+                v.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
 
 fn describe_call(roots: &[Root], shader: &Shader, call: &str) {
     use std::fmt::Write;
-    let Some(name) = shader.program_name() else { return };
-    if !describe_programs().iter().any(|w| name.contains(w.as_str())) {
+    let Some(name) = shader.program_name() else {
+        return;
+    };
+    if !describe_programs()
+        .iter()
+        .any(|w| name.contains(w.as_str()))
+    {
         return;
     }
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
         std::sync::OnceLock::new();
     {
-        let mut m = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = SEEN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let n = m.entry(name.clone()).or_default();
         *n += 1;
         if *n > 4 {
@@ -3788,8 +3824,16 @@ fn describe_call(roots: &[Root], shader: &Shader, call: &str) {
     let Some(t) = shader.translated() else { return };
     let mut out = roots_text(roots);
     for u in &t.used {
-        let _ = write!(out, "
-    use {:?} {:?} slot {} off {} reg {}", u.kind, u.root, u.slot, u.table_offset_dwords * 4, u.lower_bound);
+        let _ = write!(
+            out,
+            "
+    use {:?} {:?} slot {} off {} reg {}",
+            u.kind,
+            u.root,
+            u.slot,
+            u.table_offset_dwords * 4,
+            u.lower_bound
+        );
         if u.root == RootType::Table
             && let Some(Root::Table(table)) = roots.get(usize::from(u.slot))
         {
@@ -3797,9 +3841,18 @@ fn describe_call(roots: &[Root], shader: &Shader, call: &str) {
             let view = crate::descriptor::view(at);
             if let Some(tex) = view.as_ref().and_then(crate::vkdesc::texture_of) {
                 let e = flip::extent_of(&tex);
-                let _ = write!(out, " tex id {} {}x{} fmt {}", tex.id(), e.width, e.height, tex.texture().format.as_raw());
+                let _ = write!(
+                    out,
+                    " tex id {} {}x{} fmt {}",
+                    tex.id(),
+                    e.width,
+                    e.height,
+                    tex.texture().format.as_raw()
+                );
             }
-            let v = view.as_ref().map(|v| format!("{v:?}").chars().take(220).collect::<String>());
+            let v = view
+                .as_ref()
+                .map(|v| format!("{v:?}").chars().take(220).collect::<String>());
             let _ = write!(out, " view {v:?}");
         }
     }
@@ -3810,8 +3863,9 @@ fn note_readers(roots: &[Root], shader: &Shader, call: &str) {
     let Some(t) = shader.translated() else {
         return;
     };
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u64, u32)>>> =
-        std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, u64, u32)>>,
+    > = std::sync::OnceLock::new();
     for u in t.used.iter().filter(|u| {
         matches!(
             u.kind,
@@ -3822,7 +3876,10 @@ fn note_readers(roots: &[Root], shader: &Shader, call: &str) {
             continue;
         };
         let at = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(tex) = crate::descriptor::view(at).as_ref().and_then(crate::vkdesc::texture_of) else {
+        let Some(tex) = crate::descriptor::view(at)
+            .as_ref()
+            .and_then(crate::vkdesc::texture_of)
+        else {
             continue;
         };
         let id = tex.id() as u64;
@@ -3872,7 +3929,10 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
     // 0) on vk; it reads a depth-like input and a 1/16 tile mask first.
     // For programs named in VICTORY_VK_CAPTURE_PROGRAMS, table SRVs are
     // logged (once per program and entry) and read back like UAV targets.
-    if flip::capture_programs().iter().any(|w| shader_hash.contains(w.as_str())) {
+    if flip::capture_programs()
+        .iter()
+        .any(|w| shader_hash.contains(w.as_str()))
+    {
         static SEEN: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashSet<(String, u8, u32, u32)>>,
         > = std::sync::OnceLock::new();
@@ -3896,7 +3956,12 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert((shader_hash.to_string(), u.slot, u.table_offset_dwords, id as u32));
+                .insert((
+                    shader_hash.to_string(),
+                    u.slot,
+                    u.table_offset_dwords,
+                    id as u32,
+                ));
             if fresh {
                 tracing::info!(
                     shader = shader_hash,
@@ -3916,16 +3981,20 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
             // SRVs are read back too with VICTORY_VK_CAPTURE_SRVS=1.
             static SRVS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if u.kind == victory_shader::ResourceType::Srv
-                && *SRVS.get_or_init(|| std::env::var("VICTORY_VK_CAPTURE_SRVS").is_ok_and(|v| v == "1"))
+                && *SRVS.get_or_init(|| {
+                    std::env::var("VICTORY_VK_CAPTURE_SRVS").is_ok_and(|v| v == "1")
+                })
                 && let Some(t) = tex
             {
                 flip::note_uav(Some(t.id()), shader_hash, "");
             }
         }
     }
-    for u in t.used.iter().filter(|u| {
-        u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
-    }) {
+    for u in t
+        .used
+        .iter()
+        .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+    {
         let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
             flip::note_uav(None, shader_hash, "no table");
             continue;
@@ -3969,8 +4038,9 @@ fn kind_check(roots: &[Root], shader: &Shader) {
     let Some(t) = shader.translated() else {
         return;
     };
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u32, u8, &'static str)>>> =
-        std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, u32, u8, &'static str)>>,
+    > = std::sync::OnceLock::new();
     for u in t.used.iter().filter(|u| {
         u.root == RootType::Table
             && matches!(
@@ -4041,11 +4111,13 @@ fn root_by_buffer() -> bool {
 /// `VICTORY_VK_ROOT_UAV_UNKNOWN`: 0 `claim` (default), 1 `noclaim`, 2 `null`.
 fn root_uav_unknown() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_VK_ROOT_UAV_UNKNOWN").as_deref() {
-        Ok("noclaim") => 1,
-        Ok("null") => 2,
-        _ => 0,
-    })
+    *MODE.get_or_init(
+        || match std::env::var("VICTORY_VK_ROOT_UAV_UNKNOWN").as_deref() {
+            Ok("noclaim") => 1,
+            Ok("null") => 2,
+            _ => 0,
+        },
+    )
 }
 
 /// `VICTORY_VK_ROOT_UAV_MB`: the most of a root UAV claimed as written
@@ -4159,7 +4231,8 @@ fn wait_ticket_for(
                     count_longest(start.elapsed().as_micros() as u64);
                     return Err(Wait::TimedOut(format!(
                         "no pipeline for ticket {} after {:?}",
-                        ticket.0, ticket_limit()
+                        ticket.0,
+                        ticket_limit()
                     )));
                 }
                 std::thread::sleep(Duration::from_micros(200));
@@ -4173,9 +4246,7 @@ fn wait_ticket_for(
 /// `ExecuteCommandLists[X]` on a queue of `kind`: each list's recording goes
 /// to the submitter, in the title's order. A list that has none (made before
 /// the backend, still open, failed, or named again) is skipped and counted.
-pub(crate) fn take_for_execute(
-    lists: &[This],
-) -> (Vec<Executable>, Vec<Arc<ListKeep>>) {
+pub(crate) fn take_for_execute(lists: &[This]) -> (Vec<Executable>, Vec<Arc<ListKeep>>) {
     let mut recs = Vec::new();
     let mut holds: Vec<Arc<ListKeep>> = Vec::new();
     for &list in lists {
@@ -4304,7 +4375,11 @@ fn alias_preludes_placed(
     }
     let slots: Vec<Vec<u32>> = takes
         .iter()
-        .map(|t| t.iter().filter_map(|img| img.alias().map(|a| a.slot)).collect())
+        .map(|t| {
+            t.iter()
+                .filter_map(|img| img.alias().map(|a| a.slot))
+                .collect()
+        })
         .collect();
     crate::vk_alias_own::place_live(&slots, |i, bits| {
         let k = &holds[i];

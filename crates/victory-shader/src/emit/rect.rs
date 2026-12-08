@@ -524,6 +524,9 @@ mod tests {
                 right += 1;
             }
         }
-        assert!(right >= 8, "turned: only {right} texels in the fourth corner's half");
+        assert!(
+            right >= 8,
+            "turned: only {right} texels in the fourth corner's half"
+        );
     }
 }

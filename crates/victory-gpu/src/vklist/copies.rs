@@ -902,17 +902,20 @@ impl Side {
                 D3D12_BARRIER_TYPE_GLOBAL => (
                     // SAFETY: union variant matches `g.Type`.
                     unsafe { g.Anonymous.pGlobalBarriers } as *const u8,
-                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER>(),
+                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER>(
+                    ),
                 ),
                 D3D12_BARRIER_TYPE_TEXTURE => (
                     // SAFETY: union variant matches `g.Type`.
                     unsafe { g.Anonymous.pTextureBarriers } as *const u8,
-                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_BARRIER>(),
+                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_BARRIER>(
+                    ),
                 ),
                 D3D12_BARRIER_TYPE_BUFFER => (
                     // SAFETY: union variant matches `g.Type`.
                     unsafe { g.Anonymous.pBufferBarriers } as *const u8,
-                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>(),
+                    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>(
+                    ),
                 ),
                 _ => (std::ptr::null(), 0),
             };
@@ -952,7 +955,10 @@ impl Side {
                         }
                     }
                 }
-                if sample && i == 0 && SAMPLE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                if sample
+                    && i == 0
+                    && SAMPLE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+                {
                     tracing::info!(
                         gtype = g.Type.0,
                         num,
@@ -1700,7 +1706,8 @@ impl Open<'_> {
             return Err(Why::Alignment);
         }
         let region = plan.region.buffer_offset(offset);
-        self.rec.note_gpu_write_as(Range::new(start, len), "copy-region");
+        self.rec
+            .note_gpu_write_as(Range::new(start, len), "copy-region");
         self.rec.copy_image_to_buffer(at.buffer, t.image, &[region]);
         count(K::Readbacks, 1);
         Ok(())

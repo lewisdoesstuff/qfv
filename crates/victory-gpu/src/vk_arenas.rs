@@ -1594,7 +1594,11 @@ pub(crate) fn sync_ring_vram(
     COPIES.fetch_add(regions.len() as u64, Relaxed);
     BYTES.fetch_add(total_bytes, Relaxed);
     CMD_NS.fetch_add(cmd_ns, Relaxed);
-    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
     let prev = LAST_MS.load(Relaxed);
     if now_ms.saturating_sub(prev) >= 10_000
         && LAST_MS

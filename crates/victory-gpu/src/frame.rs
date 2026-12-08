@@ -55,7 +55,10 @@ fn fps_override() -> Option<Duration> {
         match s.parse::<u64>() {
             Ok(fps) if fps > 0 => Some(Duration::from_micros((1_000_000 / fps).max(1))),
             _ => {
-                tracing::warn!(spec = s, "VICTORY_FPS: expected positive integer or 'unlimited'");
+                tracing::warn!(
+                    spec = s,
+                    "VICTORY_FPS: expected positive integer or 'unlimited'"
+                );
                 None
             }
         }

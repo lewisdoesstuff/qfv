@@ -97,7 +97,10 @@ fn recorder() -> Option<&'static Mutex<Recorder>> {
                         if ok.is_ok() {
                             written += 1;
                             if written.is_power_of_two() && written >= 64 {
-                                tracing::info!(written, "vk: pipelines recorded for victory warm --vk");
+                                tracing::info!(
+                                    written,
+                                    "vk: pipelines recorded for victory warm --vk"
+                                );
                             }
                         }
                     }
@@ -174,9 +177,18 @@ enum Record {
 }
 
 fn stage_name(name: &str) -> Option<&'static str> {
-    ["compute", "vertex", "pixel", "geometry", "mesh", "hull", "domain", "amplification"]
-        .into_iter()
-        .find(|s| *s == name)
+    [
+        "compute",
+        "vertex",
+        "pixel",
+        "geometry",
+        "mesh",
+        "hull",
+        "domain",
+        "amplification",
+    ]
+    .into_iter()
+    .find(|s| *s == name)
 }
 
 fn read_shaders(
@@ -348,10 +360,12 @@ pub fn run(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
                                 Some(pso) => match pso.compute_ticket() {
                                     Some(t) => {
                                         local_tickets.push(t);
-                                        compute_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        compute_n
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
                                     None => {
-                                        refused_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        refused_n
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
                                 },
                                 None => {
@@ -395,10 +409,8 @@ pub fn run(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
                                     );
                                 }
                             }
-                            done_records.fetch_add(
-                                variants.len(),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            done_records
+                                .fetch_add(variants.len(), std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                 }
@@ -461,7 +473,10 @@ mod tests {
     fn graphics_records_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let (vs, ps) = (b"vertex".as_slice(), b"pixel".as_slice());
-        let shaders = vec![super::super::shader("vertex", vs), super::super::shader("pixel", ps)];
+        let shaders = vec![
+            super::super::shader("vertex", vs),
+            super::super::shader("pixel", ps),
+        ];
         for (bytes, s) in [(vs, &shaders[0]), (ps, &shaders[1])] {
             std::fs::write(dir.path().join(format!("{}.cdxil", s.hash)), bytes).unwrap();
         }
@@ -491,6 +506,13 @@ mod tests {
             }
             _ => panic!("no graphics record"),
         }
-        assert!(parse(dir.path(), "c\tcompute:0000000000000000", &mut HashMap::new()).is_none());
+        assert!(
+            parse(
+                dir.path(),
+                "c\tcompute:0000000000000000",
+                &mut HashMap::new()
+            )
+            .is_none()
+        );
     }
 }

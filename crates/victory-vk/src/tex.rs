@@ -547,9 +547,7 @@ fn make_image(
 /// and the flag may cost the card its compression on every pooled target).
 fn sparse_aliased() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_VK_ALIAS_SPARSE_ALIASED").is_ok_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_SPARSE_ALIASED").is_ok_and(|v| v == "1"))
 }
 
 static ALIAS_NO_DCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1414,10 +1412,22 @@ fn fast_hash_chunk(bytes: &[u8]) -> u64 {
         let w1 = u64::from_le_bytes(ch[8..16].try_into().unwrap());
         let w2 = u64::from_le_bytes(ch[16..24].try_into().unwrap());
         let w3 = u64::from_le_bytes(ch[24..32].try_into().unwrap());
-        a = a.wrapping_add(w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-        b = b.wrapping_add(w1.wrapping_mul(P3)).rotate_left(31).wrapping_mul(P2);
-        c = c.wrapping_add(w2.wrapping_mul(P4)).rotate_left(31).wrapping_mul(P3);
-        d = d.wrapping_add(w3.wrapping_mul(P1)).rotate_left(31).wrapping_mul(P4);
+        a = a
+            .wrapping_add(w0.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        b = b
+            .wrapping_add(w1.wrapping_mul(P3))
+            .rotate_left(31)
+            .wrapping_mul(P2);
+        c = c
+            .wrapping_add(w2.wrapping_mul(P4))
+            .rotate_left(31)
+            .wrapping_mul(P3);
+        d = d
+            .wrapping_add(w3.wrapping_mul(P1))
+            .rotate_left(31)
+            .wrapping_mul(P4);
     }
     let mut acc = a ^ b.rotate_left(17) ^ c.rotate_left(33) ^ d.rotate_left(49);
     for &byte in rem {
@@ -1555,7 +1565,9 @@ pub fn prepare_upload_ring_hashed(
                                 for i in lo..hi {
                                     let (addr, len) = slices[i];
                                     // SAFETY: valid for the duration of `with_page_bytes`.
-                                    let s = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+                                    let s = unsafe {
+                                        std::slice::from_raw_parts(addr as *const u8, len)
+                                    };
                                     // SAFETY: disjoint index `i` in `lo..hi`.
                                     unsafe { *(h_ptr as *mut u64).add(i) = fast_hash_chunk(s) };
                                 }
@@ -1563,7 +1575,8 @@ pub fn prepare_upload_ring_hashed(
                         } else {
                             for (i, &(addr, len)) in slices.iter().enumerate() {
                                 // SAFETY: valid for the duration of `with_page_bytes`.
-                                let s = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+                                let s =
+                                    unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
                                 piece_h[i] = fast_hash_chunk(s);
                             }
                         }
@@ -1601,7 +1614,9 @@ pub fn prepare_upload_ring_hashed(
                         let lo = tid * len / nt;
                         let hi = (tid + 1) * len / nt;
                         // SAFETY: class A title memory at its own address.
-                        let s = unsafe { std::slice::from_raw_parts((base + lo) as *const u8, hi - lo) };
+                        let s = unsafe {
+                            std::slice::from_raw_parts((base + lo) as *const u8, hi - lo)
+                        };
                         // SAFETY: disjoint `tid` in `0..6`.
                         unsafe { *(p_ptr as *mut u64).add(tid) = fast_hash_chunk(s) };
                     });
@@ -1817,7 +1832,11 @@ pub fn emit_uploads(
 ) {
     let any_gpu = batch.iter().any(|p| p.gpu.iter().any(Option::is_some));
     if any_gpu
-        && let Some(det) = if gpu_detile_on() { detiler_for(d) } else { None }
+        && let Some(det) = if gpu_detile_on() {
+            detiler_for(d)
+        } else {
+            None
+        }
     {
         let address = |b: vk::Buffer| {
             // SAFETY: a staging slab, made with `SHADER_DEVICE_ADDRESS`.

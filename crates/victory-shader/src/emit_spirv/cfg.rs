@@ -168,18 +168,32 @@ pub(crate) fn structurize_parts(
     // leave through several joins; shaders that structurize without it are
     // never touched by it.
     #[allow(unused_mut)]
-    let mut attempts: Vec<(bool, bool)> = vec![(false, false), (true, false), (false, true), (true, true)];
+    let mut attempts: Vec<(bool, bool)> =
+        vec![(false, false), (true, false), (false, true), (true, true)];
     // Tests: `CFG_FORCE_LADDER=1` runs the ladder first, to check it on random CFGs.
     #[cfg(test)]
     if std::env::var_os("CFG_FORCE_LADDER").is_some() {
         attempts = vec![(false, true)];
     }
     #[cfg(test)]
-    let orig_dump = Work::new(blocks.clone(), insts.clone(), consts.clone(), types.clone(), entry).dump();
+    let orig_dump = Work::new(
+        blocks.clone(),
+        insts.clone(),
+        consts.clone(),
+        types.clone(),
+        entry,
+    )
+    .dump();
     let mut errs: Vec<String> = Vec::new();
     for (i, &(dup, ladder)) in attempts.iter().enumerate() {
         let _ = i;
-        let mut w = Work::new(blocks.clone(), insts.clone(), consts.clone(), types.clone(), entry);
+        let mut w = Work::new(
+            blocks.clone(),
+            insts.clone(),
+            consts.clone(),
+            types.clone(),
+            entry,
+        );
         w.dup_returns = dup;
         w.ladder_mode = ladder;
         match w.run() {
@@ -211,7 +225,10 @@ fn dump_failure(orig: &str, errs: &[String], outcome: &str) {
     for (i, e) in errs.iter().enumerate() {
         text += &format!("\nERR {i}:\n{e}\n");
     }
-    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("fail{n:03}.txt")), text);
+    let _ = std::fs::write(
+        std::path::Path::new(&dir).join(format!("fail{n:03}.txt")),
+        text,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +310,10 @@ struct An {
 
 impl An {
     fn dom(&self, a: usize, b: usize) -> bool {
-        self.reached[a] && self.reached[b] && self.tin[a] <= self.tin[b] && self.tin[b] <= self.tout[a]
+        self.reached[a]
+            && self.reached[b]
+            && self.tin[a] <= self.tin[b]
+            && self.tin[b] <= self.tout[a]
     }
 }
 
@@ -529,7 +549,11 @@ impl Work {
     fn headers(&self, an: &An) -> Vec<(usize, Vec<usize>)> {
         let mut out = Vec::new();
         for &h in &an.rpo {
-            let latches: Vec<usize> = an.preds[h].iter().copied().filter(|&p| an.dom(h, p)).collect();
+            let latches: Vec<usize> = an.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| an.dom(h, p))
+                .collect();
             if !latches.is_empty() {
                 out.push((h, latches));
             }
@@ -639,7 +663,8 @@ impl Work {
         for pidx in self.blocks[z].phis.clone() {
             let ty = self.insts[pidx as usize].ty;
             let ents = self.phi_entries(pidx);
-            let (moved, mut kept): (Vec<_>, Vec<_>) = ents.into_iter().partition(|(_, p)| set.contains(p));
+            let (moved, mut kept): (Vec<_>, Vec<_>) =
+                ents.into_iter().partition(|(_, p)| set.contains(p));
             if moved.is_empty() {
                 continue;
             }
@@ -659,8 +684,11 @@ impl Work {
     fn run(mut self) -> Result<StructuredCfg, String> {
         match self.run_steps() {
             Ok(order) => Ok(self.assemble(order)),
-            Err(e) if cfg!(test) => Err(format!("{e}
-{}", self.dump())),
+            Err(e) if cfg!(test) => Err(format!(
+                "{e}
+{}",
+                self.dump()
+            )),
             Err(e) => Err(e),
         }
     }
@@ -683,8 +711,10 @@ impl Work {
                 Some(Term::Ret) => "ret".to_string(),
                 None => "unreachable".to_string(),
             };
-            s += &format!("  b{b}: {term}{tags}
-");
+            s += &format!(
+                "  b{b}: {term}{tags}
+"
+            );
         }
         s
     }
@@ -728,7 +758,10 @@ impl Work {
                 if done.contains(&h) {
                     continue;
                 }
-                let size = natural_loop(&an, h, &latches).iter().filter(|&&b| b).count();
+                let size = natural_loop(&an, h, &latches)
+                    .iter()
+                    .filter(|&&b| b)
+                    .count();
                 if best.is_none_or(|(s, _)| size < s) {
                     best = Some((size, h));
                 }
@@ -744,10 +777,11 @@ impl Work {
             .rpo
             .iter()
             .copied()
-            .filter(|&b| matches!(self.blocks[b].term, Some(Term::CondBr(..)))
+            .filter(|&b| {
+                matches!(self.blocks[b].term, Some(Term::CondBr(..)))
                     && !self.is_loop_cond(b)
                     && !self.is_cont_cond(b)
-            )
+            })
             .collect();
         // Headers are taken in the current reverse post-order (dominators
         // first); tail copies and funnels add new headers while it runs.
@@ -759,7 +793,13 @@ impl Work {
                 return Err("selection worklist did not converge".into());
             }
             let an = self.analyze();
-            let key = |b: usize| if b < an.n && an.reached[b] { an.rpo_num[b] } else { usize::MAX };
+            let key = |b: usize| {
+                if b < an.n && an.reached[b] {
+                    an.rpo_num[b]
+                } else {
+                    usize::MAX
+                }
+            };
             let mut best = 0usize;
             for (i, &b) in pending.iter().enumerate() {
                 if key(b) < key(pending[best]) {
@@ -794,7 +834,8 @@ impl Work {
         for (&s, &t) in &self.sel {
             sel_merges[s] = Some(t);
         }
-        let unreachable_merges: Vec<usize> = order.iter().copied().filter(|&b| !an.reached[b]).collect();
+        let unreachable_merges: Vec<usize> =
+            order.iter().copied().filter(|&b| !an.reached[b]).collect();
         StructuredCfg {
             blocks: self.blocks,
             insts: self.insts,
@@ -827,7 +868,13 @@ impl Work {
             let pure = body.iter().all(|&i| {
                 matches!(
                     self.insts[i as usize].op,
-                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) | Op::Load(..)
+                    Op::Bin(..)
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..)
+                        | Op::Gep(..)
+                        | Op::Load(..)
                 )
             });
             if preds.len() < 2 || body.len() > 16 || !pure {
@@ -836,7 +883,8 @@ impl Work {
             for &p in &preds[1..] {
                 let mut map: HashMap<V, V> = HashMap::new();
                 for ph in self.blocks[r].phis.clone() {
-                    if let Some((v, _)) = self.phi_entries(ph).into_iter().find(|(_, pb)| *pb == p) {
+                    if let Some((v, _)) = self.phi_entries(ph).into_iter().find(|(_, pb)| *pb == p)
+                    {
                         map.insert(V::Inst(ph), v);
                     }
                 }
@@ -853,7 +901,11 @@ impl Work {
                 }
                 self.set_succ(p, r, c);
                 for ph in self.blocks[r].phis.clone() {
-                    let kept: Vec<(V, usize)> = self.phi_entries(ph).into_iter().filter(|(_, pb)| *pb != p).collect();
+                    let kept: Vec<(V, usize)> = self
+                        .phi_entries(ph)
+                        .into_iter()
+                        .filter(|(_, pb)| *pb != p)
+                        .collect();
                     self.set_phi_entries(ph, kept);
                 }
             }
@@ -862,7 +914,8 @@ impl Work {
 
     /// A continue block that branches to the header or the merge (the do-while shape).
     fn is_cont_cond(&self, b: usize) -> bool {
-        matches!(self.blocks[b].term, Some(Term::CondBr(..))) && self.loops.iter().any(|l| l.cont == b)
+        matches!(self.blocks[b].term, Some(Term::CondBr(..)))
+            && self.loops.iter().any(|l| l.cont == b)
     }
 
     /// A loop header whose `CondBr` keeps one successor `M` (the `while` shape).
@@ -880,7 +933,11 @@ impl Work {
 
     fn process_loop(&mut self, h: usize) -> Result<(), String> {
         let an = self.analyze();
-        let latches: Vec<usize> = an.preds[h].iter().copied().filter(|&p| an.dom(h, p)).collect();
+        let latches: Vec<usize> = an.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| an.dom(h, p))
+            .collect();
         if latches.is_empty() {
             return Ok(());
         }
@@ -911,7 +968,11 @@ impl Work {
                 _ => false,
             }
             && !self.loops.iter().any(|l| l.merge == l0 || l.cont == l0);
-        let cont = if reusable { l0 } else { self.interpose(&latches, h) };
+        let cont = if reusable {
+            l0
+        } else {
+            self.interpose(&latches, h)
+        };
         grow(&mut body, self.blocks.len());
         body[cont] = true;
 
@@ -1041,7 +1102,10 @@ impl Work {
                     fe.push((v, e.src));
                 }
                 let f = self.new_phi(m, ty, fe);
-                let kept: Vec<(V, usize)> = ents.into_iter().filter(|(_, p)| !to_z.contains(p)).collect();
+                let kept: Vec<(V, usize)> = ents
+                    .into_iter()
+                    .filter(|(_, p)| !to_z.contains(p))
+                    .collect();
                 self.set_phi_entries(pidx, kept);
                 pending.push((pidx, f, zi));
             }
@@ -1179,7 +1243,11 @@ impl Work {
 
     fn construct_of(&self, an: &An, li: &LoopInfo) -> Vec<bool> {
         (0..an.n)
-            .map(|b| an.reached[b] && an.dom(li.header, b) && !(an.reached[li.merge] && an.dom(li.merge, b)))
+            .map(|b| {
+                an.reached[b]
+                    && an.dom(li.header, b)
+                    && !(an.reached[li.merge] && an.dom(li.merge, b))
+            })
             .collect()
     }
 
@@ -1205,13 +1273,7 @@ impl Work {
 
     /// Whether everything reachable from arm `x` inside the region stays in
     /// `x`'s dominance region and only returns / breaks / continues from it.
-    fn is_terminal(
-        &self,
-        an: &An,
-        x: usize,
-        r: &[bool],
-        legal: &dyn Fn(usize) -> bool,
-    ) -> bool {
+    fn is_terminal(&self, an: &An, x: usize, r: &[bool], legal: &dyn Fn(usize) -> bool) -> bool {
         let mut seen: HashSet<usize> = HashSet::new();
         let mut st = vec![x];
         seen.insert(x);
@@ -1271,7 +1333,11 @@ impl Work {
 
         // The join: the last dominator-tree child with >= 2 forward preds.
         let fwd = |c: usize| an.preds[c].iter().filter(|&&p| !an.dom(c, p)).count();
-        let mut jc: Vec<usize> = an.kids[s].iter().copied().filter(|&c| r[c] && fwd(c) >= 2).collect();
+        let mut jc: Vec<usize> = an.kids[s]
+            .iter()
+            .copied()
+            .filter(|&c| r[c] && fwd(c) >= 2)
+            .collect();
         jc.sort_by_key(|&c| an.rpo_num[c]);
         if self.ladder_mode {
             let mut zs: Vec<usize> = Vec::new();
@@ -1282,8 +1348,8 @@ impl Work {
             }
             // Several joins, or an exit next to a join: the cases the plain
             // merge below can't express.
-            let multi = jc.len() >= 2
-                || (jc.len() == 1 && escapes.iter().any(|&(u, _)| !an.dom(jc[0], u)));
+            let multi =
+                jc.len() >= 2 || (jc.len() == 1 && escapes.iter().any(|&(u, _)| !an.dom(jc[0], u)));
             if multi && zs.len() <= 1 {
                 if let Some(t) = self.ladder(&an, s, &r, &jc, &zs) {
                     self.sel.insert(s, t);
@@ -1313,15 +1379,23 @@ impl Work {
         let t = match j {
             Some(j) => {
                 if self.loops.iter().any(|l| l.merge == j || l.cont == j) {
-                    return Err(format!("selection join {j} of header {s} is a loop merge or continue block"));
+                    return Err(format!(
+                        "selection join {j} of header {s} is a loop merge or continue block"
+                    ));
                 }
                 if let Some(&(u, z)) = escapes.iter().find(|(u, _)| !an.dom(j, *u)) {
                     if let Some(h) = self.dup_tails(&r, &escapes, lcs) {
                         return self.restructure(s, h);
                     }
-                    return Err(format!("unstructured selection exit {u} -> {z} from header {s}"));
+                    return Err(format!(
+                        "unstructured selection exit {u} -> {z} from header {s}"
+                    ));
                 }
-                let ps: Vec<usize> = an.preds[j].iter().copied().filter(|&p| !an.dom(j, p)).collect();
+                let ps: Vec<usize> = an.preds[j]
+                    .iter()
+                    .copied()
+                    .filter(|&p| !an.dom(j, p))
+                    .collect();
                 if j != s && !self.is_taken(j) && ps.iter().all(|&p| r[p]) {
                     j
                 } else {
@@ -1384,7 +1458,10 @@ impl Work {
             || self.sel.contains_key(&b)
             || self.sel.values().any(|&t| t == b)
             || self.unreachable_merges.contains(&b)
-            || self.loops.iter().any(|l| l.header == b || l.merge == b || l.cont == b)
+            || self
+                .loops
+                .iter()
+                .any(|l| l.header == b || l.merge == b || l.cont == b)
     }
 
     // ---- multi-exit selections: tail duplication ----
@@ -1392,7 +1469,12 @@ impl Work {
     /// The blocks reachable from `z`, stopping at the loop's break / continue
     /// targets, when they form a small acyclic tail that only ends in `ret` or
     /// in those targets and holds no block with a fixed role.
-    fn tail_closure(&self, r: &[bool], z: usize, lcs: Option<(usize, usize)>) -> Option<Vec<usize>> {
+    fn tail_closure(
+        &self,
+        r: &[bool],
+        z: usize,
+        lcs: Option<(usize, usize)>,
+    ) -> Option<Vec<usize>> {
         let legal = |x: usize| lcs.is_some_and(|(m, c)| x == m || x == c);
         let mut set: Vec<usize> = vec![z];
         let mut i = 0;
@@ -1412,7 +1494,10 @@ impl Work {
                 }
             }
         }
-        let insts: usize = set.iter().map(|&b| self.blocks[b].phis.len() + self.blocks[b].body.len()).sum();
+        let insts: usize = set
+            .iter()
+            .map(|&b| self.blocks[b].phis.len() + self.blocks[b].body.len())
+            .sum();
         if insts > MAX_TAIL_INSTS {
             return None;
         }
@@ -1425,7 +1510,11 @@ impl Work {
                 }
             }
         }
-        let mut ready: Vec<usize> = set.iter().copied().filter(|b| !indeg.contains_key(b)).collect();
+        let mut ready: Vec<usize> = set
+            .iter()
+            .copied()
+            .filter(|b| !indeg.contains_key(b))
+            .collect();
         let mut peeled = 0usize;
         while let Some(b) = ready.pop() {
             peeled += 1;
@@ -1507,7 +1596,9 @@ impl Work {
         let mut headers: Vec<usize> = Vec::new();
         let mut any = false;
         for z in targets {
-            let Some(tail) = self.tail_closure(r, z, lcs) else { continue };
+            let Some(tail) = self.tail_closure(r, z, lcs) else {
+                continue;
+            };
             if !self.tail_is_local(&tail) {
                 continue;
             }
@@ -1611,7 +1702,11 @@ impl Work {
         let nz = bmap[&z];
         self.set_succ(u, z, nz);
         for p in self.blocks[z].phis.clone() {
-            let kept: Vec<(V, usize)> = self.phi_entries(p).into_iter().filter(|(_, pb)| *pb != u).collect();
+            let kept: Vec<(V, usize)> = self
+                .phi_entries(p)
+                .into_iter()
+                .filter(|(_, pb)| *pb != u)
+                .collect();
             self.set_phi_entries(p, kept);
         }
     }
@@ -1640,7 +1735,14 @@ impl Work {
     ///
     /// `None` (nothing changed) when a join has a fixed role, is a loop
     /// header, or there is more than one outside target. Returns `T`.
-    fn ladder(&mut self, an: &An, s: usize, r: &[bool], joins: &[usize], zs: &[usize]) -> Option<usize> {
+    fn ladder(
+        &mut self,
+        an: &An,
+        s: usize,
+        r: &[bool],
+        joins: &[usize],
+        zs: &[usize],
+    ) -> Option<usize> {
         if zs.len() > 1 {
             return None;
         }
@@ -1655,7 +1757,10 @@ impl Work {
         for (i, &x) in xs.iter().enumerate() {
             let fixed = x == self.entry
                 || self.unreachable_merges.contains(&x)
-                || self.loops.iter().any(|l| l.header == x || l.merge == x || l.cont == x);
+                || self
+                    .loops
+                    .iter()
+                    .any(|l| l.header == x || l.merge == x || l.cont == x);
             if !an.reached[x] || fixed || x == s {
                 return None;
             }
@@ -1754,7 +1859,11 @@ impl Work {
                     }
                     for &(src, ti, p) in &incs {
                         let v = if ti == i {
-                            ents_of[i][q].iter().find(|e| e.1 == p).map(|e| e.0).unwrap()
+                            ents_of[i][q]
+                                .iter()
+                                .find(|e| e.1 == p)
+                                .map(|e| e.0)
+                                .unwrap()
                         } else {
                             self.undef(ty)
                         };
@@ -1777,8 +1886,11 @@ impl Work {
             let from = if i + 1 == k { t_s } else { bl[i] };
             for q in 0..phis_of[i].len() {
                 let ty = self.insts[phis_of[i][q] as usize].ty;
-                let mut kept: Vec<(V, usize)> =
-                    ents_of[i][q].iter().copied().filter(|e| !gone[i].contains(&e.1)).collect();
+                let mut kept: Vec<(V, usize)> = ents_of[i][q]
+                    .iter()
+                    .copied()
+                    .filter(|e| !gone[i].contains(&e.1))
+                    .collect();
                 let v = match fv[i][q] {
                     Some(v) => v,
                     None => self.undef(ty),
@@ -1798,7 +1910,13 @@ impl Work {
     fn back_edge_count(&self, an: &An) -> usize {
         an.rpo
             .iter()
-            .map(|&u| succs(self.blocks[u].term).as_slice().iter().filter(|&&z| an.dom(z, u)).count())
+            .map(|&u| {
+                succs(self.blocks[u].term)
+                    .as_slice()
+                    .iter()
+                    .filter(|&&z| an.dom(z, u))
+                    .count()
+            })
             .sum()
     }
 
@@ -1855,11 +1973,23 @@ impl Work {
             Err(_) => false,
         };
         let Ok(m) = built else {
-            (self.blocks, self.insts, self.consts, self.types, self.const_ids) = snap;
+            (
+                self.blocks,
+                self.insts,
+                self.consts,
+                self.types,
+                self.const_ids,
+            ) = snap;
             return Ok(None);
         };
         if !good {
-            (self.blocks, self.insts, self.consts, self.types, self.const_ids) = snap;
+            (
+                self.blocks,
+                self.insts,
+                self.consts,
+                self.types,
+                self.const_ids,
+            ) = snap;
             return Ok(None);
         }
         self.funnels += 1;
@@ -1874,8 +2004,11 @@ impl Work {
     /// edges, visiting merges first so they land after their construct.
     fn compute_order(&self) -> Vec<usize> {
         let n = self.blocks.len();
-        let loop_of: HashMap<usize, (usize, usize)> =
-            self.loops.iter().map(|l| (l.header, (l.merge, l.cont))).collect();
+        let loop_of: HashMap<usize, (usize, usize)> = self
+            .loops
+            .iter()
+            .map(|l| (l.header, (l.merge, l.cont)))
+            .collect();
         let children = |b: usize| -> Vec<usize> {
             let mut v = Vec::new();
             if let Some(&(m, c)) = loop_of.get(&b) {
@@ -1959,7 +2092,9 @@ impl Work {
                 }
             }
             for (k, &i) in blk.body.iter().enumerate() {
-                for_each_use(&self.insts[i as usize].op, &mut |v| chk(i, v, b, Some(k + 1)));
+                for_each_use(&self.insts[i as usize].op, &mut |v| {
+                    chk(i, v, b, Some(k + 1))
+                });
             }
             if let Some(Term::CondBr(c, _, _)) = blk.term {
                 chk(0x8000_0000 | b as u32, c, b, Some(usize::MAX));
@@ -1989,7 +2124,9 @@ impl Work {
         for &u in &an.rpo {
             for &z in succs(self.blocks[u].term).as_slice() {
                 if !an.dom(z, u) && pos[u] >= pos[z] {
-                    return Err(format!("forward edge {u} -> {z} goes backwards in the block order"));
+                    return Err(format!(
+                        "forward edge {u} -> {z} goes backwards in the block order"
+                    ));
                 }
             }
         }
@@ -2008,7 +2145,9 @@ impl Work {
                     .filter(|&pb| an.reached[pb])
                     .collect();
                 if have != want {
-                    return Err(format!("phi {p} in block {b} disagrees with the predecessors {want:?}"));
+                    return Err(format!(
+                        "phi {p} in block {b} disagrees with the predecessors {want:?}"
+                    ));
                 }
             }
         }
@@ -2027,7 +2166,10 @@ impl Work {
         }
         for li in &self.loops {
             if taken.contains(&li.cont) || li.cont == li.header {
-                return Err(format!("continue block {} of loop {} is not unique", li.cont, li.header));
+                return Err(format!(
+                    "continue block {} of loop {} is not unique",
+                    li.cont, li.header
+                ));
             }
             taken.insert(li.cont);
         }
@@ -2048,13 +2190,21 @@ impl Work {
                     "continue block {c} of loop {h} must branch to the header (or to the header and the merge)"
                 ));
             }
-            let back: Vec<usize> = an.preds[h].iter().copied().filter(|&p| an.dom(h, p)).collect();
+            let back: Vec<usize> = an.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| an.dom(h, p))
+                .collect();
             if back != [c] {
-                return Err(format!("loop {h} has back-edges from {back:?}, want only {c}"));
+                return Err(format!(
+                    "loop {h} has back-edges from {back:?}, want only {c}"
+                ));
             }
             if let Some(Term::CondBr(_, a, b)) = self.blocks[h].term {
                 if a != m && b != m {
-                    return Err(format!("loop header {h} branches conditionally without its merge"));
+                    return Err(format!(
+                        "loop header {h} branches conditionally without its merge"
+                    ));
                 }
             }
             let in_c = self.construct_of(&an, li);
@@ -2067,7 +2217,9 @@ impl Work {
                 }
                 for &z in succs(self.blocks[b].term).as_slice() {
                     if !in_c[z] && z != m {
-                        return Err(format!("loop {h}: block {b} exits to {z}, not to the merge {m}"));
+                        return Err(format!(
+                            "loop {h}: block {b} exits to {z}, not to the merge {m}"
+                        ));
                     }
                 }
                 if an.reached[m] && pos[m] <= pos[b] {
@@ -2077,7 +2229,9 @@ impl Work {
             if an.reached[m] {
                 for &p in &an.preds[m] {
                     if !in_c[p] {
-                        return Err(format!("loop {h}: merge {m} has a predecessor {p} outside the loop"));
+                        return Err(format!(
+                            "loop {h}: merge {m} has a predecessor {p} outside the loop"
+                        ));
                     }
                 }
             }
@@ -2096,7 +2250,9 @@ impl Work {
                 continue;
             }
             if !matches!(self.blocks[s].term, Some(Term::CondBr(..))) {
-                return Err(format!("selection header {s} does not end in a conditional branch"));
+                return Err(format!(
+                    "selection header {s} does not end in a conditional branch"
+                ));
             }
             if self.loops.iter().any(|l| l.header == s) {
                 return Err(format!("block {s} is a loop header and a selection header"));
@@ -2117,7 +2273,9 @@ impl Work {
                 if b != s {
                     for &p in &an.preds[b] {
                         if !in_s[p] {
-                            return Err(format!("selection {s}: block {b} is entered from {p} outside the construct"));
+                            return Err(format!(
+                                "selection {s}: block {b} is entered from {p} outside the construct"
+                            ));
                         }
                     }
                 }
@@ -2127,11 +2285,15 @@ impl Work {
                     }
                     let ok = z == t || lc.as_ref().is_some_and(|l| z == l.merge || z == l.cont);
                     if !ok {
-                        return Err(format!("unstructured selection exit {b} -> {z} from header {s}"));
+                        return Err(format!(
+                            "unstructured selection exit {b} -> {z} from header {s}"
+                        ));
                     }
                 }
                 if an.reached[t] && pos[t] <= pos[b] {
-                    return Err(format!("selection {s}: merge {t} is laid out before block {b}"));
+                    return Err(format!(
+                        "selection {s}: merge {t} is laid out before block {b}"
+                    ));
                 }
             }
         }
@@ -2285,8 +2447,16 @@ mod tests {
                         cur = brk;
                     } else if r < 62 && !loops.is_empty() {
                         // conditional break / continue (possibly out of an outer loop)
-                        let lvl = if rng.chance(70) { loops.len() - 1 } else { rng.below(loops.len()) };
-                        let target = if rng.chance(55) { loops[lvl].1 } else { loops[lvl].0 };
+                        let lvl = if rng.chance(70) {
+                            loops.len() - 1
+                        } else {
+                            rng.below(loops.len())
+                        };
+                        let target = if rng.chance(55) {
+                            loops[lvl].1
+                        } else {
+                            loops[lvl].0
+                        };
                         let next = self.new_block();
                         if rng.chance(50) {
                             self.cond(cur, target, next);
@@ -2295,8 +2465,16 @@ mod tests {
                         }
                         cur = next;
                     } else if r < 68 && !loops.is_empty() {
-                        let lvl = if rng.chance(70) { loops.len() - 1 } else { rng.below(loops.len()) };
-                        let target = if rng.chance(55) { loops[lvl].1 } else { loops[lvl].0 };
+                        let lvl = if rng.chance(70) {
+                            loops.len() - 1
+                        } else {
+                            rng.below(loops.len())
+                        };
+                        let target = if rng.chance(55) {
+                            loops[lvl].1
+                        } else {
+                            loops[lvl].0
+                        };
                         self.br(cur, target);
                         return None;
                     } else if r < 74 {
@@ -2341,7 +2519,8 @@ mod tests {
         let mut defs_in: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut phi_list: Vec<(usize, u32)> = Vec::new();
         for &b in &an.rpo {
-            if an.preds[b].len() >= 2 && rng.chance(80) || an.preds[b].len() == 1 && rng.chance(10) {
+            if an.preds[b].len() >= 2 && rng.chance(80) || an.preds[b].len() == 1 && rng.chance(10)
+            {
                 let i = insts.len() as u32;
                 insts.push(Inst {
                     ty: i32t,
@@ -2395,7 +2574,12 @@ mod tests {
                 let mut av: Vec<u32> = Vec::new();
                 for &d in &an.rpo {
                     if an.dom(d, p) {
-                        av.extend(defs_in[d].iter().copied().filter(|&x| insts[x as usize].ty == i32t));
+                        av.extend(
+                            defs_in[d]
+                                .iter()
+                                .copied()
+                                .filter(|&x| insts[x as usize].ty == i32t),
+                        );
                     }
                 }
                 let v = if av.is_empty() || rng.chance(20) {
@@ -2448,7 +2632,11 @@ mod tests {
             let mut newv = Vec::new();
             for &p in &blk.phis {
                 if let Op::Phi(ents) = &insts[p as usize].op {
-                    let v = ents.iter().find(|(_, pb)| *pb == prev).map(|e| val(&vals, e.0)).unwrap_or(0x6666);
+                    let v = ents
+                        .iter()
+                        .find(|(_, pb)| *pb == prev)
+                        .map(|e| val(&vals, e.0))
+                        .unwrap_or(0x6666);
                     newv.push((p, v));
                 }
             }
@@ -2610,15 +2798,28 @@ mod tests {
                 (_, Some(m)) => format!("  OpSelectionMerge {m}"),
                 _ => String::new(),
             };
-            let phis: Vec<String> = blk.phis.iter().map(|&p| format!("{:?}", sc.insts[p as usize].op)).collect();
-            out += &format!("b{b}: {term}{merge}  phis={phis:?}
-");
+            let phis: Vec<String> = blk
+                .phis
+                .iter()
+                .map(|&p| format!("{:?}", sc.insts[p as usize].op))
+                .collect();
+            out += &format!(
+                "b{b}: {term}{merge}  phis={phis:?}
+"
+            );
         }
         out
     }
 
     fn plain(terms: Vec<Option<Term>>) -> Vec<Block> {
-        terms.into_iter().map(|term| Block { phis: vec![], body: vec![], term }).collect()
+        terms
+            .into_iter()
+            .map(|term| Block {
+                phis: vec![],
+                body: vec![],
+                term,
+            })
+            .collect()
     }
 
     /// `while (c) { if (d) break_to_B; ... }`: two exit targets that rejoin.
@@ -2652,7 +2853,9 @@ mod tests {
     fn pred_count(sc: &StructuredCfg, b: usize) -> usize {
         sc.rpo
             .iter()
-            .filter(|&&u| sc.blocks[u].term.is_some() && succs(sc.blocks[u].term).as_slice().contains(&b))
+            .filter(|&&u| {
+                sc.blocks[u].term.is_some() && succs(sc.blocks[u].term).as_slice().contains(&b)
+            })
             .count()
     }
 
@@ -2688,8 +2891,14 @@ mod tests {
             (Ty(0), Const::Int(30)),
         ];
         let insts = vec![
-            Inst { ty: Ty(0), op: Op::Phi(vec![(V::Const(1), 3), (V::Const(2), 2)]) },
-            Inst { ty: Ty(0), op: Op::Phi(vec![(V::Const(1), 1), (V::Const(2), 3), (V::Const(3), 2)]) },
+            Inst {
+                ty: Ty(0),
+                op: Op::Phi(vec![(V::Const(1), 3), (V::Const(2), 2)]),
+            },
+            Inst {
+                ty: Ty(0),
+                op: Op::Phi(vec![(V::Const(1), 1), (V::Const(2), 3), (V::Const(3), 2)]),
+            },
         ];
         blocks[4].phis.push(0);
         blocks[5].phis.push(1);
@@ -2730,15 +2939,28 @@ mod tests {
 
     #[test]
     fn random_cfgs_keep_their_behaviour_and_become_structured() {
-        let seed = std::env::var("CFG_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x9e37_79b9_7f4a_7c15u64);
-        let iters = std::env::var("CFG_FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(12000usize);
+        let seed = std::env::var("CFG_FUZZ_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x9e37_79b9_7f4a_7c15u64);
+        let iters = std::env::var("CFG_FUZZ_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12000usize);
         let mut rng = Rng(seed);
         let mut ok = 0usize;
         let mut smallest: Vec<(usize, String)> = Vec::new();
         let mut errs: HashMap<String, usize> = HashMap::new();
         for it in 0..iters {
-            let p = if it % 2 == 0 { gen_prog(&mut rng) } else { gen_struct(&mut rng) };
-            if p.blocks.iter().any(|b| succs(b.term).as_slice().contains(&0)) {
+            let p = if it % 2 == 0 {
+                gen_prog(&mut rng)
+            } else {
+                gen_struct(&mut rng)
+            };
+            if p.blocks
+                .iter()
+                .any(|b| succs(b.term).as_slice().contains(&0))
+            {
                 continue; // a real function's entry block has no predecessors
             }
             let n_insts = p.insts.len();
@@ -2753,21 +2975,38 @@ mod tests {
                 Ok(sc) => sc,
                 Err(e) => {
                     if it % 2 == 1 {
-                        *errs.entry(format!("STRUCT {}", e.chars().filter(|c| !c.is_ascii_digit()).take(40).collect::<String>())).or_default() += 1;
+                        *errs
+                            .entry(format!(
+                                "STRUCT {}",
+                                e.chars()
+                                    .filter(|c| !c.is_ascii_digit())
+                                    .take(40)
+                                    .collect::<String>()
+                            ))
+                            .or_default() += 1;
                     }
                     if it % 2 == 1 && std::env::var("CFG_DEBUG").is_ok() {
                         let mut orig = String::new();
-                        let an = Work::new(p.blocks.clone(), Vec::new(), Vec::new(), Vec::new(), 0).analyze();
+                        let an = Work::new(p.blocks.clone(), Vec::new(), Vec::new(), Vec::new(), 0)
+                            .analyze();
                         let reach = an.rpo.len();
                         for (i, b) in p.blocks.iter().enumerate() {
                             if an.reached[i] {
-                                orig += &format!("  b{i}: {:?}
-", b.term);
+                                orig += &format!(
+                                    "  b{i}: {:?}
+",
+                                    b.term
+                                );
                             }
                         }
-                        smallest.push((reach, format!("=== {e}
+                        smallest.push((
+                            reach,
+                            format!(
+                                "=== {e}
 --- original
-{orig}")));
+{orig}"
+                            ),
+                        ));
                     }
                     if e.starts_with("phi") && std::env::var("CFG_DEBUG").is_ok() {
                         eprintln!("{e}");
@@ -2791,7 +3030,17 @@ mod tests {
             for seed in 0..6u64 {
                 let bits = rng.next() ^ seed;
                 let none = HashMap::new();
-                let (a, done_a) = exec(&p.blocks, &p.insts, &p.consts, 0, bits, 60, n_insts, usize::MAX, &none);
+                let (a, done_a) = exec(
+                    &p.blocks,
+                    &p.insts,
+                    &p.consts,
+                    0,
+                    bits,
+                    60,
+                    n_insts,
+                    usize::MAX,
+                    &none,
+                );
                 let rename: HashMap<u32, u32> = sc.clones.iter().copied().collect();
                 let (b, done_b) = exec(
                     &sc.blocks,

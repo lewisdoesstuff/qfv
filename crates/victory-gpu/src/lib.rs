@@ -501,9 +501,9 @@ mod port_cbv;
 #[cfg(windows)]
 mod push;
 #[cfg(windows)]
-mod staging_prefill;
-#[cfg(windows)]
 mod res_meter;
+#[cfg(windows)]
+mod staging_prefill;
 #[cfg(windows)]
 mod stats;
 #[cfg(windows)]

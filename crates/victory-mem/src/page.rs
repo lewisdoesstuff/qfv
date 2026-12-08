@@ -69,9 +69,9 @@
 //! [`set_backing`](PageTable::set_backing) of a page with no alias refuses.
 //! A full parking area leaves the old behaviour (counted, logged).
 
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 #[cfg(not(loom))]
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
-use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Deref;
 #[cfg(not(loom))]
 use std::ptr::NonNull;
@@ -1332,7 +1332,11 @@ impl PageTable {
 
     /// Batched `(is_backed, aliases)` lookup for `pages` under **one** lock
     /// of the page table (replaces ~1,400 per-page locks in `WriteLog::drain`).
-    pub fn backed_and_aliases(&self, pages: &[PhysPage], need_aliases: &[bool]) -> Vec<(bool, Vec<u64>)> {
+    pub fn backed_and_aliases(
+        &self,
+        pages: &[PhysPage],
+        need_aliases: &[bool],
+    ) -> Vec<(bool, Vec<u64>)> {
         let inner = self.lock();
         pages
             .iter()
@@ -1415,7 +1419,9 @@ impl PageTable {
                 .cmp(&drain_a)
                 .then_with(|| {
                     if drain_a {
-                        block_total[&a.0].cmp(&block_total[&b.0]).then(a.0.cmp(&b.0))
+                        block_total[&a.0]
+                            .cmp(&block_total[&b.0])
+                            .then(a.0.cmp(&b.0))
                     } else {
                         std::cmp::Ordering::Equal
                     }

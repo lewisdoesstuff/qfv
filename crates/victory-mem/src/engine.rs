@@ -493,7 +493,10 @@ impl Engine {
         locked(&self.protect[Self::protect_shard(page)])
     }
 
-    fn lock_protect_pages(&self, pages: &[PhysPage]) -> [Option<MutexGuard<'_, ()>>; PROTECT_SHARDS] {
+    fn lock_protect_pages(
+        &self,
+        pages: &[PhysPage],
+    ) -> [Option<MutexGuard<'_, ()>>; PROTECT_SHARDS] {
         let mask = if pages.len() >= PROTECT_SHARDS {
             u64::MAX
         } else {
@@ -848,9 +851,9 @@ impl Engine {
         // Hot units judged per frame (guard.rs `Inner::frame`);
         // `VICTORY_VK_HOT_PER_FRAME=0` keeps the per-submission history.
         static PER_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *PER_FRAME.get_or_init(|| {
-            std::env::var("VICTORY_VK_HOT_PER_FRAME").map_or(true, |v| v != "0")
-        }) {
+        if *PER_FRAME
+            .get_or_init(|| std::env::var("VICTORY_VK_HOT_PER_FRAME").map_or(true, |v| v != "0"))
+        {
             self.guards.set_frame(frame);
         }
         // Names first: a take only guarantees what was named before it.
@@ -1241,7 +1244,12 @@ impl Engine {
     /// (main 12-03, run 1248: the card's copy of a CPU-owned page was stale,
     /// so every block hashed different from the title's and a copy-back
     /// carried stale bytes over live title pointers).
-    pub fn end_submission_runs_based(&self, runs: &[PhysRange], epoch: GpuEpoch, based: &[PhysPage]) {
+    pub fn end_submission_runs_based(
+        &self,
+        runs: &[PhysRange],
+        epoch: GpuEpoch,
+        based: &[PhysPage],
+    ) {
         self.claim_runs(runs, epoch, based);
     }
 
@@ -1340,8 +1348,9 @@ impl Engine {
                 .copied()
                 .filter(|p| matches!(self.owners.owner(*p), crate::own::Owner::Cpu))
                 .collect();
-            let (fresh, from_card): (Vec<PhysPage>, Vec<PhysPage>) =
-                fresh.into_iter().partition(|p| based.binary_search(p).is_err());
+            let (fresh, from_card): (Vec<PhysPage>, Vec<PhysPage>) = fresh
+                .into_iter()
+                .partition(|p| based.binary_search(p).is_err());
             if !from_card.is_empty() {
                 // The backend's card bytes come later; no stale entry meanwhile.
                 let mut m = locked(&self.block_hashes);
@@ -2399,8 +2408,15 @@ mod tests {
             runs.push(run(1, 0));
         }
         e.end_submission_runs(&runs, GpuEpoch([9, 0, 0]));
-        assert_eq!(e.owners.owner(pg(0)), crate::Owner::Gpu(GpuEpoch([9, 0, 0])));
-        assert_eq!(e.owners.owner(pg(1)), crate::Owner::Cpu, "no backing: nothing to claim");
+        assert_eq!(
+            e.owners.owner(pg(0)),
+            crate::Owner::Gpu(GpuEpoch([9, 0, 0]))
+        );
+        assert_eq!(
+            e.owners.owner(pg(1)),
+            crate::Owner::Cpu,
+            "no backing: nothing to claim"
+        );
     }
 
     #[test]

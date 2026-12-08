@@ -183,9 +183,7 @@ use crate::{PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
 #[cfg(not(test))]
 fn watch_whole_page() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("VICTORY_VK_WATCH_WHOLE_PAGE").map_or(true, |s| s != "0")
-    })
+    *V.get_or_init(|| std::env::var("VICTORY_VK_WATCH_WHOLE_PAGE").map_or(true, |s| s != "0"))
 }
 #[cfg(test)]
 fn watch_whole_page() -> bool {

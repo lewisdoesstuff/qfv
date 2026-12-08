@@ -462,7 +462,11 @@ impl PageBytes for XPageBytes {
             bytes.push(ptr);
         }
         f(&bytes);
-        bury(unique_secs.into_iter().filter_map(|(_, s)| s.map(|(sec, _)| sec)));
+        bury(
+            unique_secs
+                .into_iter()
+                .filter_map(|(_, s)| s.map(|(sec, _)| sec)),
+        );
     }
 
     /// One page, nothing allocated (`Engine::read_bytes`, polled under the
@@ -875,7 +879,13 @@ mod fault_sites {
                 .take(12)
                 .map(|e| {
                     let base = module_base(e.0.2);
-                    format!("{}{:#x}+{:#x}={}", if e.0.1 { "W" } else { "R" }, base, e.0.2.wrapping_sub(base), e.1)
+                    format!(
+                        "{}{:#x}+{:#x}={}",
+                        if e.0.1 { "W" } else { "R" },
+                        base,
+                        e.0.2.wrapping_sub(base),
+                        e.1
+                    )
                 })
                 .collect();
             let mut p: Vec<_> = b.by_page.iter().filter(|e| e.0.0 == k).collect();
@@ -910,7 +920,8 @@ mod fault_sites {
         // takes no reference.
         let ok = unsafe {
             GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 rip as *const u16,
                 &mut h,
             )

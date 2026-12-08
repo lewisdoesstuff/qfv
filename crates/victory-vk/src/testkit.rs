@@ -173,7 +173,8 @@ impl Kit {
             unsafe { self.dev.device.destroy_shader_module(m, None) };
         }
         self.vvl_check()?;
-        res.map(|_| ()).map_err(|e| format!("vkCreateShaderModule: {e:?}"))
+        res.map(|_| ())
+            .map_err(|e| format!("vkCreateShaderModule: {e:?}"))
     }
 
     /// The card and dxil-spirv. Refuses outside gpu-test.sh.

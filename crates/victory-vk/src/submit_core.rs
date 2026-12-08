@@ -969,7 +969,10 @@ mod coalesce_tests {
     fn vk_cpu_coalesce_same_queue_calls_park_and_flush_together_in_order() {
         let mut c = co(8, true);
         for i in 0..5 {
-            assert!(c.execute(G, i, 1, false, None, 0).is_empty(), "call {i} parks");
+            assert!(
+                c.execute(G, i, 1, false, None, 0).is_empty(),
+                "call {i} parks"
+            );
         }
         assert_eq!(c.pending_lists(), 5);
         assert_eq!(c.pending_calls(), 5);
@@ -1036,7 +1039,10 @@ mod coalesce_tests {
             ..co(8, true).config()
         });
         for i in 0..7 {
-            assert!(c.execute(G, i, 10, false, None, 0).is_empty(), "call {i} of 10 lists parks");
+            assert!(
+                c.execute(G, i, 10, false, None, 0).is_empty(),
+                "call {i} of 10 lists parks"
+            );
         }
         assert_eq!(c.pending_lists(), 70);
         let f = c.execute(G, 7, 1, false, None, 0);
@@ -1078,23 +1084,35 @@ mod coalesce_tests {
         );
         assert_eq!(c.pending_lists(), 0, "an in-list write is never parked");
         let mut h = co(8, true);
-        assert!(h.execute(G, 1, 1, true, None, 0).is_empty(), "held writes park");
+        assert!(
+            h.execute(G, 1, 1, true, None, 0).is_empty(),
+            "held writes park"
+        );
     }
 
     #[test]
     fn vk_cpu_coalesce_age_flushes_at_the_next_call_or_poll() {
         let mut c = co(8, true);
         assert!(c.execute(G, 1, 1, false, None, 0).is_empty());
-        assert!(c.execute(G, 2, 1, false, None, MS).is_empty(), "1 ms: young");
+        assert!(
+            c.execute(G, 2, 1, false, None, MS).is_empty(),
+            "1 ms: young"
+        );
         let f = c.execute(G, 3, 1, false, None, 2 * MS);
         assert_eq!(shape(&f), vec![(G, vec![1, 2, 3], FlushReason::Age)]);
         // The age is the oldest call's: a fresh park starts the clock again.
         assert!(c.execute(G, 4, 1, false, None, 3 * MS).is_empty());
         assert_eq!(c.since_ns(), Some(3 * MS));
-        assert!(c.flush_if_older(FlushReason::Poll, 2 * MS, 4 * MS).is_empty());
+        assert!(
+            c.flush_if_older(FlushReason::Poll, 2 * MS, 4 * MS)
+                .is_empty()
+        );
         let f = one(c.flush_if_older(FlushReason::Poll, 2 * MS, 5 * MS));
         assert_eq!((f.items, f.reason), (vec![4], FlushReason::Poll));
-        assert!(c.flush_if_older(FlushReason::Stall, 0, 9 * MS).is_empty(), "nothing parked");
+        assert!(
+            c.flush_if_older(FlushReason::Stall, 0, 9 * MS).is_empty(),
+            "nothing parked"
+        );
     }
 
     #[test]
@@ -1146,7 +1164,12 @@ mod coalesce_tests {
         let f = c.execute(G, 8, 5, false, None, 0);
         assert_eq!(f.len(), 1);
         assert_eq!(
-            (f[0].qi, f[0].items.clone(), f[0].signals.clone(), f[0].reason),
+            (
+                f[0].qi,
+                f[0].items.clone(),
+                f[0].signals.clone(),
+                f[0].reason
+            ),
             (G, (1..=8).collect(), vec![101, 102], FlushReason::Cap)
         );
         assert_eq!((c.stats.sig_parked, c.stats.sig_now), (2, 1));
@@ -1175,7 +1198,12 @@ mod coalesce_tests {
         let f = c.execute(C, 3, 1, false, None, 0);
         assert_eq!(f.len(), 1);
         assert_eq!(
-            (f[0].qi, f[0].items.clone(), f[0].signals.clone(), f[0].reason),
+            (
+                f[0].qi,
+                f[0].items.clone(),
+                f[0].signals.clone(),
+                f[0].reason
+            ),
             (G, vec![2], vec![102], FlushReason::DiffQueue)
         );
         assert_eq!(c.pending_queue(), Some(C));
@@ -1313,7 +1341,10 @@ mod coalesce_tests {
             let mut want: Vec<u32> = sig_need.keys().copied().collect();
             want.sort();
             let mut got = sigs_out.clone();
-            assert!(got.windows(2).all(|w| w[0] < w[1]), "signals in title order");
+            assert!(
+                got.windows(2).all(|w| w[0] < w[1]),
+                "signals in title order"
+            );
             got.sort();
             assert_eq!(got, want, "every signal went exactly once");
             assert_eq!(s.sig_parked + s.sig_now, want.len() as u64);

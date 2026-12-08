@@ -47,16 +47,32 @@ fn scalar_getter(opcode: u32) -> Option<(u16, Rt, Option<u32>)> {
     Some(match opcode {
         184 => (spv::OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, Rt::U32, comm),
         185 => (spv::OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, Rt::U32, cand),
-        191 => (spv::OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR, Rt::Bool, cand),
-        192 => (spv::OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR, Rt::Bool, comm),
+        191 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+            Rt::Bool,
+            cand,
+        ),
+        192 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+            Rt::Bool,
+            comm,
+        ),
         195 => (spv::OP_RAY_QUERY_GET_RAY_FLAGS_KHR, Rt::U32, None),
         198 => (spv::OP_RAY_QUERY_GET_RAY_T_MIN_KHR, Rt::F32, None),
         199 => (spv::OP_RAY_QUERY_GET_INTERSECTION_T_KHR, Rt::F32, cand),
         200 => (spv::OP_RAY_QUERY_GET_INTERSECTION_T_KHR, Rt::F32, comm),
         // DXIL `InstanceIndex` is the instance's place in the TLAS (SPIR-V `InstanceId`);
         // DXIL `InstanceID` is the record's custom index (SPIR-V `InstanceCustomIndex`).
-        201 => (spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR, Rt::U32, cand),
-        207 => (spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR, Rt::U32, comm),
+        201 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+            Rt::U32,
+            cand,
+        ),
+        207 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+            Rt::U32,
+            comm,
+        ),
         202 => (
             spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
             Rt::U32,
@@ -67,10 +83,26 @@ fn scalar_getter(opcode: u32) -> Option<(u16, Rt, Option<u32>)> {
             Rt::U32,
             comm,
         ),
-        203 => (spv::OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR, Rt::U32, cand),
-        209 => (spv::OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR, Rt::U32, comm),
-        204 => (spv::OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR, Rt::U32, cand),
-        210 => (spv::OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR, Rt::U32, comm),
+        203 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+            Rt::U32,
+            cand,
+        ),
+        209 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+            Rt::U32,
+            comm,
+        ),
+        204 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+            Rt::U32,
+            cand,
+        ),
+        210 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+            Rt::U32,
+            comm,
+        ),
         214 => (
             spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR,
             Rt::U32,
@@ -94,10 +126,26 @@ fn vector_getter(opcode: u32) -> Option<(u16, u32, Option<u32>)> {
         194 => (spv::OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR, 2, comm),
         196 => (spv::OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR, 3, None),
         197 => (spv::OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR, 3, None),
-        205 => (spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR, 3, cand),
-        206 => (spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR, 3, cand),
-        211 => (spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR, 3, comm),
-        212 => (spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR, 3, comm),
+        205 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR,
+            3,
+            cand,
+        ),
+        206 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR,
+            3,
+            cand,
+        ),
+        211 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR,
+            3,
+            comm,
+        ),
+        212 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR,
+            3,
+            comm,
+        ),
         _ => return None,
     })
 }
@@ -105,10 +153,22 @@ fn vector_getter(opcode: u32) -> Option<(u16, u32, Option<u32>)> {
 /// `(SPIR-V op, intersection operand)` of a 3x4 matrix getter, by DXIL opcode.
 fn matrix_getter(opcode: u32) -> Option<(u16, u32)> {
     Some(match opcode {
-        186 => (spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR, CANDIDATE),
-        187 => (spv::OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR, CANDIDATE),
-        188 => (spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR, COMMITTED),
-        189 => (spv::OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR, COMMITTED),
+        186 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+            CANDIDATE,
+        ),
+        187 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR,
+            CANDIDATE,
+        ),
+        188 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+            COMMITTED,
+        ),
+        189 => (
+            spv::OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR,
+            COMMITTED,
+        ),
         _ => return None,
     })
 }
@@ -126,7 +186,10 @@ pub(crate) fn try_emit_dx_op(
     }
     let need = |n: usize| -> Result<(), String> {
         if args.len() < n {
-            Err(format!("`{fname}`: expected {n} operands, got {}", args.len()))
+            Err(format!(
+                "`{fname}`: expected {n} operands, got {}",
+                args.len()
+            ))
         } else {
             Ok(())
         }
@@ -145,9 +208,7 @@ pub(crate) fn try_emit_dx_op(
             need(2)?;
             let (q, _) = query(ctx, args[1], fname)?;
             let bool_ty = ctx.w.ty_bool();
-            let id = ctx
-                .w
-                .emit_res(spv::OP_RAY_QUERY_PROCEED_KHR, bool_ty, &[q]);
+            let id = ctx.w.emit_res(spv::OP_RAY_QUERY_PROCEED_KHR, bool_ty, &[q]);
             Ok(Some(Some(id)))
         }
         181 => {
@@ -243,12 +304,7 @@ fn query(ctx: &EmitCtx<'_>, v: V, fname: &str) -> Result<(u32, u32), String> {
 
 /// `allocateRayQuery(constRayFlags)`: a fresh query variable. The result is a placeholder
 /// (every use goes through `EmitCtx::ray_queries`).
-fn allocate(
-    ctx: &mut EmitCtx<'_>,
-    inst_v: V,
-    fname: &str,
-    args: &[V],
-) -> Result<u32, String> {
+fn allocate(ctx: &mut EmitCtx<'_>, inst_v: V, fname: &str, args: &[V]) -> Result<u32, String> {
     let flags = ctx
         .const_u32_val(args[1])
         .ok_or_else(|| format!("`{fname}`: the query's ray flags are not constant"))?;
@@ -273,8 +329,14 @@ fn trace_ray_inline(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<()
     let f32_ty = ctx.w.ty_f32();
     let vec3 = ctx.w.ty_vec(f32_ty, 3);
     let v3 = |ctx: &mut EmitCtx<'_>, at: usize| -> Result<u32, String> {
-        let (x, y, z) = (ctx.val(args[at])?, ctx.val(args[at + 1])?, ctx.val(args[at + 2])?);
-        Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, vec3, &[x, y, z]))
+        let (x, y, z) = (
+            ctx.val(args[at])?,
+            ctx.val(args[at + 1])?,
+            ctx.val(args[at + 2])?,
+        );
+        Ok(ctx
+            .w
+            .emit_res(spv::OP_COMPOSITE_CONSTRUCT, vec3, &[x, y, z]))
     };
     let origin = v3(ctx, 5)?;
     let tmin = ctx.val(args[8])?;

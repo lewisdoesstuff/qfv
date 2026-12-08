@@ -254,10 +254,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
         };
         out.push(decode_geometry(&g));
     }
-    if out
-        .iter()
-        .any(|g| matches!(g, OwnedGeometry::Aabbs { .. }))
-    {
+    if out.iter().any(|g| matches!(g, OwnedGeometry::Aabbs { .. })) {
         for i in nulls {
             out[i] = OwnedGeometry::Aabbs {
                 flags: 0,
@@ -391,7 +388,11 @@ pub(crate) fn postbuild_size(info_type: u32, told: u64) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`.
-pub fn prebuild_info(inputs: *const XboxBuildInputs, _stream_desc: *const u8, out: *mut XboxPrebuildInfo) {
+pub fn prebuild_info(
+    inputs: *const XboxBuildInputs,
+    _stream_desc: *const u8,
+    out: *mut XboxPrebuildInfo,
+) {
     if out.is_null() {
         return;
     }
@@ -1114,7 +1115,9 @@ mod host {
         let b = crate::backend::vk()?;
         match VkRtManager::new(b) {
             Ok(m) => {
-                tracing::info!("vk RT: structure builder on the card's RT cores (VICTORY_VK_HW_RT=1)");
+                tracing::info!(
+                    "vk RT: structure builder on the card's RT cores (VICTORY_VK_HW_RT=1)"
+                );
                 Some(MGR.get_or_init(|| m))
             }
             Err(e) => {
@@ -1362,7 +1365,13 @@ mod host {
                         }
                     }
                 }
-                (bn, bb / (1024 * 1024), ub / (1024 * 1024), tn, tb / (1024 * 1024))
+                (
+                    bn,
+                    bb / (1024 * 1024),
+                    ub / (1024 * 1024),
+                    tn,
+                    tb / (1024 * 1024),
+                )
             };
             let (grace_n, grace_b) = {
                 let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
@@ -1504,7 +1513,12 @@ mod host {
         /// The heap slots naming `console_va` are written on `cb` (GPU timeline,
         /// after the TLAS build's barrier) so in-flight GPU work never reads an
         /// unbuilt TLAS.
-        fn refresh_slots(&self, cb: vk::CommandBuffer, console_va: u64, address: vk::DeviceAddress) {
+        fn refresh_slots(
+            &self,
+            cb: vk::CommandBuffer,
+            console_va: u64,
+            address: vk::DeviceAddress,
+        ) {
             let slots = self
                 .slots
                 .lock()
@@ -1518,7 +1532,12 @@ mod host {
             }
             let mut wrote = false;
             for s in slots {
-                if self.b.heap.record_write_accel(&self.b.dev, cb, s, address).is_ok() {
+                if self
+                    .b
+                    .heap
+                    .record_write_accel(&self.b.dev, cb, s, address)
+                    .is_ok()
+                {
                     wrote = true;
                 }
             }
@@ -1588,7 +1607,10 @@ mod host {
                 }
                 gone
             };
-            let (n, tlas) = (gone.len(), gone.iter().filter(|e| e.kind == AsKind::Tlas).count());
+            let (n, tlas) = (
+                gone.len(),
+                gone.iter().filter(|e| e.kind == AsKind::Tlas).count(),
+            );
             for e in gone {
                 self.defer_old(Some(e));
             }
@@ -1598,14 +1620,25 @@ mod host {
                 .evict_range(start, end);
             if n > 0 {
                 STATS[S_EVICT].fetch_add(n as u64, Ordering::Relaxed);
-                tracing::debug!(n, tlas, start, len, "vk RT: structures evicted (title memory freed)");
+                tracing::debug!(
+                    n,
+                    tlas,
+                    start,
+                    len,
+                    "vk RT: structures evicted (title memory freed)"
+                );
             }
         }
 
         // ---- prebuild ----------------------------------------------------
 
         /// The sizes the title is told for `inp`.
-        fn prebuild(&self, inp: &XboxBuildInputs, geometries: &[OwnedGeometry], out: &mut XboxPrebuildInfo) {
+        fn prebuild(
+            &self,
+            inp: &XboxBuildInputs,
+            geometries: &[OwnedGeometry],
+            out: &mut XboxPrebuildInfo,
+        ) {
             let sizes = if inp.kind == 0 {
                 rt::tlas_sizes(&self.b.dev, inp.num_descs)
             } else {
@@ -2158,7 +2191,11 @@ mod host {
             let mut mbi = MemBasicInfo::default();
             // SAFETY: plain VirtualQuery into stack struct.
             let got = unsafe {
-                VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>())
+                VirtualQuery(
+                    cur as *const std::ffi::c_void,
+                    &mut mbi,
+                    size_of::<MemBasicInfo>(),
+                )
             };
             if got == 0 || mbi.state != MEM_COMMIT {
                 break;
@@ -2453,7 +2490,8 @@ mod host {
                 note(W_GEOM_VFMT16);
                 return None;
             };
-            let Some(addr) = decode_quant24_vb(dev, scratch, vertex_buffer, vertex_count, vertex_stride)
+            let Some(addr) =
+                decode_quant24_vb(dev, scratch, vertex_buffer, vertex_count, vertex_stride)
             else {
                 note(W_GEOM_VFMT16);
                 return None;
@@ -2589,7 +2627,11 @@ mod host {
     }
 
     /// The prebuild answer (`XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`).
-    pub(super) fn prebuild(inp: &XboxBuildInputs, geometries: &[OwnedGeometry], out: &mut XboxPrebuildInfo) {
+    pub(super) fn prebuild(
+        inp: &XboxBuildInputs,
+        geometries: &[OwnedGeometry],
+        out: &mut XboxPrebuildInfo,
+    ) {
         if let Some(m) = manager() {
             m.prebuild(inp, geometries, out);
         }
@@ -2733,7 +2775,11 @@ mod tests {
         assert_eq!(f(0), None);
         assert_eq!(index_type(57), Some((IndexType::UINT16, 2)));
         assert_eq!(index_type(42), Some((IndexType::UINT32, 4)));
-        assert_eq!(index_type(TITLE_MESHLET_IFMT), None, "meshlet ib is the title's");
+        assert_eq!(
+            index_type(TITLE_MESHLET_IFMT),
+            None,
+            "meshlet ib is the title's"
+        );
     }
 
     #[cfg(all(windows, feature = "vk"))]
@@ -2759,7 +2805,10 @@ mod tests {
         .expect("a plain triangle list");
         assert_eq!(g.triangles, 3);
         assert_eq!(g.max_vertex, 3);
-        assert_eq!(g.vertex_stride, 16, "the stride's high bit is not the stride");
+        assert_eq!(
+            g.vertex_stride, 16,
+            "the stride's high bit is not the stride"
+        );
         assert_eq!(g.vertex_format, Format::R32G32B32_SFLOAT);
         assert_eq!(g.indices, Some((0x1_0000_2000, IndexType::UINT16)));
         assert_eq!(g.vertices, 0x1_0000_3000);

@@ -918,7 +918,11 @@ fn convert_with_container(
                     let ok = DIRECT_SPIRV_OK.fetch_add(1, Ordering::Relaxed) + 1;
                     if ok == 1 || ok.is_multiple_of(200) {
                         let fb = DIRECT_SPIRV_FALLBACK.load(Ordering::Relaxed);
-                        tracing::info!(direct_ok = ok, direct_fallback = fb, "vk: direct SPIR-V progress");
+                        tracing::info!(
+                            direct_ok = ok,
+                            direct_fallback = fb,
+                            "vk: direct SPIR-V progress"
+                        );
                     }
                     direct_out = Some(Spirv {
                         words,
@@ -985,7 +989,8 @@ fn prepare(
     );
     root.push_base = base;
     root.static_samplers = static_samplers(b, host)?;
-    let (spirv, hash) = convert_with_container(b, Some(&shader.container), &host.dxil, stage, &root)?;
+    let (spirv, hash) =
+        convert_with_container(b, Some(&shader.container), &host.dxil, stage, &root)?;
     // Main 12-03 (run 1186): compute SPIR-V of 175k-225k words took 1-5 s
     // each in the driver. Big ones are said (DXIL bytes beside SPIR-V
     // words) and, with `VICTORY_VK_DUMP_BIG=<dir>`, their DXIL and SPIR-V

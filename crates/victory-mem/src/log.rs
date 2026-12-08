@@ -560,9 +560,7 @@ impl WriteLog {
         let group_pages: Vec<PhysPage> = groups.iter().map(|g| g.2).collect();
         let need_aliases: Vec<bool> = groups
             .iter()
-            .map(|&(lo, hi, _)| {
-                want_tex || items[lo..hi].iter().all(|it| it.arena.is_none())
-            })
+            .map(|&(lo, hi, _)| want_tex || items[lo..hi].iter().all(|it| it.arena.is_none()))
             .collect();
         let page_info = pages.backed_and_aliases(&group_pages, &need_aliases);
         for (&(lo, hi, _page), (backed, list)) in groups.iter().zip(page_info.iter()) {

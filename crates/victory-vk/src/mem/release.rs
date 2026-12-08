@@ -300,7 +300,10 @@ fn claim_audit_pages() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         // The value is the pages per release (`1` means 8).
-        match std::env::var("VICTORY_VK_CLAIM_AUDIT").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        match std::env::var("VICTORY_VK_CLAIM_AUDIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
             Some(1) => 8,
             Some(n) => n,
             None => 0,
@@ -336,7 +339,10 @@ fn claim_audit_compare(a: &ClaimAudit) {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 48 {
             let b = diff[0] * 64;
             let w = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap());
-            let o = (0..8).map(|k| b + k * 8).find(|&o| w(card, o) != w(cpu, o)).unwrap_or(b);
+            let o = (0..8)
+                .map(|k| b + k * 8)
+                .find(|&o| w(card, o) != w(cpu, o))
+                .unwrap_or(b);
             tracing::warn!(
                 "vk: claim audit: the card's copy differs page={page:?} blocks={} first={:#x} cpu={:#018x} card={:#018x} card_all_zero={}",
                 diff.len(),
@@ -651,10 +657,7 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
                                     if my_gen != seen_gen {
                                         break;
                                     }
-                                    g = pool
-                                        .wake
-                                        .wait(g)
-                                        .unwrap_or_else(PoisonError::into_inner);
+                                    g = pool.wake.wait(g).unwrap_or_else(PoisonError::into_inner);
                                 }
                                 pool.workers_parked.fetch_sub(1, Ordering::SeqCst);
                                 break;
@@ -816,7 +819,9 @@ impl Sink<'_> {
                 }
             }
         }
-        let Some((i, used)) = self.spill else { return None };
+        let Some((i, used)) = self.spill else {
+            return None;
+        };
         let buf = &self.overflow[i];
         // SAFETY: `used + padded <= buf.size`.
         let ptr = unsafe { buf.mapped.add(used as usize) };
@@ -1038,10 +1043,8 @@ impl MemRelease {
             }
         }
         let push_backings = engine.pages.backings(&unique_push_pages);
-        let push_pages: Vec<(PhysPage, Option<Backing>)> = unique_push_pages
-            .into_iter()
-            .zip(push_backings)
-            .collect();
+        let push_pages: Vec<(PhysPage, Option<Backing>)> =
+            unique_push_pages.into_iter().zip(push_backings).collect();
         // What to copy: each backed page whole, then the push runs. A page
         // with no pool address bound to its backing cannot be copied to: it
         // is left out.
@@ -1196,7 +1199,10 @@ impl MemRelease {
             // Convert to `usize` so scoped worker threads can read the pinned
             // title page bytes concurrently; every thread joins before this
             // closure returns.
-            let raw_ptrs: Vec<usize> = ptrs.iter().map(|p| p.map_or(0, |nn| nn.as_ptr() as usize)).collect();
+            let raw_ptrs: Vec<usize> = ptrs
+                .iter()
+                .map(|p| p.map_or(0, |nn| nn.as_ptr() as usize))
+                .collect();
             PREHASH_SCRATCH.with(|pre_cell| {
                 JUDGED_SCRATCH.with(|judged_cell| {
                     let mut prehashed = pre_cell.borrow_mut();
@@ -1240,7 +1246,8 @@ impl MemRelease {
                             // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
                             let dst_slice = unsafe {
                                 std::slice::from_raw_parts_mut(
-                                    (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>).add(lo),
+                                    (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>)
+                                        .add(lo),
                                     len,
                                 )
                             };
@@ -1253,7 +1260,9 @@ impl MemRelease {
 
                     let t_judge = std::time::Instant::now();
                     let mut judged = judged_cell.borrow_mut();
-                    engine.guards.judge_prehashed_opt(&prehashed[..n], &mut judged);
+                    engine
+                        .guards
+                        .judge_prehashed_opt(&prehashed[..n], &mut judged);
                     judge_ns = t_judge.elapsed().as_nanos() as u64;
 
                     let t_copy = std::time::Instant::now();
@@ -1387,7 +1396,13 @@ impl MemRelease {
                 let pool = lock_pool(&self.sparse);
                 let pages: Vec<(PhysPage, u64)> = ps
                     .into_iter()
-                    .filter_map(|p| engine.pages.backing(p).and_then(|b| pool.target(b)).map(|o| (p, o)))
+                    .filter_map(|p| {
+                        engine
+                            .pages
+                            .backing(p)
+                            .and_then(|b| pool.target(b))
+                            .map(|o| (p, o))
+                    })
                     .take(claim_audit_pages())
                     .collect();
                 drop(pool);
@@ -1398,7 +1413,8 @@ impl MemRelease {
                     .buffer(
                         pages.len() as u64 * PAGE,
                         vk::BufferUsageFlags::TRANSFER_DST,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
                     )
                     .ok()?;
                 let list: Vec<PhysPage> = pages.iter().map(|p| p.0).collect();
@@ -1409,7 +1425,9 @@ impl MemRelease {
                         match p {
                             // SAFETY: `PAGE` readable bytes for this call.
                             Some(p) => cpu[i * PAGE as usize..(i + 1) * PAGE as usize]
-                                .copy_from_slice(unsafe { std::slice::from_raw_parts(p.as_ptr(), PAGE as usize) }),
+                                .copy_from_slice(unsafe {
+                                    std::slice::from_raw_parts(p.as_ptr(), PAGE as usize)
+                                }),
                             None => ok = false,
                         }
                     }
@@ -1515,7 +1533,10 @@ impl MemRelease {
             unsafe {
                 dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
                 dev.cmd_copy_buffer(cb, p.pool, a.buf.buffer, &regions);
-                dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&host));
+                dev.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&host),
+                );
             }
         }
     }
@@ -1604,7 +1625,8 @@ impl MemRelease {
                     let tb = std::time::Instant::now();
                     super::cardbase::register(b);
                     base_ns += tb.elapsed().as_nanos() as u64;
-                    self.engine.end_submission_runs_based(&p.claims, claim_at, &based);
+                    self.engine
+                        .end_submission_runs_based(&p.claims, claim_at, &based);
                 }
                 None => self.engine.end_submission_runs(&p.claims, claim_at),
             }
@@ -1695,8 +1717,10 @@ struct Meter(&'static std::sync::atomic::AtomicU64, std::time::Instant);
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        self.0
-            .fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.0.fetch_add(
+            self.1.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 

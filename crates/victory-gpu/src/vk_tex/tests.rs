@@ -1207,7 +1207,9 @@ fn conversion_3d_thick_and_single_slab_both_have_sources() {
     // 64^3 RGBA8 in 64 KiB blocks: four slabs; subresource 0 spans all four slabs.
     let (td, why) = texture_desc(&volume(64, 64, 1, 9), A).unwrap();
     assert_eq!(why, None);
-    let src = td.source.expect("multi-slab 3-D texture must have a source");
+    let src = td
+        .source
+        .expect("multi-slab 3-D texture must have a source");
     assert_eq!(src.subresources.len(), 1);
     assert_eq!(src.subresources[0].0, 0);
     assert!(src.subresources[0].1 >= 64 * 64 * 64 * 4);

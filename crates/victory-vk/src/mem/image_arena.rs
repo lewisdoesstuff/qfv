@@ -159,7 +159,8 @@ impl ImageArena {
             release(dev, memory, bytes);
             return;
         }
-        self.quarantine.push((memory, bytes, std::time::Instant::now()));
+        self.quarantine
+            .push((memory, bytes, std::time::Instant::now()));
     }
 
     /// Releases the quarantined blocks whose time is up.
@@ -357,7 +358,9 @@ impl ImageArena {
         }
         let total = (req.size / ALIAS_TILE) as u32;
         let before_blocks = self.alias.blocks.len();
-        let Some((id, binds)) = self.alias.alloc_tiles(dev, req.memory_type_bits, keys, total)?
+        let Some((id, binds)) = self
+            .alias
+            .alloc_tiles(dev, req.memory_type_bits, keys, total)?
         else {
             return Ok(None);
         };
@@ -408,21 +411,18 @@ impl ImageArena {
         // `VICTORY_VK_ARENA_KEEP_EMPTY=1` (diagnostic, main 12-04, runs
         // 1319/1320 device lost with the drain): empty blocks stay.
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *KEEP.get_or_init(|| std::env::var("VICTORY_VK_ARENA_KEEP_EMPTY").as_deref() == Ok("1")) {
+        if *KEEP.get_or_init(|| std::env::var("VICTORY_VK_ARENA_KEEP_EMPTY").as_deref() == Ok("1"))
+        {
             return;
         }
         // An empty standard block stays warm as the one spare of its block
         // size; any further empty block goes back to the driver.
         let my_bytes = b.bytes;
-        let spare_elsewhere = self
-            .blocks
-            .iter()
-            .enumerate()
-            .any(|(i, s)| {
-                i != bi
-                    && s.as_ref()
-                        .is_some_and(|o| !o.dedicated && o.used == 0 && o.bytes == my_bytes)
-            });
+        let spare_elsewhere = self.blocks.iter().enumerate().any(|(i, s)| {
+            i != bi
+                && s.as_ref()
+                    .is_some_and(|o| !o.dedicated && o.used == 0 && o.bytes == my_bytes)
+        });
         if spare_elsewhere {
             let block = self.blocks[bi].take().expect("checked above");
             self.let_go(dev, block.memory, block.bytes);
@@ -432,7 +432,10 @@ impl ImageArena {
     /// Every 30 s: the standard blocks by fill, and the free bytes in them.
     fn say_shape(&mut self) {
         let now = std::time::Instant::now();
-        if self.said.is_some_and(|t| now.duration_since(t).as_secs() < 30) {
+        if self
+            .said
+            .is_some_and(|t| now.duration_since(t).as_secs() < 30)
+        {
             return;
         }
         self.said = Some(now);
@@ -579,8 +582,9 @@ static ALIAS_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// The pool tiles of each live alias-pool image, by id (main 12-07: the
 /// frontend's per-tile ownership, `victory-gpu` `vk_alias_own`).
-static ALIAS_TILES: std::sync::Mutex<Option<std::collections::HashMap<u64, std::sync::Arc<[u32]>>>> =
-    std::sync::Mutex::new(None);
+static ALIAS_TILES: std::sync::Mutex<
+    Option<std::collections::HashMap<u64, std::sync::Arc<[u32]>>>,
+> = std::sync::Mutex::new(None);
 
 fn with_tiles<R>(
     f: impl FnOnce(&mut std::collections::HashMap<u64, std::sync::Arc<[u32]>>) -> R,
@@ -890,9 +894,24 @@ mod tests {
         // Steps: (image index, what): 0 = UNDEFINED -> GENERAL, 1 = clear green, 2 = clear red.
         // Then image `read` is copied out and compared with `want`.
         let scenarios: [(&str, &[(usize, u8)], usize, [f32; 4]); 3] = [
-            ("B init, A clear, read B", &[(1, 0), (0, 0), (0, 1)], 1, green),
-            ("A init+clear, B init, read A", &[(0, 0), (0, 1), (1, 0)], 0, green),
-            ("A init+clear, B clear, read A", &[(0, 0), (0, 1), (1, 0), (1, 2)], 0, red),
+            (
+                "B init, A clear, read B",
+                &[(1, 0), (0, 0), (0, 1)],
+                1,
+                green,
+            ),
+            (
+                "A init+clear, B init, read A",
+                &[(0, 0), (0, 1), (1, 0)],
+                0,
+                green,
+            ),
+            (
+                "A init+clear, B clear, read A",
+                &[(0, 0), (0, 1), (1, 0), (1, 2)],
+                0,
+                red,
+            ),
         ];
         let mut failed = Vec::new();
         for aliased in [false, true] {
@@ -941,9 +960,12 @@ mod tests {
                     let bind = [vk::BindSparseInfo::default().image_opaque_binds(&opaque)];
                     // SAFETY: plain fence; the transfer queue is serialised by its lock.
                     unsafe {
-                        let fence = dv.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+                        let fence = dv
+                            .create_fence(&vk::FenceCreateInfo::default(), None)
+                            .unwrap();
                         let _q = d.transfer_queue.lock().unwrap();
-                        dv.queue_bind_sparse(d.queues.transfer, &bind, fence).unwrap();
+                        dv.queue_bind_sparse(d.queues.transfer, &bind, fence)
+                            .unwrap();
                         dv.wait_for_fences(&[fence], true, 10_000_000_000).unwrap();
                         dv.destroy_fence(fence, None);
                     }
@@ -1056,12 +1078,15 @@ mod tests {
                 })
                 .unwrap();
                 // SAFETY: host-coherent mapping of `bytes`, the copy waited for.
-                let texels =
-                    unsafe { std::slice::from_raw_parts(out.mapped as *const u16, (bytes / 2) as usize) };
+                let texels = unsafe {
+                    std::slice::from_raw_parts(out.mapped as *const u16, (bytes / 2) as usize)
+                };
                 let wanted = px(want);
                 let good = texels.chunks_exact(4).filter(|p| *p == wanted).count();
                 let total = (w * h) as usize;
-                println!("alias pool, SPARSE_ALIASED {aliased}, {name}: {good} of {total} texels as written");
+                println!(
+                    "alias pool, SPARSE_ALIASED {aliased}, {name}: {good} of {total} texels as written"
+                );
                 d.free(&out);
                 for (img, view, place) in made {
                     // SAFETY: idle (`once` waited); ours.
@@ -1076,7 +1101,10 @@ mod tests {
                 }
             }
         }
-        assert!(failed.is_empty(), "SPARSE_ALIASED images over one tile disagree: {failed:?}");
+        assert!(
+            failed.is_empty(),
+            "SPARSE_ALIASED images over one tile disagree: {failed:?}"
+        );
         k.vvl_check().unwrap();
     }
 

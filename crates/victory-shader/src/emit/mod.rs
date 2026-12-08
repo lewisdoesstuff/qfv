@@ -127,10 +127,10 @@ mod quad_tests;
 #[cfg(all(test, windows))]
 mod raw_cbv_tests;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod record_buffers_tests;
 mod record_map;
-#[cfg(all(test, windows))]
-mod rayquery_tests;
 #[cfg(all(test, windows))]
 mod record_views_tests;
 mod rect;
@@ -195,11 +195,10 @@ pub use shader::{
     RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS,
     ROOT_SRV0, RecordRoute, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TLAS_BASE,
-    SLOT_TLAS_MAX, SLOT_VIEW_AT,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, memory_view_limit, record_buffer_check, record_buffer_pages,
-    record_buffer_route, record_buffer_windowed, record_window_bytes, set_memory_view_limit,
-    set_view_heap_limit, view_heap_limit,
+    SLOT_TLAS_MAX, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, memory_view_limit, record_buffer_check,
+    record_buffer_pages, record_buffer_route, record_buffer_windowed, record_window_bytes,
+    set_memory_view_limit, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -288,8 +287,7 @@ pub fn hw_rt() -> bool {
     *ON.get_or_init(|| {
         let one = |name| std::env::var_os(name).is_some_and(|v| v == "1");
         one("VICTORY_HW_RT")
-            || (one("VICTORY_VK_HW_RT")
-                && std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk"))
+            || (one("VICTORY_VK_HW_RT") && std::env::var("VICTORY_BACKEND").as_deref() == Ok("vk"))
     })
 }
 

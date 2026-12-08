@@ -578,8 +578,14 @@ unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
             p = p.add(128);
         }
         // Fold c/d into a/b with asymmetric rotation/shift so lane collisions can't cancel.
-        a = _mm256_xor_si256(a, _mm256_add_epi64(_mm256_slli_epi64(c, 7), _mm256_srli_epi64(c, 57)));
-        b = _mm256_xor_si256(b, _mm256_add_epi64(_mm256_slli_epi64(d, 13), _mm256_srli_epi64(d, 51)));
+        a = _mm256_xor_si256(
+            a,
+            _mm256_add_epi64(_mm256_slli_epi64(c, 7), _mm256_srli_epi64(c, 57)),
+        );
+        b = _mm256_xor_si256(
+            b,
+            _mm256_add_epi64(_mm256_slli_epi64(d, 13), _mm256_srli_epi64(d, 51)),
+        );
         let mut lanes = [0u64; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr().cast(), a);
         _mm256_storeu_si256(lanes.as_mut_ptr().add(4).cast(), b);
@@ -774,27 +780,27 @@ impl GuardTable {
     }
 
     /// Wave 44: contiguous units to open on a Class B write fault (`VICTORY_VK_RUN_OPEN`,
-/// default 1 = off; run 1396 showed `0x2004` writes are scattered, so opening 4
-/// contiguous units increased `rel[arm]` without reducing `flt_w`).
-fn run_open_units() -> u32 {
-    #[cfg(test)]
-    {
-        1
+    /// default 1 = off; run 1396 showed `0x2004` writes are scattered, so opening 4
+    /// contiguous units increased `rel[arm]` without reducing `flt_w`).
+    fn run_open_units() -> u32 {
+        #[cfg(test)]
+        {
+            1
+        }
+        #[cfg(not(test))]
+        {
+            static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *N.get_or_init(|| {
+                std::env::var("VICTORY_VK_RUN_OPEN")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 16)
+            })
+        }
     }
-    #[cfg(not(test))]
-    {
-        static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *N.get_or_init(|| {
-            std::env::var("VICTORY_VK_RUN_OPEN")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(1)
-                .clamp(1, 16)
-        })
-    }
-}
 
-/// The fetch of `pages` landed: they become CPU-owned and write-guarded
+    /// The fetch of `pages` landed: they become CPU-owned and write-guarded
     /// (the caller then sets these ops).
     pub fn finish_fetch(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
         let mut inner = self.lock();
@@ -902,7 +908,11 @@ fn run_open_units() -> u32 {
                 g.roll(now);
                 // Per frame, the re-arm was a frame ago: its faults are in
                 // the frame before this one.
-                let since_rearm = if per_frame { g.hist[0] | g.hist[1] } else { g.hist[0] };
+                let since_rearm = if per_frame {
+                    g.hist[0] | g.hist[1]
+                } else {
+                    g.hist[0]
+                };
                 let mut rearm = 0u16;
                 for u in 0..N {
                     let bit = 1u16 << u;

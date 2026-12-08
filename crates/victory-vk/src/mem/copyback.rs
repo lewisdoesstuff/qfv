@@ -71,11 +71,9 @@ fn maybe_log_cb_split() {
             let pf = victory_mem::Engine::take_prefetched_pages();
             let top = {
                 let mut tm = CB_TOP.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut entries: Vec<(u64, (u32, u32, u32))> = tm
-                    .as_mut()
-                    .map(|m| m.drain().collect())
-                    .unwrap_or_default();
-                entries.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0));
+                let mut entries: Vec<(u64, (u32, u32, u32))> =
+                    tm.as_mut().map(|m| m.drain().collect()).unwrap_or_default();
+                entries.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
                 entries
                     .into_iter()
                     .take(8)
@@ -110,8 +108,10 @@ pub static WHOLE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Copy-back check (VICTORY_VK_CB_VERIFY=1, main 12-03, the claims-on crash
 /// of runs 1200/1201/1204): 8-byte words about to be overwritten, counted all
 /// time: changed, and a title pointer replaced by a non-pointer.
-pub static VERIFY_WORDS: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+pub static VERIFY_WORDS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
 
 pub(crate) fn verify_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -122,21 +122,31 @@ type SiteMap = std::collections::HashMap<(u64, u64), &'static str>;
 /// The check's record of what named each write range (latest kind wins).
 static WRITE_SITES: std::sync::Mutex<Option<SiteMap>> = std::sync::Mutex::new(None);
 /// The check's record of the last claim of each page: (range, kind, frame).
-type ClaimMap = std::collections::HashMap<victory_mem::PhysPage, (victory_mem::Range, &'static str, u32)>;
+type ClaimMap =
+    std::collections::HashMap<victory_mem::PhysPage, (victory_mem::Range, &'static str, u32)>;
 static CLAIM_SRC: std::sync::Mutex<Option<ClaimMap>> = std::sync::Mutex::new(None);
 
 pub(crate) fn note_write_site(r: victory_mem::Range, site: &'static str) {
     let mut m = WRITE_SITES.lock().unwrap_or_else(PoisonError::into_inner);
-    m.get_or_insert_with(Default::default).insert((r.start, r.end), site);
+    m.get_or_insert_with(Default::default)
+        .insert((r.start, r.end), site);
 }
 
 /// Called by the release for its lists' write ranges (check on only).
-pub(crate) fn note_claim_sources(engine: &victory_mem::Engine, writes: &[victory_mem::Range], frame: u32) {
+pub(crate) fn note_claim_sources(
+    engine: &victory_mem::Engine,
+    writes: &[victory_mem::Range],
+    frame: u32,
+) {
     let sites: Vec<&'static str> = {
         let m = WRITE_SITES.lock().unwrap_or_else(PoisonError::into_inner);
         writes
             .iter()
-            .map(|r| m.as_ref().and_then(|m| m.get(&(r.start, r.end)).copied()).unwrap_or("?"))
+            .map(|r| {
+                m.as_ref()
+                    .and_then(|m| m.get(&(r.start, r.end)).copied())
+                    .unwrap_or("?")
+            })
             .collect()
     };
     let mut got: Vec<(victory_mem::PhysPage, victory_mem::Range, &'static str)> = Vec::new();
@@ -160,7 +170,13 @@ fn page_story(engine: &victory_mem::Engine, page: victory_mem::PhysPage) -> Stri
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .and_then(|m| m.get(&page).copied());
-    let vas: Vec<String> = engine.pages.aliases(page).iter().take(6).map(|v| format!("{v:#x}")).collect();
+    let vas: Vec<String> = engine
+        .pages
+        .aliases(page)
+        .iter()
+        .take(6)
+        .map(|v| format!("{v:#x}"))
+        .collect();
     match src {
         Some((r, s, f)) => format!(
             "claimed_by={s} range={:#x}+{:#x} frame={f} aliases=[{}]",
@@ -394,9 +410,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         // unrelated graphics draws submitted later!
         let use_transfer = {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_CB_TRANSFER").map_or(true, |v| v != "0")
-            })
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_CB_TRANSFER").map_or(true, |v| v != "0"))
         };
         let queue = if use_transfer {
             QueueKind::Transfer
@@ -522,7 +536,10 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         }
         let t_wb = std::time::Instant::now();
         CB_SPLIT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CB_SPLIT[4].fetch_add(plan.fetch.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        CB_SPLIT[4].fetch_add(
+            plan.fetch.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         // The card's bytes into the pages, through xmem's own section views.
         // The title's unpushed inexact writes stay (`CopyBackPlan::keep`,
@@ -571,21 +588,39 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                             for (i, want) in h.iter().enumerate() {
                                 // SAFETY: block `i` lies inside the `PAGE`
                                 // bytes of both (as the whole-page copy below).
-                                let card = unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
+                                let card =
+                                    unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
                                 if victory_mem::engine::block_hash(card) != *want {
-                                    if let Some(base) = base.as_deref().filter(|b| b.len() == PAGE as usize) {
+                                    if let Some(base) =
+                                        base.as_deref().filter(|b| b.len() == PAGE as usize)
+                                    {
                                         // Only the words the card changed.
                                         let was = &base[i * bs..(i + 1) * bs];
                                         for w in (0..bs).step_by(8) {
                                             if card[w..w + 8] != was[w..w + 8] {
                                                 if verify_on() {
                                                     // SAFETY: inside block `i` of the page.
-                                                    let old = unsafe { std::slice::from_raw_parts(p.as_ptr().add(i * bs + w), 8) };
-                                                    verify_write(*page, story, i * bs + w, old, &card[w..w + 8]);
+                                                    let old = unsafe {
+                                                        std::slice::from_raw_parts(
+                                                            p.as_ptr().add(i * bs + w),
+                                                            8,
+                                                        )
+                                                    };
+                                                    verify_write(
+                                                        *page,
+                                                        story,
+                                                        i * bs + w,
+                                                        old,
+                                                        &card[w..w + 8],
+                                                    );
                                                 }
                                                 // SAFETY: as the block copy below.
                                                 unsafe {
-                                                    std::ptr::copy_nonoverlapping(card.as_ptr().add(w), p.as_ptr().add(i * bs + w), 8)
+                                                    std::ptr::copy_nonoverlapping(
+                                                        card.as_ptr().add(w),
+                                                        p.as_ptr().add(i * bs + w),
+                                                        8,
+                                                    )
                                                 };
                                             }
                                         }
@@ -594,17 +629,26 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                     }
                                     if verify_on() {
                                         // SAFETY: block `i` of the page, as below.
-                                        let old = unsafe { std::slice::from_raw_parts(p.as_ptr().add(i * bs), bs) };
+                                        let old = unsafe {
+                                            std::slice::from_raw_parts(p.as_ptr().add(i * bs), bs)
+                                        };
                                         verify_write(*page, story, i * bs, old, card);
                                     }
                                     unsafe {
-                                        std::ptr::copy_nonoverlapping(card.as_ptr(), p.as_ptr().add(i * bs), bs)
+                                        std::ptr::copy_nonoverlapping(
+                                            card.as_ptr(),
+                                            p.as_ptr().add(i * bs),
+                                            bs,
+                                        )
                                     };
                                     copied += 1;
                                 }
                             }
                             BLOCKS_COPIED.fetch_add(copied, std::sync::atomic::Ordering::Relaxed);
-                            BLOCKS_LEFT.fetch_add(h.len() as u64 - copied, std::sync::atomic::Ordering::Relaxed);
+                            BLOCKS_LEFT.fetch_add(
+                                h.len() as u64 - copied,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             let va = engine.pages.aliases(*page).first().copied().unwrap_or(0);
                             note_cb_page(va, copied as u32, h.len() as u32);
                         }
@@ -620,17 +664,24 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                 };
                                 verify_write(*page, story, 0, old, new);
                             }
-                            unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize)
+                            };
                         }
                     }
                     for (o, bytes) in &kept {
                         // SAFETY: as above; `o + len <= PAGE`.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.as_ptr().add(*o), bytes.len())
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                p.as_ptr().add(*o),
+                                bytes.len(),
+                            )
                         };
                     }
                     if !kept.is_empty() {
-                        KEPT_RUNS.fetch_add(kept.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        KEPT_RUNS
+                            .fetch_add(kept.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }

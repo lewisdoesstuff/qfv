@@ -229,7 +229,11 @@ pub(crate) fn vk_frame_drew(frame: u64, drawn: u64) {
         return;
     }
     BIG.store(true, Relaxed);
-    if world_on() && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok() {
+    if world_on()
+        && WORLD
+            .compare_exchange(u64::MAX, frame, Relaxed, Relaxed)
+            .is_ok()
+    {
         tracing::info!(
             frame,
             "vk: the first frame of 500 draws or more (the world): captures count from it"
@@ -278,9 +282,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 #[cfg(not(feature = "diagnostics"))]
 pub(crate) fn wanted(n: u64) -> bool {
     n != 0
-        && (TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n
-            || in_burst(n)
-            || named(n))
+        && (TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n || in_burst(n) || named(n))
         && folder().is_some()
 }
 
@@ -312,7 +314,8 @@ pub(crate) fn wanted(n: u64) -> bool {
     // reads back several targets): neither of these timelines, only the
     // frames counted from the world's first ([`listed`]).
     static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let only = *ONLY.get_or_init(|| std::env::var("VICTORY_CAPTURE_WORLD_ONLY").is_ok_and(|v| v == "1"));
+    let only =
+        *ONLY.get_or_init(|| std::env::var("VICTORY_CAPTURE_WORLD_ONLY").is_ok_and(|v| v == "1"));
     let before_world = world_on()
         && !only
         && n.is_multiple_of(16)

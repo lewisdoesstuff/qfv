@@ -42,7 +42,9 @@ use crate::platform;
 pub unsafe fn read_bar(dst: *mut u8, src: *const u8, len: usize) {
     #[cfg(target_arch = "x86_64")]
     unsafe fn stream(s: usize, d: usize, n: usize) {
-        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_stream_load_si128};
+        use std::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_stream_load_si128,
+        };
         let _ = _mm_loadu_si128;
         let mut i = 0;
         while i + 64 <= n {
@@ -260,13 +262,13 @@ impl BarArena {
             Ok(address) => Ok({
                 crate::vram::made(crate::vram::Site::Bar, len);
                 BarArena {
-                arena,
-                memory,
-                buffer,
-                address,
-                at,
-                len,
-            }
+                    arena,
+                    memory,
+                    buffer,
+                    address,
+                    at,
+                    len,
+                }
             }),
             Err(e) => {
                 // SAFETY: ours; nothing else has seen them (a device error

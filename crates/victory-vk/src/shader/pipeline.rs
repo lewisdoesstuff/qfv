@@ -886,14 +886,12 @@ impl CompilePool {
             } else {
                 format!("vk-pipeline-{i}")
             };
-            let spawned = std::thread::Builder::new()
-                .name(name)
-                .spawn(move || {
-                    // Wave 35: background shader compilers at BELOW_NORMAL (-1) like D3D12
-                    // so they don't starve render/sync threads; urgent worker at ABOVE_NORMAL (+1).
-                    crate::set_current_thread_priority(if urgent_only { 1 } else { -1 });
-                    worker(sh, urgent_only)
-                });
+            let spawned = std::thread::Builder::new().name(name).spawn(move || {
+                // Wave 35: background shader compilers at BELOW_NORMAL (-1) like D3D12
+                // so they don't starve render/sync threads; urgent worker at ABOVE_NORMAL (+1).
+                crate::set_current_thread_priority(if urgent_only { 1 } else { -1 });
+                worker(sh, urgent_only)
+            });
             match spawned {
                 Ok(h) => pool.workers.push(h),
                 Err(e) => {
@@ -1062,8 +1060,7 @@ impl CompilePool {
     pub fn on_frame(&self, frame: u64) {
         static CFG: OnceLock<(bool, u64)> = OnceLock::new();
         let &(trim_on, retire_frames) = CFG.get_or_init(|| {
-            let on = std::env::var("VICTORY_VK_TRIM_PIPELINES")
-                .map_or(true, |v| v.trim() != "0");
+            let on = std::env::var("VICTORY_VK_TRIM_PIPELINES").map_or(true, |v| v.trim() != "0");
             let frames = std::env::var("VICTORY_VK_PIPE_RETIRE_FRAMES")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1381,7 +1378,12 @@ fn save_blob_now_and_then(sh: &Shared) {
         && !blob.is_empty()
     {
         let ok = sh.cache.save_pipeline_blob(&blob).is_ok();
-        tracing::info!(bytes = blob.len(), made, ok, "vk pipeline cache blob saved (periodic)");
+        tracing::info!(
+            bytes = blob.len(),
+            made,
+            ok,
+            "vk pipeline cache blob saved (periodic)"
+        );
     }
 }
 
@@ -1399,9 +1401,7 @@ impl Drop for GfxActiveGuard<'_> {
 /// (no GPL libraries, no `RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT`, no `slot.fast`).
 fn force_monolithic() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_VK_MONOLITHIC").is_ok_and(|v| v.trim() == "1")
-    })
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MONOLITHIC").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn run(sh: &Shared, job: Job) {
@@ -1413,7 +1413,12 @@ fn run(sh: &Shared, job: Job) {
             // Main 12-03 (run 1185): title threads waited 1-3.4 s per
             // compute pipeline at the world load; the driver's part.
             if ms >= 300 {
-                tracing::warn!(ticket = j.ticket, ms, spirv_words = j.spirv.words.len(), "vk: a compute pipeline took long to make (driver)");
+                tracing::warn!(
+                    ticket = j.ticket,
+                    ms,
+                    spirv_words = j.spirv.words.len(),
+                    "vk: a compute pipeline took long to make (driver)"
+                );
             }
             match r {
                 Ok(p) => sh.publish_live(j.ticket, p, Some(RecreateSpec::Compute(j))),

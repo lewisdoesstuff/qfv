@@ -61,8 +61,13 @@ enum PlaneKind {
 
 /// Copy buffers of dropped twins, with the frame they dropped at: freed 16
 /// frames later (lists that copied through them are done by then).
-static DEAD_BUFS: Mutex<Vec<(victory_vk::device::Buf, Arc<victory_vk::device::Device>, u64)>> =
-    Mutex::new(Vec::new());
+static DEAD_BUFS: Mutex<
+    Vec<(
+        victory_vk::device::Buf,
+        Arc<victory_vk::device::Device>,
+        u64,
+    )>,
+> = Mutex::new(Vec::new());
 
 impl Drop for Twin {
     fn drop(&mut self) {
@@ -171,7 +176,8 @@ impl Twin {
                 })
             })
             .collect();
-        let texels = |e: &vk::Extent3D| u64::from(e.width) * u64::from(e.height) * u64::from(e.depth);
+        let texels =
+            |e: &vk::Extent3D| u64::from(e.width) * u64::from(e.height) * u64::from(e.depth);
         let all: u64 = subs.iter().map(|s| texels(&s.2)).sum();
         // Whole-texture copies: 4 bytes a texel at most, each subresource
         // 4-aligned; a conversion: one subresource's 16-bit and 32-bit sides.
@@ -196,7 +202,9 @@ impl Twin {
                     }
                 }
             }
-            g.as_ref().map(|(b, _)| (b.buffer, b.address)).expect("made above")
+            g.as_ref()
+                .map(|(b, _)| (b.buffer, b.address))
+                .expect("made above")
         };
         let region = |offset: u64, aspect, layer: u32, mip: u32, e: vk::Extent3D| {
             vk::BufferImageCopy2::default()

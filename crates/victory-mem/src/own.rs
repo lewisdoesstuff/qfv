@@ -345,11 +345,12 @@ impl OwnershipTable {
                         } else {
                             st.set(r.page, Owner::Fetching(e));
                             if let Some(k) = st.keep.remove(&r.page) {
-                                plan.keep.extend(k.into_iter().map(|(offset, len)| PhysRange {
-                                    page: r.page,
-                                    offset,
-                                    len,
-                                }));
+                                plan.keep
+                                    .extend(k.into_iter().map(|(offset, len)| PhysRange {
+                                        page: r.page,
+                                        offset,
+                                        len,
+                                    }));
                             }
                             plan.fetch.push(r.page);
                             plan.after = plan.after.max(&e);
@@ -361,8 +362,12 @@ impl OwnershipTable {
         if !plan.fetch.is_empty() {
             plan.push_first = log.pending_on(&plan.fetch);
             if keep_cpu() {
-                plan.keep
-                    .extend(plan.push_first.iter().filter(|&&(_, exact)| !exact).map(|&(r, _)| r));
+                plan.keep.extend(
+                    plan.push_first
+                        .iter()
+                        .filter(|&&(_, exact)| !exact)
+                        .map(|&(r, _)| r),
+                );
             } else {
                 plan.keep.clear();
             }

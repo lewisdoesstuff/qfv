@@ -80,7 +80,10 @@ pub(crate) fn try_emit_dx_op(
 ) -> Result<Option<Option<u32>>, String> {
     let need = |n: usize| -> Result<(), String> {
         if args.len() < n {
-            Err(format!("`{fname}`: expected {n} operands, got {}", args.len()))
+            Err(format!(
+                "`{fname}`: expected {n} operands, got {}",
+                args.len()
+            ))
         } else {
             Ok(())
         }
@@ -329,7 +332,9 @@ fn bda_ptr(ctx: &mut EmitCtx<'_>, addr: u32, wide: bool) -> u32 {
     };
     let elem = if wide { ctx.w.ty_u64() } else { ctx.w.ty_u32() };
     let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, elem);
-    let blk = ctx.w.emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
     let zero = ctx.w.const_u32(0);
     ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero])
 }
@@ -402,11 +407,7 @@ fn ensure_bounded_var(ctx: &mut EmitCtx<'_>, binding: u32, wide: bool, read_only
     var
 }
 
-fn heap_array_var(
-    ctx: &mut EmitCtx<'_>,
-    storage_class: u32,
-    elem_block: u32,
-) -> u32 {
+fn heap_array_var(ctx: &mut EmitCtx<'_>, storage_class: u32, elem_block: u32) -> u32 {
     let arr = ctx.w.ty_runtime_array(elem_block);
     let ptr_ty = ctx.w.ty_ptr(storage_class, arr);
     let var = ctx.w.global_var(ptr_ty, storage_class, None);
@@ -490,7 +491,8 @@ fn ensure_heap_texel_var(ctx: &mut EmitCtx<'_>, sampled_ty: u32, uav: bool) -> (
     });
     if uav {
         ctx.w.capability(spv::CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
-        ctx.w.capability(spv::CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+        ctx.w
+            .capability(spv::CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
     }
     ctx.heap_image_vars.insert(key, var);
     (var, img_ty)
@@ -500,11 +502,7 @@ fn ensure_heap_texel_var(ctx: &mut EmitCtx<'_>, sampled_ty: u32, uav: bool) -> (
 // handles
 // ---------------------------------------------------------------------------------------
 
-fn create_handle_from_binding(
-    ctx: &mut EmitCtx<'_>,
-    inst_v: V,
-    args: &[V],
-) -> Result<u32, String> {
+fn create_handle_from_binding(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Result<u32, String> {
     let f = const_fields(ctx, args[1], "createHandleFromBinding ResBind")?;
     if f.len() < 4 {
         return Err("createHandleFromBinding: malformed ResBind".into());
@@ -656,9 +654,7 @@ fn cbuffer_load_legacy(
                     let max_idx = ctx.w.const_u32(limit.saturating_sub(1));
                     for (k, w) in words.iter_mut().enumerate() {
                         let idx = iadd_const(ctx, first, k as u32);
-                        let clamped = ctx
-                            .w
-                            .glsl_op(u32_ty, spv::GLSL_U_MIN, &[idx, max_idx]);
+                        let clamped = ctx.w.glsl_op(u32_ty, spv::GLSL_U_MIN, &[idx, max_idx]);
                         *w = load_push_dyn(ctx, clamped);
                     }
                 }
@@ -916,7 +912,9 @@ fn begin_access(
                 wide,
             })
         }
-        ref other => Err(format!("`{fname}`: cannot access a buffer through {other:?}")),
+        ref other => Err(format!(
+            "`{fname}`: cannot access a buffer through {other:?}"
+        )),
     }
 }
 
@@ -1024,9 +1022,15 @@ fn buffer_load(
     let handle = lookup_handle(ctx, args[1], fname)?;
     let (elem, n_fields) = ret_elem(ctx, ret_ty, fname)?;
     if n_fields != 5 {
-        return Err(format!("`{fname}`: ResRet has {n_fields} fields, expected 5"));
+        return Err(format!(
+            "`{fname}`: ResRet has {n_fields} fields, expected 5"
+        ));
     }
-    let mask = if raw { mask_of(ctx, args[4], fname)? } else { 0xF };
+    let mask = if raw {
+        mask_of(ctx, args[4], fname)?
+    } else {
+        0xF
+    };
     let ret_spv = ctx.spv_ty(ret_ty)?;
     let e_ty = elem_spv(ctx, elem);
     let null = ctx.w.const_null(e_ty);
@@ -1125,11 +1129,7 @@ fn buffer_load(
     Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts))
 }
 
-fn buffer_store(
-    ctx: &mut EmitCtx<'_>,
-    fname: &str,
-    args: &[V],
-) -> Result<(), String> {
+fn buffer_store(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<(), String> {
     let handle = lookup_handle(ctx, args[1], fname)?;
     let vals = &args[4..8];
     let mask = mask_of(ctx, args[8], fname)?;
@@ -1206,13 +1206,7 @@ fn buffer_store(
 }
 
 /// Loads the texel-buffer image at `heap[index]`.
-fn load_texel_image(
-    ctx: &mut EmitCtx<'_>,
-    var: u32,
-    img_ty: u32,
-    index_spv: u32,
-    nu: bool,
-) -> u32 {
+fn load_texel_image(ctx: &mut EmitCtx<'_>, var: u32, img_ty: u32, index_spv: u32, nu: bool) -> u32 {
     let u32_ty = ctx.w.ty_u32();
     let idx = if nu {
         ctx.w.capability(spv::CAP_SHADER_NON_UNIFORM);

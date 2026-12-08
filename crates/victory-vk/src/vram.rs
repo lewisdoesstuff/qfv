@@ -66,7 +66,10 @@ pub fn report() -> String {
         }
         s.push_str(&format!("{n}={}MB", LIVE[i].load(Relaxed) >> 20));
     }
-    s.push_str(&format!(" images_placed={}MB", IMAGES_PLACED.load(Relaxed) >> 20));
+    s.push_str(&format!(
+        " images_placed={}MB",
+        IMAGES_PLACED.load(Relaxed) >> 20
+    ));
     let d = driver().lock().unwrap_or_else(|e| e.into_inner());
     if !d.live.is_empty() {
         let mut by: std::collections::BTreeMap<(u32, i32), u64> = Default::default();
@@ -224,7 +227,10 @@ pub fn named_sites_on() -> bool {
 /// Per site: the pages named, and the exact ranges seen (a repeat is skipped).
 type Sites = std::collections::BTreeMap<
     &'static str,
-    (std::collections::HashSet<u64>, std::collections::HashSet<(u64, u64)>),
+    (
+        std::collections::HashSet<u64>,
+        std::collections::HashSet<(u64, u64)>,
+    ),
 >;
 
 fn sites() -> &'static std::sync::Mutex<Sites> {

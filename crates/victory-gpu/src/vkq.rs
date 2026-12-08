@@ -214,7 +214,9 @@ fn map_kind(kind: u32) -> QueueKind {
     if *SINGLE.get_or_init(|| {
         let on = std::env::var("VICTORY_VK_SINGLE_QUEUE").as_deref() == Ok("1");
         if on {
-            tracing::info!("vk: every title queue is the graphics queue (VICTORY_VK_SINGLE_QUEUE=1)");
+            tracing::info!(
+                "vk: every title queue is the graphics queue (VICTORY_VK_SINGLE_QUEUE=1)"
+            );
         }
         on
     }) {
@@ -388,8 +390,7 @@ fn com_release(this: This) {
     // SAFETY: `this` is a COM object with a valid vtable (`IUnknown::Release` at +0x10).
     unsafe {
         let vtable = *(this as *const *const u8);
-        let release: extern "system" fn(This) -> u32 =
-            std::ptr::read(vtable.add(0x10).cast());
+        let release: extern "system" fn(This) -> u32 = std::ptr::read(vtable.add(0x10).cast());
         release(this);
     }
 }
@@ -847,7 +848,11 @@ mod coalesce {
     fn signal_now(s: &SigPend) {
         let ptr = s.fence as This;
         if let Ok(f) = super::fence_of(ptr, "Signal (coalesced)") {
-            match s.b.submit.signal_title_fence(&s.b.dev, s.kind(), &f.slot, s.value) {
+            match s
+                .b
+                .submit
+                .signal_title_fence(&s.b.dev, s.kind(), &f.slot, s.value)
+            {
                 Ok(epoch) => f.signalled_at(epoch),
                 Err(e) => {
                     tracing::error!(error = %e, value = s.value, "vk: coalesced queue Signal failed");
@@ -877,7 +882,13 @@ mod coalesce {
         let flushes = s.flushes - s0.flushes;
         let reasons: Vec<String> = FlushReason::ALL
             .iter()
-            .map(|&r| format!("{}={}", r.name(), s.reasons[r as usize] - s0.reasons[r as usize]))
+            .map(|&r| {
+                format!(
+                    "{}={}",
+                    r.name(),
+                    s.reasons[r as usize] - s0.reasons[r as usize]
+                )
+            })
             .collect();
         // M10: taken here (not in the macro), so they reset every line.
         let ecl_tids = c.ecl_tids.take_line();
@@ -919,8 +930,7 @@ mod coalesce {
                 loop {
                     std::thread::sleep(tick);
                     let n = PENDING.load(Ordering::Acquire);
-                    if n == 0 || clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < stall
-                    {
+                    if n == 0 || clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < stall {
                         continue;
                     }
                     // A title thread holding `CO` is flushing or parking:
@@ -980,7 +990,9 @@ mod coalesce {
         };
         let c = co(&mut g);
         c.ecl_tids.note();
-        let flushes = c.core.execute(kind as usize, pend, n, writes, force, clock());
+        let flushes = c
+            .core
+            .execute(kind as usize, pend, n, writes, force, clock());
         c.park_ns += t.elapsed().as_nanos() as u64;
         for f in flushes {
             run(&mut c.flush_tids, f);
