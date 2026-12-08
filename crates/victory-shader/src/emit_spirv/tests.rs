@@ -2494,3 +2494,124 @@ fn validator_requires_ray_query_capability_and_extension() {
     assert_invalid(&build(true, false), "SPV_KHR_ray_query");
     validate_spirv_structure(&build(true, true)).unwrap();
 }
+
+/// T2.6b: `VICTORY_HOT_CONTAINERS=<a.cdxil>;<b.cdxil>` (console containers):
+/// each translated to SPIR-V on a 32-lane host, with the wave form the
+/// translation took (`VICTORY_WAVE_WHY=1` says why), the word count and an
+/// opcode histogram (barriers, subgroup ops, loops, workgroup memory);
+/// `VICTORY_HOT_OUT=<dir>` writes `<name>.spv` there. Nothing runs on a card.
+#[test]
+#[ignore]
+fn hot_shader_report() {
+    use std::collections::BTreeMap;
+    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+
+    let Ok(list) = std::env::var("VICTORY_HOT_CONTAINERS") else {
+        return;
+    };
+    crate::emit::set_host_max_wave(32);
+    for path in list.split(';').filter(|s| !s.is_empty()) {
+        let bytes = std::fs::read(path).expect("read container");
+        let host = match crate::emit::translate(&bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("{path}: translate failed: {e}");
+                continue;
+            }
+        };
+        let vk_root = RootLayout::for_title(
+            &host.root_cbvs,
+            &host.root_srvs,
+            &host.root_uavs,
+            host.user_data_dwords(),
+            true,
+        );
+        let layout = SpirvLayout {
+            user_data_words: vk_root.user_data_words,
+            root_views: vk_root
+                .root_views
+                .iter()
+                .map(|&(r, k)| {
+                    (
+                        r,
+                        match k {
+                            RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                            RootViewKind::Srv => SpirvRootViewKind::Srv,
+                            RootViewKind::Uav => SpirvRootViewKind::Uav,
+                        },
+                    )
+                })
+                .collect(),
+            push_base: 0,
+            static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
+            bounded: vk_root.bounded,
+            bda_records: false,
+            image_binding: 2,
+            texel_binding: 1,
+            cbv_ssbo: false,
+            view_heap_limit: 1_245_184,
+        };
+        let (words, wave) = match super::translate_spirv(&bytes, &layout) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{path}: SPIR-V failed: {e}");
+                continue;
+            }
+        };
+        let mut ops: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16).max(1) as usize;
+            *ops.entry(words[i] & 0xffff).or_default() += 1;
+            i += n;
+        }
+        // Names of the opcodes worth a look (SPIR-V 1.6 unified spec).
+        let name = |op: u32| match op {
+            59 => "OpVariable",
+            61 => "OpLoad",
+            62 => "OpStore",
+            65 => "OpAccessChain",
+            224 => "OpControlBarrier",
+            225 => "OpMemoryBarrier",
+            246 => "OpLoopMerge",
+            247 => "OpSelectionMerge",
+            249 => "OpBranch",
+            250 => "OpBranchConditional",
+            251 => "OpSwitch",
+            252 => "OpKill",
+            245 => "OpPhi",
+            229..=242 => "OpAtomic*",
+            333..=366 => "OpGroupNonUniform*",
+            4421 => "OpSubgroupBallotKHR",
+            4422 => "OpSubgroupFirstInvocationKHR",
+            87 | 88 | 89 | 90 | 95 | 96 | 97 | 98 | 99 | 100 | 104 => "OpImage*",
+            _ => "",
+        };
+        let short = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("x")
+            .to_string();
+        eprintln!("== {short}: words={} wave={wave:?} histogram:", words.len());
+        let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+        for (&op, &n) in &ops {
+            let nm = name(op);
+            if !nm.is_empty() {
+                *by_name.entry(nm).or_default() += n;
+            }
+            if (333..=366).contains(&op) {
+                eprintln!("   GroupNonUniform op {op}: {n}");
+            }
+        }
+        for (nm, n) in by_name {
+            eprintln!("   {nm}: {n}");
+        }
+        eprintln!("   total instructions: {}", ops.values().sum::<usize>());
+        if let Some(dir) = std::env::var_os("VICTORY_HOT_OUT") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("{short}.spv")), b);
+        }
+    }
+}
