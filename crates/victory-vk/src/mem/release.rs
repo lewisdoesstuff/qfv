@@ -1799,7 +1799,17 @@ impl MemRelease {
     pub fn writes_anything(&self, p: &Prepared) -> bool {
         !p.copies.is_empty() || !p.zeros.is_empty() || !p.uploads.is_empty() || p.wrote
     }
+}
 
+impl Prepared {
+    /// Whether `record` reads the card's bytes of pages the lists will write
+    /// (the card base, the claim audit): those lists must run after it.
+    pub fn reads_card(&self) -> bool {
+        self.base.is_some() || self.audit.is_some()
+    }
+}
+
+impl MemRelease {
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
         self.record_copies(dev, cb, p);
         if let Some(b) = &p.base {

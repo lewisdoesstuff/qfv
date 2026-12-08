@@ -94,6 +94,7 @@ pub use crate::submit_core::{
     CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, FlushReason, SignalPark,
 };
 use crate::submit_present::PresentQueue;
+use crate::submit_pump::{self as pump_mem, MemMode};
 use crate::sync::Prelude;
 
 /// Which queue (index into [`GpuEpoch`]).
@@ -578,7 +579,16 @@ fn maybe_log_submit_sub() {
             let ch = crate::list::CLAMP_DIAG[0].swap(0, Ordering::Relaxed);
             let ci = crate::list::CLAMP_DIAG[1].swap(0, Ordering::Relaxed);
             let cd = crate::list::CLAMP_DIAG[2].swap(0, Ordering::Relaxed);
+            let pm: [u64; 3] = std::array::from_fn(|i| pump_mem::COUNTS[i].load(Ordering::Relaxed));
             tracing::info!(
+                pump_mem = %format_args!(
+                    "on={} fuse={} merged={} halves_saved={} fused={}",
+                    pump_mem::pump_mem_on(),
+                    pump_mem::pump_fuse_on(),
+                    pm[0],
+                    pm[1],
+                    pm[2]
+                ),
                 hook_ms = %format_args!("{h:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
                 qsub_lock_ms = %format_args!("{ql:.0}"),
@@ -1099,6 +1109,15 @@ impl Shared {
     ) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
         self.check(st)?;
         let batches = st.core.pump(&mut |c| self.met(c));
+        // One memory half per pump (`VICTORY_VK_PUMP_MEM`): planned before any
+        // batch goes out, while every list of the pump is still known.
+        let (batches, merged) = if self.mem.is_some() {
+            pump_mem::plan(batches, |id| st.core.list_last(id))
+        } else {
+            (batches, None)
+        };
+        // The lead's prepared memory half, claimed once the pump is out.
+        let mut lead: Option<(Prepared, Option<(usize, u64)>)> = None;
         let mut flips = Vec::new();
         let mut r = Ok(());
         // Wave 50: track the timeline value of the batch that hashed & pushed
@@ -1112,7 +1131,7 @@ impl Shared {
             .get_or_init(|| std::env::var("VICTORY_VK_SKIP_HOT").map_or(true, |v| v != "0"));
         let mut hot_flushed_val = [0u64; 3];
         let mut ring_flushed_val = [0u64; 3];
-        for b in batches {
+        for (bi, b) in batches.into_iter().enumerate() {
             if r.is_ok() {
                 let qi = b.qi;
                 let last_val = b.items.last().map_or(0, |p| p.item.value);
@@ -1127,19 +1146,45 @@ impl Shared {
                 });
                 let skip_hot = skip_hot_on && (hot_flushed_val[qi] != 0 || wait_flushed);
                 let skip_ring = ring_flushed_val[qi] != 0 || ring_wait_flushed;
-                match self.release(st, b, skip_hot, skip_ring) {
-                    Ok((mut ops, did_mem)) => {
+                let mode = match &merged {
+                    Some(m) if bi == m.lead => MemMode::Lead(&m.lists),
+                    Some(m) if bi > m.lead => MemMode::Follow {
+                        lead: lead.as_ref().and_then(|l| l.1),
+                        binds: lead.as_ref().and_then(|l| l.0.binds_at),
+                    },
+                    _ => MemMode::PerBatch,
+                };
+                match self.release(st, b, skip_hot, skip_ring, mode) {
+                    Ok((mut ops, did_mem, led)) => {
                         if did_mem && !skip_ring && last_val != 0 {
                             ring_flushed_val[qi] = last_val;
                         }
                         if did_mem && !skip_hot && last_val != 0 {
                             hot_flushed_val[qi] = last_val;
                         }
+                        if led.is_some() {
+                            lead = led;
+                        }
                         flips.append(&mut ops);
                     }
                     Err(e) => r = Err(e),
                 }
             }
+        }
+        // The merged memory half's claims and commits, once every batch of the
+        // pump is given to Vulkan: the claim covers each queue's lists up to
+        // their last reserved value, the commit everything handed.
+        if r.is_ok()
+            && let (Some((p, _)), Some(m), Some(mem)) = (lead, &merged, &self.mem)
+        {
+            let handed = st.core.handed();
+            let claim_at = GpuEpoch(std::array::from_fn(|q| m.claim_to[q].max(handed[q])));
+            let commit_at = GpuEpoch(handed);
+            let t_after = std::time::Instant::now();
+            crate::pipe::phase(crate::pipe::Phase::After);
+            mem.after(p, &[], claim_at, commit_at, &self.retire);
+            SUBMIT_SUB_NS[2].fetch_add(t_after.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            maybe_log_submit_sub();
         }
         if let Err(e) = &r {
             st.failed.get_or_insert_with(|| e.to_string());
@@ -1180,13 +1225,19 @@ impl Shared {
     /// uploads, the creation prelude); a list starting here gets its hoisted
     /// clamps at the front of its own info, behind everything before it
     /// (L3); each info signals its item's value.
+    #[allow(clippy::type_complexity)]
     fn release(
         &self,
         st: &mut State,
         b: Batch,
         skip_hot: bool,
         skip_ring: bool,
-    ) -> Result<(Vec<(usize, crate::device::present::PresentOp)>, bool)> {
+        mode: MemMode<'_>,
+    ) -> Result<(
+        Vec<(usize, crate::device::present::PresentOp)>,
+        bool,
+        Option<(Prepared, Option<(usize, u64)>)>,
+    )> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let qi = b.qi;
@@ -1200,7 +1251,18 @@ impl Shared {
                 seen.push(list);
             }
         }
-        let frame = seen.iter().map(|id| st.lists[id].frame).max().unwrap_or(0);
+        // The lists the memory half runs for: this batch's, every list of the
+        // pump for its lead, none for a follower (the lead ran it).
+        let mem_lists: &[u64] = match mode {
+            MemMode::PerBatch => &seen,
+            MemMode::Lead(all) => all,
+            MemMode::Follow { .. } => &[],
+        };
+        let frame = mem_lists
+            .iter()
+            .map(|id| st.lists[id].frame)
+            .max()
+            .unwrap_or(0);
         let mut sc = self.scratch()?;
         let pre = sc.next(d)?;
         let mut binds_at = None;
@@ -1210,7 +1272,7 @@ impl Shared {
         // later segment pushes the CPU writes made while it was held, and
         // claims again.
         if let Some(mem) = &self.mem
-            && !seen.is_empty()
+            && !mem_lists.is_empty()
         {
             let State {
                 core, lists, sent, ..
@@ -1219,7 +1281,7 @@ impl Shared {
                 sent[qi] < b.items[0].item.value,
                 "this batch is not given to Vulkan yet"
             );
-            let refs: Vec<&Recorded> = seen.iter().map(|id| lists[id].rec.rec()).collect();
+            let refs: Vec<&Recorded> = mem_lists.iter().map(|id| lists[id].rec.rec()).collect();
             let sems = [
                 self.tl[0].semaphore,
                 self.tl[1].semaphore,
@@ -1350,6 +1412,24 @@ impl Shared {
                     given(st, 2, v);
                     w.push(sem(self.tl[2].semaphore, v));
                 }
+                // A follower of a merged pump: behind the lead's binds (its
+                // lists use the pages they bound) and, on another queue,
+                // behind the lead's first item (its prelude's pushes, fills,
+                // uploads and card-base reads), whatever `prep_wait` says.
+                if let MemMode::Follow { lead, binds } = mode {
+                    if let Some(v) = binds {
+                        given(st, 2, v);
+                        w.push(sem(self.tl[2].semaphore, v));
+                    }
+                    if let Some((q, v)) = lead
+                        && q != qi
+                        && v > st.prep_waited[qi][q]
+                    {
+                        given(st, q, v);
+                        st.prep_waited[qi][q] = v;
+                        w.push(sem(self.tl[q].semaphore, v));
+                    }
+                }
                 if let Some((s, v)) = decoded_wait {
                     w.push(sem(s, v));
                 }
@@ -1369,8 +1449,18 @@ impl Shared {
             if let Some((q, v)) = p.wait {
                 if i == 0 {
                     given(st, q, v);
+                } else if q != qi {
+                    // Only a fused batch (`pump_mem::plan`) carries a
+                    // cross-queue wait past its first item: the wait is on a
+                    // value an earlier batch of the pump gave to Vulkan, and
+                    // the batch has no memory half of its own after the first
+                    // item (its lists' half ran ahead, in the lead).
+                    debug_assert!(
+                        !matches!(mode, MemMode::PerBatch) || seen.is_empty(),
+                        "cross-queue waits must start a new batch"
+                    );
+                    given(st, q, v);
                 } else {
-                    debug_assert!(q == qi, "cross-queue waits must start a new batch");
                     debug_assert!(v < p.item.value, "same-queue wait must precede item");
                 }
                 w.push(sem(self.tl[q].semaphore, v));
@@ -1454,6 +1544,16 @@ impl Shared {
             }
         }
         let did_mem = prepared.is_some();
+        let mut led = None;
+        if let MemMode::Lead(_) = mode
+            && let Some(p) = prepared.take()
+        {
+            // The pump's followers wait on what this prelude did (another
+            // queue's lists read it): its first item's value, when it wrote
+            // memory, read the card's bytes or bound pages.
+            let ordered = prep_wrote || p.binds_at.is_some() || p.reads_card();
+            led = Some((p, ordered.then_some((qi, b.items[0].item.value))));
+        }
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
             // Claimed at the lists' last reserved values (vk-mem 12-02: a
             // copy-back waits for every segment's writes); the release's
@@ -1493,7 +1593,7 @@ impl Shared {
         }
         st.kick = true;
         self.cv.notify_all();
-        Ok((flips, did_mem))
+        Ok((flips, did_mem, led))
     }
 
     /// Prints the held queues (L7): each stuck head with its condition, the
