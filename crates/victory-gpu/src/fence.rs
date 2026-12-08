@@ -95,7 +95,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 
@@ -132,7 +132,11 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
     }
     fence(this).value.load(Ordering::Acquire)
 }
-extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+pub(crate) extern "system" fn set_event_on_completion(
+    this: This,
+    value: u64,
+    event: *mut c_void,
+) -> HRESULT {
     #[cfg(feature = "vk")]
     if let Some(vk) = &fence(this).vk {
         return vk.set_event_on_completion(value, event);
@@ -215,7 +219,7 @@ extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
 /// Where the value lives (GPU addresses are CPU addresses).
-extern "system" fn gpu_address(this: This) -> u64 {
+pub(crate) extern "system" fn gpu_address(this: This) -> u64 {
     #[cfg(feature = "vk")]
     if let Some(vk) = &fence(this).vk {
         return vk.address();
@@ -403,7 +407,7 @@ pub(crate) mod pace {
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
 /// one among them).
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<FENCE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();

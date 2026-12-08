@@ -994,7 +994,13 @@ pub(crate) extern "system" fn create_heap(
 extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
-extern "system" fn heap_release(this: This) -> u32 {
+/// `crate::trace`: where a heap's memory is.
+pub(crate) fn heap_address(this: This) -> u64 {
+    // SAFETY: `this` is one of our heaps.
+    unsafe { &*this.cast::<Heap>() }.memory.address()
+}
+
+pub(crate) extern "system" fn heap_release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
@@ -4467,7 +4473,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
-extern "system" fn resource_release(this: This) -> u32 {
+pub(crate) extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
@@ -4521,7 +4527,7 @@ pub(crate) extern "system" fn custom_heap_properties(
     out
 }
 
-extern "system" fn gpu_address(this: This) -> u64 {
+pub(crate) extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
     let at = r.data() as u64;
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
@@ -4559,7 +4565,7 @@ extern "system" fn heap_properties(
 }
 
 /// IUnknown 3, object 4, device child 1, heap 1.
-static HEAP_FUNCTIONS: Table<24> = {
+pub(crate) static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
     f[0] = heap_query as *const ();
     f[2] = heap_release as *const ();
@@ -4570,7 +4576,7 @@ static HEAP_FUNCTIONS: Table<24> = {
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
-static RESOURCE_FUNCTIONS: Table<32> = {
+pub(crate) static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();

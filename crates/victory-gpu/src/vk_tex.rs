@@ -5356,7 +5356,34 @@ pub(super) fn is_maybe_shrunk(id: TextureId) -> bool {
     (SHRUNK_BITS[idx].load(Relaxed) & bit) != 0
 }
 
+/// `crate::trace`: the title memory the sources of textures `ids` span
+/// (one range each, from its first subresource to its last).
+pub(crate) fn trace_sources(ids: &[u32]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &id in ids {
+        let Some(t) = global().by_id(TextureId(id)) else {
+            continue;
+        };
+        let cur = t.texture();
+        if let Some(src) = cur.desc.source.as_ref() {
+            let lo = src.subresources.iter().map(|s| s.0).min().unwrap_or(0);
+            let hi = src
+                .subresources
+                .iter()
+                .map(|s| s.0 + s.1)
+                .max()
+                .unwrap_or(0);
+            if hi > lo {
+                out.push((src.address + lo, hi - lo));
+            }
+        }
+    }
+    out
+}
+
 pub fn note_use(id: TextureId, frame: u32) {
+    // `VICTORY_TRACE_OUT`: a texture the frame uses (its source's pages).
+    crate::trace::content::note_texture(id.0);
     if !residency_on() {
         return;
     }

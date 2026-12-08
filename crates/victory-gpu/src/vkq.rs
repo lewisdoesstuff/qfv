@@ -1796,7 +1796,8 @@ mod coalesce {
                 *g = Some((Instant::now(), frame, s, n));
                 return;
             };
-            if t0.elapsed() < Duration::from_secs(10) {
+            static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if t0.elapsed() < Duration::from_secs(10) && !victory_vk::stats_due(&SEEN) {
                 return;
             }
             let frames = frame.saturating_sub(f0).max(1) as f64;

@@ -1979,6 +1979,7 @@ impl Recorder {
 
     /// The frontend: the list names title range `r` (see the module notes).
     pub fn note_named(&mut self, r: victory_mem::Range) {
+        crate::trace_hook::named(r.start, r.end.saturating_sub(r.start));
         push_unless_last(&mut self.named, r);
     }
 

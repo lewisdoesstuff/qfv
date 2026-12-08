@@ -560,9 +560,10 @@ pub fn present_wait_total_ns() -> u64 {
 
 fn maybe_log_submit_sub() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Ok(mut g) = LAST.try_lock() {
         let now = std::time::Instant::now();
-        if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+        if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) || crate::stats_due(&SEEN) {
             *g = Some(now);
             let h = SUBMIT_SUB_NS[0].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let q = SUBMIT_SUB_NS[1].swap(0, Ordering::Relaxed) as f64 / 1e6;

@@ -934,12 +934,15 @@ fn sync_heaps_vk_with(threads: usize) {
         static PAGES: AtomicU64 = AtomicU64::new(0);
         static NPAGES: AtomicU64 = AtomicU64::new(0);
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        static SEEN: AtomicU64 = AtomicU64::new(0);
         TAKE.fetch_add(take_ns, Relaxed);
         PAGES.fetch_add(pages_ns, Relaxed);
         NPAGES.fetch_add(work.len() as u64, Relaxed);
         if let Ok(mut g) = LAST.try_lock() {
             let now = std::time::Instant::now();
-            if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+            if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10)
+                || victory_vk::stats_due(&SEEN)
+            {
                 *g = Some(now);
                 let tk = TAKE.swap(0, Relaxed) as f64 / 1e6;
                 let pg = PAGES.swap(0, Relaxed) as f64 / 1e6;
@@ -1556,7 +1559,7 @@ pub(crate) struct RtvRecord {
     pub(crate) resource: This,
     desc: [u32; 6],
 }
-const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
+pub(crate) const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
@@ -1646,7 +1649,7 @@ pub(crate) extern "system" fn create_dsv(
         unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
     }
 }
-const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
+pub(crate) const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it: the neutral type in
 /// victory-decode, shared with the Vulkan path.
@@ -3145,7 +3148,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -3155,12 +3158,35 @@ extern "system" fn desc(this: This, out: *mut HeapDesc) {
     }
 }
 /// The same address for the CPU and the GPU start.
-extern "system" fn start(this: This) -> u64 {
+pub(crate) extern "system" fn start(this: This) -> u64 {
     heap(this).start
 }
 
+/// `crate::trace`: a heap's first slot and its bytes.
+pub(crate) fn heap_range(this: This) -> (u64, u64) {
+    let h = heap(this);
+    let len = increment(h.desc.kind).map_or(0, |i| u64::from(i) * u64::from(h.desc.count.max(1)));
+    (h.start, len)
+}
+
+/// `crate::trace`: the bytes of a slot of `kind`'s heaps.
+pub(crate) fn increment_of(kind: u32) -> Option<u32> {
+    increment(kind)
+}
+
+/// `crate::trace`: whether record words hold a constant buffer view whole.
+pub(crate) fn is_constant_words(generation: u32) -> bool {
+    generation >> KIND_SHIFT == CONSTANT
+}
+
+/// `crate::trace`: writes `view`'s record at `handle`, as the create
+/// methods do.
+pub(crate) fn record_for_trace(handle: u64, view: View) {
+    record(handle, view);
+}
+
 /// IUnknown 3, object 4, device child 1, heap 3.
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<DESCRIPTOR_HEAP, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();

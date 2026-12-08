@@ -455,6 +455,8 @@ pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
 mod front_cache;
+/// Frame capture (`VICTORY_TRACE_OUT`) and `victory replay`.
+pub mod trace;
 // `VICTORY_REPLAY_CACHE`: the replay's per-table caches.
 mod replay_cache;
 // A list's recorded calls in one buffer (`VICTORY_FRONT_CACHE` P3).
