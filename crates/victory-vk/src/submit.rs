@@ -93,6 +93,7 @@ use crate::submit_core::{Batch, Cond, Core, SegMeta, Work};
 pub use crate::submit_core::{
     CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, FlushReason, SignalPark,
 };
+use crate::submit_present::PresentQueue;
 use crate::sync::Prelude;
 
 /// Which queue (index into [`GpuEpoch`]).
@@ -435,6 +436,14 @@ pub struct SubmitDeps {
 /// present, bg_wait_semaphores, present_wait_epoch]`.
 static SUBMIT_SUB_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PRES_KHR_NS: AtomicU64 = AtomicU64::new(0);
+/// M3: `vkQueueSubmit2` in `Shared::release` split into the wait for the
+/// queue locks (`gfx_queue` / `transfer_queue`) and the driver call.
+static QSUB_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+static QSUB_CALL_NS: AtomicU64 = AtomicU64::new(0);
+/// T1.4: ns `Backend::present` waited, before its acquire, for the previous
+/// present to return on the `vk-present` thread (the title-side hand-off;
+/// 0 with the thread off; `Submitter::wait_presents_issued`).
+static PRESENT_HANDOFF_NS: AtomicU64 = AtomicU64::new(0);
 /// Wave 24: `[calls, before_pending, waited_gpu, total_gap]` around `vkQueuePresentKHR`.
 static PRES_GPU_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -519,6 +528,9 @@ fn maybe_log_submit_sub() {
             let w = SUBMIT_SUB_NS[4].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pw = SUBMIT_SUB_NS[5].swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pk = PRES_KHR_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let ql = QSUB_LOCK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let qc = QSUB_CALL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let ph = PRESENT_HANDOFF_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let pc = PRES_GPU_DIAG[0].swap(0, Ordering::Relaxed);
             let pb = PRES_GPU_DIAG[1].swap(0, Ordering::Relaxed);
             let pg = PRES_GPU_DIAG[2].swap(0, Ordering::Relaxed);
@@ -529,9 +541,12 @@ fn maybe_log_submit_sub() {
             tracing::info!(
                 hook_ms = %format_args!("{h:.0}"),
                 qsub_ms = %format_args!("{q:.0}"),
+                qsub_lock_ms = %format_args!("{ql:.0}"),
+                qsub_call_ms = %format_args!("{qc:.0}"),
                 after_ms = %format_args!("{a:.0}"),
                 present_ms = %format_args!("{p:.0}"),
                 pres_khr_ms = %format_args!("{pk:.0}"),
+                present_handoff_ms = %format_args!("{ph:.0}"),
                 pres_gpu = %format_args!("waited={pg}/{pc} pending={pb} gap={pgap}"),
                 clamps = %format_args!("hoisted={ch} inline={ci} direct={cd}"),
                 present_wait_ms = %format_args!("{pw:.0}"),
@@ -829,6 +844,12 @@ struct Shared {
     /// Transfer-queue `copy_back` (`run_item_ex`) and watcher progress.
     /// Lock order: `st` -> `gfx_queue` (never the reverse).
     gfx_queue: Mutex<()>,
+    /// T1.4 (`submit_present::present_thread_on`): flips go to the
+    /// `vk-present` thread, pushed under `st` by `pump` in release order.
+    /// The thread takes only `gfx_queue` (and the queue's own leaf lock),
+    /// never `st`; `with_idle`/`with_queue` drain it under `st` before
+    /// taking `gfx_queue`.
+    present_q: Option<Arc<PresentQueue<(usize, crate::device::present::PresentOp)>>>,
 }
 
 impl Shared {
@@ -972,9 +993,33 @@ impl Shared {
     /// [`flip_presents`](Self::flip_presents). A failure is kept: every later
     /// call returns it.
     fn pump(&self, st: &mut State) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
+        if let Some(pq) = &self.present_q
+            && let Some(e) = pq.take_failed()
+        {
+            st.failed.get_or_insert(e);
+        }
         let r = self.pump_batches(st);
         self.publish_held(st);
-        r
+        match (&self.present_q, r) {
+            // T1.4: queued here, under `st`, so presents keep release order
+            // whichever thread pumped; the callers' `flip_presents` gets none.
+            (Some(pq), Ok(flips)) => {
+                for f in flips {
+                    pq.push(f);
+                }
+                Ok(Vec::new())
+            }
+            (_, r) => r,
+        }
+    }
+
+    /// T1.4: every queued present issued and returned (a no-op with the
+    /// thread off). Call under `st` (no new pushes) and before taking
+    /// `gfx_queue` (the thread needs it).
+    fn drain_presents(&self) {
+        if let Some(pq) = &self.present_q {
+            pq.drain();
+        }
     }
 
     fn pump_batches(
@@ -1298,8 +1343,17 @@ impl Shared {
         {
             let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
             let _tq = (qi == 2).then(|| lock(&self.dev.transfer_queue));
-            unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
-                .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
+            // M3: lock wait (a present in the driver holds `gfx_queue`)
+            // against the driver call.
+            let t_call = std::time::Instant::now();
+            QSUB_LOCK_NS.fetch_add(
+                t_call.duration_since(t_qsub).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            // SAFETY: as above (the queue's lock is held).
+            let r = unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) };
+            QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let last = b.items[b.items.len() - 1].item.value;
@@ -1595,6 +1649,8 @@ fn fault_dump(w: &std::sync::Weak<Shared>) -> String {
 pub struct Submitter {
     sh: Arc<Shared>,
     watcher: Option<std::thread::JoinHandle<()>>,
+    /// T1.4's `vk-present` thread (`None` with it off).
+    presenter: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Submitter {
@@ -1650,6 +1706,8 @@ impl Submitter {
             flips: AtomicU64::new(0),
             flip_errors: AtomicU64::new(0),
             gfx_queue: Mutex::new(()),
+            present_q: crate::submit_present::present_thread_on()
+                .then(|| Arc::new(PresentQueue::new())),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -1662,10 +1720,27 @@ impl Submitter {
                 watch(w)
             })
             .map_err(|e| Error::Other(format!("watcher thread: {e}")))?;
-        Ok(Submitter {
+        let mut s = Submitter {
             sh,
             watcher: Some(watcher),
-        })
+            presenter: None,
+        };
+        if let Some(pq) = s.sh.present_q.clone() {
+            let w = s.sh.clone();
+            let t = std::thread::Builder::new()
+                .name("vk-present".into())
+                .spawn(move || {
+                    // As the title's submitting thread it stands in for.
+                    crate::set_current_thread_priority(1);
+                    crate::submit_present::run(&pq, |(qi, op)| {
+                        let _gq = lock(&w.gfx_queue);
+                        w.queue_present(qi, &op).map_err(|e| e.to_string())
+                    })
+                })
+                .map_err(|e| Error::Other(format!("present thread: {e}")))?;
+            s.presenter = Some(t);
+        }
+        Ok(s)
     }
 
     fn push(&self, queue: QueueKind, cond: Option<Cond>, work: Work) -> Result<GpuEpoch> {
@@ -1834,6 +1909,22 @@ impl Submitter {
         r
     }
 
+    /// T1.4: blocks until every present queued for the `vk-present` thread
+    /// has returned from `vkQueuePresentKHR` (at most `limit`; `false` if it
+    /// ran out). `Backend::present` calls it before its acquire: acquire and
+    /// present both need the swapchain externally synchronised, and a
+    /// present's out-of-date result must be in `take_stale` by then. So the
+    /// title runs one present ahead at most. `true` at once with the thread
+    /// off.
+    pub fn wait_presents_issued(&self, limit: std::time::Duration) -> bool {
+        let Some(pq) = &self.sh.present_q else {
+            return true;
+        };
+        let ns = pq.wait_ahead(0, limit);
+        PRESENT_HANDOFF_NS.fetch_add(ns, Ordering::Relaxed);
+        pq.unissued() == 0
+    }
+
     /// Whether a present since the last call found the swapchain suboptimal
     /// or out of date (clears it).
     pub fn take_stale(&self) -> bool {
@@ -1967,6 +2058,14 @@ impl Submitter {
             self.sh.stop.store(true, Ordering::Release);
             self.sh.cv.notify_all();
             let _ = w.join();
+        }
+        // T1.4: after the watcher (which may still queue a flip): what is
+        // queued is presented, then the thread exits.
+        if let Some(pq) = &self.sh.present_q {
+            pq.stop();
+        }
+        if let Some(p) = self.presenter.take() {
+            let _ = p.join();
         }
     }
 
@@ -2209,6 +2308,10 @@ impl SubmitHandle {
     /// anything else that must use a queue the submitter owns).
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
+        if matches!(queue, QueueKind::Graphics) {
+            // T1.4: under `st` (no new pushes), before `gfx_queue`.
+            self.sh.drain_presents();
+        }
         let _gq = matches!(queue, QueueKind::Graphics).then(|| lock(&self.sh.gfx_queue));
         let _tq = matches!(queue, QueueKind::Transfer).then(|| lock(&self.sh.dev.transfer_queue));
         f(self.sh.queue(queue as usize))
@@ -2220,6 +2323,11 @@ impl SubmitHandle {
     /// the wait ends without the title.
     pub fn with_idle<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
         let _st = lock(&self.sh.st);
+        // T1.4: every present the `vk-present` thread has (queued or in the
+        // driver) returns before the swapchain or the device is touched.
+        // Under `st` nothing new is queued; the thread never takes `st`, and
+        // needs `gfx_queue`, so this comes before taking it.
+        self.sh.drain_presents();
         let _gq = lock(&self.sh.gfx_queue);
         let _tq = lock(&self.sh.dev.transfer_queue);
         // SAFETY: the submitter's queues are used under this lock only.

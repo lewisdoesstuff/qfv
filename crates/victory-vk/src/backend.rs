@@ -635,6 +635,15 @@ impl Backend {
             }
             f.frames.pop_front();
         }
+        // T1.4 (`VICTORY_VK_PRESENT_THREAD=1`): the previous flip's present
+        // has returned before this acquire (swapchain sync) and before
+        // `take_stale` reads its result. A no-op with the thread off.
+        if !self
+            .submit
+            .wait_presents_issued(std::time::Duration::from_nanos(FLIP_WAIT_NS))
+        {
+            return Ok(Presented::Skipped("the previous present did not return"));
+        }
         if self.submit.take_stale() {
             f.stale = true;
         }
