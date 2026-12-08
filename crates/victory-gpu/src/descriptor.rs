@@ -942,6 +942,9 @@ fn sync_heaps_vk_with(threads: usize) {
                 let chc = SYNC_PAGE_SPLIT[4].swap(0, Relaxed);
                 let xh = crate::vkdesc::XLAT_COUNTS[0].swap(0, Relaxed);
                 let xf = crate::vkdesc::XLAT_COUNTS[1].swap(0, Relaxed);
+                // M5 and M6 (counts only).
+                let xo = crate::vkdesc::xlat::OWNER_CHANGES.swap(0, Relaxed);
+                let paths = crate::vkdesc::chg_paths_line();
                 let vs: [u64; 9] =
                     std::array::from_fn(|i| crate::vkdesc::VIEW_SPLIT[i].swap(0, Relaxed));
                 let r_rst = crate::vklist::REC_CPU_NS[0].swap(0, Relaxed) as f64 / 1e6;
@@ -962,6 +965,8 @@ fn sync_heaps_vk_with(threads: usize) {
                     unch_slots = ucc,
                     chg_slots = chc,
                     xlat = %format_args!("{xh}/{xf}"),
+                    xlat_owner_changes = xo,
+                    chg_paths = %paths,
                     view_split = %format_args!(
                         "look={:.0}ms cbv={:.0}ms/{} buf={:.0}ms/{} tex={:.0}ms/{} null={:.0}ms/{}",
                         vs[0] as f64 / 1e6,
@@ -976,6 +981,10 @@ fn sync_heaps_vk_with(threads: usize) {
                     ),
                     "vk sync_heaps_vk split (10 s totals)"
                 );
+                // XLAT-2's line (`VICTORY_VK_XLAT2=1`; nothing while never on).
+                if let Some(x2) = crate::vkdesc::xlat2_line() {
+                    tracing::info!("xlat2: {x2} (10 s totals)");
+                }
                 // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
                 crate::vkdesc::gpu_log_10s();
                 // A6's line (`VICTORY_VK_HW_RT=1`; nothing with it off).

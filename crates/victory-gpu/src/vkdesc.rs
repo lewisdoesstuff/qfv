@@ -64,6 +64,11 @@ use crate::vk_tex::{TexKey, VkTexture};
 #[path = "vkdesc_gpu.rs"]
 pub(crate) mod gpu;
 
+/// XLAT-2 (T2.1): the process-wide translated-record cache
+/// (`VICTORY_VK_XLAT2=1`).
+#[path = "vkdesc_xlat2.rs"]
+pub(crate) mod xlat2;
+
 /// B4's 10 s line and CHECK pass (nothing with the card path off).
 pub(crate) fn gpu_log_10s() {
     if let Some(b) = active() {
@@ -1062,6 +1067,13 @@ pub(crate) fn sync_page_fast(
     // keep) and without the split's timers.
     let xlat_ok = !samplers && !timed && is_claimed && b.bda.is_none() && xlat_on();
     let (mut xlat_hits, mut xlat_fills) = (0u64, 0u64);
+    // XLAT-2 replaces the per-thread cache while on (the address epochs
+    // are stamped from the first page it is on).
+    let xlat2 = xlat_ok && xlat2_on();
+    if xlat2 && !victory_vk::addr::epoch::on() {
+        victory_vk::addr::epoch::enable();
+    }
+    let mut m = SyncMeters::default();
     // B4: plain buffer slots go to the card as ops, pushed at the page's
     // end (no lock is held across the CPU path's work).
     let mut card = if !samplers && !timed && is_claimed && b.bda.is_none() {
@@ -1079,11 +1091,13 @@ pub(crate) fn sync_page_fast(
         };
         let Some(words) = words_of(record) else {
             unch_n += 1;
+            m.paths[P_UNCH] += 1;
             continue;
         };
         let Some(meta) = t.slots.get(index as usize) else {
             refused_n += 1;
             unch_n += 1;
+            m.paths[P_UNCH] += 1;
             continue;
         };
         let fp = fingerprint(words);
@@ -1095,6 +1109,7 @@ pub(crate) fn sync_page_fast(
                 }
             }
             unch_n += 1;
+            m.paths[P_UNCH] += 1;
             continue;
         }
         // Fast path: non-view words written over an already-empty slot (common in
@@ -1103,12 +1118,14 @@ pub(crate) fn sync_page_fast(
         if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0 {
             meta.seen.store(fp, Relaxed);
             unch_n += 1;
+            m.paths[P_EMPTY] += 1;
             continue;
         }
         if let Some(p) = card.as_mut()
             && p.take(b, index as u32, words, fp, meta)
         {
             chg_n += 1;
+            m.paths[P_CARD] += 1;
             continue;
         }
         // Wave 117: ultra-fast inline CBV overwrite path (handles ~55-60% of all
@@ -1136,17 +1153,44 @@ pub(crate) fn sync_page_fast(
                 }
                 meta.seen.store(fp, Relaxed);
                 chg_n += 1;
+                m.paths[P_INLINE_CBV] += 1;
                 continue;
             }
         }
         chg_n += 1;
         if !is_claimed {
             extra_n += 1;
+            m.paths[P_UNCLAIMED] += 1;
             continue;
         }
         let xkey = (xlat_ok && words[0] == crate::descriptor::VIEW_TAG)
             .then(|| crate::descriptor::record_key(words));
-        if let (Some(key), Some(s)) = (xkey, snap.as_deref()) {
+        // XLAT-2: where the record's translation is kept; a hit the checker
+        // takes goes on to the full path with what was kept.
+        let x2at = if xlat2 {
+            xkey.and_then(|_| xlat2_at(words))
+        } else {
+            None
+        };
+        let mut checking: Option<Xlat> = None;
+        if let (Some(key), Some(at)) = (xkey, x2at) {
+            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            if xlat_plain_before(before_raw) {
+                match XLAT2.get::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
+                    Some(x) if crate::descriptor::record_still_names(words) => {
+                        if xlat2_check_due() {
+                            checking = Some(x);
+                        } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
+                            meta.seen.store(fp, Relaxed);
+                            m.x2[xlat2::HITS] += 1;
+                            m.paths[P_XLAT2] += 1;
+                            continue;
+                        }
+                    }
+                    _ => m.x2[xlat2::MISSES] += 1,
+                }
+            }
+        } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
             let owner = std::sync::Arc::as_ptr(s) as usize;
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
             if xlat_plain_before(before_raw)
@@ -1156,6 +1200,7 @@ pub(crate) fn sync_page_fast(
             {
                 meta.seen.store(fp, Relaxed);
                 xlat_hits += 1;
+                m.paths[P_XLAT] += 1;
                 continue;
             }
         }
@@ -1176,19 +1221,35 @@ pub(crate) fn sync_page_fast(
             v
         };
         let look_ns = t_look.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
+        let mut bucket = 3;
         if samplers {
             write_sampler(b, index as u32, view);
         } else if timed {
             let t_w = std::time::Instant::now();
-            let bucket = write_view(b, index as u32, view, snap.as_deref_mut());
+            bucket = write_view(b, index as u32, view, snap.as_deref_mut());
             record_view_split(look_ns, bucket, t_w.elapsed().as_nanos() as u64);
         } else if let Some(key) = xkey {
             let mut out = None;
-            let _ = write_view_out(b, index as u32, view, snap.as_deref_mut(), Some(&mut out));
+            // The table the translation is made in (a resolve that binds a
+            // missing arena keeps its number; one that changed it: not kept).
+            let ver = snap.as_deref().map(|s| s.seq());
+            bucket = write_view_out(b, index as u32, view, snap.as_deref_mut(), Some(&mut out));
+            if let Some(kept) = checking {
+                xlat2_check(words, &kept, out.as_ref(), &mut m);
+            }
             // Kept for the address table the descriptor was resolved in (a
             // resolve may have taken a newer one), while the record still
             // names its view.
-            if let (Some(x), Some(s)) = (out, snap.as_deref())
+            if xlat2 {
+                if let (Some(at), Some(x), Some(ver), Some(s)) = (x2at, out, ver, snap.as_deref())
+                    && s.seq() == ver
+                    && victory_vk::addr::epoch::Epochs::trackable(x.title, x.card().1)
+                    && crate::descriptor::record_still_names(words)
+                    && XLAT2.put(at, key, ver, &x)
+                {
+                    m.x2[xlat2::FILLS] += 1;
+                }
+            } else if let (Some(x), Some(s)) = (out, snap.as_deref())
                 && crate::descriptor::record_still_names(words)
             {
                 let owner = std::sync::Arc::as_ptr(s) as usize;
@@ -1200,8 +1261,19 @@ pub(crate) fn sync_page_fast(
                 xlat_fills += 1;
             }
         } else {
-            let _ = write_view(b, index as u32, view, snap.as_deref_mut());
+            bucket = write_view(b, index as u32, view, snap.as_deref_mut());
         }
+        // M6: the full path's outcome.
+        m.paths[if samplers {
+            P_SAMPLER
+        } else if words[0] != crate::descriptor::VIEW_TAG {
+            if words != [0; 3] { P_NOT_OURS } else { P_NULL }
+        } else {
+            match bucket {
+                0..=2 => P_SLOW_CBV + bucket,
+                _ => P_NULL,
+            }
+        }] += 1;
         meta.seen.store(fp, Relaxed);
     }
     if let Some(p) = card {
@@ -1211,6 +1283,7 @@ pub(crate) fn sync_page_fast(
         XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
         XLAT_COUNTS[1].fetch_add(xlat_fills, Relaxed);
     }
+    flush_meters(&m);
     if chg_n != 0 {
         count(RAW_SLOTS, chg_n);
     }
@@ -1271,6 +1344,265 @@ pub(crate) struct Xlat {
     raw: u8,
     stride: u32,
     address: u64,
+    /// The view's title address (its span is `desc`'s length from it):
+    /// what XLAT-2 checks the address epochs of.
+    title: u64,
+}
+
+impl Xlat {
+    /// The descriptor's card address and length.
+    fn card(&self) -> (u64, u64) {
+        match self.desc {
+            BufferDesc::Cbv { address, len }
+            | BufferDesc::Storage { address, len, .. }
+            | BufferDesc::Texel { address, len, .. } => (address, len),
+        }
+    }
+
+    /// The descriptor's kind for XLAT-2's checker (0 constant, 1 storage,
+    /// 2 texel).
+    fn kind_index(&self) -> usize {
+        match self.desc {
+            BufferDesc::Cbv { .. } => 0,
+            BufferDesc::Storage { .. } => 1,
+            BufferDesc::Texel { .. } => 2,
+        }
+    }
+}
+
+/// XLAT-2's packing: `[card address, tag | writable << 2 | raw << 8 |
+/// format << 32, stride]`, the span being `(title, len)`. The strides
+/// entry's address is the title address whenever there is one.
+impl xlat2::Pack for Xlat {
+    fn pack(&self) -> Option<(u64, u64, [u64; xlat2::WORDS])> {
+        let (address, len) = self.card();
+        let (tag, writable, format) = match self.desc {
+            BufferDesc::Cbv { .. } => (0u64, false, 0i32),
+            BufferDesc::Storage { writable, .. } => (1, writable, 0),
+            BufferDesc::Texel {
+                writable, format, ..
+            } => (2, writable, format.as_raw()),
+        };
+        let stride_ok = if self.raw & HAS_STRIDE != 0 {
+            self.address == self.title
+        } else {
+            self.address == 0 && self.stride == 0
+        };
+        stride_ok.then_some((
+            self.title,
+            len,
+            [
+                address,
+                tag | u64::from(writable) << 2
+                    | u64::from(self.raw) << 8
+                    | u64::from(format as u32) << 32,
+                u64::from(self.stride),
+            ],
+        ))
+    }
+
+    fn unpack(start: u64, len: u64, w: [u64; xlat2::WORDS]) -> Option<Self> {
+        let writable = w[1] & 4 != 0;
+        let desc = match w[1] & 3 {
+            0 => BufferDesc::Cbv { address: w[0], len },
+            1 => BufferDesc::Storage {
+                address: w[0],
+                len,
+                writable,
+            },
+            2 => BufferDesc::Texel {
+                address: w[0],
+                len,
+                format: vk::Format::from_raw((w[1] >> 32) as u32 as i32),
+                writable,
+            },
+            _ => return None,
+        };
+        let raw = (w[1] >> 8) as u8;
+        Some(Xlat {
+            desc,
+            raw,
+            stride: w[2] as u32,
+            address: if raw & HAS_STRIDE != 0 { start } else { 0 },
+            title: start,
+        })
+    }
+}
+
+/// The process's XLAT-2 cache.
+static XLAT2: xlat2::DenseXlat = xlat2::DenseXlat::new();
+
+/// `VICTORY_VK_XLAT2=1` (off by default; flippable in an in-run A/B: the
+/// address epochs keep being stamped while it is off, so what was kept
+/// stays right).
+fn xlat2_on() -> bool {
+    crate::toggled!("VICTORY_VK_XLAT2")
+}
+
+/// `VICTORY_VK_XLAT2_CHECK=n`: every n-th XLAT-2 hit of a thread also takes
+/// the full path and compares (0, the default: never).
+fn xlat2_check_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_XLAT2_CHECK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+std::thread_local! {
+    static XLAT2_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this XLAT-2 hit is one the checker takes.
+#[inline]
+fn xlat2_check_due() -> bool {
+    let n = xlat2_check_every();
+    n != 0
+        && XLAT2_TICK
+            .try_with(|c| {
+                let t = c.get() + 1;
+                c.set(if t >= n { 0 } else { t });
+                t >= n
+            })
+            .unwrap_or(false)
+}
+
+/// Where XLAT-2 keeps the record `words` (a view record): a table entry by
+/// its index, a constant or placed view (whole in its words) hashed;
+/// another kind is not kept.
+#[inline]
+fn xlat2_at(words: [u32; 3]) -> Option<xlat2::At> {
+    use crate::descriptor::RecordKind;
+    match crate::descriptor::record_kind(words) {
+        RecordKind::Entry => Some(xlat2::At::Dense(words[1])),
+        RecordKind::Constant | RecordKind::Placed => Some(xlat2::At::Hashed),
+        RecordKind::Other => None,
+    }
+}
+
+/// The checker's verdict on a hit `kept` whose full path gave `full`.
+fn xlat2_check(words: [u32; 3], kept: &Xlat, full: Option<&Xlat>, m: &mut SyncMeters) {
+    if full == Some(kept) {
+        m.x2[xlat2::CHECK_OK] += 1;
+        return;
+    }
+    m.x2[xlat2::CHECK_BAD] += 1;
+    let kind = full.map_or(3, |_| kept.kind_index());
+    m.x2[xlat2::BAD_BY_KIND + kind] += 1;
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(
+            ?words,
+            ?kept,
+            ?full,
+            "vk: XLAT-2 check: the kept translation differs from the full path's"
+        );
+    }
+}
+
+/// M6: changed-record paths of [`sync_page_fast`] (counts only).
+pub(crate) const CHG_PATHS: [&str; 13] = [
+    "unch",
+    "empty",
+    "card",
+    "inline_cbv",
+    "xlat",
+    "xlat2",
+    "slow_cbv",
+    "slow_buf",
+    "slow_tex",
+    "null",
+    "not_ours",
+    "sampler",
+    "unclaimed",
+];
+const P_UNCH: usize = 0;
+const P_EMPTY: usize = 1;
+const P_CARD: usize = 2;
+const P_INLINE_CBV: usize = 3;
+const P_XLAT: usize = 4;
+const P_XLAT2: usize = 5;
+const P_SLOW_CBV: usize = 6;
+const P_NULL: usize = 9;
+const P_NOT_OURS: usize = 10;
+const P_SAMPLER: usize = 11;
+const P_UNCLAIMED: usize = 12;
+
+/// Since the last split line: records by [`CHG_PATHS`] (M6).
+pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// A page's meters, summed per thread and added to the shared ones every
+/// ~64K records (no shared line written per page).
+#[derive(Clone, Copy, Default)]
+struct SyncMeters {
+    paths: [u64; 13],
+    x2: [u64; 9],
+}
+
+std::thread_local! {
+    static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
+        std::cell::Cell::new((SyncMeters::default(), 0));
+}
+
+fn flush_meters(m: &SyncMeters) {
+    let n: u64 = m.paths.iter().sum();
+    let _ = SYNC_METERS.try_with(|c| {
+        let (mut acc, mut since) = c.get();
+        for (a, v) in acc.paths.iter_mut().zip(m.paths) {
+            *a += v;
+        }
+        for (a, v) in acc.x2.iter_mut().zip(m.x2) {
+            *a += v;
+        }
+        since += n.max(1);
+        if since >= 1 << 16 {
+            for (g, a) in CHG_PATH_COUNTS.iter().zip(&mut acc.paths) {
+                let v = std::mem::take(a);
+                if v != 0 {
+                    g.fetch_add(v, Relaxed);
+                }
+            }
+            for (g, a) in xlat2::COUNTS.iter().zip(&mut acc.x2) {
+                let v = std::mem::take(a);
+                if v != 0 {
+                    g.fetch_add(v, Relaxed);
+                }
+            }
+            since = 0;
+        }
+        c.set((acc, since));
+    });
+}
+
+/// The XLAT-2 line of the 10 s split (nothing while it was never on).
+pub(crate) fn xlat2_line() -> Option<String> {
+    let c: [u64; 9] = std::array::from_fn(|i| xlat2::COUNTS[i].swap(0, Relaxed));
+    (c.iter().any(|&v| v != 0)).then(|| {
+        format!(
+            "hits={} fills={} misses={} check_ok={} check_bad={} bad=[cbv={} storage={} texel={} none={}]",
+            c[xlat2::HITS],
+            c[xlat2::FILLS],
+            c[xlat2::MISSES],
+            c[xlat2::CHECK_OK],
+            c[xlat2::CHECK_BAD],
+            c[xlat2::BAD_BY_KIND],
+            c[xlat2::BAD_BY_KIND + 1],
+            c[xlat2::BAD_BY_KIND + 2],
+            c[xlat2::BAD_BY_KIND + 3],
+        )
+    })
+}
+
+/// M6's field of the 10 s split: `[name=count ...]`.
+pub(crate) fn chg_paths_line() -> String {
+    let parts: Vec<String> = CHG_PATHS
+        .iter()
+        .zip(&CHG_PATH_COUNTS)
+        .map(|(name, c)| format!("{name}={}", c.swap(0, Relaxed)))
+        .collect();
+    format!("[{}]", parts.join(" "))
 }
 
 /// The translated-record cache: per thread, direct-mapped, keyed by the
@@ -1283,6 +1615,11 @@ pub(crate) struct Xlat {
 pub(crate) mod xlat {
     /// Entries of a thread's cache (2,048 x 64 B: 128 KiB, L2-resident).
     pub(crate) const SLOTS: usize = 2048;
+
+    /// M5: [`Cache::own`] calls that changed the owner (each drops every
+    /// entry of that thread's cache), since the last split line.
+    pub(crate) static OWNER_CHANGES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     #[derive(Clone, Copy)]
     struct Entry<V: Copy> {
@@ -1324,6 +1661,7 @@ pub(crate) mod xlat {
             if owner == self.owner {
                 return;
             }
+            OWNER_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.generation = self.generation.wrapping_add(1);
             if self.generation == 0 {
                 // Generations wrapped: an old entry could pass for new.
@@ -3519,6 +3857,11 @@ fn write_view_out(
     let buffer_base =
         |r: usize| crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64);
     let planned = plan(&view, buffer_base);
+    // The title address the descriptor translates (XLAT-2's span start).
+    let title = match planned {
+        Plan::Cbv { address, .. } | Plan::Buffer { address, .. } => address,
+        _ => 0,
+    };
     let bucket = match planned {
         Plan::Cbv { .. } => 0,
         Plan::Buffer { .. } => 1,
@@ -3782,6 +4125,7 @@ fn write_view_out(
             raw: code(now) | flags,
             stride,
             address,
+            title,
         });
     }
     bucket
@@ -4334,6 +4678,84 @@ mod tests {
         assert_eq!(plan(&View::ConsoleSampler([0; 27]), none), Plan::Sampler);
     }
 
+    // XLAT-2: every plain buffer outcome packs whole (round trip through the
+    // cache), one with a strides address that isn't its title address is
+    // refused, and the checker counts agreement and differences by kind.
+    #[test]
+    fn vk_cpu_xlat2_packs_translations_and_checks_them() {
+        use xlat2::{At, DenseXlat, Pack};
+        let title = 0x3_0000_1000u64;
+        let all = [
+            Xlat {
+                desc: BufferDesc::Cbv {
+                    address: 0xAB_0000,
+                    len: 256,
+                },
+                raw: code(NullKind::Uniform),
+                stride: 0,
+                address: 0,
+                title,
+            },
+            Xlat {
+                desc: BufferDesc::Storage {
+                    address: 0xAC_0000,
+                    len: 4096,
+                    writable: true,
+                },
+                raw: code(NullKind::Storage) | HAS_STRIDE,
+                stride: 16,
+                address: title,
+                title,
+            },
+            Xlat {
+                desc: BufferDesc::Texel {
+                    address: 0xAD_0000,
+                    len: 1024,
+                    format: vk::Format::R32G32B32A32_SFLOAT,
+                    writable: false,
+                },
+                raw: code(NullKind::UniformTexel) | HAS_STRIDE,
+                stride: 4,
+                address: title,
+                title,
+            },
+        ];
+        let c = DenseXlat::new();
+        for (n, x) in all.iter().enumerate() {
+            let (s, l, w) = x.pack().expect("packs");
+            assert_eq!((s, l), (title, x.card().1));
+            assert_eq!(Xlat::unpack(s, l, w), Some(*x));
+            assert!(c.put(At::Dense(n as u32), n as u64, 1, x));
+            assert_eq!(
+                c.get(At::Dense(n as u32), n as u64, |_, _, _| true),
+                Some(*x)
+            );
+        }
+        let odd = Xlat {
+            address: title + 4,
+            ..all[1]
+        };
+        assert_eq!(odd.pack(), None, "strides address is the title's");
+        // The checker: equal is ok; another descriptor, or none from the
+        // full path, is bad and counted by the kept one's kind.
+        let mut m = SyncMeters::default();
+        xlat2_check([0; 3], &all[1], Some(&all[1]), &mut m);
+        let moved = Xlat {
+            desc: BufferDesc::Storage {
+                address: 0xFF_0000,
+                len: 4096,
+                writable: true,
+            },
+            ..all[1]
+        };
+        xlat2_check([0; 3], &all[1], Some(&moved), &mut m);
+        xlat2_check([0; 3], &all[0], None, &mut m);
+        assert_eq!(m.x2[xlat2::CHECK_OK], 1);
+        assert_eq!(m.x2[xlat2::CHECK_BAD], 2);
+        assert_eq!(m.x2[xlat2::BAD_BY_KIND + 1], 1, "storage");
+        assert_eq!(m.x2[xlat2::BAD_BY_KIND + 3], 1, "none from the full path");
+    }
+
     // vk-desc-fast: the translated-record cache gives back what was put for a
     // key under the same owner only: another key (also one on the same
     // entry), another owner, or an owner taken again after another, misses.
@@ -4348,6 +4770,7 @@ mod tests {
             raw: code(NullKind::Storage) | HAS_STRIDE,
             stride: 16,
             address: 0x2000 * n,
+            title: 0x2000 * n,
         };
         let held = std::rc::Rc::new(());
         let mut c: xlat::Cache<Xlat, std::rc::Rc<()>> = xlat::Cache::default();
