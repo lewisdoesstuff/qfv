@@ -80,7 +80,7 @@ pub(crate) fn trigger_burst(from_frame: u64, count: u64) {
 }
 
 #[inline]
-fn in_burst(n: u64) -> bool {
+pub(crate) fn in_burst(n: u64) -> bool {
     let end = BURST_END.load(std::sync::atomic::Ordering::Acquire);
     end != 0 && n < end && n >= BURST_START.load(std::sync::atomic::Ordering::Relaxed)
 }

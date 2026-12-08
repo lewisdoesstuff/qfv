@@ -1203,6 +1203,9 @@ fn uav_picks(frame: u64) -> (Vec<u64>, Vec<u64>) {
 /// `frame-<n>-t<id>.png`, to tell a black scene from a pass that lost it.
 /// Looked up by engine id: a target released since is not read.
 fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
+    if crate::capture::in_burst(frame) {
+        return;
+    }
     let picks: Vec<u64> = {
         let w = writes();
         let Some(m) = w.as_ref() else {
