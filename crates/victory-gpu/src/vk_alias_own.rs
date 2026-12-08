@@ -517,9 +517,9 @@ fn readers_mode() -> u8 {
             return 0;
         }
         match std::env::var("VICTORY_VK_ALIAS_READERS_PRIVATE").as_deref() {
-            Ok("0") => 0,
+            Ok("1") => 1,
             Ok("common") => 2,
-            _ => 1,
+            _ => 0,
         }
     })
 }
@@ -578,7 +578,7 @@ pub(crate) const PRIV_CAPPED: usize = 2;
 /// would cost.
 pub(crate) fn exclude_hdr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_EXCLUDE_HDR").as_deref() != Ok("0"))
 }
 
 /// A multi-channel float colour format (host DXGI): R32G32B32A32_FLOAT (2),
