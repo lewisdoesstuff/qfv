@@ -693,6 +693,16 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    let at: Vec<usize> = skip_regions(p, deep).into_iter().map(|(b, _)| b).collect();
+    without_skips_at(p, &at)
+}
+
+/// The skips [`without_skips`] leaves out (with `deep` as there): each branch's block and the
+/// blocks its skip leaves out when no lane is left (for an early-out, every block after it).
+/// [`without_skips_at`] leaves out only some of them: the selective form of the wave64
+/// retries takes out only the skips around the blocks where two host waves must meet, so the
+/// rest still branch around code no lane runs (texture fetches above all).
+pub(crate) fn skip_regions(p: &Program, deep: bool) -> Vec<(usize, Vec<bool>)> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -819,8 +829,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
-    let mut blocks = p.blocks.clone();
-    let mut any = false;
+    let mut out = Vec::new();
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
@@ -832,9 +841,43 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         {
             continue;
         }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
-            blocks[b].insts.pop();
-            blocks[b].exit = Exit::Jump(not_taken);
+        if ends(taken) {
+            // an early-out: what it leaves out is everything after it
+            let mut inside = vec![false; n];
+            let mut stack = vec![not_taken];
+            while let Some(x) = stack.pop() {
+                if !std::mem::replace(&mut inside[x], true) {
+                    stack.extend(p.blocks[x].exit.successors());
+                }
+            }
+            out.push((b, inside));
+        } else if let Some(inside) = skipped(b, taken, not_taken) {
+            out.push((b, inside));
+        }
+    }
+    out
+}
+
+/// `p` without the skips (`s_cbranch_execz`) that end the blocks in `at` (blocks of `p`; the
+/// ones [`skip_regions`] names). Block numbers below `p`'s count stay the same. `None` if
+/// nothing changes.
+pub(crate) fn without_skips_at(p: &Program, at: &[usize]) -> Option<Program> {
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for &b in at {
+        let Some(block) = blocks.get_mut(b) else {
+            continue;
+        };
+        let Exit::Branch { not_taken, .. } = block.exit else {
+            continue;
+        };
+        if block
+            .insts
+            .last()
+            .is_some_and(|i| i.name() == "s_cbranch_execz")
+        {
+            block.insts.pop();
+            block.exit = Exit::Jump(not_taken);
             any = true;
         }
     }

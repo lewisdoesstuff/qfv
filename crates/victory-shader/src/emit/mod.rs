@@ -138,6 +138,9 @@ mod review;
 #[cfg(all(test, windows))]
 mod review_tests;
 mod sampler;
+mod sel_skips;
+#[cfg(test)]
+mod sel_skips_tests;
 pub(crate) mod shader;
 #[cfg(all(test, windows))]
 mod split_tests;
@@ -402,6 +405,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_LOCAL",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_SELECTIVE_SKIPS",
     "VICTORY_WAVE_PAIRS",
     "VICTORY_SHADER_OPT",
     "VICTORY_MESH_OUTPUT_STRICT",
@@ -1222,6 +1226,16 @@ fn emit_plain(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                // First only the skips around the cross-lane code ([`sel_skips`]): the others
+                // still branch around code no lane runs (`VICTORY_WAVE_SELECTIVE_SKIPS=0`
+                // leaves them all out, as before).
+                if deep_on && sel_skips::on() {
+                    lower::take_needs();
+                    if let Some((shader, _, _)) = sel_skips::emit(c, native, p, why) {
+                        return Ok(shader);
+                    }
+                    lower::take_needs();
+                }
                 let deep = if deep_on {
                     form(ir::without_skips(p, true))
                 } else {
@@ -1864,6 +1878,9 @@ mod tests {
             "VICTORY_D1_SAMPLE",
             // The ignored `rayquery_tests.rs` count over a local shader cache.
             "VICTORY_KNOWN_SHADERS",
+            // The ignored `emit_spirv` hot-shader report's containers.
+            "VICTORY_HOT_CONTAINERS",
+            "VICTORY_HOT_OUT",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
