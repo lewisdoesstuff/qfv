@@ -808,6 +808,34 @@ fn a_re_arm_guards_the_opened_units_again_and_the_next_write_marks_again() {
     assert_eq!(texsrc(&t).faults, 2);
 }
 
+/// T1.8: a texture guard's replace or re-arm under some protect shards only
+/// is refused, changing nothing, when a page it would change is not held;
+/// the engine then takes every shard, and the change is made.
+#[test]
+fn a_texture_guard_change_over_a_page_not_held_is_refused_and_changes_nothing() {
+    let t = tenv();
+    let id = TextureId(3);
+    let r = [Range::new(t.va(2, 0), 2 * PAGE)];
+    let g = &t.e.guards;
+    let hint = g.tex_replace_pages(id, &r, &t.e.pages);
+    assert_eq!(hint, vec![pg(2), pg(3)], "the pages the guard would change");
+    assert!(g.tex_replace(id, &r, &t.e.pages, &|p| p != pg(3)).is_none());
+    assert_eq!(texsrc(&t).live, 0, "nothing registered");
+    assert!(t.os.all(pg(2), Protect::Open));
+    assert!(t.e.guard_texture_source(id, &r));
+    assert!(t.os.all(pg(2), Protect::WriteGuard) && t.os.all(pg(3), Protect::WriteGuard));
+
+    t.write(t.va(3, 1), &[1]);
+    assert_eq!(g.tex_rearm_pages(id), vec![pg(3)]);
+    assert!(g.tex_rearm_held(id, &|p| p != pg(3)).is_none());
+    assert_eq!(texsrc(&t).rearm_calls, 0, "a refused re-arm is not counted");
+    assert!(t.os.all(pg(3), Protect::Open), "still open");
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(3), Protect::WriteGuard));
+    let c = texsrc(&t);
+    assert_eq!((c.rearm_calls, c.rearms, c.rearmed_units), (1, 1, 16));
+}
+
 /// The consumer's order, re-arm and then read: a store that lands before the
 /// re-arm is applied is in the read; one that lands after faults and marks
 /// the texture again. The same stores with the order reversed (read, then

@@ -389,6 +389,11 @@ pub struct CmdArena {
     /// records come from now (checkout resets them all).
     rv_rings: Vec<RvRing>,
     rv_at: usize,
+    /// Draws and dispatches of the last recording (`VICTORY_VK_CMD_POOL=trim`
+    /// releases a big one's memory at the next reset).
+    recorded: u32,
+    /// Resets of the pool so far (`trim`: every 64th releases its memory).
+    reuses: u32,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -447,6 +452,8 @@ impl CmdArena {
             table_rows: 0,
             rv_rings: Vec::new(),
             rv_at: 0,
+            recorded: 0,
+            reuses: 0,
         }
     }
 
@@ -616,11 +623,77 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// `VICTORY_VK_CMD_POOL` (T1.3): how a reused arena's pool is reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmdPoolMode {
+    /// Unset: as before (`VICTORY_VK_CMD_RELEASE=1` releases at every reset).
+    Default,
+    /// `release`: every reset gives the pool's memory back.
+    Release,
+    /// `trim`: resets keep the memory, except after a big recording and on
+    /// every 64th reuse; the free list is capped (`give_back`).
+    Trim,
+}
+
+impl CmdPoolMode {
+    fn from_env() -> CmdPoolMode {
+        match std::env::var("VICTORY_VK_CMD_POOL")
+            .as_deref()
+            .map(str::trim)
+        {
+            Ok("trim") => CmdPoolMode::Trim,
+            Ok("release") => CmdPoolMode::Release,
+            _ => CmdPoolMode::Default,
+        }
+    }
+}
+
+/// Destroys arena `a`: its pool, query pools, rings, table and marks (the
+/// card is done with it and nobody else holds it).
+fn destroy_arena(dev: &crate::device::Device, a: CmdArena) {
+    for r in a.rings {
+        r.destroy(dev);
+    }
+    if let Some(t) = &a.table {
+        dev.free(t);
+    }
+    for r in &a.rv_rings {
+        dev.free(&r.buf);
+    }
+    if let Some(m) = a.marks {
+        m.destroy(&dev.device);
+    }
+    // SAFETY: idle (it came back from the retire queue, or the caller
+    // waited); the pool owns its buffers.
+    unsafe {
+        for qp in a.ts_pools {
+            dev.device.destroy_query_pool(qp, None);
+        }
+        dev.device.destroy_command_pool(a.pool, None);
+    }
+}
+
 /// The arenas of one device (owned by the backend; re-review 2 C-new-5):
 /// free arenas wait here, unreset; the retire queue returns used ones.
 pub struct CmdArenaPool {
     free: Mutex<Vec<CmdArena>>,
     made: AtomicUsize,
+    /// `VICTORY_VK_CMD_POOL` (T1.3).
+    mode: CmdPoolMode,
+    /// Arenas checked out now, the most at once in this 10 s window and in
+    /// the last one (`trim` caps the free list at twice that).
+    live: AtomicUsize,
+    peak: AtomicUsize,
+    peak_last: AtomicUsize,
+    /// `trim`: arenas over the free list's cap, destroyed at the next
+    /// checkout (which has the device); `doomed_n` is their count.
+    doomed: Mutex<Vec<CmdArena>>,
+    doomed_n: AtomicUsize,
+    destroyed: AtomicUsize,
+    release_resets: AtomicU64,
+    /// The 10 s `vk cmd arenas` line: the start and the last line's ms.
+    started: std::time::Instant,
+    report_ms: AtomicU64,
     /// `vkCmdDrawMeshTasksEXT`, when the card has mesh shaders.
     mesh: Option<ash::ext::mesh_shader::Device>,
     /// The clamp program, made at the first [`CmdArenaPool::clamp`].
@@ -634,6 +707,16 @@ impl CmdArenaPool {
         CmdArenaPool {
             free: Mutex::new(Vec::new()),
             made: AtomicUsize::new(0),
+            mode: CmdPoolMode::from_env(),
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            peak_last: AtomicUsize::new(0),
+            doomed: Mutex::new(Vec::new()),
+            doomed_n: AtomicUsize::new(0),
+            destroyed: AtomicUsize::new(0),
+            release_resets: AtomicU64::new(0),
+            started: std::time::Instant::now(),
+            report_ms: AtomicU64::new(0),
             mesh,
             clamp: OnceLock::new(),
         }
@@ -641,6 +724,28 @@ impl CmdArenaPool {
 
     /// Takes a free arena (resetting its pool on this thread) or makes one.
     pub fn checkout(&self, dev: &crate::device::Device) -> Result<CmdArena> {
+        self.tick();
+        if self.doomed_n.load(Ordering::Relaxed) != 0 {
+            let doomed = std::mem::take(&mut *lock(&self.doomed));
+            self.doomed_n.fetch_sub(doomed.len(), Ordering::Relaxed);
+            for mut a in doomed {
+                if let Some(m) = a.marks.as_mut() {
+                    m.harvest(&dev.device, f64::from(dev.props.limits.timestamp_period));
+                }
+                destroy_arena(dev, a);
+                self.destroyed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(live, Ordering::Relaxed);
+        let made = self.checkout_inner(dev);
+        if made.is_err() {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+        }
+        made
+    }
+
+    fn checkout_inner(&self, dev: &crate::device::Device) -> Result<CmdArena> {
         let taken = lock(&self.free).pop();
         if let Some(mut a) = taken {
             // SAFETY: the arena came back after its lists finished on the card
@@ -650,9 +755,21 @@ impl CmdArenaPool {
             // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
             // reset, to see whether NVIDIA's driver returns it.
             static RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let flags = if *RELEASE
-                .get_or_init(|| std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1"))
-            {
+            let release = match self.mode {
+                CmdPoolMode::Default => *RELEASE.get_or_init(|| {
+                    std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1")
+                }),
+                CmdPoolMode::Release => true,
+                // T1.3: the memory goes back only after a big recording (its
+                // buffers or calls) and on every 64th reuse; otherwise the
+                // driver keeps it for the next recording.
+                CmdPoolMode::Trim => {
+                    a.reuses = a.reuses.wrapping_add(1);
+                    a.used > 4 || a.recorded > 4096 || a.reuses % 64 == 0
+                }
+            };
+            let flags = if release {
+                self.release_resets.fetch_add(1, Ordering::Relaxed);
                 vk::CommandPoolResetFlags::RELEASE_RESOURCES
             } else {
                 vk::CommandPoolResetFlags::empty()
@@ -712,13 +829,59 @@ impl CmdArenaPool {
             table_rows: 0,
             rv_rings: Vec::new(),
             rv_at: 0,
+            recorded: 0,
+            reuses: 0,
         })
     }
 
     /// An arena whose list has finished on the card (from the retire queue).
     /// It is not reset here: the next owner resets it on its own thread.
+    /// `trim`: one over the free list's cap (twice the most arenas out at
+    /// once in the last 10-20 s, at least 16) is destroyed instead, at the
+    /// next checkout.
     pub fn give_back(&self, a: CmdArena) {
-        lock(&self.free).push(a);
+        self.live.fetch_sub(1, Ordering::Relaxed);
+        let mut free = lock(&self.free);
+        if self.mode == CmdPoolMode::Trim {
+            let peak = self
+                .peak
+                .load(Ordering::Relaxed)
+                .max(self.peak_last.load(Ordering::Relaxed));
+            if free.len() > 16.max(2 * peak) {
+                drop(free);
+                lock(&self.doomed).push(a);
+                self.doomed_n.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        free.push(a);
+    }
+
+    /// Every 10 s: rolls the peak window and logs `vk cmd arenas`.
+    fn tick(&self) {
+        let now = self.started.elapsed().as_millis() as u64 + 1;
+        let last = self.report_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 10_000
+            || self
+                .report_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let live = self.live.load(Ordering::Relaxed);
+        let peak = self.peak.swap(live, Ordering::Relaxed);
+        self.peak_last.store(peak, Ordering::Relaxed);
+        tracing::info!(
+            mode = ?self.mode,
+            made = self.made.load(Ordering::Relaxed),
+            live,
+            peak,
+            free = lock(&self.free).len(),
+            destroyed = self.destroyed.load(Ordering::Relaxed),
+            release_resets = self.release_resets.swap(0, Ordering::Relaxed),
+            "vk cmd arenas"
+        );
     }
 
     /// The device's clamp program (WP-10): made at the first call and kept
@@ -738,39 +901,25 @@ impl CmdArenaPool {
             .ok_or_else(|| Error::Other("clamp program missing".into()))
     }
 
-    /// (arenas made, arenas free).
+    /// (arenas that exist, arenas back: free or waiting to be destroyed).
     pub fn counts(&self) -> (usize, usize) {
-        (self.made.load(Ordering::Relaxed), lock(&self.free).len())
+        (
+            self.made.load(Ordering::Relaxed) - self.destroyed.load(Ordering::Relaxed),
+            lock(&self.free).len() + lock(&self.doomed).len(),
+        )
     }
 
     /// Destroys every arena (after a device wait; all must be back).
     pub fn destroy(self, dev: &crate::device::Device) {
-        let free = std::mem::take(&mut *lock(&self.free));
+        let mut free = std::mem::take(&mut *lock(&self.free));
+        free.append(&mut lock(&self.doomed));
         debug_assert_eq!(
             free.len(),
-            self.made.load(Ordering::Relaxed),
+            self.made.load(Ordering::Relaxed) - self.destroyed.load(Ordering::Relaxed),
             "arenas still out at destroy"
         );
         for a in free {
-            for r in a.rings {
-                r.destroy(dev);
-            }
-            if let Some(t) = &a.table {
-                dev.free(t);
-            }
-            for r in &a.rv_rings {
-                dev.free(&r.buf);
-            }
-            if let Some(m) = a.marks {
-                m.destroy(&dev.device);
-            }
-            // SAFETY: idle by the caller's wait; the pool owns its buffers.
-            unsafe {
-                for qp in a.ts_pools {
-                    dev.device.destroy_query_pool(qp, None);
-                }
-                dev.device.destroy_command_pool(a.pool, None);
-            }
+            destroy_arena(dev, a);
         }
         if let Some(c) = self.clamp.into_inner() {
             c.destroy(dev);
@@ -1364,7 +1513,8 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the next owner resets the pool).
-        if let Some(a) = self.arena.take() {
+        if let Some(mut a) = self.arena.take() {
+            a.recorded = self.calls;
             self.pool.give_back(a);
         }
     }
@@ -3344,10 +3494,11 @@ impl Recorder {
                 most,
             })
         };
-        let arena = self
+        let mut arena = self
             .arena
             .take()
             .ok_or_else(|| Error::Other("recorder already finished".into()))?;
+        arena.recorded = self.calls;
         Ok(Recorded {
             segments: std::mem::take(&mut self.segments),
             clamps: std::mem::take(&mut self.clamps),

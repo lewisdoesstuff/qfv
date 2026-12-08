@@ -94,6 +94,9 @@ pub struct SparsePool {
     /// Free page indices per block (parallel to `blocks`), so `back` can pack
     /// into the most-occupied block and empty blocks can be detected in O(1).
     free_by_block: Vec<Vec<u32>>,
+    /// Live blocks (`blocks` that are `Some`), kept as they come and go so
+    /// `bytes` costs nothing per release (T1.8).
+    live_blocks: usize,
     /// Total free backings across all blocks (`sum(free_by_block[i].len())`).
     free_count: usize,
     /// Which pool pages are bound to which backing (as of the binds queued so
@@ -403,6 +406,7 @@ impl SparsePool {
             zero,
             blocks: Vec::new(),
             free_by_block: Vec::new(),
+            live_blocks: 0,
             free_count: 0,
             bound: Bound::default(),
             queue: BindQueue::default(),
@@ -550,6 +554,7 @@ impl SparsePool {
             self.blocks.push(Some(memory));
             self.free_by_block.push(pages);
         }
+        self.live_blocks += 1;
         self.free_count += BLOCK_PAGES as usize;
         Ok(())
     }
@@ -602,8 +607,14 @@ impl SparsePool {
     /// (bytes of device memory the pool holds in live blocks, of those the
     /// bytes in backings free to hand out): WP-M23's card-budget line.
     pub fn bytes(&self) -> (u64, u64) {
-        let live = self.blocks.iter().filter(|b| b.is_some()).count() as u64;
-        (live * BLOCK_BYTES, self.free_count as u64 * PAGE)
+        debug_assert_eq!(
+            self.live_blocks,
+            self.blocks.iter().filter(|b| b.is_some()).count()
+        );
+        (
+            self.live_blocks as u64 * BLOCK_BYTES,
+            self.free_count as u64 * PAGE,
+        )
     }
 
     /// Returns `backings` to the free list at once. The caller defers it:
@@ -639,6 +650,7 @@ impl SparsePool {
                 let mem = self.blocks[i].take().unwrap();
                 self.free_by_block[i].clear();
                 self.free_by_block[i].shrink_to_fit();
+                self.live_blocks -= 1;
                 self.free_count -= BLOCK_PAGES as usize;
                 // SAFETY: all 1024 pages of block `i` are in `free_by_block`,
                 // meaning every alias was zero-bound and its release epoch has
@@ -736,6 +748,7 @@ impl SparsePool {
         }
         self.blocks.clear();
         self.free_by_block.clear();
+        self.live_blocks = 0;
         self.free_count = 0;
     }
 }
@@ -858,6 +871,7 @@ mod tests {
             zero: vk::DeviceMemory::null(),
             blocks: vec![Some(vk::DeviceMemory::null()); 3],
             free_by_block: vec![vec![1, 2, 3, 4, 5], Vec::new(), Vec::new()],
+            live_blocks: 3,
             free_count: 5,
             bound: Bound::default(),
             queue: BindQueue::default(),
