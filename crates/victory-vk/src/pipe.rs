@@ -231,7 +231,8 @@ pub struct Pushed {
 /// What the hang hook is told.
 #[derive(Clone, Debug)]
 pub struct Hang {
-    /// The wait that ran long: `push_flush`, `drain` or `wait_done`.
+    /// The wait that ran long: `push_flush`, `drain` or `wait_done`; or, from
+    /// [`PipeQueue::report_hang`], the stall the caller saw.
     pub waiter: &'static str,
     /// The waiting thread's OS id.
     pub waiter_tid: u32,
@@ -451,26 +452,63 @@ impl PipeQueue {
                 && t.elapsed() >= *after
                 && !self.inner.hung.swap(true, Ordering::AcqRel)
             {
-                let info = Hang {
-                    waiter,
-                    waiter_tid: crate::lockrank::os_tid(),
-                    waited_ms: t.elapsed().as_millis() as u64,
-                    pushed: st.pushed,
-                    done: st.done,
-                    heavy_out: st.heavy_out,
-                    queued: st.jobs.len(),
-                    running: st
-                        .running
-                        .map(|(k, at)| (k, at.elapsed().as_millis() as u64)),
-                    phase: self.phase(),
-                    worker_tid: self.inner.worker_tid.load(Ordering::Relaxed),
-                };
+                let info = self.hang_info(&st, waiter, t.elapsed().as_millis() as u64);
                 drop(st);
                 hook(&info);
                 st = self.inner.lock();
             }
         }
         st
+    }
+
+    fn hang_info(&self, st: &St, waiter: &'static str, waited_ms: u64) -> Hang {
+        Hang {
+            waiter,
+            waiter_tid: crate::lockrank::os_tid(),
+            waited_ms,
+            pushed: st.pushed,
+            done: st.done,
+            heavy_out: st.heavy_out,
+            queued: st.jobs.len(),
+            running: st
+                .running
+                .map(|(k, at)| (k, at.elapsed().as_millis() as u64)),
+            phase: self.phase(),
+            worker_tid: self.inner.worker_tid.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The running job's kind and how long it has run (ms), if one runs.
+    pub fn running(&self) -> Option<(JobKind, u64)> {
+        self.inner
+            .lock()
+            .running
+            .map(|(k, at)| (k, at.elapsed().as_millis() as u64))
+    }
+
+    /// A stall seen from outside the queue's waits (run 1670: no thread
+    /// waited on the queue, so the waits' hang check never ran): runs the
+    /// hang hook with `waiter` (what was seen, e.g. `worker_job`) and
+    /// `waited_ms`, once per queue, shared with the waits' check. Whether it
+    /// ran (`false`: no hook, or it ran already).
+    pub fn report_hang(&self, waiter: &'static str, waited_ms: u64) -> bool {
+        let Some((_, hook)) = self.inner.hang.get() else {
+            return false;
+        };
+        if self.inner.hung.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let info = {
+            let st = self.inner.lock();
+            self.hang_info(&st, waiter, waited_ms)
+        };
+        hook(&info);
+        true
+    }
+
+    /// The hang limit set by [`PipeQueue::set_hang`], if any.
+    pub fn hang_after(&self) -> Option<Duration> {
+        self.inner.hang.get().map(|(after, _)| *after)
     }
 
     /// Returns once every job pushed before this call has run (at once on
@@ -1032,6 +1070,54 @@ mod tests {
         assert_ne!(h.worker_tid, 0);
         assert_ne!(h.waiter_tid, h.worker_tid);
         assert_eq!(*log.lock().unwrap(), vec![1]);
+    }
+
+    /// Run 1670: the worker stuck in a job with no thread waiting on the
+    /// queue. `running` shows the job and its age; `report_hang` runs the
+    /// hook once, and a later long wait does not run it again.
+    #[test]
+    fn vk_cpu_pipe_report_hang_runs_the_hook_once_for_a_stall_seen_outside() {
+        let p = Arc::new(q(1));
+        assert!(!p.report_hang("worker_job", 1), "no hook set yet");
+        assert_eq!(p.hang_after(), None);
+        let hangs: Arc<Mutex<Vec<Hang>>> = Arc::new(Mutex::new(Vec::new()));
+        let h2 = hangs.clone();
+        assert!(p.set_hang(
+            Duration::from_millis(50),
+            Box::new(move |h| h2.lock().unwrap().push(h.clone()))
+        ));
+        assert_eq!(p.hang_after(), Some(Duration::from_millis(50)));
+        assert_eq!(p.running(), None);
+        let (tx, rx) = mpsc::channel::<()>();
+        let (in_tx, in_rx) = mpsc::channel();
+        p.push_flush(Box::new(move || {
+            phase(Phase::HookBegin);
+            in_tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            Ok(())
+        }));
+        in_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let (kind, ms) = p.running().expect("the flush runs");
+        assert_eq!(kind, JobKind::Flush);
+        assert!(ms >= 10, "{ms}");
+        assert!(p.report_hang("worker_job", ms));
+        assert!(!p.report_hang("co_held", ms), "once per queue");
+        // A wait past the limit now: the hook does not run again.
+        let p2 = p.clone();
+        let t = std::thread::spawn(move || p2.drain());
+        std::thread::sleep(Duration::from_millis(150));
+        tx.send(()).unwrap();
+        assert_eq!(t.join().unwrap(), None);
+        let hs = hangs.lock().unwrap();
+        assert_eq!(hs.len(), 1, "{hs:?}");
+        let h = &hs[0];
+        assert_eq!(h.waiter, "worker_job");
+        assert_eq!(h.running.map(|r| r.0), Some(JobKind::Flush));
+        assert_eq!(h.phase, Phase::HookBegin);
+        assert_eq!((h.pushed, h.done, h.heavy_out, h.queued), (1, 0, 1, 0));
+        assert_eq!(h.worker_tid, p.worker_tid());
+        assert_eq!(p.running(), None);
     }
 
     #[test]
