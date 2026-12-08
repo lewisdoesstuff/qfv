@@ -100,6 +100,9 @@ pub struct Flip {
     lost: bool,
     /// Per source format: (blit source, linear filter).
     formats: std::collections::HashMap<i32, (bool, bool)>,
+    /// The magenta watch (`VICTORY_VK_MAGENTA_WATCH=1`), made at the first
+    /// flip that can be watched; `Err(())` once making it failed.
+    watch: Option<std::result::Result<crate::magenta::Watch, ()>>,
 }
 
 impl Flip {
@@ -124,6 +127,9 @@ pub struct FlipSource {
     /// overlay). Dropped by `Backend::present` if it does not fit the
     /// swapchain image.
     pub overlay: Option<FlipOverlay>,
+    /// The image was made with `SAMPLED` usage, so the magenta watch
+    /// (`VICTORY_VK_MAGENTA_WATCH=1`) may read it; else it is not watched.
+    pub sampled: bool,
 }
 
 /// A box of B8G8R8A8 bytes for a flip to copy onto the frame after its blit
@@ -577,6 +583,7 @@ impl Backend {
             stale: false,
             lost: false,
             formats: std::collections::HashMap::new(),
+            watch: None,
         });
         Ok(())
     }
@@ -701,6 +708,27 @@ impl Backend {
         let overlay = src
             .overlay
             .filter(|ov| overlay_fits(ov, dst_extent, f.sc.format));
+        // The magenta watch's dispatch (`VICTORY_VK_MAGENTA_WATCH=1`): read
+        // back what has passed, then take the next slot if it is free.
+        let watch = if crate::magenta::on() && src.sampled {
+            match f
+                .watch
+                .get_or_insert_with(|| {
+                    crate::magenta::Watch::new(&self.dev).map_err(|e| {
+                        tracing::warn!(error = %e, "vk: the magenta watch could not start");
+                    })
+                })
+                .as_mut()
+            {
+                Ok(w) => {
+                    w.collect(&h);
+                    w.prepare(src.image, src.format, src.extent)
+                }
+                Err(()) => None,
+            }
+        } else {
+            None
+        };
         let op = PresentOp {
             src: src.image,
             src_extent: src.extent,
@@ -724,6 +752,7 @@ impl Backend {
                 width: ov.width,
                 height: ov.height,
             }),
+            watch: watch.as_ref().map(|(_, w, _)| *w),
         };
         // The flip holds the overlay's buffer with the source, until it has
         // passed.
@@ -731,7 +760,19 @@ impl Backend {
             Some(ov) => Some(Box::new((src.keep, ov.buffer))),
             None => src.keep,
         };
+        // And the watch's view of the source (dropped first: the tuple's
+        // fields drop in order).
+        let (keep, slot) = match watch {
+            Some((slot, _, view)) => {
+                let keep: Box<dyn std::any::Any + Send + Sync> = Box::new((view, keep));
+                (Some(keep), Some(slot))
+            }
+            None => (keep, None),
+        };
         let e = self.submit.present(QueueKind::Graphics, op, keep)?;
+        if let (Some(slot), Some(Ok(w))) = (slot, f.watch.as_mut()) {
+            w.queued(slot, e, u64::from(frame));
+        }
         f.frames.push_back(e);
         self.compile.on_frame(frame as u64);
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -742,6 +783,17 @@ impl Backend {
             );
         }
         Ok(Presented::Queued(e))
+    }
+
+    /// The magenta watch's counts (`VICTORY_VK_MAGENTA_WATCH=1`) of every
+    /// flip that has passed since the last call, oldest first, into `f`.
+    /// Never waits: a flip still on the card is given at a later call.
+    pub fn magenta_take(&self, f: impl FnMut(crate::magenta::Sample)) {
+        let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(Ok(w))) = g.as_mut().map(|fl| fl.watch.as_mut()) {
+            w.collect(&self.submit.handle());
+            w.take(f);
+        }
     }
 
     /// A host-visible buffer of `size` bytes for a flip's overlay (see

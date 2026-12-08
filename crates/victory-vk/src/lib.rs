@@ -32,6 +32,7 @@ pub mod device;
 pub mod error;
 pub mod fmt;
 pub mod list;
+pub mod magenta;
 pub mod mem;
 pub mod mempath;
 pub mod platform;
