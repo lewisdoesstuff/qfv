@@ -939,6 +939,32 @@ impl PageTable {
         }
     }
 
+    /// [`name`](PageTable::name) except the pages `skip` marks: `skip(p)`
+    /// gives pages `p..p + 64` (64 KiB page numbers, `va >> 16`) as bits, bit
+    /// `k` set to leave page `p + k` unnamed. A weak name: what it leaves out
+    /// is backed only if something else names it.
+    pub fn name_masked(&self, range: Range, skip: impl Fn(u64) -> u64) {
+        self.note_outside(range);
+        let Some((i0, i1)) = self.span(range) else {
+            return;
+        };
+        let base = self.window.start / PAGE;
+        let (w0, w1) = (i0 / 64, (i1 - 1) / 64);
+        for w in w0..=w1 {
+            let lo = if w == w0 { i0 % 64 } else { 0 };
+            let hi = if w == w1 { (i1 - 1) % 64 } else { 63 };
+            let keep = bit_mask(lo, hi) & !skip(base + (w as u64) * 64);
+            // The kept bits as runs of pages, each named as `name` would.
+            let mut m = keep;
+            while m != 0 {
+                let a = m.trailing_zeros() as usize;
+                let run = (m >> a).trailing_ones() as usize;
+                self.set_named(w * 64 + a, w * 64 + a + run, true);
+                m &= !bit_mask(a, a + run - 1);
+            }
+        }
+    }
+
     /// A heap descriptor names `range` for as long as it lives: counts +1 on
     /// every virtual page it touches and names them.
     pub fn pin(&self, range: Range) {
@@ -1533,6 +1559,26 @@ impl PageTable {
         }
         self.note_parked(&inner);
         out
+    }
+
+    /// VRAM census (`Engine::backed_census`): every backed page with its age
+    /// in frames since it was last named (against the latest take) and its
+    /// aliases, flattened (`(page, age, first alias index, alias count)` into
+    /// `vas`). One pass under the lock, no per-page allocation; the caller
+    /// does the slow part (pins, textures, owners) with the lock dropped.
+    pub fn backed_snapshot(&self) -> (Vec<(PhysPage, u32, u32, u32)>, Vec<u64>) {
+        let inner = self.lock();
+        let mut out = Vec::with_capacity(inner.backed.len());
+        let mut vas = Vec::with_capacity(inner.backed.len() + inner.backed.len() / 8);
+        for (phys, info) in &inner.backed {
+            let age = inner.frame.wrapping_sub(info.stamp);
+            let first = vas.len() as u32;
+            if let Some(a) = inner.aliases.get(phys) {
+                vas.extend_from_slice(a.as_slice());
+            }
+            out.push((*phys, age, first, vas.len() as u32 - first));
+        }
+        (out, vas)
     }
 
     pub fn counters(&self) -> PageCounters {

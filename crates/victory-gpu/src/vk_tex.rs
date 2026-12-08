@@ -222,6 +222,7 @@ mod feed;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
 mod retire;
+pub(crate) mod sparse_dup;
 pub(crate) mod twin;
 use presence::Grow;
 
@@ -2392,6 +2393,12 @@ struct Resid {
 }
 
 impl Textures {
+    /// The last texture id given (ids grow: a texture with a larger id was
+    /// made later).
+    pub(crate) fn id_watermark(&self) -> u64 {
+        self.next_id.load(Relaxed)
+    }
+
     pub(crate) fn new() -> Textures {
         let t = Textures::default();
         t.stale_on.store(stale_on(), Relaxed);
@@ -5068,6 +5075,7 @@ fn source_tick(t: &Textures) {
 pub(crate) fn log_sources_now(reason: &str) {
     log_sources(global(), reason, true);
     log_audit(global(), reason);
+    sparse_dup::log(reason);
 }
 
 /// WP-M23: the card-budget audit line (`audit.rs`), now.
@@ -5173,6 +5181,7 @@ fn audit_tick() {
         .name("vk-tex-audit".into())
         .spawn(move || {
             log_audit(&t, "periodic");
+            sparse_dup::log("periodic");
             BUSY.store(false, Relaxed);
         });
     if spawned.is_err() {

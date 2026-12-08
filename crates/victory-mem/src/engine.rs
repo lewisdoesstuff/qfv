@@ -96,8 +96,10 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+mod census;
 mod gpu_read;
 mod tex_bypass;
+pub use census::BackedCensus;
 pub use gpu_read::ClassCCounters;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
@@ -822,6 +824,41 @@ impl Engine {
     /// A per-use name (record time hint; the submission names again).
     pub fn name(&self, range: Range) {
         self.pages.name(range)
+    }
+
+    /// Weak names (vk-cut-sparse-dup): each class B range of `ranges` is
+    /// named except the pages some live texture source covers whole
+    /// ([`TextureIndex::full_bits`](crate::texidx::TextureIndex::full_bits)).
+    /// Those hold texture bytes the textures keep their own image of; a
+    /// weak name does not back them (a strong name of them still does).
+    /// Call before the submission's `begin_submission`, as names are.
+    pub fn name_weak(&self, ranges: &[Range]) {
+        if ranges.is_empty() {
+            return;
+        }
+        self.with_ranges(|t| {
+            let mut last: Option<(Range, crate::Class)> = None;
+            for &r in ranges {
+                let home = if let Some((hr, cls)) = last
+                    && r.start >= hr.start
+                    && r.end <= hr.end
+                {
+                    Some((hr, cls))
+                } else if let Some((hr, h)) = t.lookup(r.start) {
+                    last = Some((hr, h.class));
+                    Some((hr, h.class))
+                } else {
+                    None
+                };
+                if let Some((hr, cls)) = home
+                    && cls != crate::Class::Section
+                    && r.end <= hr.end
+                {
+                    continue;
+                }
+                self.pages.name_masked(r, |p| self.textures.full_bits(p));
+            }
+        });
     }
 
     /// A heap record now names `range` (class B part pinned; others

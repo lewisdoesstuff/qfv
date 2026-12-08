@@ -1313,6 +1313,9 @@ pub struct Recorded {
     /// addresses, bound heap views), for `Engine::begin_submission`
     /// (naming-by-bound). Holds every `gpu_writes` range too.
     pub named: Vec<victory_mem::Range>,
+    /// Weakly named ranges ([`Recorder::note_named_weak_as`]), for
+    /// `Engine::name_weak`: page aligned, sorted, merged.
+    pub named_weak: Vec<victory_mem::Range>,
     /// Staging-ring space the list uses, committed with the epoch at release.
     pub staged: Vec<Ticket>,
     /// What the list cost beyond its commands (D3, for rung 4's timing).
@@ -1637,6 +1640,37 @@ fn push_unless_last(v: &mut Vec<victory_mem::Range>, r: victory_mem::Range) {
     }
 }
 
+/// Rounds each range out to whole 64 KiB pages, sorts them and merges the
+/// overlapping or touching ones (empty ones dropped), so the release does
+/// not walk thousands of sub-buffer ranges per list.
+fn coalesce_pages(named: &mut Vec<victory_mem::Range>) {
+    if named.is_empty() {
+        return;
+    }
+    const P: u64 = victory_mem::PAGE;
+    for r in named.iter_mut() {
+        if !r.is_empty() {
+            r.start &= !(P - 1);
+            r.end = r.end.saturating_add(P - 1) & !(P - 1);
+        }
+    }
+    named.sort_unstable();
+    let mut w = 0;
+    for i in 0..named.len() {
+        let r = named[i];
+        if r.is_empty() {
+            continue;
+        }
+        if w > 0 && r.start <= named[w - 1].end {
+            named[w - 1].end = named[w - 1].end.max(r.end);
+        } else {
+            named[w] = r;
+            w += 1;
+        }
+    }
+    named.truncate(w);
+}
+
 fn ds_aspects(f: vk::Format) -> vk::ImageAspectFlags {
     use vk::Format as F;
     match f {
@@ -1851,6 +1885,7 @@ pub struct Recorder {
     written: WrittenPages,
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
+    named_weak: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
     counters: ListCounters,
     /// The set-2 record in use per bind point (D3).
@@ -1954,6 +1989,7 @@ impl Recorder {
             written: WrittenPages::new(),
             gpu_writes: Vec::new(),
             named: Vec::new(),
+            named_weak: Vec::new(),
             staged: Vec::new(),
             counters: ListCounters::default(),
             rv: [RvRec::new(), RvRec::new()],
@@ -1990,6 +2026,17 @@ impl Recorder {
             crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
         }
         self.note_named(r);
+    }
+
+    /// The frontend: the list may read title range `r`, but the pages of it
+    /// that live texture sources cover whole are not worth backing for it
+    /// (`Engine::name_weak`; counted per site as `note_named_as`).
+    pub fn note_named_weak_as(&mut self, r: victory_mem::Range, site: &'static str) {
+        if crate::vram::named_sites_on() {
+            crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
+        }
+        crate::trace_hook::named(r.start, r.end.saturating_sub(r.start));
+        push_unless_last(&mut self.named_weak, r);
     }
 
     /// The frontend: the list may write title range `r` (also named).
@@ -4002,32 +4049,9 @@ impl Recorder {
         gpu_writes.dedup();
         // Every written range is named too (S3).
         named.extend_from_slice(&gpu_writes);
-        // Coalesce overlapping/touching 64 KiB page spans so `begin_submission`
-        // doesn't re-walk thousands of sub-buffer ranges per list.
-        if !named.is_empty() {
-            const P: u64 = victory_mem::PAGE;
-            for r in &mut named {
-                if !r.is_empty() {
-                    r.start &= !(P - 1);
-                    r.end = r.end.saturating_add(P - 1) & !(P - 1);
-                }
-            }
-            named.sort_unstable();
-            let mut w = 0;
-            for i in 0..named.len() {
-                let r = named[i];
-                if r.is_empty() {
-                    continue;
-                }
-                if w > 0 && r.start <= named[w - 1].end {
-                    named[w - 1].end = named[w - 1].end.max(r.end);
-                } else {
-                    named[w] = r;
-                    w += 1;
-                }
-            }
-            named.truncate(w);
-        }
+        coalesce_pages(&mut named);
+        let mut named_weak = std::mem::take(&mut self.named_weak);
+        coalesce_pages(&mut named_weak);
         // The hoisted clamps' rows go into the arena's table, in call order.
         let rows: Vec<indirect::ClampRow> = self
             .clamps
@@ -4067,6 +4091,7 @@ impl Recorder {
             hoisted,
             gpu_writes,
             named,
+            named_weak,
             staged: std::mem::take(&mut self.staged),
             counters: self.counters,
             arena,

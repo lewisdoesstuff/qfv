@@ -840,6 +840,9 @@ fn put_buffer(b: &Backend, slot: u32, d: &BufferDesc, title: Option<victory_mem:
     b.views.slot_cleared(slot);
     match b.heap.write_buffer(&b.dev, slot, d, title) {
         Ok(old) => {
+            if title.is_some() {
+                crate::vk_tex::sparse_dup::stamp(slot, crate::vk_tex::sparse_dup::kind_of(d));
+            }
             if old != title {
                 if let Some(t) = title {
                     b.engine.pin(t);
