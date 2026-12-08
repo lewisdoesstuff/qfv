@@ -60,17 +60,19 @@ impl Lower<'_> {
         if !matches!(rp.root, RootType::Table | RootType::ResourceHeap) {
             return None;
         }
-        let slot = self.heap_index(site, 0, false).ok()?;
+        let index = self.heap_index(site, 0, false).ok()?;
         let c = self.cur;
         let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
         let slot = self
             .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let three = self.s.m.i32(3);
         let byte = self.s.m.bin(c, Bin::Shl, slot, three);
         let at = self.s.m.i32(crate::emit::shader::SLOT_ADDRESSES_AT);
         let byte = self.s.m.bin(c, Bin::Add, byte, at);
+        // `VICTORY_VK_BINDLESS_VIEWS`: a view table entry's own address.
+        let byte = self.bindless_table_byte(index, byte, crate::emit::shader::VT_REC_ADDR);
         let h = self.s.root_srv_handle(crate::emit::shader::SLOT_STRIDES);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(3);

@@ -567,7 +567,9 @@ fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Resu
             non_uniform,
         }
     } else {
-        let clamped = if ctx.layout.view_heap_limit != 0 {
+        let clamped = if crate::emit::bindless::live() {
+            bindless_clamp(ctx, index_spv)
+        } else if ctx.layout.view_heap_limit != 0 {
             let u32_ty = ctx.w.ty_u32();
             let lim = ctx.w.const_u32(ctx.layout.view_heap_limit);
             ctx.w.glsl_op(u32_ty, spv::GLSL_U_MIN, &[index_spv, lim])
@@ -583,6 +585,34 @@ fn create_handle_from_heap(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Resu
     ctx.handles.insert(inst_v, kind);
     Ok(index_spv)
 }
+
+/// `VICTORY_VK_BINDLESS_VIEWS=1` (`emit/lower/bindless.rs`): a view index at or past
+/// `VT_DESC_BASE` is a view table descriptor, kept below `VT_DESC_END`; any other is clamped
+/// to the null slot as without the switch (`view_heap_limit`), so a view index the program
+/// computes past the title's heap still reads null, not the memory path's run.
+fn bindless_clamp(ctx: &mut EmitCtx<'_>, index: u32) -> u32 {
+    use crate::emit::shader::{VT_DESC_BASE, VT_DESC_END};
+    let u32_ty = ctx.w.ty_u32();
+    let bool_ty = ctx.w.ty_bool();
+    let base = ctx.w.const_u32(VT_DESC_BASE);
+    let in_table = ctx
+        .w
+        .emit_res(spv::OP_U_GREATER_THAN_EQUAL, bool_ty, &[index, base]);
+    let last = ctx.w.const_u32(VT_DESC_END - 1);
+    let table = ctx.w.glsl_op(u32_ty, spv::GLSL_U_MIN, &[index, last]);
+    let slot = if ctx.layout.view_heap_limit != 0 {
+        let lim = ctx.w.const_u32(ctx.layout.view_heap_limit);
+        ctx.w.glsl_op(u32_ty, spv::GLSL_U_MIN, &[index, lim])
+    } else {
+        index
+    };
+    ctx.w
+        .emit_res(spv::OP_SELECT, u32_ty, &[in_table, table, slot])
+}
+
+#[cfg(test)]
+#[path = "bindless_tests.rs"]
+mod bindless_tests;
 
 fn annotate_handle(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> Result<u32, String> {
     let mut kind = lookup_handle(ctx, args[1], "annotateHandle")?;

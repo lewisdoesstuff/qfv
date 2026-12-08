@@ -68,6 +68,8 @@ pub(crate) mod slot_view;
 // `VICTORY_RECORD_INDEX`: heap-picked views by their record's host index (C2).
 pub(crate) mod record_index;
 pub(crate) mod record_views;
+// `VICTORY_VK_BINDLESS_VIEWS`: views through the vk host's view table (T3.1).
+pub(crate) mod bindless;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -7276,17 +7278,19 @@ impl<'a> Lower<'a> {
             return Ok(Some(v));
         }
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
+        let index = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
         let slot = self
             .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(slot, Tag::Clamp);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        // `VICTORY_VK_BINDLESS_VIEWS`: a view table entry's own stride.
+        let byte = self.bindless_table_byte(index, byte, super::shader::VT_REC_STRIDE);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
@@ -7409,6 +7413,11 @@ impl<'a> Lower<'a> {
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, at, shift);
+        // `VICTORY_VK_BINDLESS_VIEWS`: through the view table, as
+        // [`Self::heap_index`] (in this block: the index is the lane's).
+        if root != Some(RootType::SamplerHeap) && !sampler && bindless::views() {
+            return Ok(self.bindless_index(slot));
+        }
         // `VICTORY_RECORD_VIEWS` (R2 option (d)): by the record's key in
         // the record map, as [`Self::heap_index`].
         if root == Some(RootType::Table) && !sampler && record_views::hooked() {
@@ -7439,12 +7448,16 @@ impl<'a> Lower<'a> {
     /// the load read), so the record and map reads are not made again in
     /// each block that uses the view (a warm-up 5x slower, run 698).
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
-        let table = self
+        let root = self
             .scalar
             .get(&load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::Table);
-        if sampler || !table || !record_views::hooked() {
+            .map(|p| p.root);
+        let table = root == Some(RootType::Table);
+        // `VICTORY_VK_BINDLESS_VIEWS`: tables' and heap-picked views alike.
+        let bindless =
+            bindless::views() && matches!(root, Some(RootType::Table | RootType::ResourceHeap));
+        if sampler || !(bindless || (table && record_views::hooked())) {
             return self.heap_index_here(load, first, sampler);
         }
         // A table's view at a user-data address and a constant offset is
@@ -7519,6 +7532,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        // `VICTORY_VK_BINDLESS_VIEWS` (T3.1): a view read through a table or
+        // picked from the heap is found through the view table
+        // (`lower/bindless.rs`).
+        if matches!(root, Some(RootType::Table | RootType::ResourceHeap))
+            && !sampler
+            && bindless::views()
+        {
+            return Ok(self.bindless_index(slot));
+        }
         // `VICTORY_RECORD_VIEWS` (R2 option (d), D1): a view read through a
         // table is found by its record's key in the record map; a table the
         // host made in dynamic slots is given as such; a record the map does
