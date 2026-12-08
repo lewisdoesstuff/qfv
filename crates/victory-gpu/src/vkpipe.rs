@@ -654,6 +654,10 @@ pub(crate) struct GraphicsPso {
 pub(crate) struct VkPso {
     b: &'static Backend,
     pub(crate) kind: Kind,
+    /// What the recorder binds of each stage (by its place in [`Self::stages`];
+    /// a compute PSO's is the first), worked out at its first draw or
+    /// dispatch (`vklist::StagePlan`; vk-delete-rec).
+    pub(crate) plans: [OnceLock<crate::vklist::StagePlan>; 4],
 }
 
 impl VkPso {
@@ -1046,7 +1050,11 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
             Err(why) => refuse(why, shaders),
         },
     };
-    Some(VkPso { b, kind })
+    Some(VkPso {
+        b,
+        kind,
+        plans: Default::default(),
+    })
 }
 
 fn graphics_stages(

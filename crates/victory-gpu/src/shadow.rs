@@ -6704,16 +6704,99 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     // fork pull request #1245: said before it, a thread that asked between
     // the two kept the old table's answer under the new count for good).
     tables_changed_over(Changed::Register, start, start + len);
+    buffers_changed_over(start, start + len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
     match map.get(&(start, resource)) {
-        Some(entry) => tables_changed_over(Changed::Unregister, start, entry.end),
+        Some(entry) => {
+            tables_changed_over(Changed::Unregister, start, entry.end);
+            buffers_changed_over(start, entry.end);
+        }
         None => tables_changed(Changed::Unregister),
     }
     map.remove(&(start, resource));
+}
+
+/// vk-delete-rec (WPR `1684`: `extent` was ~3% self time of every render
+/// thread, called for each root view at each draw): changes of the title
+/// buffers' table itself, a buffer registered or released, the only changes
+/// that can move [`extent`]'s answers. ([`TABLES_CHANGED`] also moves when
+/// copies are made or let go, which wiped `extent`'s caches every time.)
+static BUFFER_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Changes of the buffers' table kept in [`BUFFER_LOG`].
+const BUFFER_CHANGES_LOGGED: usize = 64;
+
+/// By the count each change moved [`BUFFER_CHANGES`] to (its place: that
+/// count modulo [`BUFFER_CHANGES_LOGGED`]), the title memory it changed:
+/// (count, start, end); 0 while being written (as [`CHANGE_LOG`]).
+static BUFFER_LOG: [(AtomicU64, AtomicU64, AtomicU64); BUFFER_CHANGES_LOGGED] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; BUFFER_CHANGES_LOGGED];
+
+/// A buffer over `[start, end)` was registered or released (with the
+/// table's lock held, after the change).
+fn buffers_changed_over(start: u64, end: u64) {
+    let to = BUFFER_CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
+    let logged = &BUFFER_LOG[to as usize % BUFFER_CHANGES_LOGGED];
+    logged.0.store(0, Ordering::SeqCst);
+    logged.1.store(start, Ordering::SeqCst);
+    logged.2.store(end, Ordering::SeqCst);
+    logged.0.store(to, Ordering::SeqCst);
+}
+
+/// Entries of [`extent`]'s per-thread cache.
+const EXTENTS_CACHED: usize = 16;
+
+/// [`extent`]'s per-thread cache: buffers found, as (start, end) (0, 0:
+/// empty), true as of [`BUFFER_CHANGES`] = `count`.
+struct Extents {
+    count: u64,
+    next: usize,
+    entries: [(u64, u64); EXTENTS_CACHED],
+}
+
+impl Extents {
+    /// Brings the cache to `now`: drops the entries a change since overlaps
+    /// (all of them when the changes can't be told: too many, or one still
+    /// being logged).
+    fn catch_up(&mut self, now: u64) {
+        let from = self.count;
+        if from == now {
+            return;
+        }
+        self.count = now;
+        let wipe = |c: &mut Extents| {
+            c.entries = [(0, 0); EXTENTS_CACHED];
+            c.next = 0;
+        };
+        if from > now || now - from > BUFFER_CHANGES_LOGGED as u64 / 2 {
+            wipe(self);
+            return;
+        }
+        for count in from + 1..=now {
+            let logged = &BUFFER_LOG[count as usize % BUFFER_CHANGES_LOGGED];
+            if logged.0.load(Ordering::SeqCst) != count {
+                wipe(self);
+                return;
+            }
+            let (s, e) = (
+                logged.1.load(Ordering::SeqCst),
+                logged.2.load(Ordering::SeqCst),
+            );
+            if logged.0.load(Ordering::SeqCst) != count {
+                wipe(self);
+                return;
+            }
+            for entry in &mut self.entries {
+                if entry.0 < e && s < entry.1 {
+                    *entry = (0, 0);
+                }
+            }
+        }
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -6721,32 +6804,23 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// vk: a root view's bound, as D3D12's "all that is left of its buffer").
 ///
 /// Wave 48: use shared `BUFFERS.read()` (was exclusive `BUFFERS.write()`!)
-/// behind an 8-entry per-thread `(start, end)` cache keyed by `TABLES_CHANGED`.
-/// Eliminates global write-lock serialization across title recording threads.
+/// behind a per-thread `(start, end)` cache. vk-delete-rec: 16 entries, kept
+/// across changes that don't overlap them ([`BUFFER_CHANGES`]; it was 8,
+/// wiped at every [`TABLES_CHANGED`]).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    struct TlsExt {
-        epoch: u64,
-        next: usize,
-        entries: [(u64, u64); 8],
-    }
     thread_local! {
-        static CACHE: std::cell::RefCell<TlsExt> = const {
-            std::cell::RefCell::new(TlsExt {
-                epoch: u64::MAX,
+        static CACHE: std::cell::RefCell<Extents> = const {
+            std::cell::RefCell::new(Extents {
+                count: 0,
                 next: 0,
-                entries: [(0, 0); 8],
+                entries: [(0, 0); EXTENTS_CACHED],
             })
         };
     }
-    let epoch = TABLES_CHANGED.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = BUFFER_CHANGES.load(Ordering::Acquire);
     let cached = CACHE.with(|cell| {
         let mut c = cell.borrow_mut();
-        if c.epoch != epoch {
-            c.epoch = epoch;
-            c.next = 0;
-            c.entries = [(0, 0); 8];
-            return None;
-        }
+        c.catch_up(epoch);
         for &(s, e) in &c.entries {
             if address >= s && address < e {
                 return Some((s, e - s));
@@ -6769,14 +6843,50 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         let e = s + len;
         CACHE.with(|cell| {
             let mut c = cell.borrow_mut();
-            if c.epoch == epoch {
-                let idx = c.next & 7;
+            // A change after `epoch` was read drops it again if it overlaps.
+            if c.count == epoch {
+                let idx = c.next % EXTENTS_CACHED;
                 c.entries[idx] = (s, e);
                 c.next = c.next.wrapping_add(1);
             }
         });
     }
     found
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::{extent, register, unregister};
+
+    #[test]
+    fn extent_follows_registers_and_releases_past_its_cache() {
+        // Title memory no other test uses.
+        const A: u64 = 0x7e57_0000_0000;
+        const B: u64 = 0x7e57_1000_0000;
+        assert_eq!(extent(A + 10), None);
+        register(0xe1, A, 4096);
+        assert_eq!(extent(A + 10), Some((A, 4096)));
+        assert_eq!(extent(A + 20), Some((A, 4096)), "cached");
+        // A change elsewhere keeps the answer; a release drops it.
+        register(0xe2, B, 64);
+        assert_eq!(extent(A + 10), Some((A, 4096)));
+        unregister(0xe1, A);
+        assert_eq!(extent(A + 10), None);
+        // A new buffer over the same memory is seen at once.
+        register(0xe3, A, 8192);
+        assert_eq!(extent(A + 5000), Some((A, 8192)));
+        assert_eq!(extent(A + 10), Some((A, 8192)));
+        // Many changes (past the log) wipe the cache and stay right.
+        for i in 0..100u64 {
+            register(0x1000 + i as usize, B + 0x10_0000 * (i + 1), 16);
+        }
+        unregister(0xe3, A);
+        assert_eq!(extent(A + 10), None);
+        for i in 0..100u64 {
+            unregister(0x1000 + i as usize, B + 0x10_0000 * (i + 1));
+        }
+        unregister(0xe2, B);
+    }
 }
 
 /// The window outside buffers holding `address`, as (start, length), if

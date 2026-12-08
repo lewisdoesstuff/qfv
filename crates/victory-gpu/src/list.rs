@@ -2694,7 +2694,7 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_one(&DRAWS);
     crate::barrier_census::command();
     crate::ei_runs::other();
 }
@@ -2823,7 +2823,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_one(&DISPATCHES);
     crate::barrier_census::command();
     crate::ei_runs::other();
 }
@@ -2833,6 +2833,18 @@ extern "system" fn dispatch(_: This) {
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One more draw or dispatch for the log line: batched on the recording
+/// thread under vk (`victory_vk::tally`, flushed at each Close; the render
+/// threads all add to these at every call).
+fn count_one(c: &'static std::sync::atomic::AtomicU64) {
+    #[cfg(feature = "vk")]
+    if crate::backend::selected() == crate::backend::Backend::Vk {
+        victory_vk::tally::add(c, 1);
+        return;
+    }
+    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.

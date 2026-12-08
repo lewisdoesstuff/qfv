@@ -314,8 +314,11 @@ const COUNTERS: usize = C::RectLostOther as usize + 1;
 static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
 
+/// vk-delete-rec: batched on the recording thread (`victory_vk::tally`;
+/// five render threads used to add to these lines at every draw), flushed
+/// at each Close and by the readers.
 fn count(which: C, n: u64) {
-    COUNTS[which as usize].fetch_add(n, Relaxed);
+    victory_vk::tally::add(&COUNTS[which as usize], n);
 }
 
 /// The longest wait so far, as a maximum.
@@ -387,6 +390,7 @@ fn skip_shaders(why: Skip, detail: &str, hashes: &[&str]) {
 
 /// The counters.
 pub(crate) fn counts() -> Counts {
+    victory_vk::tally::flush();
     let c = |w: C| COUNTS[w as usize].load(Relaxed);
     Counts {
         recorded: c(C::Recorded),
@@ -480,11 +484,16 @@ fn log_now() {
 
 // ---- user data (pure) -------------------------------------------------
 
+/// Most user-data words of a stage (the recorder's push block holds 64).
+const USER_WORDS: usize = 64;
+
 /// The user-data words of a stage and what was not as the title should have
-/// set it.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// set it. (vk-delete-rec: on the stack; a `Vec` was allocated, zeroed and
+/// freed for each stage of each draw.)
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Words {
-    pub words: Vec<u32>,
+    buf: [u32; USER_WORDS],
+    len: usize,
     /// Arguments the shader reads that the title did not set (as 0).
     pub unset: u32,
     /// Tables outside every bound heap (as 0).
@@ -493,6 +502,13 @@ pub(crate) struct Words {
     pub no_address: u32,
     /// Host values this build does not know (as 0).
     pub unknown: u32,
+}
+
+impl Words {
+    /// The words (at most [`USER_WORDS`]: the push block's).
+    pub(crate) fn words(&self) -> &[u32] {
+        &self.buf[..self.len]
+    }
 }
 
 /// The words of `len` dwords of user data a translated stage reads
@@ -512,9 +528,14 @@ pub(crate) fn user_words(
     memory_base: Option<u32>,
 ) -> Result<Words, Skip> {
     let mut out = Words {
-        words: vec![0; len],
-        ..Words::default()
+        buf: [0; USER_WORDS],
+        len: len.min(USER_WORDS),
+        unset: 0,
+        outside: 0,
+        no_address: 0,
+        unknown: 0,
     };
+    let words = &mut out.buf[..out.len];
     for u in user_data {
         let root = roots.get(usize::from(u.slot));
         let value = match u.root {
@@ -522,7 +543,7 @@ pub(crate) fn user_words(
                 let which = match kind {
                     USER_MEMORY_BASE => {
                         let base = memory_base.ok_or(Skip::MemoryPath)?;
-                        if let Some(word) = out.words.get_mut(u.index as usize) {
+                        if let Some(word) = words.get_mut(u.index as usize) {
                             *word = base;
                         }
                         continue;
@@ -558,7 +579,7 @@ pub(crate) fn user_words(
                 }
             }
         };
-        if let Some(word) = out.words.get_mut(u.index as usize) {
+        if let Some(word) = words.get_mut(u.index as usize) {
             *word = value;
         }
     }
@@ -589,39 +610,47 @@ fn view_slots(host: &HostShader) -> [(RootViewKind, &[u8]); 3] {
 /// verification) are options of the D3D12 host that are off. The strides
 /// table (`SLOT_STRIDES`) is ours to give, and with the bindless view table
 /// (`VICTORY_VK_BINDLESS_VIEWS=1`, T3.1) the records (`t251`) and the verify
-/// counters (`u249`).
+/// counters (`u249`). (Recording checks a stage's [`StagePlan`], which
+/// holds its host-owned slots.)
+#[cfg(test)]
 pub(crate) fn host_views(host: &HostShader, memory: bool) -> Result<(), Skip> {
     for (_, slots) in view_slots(host) {
-        for &slot in slots {
-            if slot < HOST_SLOTS || slot == SLOT_STRIDES {
-                continue;
-            }
-            if crate::vkdesc::bindless::binds(slot) {
-                continue;
-            }
-            // `VICTORY_VK_HW_RT=1`: a lifted traversal loop's top-level
-            // structure (`bind_stage` gives it).
-            if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
-                continue;
-            }
-            // vk-lead 12-03: the memory path's directory and faults, when
-            // `vk_mempath` gives them.
-            if memory
-                && (slot == victory_shader::emit::SLOT_MEMORY
-                    || slot == victory_shader::emit::SLOT_FAULTS)
-            {
-                continue;
-            }
-            return Err(
-                if slot == victory_shader::emit::SLOT_MEMORY
-                    || slot == victory_shader::emit::SLOT_FAULTS
-                {
-                    Skip::MemoryPath
-                } else {
-                    Skip::HostView
-                },
-            );
+        host_slots_ok(slots, memory)?;
+    }
+    Ok(())
+}
+
+/// [`host_views`] of root view slots `slots`.
+fn host_slots_ok(slots: &[u8], memory: bool) -> Result<(), Skip> {
+    for &slot in slots {
+        if slot < HOST_SLOTS || slot == SLOT_STRIDES {
+            continue;
         }
+        if crate::vkdesc::bindless::binds(slot) {
+            continue;
+        }
+        // `VICTORY_VK_HW_RT=1`: a lifted traversal loop's top-level
+        // structure (`bind_stage` gives it).
+        if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
+            continue;
+        }
+        // vk-lead 12-03: the memory path's directory and faults, when
+        // `vk_mempath` gives them.
+        if memory
+            && (slot == victory_shader::emit::SLOT_MEMORY
+                || slot == victory_shader::emit::SLOT_FAULTS)
+        {
+            continue;
+        }
+        return Err(
+            if slot == victory_shader::emit::SLOT_MEMORY
+                || slot == victory_shader::emit::SLOT_FAULTS
+            {
+                Skip::MemoryPath
+            } else {
+                Skip::HostView
+            },
+        );
     }
     Ok(())
 }
@@ -641,8 +670,10 @@ pub(crate) fn uses_memory(host: &HostShader) -> bool {
 
 /// Where a list's recording is.
 enum Phase {
-    /// Recording.
-    Open(Recorder),
+    /// Recording (boxed: a recorder is ~14 KB, and a phase is moved at each
+    /// reset, close and discard; WPR `1684` had those copies at ~8% of a
+    /// reset).
+    Open(Box<Recorder>),
     /// Closed: executed any number of times until Reset or Release. The
     /// `Executable` holds the recording's textures (`keep`) until the list
     /// lets go of it and every execution has passed.
@@ -782,6 +813,19 @@ struct Targets {
     bad: bool,
 }
 
+impl Targets {
+    /// None bound (as `default`), keeping the allocations.
+    fn clear(&mut self) {
+        self.colors.clear();
+        self.notes.clear();
+        self.formats.clear();
+        self.depth = None;
+        self.depth_format = 0;
+        self.samples = 0;
+        self.bad = false;
+    }
+}
+
 /// Slots of a bound table [`Args::tables_written`] looks at (r1q).
 const TABLE_LOOK: u32 = 8;
 /// Bytes of one record in the title's view heap (`descriptor::increment`).
@@ -863,6 +907,9 @@ pub(crate) struct Side {
     vb_gen: u64,
     ib_gen: u64,
     last_gfx_bind: Option<(usize, u64, u64)>,
+    /// The bound pipeline's shaders at `last_gfx_bind`: (one is a decoration
+    /// bake, one is watched).
+    last_gfx_marks: (bool, bool),
     last_vb_bound: Option<(u32, u64)>,
     last_ib_bound: Option<u64>,
     /// `VICTORY_VK_HW_RT=1`: the scratch and the structures this recording's
@@ -906,6 +953,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         vb_gen: 0,
         ib_gen: 0,
         last_gfx_bind: None,
+        last_gfx_marks: (false, false),
         last_vb_bound: None,
         last_ib_bound: None,
         rt: None,
@@ -943,14 +991,31 @@ impl Drop for Side {
 /// threads): `[reset_ns, close_ns, draw_dispatch_ns]`.
 pub(crate) static REC_CPU_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-struct RecTimer(usize, std::time::Instant);
+/// A reset's, close's (always: once a list) or draw's and dispatch's
+/// (`VICTORY_VK_REC_TIMES=1` only; vk-delete-rec: two clock reads a call
+/// were ~5% of `Side::draw` in WPR `1684`) CPU time into [`REC_CPU_NS`].
+struct RecTimer(usize, Option<std::time::Instant>);
+
+impl RecTimer {
+    fn list(which: usize) -> RecTimer {
+        RecTimer(which, Some(std::time::Instant::now()))
+    }
+
+    fn call() -> RecTimer {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("VICTORY_VK_REC_TIMES").as_deref() == Ok("1"));
+        RecTimer(2, on.then(std::time::Instant::now))
+    }
+}
 
 impl Drop for RecTimer {
     fn drop(&mut self) {
-        REC_CPU_NS[self.0].fetch_add(
-            self.1.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        if let Some(t) = self.1 {
+            REC_CPU_NS[self.0].fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     }
 }
 
@@ -962,7 +1027,7 @@ impl Side {
         self.closed = empty_keep();
         let heaps = self.b.heap.addrs(&self.b.samplers);
         self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
-            Ok(r) => Phase::Open(r),
+            Ok(r) => Phase::Open(Box::new(r)),
             Err(e) => {
                 count(C::BeginErrors, 1);
                 static SAID: std::sync::atomic::AtomicBool =
@@ -1017,17 +1082,20 @@ impl Side {
     /// `Reset[X]`: the old recording is dropped, a new one begins with
     /// `pipeline` bound and nothing else.
     pub(crate) fn reset(&mut self, pipeline: This) {
-        let _t = RecTimer(0, std::time::Instant::now());
+        let _t = RecTimer::list(0);
         self.discard();
         self.res_viewport = (0, 0);
-        self.roots = [Vec::new(), Vec::new()];
+        // Emptied, not replaced: the next recording reuses the allocations.
+        for r in &mut self.roots {
+            r.clear();
+        }
         self.heaps = [0; 2];
         self.pipeline = pipeline as usize;
         self.failed = None;
         self.topology = 0;
         self.index = IndexView::default();
         self.vertex = [VertexView::default(); 32];
-        self.targets = Targets::default();
+        self.targets.clear();
         self.values = values::State::default();
         self.last_gfx_pipe = None;
         self.last_gfx_bind = None;
@@ -1038,7 +1106,7 @@ impl Side {
 
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
-        let _t = RecTimer(1, std::time::Instant::now());
+        let _t = RecTimer::list(1);
         self.res_flush();
         if !matches!(self.phase, Phase::Open(_)) {
             // Closed twice, or never begun: what it was stays.
@@ -1072,6 +1140,8 @@ impl Side {
                 Phase::Failed(format!("finish: {e}"))
             }
         };
+        // This thread's batched counters (`count`), once a list.
+        victory_vk::tally::flush();
     }
 
     /// What `ExecuteCommandLists` takes of this list.
@@ -1138,7 +1208,7 @@ impl Side {
 
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
-        let _t = RecTimer(2, std::time::Instant::now());
+        let _t = RecTimer::call();
         count(C::Dispatches, 1);
         self.dispatch_as(|rec| rec.dispatch(x, y, z));
     }
@@ -1238,7 +1308,8 @@ impl Side {
             heaps,
             bind: Bind::Compute,
         };
-        if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
+        if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root, vk.plans.first())
+        {
             skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
             return;
         }
@@ -1298,7 +1369,7 @@ impl Side {
     /// The recorder, while the recording is open.
     fn recorder(&mut self) -> Option<&mut Recorder> {
         match &mut self.phase {
-            Phase::Open(rec) => Some(rec),
+            Phase::Open(rec) => Some(rec.as_mut()),
             _ => None,
         }
     }
@@ -1504,7 +1575,7 @@ impl Side {
     /// waited for), each stage's user data and root views, the vertex and
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
-        let _t = RecTimer(2, std::time::Instant::now());
+        let _t = RecTimer::call();
         count(C::Draws, 1);
         self.res_draws = self.res_draws.wrapping_add(1);
         let Side {
@@ -1525,6 +1596,7 @@ impl Side {
             vb_gen,
             ib_gen,
             last_gfx_bind,
+            last_gfx_marks,
             last_vb_bound,
             last_ib_bound,
             alias,
@@ -1686,13 +1758,15 @@ impl Side {
                 heaps,
                 bind: Bind::Graphics,
             };
-            for p in stages {
+            for (i, p) in stages.iter().enumerate() {
                 let name = stage_name(p.stage);
                 let Some(shader) = shaders.iter().find(|s| s.stage == name) else {
                     skip(Skip::NoPipeline, "a stage without its shader");
                     return;
                 };
-                if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
+                if let Err(why) =
+                    args.bind_stage(snap, rec, p.stage, shader, &p.root, vk.plans.get(i))
+                {
                     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
                     skip_shaders(why, "draw", &hashes);
                     return;
@@ -1776,15 +1850,22 @@ impl Side {
                     note_uav_targets(&roots[0], s);
                 }
             }
-            if shaders.iter().any(|s| {
-                crate::draw::BAKE_PIXEL_SHADERS
-                    .iter()
-                    .any(|b| s.hash.as_str().starts_with(b))
-            }) {
+            // The pipeline's shaders' marks, looked at once a bind, not at
+            // every draw (vk-delete-rec).
+            *last_gfx_marks = (
+                shaders.iter().any(|s| {
+                    crate::draw::BAKE_PIXEL_SHADERS
+                        .iter()
+                        .any(|b| s.hash.as_str().starts_with(b))
+                }),
+                shaders.iter().any(|s| watched_shader(&s.hash)),
+            );
+            if last_gfx_marks.0 {
                 crate::vk_tex::note_bake_draw();
             }
             *last_gfx_bind = Some(bind_key);
         }
+        let (bake, watched) = *last_gfx_marks;
         rec.set_pipeline(&pipe);
         if rect {
             count(C::RectDraws, 1);
@@ -1816,16 +1897,12 @@ impl Side {
             Draw::Indirect(call) => call.record(rec),
         }
         flip::note_draw(&targets.notes);
-        if shaders.iter().any(|s| {
-            crate::draw::BAKE_PIXEL_SHADERS
-                .iter()
-                .any(|b| s.hash.as_str().starts_with(b))
-        }) {
+        if bake {
             flip::note_bake_targets(&targets.notes);
         }
         // r1p: draws too (run 1133: the faulting d126bcae5d5d8d26 is a pixel
         // shader, and r1o watched dispatches only).
-        if shaders.iter().any(|s| watched_shader(&s.hash)) {
+        if watched {
             // r1z2 (run 1153: the composite had good tables and drew black):
             // the draw's targets, dynamic state and pipeline tests, and in a
             // capture frame its colour target 0 right after it.
@@ -3076,6 +3153,75 @@ fn target_view(
     })
 }
 
+/// One root view a stage reads, as [`Args::bind_stage`] binds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedView {
+    kind: RootViewKind,
+    /// The title's root slot.
+    slot: u8,
+    /// Its place among the stage's root views ([`view_index`]).
+    index: u32,
+    /// The shader adds the view's bias (`USER_VIEW_BIAS` of the slot).
+    biased: bool,
+}
+
+/// What [`Args::bind_stage`] needs of a stage's translation and root
+/// layout, both fixed for its pipeline's life: worked out at the stage's
+/// first draw or dispatch and kept on the pipeline (`VkPso::plans`).
+/// vk-delete-rec (WPR `1684`: `bind_stage`'s own time was ~8% of
+/// `Side::draw`, scanning the stage's views and user data at every draw).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StagePlan {
+    /// [`uses_memory`].
+    memory: bool,
+    /// Host-owned root view slots the stage reads ([`host_views`] looks at
+    /// these only).
+    host_slots: Vec<u8>,
+    /// The root views with a place in the layout, in [`view_slots`] order.
+    views: Vec<PlannedView>,
+}
+
+impl StagePlan {
+    pub(crate) fn new(host: &HostShader, layout: &RootLayout) -> StagePlan {
+        let mut host_slots = Vec::new();
+        let mut views = Vec::new();
+        for (kind, slots) in view_slots(host) {
+            for &slot in slots {
+                if slot >= HOST_SLOTS && slot != SLOT_STRIDES {
+                    host_slots.push(slot);
+                }
+                let Some(index) = view_index(layout, slot, kind) else {
+                    continue;
+                };
+                let biased = host
+                    .user_data
+                    .iter()
+                    .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
+                views.push(PlannedView {
+                    kind,
+                    slot,
+                    index,
+                    biased,
+                });
+            }
+        }
+        StagePlan {
+            memory: uses_memory(host),
+            host_slots,
+            views,
+        }
+    }
+
+    /// [`host_views`] over the stage's host-owned slots (the others always
+    /// pass).
+    fn host_views(&self, memory: bool) -> Result<(), Skip> {
+        if self.host_slots.is_empty() {
+            return Ok(());
+        }
+        host_slots_ok(&self.host_slots, memory)
+    }
+}
+
 /// What a stage's arguments are read from.
 struct Args<'a> {
     b: &'static Backend,
@@ -3168,13 +3314,22 @@ impl Args<'_> {
         stage: Stage,
         shader: &Shader,
         layout: &RootLayout,
+        plan: Option<&std::sync::OnceLock<StagePlan>>,
     ) -> Result<(), Skip> {
         let Some(t) = shader.translated() else {
             return Err(Skip::Refused);
         };
         let host = &t.host;
+        let made;
+        let plan = match plan {
+            Some(p) => p.get_or_init(|| StagePlan::new(host, layout)),
+            None => {
+                made = StagePlan::new(host, layout);
+                &made
+            }
+        };
         // vk-lead 12-03: title memory by address (`vk_mempath`).
-        let memory = if uses_memory(host) {
+        let memory = if plan.memory {
             if !crate::vk_mempath::on() {
                 return Err(Skip::MemoryPath);
             }
@@ -3187,7 +3342,7 @@ impl Args<'_> {
         } else {
             None
         };
-        host_views(host, memory.is_some())?;
+        plan.host_views(memory.is_some())?;
         self.note_unwritten_tables(host);
         if rec.crumbs_on() || victory_vk::list::card_time::on() {
             // Run 1117: a fault report names the call's shader (for a draw,
@@ -3213,12 +3368,15 @@ impl Args<'_> {
         count(C::OutsideHeaps, u64::from(words.outside));
         count(C::NoAddress, u64::from(words.no_address));
         count(C::UnknownHost, u64::from(words.unknown));
-        rec.set_user_data(self.bind, stage, 0, &words.words);
-        for (kind, slots) in view_slots(host) {
-            for &slot in slots {
-                let Some(index) = view_index(layout, slot, kind) else {
-                    continue;
-                };
+        rec.set_user_data(self.bind, stage, 0, words.words());
+        {
+            for &PlannedView {
+                kind,
+                slot,
+                index,
+                biased,
+            } in &plan.views
+            {
                 if let Some(m) = memory {
                     if slot == victory_shader::emit::SLOT_MEMORY {
                         rec.set_root_view_range(
@@ -3299,10 +3457,6 @@ impl Args<'_> {
                     rec.set_root_view_range(self.bind, stage, index, address, bytes);
                     continue;
                 }
-                let biased = host
-                    .user_data
-                    .iter()
-                    .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
                 self.bind_view(snap, rec, stage, index, slot, kind, biased);
             }
         }
@@ -3374,17 +3528,18 @@ impl Args<'_> {
         // GiBs of the title's CPU data, claimed as GPU writes for a UAV and
         // copied back stale (Neon review 12-03, runs 1172-1175).
         // `VICTORY_VK_ROOT_BY_BUFFER=0`: to the home's end, as before.
-        let left = if root_by_buffer() {
-            crate::shadow::extent(address).map_or(r.room, |(s, len)| r.room.min(s + len - address))
-        } else {
-            r.room
+        // (One look-up a view: vk-delete-rec, it was up to three.)
+        let buffer = crate::shadow::extent(address);
+        let left = match buffer {
+            Some((s, len)) if root_by_buffer() => r.room.min(s + len - address),
+            _ => r.room,
         };
         // Main 12-03 (run 1216: root views named 26 GB of distinct title
         // pages, each to its buffer's or home's end; the sparse pool backs
         // every named page on the card, D3D12's copies are system memory). A
         // CBV is at most 64 KiB (D3D12's `draw::root_view` clamps it too);
         // `VICTORY_VK_ROOT_VIEW_MB=n` caps a root SRV or UAV (unset: no cap).
-        let known = crate::shadow::extent(address).is_some();
+        let known = buffer.is_some();
         let left = match kind {
             RootViewKind::Cbv => left.min(1 << 16),
             _ => left.min(root_view_cap()),
@@ -3433,8 +3588,14 @@ impl Args<'_> {
                 // (D3D12's).
                 static N: [std::sync::atomic::AtomicU64; 2] =
                     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-                let known = crate::shadow::extent(address).is_some();
-                let n = N[usize::from(known)].fetch_add(1, Relaxed) + 1;
+                // Only the unknown ones are said: the known count is batched
+                // on this thread (`victory_vk::tally`).
+                let n = if known {
+                    victory_vk::tally::add(&N[1], 1);
+                    0
+                } else {
+                    N[0].fetch_add(1, Relaxed) + 1
+                };
                 if !known && n.is_power_of_two() {
                     tracing::info!(
                         count = n,
@@ -4781,7 +4942,7 @@ mod tests {
         ];
         let w = user_words(&data, 12, &roots, heap, entry, None).expect("no memory path");
         assert_eq!(
-            w.words,
+            w.words(),
             [7, 9, 0x140, 4, 0x2345_6780, 1, 0, 0, 0, 0, 0, 0],
             "constants, a table's offset in its heap, the view's bias, its address halves"
         );
@@ -4801,7 +4962,7 @@ mod tests {
             None,
         )
         .expect("no memory path");
-        assert_eq!((w.words[0], w.no_address), (0, 1));
+        assert_eq!((w.words()[0], w.no_address), (0, 1));
         // The memory directory's base: the path's base slot when it is bound
         // (vk-lead 12-03), else the call is skipped for the memory path.
         assert_eq!(
@@ -4824,7 +4985,7 @@ mod tests {
             Some(1_245_184),
         )
         .expect("the path is bound");
-        assert_eq!(w.words, [0, 0, 1_245_184, 0]);
+        assert_eq!(w.words(), [0, 0, 1_245_184, 0]);
     }
 
     // P5, vk-lead 12-02: a root view is named to the recorder by its place among the stage's
@@ -4959,6 +5120,54 @@ mod tests {
             None,
             "not a view"
         );
+    }
+
+    // vk-delete-rec: the plan a stage's first draw works out binds what the per-draw scan bound:
+    // each root view with a place in the layout, its place, whether the shader adds its bias;
+    // host-owned slots are checked as `host_views` checks them.
+    #[test]
+    fn vk_cpu_a_stage_plan_is_the_per_draw_scan() {
+        use victory_shader::emit::{SLOT_MEMORY, SLOT_RECORDS};
+        let layout = RootLayout::for_title(&[1], &[3, 5], &[2], 4, true);
+        let mut host = host_shader(
+            Vec::new(),
+            vec![UserData {
+                index: 0,
+                slot: 5,
+                root: RootType::Other(USER_VIEW_BIAS),
+                dword: 0,
+            }],
+            vec![3, 5, 9, SLOT_STRIDES],
+            vec![2],
+        );
+        host.root_cbvs = vec![1];
+        let plan = StagePlan::new(&host, &layout);
+        let v = |kind, slot, index, biased| PlannedView {
+            kind,
+            slot,
+            index,
+            biased,
+        };
+        assert_eq!(
+            plan.views,
+            [
+                v(RootViewKind::Cbv, 1, 0, false),
+                v(RootViewKind::Srv, 3, 2, false),
+                v(RootViewKind::Srv, 5, 3, true),
+                v(RootViewKind::Uav, 2, 1, false),
+            ],
+            "slot 9 has no place; the strides table is ours"
+        );
+        assert!(!plan.memory);
+        assert_eq!(plan.host_views(false), Ok(()));
+        for (srvs, memory) in [(vec![SLOT_MEMORY], true), (vec![SLOT_RECORDS], false)] {
+            let h = host_shader(Vec::new(), Vec::new(), srvs, Vec::new());
+            let p = StagePlan::new(&h, &layout);
+            assert_eq!(p.memory, memory);
+            for m in [false, true] {
+                assert_eq!(p.host_views(m), host_views(&h, m), "memory {m}");
+            }
+        }
     }
 
     // P5, vk-lead 12-02: the host-owned root views a shader may read: the strides table is ours
@@ -6778,7 +6987,11 @@ mod tests {
         let plain = Bound::new(&[28], 0, 1);
         assert_ne!(plain, plain.clone().with_rects(true));
         assert_eq!(plain, plain.clone().with_rects(false));
-        let lost = |c: C| COUNTS[c as usize].load(Relaxed);
+        // (Counts are batched on the thread until a flush: `count`.)
+        let lost = |c: C| {
+            victory_vk::tally::flush();
+            COUNTS[c as usize].load(Relaxed)
+        };
         let before = [C::RectLostTitleGs, C::RectLostNoStage, C::RectLostOther].map(lost);
         rect_lost(WHY_RECT_TITLE_GS);
         rect_lost(&format!(
