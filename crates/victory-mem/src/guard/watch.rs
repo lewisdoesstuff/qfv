@@ -345,6 +345,18 @@ fn reset(u: &mut Unit) {
     u.streak = 0;
 }
 
+/// Calls `f` with the 64 KiB virtual page of each page `r`'s units touch
+/// (as [`Inner::add_watch`] walks them).
+fn for_each_page64(r: Range, mut f: impl FnMut(u64)) {
+    let start = r.start & !(U64 - 1);
+    let end = r.end.next_multiple_of(U64).max(start);
+    let first_page = start & !(PAGE64 - 1);
+    let npages = (end - first_page).div_ceil(PAGE64);
+    for j in 0..npages {
+        f(first_page + j * PAGE64);
+    }
+}
+
 /// Most watches one texture source is cut into; a source with more pieces is
 /// one watch over its extent.
 const TEX_PIECES: usize = 8;
@@ -858,6 +870,17 @@ impl Inner {
         tex: Option<TextureId>,
         pages: &PageTable,
     ) -> (u32, Vec<GuardOp>) {
+        self.add_watch_with(range, tex, &|va| pages.phys_at(va))
+    }
+
+    /// [`add_watch`](Inner::add_watch) with the pages resolved by `phys`
+    /// (a snapshot the caller checked its locks against).
+    fn add_watch_with(
+        &mut self,
+        range: Range,
+        tex: Option<TextureId>,
+        phys: &dyn Fn(u64) -> Option<PhysPage>,
+    ) -> (u32, Vec<GuardOp>) {
         let start = range.start & !(U64 - 1);
         let end = range.end.next_multiple_of(U64).max(start);
         let n = ((end - start) / U64) as usize;
@@ -892,7 +915,7 @@ impl Inner {
         for j in 0..npages {
             let va = first_page + j as u64 * PAGE64;
             self.watch.by_page.entry(va).or_default().push(id);
-            if let Some(phys) = pages.phys_at(va) {
+            if let Some(phys) = phys(va) {
                 self.watch_link(id, va, phys, &mut ops);
             }
         }
@@ -1164,6 +1187,88 @@ impl GuardTable {
         ops
     }
 
+    /// The physical pages a [`tex_replace`](GuardTable::tex_replace) of
+    /// texture `id` by `ranges` would change now: the pages of `id`'s guard
+    /// and those `ranges` map to. A hint for the caller's protect shards
+    /// (the table can change before the replace, which checks again).
+    pub(crate) fn tex_replace_pages(
+        &self,
+        id: TextureId,
+        ranges: &[Range],
+        pages: &PageTable,
+    ) -> Vec<PhysPage> {
+        let mut out = Vec::new();
+        for r in tex_pieces(ranges) {
+            for_each_page64(r, |va| out.extend(pages.phys_at(va)));
+        }
+        let inner = self.lock();
+        if let Some(ids) = inner.watch.tex.get(&id) {
+            for wid in ids {
+                if let Some(w) = inner.watch.watches.get(wid) {
+                    out.extend(w.pages.iter().flatten().copied());
+                }
+            }
+        }
+        out
+    }
+
+    /// Replaces texture `id`'s guard (if any) by one over `ranges`, as
+    /// [`tex_remove`](GuardTable::tex_remove) then
+    /// [`tex_add`](GuardTable::tex_add) in one hold of the table, if every
+    /// page it changes is `held` (its protect shard is the caller's).
+    /// `None`, with nothing changed, if one is not. The OS changes are
+    /// returned.
+    pub(crate) fn tex_replace(
+        &self,
+        id: TextureId,
+        ranges: &[Range],
+        pages: &PageTable,
+        held: &dyn Fn(PhysPage) -> bool,
+    ) -> Option<Vec<GuardOp>> {
+        let pieces = tex_pieces(ranges);
+        // The new guard's pages, resolved once: the same snapshot is checked
+        // and linked (the page table is not under the table's lock; a remap
+        // after it is the watch-follow's, under every shard).
+        let mut snap: HashMap<u64, Option<PhysPage>> = HashMap::new();
+        for r in &pieces {
+            for_each_page64(*r, |va| {
+                snap.entry(va).or_insert_with(|| pages.phys_at(va));
+            });
+        }
+        if snap.values().flatten().any(|p| !held(*p)) {
+            return None;
+        }
+        let mut inner = self.lock();
+        if let Some(ids) = inner.watch.tex.get(&id) {
+            for wid in ids {
+                if let Some(w) = inner.watch.watches.get(wid)
+                    && w.pages.iter().flatten().any(|p| !held(*p))
+                {
+                    return None;
+                }
+            }
+        }
+        let mut ops = Vec::new();
+        if let Some(ids) = inner.watch.tex.remove(&id) {
+            for wid in ids {
+                ops.extend(inner.remove_watch(wid));
+            }
+        }
+        if pieces.is_empty() {
+            return Some(ops);
+        }
+        let phys = |va: u64| snap.get(&va).copied().flatten();
+        let mut ids = Vec::with_capacity(pieces.len());
+        for r in pieces {
+            let (wid, o) = inner.add_watch_with(r, Some(id), &phys);
+            ids.push(wid);
+            ops.extend(o);
+        }
+        inner.watch.tex.insert(id, ids);
+        inner.watch.tc.registered += 1;
+        Some(ops)
+    }
+
     /// Drops texture `id`'s guard: its pages are let go (`watch_release`).
     /// The OS changes are returned. A texture not guarded: nothing.
     pub(crate) fn tex_remove(&self, id: TextureId) -> Vec<GuardOp> {
@@ -1183,13 +1288,63 @@ impl GuardTable {
     /// page the card owns (no access) is the fetch's to arm. The OS changes
     /// are returned.
     pub(crate) fn tex_rearm(&self, id: TextureId) -> Vec<GuardOp> {
+        self.tex_rearm_held(id, &|_| true).unwrap_or_default()
+    }
+
+    /// The pages of texture `id`'s open units, which a re-arm would change
+    /// now: a hint for the caller's protect shards (a fault can open more
+    /// before the re-arm, which checks again).
+    pub(crate) fn tex_rearm_pages(&self, id: TextureId) -> Vec<PhysPage> {
+        let inner = self.lock();
+        let ws = &inner.watch;
+        let mut out = Vec::new();
+        let Some(wids) = ws.tex.get(&id) else {
+            return out;
+        };
+        for wid in wids {
+            let Some(w) = ws.watches.get(wid).filter(|w| w.opened) else {
+                continue;
+            };
+            for i in 0..w.units.len() {
+                if w.units[i].flags & OPEN != 0
+                    && let Some((page, _, _)) = w.locate(i)
+                    && out.last() != Some(&page)
+                {
+                    out.push(page);
+                }
+            }
+        }
+        out
+    }
+
+    /// [`tex_rearm`](GuardTable::tex_rearm) if every page of an open unit
+    /// is `held` (its protect shard is the caller's); `None`, with nothing
+    /// changed, if one is not.
+    pub(crate) fn tex_rearm_held(
+        &self,
+        id: TextureId,
+        held: &dyn Fn(PhysPage) -> bool,
+    ) -> Option<Vec<GuardOp>> {
         let mut inner = self.lock();
         let Inner {
             pages, watch: ws, ..
         } = &mut *inner;
         let Some(wids) = ws.tex.get(&id) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
+        for wid in wids {
+            let Some(w) = ws.watches.get(wid).filter(|w| w.opened) else {
+                continue;
+            };
+            for i in 0..w.units.len() {
+                if w.units[i].flags & OPEN != 0
+                    && let Some((page, _, _)) = w.locate(i)
+                    && !held(page)
+                {
+                    return None;
+                }
+            }
+        }
         ws.tc.rearm_calls += 1;
         let mut arms: Vec<(PhysPage, u16)> = Vec::new();
         let mut deferred = 0u64;
@@ -1231,14 +1386,14 @@ impl GuardTable {
         }
         ws.tc.kernel_rearms_deferred += deferred;
         if arms.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         ws.tc.rearms += 1;
         ws.tc.rearmed_units += arms.len() as u64;
         for &(p, m) in &arms {
             ws.rearmed(p, m);
         }
-        merge_ops(arms, Protect::WriteGuard)
+        Some(merge_ops(arms, Protect::WriteGuard))
     }
 
     // ---- kernel writes (WP-M20e) -------------------------------------------------

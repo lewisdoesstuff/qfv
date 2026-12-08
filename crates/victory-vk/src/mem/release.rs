@@ -466,6 +466,16 @@ fn reclaim_cold(
     {
         return Vec::new();
     }
+    // The cheap fill first (T1.8): the full budget (a DXGI factory per
+    // call) only above the high mark, or every 2 s to refresh the WDDM
+    // figure the cheap one uses.
+    static FULL_MS: AtomicU64 = AtomicU64::new(0);
+    if now_ms.saturating_sub(FULL_MS.load(Ordering::Relaxed)) < 2_000
+        && super::device_fill_fast(dev) <= cfg.marks.high
+    {
+        return Vec::new();
+    }
+    FULL_MS.store(now_ms, Ordering::Relaxed);
     let b = super::budget(dev);
     if b.device_budget == 0 || b.device_fill() <= cfg.marks.high {
         return Vec::new();
@@ -508,7 +518,12 @@ static REL_SUB_NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Wave 49 + 50: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes, skip_hot]`.
 static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// M2: sub-phase ns totals of `MemRelease::after`:
+/// `[claims, cardbase, staging commit, closures]`.
+static AFTER_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 fn take_rel_sub_report() -> String {
+    let a: [u64; 4] = std::array::from_fn(|i| AFTER_SUB_NS[i].swap(0, Ordering::Relaxed));
     let b = victory_mem::engine::take_begin_sub_ns();
     let r: [u64; 11] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
     let hs: [u64; 5] = std::array::from_fn(|i| REL_HASH_STATS[i].swap(0, Ordering::Relaxed));
@@ -518,7 +533,7 @@ fn take_rel_sub_report() -> String {
         0.0
     };
     format!(
-        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[reclaim={:.0} back={:.0} backed={:.0} arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms",
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[reclaim={:.0} back={:.0} backed={:.0} arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms after[claims={:.0} base={:.0} commit={:.0} closures={:.0}]ms",
         b[0] as f64 / 1e6,
         b[1] as f64 / 1e6,
         b[2] as f64 / 1e6,
@@ -541,6 +556,10 @@ fn take_rel_sub_report() -> String {
         r[5] as f64 / 1e6,
         r[6] as f64 / 1e6,
         r[7] as f64 / 1e6,
+        a[0] as f64 / 1e6,
+        a[1] as f64 / 1e6,
+        a[2] as f64 / 1e6,
+        a[3] as f64 / 1e6,
     )
 }
 
@@ -1568,6 +1587,9 @@ impl MemRelease {
         // The claim follows the binds `before` took (its `claims`), not the
         // page table as it is now.
         let _ = lists;
+        // M2: [claims, cardbase, staging commit, closures] ns.
+        let t0 = std::time::Instant::now();
+        let mut base_ns = 0u64;
         // `VICTORY_VK_NO_CLAIMS=1` (diagnostic, main 12-03, run 1180): no
         // GPU write is claimed, so nothing is ever copied back over the
         // title's CPU bytes (the card's writes to class B stay on the card).
@@ -1577,12 +1599,15 @@ impl MemRelease {
                     let based: Vec<PhysPage> = b.pages.iter().map(|x| x.0).collect();
                     // Pending before the claim: a copy-back after the claim
                     // finds the page waiting, never the title's hashes.
+                    let tb = std::time::Instant::now();
                     super::cardbase::register(b);
+                    base_ns += tb.elapsed().as_nanos() as u64;
                     self.engine.end_submission_runs_based(&p.claims, claim_at, &based);
                 }
                 None => self.engine.end_submission_runs(&p.claims, claim_at),
             }
         }
+        let t1 = std::time::Instant::now();
         if let Some(b) = p.base.clone() {
             let engine = self.engine.clone();
             retire.after(
@@ -1607,11 +1632,13 @@ impl MemRelease {
                 }),
             );
         }
+        let t2 = std::time::Instant::now();
         let mut tickets = p.tickets;
         tickets.extend_from_slice(&p.uploads);
         if !tickets.is_empty() {
             self.staging.commit(&tickets, commit_at);
         }
+        let t3 = std::time::Instant::now();
         if !p.free.is_empty() {
             let sparse = self.sparse.clone();
             let device = p.device.clone();
@@ -1643,6 +1670,14 @@ impl MemRelease {
                 }),
             );
         }
+        let ns = |a: std::time::Instant, b: std::time::Instant| (b - a).as_nanos() as u64;
+        let t4 = std::time::Instant::now();
+        // The audit's closure is rare and diagnostic: it counts in `base`
+        // with the cardbase settle's.
+        AFTER_SUB_NS[0].fetch_add(ns(t0, t1).saturating_sub(base_ns), Ordering::Relaxed);
+        AFTER_SUB_NS[1].fetch_add(base_ns + ns(t1, t2), Ordering::Relaxed);
+        AFTER_SUB_NS[2].fetch_add(ns(t2, t3), Ordering::Relaxed);
+        AFTER_SUB_NS[3].fetch_add(ns(t3, t4), Ordering::Relaxed);
     }
 }
 

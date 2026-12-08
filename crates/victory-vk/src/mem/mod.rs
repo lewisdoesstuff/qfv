@@ -101,6 +101,44 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
         } else {
             out.device_budget.min(os.budget)
         };
+        OS_BUDGET.store(os.budget, std::sync::atomic::Ordering::Relaxed);
     }
     out
+}
+
+/// The WDDM budget [`budget`] last read (0: none yet), for
+/// [`device_fill_fast`].
+static OS_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The card's fill (usage / budget) from `VK_EXT_memory_budget` alone, with
+/// the WDDM budget [`budget`] last read (T1.8: that one builds a DXGI
+/// factory per call). Cheap enough to look at before the full [`budget`];
+/// 0.0 without a figure.
+pub fn device_fill_fast(dev: &Device) -> f64 {
+    let mut mb = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut mb);
+    // SAFETY: a plain query on our physical device; `mb` outlives the call.
+    unsafe {
+        dev.instance
+            .get_physical_device_memory_properties2(dev.pdev, &mut p2)
+    };
+    let mut out = victory_mem::Budget::default();
+    for i in 0..dev.mem.memory_heap_count as usize {
+        if dev.mem.memory_heaps[i]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            out.device_budget += mb.heap_budget[i];
+            out.device_usage += mb.heap_usage[i];
+        }
+    }
+    let os = OS_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+    if os > 0 {
+        out.device_budget = if out.device_budget == 0 {
+            os
+        } else {
+            out.device_budget.min(os)
+        };
+    }
+    out.device_fill()
 }

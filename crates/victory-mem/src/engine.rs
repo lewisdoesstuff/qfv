@@ -478,6 +478,10 @@ pub fn take_begin_sub_ns() -> [u64; 5] {
 
 const PROTECT_SHARDS: usize = 64;
 
+/// Most protect shards a texture guard's change takes one by one
+/// (`lock_protect_some`); more, and it takes them all.
+const PROTECT_SOME_MAX: usize = 32;
+
 impl Engine {
     #[inline]
     fn protect_shard(page: PhysPage) -> usize {
@@ -506,6 +510,30 @@ impl Engine {
                 None
             }
         })
+    }
+
+    /// The protect shards of `pages`, and their mask, if they are at most
+    /// [`PROTECT_SOME_MAX`] (a caller over more takes them all).
+    #[allow(clippy::type_complexity)]
+    fn lock_protect_some(
+        &self,
+        pages: &[PhysPage],
+    ) -> Option<([Option<MutexGuard<'_, ()>>; PROTECT_SHARDS], u64)> {
+        let mut mask = 0u64;
+        for &p in pages {
+            mask |= 1u64 << Self::protect_shard(p);
+        }
+        if mask.count_ones() as usize > PROTECT_SOME_MAX {
+            return None;
+        }
+        let g = std::array::from_fn(|i| {
+            if (mask >> i) & 1 != 0 {
+                Some(locked(&self.protect[i]))
+            } else {
+                None
+            }
+        });
+        Some((g, mask))
     }
 
     fn lock_protect_all(&self) -> [MutexGuard<'_, ()>; PROTECT_SHARDS] {
@@ -1903,7 +1931,8 @@ impl Engine {
     ///
     /// **Locks.** Title threads and the submitting thread (the release hook,
     /// under the backend's `st`), no other backend lock: the engine's
-    /// `protect` lock, then the guard table's.
+    /// `protect` shards of the pages it changes (all of them if it would
+    /// take more than half), then the guard table's.
     pub fn guard_texture_source(&self, id: TextureId, ranges: &[Range]) -> bool {
         let Some(protector) = self.protector.get() else {
             return false;
@@ -1915,6 +1944,17 @@ impl Engine {
         if self.with_ranges(|t| t.class_of(first.start)) != Some(Class::Section) {
             self.guards.tex_refused();
             return false;
+        }
+        // Only the shards of the pages it changes (T1.8): those of the old
+        // guard and of `ranges`, checked again under the table; a page that
+        // moved in between, or more than half the shards, takes them all.
+        let hint = self.guards.tex_replace_pages(id, ranges, &self.pages);
+        if let Some((_p, mask)) = self.lock_protect_some(&hint) {
+            let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
+            if let Some(ops) = self.guards.tex_replace(id, ranges, &self.pages, &held) {
+                protector.protect(&ops);
+                return true;
+            }
         }
         let _p = self.lock_protect_all();
         // Registered again: the old guard goes first, in the same call.
@@ -1934,6 +1974,17 @@ impl Engine {
         let Some(protector) = self.protector.get() else {
             return;
         };
+        // The shards of the open units' pages only (T1.8); a unit opened on
+        // another shard in between, or more than half the shards, takes them
+        // all.
+        let hint = self.guards.tex_rearm_pages(id);
+        if let Some((_p, mask)) = self.lock_protect_some(&hint) {
+            let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
+            if let Some(ops) = self.guards.tex_rearm_held(id, &held) {
+                protector.protect(&ops);
+                return;
+            }
+        }
         let _p = self.lock_protect_all();
         protector.protect(&self.guards.tex_rearm(id));
     }
