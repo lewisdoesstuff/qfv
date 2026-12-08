@@ -42,6 +42,15 @@ fn zeroed_atomics(n: usize) -> Box<[AtomicU64]> {
     unsafe { Vec::from_raw_parts(ptr.cast::<AtomicU64>(), len, cap) }.into_boxed_slice()
 }
 
+/// `n` zeroed 32-bit atomics (as [`zeroed_atomics`]).
+fn zeroed_atomics32(n: usize) -> Box<[AtomicU32]> {
+    let mut v = std::mem::ManuallyDrop::new(vec![0u32; n]);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: `AtomicU32` has the size, alignment and bit validity of `u32`;
+    // the allocation came from a `Vec<u32>` and ownership moves whole.
+    unsafe { Vec::from_raw_parts(ptr.cast::<AtomicU32>(), len, cap) }.into_boxed_slice()
+}
+
 /// The descriptor-buffer properties the heaps need.
 fn dbuf_props(dev: &Device) -> vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static> {
     let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
@@ -57,6 +66,87 @@ fn dbuf_props(dev: &Device) -> vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'
 
 fn buf_err(e: String) -> Error {
     Error::Other(e)
+}
+
+/// M9 (run 1662): whether the descriptor heaps (the resource heap, the
+/// sampler heap and the t255 strides table, ~67 MB that every shader reads)
+/// live in ReBAR card memory (`DEVICE_LOCAL | HOST_VISIBLE`) instead of
+/// system memory read over PCIe. On unless `VICTORY_VK_DESC_HEAP_VRAM=0`
+/// (the A/B); without ReBAR they stay in system memory either way.
+///
+/// The CPU only writes those mappings (write-combined writes are fast); its
+/// reads go to cached shadows (`Heap::shadow`, `StridesTable`'s), and the
+/// remaining mapping reads (`Heap::mapped_bytes`) are B4 diagnostics.
+pub fn desc_heap_vram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_HEAP_VRAM").map_or(true, |v| v != "0"))
+}
+
+/// The ReBAR flags (as `mem::bar`'s class C).
+const REBAR: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
+        | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+
+/// Whether the card has ReBAR: the first `DEVICE_LOCAL | HOST_VISIBLE |
+/// HOST_COHERENT` type (the one [`Device::buffer`] picks) is on a heap
+/// bigger than the legacy 256 MiB BAR window (that small window is not
+/// ours to fill).
+fn rebar(dev: &Device) -> bool {
+    (0..dev.mem.memory_type_count)
+        .map(|i| dev.mem.memory_types[i as usize])
+        .find(|t| t.property_flags.contains(REBAR))
+        .is_some_and(|t| dev.mem.memory_heaps[t.heap_index as usize].size > 256 << 20)
+}
+
+/// A descriptor heap's buffer: in ReBAR card memory when [`desc_heap_vram`]
+/// and the card has it (falling back on failure), else in `host` memory.
+/// The flag: whether it is card memory (counted as `vram` buffers; the
+/// caller gives it back to [`free_heap_buffer`]).
+#[track_caller]
+fn heap_buffer(
+    dev: &Device,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+    host: vk::MemoryPropertyFlags,
+    what: &str,
+) -> std::result::Result<(Buf, bool), String> {
+    let want = desc_heap_vram() && rebar(dev);
+    let mut why = if want {
+        None
+    } else if desc_heap_vram() {
+        Some("no ReBAR".to_string())
+    } else {
+        Some("VICTORY_VK_DESC_HEAP_VRAM=0".to_string())
+    };
+    if want {
+        match dev.buffer(size, usage, REBAR) {
+            Ok(b) => {
+                crate::vram::made(crate::vram::Site::Buffer, b.size);
+                tracing::info!(what, mb = size >> 20, "vk: desc_heap_vram=true");
+                eprintln!("victory-vk: desc_heap_vram=true {what} ({} MB)", size >> 20);
+                return Ok((b, true));
+            }
+            Err(e) => why = Some(format!("ReBAR allocation failed: {e}")),
+        }
+    }
+    let b = dev.buffer(size, usage, host)?;
+    let why = why.unwrap_or_default();
+    tracing::info!(what, mb = size >> 20, why = %why, "vk: desc_heap_vram=false");
+    eprintln!(
+        "victory-vk: desc_heap_vram=false {what} ({} MB): {why}",
+        size >> 20
+    );
+    Ok((b, false))
+}
+
+/// Frees a [`heap_buffer`].
+fn free_heap_buffer(dev: &Device, b: &Buf, vram: bool) {
+    if vram {
+        crate::vram::freed(crate::vram::Site::Buffer, b.size);
+    }
+    dev.free(b);
 }
 
 /// Heap storage-buffer descriptors written at an address that is not
@@ -330,8 +420,11 @@ pub struct Heap {
     /// the heap's stride and its layout agree; [`crate::shader::pipeline::Layouts`]
     /// takes it.
     pub set_layout: vk::DescriptorSetLayout,
-    /// The heap's memory (host visible, write-combined: written, never read).
+    /// The heap's memory (host visible, write-combined: written, never read;
+    /// ReBAR card memory when `vram`, M9).
     buf: Buf,
+    /// Whether `buf` is ReBAR card memory ([`desc_heap_vram`]).
+    vram: bool,
     /// Byte offset of binding 0 in the buffer.
     base: usize,
     /// CPU shadow: two words per slot (the slot's 16 bytes).
@@ -715,22 +808,25 @@ impl Heap {
         } else {
             vk::BufferUsageFlags::empty()
         };
-        let buf = dev
-            .buffer(
-                layout_size.max(64),
-                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | gpu_usage,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .map_err(|e| undo(buf_err(e)))?;
+        // M9: in ReBAR card memory when it can be (`desc_heap_vram`): the
+        // CPU only writes it (reads use the shadows).
+        let (buf, vram) = heap_buffer(
+            dev,
+            layout_size.max(64),
+            vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | gpu_usage,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            "resource heap",
+        )
+        .map_err(|e| undo(buf_err(e)))?;
         // Every allocation is zero-filled before first use.
         // SAFETY: mapped, `buf.size` bytes, ours.
         unsafe { std::ptr::write_bytes(buf.mapped, 0, buf.size as usize) };
         let root_views = match RootViewSet::new(dev) {
             Ok(r) => r,
             Err(e) => {
-                dev.free(&buf);
+                free_heap_buffer(dev, &buf, vram);
                 return Err(undo(e));
             }
         };
@@ -747,6 +843,7 @@ impl Heap {
             stride,
             set_layout,
             buf,
+            vram,
             base: base as usize,
             shadow: zeroed_atomics(slots as usize * 2),
             titles: zeroed_atomics(slots as usize * 2),
@@ -1685,7 +1782,7 @@ impl Heap {
             dev.device
                 .destroy_descriptor_set_layout(self.set_layout, None)
         };
-        dev.free(&self.buf);
+        free_heap_buffer(dev, &self.buf, self.vram);
         self.root_views.destroy(dev);
     }
 
@@ -1846,6 +1943,8 @@ pub struct SamplerHeap {
     /// `DESCRIPTOR_BUFFER_EXT`, every stage. Made by `new`.
     pub set_layout: vk::DescriptorSetLayout,
     buf: Buf,
+    /// Whether `buf` is ReBAR card memory ([`desc_heap_vram`]).
+    vram: bool,
     /// Byte offset of binding 0 in the buffer, and bytes per slot.
     base: usize,
     stride: usize,
@@ -2031,13 +2130,15 @@ impl SamplerHeap {
                 "the sampler heap's layout is smaller than slots times the stride",
             )));
         }
-        let buf = dev
-            .buffer(
-                layout_size.max(64),
-                vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .map_err(|e| undo(buf_err(e)))?;
+        // M9: write-only from the CPU (`write_raw`), so ReBAR when it can be.
+        let (buf, vram) = heap_buffer(
+            dev,
+            layout_size.max(64),
+            vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            "sampler heap",
+        )
+        .map_err(|e| undo(buf_err(e)))?;
         // SAFETY: mapped, `buf.size` bytes, ours.
         unsafe { std::ptr::write_bytes(buf.mapped, 0, buf.size as usize) };
         let statics = StaticSamplers::load(slots, &cache_dir.join("static-samplers.bin"));
@@ -2052,6 +2153,7 @@ impl SamplerHeap {
             static_low: AtomicU32::new(slots),
             statics: Mutex::new(statics),
             buf,
+            vram,
         })
     }
 
@@ -2125,7 +2227,7 @@ impl SamplerHeap {
             dev.device
                 .destroy_descriptor_set_layout(self.set_layout, None)
         };
-        dev.free(&self.buf);
+        free_heap_buffer(dev, &self.buf, self.vram);
     }
 }
 
@@ -2140,10 +2242,21 @@ impl SamplerHeap {
 /// tables of that file (`SLOT_VIEW_AT`, ...) are D3D12-path options and are
 /// not built here (title slot = host slot). The buffer's usage includes
 /// `TRANSFER_SRC` (the test reads it back by copy).
+///
+/// M9: the buffer is ReBAR card memory when it can be ([`desc_heap_vram`]),
+/// write-combined for the CPU, so `set`'s unchanged-skip and `copy_slots`
+/// read a cached shadow of the same layout (`shadow`, 24 MiB of host RAM)
+/// and only write the mapping. Every store goes to both, shadow first.
 pub struct StridesTable {
     pub buffer: vk::Buffer,
     pub address: vk::DeviceAddress,
     buf: Buf,
+    /// Whether `buf` is ReBAR card memory.
+    vram: bool,
+    /// The CPU's copy of the strides (`STRIDES_COUNT`).
+    strides_shadow: Box<[AtomicU32]>,
+    /// The CPU's copy of the title addresses (`STRIDES_COUNT`).
+    addresses_shadow: Box<[AtomicU64]>,
 }
 
 /// Entries in each table (victory-shader `SLOT_STRIDES_COUNT`).
@@ -2159,16 +2272,21 @@ impl StridesTable {
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        // Prefer HOST_CACHED so `copy_slots` and unchanged-skip in `set` read
-        // from CPU L1/L2/L3 cache instead of uncached write-combined BAR memory.
-        let buf = dev
-            .buffer(
+        // M9: ReBAR when it can be; else system memory, HOST_CACHED if the
+        // card has it (the CPU reads the shadow either way).
+        let (buf, vram) = if desc_heap_vram() && rebar(dev) {
+            heap_buffer(dev, STRIDES_BYTES, usage, host, "strides table")
+        } else {
+            match dev.buffer(
                 STRIDES_BYTES,
                 usage,
                 host | vk::MemoryPropertyFlags::HOST_CACHED,
-            )
-            .or_else(|_| dev.buffer(STRIDES_BYTES, usage, host))
-            .map_err(buf_err)?;
+            ) {
+                Ok(b) => Ok((b, false)),
+                Err(_) => heap_buffer(dev, STRIDES_BYTES, usage, host, "strides table"),
+            }
+        }
+        .map_err(buf_err)?;
         // Every allocation is zero-filled before first use.
         // SAFETY: mapped, `STRIDES_BYTES` bytes, ours.
         unsafe { std::ptr::write_bytes(buf.mapped, 0, STRIDES_BYTES as usize) };
@@ -2176,10 +2294,25 @@ impl StridesTable {
             buffer: buf.buffer,
             address: buf.address,
             buf,
+            vram,
+            strides_shadow: zeroed_atomics32(STRIDES_COUNT as usize),
+            addresses_shadow: zeroed_atomics(STRIDES_COUNT as usize),
         })
     }
 
-    /// The stride word of `slot`.
+    /// The stride word of `slot` in the shadow.
+    #[inline]
+    fn stride_shadow(&self, slot: u32) -> &AtomicU32 {
+        &self.strides_shadow[slot as usize]
+    }
+
+    /// The title-address word of `slot` in the shadow.
+    #[inline]
+    fn address_shadow(&self, slot: u32) -> &AtomicU64 {
+        &self.addresses_shadow[slot as usize]
+    }
+
+    /// The stride word of `slot` in the mapping (stored, never read).
     fn stride_word(&self, slot: u32) -> &AtomicU32 {
         debug_assert!(slot < STRIDES_COUNT);
         // SAFETY: `slot < STRIDES_COUNT` (callers check), so the word is
@@ -2189,7 +2322,7 @@ impl StridesTable {
         unsafe { AtomicU32::from_ptr(self.buf.mapped.cast::<u32>().add(slot as usize)) }
     }
 
-    /// The title-address word of `slot`.
+    /// The title-address word of `slot` in the mapping (stored, never read).
     fn address_word(&self, slot: u32) -> &AtomicU64 {
         debug_assert!(slot < STRIDES_COUNT);
         // SAFETY: as `stride_word`: inside the table at `ADDRESSES_AT`
@@ -2209,13 +2342,18 @@ impl StridesTable {
         if slot >= STRIDES_COUNT {
             return;
         }
-        let sw = self.stride_word(slot);
-        if sw.load(Ordering::Relaxed) != stride {
-            sw.store(stride, Ordering::Relaxed);
+        // Title threads write disjoint slots: load, compare, store is enough
+        // (and keeps an unchanged slot read-only in the cache).
+        let ss = self.stride_shadow(slot);
+        if ss.load(Ordering::Relaxed) != stride {
+            ss.store(stride, Ordering::Relaxed);
+            self.stride_word(slot).store(stride, Ordering::Relaxed);
         }
-        let aw = self.address_word(slot);
-        if aw.load(Ordering::Relaxed) != title_address {
-            aw.store(title_address, Ordering::Relaxed);
+        let sa = self.address_shadow(slot);
+        if sa.load(Ordering::Relaxed) != title_address {
+            sa.store(title_address, Ordering::Relaxed);
+            self.address_word(slot)
+                .store(title_address, Ordering::Relaxed);
         }
     }
 
@@ -2234,15 +2372,17 @@ impl StridesTable {
         }
         let one = |i: u32| {
             let (d, s) = (dst + i, src + i);
-            let sv = self.stride_word(s).load(Ordering::Relaxed);
-            let dw = self.stride_word(d);
-            if dw.load(Ordering::Relaxed) != sv {
-                dw.store(sv, Ordering::Relaxed);
+            let sv = self.stride_shadow(s).load(Ordering::Relaxed);
+            let ds = self.stride_shadow(d);
+            if ds.load(Ordering::Relaxed) != sv {
+                ds.store(sv, Ordering::Relaxed);
+                self.stride_word(d).store(sv, Ordering::Relaxed);
             }
-            let av = self.address_word(s).load(Ordering::Relaxed);
-            let daw = self.address_word(d);
-            if daw.load(Ordering::Relaxed) != av {
-                daw.store(av, Ordering::Relaxed);
+            let av = self.address_shadow(s).load(Ordering::Relaxed);
+            let da = self.address_shadow(d);
+            if da.load(Ordering::Relaxed) != av {
+                da.store(av, Ordering::Relaxed);
+                self.address_word(d).store(av, Ordering::Relaxed);
             }
         };
         if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
@@ -2253,7 +2393,7 @@ impl StridesTable {
     }
 
     pub fn destroy(self, dev: &Device) {
-        dev.free(&self.buf);
+        free_heap_buffer(dev, &self.buf, self.vram);
     }
 }
 
