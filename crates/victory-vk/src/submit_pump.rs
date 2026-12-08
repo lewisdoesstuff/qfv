@@ -16,8 +16,11 @@
 //! memory half for every list of the pump (their names, pushes, fills,
 //! binds, card-base reads and the hook's uploads go into its prelude). Later
 //! batches with segments, the *followers*, run none; their first item waits
-//! on the lead's binds and, on another queue, on the lead's first item (its
-//! prelude) when the prelude did anything. The claims of every list (each
+//! on the lead's binds (their transfer value) and, on another queue, on the
+//! lead's first item (its prelude) when the prelude wrote memory or read the
+//! card's bytes. (Run 1679 also waited on that first item for binds alone:
+//! async compute queued behind a whole graphics segment, the card went from
+//! 82-93% to 50-70% busy in lot and frames got ~12 ms slower.) The claims of every list (each
 //! queue's lists to their last reserved value) and the commits go once, after
 //! the pump's last batch is given to Vulkan.
 //!
@@ -50,10 +53,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::submit_core::{Batch, Work};
 
-/// `VICTORY_VK_PUMP_MEM` (default on).
+/// `VICTORY_VK_PUMP_MEM` (default on), or what [`set_pump_mem`] said last.
 pub(crate) fn pump_mem_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_PUMP_MEM").map_or(true, |v| v != "0"))
+    match PUMP_MEM_SET.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_PUMP_MEM").map_or(true, |v| v != "0"))
+        }
+    }
+}
+
+/// 0: the environment decides; 1: off; 2: on.
+static PUMP_MEM_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`pump_mem_on`] from the glue's in-run A/B switch (it calls this at
+/// each release; a pump plans with the value it reads at its start, so a
+/// flip takes effect at the next pump).
+pub fn set_pump_mem(on: bool) {
+    PUMP_MEM_SET.store(if on { 2 } else { 1 }, Ordering::Relaxed);
 }
 
 /// `VICTORY_VK_PUMP_FUSE` (default on; only with [`pump_mem_on`]).

@@ -4060,6 +4060,10 @@ impl Textures {
             device: Some(d),
             cb,
         };
+        // The submit path's switches, as the in-run A/B has them now (each
+        // takes effect from the next pump; a plain run reads the default).
+        victory_vk::submit::set_pump_mem(crate::toggled!("VICTORY_VK_PUMP_MEM", on));
+        victory_mem::guard::set_keep_open(crate::toggled!("VICTORY_VK_KEEP_OPEN", on));
         crate::vk_arenas::sync_ring_vram(d, cb, p);
         self.on_release_with(&rec, &p.dirty_textures, &mut p.uploads);
     }

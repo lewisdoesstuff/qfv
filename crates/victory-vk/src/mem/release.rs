@@ -570,7 +570,36 @@ static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `[claims, cardbase, staging commit, closures]`.
 static AFTER_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The engine's protection changes by source since the last report:
+/// `vp[<source>=<calls>/<page ops>/<units> ...]` (sources with none left
+/// out), and `keep_open` (the guard table's rule now).
+fn take_vp_report() -> String {
+    use std::fmt::Write as _;
+    let v = victory_mem::engine::take_vp_counts();
+    let mut s = format!("vp(keep_open={})[", victory_mem::guard::keep_open_on());
+    let mut tot = [0u64; 3];
+    for (i, c) in v.iter().enumerate() {
+        if c[0] == 0 {
+            continue;
+        }
+        for k in 0..3 {
+            tot[k] += c[k];
+        }
+        let _ = write!(
+            s,
+            "{}={}/{}/{} ",
+            victory_mem::engine::VP_NAMES[i],
+            c[0],
+            c[1],
+            c[2]
+        );
+    }
+    let _ = write!(s, "all={}/{}/{}]", tot[0], tot[1], tot[2]);
+    s
+}
+
 fn take_rel_sub_report() -> String {
+    let vp = take_vp_report();
     let a: [u64; 4] = std::array::from_fn(|i| AFTER_SUB_NS[i].swap(0, Ordering::Relaxed));
     let b = victory_mem::engine::take_begin_sub_ns();
     let r: [u64; 11] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
@@ -608,7 +637,8 @@ fn take_rel_sub_report() -> String {
         a[1] as f64 / 1e6,
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
-    )
+    ) + " "
+        + &vp
 }
 
 fn push_threads() -> usize {

@@ -94,6 +94,8 @@ pub use crate::submit_core::{
     CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, FlushReason, SignalPark,
 };
 use crate::submit_present::PresentQueue;
+/// The glue's in-run A/B of `VICTORY_VK_PUMP_MEM` (`submit_pump`).
+pub use crate::submit_pump::set_pump_mem;
 use crate::submit_pump::{self as pump_mem, MemMode};
 use crate::sync::Prelude;
 
@@ -1548,10 +1550,12 @@ impl Shared {
         if let MemMode::Lead(_) = mode
             && let Some(p) = prepared.take()
         {
-            // The pump's followers wait on what this prelude did (another
-            // queue's lists read it): its first item's value, when it wrote
-            // memory, read the card's bytes or bound pages.
-            let ordered = prep_wrote || p.binds_at.is_some() || p.reads_card();
+            // The pump's followers on another queue wait on this prelude's
+            // first item when it wrote memory or read the card's bytes (the
+            // binds they wait on by their own transfer value: run 1679, a
+            // wait on the whole first segment for binds alone serialized
+            // async compute behind graphics, card 82-93% -> 50-70% busy).
+            let ordered = prep_wrote || p.reads_card();
             led = Some((p, ordered.then_some((qi, b.items[0].item.value))));
         }
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
