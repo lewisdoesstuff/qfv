@@ -375,13 +375,29 @@ pub enum Want {
     /// The lane stage's records only ([`BcpackGpu::records`]), for the CPU
     /// to unpack (and the lane stage's tests).
     Records,
+    /// No decode: bytes copied into the slab as they are
+    /// ([`BcpackGpu::stage_raw`], `VICTORY_VK_DS_RAW_VRAM`).
+    Raw,
 }
 
-/// The decoder: its pipelines, its buffers (see the module doc), and its
-/// own command buffer and fence on the device's background queue
-/// ([`crate::device::queues::Queues::background`]): no title queue, no
-/// submitter lock, no title timeline. Used by one thread at a time (the
-/// caller's lock), one batch at a time; nothing else submits on that queue.
+/// The decoder (GPU BCPack v2): what every batch shares, immutable once
+/// made (its pipelines, the tables, the slab, the device's background
+/// queue ([`crate::device::queues::Queues::background`]) and one timeline
+/// semaphore), and its [`Lane`]s, each a batch's buffers and command
+/// buffer. No title queue, no submitter lock, no title timeline: nothing
+/// else submits on that queue.
+///
+/// Batches are submitted one at a time ([`BcpackGpu::submit`], under the
+/// queue's own short lock, which also hands out the timeline values in
+/// submission order) and waited for by value ([`BcpackGpu::wait`]) from
+/// any thread: as many in flight as there are lanes, each writing its own
+/// span of the slab (the caller keeps the spans apart). A lane is used by
+/// one thread at a time (`&mut Lane`), and only after its last batch's
+/// value has passed.
+///
+/// [`BcpackGpu::new`] also makes one lane of its own (the single-batch
+/// API: [`BcpackGpu::stage`], [`BcpackGpu::run`], [`BcpackGpu::blocks`],
+/// [`BcpackGpu::records`]), for the tests and a one-lane caller.
 pub struct BcpackGpu {
     /// Both stages, a pipeline for each of [`UNPACK_FORMATS`].
     blocks: [vk::Pipeline; 6],
@@ -390,22 +406,70 @@ pub struct BcpackGpu {
     layout: vk::PipelineLayout,
     tables: Buf,
     unpack_tables: Buf,
+    slab: Buf,
+    queue: vk::Queue,
+    /// Signalled by every batch with its own value ([`BcpackGpu::submit`]).
+    timeline: vk::Semaphore,
+    /// The queue's lock (external synchronisation), holding the last value
+    /// handed to Vulkan: values are signalled in submission order.
+    submitted: std::sync::Mutex<u64>,
+    /// [`BcpackGpu::new`]'s own lane.
+    lane: Option<Lane>,
+}
+
+// SAFETY: the Vulkan handles and the tables' mappings belong to this object
+// and are not changed after `new`; the queue is used under `submitted`; the
+// own lane is used through `&mut self` only.
+unsafe impl Send for BcpackGpu {}
+// SAFETY: as above: `&self` methods read immutable handles, or lock.
+unsafe impl Sync for BcpackGpu {}
+
+/// One batch's buffers and command buffer (see [`BcpackGpu`]): the input
+/// (host, or device-local and host-visible), its copy on the card if the
+/// input is host memory, the output (host, cached: the slab copied back),
+/// and a command pool on the background queue's family.
+pub struct Lane {
     input: Buf,
     /// The input in the card's memory (the programs' reads are
     /// latency-bound: host memory across the bus costs each round);
-    /// `None` if none could be had (read in place).
+    /// `None` if the input is in the card's memory already (resizable BAR)
+    /// or no copy could be had (read in place).
     input_dev: Option<Buf>,
-    slab: Buf,
     output: Buf,
-    queue: vk::Queue,
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
-    fence: vk::Fence,
+    /// The timeline value of its last batch (0: none yet).
+    value: u64,
+    /// The input is device-local and host-visible: read in place, fast.
+    on_card: bool,
 }
 
-// SAFETY: the mapped pointers and the Vulkan handles belong to this object;
-// the caller serialises use (`&mut self`, one batch at a time).
-unsafe impl Send for BcpackGpu {}
+// SAFETY: the mapped pointers and the Vulkan handles belong to this lane;
+// one thread at a time uses it (`&mut Lane`).
+unsafe impl Send for Lane {}
+
+impl Lane {
+    /// The input bytes a batch of this lane holds at most.
+    pub fn input_bytes(&self) -> u64 {
+        self.input.size
+    }
+
+    /// The output bytes (the slab span) a batch of this lane holds at most.
+    pub fn output_bytes(&self) -> u64 {
+        self.output.size
+    }
+
+    /// The timeline value of its last batch (0: none yet).
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    /// Whether the input is read by the card where the host writes it
+    /// (device-local, host-visible), with no copy.
+    pub fn input_on_card(&self) -> bool {
+        self.on_card
+    }
+}
 
 /// A batch staged in the input buffer: how many streams, the input bytes
 /// used, each stream's records or blocks (offset, bytes; in the slab), and
@@ -422,6 +486,13 @@ pub struct Staged {
     base: u64,
     /// The unpack headers, grouped by format: (format index, first, count).
     groups: Vec<(usize, u32, u32)>,
+}
+
+impl Staged {
+    /// What the batch hands back.
+    pub fn want(&self) -> Want {
+        self.want
+    }
 }
 
 /// A device-local buffer the device's queue family and the background
@@ -556,13 +627,17 @@ fn format_index(bc: u8) -> usize {
 enum Dep {
     /// The input's copy, before the program reads it.
     CopiedToCompute,
-    /// The program's writes, before the slab is copied back.
+    /// The program's writes, before the slab is copied back. (Readers of
+    /// the slab on other queues, the texture uploads' detile, wait for the
+    /// batch's timeline value instead: `crate::produced`. No barrier with
+    /// every later command as its second scope is recorded, so the next
+    /// lane's dispatches may run beside this one's.)
     ComputeToCopy,
-    /// The program's writes, for any later reader of the slab (the texture
-    /// uploads' detile, on the device's own queue, `crate::produced`).
-    Published,
     /// The copy back, before the host reads it.
     CopyToHost,
+    /// Earlier copies into the slab (a raw span, `VICTORY_VK_DS_RAW_VRAM`),
+    /// before a later copy reads it.
+    CopyToCopy,
 }
 
 /// Records `dep` into `cb`.
@@ -586,12 +661,7 @@ unsafe fn dependency(d: &ash::Device, cb: vk::CommandBuffer, dep: Dep) {
             A::TRANSFER_READ,
         ),
         Dep::CopyToHost => (P::COPY, A::TRANSFER_WRITE, P::HOST, A::HOST_READ),
-        Dep::Published => (
-            P::COMPUTE_SHADER,
-            A::SHADER_STORAGE_WRITE,
-            P::ALL_COMMANDS,
-            A::MEMORY_READ,
-        ),
+        Dep::CopyToCopy => (P::COPY, A::TRANSFER_WRITE, P::COPY, A::TRANSFER_READ),
     };
     let b = [vk::MemoryBarrier2::default()
         .src_stage_mask(src)
@@ -603,18 +673,35 @@ unsafe fn dependency(d: &ash::Device, cb: vk::CommandBuffer, dep: Dep) {
 }
 
 impl BcpackGpu {
-    /// The pipelines, the tables uploaded, `input_bytes` of input (host,
-    /// and its copy on the card), `output_bytes` each of slab (the card's
-    /// memory) and of output (host-visible, cached where the card offers it:
-    /// the host reads it), and the background queue's command buffer. `Err`
-    /// if the device has no background queue, or subgroups or shared memory
-    /// the program needs.
+    /// The shared part ([`BcpackGpu::new_shared`], `output_bytes` of slab)
+    /// and one lane of its own ([`BcpackGpu::new_lane`]: `input_bytes` of
+    /// input, its copy on the card, `output_bytes` of output). `Err` if the
+    /// device has no background queue, or subgroups or shared memory the
+    /// program needs.
     pub fn new(
         dev: &Device,
         tables: &Tables,
         input_bytes: u64,
         output_bytes: u64,
     ) -> Result<BcpackGpu, String> {
+        let mut gpu = BcpackGpu::new_shared(dev, tables, output_bytes)?;
+        match gpu.new_lane(dev, input_bytes, output_bytes, false) {
+            Ok(lane) => {
+                gpu.lane = Some(lane);
+                Ok(gpu)
+            }
+            Err(e) => {
+                // SAFETY: nothing was submitted.
+                unsafe { gpu.destroy(dev) };
+                Err(e)
+            }
+        }
+    }
+
+    /// The pipelines, the tables uploaded, `slab_bytes` of slab (the card's
+    /// memory, shared with the device's own queue family) and the timeline
+    /// semaphore; no lane ([`BcpackGpu::new_lane`]).
+    pub fn new_shared(dev: &Device, tables: &Tables, slab_bytes: u64) -> Result<BcpackGpu, String> {
         use vk::MemoryPropertyFlags as M;
         let d = &dev.device;
         let queue = dev
@@ -674,74 +761,23 @@ impl BcpackGpu {
             };
             made.push(t);
         }
-        let buffers = [
-            dev.buffer(input_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT),
-            shared_buffer(dev, output_bytes, usage),
-            dev.buffer(
-                output_bytes,
-                usage,
-                M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
-            )
-            .or_else(|_| dev.buffer(output_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT)),
-        ];
-        let mut failed = None;
-        for b in buffers {
-            match b {
-                Ok(b) => made.push(b),
-                Err(e) => failed = failed.or(Some(e)),
-            }
-        }
-        if let Some(e) = failed {
-            free_all(&made);
-            return Err(e);
-        }
-        // The card's copy of the input.
-        let input_dev = dev.buffer(input_bytes, usage, M::DEVICE_LOCAL).ok();
+        let slab = shared_buffer(dev, slab_bytes, usage).inspect_err(|_| free_all(&made))?;
+        made.push(slab);
         let free = |e: String| {
             free_all(&made);
-            if let Some(b) = &input_dev {
-                dev.free(b);
-            }
             e
         };
-        // SAFETY: valid create infos; destroyed by `destroy` (or below on
-        // failure).
-        let (pool, cb, fence) = unsafe {
-            let pool = d
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-                        .queue_family_index(dev.queues.background_family),
-                    None,
-                )
-                .map_err(|r| free(format!("vkCreateCommandPool: {r}")))?;
-            let cb = match d.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            ) {
-                Ok(cbs) => cbs[0],
-                Err(r) => {
-                    d.destroy_command_pool(pool, None);
-                    return Err(free(format!("vkAllocateCommandBuffers: {r}")));
-                }
-            };
-            let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(f) => f,
-                Err(r) => {
-                    d.destroy_command_pool(pool, None);
-                    return Err(free(format!("vkCreateFence: {r}")));
-                }
-            };
-            (pool, cb, fence)
-        };
+        let mut ty = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        // SAFETY: valid create info; destroyed by `destroy` (or below).
+        let timeline = unsafe {
+            d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
+        }
+        .map_err(|r| free(format!("vkCreateSemaphore (timeline): {r}")))?;
         let free = |e: String| {
             // SAFETY: made above, unused.
-            unsafe {
-                d.destroy_fence(fence, None);
-                d.destroy_command_pool(pool, None);
-            }
+            unsafe { d.destroy_semaphore(timeline, None) };
             free(e)
         };
         let push = [vk::PushConstantRange::default()
@@ -771,72 +807,260 @@ impl BcpackGpu {
         let records = pipelines.pop().expect("seven pipelines");
         let blocks: [vk::Pipeline; 6] = pipelines.try_into().expect("seven pipelines");
         let mut made = made.into_iter();
-        let mut next = || made.next().expect("five buffers");
+        let mut next = || made.next().expect("three buffers");
         Ok(BcpackGpu {
             blocks,
             records,
             layout,
             tables: next(),
             unpack_tables: next(),
-            input: next(),
             slab: next(),
-            output: next(),
-            input_dev,
             queue,
-            pool,
-            cb,
-            fence,
+            timeline,
+            submitted: std::sync::Mutex::new(0),
+            lane: None,
         })
     }
 
-    /// Runs a staged batch on the background queue and waits for it, at
-    /// most `timeout_ns`: `Ok(true)` once done (read its blocks or
-    /// records), `Ok(false)` on a timeout (the batch may still run: the
-    /// decoder must not be used again, nor destroyed).
-    pub fn run(&mut self, dev: &Device, staged: &Staged, timeout_ns: u64) -> Result<bool, String> {
+    /// A lane (see [`Lane`]): `input_bytes` of input, `output_bytes` of
+    /// output (a batch's slab span at most), and a command pool on the
+    /// background queue's family. With `on_card`, the input is device-local
+    /// and host-visible if the card has such memory (resizable BAR): the
+    /// program reads it where the host wrote it, with no copy, so no
+    /// barrier orders this lane's dispatches behind the copies of the
+    /// batches before it. Otherwise host memory and a copy on the card, as
+    /// [`BcpackGpu::new`]'s own lane.
+    pub fn new_lane(
+        &self,
+        dev: &Device,
+        input_bytes: u64,
+        output_bytes: u64,
+        on_card: bool,
+    ) -> Result<Lane, String> {
+        use vk::MemoryPropertyFlags as M;
         let d = &dev.device;
-        // SAFETY: the pool's one command buffer is not pending (the last
-        // batch was waited for); the queue is ours alone (the background
-        // queue's one owner, `&mut self`); the fence is unsignalled.
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::TRANSFER_SRC;
+        let bar = on_card
+            .then(|| {
+                dev.buffer(
+                    input_bytes,
+                    usage,
+                    M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+                )
+                .ok()
+            })
+            .flatten();
+        let on_card = bar.is_some();
+        let input = match bar {
+            Some(b) => b,
+            None => dev.buffer(input_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT)?,
+        };
+        let output = match dev
+            .buffer(
+                output_bytes,
+                usage,
+                M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+            )
+            .or_else(|_| dev.buffer(output_bytes, usage, M::HOST_VISIBLE | M::HOST_COHERENT))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                dev.free(&input);
+                return Err(e);
+            }
+        };
+        // The card's copy of a host input.
+        let input_dev = if on_card {
+            None
+        } else {
+            dev.buffer(input_bytes, usage, M::DEVICE_LOCAL).ok()
+        };
+        let free = |e: String| {
+            dev.free(&input);
+            dev.free(&output);
+            if let Some(b) = &input_dev {
+                dev.free(b);
+            }
+            e
+        };
+        // SAFETY: valid create infos; destroyed by `free_lane` (or below on
+        // failure).
+        let (pool, cb) = unsafe {
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                        .queue_family_index(dev.queues.background_family),
+                    None,
+                )
+                .map_err(|r| free(format!("vkCreateCommandPool: {r}")))?;
+            match d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) {
+                Ok(cbs) => (pool, cbs[0]),
+                Err(r) => {
+                    d.destroy_command_pool(pool, None);
+                    return Err(free(format!("vkAllocateCommandBuffers: {r}")));
+                }
+            }
+        };
+        Ok(Lane {
+            input,
+            input_dev,
+            output,
+            pool,
+            cb,
+            value: 0,
+            on_card,
+        })
+    }
+
+    /// Frees a lane.
+    ///
+    /// # Safety
+    /// No pending work uses it (its last value has passed).
+    pub unsafe fn free_lane(&self, dev: &Device, lane: &Lane) {
+        // SAFETY: per the contract above.
+        unsafe { dev.device.destroy_command_pool(lane.pool, None) };
+        dev.free(&lane.input);
+        dev.free(&lane.output);
+        if let Some(b) = &lane.input_dev {
+            dev.free(b);
+        }
+    }
+
+    /// Records a staged batch into `lane`'s command buffer and submits it
+    /// on the background queue, signalling the next timeline value, which
+    /// it returns (and keeps in the lane). Never waits for the card.
+    ///
+    /// The lane's last batch must have finished (its value passed): the
+    /// caller's contract, as for [`BcpackGpu::stage_lane`].
+    pub fn submit(&self, dev: &Device, lane: &mut Lane, staged: &Staged) -> Result<u64, String> {
+        let d = &dev.device;
+        // SAFETY: the lane's command buffer is not pending (its last batch
+        // has finished: the caller's contract).
         unsafe {
-            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
+            d.reset_command_pool(lane.pool, vk::CommandPoolResetFlags::empty())
                 .map_err(|r| format!("vkResetCommandPool: {r}"))?;
             d.begin_command_buffer(
-                self.cb,
+                lane.cb,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|r| format!("vkBeginCommandBuffer: {r}"))?;
-            self.record(d, self.cb, staged);
-            d.end_command_buffer(self.cb)
+            self.record(d, lane.cb, lane, staged);
+            d.end_command_buffer(lane.cb)
                 .map_err(|r| format!("vkEndCommandBuffer: {r}"))?;
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cb)];
+        }
+        self.submit_cb(d, lane)
+    }
+
+    /// Submits `lane`'s ended command buffer, signalling the next value.
+    fn submit_cb(&self, d: &ash::Device, lane: &mut Lane) -> Result<u64, String> {
+        let mut last = self
+            .submitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = *last + 1;
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(lane.cb)];
+        let signal = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.timeline)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        // SAFETY: the queue is used under `submitted` only; the command
+        // buffer is ended and stays alive until its value passes (the
+        // lane's contract); the values grow in submission order.
+        unsafe {
             d.queue_submit2(
                 self.queue,
-                &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
-                self.fence,
+                &[vk::SubmitInfo2::default()
+                    .command_buffer_infos(&cbs)
+                    .signal_semaphore_infos(&signal)],
+                vk::Fence::null(),
             )
-            .map_err(|r| format!("vkQueueSubmit2 (background): {r}"))?;
-            match d.wait_for_fences(&[self.fence], true, timeout_ns) {
-                Ok(()) => {
-                    d.reset_fences(&[self.fence])
-                        .map_err(|r| format!("vkResetFences: {r}"))?;
-                    Ok(true)
-                }
-                Err(vk::Result::TIMEOUT) => Ok(false),
-                Err(r) => Err(format!("vkWaitForFences: {r}")),
-            }
+        }
+        .map_err(|r| format!("vkQueueSubmit2 (background): {r}"))?;
+        *last = value;
+        lane.value = value;
+        Ok(value)
+    }
+
+    /// Waits, at most `timeout_ns`, until the timeline reaches `value`:
+    /// `Ok(true)` once it has, `Ok(false)` on a timeout (the batch may
+    /// still run: its lane must not be used again, nor freed).
+    pub fn wait(&self, dev: &Device, value: u64, timeout_ns: u64) -> Result<bool, String> {
+        let sems = [self.timeline];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&values);
+        // SAFETY: our semaphore.
+        match unsafe { dev.device.wait_semaphores(&info, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(r) => Err(format!("vkWaitSemaphores: {r}")),
         }
     }
 
-    /// Whether a stream could ever fit a batch alone ([`fits_alone`]).
-    pub fn fits(&self, s: &Stream) -> bool {
-        fits_alone(s.src.len(), s.records(), self.input.size, self.slab.size)
+    /// The timeline value the card has reached.
+    pub fn completed(&self, dev: &Device) -> Result<u64, String> {
+        // SAFETY: our semaphore.
+        unsafe { dev.device.get_semaphore_counter_value(self.timeline) }
+            .map_err(|r| format!("vkGetSemaphoreCounterValue: {r}"))
     }
 
-    /// Writes the first streams of `streams` that fit into the input buffer
-    /// (at least one, if it fits alone; at most [`MAX_STREAMS`]), for
-    /// `want`. The previous batch must have finished on the card.
+    /// The timeline semaphore: a reader of the slab on another queue waits
+    /// on it for the value of the batch that wrote what it reads
+    /// (`crate::produced`).
+    pub fn timeline(&self) -> vk::Semaphore {
+        self.timeline
+    }
+
+    /// The last value handed to Vulkan.
+    pub fn last_submitted(&self) -> u64 {
+        *self
+            .submitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs a staged batch on the decoder's own lane and waits for it, at
+    /// most `timeout_ns`: `Ok(true)` once done (read its blocks or
+    /// records), `Ok(false)` on a timeout (the batch may still run: the
+    /// decoder must not be used again, nor destroyed).
+    pub fn run(&mut self, dev: &Device, staged: &Staged, timeout_ns: u64) -> Result<bool, String> {
+        let mut lane = self.lane.take().ok_or("the decoder has no lane of its own")?;
+        let submitted = self.submit(dev, &mut lane, staged);
+        self.lane = Some(lane);
+        let value = submitted?;
+        self.wait(dev, value, timeout_ns)
+    }
+
+    /// Whether a stream could ever fit a batch of the own lane alone
+    /// ([`fits_alone`]).
+    pub fn fits(&self, s: &Stream) -> bool {
+        self.lane.as_ref().is_some_and(|l| self.fits_lane(l, s))
+    }
+
+    /// Whether a stream could ever fit a batch of `lane` alone.
+    pub fn fits_lane(&self, lane: &Lane, s: &Stream) -> bool {
+        fits_alone(
+            s.src.len(),
+            s.records(),
+            lane.input.size,
+            lane.output.size.min(self.slab.size),
+        )
+    }
+
+    /// Writes the first streams of `streams` that fit into the own lane's
+    /// input buffer (at least one, if it fits alone; at most
+    /// [`MAX_STREAMS`]), for `want`. The previous batch must have finished
+    /// on the card.
     pub fn stage(&mut self, streams: &[Stream], want: Want) -> Staged {
         self.stage_at(streams, want, 0)
     }
@@ -844,105 +1068,59 @@ impl BcpackGpu {
     /// [`BcpackGpu::stage`], the batch's bytes from slab offset `base` (a
     /// multiple of 4; what fits in the rest of the slab: maybe no stream).
     pub fn stage_at(&mut self, streams: &[Stream], want: Want, base: u64) -> Staged {
-        let base = base.min(self.slab.size) & !3;
-        let room = self.slab.size - base;
-        let headers = (HEADER_WORDS + U_HEADER_WORDS) * 4;
-        // What a stream leaves in the slab.
-        let out_bytes = |s: &Stream| match want {
-            Want::Records => s.records().next_multiple_of(4),
-            Want::Blocks => s.block_bytes(),
-        };
-        let mut n = streams.len().min(MAX_STREAMS);
-        loop {
-            let src: usize = streams[..n]
-                .iter()
-                .map(|s| s.src.len().next_multiple_of(4))
-                .sum();
-            let out: usize = streams[..n].iter().map(out_bytes).sum();
-            if ((n * headers + src) as u64 <= self.input.size && (n * 4 + out) as u64 <= room)
-                || n == 0
-            {
-                break;
-            }
-            n -= 1;
-        }
-        let input = self.input.mapped;
-        let mut src_at = n * headers;
-        let mut out_at = n * 4;
-        let mut out = Vec::with_capacity(n);
-        // The unpack headers by format (a dispatch a format): stream i's at
-        // `slot[i]`.
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&i| format_index(streams[i].bc));
-        let mut slot = vec![0; n];
-        let mut groups: Vec<(usize, u32, u32)> = Vec::new();
-        for (k, &i) in order.iter().enumerate() {
-            slot[i] = k;
-            let f = format_index(streams[i].bc);
-            match groups.last_mut() {
-                Some(g) if g.0 == f => g.2 += 1,
-                _ => groups.push((f, k as u32, 1)),
-            }
-        }
-        for (i, s) in streams[..n].iter().enumerate() {
-            let h = header(s, src_at as u32, out_at as u32, i as u32);
-            let u: [u32; U_HEADER_WORDS] = [
-                out_at as u32,
-                s.blocks as u32,
-                u32::from(s.bc),
-                out_at as u32,
-                dictionary_at(s.bc) as u32,
-                state_words(s.bc) as u32,
-                i as u32,
-                i as u32,
-            ];
-            // SAFETY: inside the mapping (checked above); the card is done
-            // with the previous batch (the caller's contract).
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    h.as_ptr().cast::<u8>(),
-                    input.add(i * HEADER_WORDS * 4),
-                    HEADER_WORDS * 4,
-                );
-                std::ptr::copy_nonoverlapping(
-                    u.as_ptr().cast::<u8>(),
-                    input.add(n * HEADER_WORDS * 4 + slot[i] * U_HEADER_WORDS * 4),
-                    U_HEADER_WORDS * 4,
-                );
-                std::ptr::copy_nonoverlapping(s.src.as_ptr(), input.add(src_at), s.src.len());
-            }
-            out.push((
-                out_at,
-                match want {
-                    Want::Records => s.records(),
-                    Want::Blocks => s.block_bytes(),
-                },
-            ));
-            src_at += s.src.len().next_multiple_of(4);
-            out_at += out_bytes(s);
-        }
-        Staged {
-            streams: n,
-            in_bytes: src_at as u64,
-            out,
-            out_end: out_at as u64,
-            want,
-            base,
-            groups,
-        }
+        let slab = self.slab.size;
+        let lane = self.lane.as_mut().expect("the decoder's own lane");
+        stage_into(slab, lane, streams, want, base)
     }
 
-    /// Records the batch: the input copied to the card's memory (if it has
-    /// a copy), the program (a dispatch a format, a workgroup a stream; for
-    /// [`Want::Records`] one dispatch of the lane stage alone), and the slab
-    /// copied back for the host. [`BcpackGpu::run`] does this on its own
-    /// command buffer; tests record into theirs.
+    /// [`BcpackGpu::stage_at`] into `lane`'s input (its last batch must
+    /// have finished on the card). The batch's slab span is at most the
+    /// lane's output.
+    pub fn stage_lane(&self, lane: &mut Lane, streams: &[Stream], want: Want, base: u64) -> Staged {
+        stage_into(self.slab.size, lane, streams, want, base)
+    }
+
+    /// `VICTORY_VK_DS_RAW_VRAM`: `bytes` (a DirectStorage read that needs
+    /// no decode) staged in `lane`'s input, for a copy into the slab from
+    /// `base` ([`Want::Raw`]); `None` if they do not fit the lane or the
+    /// rest of the slab.
+    pub fn stage_raw(&self, lane: &mut Lane, bytes: &[u8], base: u64) -> Option<Staged> {
+        let base = base.min(self.slab.size) & !3;
+        let len = bytes.len() as u64;
+        if len == 0
+            || len > lane.input.size
+            || len > lane.output.size
+            || base + len.next_multiple_of(4) > self.slab.size
+        {
+            return None;
+        }
+        // SAFETY: inside the mapping (checked above); the lane's last batch
+        // has finished (the caller's contract).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), lane.input.mapped, bytes.len()) };
+        Some(Staged {
+            streams: 1,
+            in_bytes: len,
+            out: vec![(0, bytes.len())],
+            out_end: len.next_multiple_of(4),
+            want: Want::Raw,
+            base,
+            groups: Vec::new(),
+        })
+    }
+
+    /// Records the batch: the input copied to the card's memory (if the
+    /// lane has a copy there), the program (a dispatch a format, a
+    /// workgroup a stream; for [`Want::Records`] one dispatch of the lane
+    /// stage alone), and the slab copied back to the lane's output for the
+    /// host. ([`Want::Raw`]: the input copied into the slab, and back.)
+    /// [`BcpackGpu::submit`] does this on the lane's command buffer; tests
+    /// record into theirs.
     ///
     /// # Safety
     /// `cb` is recording on `d`, the device the decoder was made on; the
-    /// batch's work must finish before the next [`BcpackGpu::stage`],
-    /// [`BcpackGpu::records`] or [`BcpackGpu::blocks`].
-    pub unsafe fn record(&self, d: &ash::Device, cb: vk::CommandBuffer, staged: &Staged) {
+    /// batch's work must finish before the lane's next stage, or a read of
+    /// its blocks or records.
+    pub unsafe fn record(&self, d: &ash::Device, cb: vk::CommandBuffer, lane: &Lane, staged: &Staged) {
         if staged.streams == 0 {
             return;
         }
@@ -950,40 +1128,59 @@ impl BcpackGpu {
         let headers = n * HEADER_WORDS as u32;
         // SAFETY: per the contract above; the buffers are ours and alive.
         unsafe {
-            if let Some(dev_in) = &self.input_dev {
+            if staged.want == Want::Raw {
+                // Earlier batches' copies out of the span, before this one
+                // writes it (their compute writes are ordered by the
+                // caller's ring: the span is not theirs any more).
+                dependency(d, cb, Dep::CopyToCopy);
+                let region = [vk::BufferCopy::default()
+                    .dst_offset(staged.base)
+                    .size(staged.in_bytes)];
+                d.cmd_copy_buffer(cb, lane.input.buffer, self.slab.buffer, &region);
+                dependency(d, cb, Dep::CopyToCopy);
+                let region = [vk::BufferCopy::default()
+                    .src_offset(staged.base)
+                    .size(staged.in_bytes)];
+                d.cmd_copy_buffer(cb, self.slab.buffer, lane.output.buffer, &region);
+                dependency(d, cb, Dep::CopyToHost);
+                return;
+            }
+            if let Some(dev_in) = &lane.input_dev {
                 let region = [vk::BufferCopy::default().size(staged.in_bytes)];
-                d.cmd_copy_buffer(cb, self.input.buffer, dev_in.buffer, &region);
+                d.cmd_copy_buffer(cb, lane.input.buffer, dev_in.buffer, &region);
                 dependency(d, cb, Dep::CopiedToCompute);
             }
             match staged.want {
-                Want::Records => self.dispatch(d, cb, self.records, headers, n, staged.base),
+                Want::Records => self.dispatch(d, cb, lane, self.records, headers, n, staged.base),
                 Want::Blocks => {
                     for &(f, first, count) in &staged.groups {
                         let at = headers + first * U_HEADER_WORDS as u32;
-                        self.dispatch(d, cb, self.blocks[f], at, count, staged.base);
+                        self.dispatch(d, cb, lane, self.blocks[f], at, count, staged.base);
                     }
                 }
+                Want::Raw => unreachable!("recorded above"),
             }
-            dependency(d, cb, Dep::Published);
-            self.copy_back_from(d, cb, staged.base, staged.out_end);
+            self.copy_back_from(d, cb, lane, staged.base, staged.out_end);
         }
     }
 
     /// `count` workgroups of `pipeline` on the unpack headers from word
-    /// `headers` of the input (the card's copy, if any).
+    /// `headers` of `lane`'s input (the card's copy, if any).
     ///
     /// # Safety
     /// As [`BcpackGpu::record`].
+    #[allow(clippy::too_many_arguments)]
     unsafe fn dispatch(
         &self,
         d: &ash::Device,
         cb: vk::CommandBuffer,
+        lane: &Lane,
         pipeline: vk::Pipeline,
         headers: u32,
         count: u32,
         base: u64,
     ) {
-        let input = self.input_dev.as_ref().unwrap_or(&self.input);
+        let input = lane.input_dev.as_ref().unwrap_or(&lane.input);
         let mut p = [0u8; PUSH_BYTES as usize];
         for (i, a) in [
             self.tables.address,
@@ -1006,57 +1203,120 @@ impl BcpackGpu {
         }
     }
 
-    /// The slab's first `bytes` copied to the output, for the host.
+    /// The slab's `bytes` from `base` copied to `lane`'s output's start.
     ///
     /// # Safety
     /// As [`BcpackGpu::record`].
-    #[cfg(test)]
-    unsafe fn copy_back(&self, d: &ash::Device, cb: vk::CommandBuffer, bytes: u64) {
-        // SAFETY: per the contract above.
-        unsafe { self.copy_back_from(d, cb, 0, bytes) }
-    }
-
-    /// The slab's `bytes` from `base` copied to the output's start.
-    ///
-    /// # Safety
-    /// As [`BcpackGpu::record`].
-    unsafe fn copy_back_from(&self, d: &ash::Device, cb: vk::CommandBuffer, base: u64, bytes: u64) {
+    unsafe fn copy_back_from(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        lane: &Lane,
+        base: u64,
+        bytes: u64,
+    ) {
         // SAFETY: per the contract above.
         unsafe {
             dependency(d, cb, Dep::ComputeToCopy);
             let region = [vk::BufferCopy::default().src_offset(base).size(bytes)];
-            d.cmd_copy_buffer(cb, self.slab.buffer, self.output.buffer, &region);
+            d.cmd_copy_buffer(cb, self.slab.buffer, lane.output.buffer, &region);
             dependency(d, cb, Dep::CopyToHost);
         }
     }
 
-    /// Stream `i`'s result word and bytes at `(at, len)` of the output, or
-    /// `None` if the card failed the stream.
-    fn read(&self, i: usize, (at, len): (usize, usize)) -> Option<&[u8]> {
-        let out = self.output.mapped;
-        // SAFETY: the batch has finished (the caller's contract); inside the
-        // mapping.
-        let failed = unsafe { out.cast::<u32>().add(i).read_volatile() } != 0;
-        if failed {
-            return None;
+    /// Copies slab bytes `[offset, offset + len)`, written by batches
+    /// already submitted (whatever their queue order: the barrier orders
+    /// the copy after them), into `lane`'s output and waits for it (at most
+    /// `timeout_ns`): the bytes, `Ok(None)` if they do not fit the lane, or
+    /// on a timeout (then the lane must not be used again). The
+    /// materialisation of a produced entry (`crate::produced`,
+    /// `VICTORY_VK_DS_EARLY`). The lane's last batch must have finished.
+    pub fn copy_out(
+        &self,
+        dev: &Device,
+        lane: &mut Lane,
+        offset: u64,
+        len: u64,
+        timeout_ns: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if len == 0 || len > lane.output.size || offset.saturating_add(len) > self.slab.size {
+            return Ok(None);
+        }
+        let d = &dev.device;
+        // SAFETY: the lane's command buffer is not pending (the caller's
+        // contract); the buffers are ours.
+        unsafe {
+            d.reset_command_pool(lane.pool, vk::CommandPoolResetFlags::empty())
+                .map_err(|r| format!("vkResetCommandPool: {r}"))?;
+            d.begin_command_buffer(
+                lane.cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|r| format!("vkBeginCommandBuffer: {r}"))?;
+            dependency(d, lane.cb, Dep::CopyToCopy);
+            self.copy_back_from(d, lane.cb, lane, offset, len);
+            d.end_command_buffer(lane.cb)
+                .map_err(|r| format!("vkEndCommandBuffer: {r}"))?;
+        }
+        let value = self.submit_cb(d, lane)?;
+        if !self.wait(dev, value, timeout_ns)? {
+            return Ok(None);
+        }
+        // SAFETY: the copy has finished; inside the mapping.
+        Ok(Some(
+            unsafe { std::slice::from_raw_parts(lane.output.mapped, len as usize) }.to_vec(),
+        ))
+    }
+
+    /// Stream `i`'s result word and bytes at `(at, len)` of `lane`'s
+    /// output, or `None` if the card failed the stream.
+    fn read<'a>(&self, lane: &'a Lane, staged: &Staged, i: usize) -> Option<&'a [u8]> {
+        let (at, len) = staged.out[i];
+        let out = lane.output.mapped;
+        if staged.want != Want::Raw {
+            // SAFETY: the batch has finished (the caller's contract); inside
+            // the mapping.
+            let failed = unsafe { out.cast::<u32>().add(i).read_volatile() } != 0;
+            if failed {
+                return None;
+            }
         }
         // SAFETY: as above.
         Some(unsafe { std::slice::from_raw_parts(out.add(at), len) })
     }
 
-    /// Stream `i`'s records once a [`Want::Records`] batch has finished on
-    /// the card, or `None` if the card found the stream corrupt.
+    /// Stream `i`'s records once a [`Want::Records`] batch of the own lane
+    /// has finished on the card, or `None` if the card found the stream
+    /// corrupt.
     pub fn records(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
-        assert_eq!(staged.want, Want::Records);
-        self.read(i, staged.out[i])
+        self.lane_records(self.lane.as_ref().expect("the decoder's own lane"), staged, i)
     }
 
-    /// Stream `i`'s BC blocks once a [`Want::Blocks`] batch has finished on
-    /// the card, or `None` if the card failed the stream (decode it on the
-    /// CPU, which reports the error).
+    /// Stream `i`'s BC blocks once a [`Want::Blocks`] batch of the own lane
+    /// has finished on the card, or `None` if the card failed the stream
+    /// (decode it on the CPU, which reports the error).
     pub fn blocks(&self, staged: &Staged, i: usize) -> Option<&[u8]> {
+        self.lane_blocks(self.lane.as_ref().expect("the decoder's own lane"), staged, i)
+    }
+
+    /// [`BcpackGpu::records`] of a batch of `lane`.
+    pub fn lane_records<'a>(&self, lane: &'a Lane, staged: &Staged, i: usize) -> Option<&'a [u8]> {
+        assert_eq!(staged.want, Want::Records);
+        self.read(lane, staged, i)
+    }
+
+    /// [`BcpackGpu::blocks`] of a batch of `lane`.
+    pub fn lane_blocks<'a>(&self, lane: &'a Lane, staged: &Staged, i: usize) -> Option<&'a [u8]> {
         assert_eq!(staged.want, Want::Blocks);
-        self.read(i, staged.out[i])
+        self.read(lane, staged, i)
+    }
+
+    /// The bytes a [`Want::Raw`] batch of `lane` copied into the slab, as
+    /// the card has them (read back).
+    pub fn lane_raw<'a>(&self, lane: &'a Lane, staged: &Staged) -> Option<&'a [u8]> {
+        assert_eq!(staged.want, Want::Raw);
+        self.read(lane, staged, 0)
     }
 
     /// The slab: its buffer, device address and size (`crate::produced`).
@@ -1076,30 +1336,115 @@ impl BcpackGpu {
     }
 
     /// # Safety
-    /// No pending work uses the decoder.
+    /// No pending work uses the decoder (every value submitted has passed,
+    /// and every lane made by [`BcpackGpu::new_lane`] was freed first).
     pub unsafe fn destroy(&self, dev: &Device) {
         // SAFETY: per the contract above.
         unsafe {
+            if let Some(lane) = &self.lane {
+                self.free_lane(dev, lane);
+            }
             dev.device.destroy_pipeline(self.records, None);
             for p in self.blocks {
                 dev.device.destroy_pipeline(p, None);
             }
             dev.device.destroy_pipeline_layout(self.layout, None);
-            dev.device.destroy_fence(self.fence, None);
-            dev.device.destroy_command_pool(self.pool, None);
+            dev.device.destroy_semaphore(self.timeline, None);
         }
-        for b in [
-            &self.tables,
-            &self.unpack_tables,
-            &self.input,
-            &self.slab,
-            &self.output,
-        ] {
+        for b in [&self.tables, &self.unpack_tables, &self.slab] {
             dev.free(b);
         }
-        if let Some(b) = &self.input_dev {
-            dev.free(b);
+    }
+}
+
+/// [`BcpackGpu::stage_lane`]: the first streams that fit `lane`'s input and
+/// the slab's room from `base` (at most the lane's output) staged there.
+fn stage_into(slab: u64, lane: &mut Lane, streams: &[Stream], want: Want, base: u64) -> Staged {
+    assert!(want != Want::Raw, "a raw span is staged by `stage_raw`");
+    let base = base.min(slab) & !3;
+    let room = (slab - base).min(lane.output.size);
+    let headers = (HEADER_WORDS + U_HEADER_WORDS) * 4;
+    // What a stream leaves in the slab.
+    let out_bytes = |s: &Stream| match want {
+        Want::Records => s.records().next_multiple_of(4),
+        _ => s.block_bytes(),
+    };
+    let mut n = streams.len().min(MAX_STREAMS);
+    loop {
+        let src: usize = streams[..n]
+            .iter()
+            .map(|s| s.src.len().next_multiple_of(4))
+            .sum();
+        let out: usize = streams[..n].iter().map(out_bytes).sum();
+        if ((n * headers + src) as u64 <= lane.input.size && (n * 4 + out) as u64 <= room) || n == 0
+        {
+            break;
         }
+        n -= 1;
+    }
+    let input = lane.input.mapped;
+    let mut src_at = n * headers;
+    let mut out_at = n * 4;
+    let mut out = Vec::with_capacity(n);
+    // The unpack headers by format (a dispatch a format): stream i's at
+    // `slot[i]`.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| format_index(streams[i].bc));
+    let mut slot = vec![0; n];
+    let mut groups: Vec<(usize, u32, u32)> = Vec::new();
+    for (k, &i) in order.iter().enumerate() {
+        slot[i] = k;
+        let f = format_index(streams[i].bc);
+        match groups.last_mut() {
+            Some(g) if g.0 == f => g.2 += 1,
+            _ => groups.push((f, k as u32, 1)),
+        }
+    }
+    for (i, s) in streams[..n].iter().enumerate() {
+        let h = header(s, src_at as u32, out_at as u32, i as u32);
+        let u: [u32; U_HEADER_WORDS] = [
+            out_at as u32,
+            s.blocks as u32,
+            u32::from(s.bc),
+            out_at as u32,
+            dictionary_at(s.bc) as u32,
+            state_words(s.bc) as u32,
+            i as u32,
+            i as u32,
+        ];
+        // SAFETY: inside the mapping (checked above); the card is done
+        // with the lane's previous batch (the caller's contract).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                h.as_ptr().cast::<u8>(),
+                input.add(i * HEADER_WORDS * 4),
+                HEADER_WORDS * 4,
+            );
+            std::ptr::copy_nonoverlapping(
+                u.as_ptr().cast::<u8>(),
+                input.add(n * HEADER_WORDS * 4 + slot[i] * U_HEADER_WORDS * 4),
+                U_HEADER_WORDS * 4,
+            );
+            std::ptr::copy_nonoverlapping(s.src.as_ptr(), input.add(src_at), s.src.len());
+        }
+        out.push((
+            out_at,
+            match want {
+                Want::Records => s.records(),
+                _ => s.block_bytes(),
+            },
+        ));
+        src_at += s.src.len().next_multiple_of(4);
+        out_at += out_bytes(s);
+    }
+    Staged {
+        streams: n,
+        in_bytes: src_at as u64,
+        out,
+        out_end: out_at as u64,
+        want,
+        base,
+        groups,
     }
 }
 
@@ -1530,6 +1875,111 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// GPU BCPack v2: four lanes in flight at once, each a batch at its own
+    /// span of one slab, submitted before any is waited for. The timeline
+    /// values grow in submission order, each batch's blocks are the CPU's,
+    /// a span read back on its own (`copy_out`, the materialisation) is
+    /// the batch's, and a raw span round-trips. VVL-clean.
+    #[test]
+    fn vk_gpu_bcpack_lanes_in_flight() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let t = Tables::parse(&testing::tables()).unwrap();
+        let gpu = BcpackGpu::new_shared(dev, &t, 16 << 20).unwrap();
+        let mut lanes: Vec<Lane> = (0..4)
+            .map(|i| gpu.new_lane(dev, 2 << 20, 4 << 20, i % 2 == 0).unwrap())
+            .collect();
+        let srcs: Vec<(u8, Vec<u8>, usize)> = (0..16u64)
+            .map(|i| {
+                let bc = [1u8, 3, 5, 7][i as usize % 4];
+                let layout = Layout::of(bc).unwrap();
+                let blocks = 64 + 37 * i as usize;
+                let records = testing::random_records_seeded(
+                    layout.widths,
+                    layout.per,
+                    blocks,
+                    bc == 7,
+                    0x5eed ^ i,
+                );
+                (bc, testing::stream(&t, layout.widths, layout.per, &records), blocks)
+            })
+            .collect();
+        let streams: Vec<Stream> = srcs
+            .iter()
+            .map(|(bc, src, blocks)| Stream {
+                bc: *bc,
+                layout: Layout::of(*bc).unwrap(),
+                src,
+                blocks: *blocks,
+            })
+            .collect();
+        // Four batches of four streams, at 4 MiB apart in the slab.
+        let mut sent = Vec::new();
+        for (n, lane) in lanes.iter_mut().enumerate() {
+            let these = &streams[4 * n..4 * n + 4];
+            let staged = gpu.stage_lane(lane, these, Want::Blocks, (n as u64) << 22);
+            assert_eq!(staged.streams, 4);
+            let value = gpu.submit(dev, lane, &staged).unwrap();
+            sent.push((staged, value));
+        }
+        let values: Vec<u64> = sent.iter().map(|s| s.1).collect();
+        assert!(values.windows(2).all(|w| w[1] == w[0] + 1), "{values:?}");
+        assert_eq!(gpu.last_submitted(), values[3]);
+        // Waited for in reverse: a later value covers nothing earlier, each
+        // is its own.
+        for (n, (staged, value)) in sent.iter().enumerate().rev() {
+            assert!(gpu.wait(dev, *value, 10_000_000_000).unwrap());
+            for i in 0..4 {
+                let s = &streams[4 * n + i];
+                let mut want = vec![0u8; s.block_bytes()];
+                bcpack::decode(s.bc, s.src, &mut want, &t).unwrap();
+                let got = gpu.lane_blocks(&lanes[n], staged, i).unwrap();
+                assert!(got == want.as_slice(), "batch {n} stream {i}");
+                let (offset, len) = BcpackGpu::slot(staged, i);
+                assert!(offset >= (n as u64) << 22 && offset + len <= ((n as u64) + 1) << 22);
+            }
+        }
+        assert!(gpu.completed(dev).unwrap() >= values[3]);
+        // The materialisation: a slot read back alone, on another lane.
+        let (offset, len) = BcpackGpu::slot(&sent[2].0, 1);
+        let got = gpu
+            .copy_out(dev, &mut lanes[0], offset, len, 10_000_000_000)
+            .unwrap()
+            .unwrap();
+        let s = &streams[9];
+        let mut want = vec![0u8; s.block_bytes()];
+        bcpack::decode(s.bc, s.src, &mut want, &t).unwrap();
+        assert!(got == want);
+        // A raw span (no decode) into the slab and back.
+        let raw: Vec<u8> = (0..70_001u32).map(|i| (i * 7 + 3) as u8).collect();
+        let staged = gpu.stage_raw(&mut lanes[1], &raw, 12 << 20).unwrap();
+        let value = gpu.submit(dev, &mut lanes[1], &staged).unwrap();
+        assert!(gpu.wait(dev, value, 10_000_000_000).unwrap());
+        assert_eq!(gpu.lane_raw(&lanes[1], &staged).unwrap(), raw.as_slice());
+        let back = gpu
+            .copy_out(dev, &mut lanes[3], 12 << 20, raw.len() as u64, 10_000_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(back, raw);
+        // Too long for the lane, or past the slab: nothing.
+        assert!(gpu.stage_raw(&mut lanes[1], &raw, (16 << 20) - 1024).is_none());
+        assert_eq!(
+            gpu.copy_out(dev, &mut lanes[3], 0, 5 << 20, 1_000_000_000)
+                .unwrap(),
+            None
+        );
+        // SAFETY: every value submitted has passed.
+        unsafe {
+            for lane in &lanes {
+                gpu.free_lane(dev, lane);
+            }
+            gpu.destroy(dev);
+        }
+        k.vvl_check().unwrap();
+    }
+
     /// The unpack stage alone (`SPEC_MODE` records in), on records written
     /// into the input: `(bc, records)` into each stream's blocks, or `None`
     /// if it failed.
@@ -1546,7 +1996,7 @@ mod tests {
         let pipelines = compute_pipelines(d, gpu.layout, &spv::SPIRV, &specs).unwrap();
         let n = items.len();
         let headers = n * U_HEADER_WORDS * 4;
-        let input = gpu.input.mapped;
+        let input = gpu.lane.as_ref().unwrap().input.mapped;
         // Input: the unpack headers (items come a format at a time), then
         // the records; slab: n result words, then the blocks.
         let mut rec_at = headers;
@@ -1584,44 +2034,51 @@ mod tests {
                 _ => groups.push((f, i as u32, 1)),
             }
         }
-        let dev_in = gpu.input_dev.as_ref().unwrap();
-        // SAFETY: the decoder's own command buffer, idle; our buffers.
+        let mut lane = gpu.lane.take().unwrap();
+        let dev_in = lane.input_dev.as_ref().unwrap();
+        // SAFETY: the decoder's own lane, idle; our buffers.
         unsafe {
-            d.reset_command_pool(gpu.pool, vk::CommandPoolResetFlags::empty())
+            d.reset_command_pool(lane.pool, vk::CommandPoolResetFlags::empty())
                 .unwrap();
-            d.begin_command_buffer(gpu.cb, &vk::CommandBufferBeginInfo::default())
+            d.begin_command_buffer(lane.cb, &vk::CommandBufferBeginInfo::default())
                 .unwrap();
-            let cb = gpu.cb;
+            let cb = lane.cb;
             d.cmd_copy_buffer(
                 cb,
-                gpu.input.buffer,
+                lane.input.buffer,
                 dev_in.buffer,
                 &[vk::BufferCopy::default().size(rec_at as u64)],
             );
             dependency(d, cb, Dep::CopiedToCompute);
             for &(f, first, count) in &groups {
                 let at = first * U_HEADER_WORDS as u32;
-                gpu.dispatch(d, cb, pipelines[f], at, count, 0);
+                gpu.dispatch(d, cb, &lane, pipelines[f], at, count, 0);
             }
-            gpu.copy_back(d, cb, block_at as u64);
+            gpu.copy_back_from(d, cb, &lane, 0, block_at as u64);
             d.end_command_buffer(cb).unwrap();
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            d.queue_submit2(
-                gpu.queue,
-                &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
-                gpu.fence,
-            )
-            .unwrap();
-            d.wait_for_fences(&[gpu.fence], true, 10_000_000_000)
-                .unwrap();
-            d.reset_fences(&[gpu.fence]).unwrap();
+        }
+        let value = gpu.submit_cb(d, &mut lane).unwrap();
+        assert!(gpu.wait(dev, value, 10_000_000_000).unwrap());
+        // SAFETY: waited for.
+        unsafe {
             for p in pipelines {
                 d.destroy_pipeline(p, None);
             }
         }
-        (0..n)
-            .map(|i| gpu.read(i, blocks[i]).map(<[u8]>::to_vec))
-            .collect()
+        let staged = Staged {
+            streams: n,
+            in_bytes: rec_at as u64,
+            out: blocks,
+            out_end: block_at as u64,
+            want: Want::Blocks,
+            base: 0,
+            groups: Vec::new(),
+        };
+        let got = (0..n)
+            .map(|i| gpu.lane_blocks(&lane, &staged, i).map(<[u8]>::to_vec))
+            .collect();
+        gpu.lane = Some(lane);
+        got
     }
 
     /// Records for the shipped tables' unpack: every format, block counts
@@ -1758,7 +2215,7 @@ mod tests {
                     best[w] = best[w].min(t0.elapsed().as_secs_f64() * 1e3);
                     assert!((0..streams.len()).all(|i| match want {
                         Want::Records => gpu.records(&staged, i).is_some(),
-                        Want::Blocks => gpu.blocks(&staged, i).is_some(),
+                        _ => gpu.blocks(&staged, i).is_some(),
                     }));
                 }
             }
