@@ -365,6 +365,34 @@ struct CopyOp {
     len: u64,
 }
 
+/// T3.2 Phase 0: `[0x…:MB/f …]`, the class A buckets the released lists
+/// named most a frame since the last line (`off` without `VICTORY_VK_NAMED_A=1`).
+fn t32_named_a(engine: &victory_mem::Engine) -> String {
+    if !crate::vram::named_a_on() {
+        return "off".into();
+    }
+    let (buckets, frames) = engine.take_named_class_a();
+    crate::vram::named_a_format(&buckets, frames)
+}
+
+/// The class C texture refresh (`VICTORY_VK_CLASS_C_TEX=copy`) and the
+/// texture-guard refusals by class: `n/MB` marked, all time.
+fn t32_class_c(engine: &victory_mem::Engine) -> String {
+    let c = engine.class_c_counters();
+    format!(
+        "{}/{}MB tex={} capped={} card_subs={} cpu_mb={} refused_a={} refused_c={} refused_none={}",
+        c.marks,
+        c.bytes >> 20,
+        c.registered,
+        c.capped,
+        crate::vram::CLASS_C_CARD_SUBS.load(Ordering::Relaxed),
+        crate::vram::CLASS_C_CPU_BYTES.load(Ordering::Relaxed) >> 20,
+        c.refused[0],
+        c.refused[1],
+        c.refused[2],
+    )
+}
+
 /// The budget's reclaim of cold class B pages (main 12-03, run 1190: nothing
 /// called `Engine::reclaim_sections`, so the pool kept every page the card
 /// ever named: 0.2 to 6.9 GB in 420 frames, device use 18.9 GB of a 16 GB
@@ -413,6 +441,15 @@ fn reclaim_cold(
         }
     });
     let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    // T3.2 Phase 0 and the class C texture refresh: the engine's switches,
+    // set at the first release (both off by default).
+    static T32: std::sync::Once = std::sync::Once::new();
+    T32.call_once(|| {
+        engine.set_named_meter(crate::vram::named_a_on());
+        if crate::vram::class_c_tex_copy() {
+            engine.set_class_c_refresh(crate::vram::class_c_tex_cap());
+        }
+    });
     // Every 10 s: our live card memory by allocator, beside the driver's use.
     static REPORT_MS: AtomicU64 = AtomicU64::new(0);
     let rep = REPORT_MS.load(Ordering::Relaxed);
@@ -457,6 +494,9 @@ fn reclaim_cold(
             sysmem = %crate::vram::sys_report(),
             named_sites = %crate::vram::named_sites_report(),
             hot_top = %engine.hot_report(),
+            named_a = %t32_named_a(engine),
+            rv_ring = %crate::list::rv_ring::report(frame),
+            class_c_tex = %t32_class_c(engine),
             sub_phases = %take_rel_sub_report(),
             "vk card memory by allocator"
         );

@@ -247,6 +247,8 @@ impl Card for BackendCard {
             address: bar.address,
             size: len,
         };
+        // T3.2: class C texture uploads read the arena on the card.
+        victory_vk::vram::bar_home_add(bar.at, bar.len, bar.address);
         Ok(self.keep(vk, Object::Bar(bar)))
     }
     fn import_ring_vram(
@@ -290,7 +292,11 @@ impl Card for BackendCard {
         let retire = self.backend.submit.retire();
         match obj {
             Some(Object::Import(i)) => i.retire(&self.backend.dev, retire, last),
-            Some(Object::Bar(b)) => b.retire(&self.backend.dev, retire, last),
+            Some(Object::Bar(b)) => {
+                // Before the retire: no new upload reads it from now on.
+                victory_vk::vram::bar_home_remove(b.at);
+                b.retire(&self.backend.dev, retire, last)
+            }
             Some(Object::RingVram(rv)) => rv.retire(&self.backend.dev, retire, last),
             None => {}
         }

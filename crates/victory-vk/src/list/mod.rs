@@ -37,6 +37,7 @@
 pub mod card_time;
 pub mod indirect;
 mod programs;
+pub mod rv_ring;
 #[cfg(test)]
 mod test_shaders;
 
@@ -596,9 +597,14 @@ pub struct CmdArena {
     /// The arena's set-2 rings (D3, main 12-02): host-visible buffers of
     /// root-view records ([`Recorder`]'s bounded root views, one
     /// `RootViewLayout::size` each), made on demand; `rv_at` is the one new
-    /// records come from now (checkout resets them all).
+    /// records come from now (checkout resets them all). Under
+    /// `VICTORY_VK_RV_RING=global` (T3.2 A1, [`rv_ring`]) they are chunks of
+    /// the pool's global ring, plus host rings of the arena's own only when
+    /// that ring is full.
     rv_rings: Vec<RvRing>,
     rv_at: usize,
+    /// The pool's global set-2 ring (global mode only).
+    rv_global: Option<Arc<rv_ring::GlobalRing>>,
     /// Draws and dispatches of the last recording (`VICTORY_VK_CMD_POOL=trim`
     /// releases a big one's memory at the next reset).
     recorded: u32,
@@ -609,9 +615,21 @@ pub struct CmdArena {
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
 /// `descriptorBufferOffsetAlignment`, reset when its arena is reused.
 struct RvRing {
-    buf: crate::device::Buf,
+    mem: RvMem,
     used: u64,
 }
+
+/// Where an [`RvRing`]'s bytes are.
+enum RvMem {
+    /// A host-visible buffer of the arena's own.
+    Own(crate::device::Buf),
+    /// Chunk `id` of the pool's global ring (`CmdArena::rv_global`).
+    Chunk(u32),
+}
+
+/// The key of the global ring's buffer in `RvRec::ring` (every chunk is in
+/// the same buffer, so a record stays usable across chunks).
+const RV_KEY_GLOBAL: usize = usize::MAX;
 
 /// The smallest clamp ring, bytes (Wave 34: 16 KiB instead of 1 MiB saves
 /// ~545 MB VRAM across ~550 command-list arenas while still holding ~500
@@ -638,7 +656,10 @@ impl RvRing {
             )
             .map_err(Error::Other)?;
         buf.words().fill(0);
-        Ok(RvRing { buf, used: 0 })
+        Ok(RvRing {
+            mem: RvMem::Own(buf),
+            used: 0,
+        })
     }
 }
 
@@ -662,9 +683,95 @@ impl CmdArena {
             table_rows: 0,
             rv_rings: Vec::new(),
             rv_at: 0,
+            rv_global: None,
             recorded: 0,
             reuses: 0,
         }
+    }
+
+    /// Ring `r`'s (buffer address, base offset in that buffer, bytes,
+    /// mapping of its first byte).
+    fn rv_geom(&self, r: &RvRing) -> Result<(vk::DeviceAddress, u64, u64, *mut u8)> {
+        match &r.mem {
+            RvMem::Own(b) => Ok((b.address, 0, b.size, b.mapped)),
+            RvMem::Chunk(id) => {
+                let g = self
+                    .rv_global
+                    .as_ref()
+                    .ok_or_else(|| Error::Other("set-2 chunk without its ring".into()))?;
+                Ok((
+                    g.address(),
+                    g.alloc.offset(*id),
+                    g.alloc.chunk_size(),
+                    g.chunk_ptr(*id),
+                ))
+            }
+        }
+    }
+
+    /// The key of the buffer ring `i` is in (`RvRec::ring`): its index for a
+    /// ring of the arena's own (as before), [`RV_KEY_GLOBAL`] for a chunk.
+    fn rv_key_of(&self, i: usize) -> usize {
+        match self.rv_rings.get(i).map(|r| &r.mem) {
+            Some(RvMem::Chunk(_)) => RV_KEY_GLOBAL,
+            _ => i,
+        }
+    }
+
+    /// A new ring at the end for records of `record` bytes: a chunk of the
+    /// global ring when there is one with room (and the record fits a
+    /// chunk), else a host ring of the arena's own, doubling each overflow
+    /// ring up to 2 MiB so heavy arenas don't accumulate dozens of tiny
+    /// 64 KiB allocations.
+    fn rv_grow(&mut self, dev: &crate::device::Device, record: u64) -> Result<()> {
+        if let Some(g) = &self.rv_global {
+            if record <= g.alloc.chunk_size() {
+                if let Some(id) = g.alloc.alloc() {
+                    self.rv_rings.push(RvRing {
+                        mem: RvMem::Chunk(id),
+                        used: 0,
+                    });
+                    return Ok(());
+                }
+            }
+            rv_ring::OVERFLOW_RINGS.fetch_add(1, Ordering::Relaxed);
+        }
+        let want = self
+            .rv_rings
+            .iter()
+            .rev()
+            .find_map(|r| match &r.mem {
+                RvMem::Own(b) => Some((b.size / 2).max(record)),
+                RvMem::Chunk(_) => None,
+            })
+            .unwrap_or(record)
+            .min(512 << 10);
+        self.rv_rings.push(RvRing::new(dev, want.max(record))?);
+        Ok(())
+    }
+
+    /// Global mode: the arena's chunks go back to the ring (the card is done
+    /// with its list: the arena came back from the retire queue, or its list
+    /// was never submitted). Its own overflow rings stay until the next
+    /// checkout, which has the device.
+    fn rv_return_chunks(&mut self) {
+        let Some(g) = &self.rv_global else {
+            return;
+        };
+        let ids: Vec<u32> = self
+            .rv_rings
+            .iter()
+            .filter_map(|r| match r.mem {
+                RvMem::Chunk(id) => Some(id),
+                RvMem::Own(_) => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        g.alloc.free(&ids);
+        self.rv_rings.retain(|r| matches!(r.mem, RvMem::Own(_)));
+        self.rv_at = 0;
     }
 
     /// The device address of the set-2 ring new records come from (D3), made
@@ -672,18 +779,21 @@ impl CmdArena {
     /// `HeapAddrs::bind_all` binds as buffer 2.
     fn rv_address(&mut self, dev: &crate::device::Device, size: u64) -> Result<vk::DeviceAddress> {
         if self.rv_rings.is_empty() {
-            self.rv_rings.push(RvRing::new(dev, size)?);
+            self.rv_grow(dev, size)?;
             self.rv_at = 0;
         }
-        self.rv_rings
+        let r = self
+            .rv_rings
             .get(self.rv_at)
-            .map(|r| r.buf.address)
-            .ok_or_else(|| Error::Other("set-2 ring missing".into()))
+            .ok_or_else(|| Error::Other("set-2 ring missing".into()))?;
+        Ok(self.rv_geom(r)?.0)
     }
 
     /// Wave 26: allocate a new set-2 record of `shadow.len()` bytes at `align`
     /// and write-only stream `shadow` (L1-cached CPU RAM) into the WC ring,
-    /// avoiding any read from write-combined GPU memory.
+    /// avoiding any read from write-combined GPU memory. Returns the key of
+    /// the record's buffer (`rv_key_of`) and its offset in that buffer (what
+    /// `set_root_views` sets).
     fn rv_record_from_shadow(
         &mut self,
         dev: &crate::device::Device,
@@ -693,34 +803,39 @@ impl CmdArena {
         let size = shadow.len() as u64;
         let align = align.max(1);
         let (ring, at) = loop {
-            let Some(r) = self.rv_rings.get_mut(self.rv_at) else {
-                // Double each overflow ring up to 2 MiB so heavy arenas don't
-                // accumulate dozens of tiny 64 KiB allocations.
-                let want = self
-                    .rv_rings
-                    .last()
-                    .map_or(size, |prev| (prev.buf.size / 2).max(size))
-                    .min(512 << 10);
-                self.rv_rings.push(RvRing::new(dev, want)?);
+            let Some(r) = self.rv_rings.get(self.rv_at) else {
+                self.rv_grow(dev, size)?;
                 continue;
             };
-            let at = r.used.next_multiple_of(align);
-            if at + size <= r.buf.size {
-                r.used = at + size;
+            let (_, base, bytes, _) = self.rv_geom(r)?;
+            // Aligned in the buffer: a chunk's base is a multiple of the
+            // chunk size, so of any alignment up to it; past that, the
+            // absolute offset decides.
+            let at = (base + r.used).next_multiple_of(align) - base;
+            if at + size <= bytes {
+                self.rv_rings[self.rv_at].used = at + size;
                 break (self.rv_at, at);
             }
             self.rv_at += 1;
         };
-        let dst = self.rv_rings[ring].buf.mapped;
+        let (_, base, _, dst) = self.rv_geom(&self.rv_rings[ring])?;
         if dst.is_null() {
             return Err(Error::Other("set-2 ring is not mapped".into()));
         }
-        // SAFETY: `shadow.len()` bytes inside the mapped ring (checked above),
-        // allocated once and ours alone; write-only streaming copy from cached RAM.
+        // SAFETY: `shadow.len()` bytes inside the mapped ring or chunk
+        // (checked above), allocated once and ours alone until the arena
+        // comes back; write-only streaming copy from cached RAM (no read of
+        // the write-combined mapping).
         unsafe {
             std::ptr::copy_nonoverlapping(shadow.as_ptr(), dst.add(at as usize), shadow.len());
         }
-        Ok((ring, at))
+        rv_ring::RECORD_BYTES.fetch_add(size, Ordering::Relaxed);
+        Ok((self.rv_key_of(ring), base + at))
+    }
+
+    /// The key of the buffer new records come from (`RvRec::ring`'s match).
+    fn rv_key(&self) -> usize {
+        self.rv_key_of(self.rv_at)
     }
 
     /// A slot of `max_count` records of `stride` bytes in the current clamp
@@ -860,7 +975,8 @@ impl CmdPoolMode {
 
 /// Destroys arena `a`: its pool, query pools, rings, table and marks (the
 /// card is done with it and nobody else holds it).
-fn destroy_arena(dev: &crate::device::Device, a: CmdArena) {
+fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
+    a.rv_return_chunks();
     for r in a.rings {
         r.destroy(dev);
     }
@@ -868,7 +984,9 @@ fn destroy_arena(dev: &crate::device::Device, a: CmdArena) {
         dev.free(t);
     }
     for r in &a.rv_rings {
-        dev.free(&r.buf);
+        if let RvMem::Own(b) = &r.mem {
+            dev.free(b);
+        }
     }
     if let Some(m) = a.marks {
         m.destroy(&dev.device);
@@ -908,6 +1026,9 @@ pub struct CmdArenaPool {
     mesh: Option<ash::ext::mesh_shader::Device>,
     /// The clamp program, made at the first [`CmdArenaPool::clamp`].
     clamp: OnceLock<indirect::ClampProgram>,
+    /// `VICTORY_VK_RV_RING=global` (T3.2 A1): the set-2 ring every arena
+    /// takes chunks of, made at the first checkout.
+    rv_global: rv_ring::GlobalSlot,
 }
 
 impl CmdArenaPool {
@@ -929,7 +1050,22 @@ impl CmdArenaPool {
             report_ms: AtomicU64::new(0),
             mesh,
             clamp: OnceLock::new(),
+            rv_global: rv_ring::GlobalSlot::default(),
         }
+    }
+
+    /// The global set-2 ring in global mode (made now if it is not yet), or
+    /// `None` (arena mode, or the ring could not be made).
+    fn rv_global(&self, dev: &crate::device::Device) -> Option<Arc<rv_ring::GlobalRing>> {
+        if rv_ring::mode() != rv_ring::Mode::Global {
+            return None;
+        }
+        if let Some(g) = self.rv_global.made() {
+            return Some(g.clone());
+        }
+        let g = self.rv_global.get(dev)?;
+        rv_ring::publish(&g);
+        Some(g)
     }
 
     /// Takes a free arena (resetting its pool on this thread) or makes one.
@@ -998,12 +1134,26 @@ impl CmdArenaPool {
                     a.ring_at = 0;
                     a.table_rows = 0;
                     // The previous list has run: its set-2 records are free.
+                    // Global mode: its chunks went back at `give_back`; its
+                    // own (overflow) rings go now, so the next recording
+                    // starts in the global ring again.
+                    a.rv_return_chunks();
+                    a.rv_global = self.rv_global(dev);
+                    if a.rv_global.is_some() {
+                        for r in a.rv_rings.drain(..) {
+                            if let RvMem::Own(b) = &r.mem {
+                                dev.free(b);
+                            }
+                        }
+                    }
                     // Keep only the largest ring so arenas don't hoard stacks
                     // of superseded 64 KiB rings across the run.
                     if a.rv_rings.len() > 1 {
                         let keep = a.rv_rings.pop().unwrap();
                         for r in a.rv_rings.drain(..) {
-                            dev.free(&r.buf);
+                            if let RvMem::Own(b) = &r.mem {
+                                dev.free(b);
+                            }
                         }
                         a.rv_rings.push(keep);
                     }
@@ -1039,6 +1189,7 @@ impl CmdArenaPool {
             table_rows: 0,
             rv_rings: Vec::new(),
             rv_at: 0,
+            rv_global: self.rv_global(dev),
             recorded: 0,
             reuses: 0,
         })
@@ -1049,7 +1200,11 @@ impl CmdArenaPool {
     /// `trim`: one over the free list's cap (twice the most arenas out at
     /// once in the last 10-20 s, at least 16) is destroyed instead, at the
     /// next checkout.
-    pub fn give_back(&self, a: CmdArena) {
+    pub fn give_back(&self, mut a: CmdArena) {
+        // T3.2 A1: the card is done with the arena's list, so its chunks of
+        // the global ring are free now, not when the arena is next used
+        // (arenas waiting in the free list hold none).
+        a.rv_return_chunks();
         self.live.fetch_sub(1, Ordering::Relaxed);
         let mut free = lock(&self.free);
         if self.mode == CmdPoolMode::Trim {
@@ -1133,6 +1288,11 @@ impl CmdArenaPool {
         }
         if let Some(c) = self.clamp.into_inner() {
             c.destroy(dev);
+        }
+        // Every arena is gone, so this is the last holder of the ring (the
+        // report's copy aside, which only reads counters).
+        if let Some(g) = self.rv_global.take() {
+            g.destroy(dev);
         }
     }
 }
@@ -2040,7 +2200,7 @@ impl Recorder {
                 }
             }
         }
-        let in_bound_ring = rec.have && rec.ring == arena.rv_at;
+        let in_bound_ring = rec.have && rec.ring == arena.rv_key();
         if n == 0 && in_bound_ring {
             return true;
         }

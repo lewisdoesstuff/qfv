@@ -1733,8 +1733,22 @@ pub fn prepare_upload_ring_hashed(
         // thread sat in `detile` over a class C source until the title's
         // heartbeat fired). Copy the bytes out in bulk with streaming loads
         // first, then detile from RAM.
-        for (job, g) in jobs.iter().zip(&gpu) {
-            if let Some(g) = g.as_ref().filter(|g| g.slab.is_none()) {
+        //
+        // T3.2 (`VICTORY_VK_CLASS_C_TEX=copy`): no CPU read for a GPU job
+        // at all: the detile reads the BAR arena on the card (its device
+        // address, as a BCPack slab), and a CPU job reads only its own
+        // subresource's bytes (as class B's pieces), not the whole texture.
+        let copy = crate::vram::class_c_tex_copy();
+        for (job, g) in jobs.iter().zip(gpu.iter_mut()) {
+            if let Some(g) = g.as_mut().filter(|g| g.slab.is_none()) {
+                let start = job.sub.range.start;
+                if copy
+                    && let Some(at) = crate::vram::bar_home_address(start, start + g.bytes as u64)
+                {
+                    g.slab = Some(at);
+                    crate::vram::CLASS_C_CARD_SUBS.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 // SAFETY: class C title memory at its own address, the
                 // subresource's `bytes`; the piece is ours and at least
                 // that long.
@@ -1749,7 +1763,28 @@ pub fn prepare_upload_ring_hashed(
             }
         }
         with_scratch(if any_cpu { size as usize } else { 0 }, |scratch| {
-            if any_cpu {
+            if any_cpu && copy {
+                for (job, _) in jobs.iter().zip(&gpu).filter(|(_, g)| g.is_none()) {
+                    let off = job.sub.range.start.saturating_sub(src.address);
+                    let len =
+                        (job.sub.range.end - job.sub.range.start).min(size.saturating_sub(off));
+                    if len == 0 {
+                        continue;
+                    }
+                    // SAFETY: class C title memory at its own address, the
+                    // subresource's bytes inside the texture's `size`;
+                    // `scratch` is `size` bytes, written at the same offset.
+                    unsafe {
+                        crate::mem::bar::read_bar(
+                            scratch.as_mut_ptr().add(off as usize),
+                            job.sub.range.start as usize as *const u8,
+                            len as usize,
+                        )
+                    };
+                    BAR_READ_BYTES.fetch_add(len, Ordering::Relaxed);
+                    crate::vram::CLASS_C_CPU_BYTES.fetch_add(len, Ordering::Relaxed);
+                }
+            } else if any_cpu {
                 // SAFETY: class C title memory at its own address, `size`
                 // bytes of the texture it is; `scratch` is `size` bytes.
                 unsafe {
