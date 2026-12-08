@@ -43,6 +43,7 @@ pub(crate) mod rung05;
 pub mod shader;
 pub mod submit;
 pub(crate) mod submit_core;
+pub(crate) mod submit_present;
 pub mod sync;
 pub mod testkit;
 pub mod tex;
