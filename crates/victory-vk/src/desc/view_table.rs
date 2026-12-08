@@ -617,10 +617,149 @@ impl Buffers {
     }
 }
 
+// ---- the heap's records copy --------------------------------------------------
+
+/// `t251`'s own copy of the title's view heap records, for a heap the
+/// ring's VRAM copy does not hold whole (run 1674: the heap's first 11 MB
+/// sit before the `0x8404` ring, its other 27 MB in it).
+///
+/// Card memory the host can write (ReBAR) when there is such a kind, else
+/// host memory. The host only writes it (write-combined: never read it
+/// back outside tests) and the card only reads it. The host writes the
+/// bytes the title wrote, at the sync before the submit that reads them,
+/// so the card sees what it would see reading the title's heap directly:
+/// the title does not rewrite a record that in-flight work still reads.
+pub struct HeapCopy {
+    ptr: *mut u8,
+    len: u64,
+    address: u64,
+    buf: Option<Buf>,
+    _owned: Option<Box<[u8]>>,
+}
+
+// SAFETY: plain mapped (or owned) memory. Writers write disjoint ranges or
+// are serialized by the caller (`bindless::MIRROR`'s lock).
+unsafe impl Send for HeapCopy {}
+// SAFETY: as above.
+unsafe impl Sync for HeapCopy {}
+
+impl HeapCopy {
+    /// A copy of `len` bytes on the card (ReBAR), else in host memory the
+    /// card reads.
+    pub fn new(dev: &Device, len: u64) -> crate::error::Result<HeapCopy> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let b = dev.buffer(len, usage, REBAR).or_else(|_| {
+            dev.buffer(
+                len,
+                usage,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+        });
+        let b = b.map_err(crate::error::Error::Other)?;
+        if b.mapped.is_null() {
+            dev.free(&b);
+            return Err(crate::error::Error::Other(
+                "the heap copy's memory is not mapped".into(),
+            ));
+        }
+        Ok(HeapCopy {
+            ptr: b.mapped,
+            len,
+            address: b.address,
+            buf: Some(b),
+            _owned: None,
+        })
+    }
+
+    /// A copy over plain memory (tests, the CPU set); its "device address"
+    /// is the host pointer.
+    pub fn owned(len: u64) -> HeapCopy {
+        let mut v = vec![0u8; len as usize].into_boxed_slice();
+        let ptr = v.as_mut_ptr();
+        HeapCopy {
+            ptr,
+            len,
+            address: ptr as u64,
+            buf: None,
+            _owned: Some(v),
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The copy's device address.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// Copies `bytes` to `offset`, clipped to the copy: the bytes written.
+    /// No fence: [`HeapCopy::fence`] once after a batch of writes.
+    #[inline]
+    pub fn write(&self, offset: u64, bytes: &[u8]) -> usize {
+        if offset >= self.len {
+            return 0;
+        }
+        let n = bytes.len().min((self.len - offset) as usize);
+        // SAFETY: `[offset, offset + n)` is inside the mapping; `bytes` is
+        // host memory, not the mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset as usize), n);
+        }
+        n
+    }
+
+    /// Drains the write-combined buffers (after a batch of writes, before
+    /// the submit that reads them).
+    #[inline]
+    pub fn fence() {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Reads bytes at `offset` (tests only: the mapping is write-combined).
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> usize {
+        if offset >= self.len {
+            return 0;
+        }
+        let n = out.len().min((self.len - offset) as usize);
+        // SAFETY: inside the mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.add(offset as usize), out.as_mut_ptr(), n);
+        }
+        n
+    }
+
+    /// Frees the card buffer (idle: no submission reads it any more).
+    pub fn destroy(self, dev: &Device) {
+        if let Some(b) = &self.buf {
+            dev.free(b);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_heap_copy_writes_clipped_to_its_bytes() {
+        let c = HeapCopy::owned(16);
+        assert_eq!(c.len(), 16);
+        assert_ne!(c.address(), 0);
+        assert_eq!(c.write(4, &[1, 2, 3]), 3);
+        assert_eq!(c.write(14, &[7, 8, 9]), 2, "clipped at the end");
+        assert_eq!(c.write(16, &[5]), 0, "past the end");
+        HeapCopy::fence();
+        let mut out = [0u8; 16];
+        assert_eq!(c.read(0, &mut out), 16);
+        assert_eq!(out, [0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 7, 8]);
+    }
 
     /// A clock the test moves by hand: one queue's value is enough.
     struct Fake {

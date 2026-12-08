@@ -1050,6 +1050,7 @@ fn sync_pages(pages: &[SyncPage]) {
     let mut snap = crate::vkdesc::addr_snapshot();
     let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut mirrored = false;
     for p in pages {
         // SAFETY: registered heaps are live (removed when dropped); the
         // caller holds the list's read lock until every page is done.
@@ -1078,6 +1079,9 @@ fn sync_pages(pages: &[SyncPage]) {
             keep_for_retry(p.at, from, to);
             continue;
         }
+        // T3.1: `t251`'s copy of the view heap gets the bytes just read
+        // (nothing with the switch off or the heap in the ring's VRAM).
+        mirrored |= crate::vkdesc::bindless::mirror_page(from, page_bytes);
         let range = changed_slots(from, to, start as usize, step, heap.desc.count);
         // VICTORY_VK_DESC_FEED_CHECK: a record that changed in the rest
         // (written bytes no held fed range covers) is a miss or a race; its
@@ -1160,6 +1164,10 @@ fn sync_pages(pages: &[SyncPage]) {
             }
         }
     }
+    if mirrored {
+        // The copy is write-combined: drained before the submit reads it.
+        victory_vk::desc::view_table::HeapCopy::fence();
+    }
     use std::sync::atomic::Ordering::Relaxed;
     SYNC_PAGE_SPLIT[0].fetch_add(read_ns, Relaxed);
     SYNC_PAGE_SPLIT[1].fetch_add(unch_ns, Relaxed);
@@ -1191,7 +1199,7 @@ pub(crate) fn heap_read_counts() -> [u64; 4] {
 /// card-claimed page fetches it back), else through the memory engine, which
 /// reads class B through its page bytes and never faults.
 #[cfg(all(windows, feature = "vk"))]
-fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
+pub(crate) fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if crate::host::read_into(from as *const u8, out) {
         return true;
