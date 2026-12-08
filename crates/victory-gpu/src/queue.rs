@@ -2178,6 +2178,11 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         let res = first_resource(planes, plane_parameters);
         if crate::vkq::async_submit_on() {
             crate::vkq::enqueue_present(graphics, frame, res);
+        } else if crate::vkq::pipe_present_on() {
+            // T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): the flip goes
+            // behind the frame's flushes on `vk-pipe-submit` (the present's
+            // flush above did not drain); one present in flight at most.
+            crate::vkq::pipe_present(graphics, frame, res);
         } else {
             crate::vklist::flip::present(graphics, frame, res);
         }

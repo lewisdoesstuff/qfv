@@ -32,6 +32,8 @@ pub mod device;
 pub mod error;
 pub mod fmt;
 pub mod list;
+/// T2.3 v2: lock ranks (invariants I2/I3 of the pipelined submit).
+pub mod lockrank;
 pub mod magenta;
 pub mod mem;
 pub mod mempath;

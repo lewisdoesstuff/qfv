@@ -140,6 +140,9 @@ impl FenceVk {
         event: *mut std::ffi::c_void,
     ) -> HRESULT {
         // B1: the CPU is about to wait: nothing it waits for stays parked.
+        // T2.3 v2: with the pipe on, without a drain: the waiter is
+        // registered now and fires once the signal `vk-pipe-submit` submits
+        // passes (`on_completion` works before or after that signal).
         coalesce_flush(victory_vk::submit::FlushReason::CpuWait);
         if !event.is_null() {
             self.b
@@ -319,8 +322,14 @@ pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
         Err(hr) => return hr,
     };
     // B1: the wait holds what the queue is given after it, never parked
-    // lists given before it (or another queue's).
+    // lists given before it (or another queue's). T2.3 v2: with the pipe on
+    // they go to the pipe without a drain, and the wait goes behind them
+    // (a light job).
     coalesce_flush(victory_vk::submit::FlushReason::Wait);
+    #[cfg(windows)]
+    if coalesce::wait_behind_pipe(q.b, q.kind, fence, f, value) {
+        return S_OK;
+    }
     #[cfg(windows)]
     if async_submit_on() {
         let _ = submit_tx().send(VkSubmitJob::Wait {
@@ -598,7 +607,26 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //
 // T2.3 (`VICTORY_VK_PIPE_SUBMIT=1`, default off; `coalesce::pipe`): the
 // submit side of a flush runs on `vk-pipe-submit`, one flush in flight at
-// most; every `coalesce_flush` drains it, so still nothing crosses a frame.
+// most.
+//
+// T2.3 v2 (`vk/STRUCTURAL-REWRITES-PLAN-2026-12-08.md` §3, under the same
+// switch; run 1665 hung with v1):
+// - a queue `Wait` goes behind the pipe as a light job and a CPU wait
+//   registers at once: neither drains (v1 drained at every flush reason);
+//   pages and a queue's release still drain;
+// - the title entry's mutating steps run only while no flush job is queued
+//   or running (I1; after 8 deferrals in a row, one drain);
+// - a fence poll and the stall breaker never wait for room while holding
+//   `CO`: with the pipe full the work stays parked;
+// - `CO`, the submitter's `st` and the ring hub are ranked locks
+//   (`victory_vk::lockrank`; `VICTORY_LOCK_RANK=1` checks I2/I3, on by
+//   default in diagnostics builds with the pipe on);
+// - a wait on the pipe that lasts `VICTORY_VK_PIPE_HANG_MS` (3000; 0 =
+//   never) logs the worker's phase and the lock holders once and writes a
+//   minidump (`VICTORY_VK_PIPE_HANG_DUMP`: a directory, default
+//   `D:/victory-data/dumps`; `0` = none);
+// - phase B (`VICTORY_VK_PIPE_PRESENT=1`, default off): a present's flip is
+//   a light job too, one present in flight at most.
 //
 // Lock order: `CO` before anything the pipeline takes (the submitter's
 // lock, the descriptor and texture locks). Nothing under those calls back
@@ -609,11 +637,13 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 #[cfg(windows)]
 mod coalesce {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use victory_vk::backend::Backend;
+    use victory_vk::lockrank::{Rank, Ranked, RankedGuard};
+    use victory_vk::pipe::{JobKind, Phase};
     use victory_vk::submit::{
         CoalesceConfig, CoalesceFlush, CoalesceStats, EclCoalesce, Executable, FlushReason,
         QueueKind, SignalPark,
@@ -693,7 +723,9 @@ mod coalesce {
         line: Option<(Instant, u64, CoalesceStats, u64, u64)>,
     }
 
-    static CO: Mutex<Option<Co>> = Mutex::new(None);
+    /// Ranked `Co` (T2.3 v2): the lowest rank; the pipe's worker never
+    /// takes it (`IN_FLUSH`).
+    static CO: Ranked<Option<Co>> = Ranked::new(Rank::Co, None);
     /// Lists parked now, and when the oldest came (ns on `clock`): read
     /// lock-free by the fence poll and the stall breaker.
     static PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -782,13 +814,18 @@ mod coalesce {
         env().on
     }
 
+    /// T2.3 v2 phase B is on (see `pipe::present_on`).
+    pub(super) fn pipe_present_on() -> bool {
+        pipe::present_on()
+    }
+
     fn clock() -> u64 {
         static T0: OnceLock<Instant> = OnceLock::new();
         T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
 
-    fn lock() -> MutexGuard<'static, Option<Co>> {
-        CO.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock() -> RankedGuard<'static, Option<Co>> {
+        CO.lock()
     }
 
     fn co(g: &mut Option<Co>) -> &mut Co {
@@ -809,10 +846,58 @@ mod coalesce {
         }
     }
 
+    /// How [`run`] may push a flush job to the pipe.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Push {
+        /// Wait for room (a title API call, the stall breaker).
+        Block,
+        /// A fence poll (T2.3 v2, C2): the caller saw room under `CO`, so
+        /// the first push cannot be refused; a later one of the same poll
+        /// that is (per-queue batches) is counted and waits after all.
+        Try,
+    }
+
+    /// The title entry of a flush (under `CO`). Without the pipe: all of
+    /// it. With it (T2.3 v2, I1): the light steps always, the mutating ones
+    /// only while no flush job is queued or running and no present is in
+    /// flight (flush jobs are pushed only under `CO`, which this thread
+    /// holds, so none starts before this one's). After
+    /// [`ENTRY_DEFER_MOST`] deferrals in a row a blocking caller drains the
+    /// pipe once and runs them (`entry_drains=`).
+    fn title_entry(how: Push) {
+        let Some(p) = pipe::q() else {
+            crate::vk_tex::title_entry();
+            return;
+        };
+        crate::vk_tex::title_entry_light();
+        if p.heavy_out() == 0 && !pipe::present_in_flight(p) {
+            ENTRY_SKIPS.store(0, Ordering::Relaxed);
+            crate::vk_tex::title_entry_mutate();
+            return;
+        }
+        if how == Push::Block && ENTRY_SKIPS.load(Ordering::Relaxed) + 1 >= ENTRY_DEFER_MOST {
+            pipe::drain(pipe::DrainWhy::Entry);
+            ENTRY_DRAINS.fetch_add(1, Ordering::Relaxed);
+            ENTRY_SKIPS.store(0, Ordering::Relaxed);
+            crate::vk_tex::title_entry_mutate();
+            return;
+        }
+        ENTRY_SKIPS.fetch_add(1, Ordering::Relaxed);
+        ENTRY_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Title entries whose mutating steps waited, in a row at most.
+    const ENTRY_DEFER_MOST: u32 = 8;
+    /// Deferrals in a row now (under `CO`); deferrals and starvation drains
+    /// since the start.
+    static ENTRY_SKIPS: AtomicU32 = AtomicU32::new(0);
+    static ENTRY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+    static ENTRY_DRAINS: AtomicU64 = AtomicU64::new(0);
+
     /// The pipeline the uncoalesced `ExecuteCommandLists` runs per call,
     /// once for `f`'s calls, then `f`'s parked signals in title order on
     /// the same queue (under `CO`; `tids`: the flush thread histogram).
-    fn run(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>) {
+    fn run(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>, how: Push) {
         tids.note();
         let kind = kind_of(f.qi);
         IN_FLUSH.with(|c| c.set(true));
@@ -833,7 +918,7 @@ mod coalesce {
                 holds.extend(p.holds);
             }
             let t_entry = Instant::now();
-            crate::vk_tex::title_entry();
+            title_entry(how);
             if crate::vk_tex::active() {
                 crate::vk_heap::harvest_writes();
             }
@@ -849,6 +934,7 @@ mod coalesce {
         // uploads, `vkQueueSubmit2`, `after`), then the parked signals.
         let work = move || {
             if let Some((b, recs, holds, frame, entry_ns, sync_ns)) = taken {
+                victory_vk::pipe::phase(Phase::ExecTaken);
                 let t_submit = Instant::now();
                 crate::vklist::execute_taken(b, kind, recs, holds, frame);
                 crate::vram_home::clear_vk_ring_ww_cache();
@@ -859,6 +945,7 @@ mod coalesce {
             // the submitter's line now (`execute_taken` above, or an
             // earlier flush): each signal goes behind them, as
             // `vkq::signal` does.
+            victory_vk::pipe::phase(Phase::Signals);
             for s in signals {
                 signal_now(&s);
             }
@@ -867,8 +954,12 @@ mod coalesce {
             // T2.3: on `vk-pipe-submit`, behind the previous flush (which
             // this waits for: one in flight at most). Signals alone go
             // behind what is in flight, or at once when nothing is.
-            Some(p) if heavy => pipe::push(p, true, work),
-            Some(p) if p.outstanding() > 0 => pipe::push(p, false, work),
+            Some(p) if heavy => {
+                pipe::push(p, JobKind::Flush, how, work);
+            }
+            Some(p) if p.outstanding() > 0 => {
+                pipe::push(p, JobKind::Signal, how, work);
+            }
             _ => work(),
         }
         IN_FLUSH.with(|c| c.set(false));
@@ -969,6 +1060,12 @@ mod coalesce {
                     let Ok(mut g) = CO.try_lock() else {
                         continue;
                     };
+                    // T2.3 v2 (C2): with the pipe full, nothing is taken
+                    // (no wait for room while holding `CO`); next tick.
+                    if !pipe::room() {
+                        pipe::refused();
+                        continue;
+                    }
                     let c = co(&mut g);
                     for f in c.core.flush_if_older(FlushReason::Stall, stall, clock()) {
                         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -981,7 +1078,7 @@ mod coalesce {
                                  (no title call flushed them; said 8 times)"
                             );
                         }
-                        run(&mut c.flush_tids, f);
+                        run(&mut c.flush_tids, f, Push::Block);
                     }
                     publish(c);
                 }
@@ -1026,7 +1123,7 @@ mod coalesce {
             .execute(kind as usize, pend, n, writes, force, clock());
         c.park_ns += t.elapsed().as_nanos() as u64;
         for f in flushes {
-            run(&mut c.flush_tids, f);
+            run(&mut c.flush_tids, f, Push::Block);
         }
         publish(c);
         drop(g);
@@ -1065,7 +1162,7 @@ mod coalesce {
             }
             SignalPark::Now(flush, _) => {
                 if let Some(fl) = flush {
-                    run(&mut c.flush_tids, fl);
+                    run(&mut c.flush_tids, fl, Push::Block);
                 }
                 false
             }
@@ -1074,10 +1171,12 @@ mod coalesce {
         parked
     }
 
-    /// Everything parked goes now (`Wait`, `Present`, ...); with T2.3 on,
-    /// it has also been given to the submitter when this returns (every
-    /// reason is a barrier: a queue `Wait`, a present, a CPU wait, a page
-    /// mapping change, a queue's last release).
+    /// Everything parked goes now (`Wait`, `Present`, ...). With T2.3 on it
+    /// has also been given to the submitter when this returns if `reason`
+    /// is a barrier ([`drains`]: a page mapping change, a queue's last
+    /// release, a present without phase B). v2: a queue `Wait` and a CPU
+    /// wait are not (the wait goes behind the pipe; the CPU waiter fires
+    /// when the signal the worker submits passes).
     pub(super) fn flush(reason: FlushReason) {
         if IN_FLUSH.with(Cell::get) {
             return;
@@ -1087,13 +1186,93 @@ mod coalesce {
             let c = co(&mut g);
             // T1.5: one flush per queue with parked lists, oldest first.
             for f in c.core.flush(reason) {
-                run(&mut c.flush_tids, f);
+                run(&mut c.flush_tids, f, Push::Block);
             }
             publish(c);
         }
         // Outside `CO`: other title threads may park meanwhile; the drain
         // waits only for what was pushed before it.
-        pipe::drain();
+        if drains(reason) {
+            pipe::drain(pipe::DrainWhy::of(reason));
+        }
+    }
+
+    /// T2.3 v2: whether a flush for `reason` also drains the pipe.
+    fn drains(reason: FlushReason) -> bool {
+        match reason {
+            FlushReason::Wait | FlushReason::CpuWait => false,
+            FlushReason::Present => !pipe::present_on(),
+            _ => true,
+        }
+    }
+
+    /// T2.3 v2 (§3.2 A1): a queue `Wait` while `vk-pipe-submit` holds jobs
+    /// not run yet: it goes behind them (a light job; `wait_title_fence`
+    /// only pushes a held item under `st`, never waits), so the queue holds
+    /// what it is given after the wait and nothing given before. The fence
+    /// object is kept until the job has run. Whether it went (the caller
+    /// returns).
+    pub(super) fn wait_behind_pipe(
+        b: &'static Backend,
+        kind: QueueKind,
+        fence: This,
+        f: &super::FenceVk,
+        value: u64,
+    ) -> bool {
+        if IN_FLUSH.with(Cell::get) {
+            return false;
+        }
+        let Some(p) = pipe::q().filter(|p| p.outstanding() > 0) else {
+            return false;
+        };
+        crate::object::add_ref(fence);
+        let (slot, at) = (f.slot, fence as usize);
+        pipe::push(p, JobKind::Wait, Push::Block, move || {
+            victory_vk::pipe::phase(Phase::Wait);
+            if let Err(e) = b.submit.wait_title_fence(kind, &slot, value) {
+                tracing::error!(error = %e, value, "vk: pipelined queue Wait failed");
+            }
+            super::com_release(at as This);
+        });
+        true
+    }
+
+    /// T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): `PresentX`'s flip as a
+    /// light job behind the frame's flushes (the present's flush did not
+    /// drain). The title keeps the frame accounting and the texture lookup
+    /// (`flip::present_split`); the job does the swapchain and the
+    /// submitter (`Backend::present`: pacing, acquire, a remake, the blit
+    /// and present item). One present in flight at most: before pushing
+    /// this one the title waits for the last one's job (`wait_done`). A
+    /// captured frame, or one before the window is attached, runs inline
+    /// after a drain.
+    pub(super) fn present(graphics: bool, frame: u64, resource: Option<This>) {
+        let Some(p) = pipe::q() else {
+            crate::vklist::flip::present(graphics, frame, resource);
+            return;
+        };
+        match crate::vklist::flip::present_split(graphics, frame, resource) {
+            crate::vklist::flip::PresentSplit::Done => {}
+            crate::vklist::flip::PresentSplit::Inline => {
+                pipe::drain(pipe::DrainWhy::Present);
+                crate::vklist::flip::present(graphics, frame, resource);
+            }
+            crate::vklist::flip::PresentSplit::Job(job) => {
+                pipe::wait_present(p);
+                if let Some(r) = resource {
+                    crate::object::add_ref(r);
+                }
+                let res = resource.map(|r| r as usize);
+                let seq = pipe::push(p, JobKind::Present, Push::Block, move || {
+                    victory_vk::pipe::phase(Phase::Present);
+                    job();
+                    if let Some(r) = res {
+                        super::com_release(r as This);
+                    }
+                });
+                pipe::presented(seq);
+            }
+        }
     }
 
     /// T2.3: a queue `Signal` that did not park, while `vk-pipe-submit`
@@ -1123,7 +1302,7 @@ mod coalesce {
             fence: fence as usize,
             value,
         };
-        pipe::push(p, false, move || signal_now(&s));
+        pipe::push(p, JobKind::Signal, Push::Block, move || signal_now(&s));
         true
     }
 
@@ -1143,10 +1322,15 @@ mod coalesce {
     /// another title thread writes while one flushes; other queues' batches
     /// wait on that prelude (`VICTORY_VK_PREP_WAIT`, on by default).
     mod pipe {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::{Mutex, OnceLock};
         use std::time::{Duration, Instant};
 
-        use victory_vk::pipe::{PipeQueue, PipeStats};
+        use victory_vk::lockrank::Rank;
+        use victory_vk::pipe::{Hang, JobKind, PipeJob, PipeQueue, PipeStats};
+        use victory_vk::submit::FlushReason;
+
+        use super::Push;
 
         pub(super) fn q() -> Option<&'static PipeQueue> {
             static Q: OnceLock<Option<PipeQueue>> = OnceLock::new();
@@ -1158,10 +1342,21 @@ mod coalesce {
                     super::IN_FLUSH.with(|c| c.set(true));
                 }) {
                     Ok(q) => {
+                        // v2: the rank checker is on by default in
+                        // diagnostics builds (`VICTORY_LOCK_RANK` wins).
+                        victory_vk::lockrank::set_default(cfg!(feature = "diagnostics"));
+                        let hang_ms = super::env_u64("VICTORY_VK_PIPE_HANG_MS", 3000);
+                        if hang_ms > 0 {
+                            q.set_hang(Duration::from_millis(hang_ms), Box::new(on_hang));
+                        }
                         tracing::info!(
                             depth = 1,
-                            "vk: pipelined submit on (VICTORY_VK_PIPE_SUBMIT=1): coalesced \
-                             flushes are submitted on vk-pipe-submit"
+                            hang_ms,
+                            present = present_env(),
+                            lock_rank = victory_vk::lockrank::checking(),
+                            "vk: pipelined submit v2 on (VICTORY_VK_PIPE_SUBMIT=1): coalesced \
+                             flushes are submitted on vk-pipe-submit; queue and CPU waits do \
+                             not drain"
                         );
                         Some(q)
                     }
@@ -1174,47 +1369,345 @@ mod coalesce {
             .as_ref()
         }
 
-        /// Pushes `work` (a flush when `heavy`), logs a job's failure.
-        pub(super) fn push(p: &PipeQueue, heavy: bool, work: impl FnOnce() + Send + 'static) {
-            let job: victory_vk::pipe::PipeJob = Box::new(move || {
+        fn present_env() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_PRESENT").as_deref() == Ok("1"))
+        }
+
+        /// Phase B (`VICTORY_VK_PIPE_PRESENT=1`): needs the pipe
+        /// (`VICTORY_VK_PIPE_SUBMIT=1` with coalescing on).
+        pub(super) fn present_on() -> bool {
+            if !present_env() {
+                return false;
+            }
+            if q().is_none() {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "vk: VICTORY_VK_PIPE_PRESENT=1 is ignored without the pipe \
+                         (VICTORY_VK_PIPE_SUBMIT=1, VICTORY_VK_ECL_COALESCE=1)"
+                    );
+                }
+                return false;
+            }
+            true
+        }
+
+        /// Pushes `work` as a job of `kind` (a flush waits for room unless
+        /// `how` is `Try`), logs an earlier job's failure. Its sequence
+        /// number (0: a `Try` push, or run inline on the worker).
+        pub(super) fn push(
+            p: &PipeQueue,
+            kind: JobKind,
+            how: Push,
+            work: impl FnOnce() + Send + 'static,
+        ) -> u64 {
+            let job: PipeJob = Box::new(move || {
                 work();
                 Ok(())
             });
-            let failed = if heavy {
-                p.push_flush(job)
+            let (seq, failed) = if kind.heavy() && how == Push::Try {
+                match p.try_push_flush(job) {
+                    Ok(failed) => (0, failed),
+                    // A second per-queue flush of one poll: it waits after
+                    // all (counted; the worker never waits on a title
+                    // thread, so this is one job's time at most).
+                    Err(job) => {
+                        refused();
+                        let r = p.push(job, kind);
+                        (r.seq, r.failed)
+                    }
+                }
             } else {
-                p.push_light(job)
+                let r = p.push(job, kind);
+                (r.seq, r.failed)
             };
             report(failed);
             line(p);
+            seq
         }
 
+        /// Why a drain ran (the 10 s line's `drain_by`).
+        #[derive(Clone, Copy)]
+        pub(super) enum DrainWhy {
+            Wait = 0,
+            CpuWait,
+            Present,
+            Pages,
+            Release,
+            /// The title entry's starvation bound (I1).
+            Entry,
+            Other,
+        }
+
+        impl DrainWhy {
+            const COUNT: usize = 7;
+            const NAMES: [&'static str; Self::COUNT] = [
+                "wait", "cpuwait", "present", "pages", "release", "entry", "other",
+            ];
+
+            pub(super) fn of(r: FlushReason) -> DrainWhy {
+                match r {
+                    FlushReason::Wait => DrainWhy::Wait,
+                    FlushReason::CpuWait => DrainWhy::CpuWait,
+                    FlushReason::Present => DrainWhy::Present,
+                    FlushReason::Pages => DrainWhy::Pages,
+                    FlushReason::Release => DrainWhy::Release,
+                    _ => DrainWhy::Other,
+                }
+            }
+        }
+
+        /// ns spent in drains, by why (since the start).
+        static DRAIN_NS: [AtomicU64; DrainWhy::COUNT] =
+            [const { AtomicU64::new(0) }; DrainWhy::COUNT];
+
         /// The barrier: every job pushed so far has run (nothing when off).
-        pub(super) fn drain() {
+        pub(super) fn drain(why: DrainWhy) {
             if let Some(p) = q() {
+                let t = Instant::now();
                 report(p.drain());
+                DRAIN_NS[why as usize].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+
+        /// Room for a flush now (always without the pipe). Under `CO` a
+        /// `true` stays true until this thread pushes: flush jobs are pushed
+        /// only under `CO`.
+        pub(super) fn room() -> bool {
+            q().is_none_or(|p| p.heavy_out() < p.depth())
+        }
+
+        /// A poll or the breaker found no room, or a `Try` push was refused.
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+        pub(super) fn refused() {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// Phase B: the last present job's sequence number (0: none yet).
+        static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+        /// A present job is queued or running.
+        pub(super) fn present_in_flight(p: &PipeQueue) -> bool {
+            let s = LAST_PRESENT.load(Ordering::Acquire);
+            s != 0 && !p.is_done(s)
+        }
+
+        /// Phase B's bound: the last present job has run (one in flight).
+        pub(super) fn wait_present(p: &PipeQueue) {
+            let s = LAST_PRESENT.load(Ordering::Acquire);
+            if s != 0 {
+                report(p.wait_done(s));
+            }
+        }
+
+        pub(super) fn presented(seq: u64) {
+            if seq != 0 {
+                LAST_PRESENT.store(seq, Ordering::Release);
             }
         }
 
         fn report(failed: Option<String>) {
-            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static SAID: AtomicU64 = AtomicU64::new(0);
             if let Some(e) = failed
-                && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
+                && SAID.fetch_add(1, Ordering::Relaxed) < 16
             {
                 tracing::error!(error = %e, "vk: a pipelined submit job failed (said 16 times)");
             }
         }
 
+        /// The hang hook (`VICTORY_VK_PIPE_HANG_MS`): once, on the thread
+        /// whose wait ran long. Reads atomics and `try_lock`s only.
+        fn on_hang(h: &Hang) {
+            use victory_vk::lockrank::owner;
+            let submitter = crate::backend::vk().map(|b| b.submit.hang_summary());
+            tracing::error!(
+                waiter = h.waiter,
+                waiter_tid = h.waiter_tid,
+                waited_ms = h.waited_ms,
+                waiter_holds = ?victory_vk::lockrank::held(),
+                pushed = h.pushed,
+                done = h.done,
+                heavy_out = h.heavy_out,
+                queued = h.queued,
+                running = ?h.running,
+                phase = h.phase.name(),
+                worker_tid = h.worker_tid,
+                st_owner = owner(Rank::St),
+                co_owner = owner(Rank::Co),
+                hub_owner = owner(Rank::Hub),
+                gfx_queue_owner = owner(Rank::GfxQueue),
+                submitter = submitter.as_deref().unwrap_or("-"),
+                lockrank_violations = victory_vk::lockrank::violations(),
+                "vk pipe_submit: HANG: a wait on vk-pipe-submit passed VICTORY_VK_PIPE_HANG_MS \
+                 (said once; a minidump follows; tids are OS thread ids)"
+            );
+            if let Some(path) = dump::write() {
+                tracing::error!(
+                    path = %path.display(),
+                    "vk pipe_submit: hang minidump written (cdb -z <dump> -c \"~*k\" with the exe's PDB)"
+                );
+            }
+        }
+
+        /// The hang's minidump.
+        mod dump {
+            use std::ffi::c_void;
+            use std::path::{Path, PathBuf};
+
+            /// AGENTS.md "Disk": D: keeps 20 GB free.
+            const MIN_FREE: u64 = 20 << 30;
+
+            /// `VICTORY_VK_PIPE_HANG_DUMP` (a directory, default
+            /// `D:/victory-data/dumps`; `0`: none)`/pipe-hang-<pid>.dmp`: the
+            /// threads, their stacks and the modules (a few MB), unless the
+            /// volume has under 20 GB free.
+            pub(super) fn write() -> Option<PathBuf> {
+                let dir = match std::env::var("VICTORY_VK_PIPE_HANG_DUMP") {
+                    Ok(v) if v.trim() == "0" => return None,
+                    Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+                    _ => PathBuf::from("D:/victory-data/dumps"),
+                };
+                let free = free_bytes(&dir);
+                if free.is_none_or(|f| f < MIN_FREE) {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        free_gb = ?free.map(|f| f >> 30),
+                        "vk pipe_submit: no hang minidump (under 20 GB free there)"
+                    );
+                    return None;
+                }
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    tracing::warn!(error = %e, dir = %dir.display(), "vk pipe_submit: no hang minidump");
+                    return None;
+                }
+                let path = dir.join(format!("pipe-hang-{}.dmp", std::process::id()));
+                let file = match std::fs::File::create(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %path.display(), "vk pipe_submit: no hang minidump");
+                        return None;
+                    }
+                };
+                // From a thread of its own, so the waiting thread's stack is
+                // in the dump as it stands.
+                let ok = std::thread::Builder::new()
+                    .name("vk-pipe-dump".into())
+                    .spawn(move || minidump(&file))
+                    .ok()?
+                    .join()
+                    .unwrap_or(false);
+                if ok {
+                    Some(path)
+                } else {
+                    tracing::warn!(path = %path.display(), "vk pipe_submit: MiniDumpWriteDump failed");
+                    None
+                }
+            }
+
+            fn free_bytes(dir: &Path) -> Option<u64> {
+                use std::os::windows::ffi::OsStrExt;
+                let at = dir.ancestors().find(|a| a.exists())?;
+                let wide: Vec<u16> = at.as_os_str().encode_wide().chain(Some(0)).collect();
+                let mut free = 0u64;
+                // SAFETY: a NUL-terminated path; the out pointer is ours,
+                // the other two are optional.
+                let ok = unsafe {
+                    windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                        wide.as_ptr(),
+                        &mut free,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                (ok != 0).then_some(free)
+            }
+
+            /// `MiniDumpWriteDump` of this process into `file`, from the
+            /// system's own dbghelp.dll (looked up by name, as
+            /// `profile::DbgHelp` does: no import, nothing from beside the
+            /// exe).
+            fn minidump(file: &std::fs::File) -> bool {
+                use std::os::windows::io::AsRawHandle;
+
+                use windows_sys::Win32::System::LibraryLoader::{
+                    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+                };
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentProcess, GetCurrentProcessId,
+                };
+                type WriteDump = unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    *mut c_void,
+                    i32,
+                    *const c_void,
+                    *const c_void,
+                    *const c_void,
+                ) -> i32;
+                const WITH_UNLOADED_MODULES: i32 = 0x20;
+                const WITH_THREAD_INFO: i32 = 0x1000;
+                // SAFETY: loads the system's dbghelp.dll and calls
+                // `MiniDumpWriteDump` with its documented signature: our own
+                // process, an open file handle that outlives the call, no
+                // exception, user stream or callback.
+                unsafe {
+                    let lib = LoadLibraryExA(
+                        c"dbghelp.dll".as_ptr().cast(),
+                        std::ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    );
+                    if lib.is_null() {
+                        return false;
+                    }
+                    let Some(f) = GetProcAddress(lib, c"MiniDumpWriteDump".as_ptr().cast()) else {
+                        return false;
+                    };
+                    let f: WriteDump = std::mem::transmute(f);
+                    f(
+                        GetCurrentProcess(),
+                        GetCurrentProcessId(),
+                        file.as_raw_handle(),
+                        WITH_THREAD_INFO | WITH_UNLOADED_MODULES,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    ) != 0
+                }
+            }
+        }
+
+        /// The glue's counters (since the start) for the 10 s line.
+        #[derive(Clone, Copy, Default)]
+        struct Glue {
+            drain_ns: [u64; DrainWhy::COUNT],
+            deferred: u64,
+            entry_drains: u64,
+            refused: u64,
+            violations: u64,
+        }
+
+        fn glue() -> Glue {
+            Glue {
+                drain_ns: std::array::from_fn(|i| DRAIN_NS[i].load(Ordering::Relaxed)),
+                deferred: super::ENTRY_DEFERRED.load(Ordering::Relaxed),
+                entry_drains: super::ENTRY_DRAINS.load(Ordering::Relaxed),
+                refused: REFUSED.load(Ordering::Relaxed),
+                violations: victory_vk::lockrank::violations(),
+            }
+        }
+
         /// The 10 s line: ms per frame.
         fn line(p: &PipeQueue) {
-            static LINE: Mutex<Option<(Instant, u64, PipeStats)>> = Mutex::new(None);
+            static LINE: Mutex<Option<(Instant, u64, PipeStats, Glue)>> = Mutex::new(None);
             let Ok(mut g) = LINE.try_lock() else {
                 return;
             };
             let frame = crate::frame::current();
-            let s = p.stats();
-            let Some((t0, f0, s0)) = *g else {
-                *g = Some((Instant::now(), frame, s));
+            let (s, n) = (p.stats(), glue());
+            let Some((t0, f0, s0, n0)) = *g else {
+                *g = Some((Instant::now(), frame, s, n));
                 return;
             };
             if t0.elapsed() < Duration::from_secs(10) {
@@ -1225,6 +1718,26 @@ mod coalesce {
             let wait = s.wait_ns - s0.wait_ns;
             let drain = s.drain_ns - s0.drain_ns;
             let worker = s.worker_ns - s0.worker_ns;
+            let drain_by: Vec<String> = DrainWhy::NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| format!("{name}={:.2}", ms(n.drain_ns[i] - n0.drain_ns[i])))
+                .collect();
+            let light_by: Vec<String> = [
+                JobKind::Signal,
+                JobKind::Wait,
+                JobKind::Present,
+                JobKind::Light,
+            ]
+            .iter()
+            .map(|&k| {
+                format!(
+                    "{}={}",
+                    k.name(),
+                    s.light_by[k as usize] - s0.light_by[k as usize]
+                )
+            })
+            .collect();
             tracing::info!(
                 frames = frames as u64,
                 flushes = s.flushes - s0.flushes,
@@ -1234,17 +1747,25 @@ mod coalesce {
                 drained = s.drained - s0.drained,
                 wait_ms = format!("{:.2}", ms(wait)),
                 drain_ms = format!("{:.2}", ms(drain)),
+                drain_by = format!("[{}]", drain_by.join(" ")),
                 worker_ms = format!("{:.2}", ms(worker)),
                 overlap_ms = format!(
                     "{:.2}",
                     ms(worker.saturating_sub(wait).saturating_sub(drain))
                 ),
+                light_by = format!("[{}]", light_by.join(" ")),
+                present_wait_ms = format!("{:.2}", ms(s.done_wait_ns - s0.done_wait_ns)),
+                entry_deferred = n.deferred - n0.deferred,
+                entry_drains = n.entry_drains - n0.entry_drains,
+                try_push_refused = n.refused - n0.refused,
+                lockrank = n.violations - n0.violations,
                 errors = s.errors - s0.errors,
                 inline = s.inline - s0.inline,
                 "vk pipe_submit: flushes on vk-pipe-submit (10 s; *_ms per frame; overlap = \
-                 worker - wait - drain)"
+                 worker - wait - drain; drain_by = time in drains by why; light_by = light \
+                 jobs by kind)"
             );
-            *g = Some((Instant::now(), frame, s));
+            *g = Some((Instant::now(), frame, s, n));
         }
     }
 
@@ -1268,9 +1789,16 @@ mod coalesce {
         let Ok(mut g) = CO.try_lock() else {
             return;
         };
+        // T2.3 v2 (C2): never wait for room inside `GetCompletedValue`
+        // while holding `CO`: with the pipe full the work stays parked (the
+        // next call, the age limit or the breaker takes it).
+        if !pipe::room() {
+            pipe::refused();
+            return;
+        }
         let c = co(&mut g);
         for f in c.core.flush_if_older(FlushReason::Poll, age, clock()) {
-            run(&mut c.flush_tids, f);
+            run(&mut c.flush_tids, f, Push::Try);
         }
         publish(c);
     }
@@ -1293,6 +1821,20 @@ pub(crate) fn coalesce_execute(q: &QueueVk, count: u32, lists: *const This) {
     // SAFETY: the title passes `count` lists.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     coalesce::execute(q.b, q.kind, lists);
+}
+
+/// T2.3 v2 phase B: whether a present's flip goes to `vk-pipe-submit` as a
+/// job (`VICTORY_VK_PIPE_PRESENT=1` with the pipe on).
+#[cfg(windows)]
+pub(crate) fn pipe_present_on() -> bool {
+    coalesce::on() && coalesce::pipe_present_on()
+}
+
+/// T2.3 v2 phase B: `PresentX`'s vk side with [`pipe_present_on`] (see
+/// `coalesce::present`).
+#[cfg(windows)]
+pub(crate) fn pipe_present(graphics: bool, frame: u64, resource: Option<This>) {
+    coalesce::present(graphics, frame, resource);
 }
 
 /// B1: every parked `ExecuteCommandLists` goes to the submitter now, for

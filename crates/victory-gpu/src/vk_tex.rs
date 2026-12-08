@@ -4864,6 +4864,31 @@ static RESID_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// (`ExecuteCommandLists`). Under vk: retires dead textures and advances
 /// residency. Nothing under D3D12.
 pub fn title_entry() {
+    entry_steps(true, true);
+}
+
+/// T2.3 v2 (`VICTORY_VK_PIPE_SUBMIT=1`; `STRUCTURAL-REWRITES-PLAN-2026-12-08`
+/// §3.2 A5): the steps of [`title_entry`] that may overlap a release running
+/// on `vk-pipe-submit`: `drain_dead` (already concurrent with `Create*`,
+/// [`drain_dead_entry`]), `source_tick`, `kernel_writes::reap_done` and
+/// `vk_hostmem::tick`.
+pub fn title_entry_light() {
+    entry_steps(true, false);
+}
+
+/// T2.3 v2: the steps of [`title_entry`] that change texture residency,
+/// aliases and the descriptor reverse map (`retire_drops`,
+/// `alias_private_step`, `bake_flush`, `residency_step`, `audit_tick`). The
+/// pipe glue runs them only when no flush job is queued or running
+/// (invariant I1): their swaps take `repoint` then the submitter's `st`,
+/// the reverse of a release's hook.
+pub fn title_entry_mutate() {
+    entry_steps(false, true);
+}
+
+/// The title entry's steps in their order: the light ones with `light`,
+/// the mutating ones with `mutate` (both: [`title_entry`]).
+fn entry_steps(light: bool, mutate: bool) {
     if active() {
         static SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
         static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -4872,36 +4897,49 @@ pub fn title_entry() {
         let t0 = std::time::Instant::now();
         // Retired superseded textures (opt-in): a few dropped per entry, so
         // their retires (by the drain just below) never come in one burst.
-        if retire::on() {
+        if mutate && retire::on() {
             global().retire_drops(retire::drops_per_entry());
         }
-        global().drain_dead();
-        if crate::vk_alias_own::readers_on() {
+        if light {
+            global().drain_dead();
+        }
+        if mutate && crate::vk_alias_own::readers_on() {
             global().alias_private_step();
         }
         let t1 = std::time::Instant::now();
-        if residency_on() {
+        if mutate && residency_on() {
             if BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }
             global().residency_step(StepBudget::DEFAULT);
         }
         let t2 = std::time::Instant::now();
-        source_tick(global());
+        if light {
+            source_tick(global());
+        }
         let t3 = std::time::Instant::now();
         // WP-M20e: the overlapped reads that have completed since: their
         // writes end here (no backend lock is held at a title entry point).
-        crate::kernel_writes::reap_done();
+        if light {
+            crate::kernel_writes::reap_done();
+        }
         let t4 = std::time::Instant::now();
-        crate::vk_hostmem::tick();
-        audit_tick();
+        if light {
+            crate::vk_hostmem::tick();
+        }
+        if mutate {
+            audit_tick();
+        }
         let t5 = std::time::Instant::now();
         SUB_NS[0].fetch_add(t1.saturating_duration_since(t0).as_nanos() as u64, Relaxed);
         SUB_NS[1].fetch_add(t2.saturating_duration_since(t1).as_nanos() as u64, Relaxed);
         SUB_NS[2].fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Relaxed);
         SUB_NS[3].fetch_add(t4.saturating_duration_since(t3).as_nanos() as u64, Relaxed);
         SUB_NS[4].fetch_add(t5.saturating_duration_since(t4).as_nanos() as u64, Relaxed);
-        CALLS.fetch_add(1, Relaxed);
+        // One per entry (a split entry runs the light half once).
+        if light {
+            CALLS.fetch_add(1, Relaxed);
+        }
         if let Ok(mut g) = LAST_LOG.try_lock()
             && g.is_none_or(|t| t5.saturating_duration_since(t).as_secs() >= 10)
         {
