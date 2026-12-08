@@ -46,13 +46,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 /// Bucket 3 GPU drain counters (10 s): `[end_pass, barriers, all_cmd_barriers,
 /// full_barriers, write_values, narrowed, coalesced, dropped, all_cmd from the
 /// title, from value writes, from full barriers, from other sites, alias
-/// discards]` (T2.6(1): see [`barrier_opt_on`]).
-static DRAIN_COUNTERS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// discards, value writes deferred, deferred-value flushes]` (T2.6(1): see
+/// [`barrier_opt_on`]; T2.6b: [`value_defer_on`]).
+static DRAIN_COUNTERS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const DC_NARROWED: usize = 5;
 const DC_COALESCED: usize = 6;
 const DC_DROPPED: usize = 7;
 const DC_ALL_TITLE: usize = 8;
 const DC_DISCARDS: usize = 12;
+const DC_VALUE_DEFERRED: usize = 13;
+const DC_VALUE_FLUSHES: usize = 14;
+
+/// Deferred value writes held at most before they are flushed anyway.
+const MAX_DEFERRED_VALUES: usize = 256;
 
 /// Where a queued barrier came from (`Recorder::pending_src` bits): the
 /// ALL_COMMANDS barriers are counted per source.
@@ -76,6 +82,27 @@ pub fn barrier_opt_on() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("VICTORY_VK_BARRIER_OPT").as_deref() != Ok("0");
         tracing::info!(on, "vk VICTORY_VK_BARRIER_OPT (barrier narrowing)");
+        on
+    })
+}
+
+/// T2.6b deferred value writes, on when [`barrier_opt_on`] and not
+/// `VICTORY_VK_VALUE_DEFER=0`. A title `WriteValue32/64` stores "after the
+/// work before it": a later store is always allowed, so
+/// [`Recorder::write_value_buf`] queues the store instead of draining the
+/// card (`ALL_COMMANDS` pre-barrier, render pass broken) at every marker.
+/// The queued stores go out, in order, behind one pre-barrier merged into
+/// the next title or full barrier, `external`, a non-buffer value write, a
+/// value wait or the end of the segment (so the submitter's per-segment
+/// `writes` and timeline waits are unchanged). The title has to put a
+/// barrier between a value write and any card read of it, as in D3D12
+/// (`WriteBufferImmediate` needs `COPY_DEST` and a transition after).
+#[inline]
+pub fn value_defer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = barrier_opt_on() && std::env::var("VICTORY_VK_VALUE_DEFER").as_deref() != Ok("0");
+        tracing::info!(on, "vk VICTORY_VK_VALUE_DEFER (deferred value writes)");
         on
     })
 }
@@ -172,7 +199,7 @@ fn report_drain_counters() {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let c: [u64; 13] = std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let c: [u64; 15] = std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
         tracing::info!(
             end_pass = c[0],
             barriers = c[1],
@@ -187,7 +214,10 @@ fn report_drain_counters() {
             all_cmd_full = c[DC_ALL_TITLE + 2],
             all_cmd_other = c[DC_ALL_TITLE + 3],
             discards = c[DC_DISCARDS],
+            value_deferred = c[DC_VALUE_DEFERRED],
+            value_flushes = c[DC_VALUE_FLUSHES],
             opt = barrier_opt_on(),
+            value_defer = value_defer_on(),
             "vk Bucket 3 drain counters (10 s)"
         );
     }
@@ -1689,6 +1719,9 @@ pub struct Recorder {
     pending_src: u8,
     /// What `cb` may have run since its last covering barrier (T2.6(1)).
     stages: StageTrack,
+    /// T2.6b: value writes queued by [`Self::write_value_buf`] under
+    /// [`value_defer_on`], in title order, not yet recorded on `cb`.
+    deferred_values: Vec<(vk::Buffer, u64, ValueWrite)>,
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
 }
@@ -1775,6 +1808,7 @@ impl Recorder {
             pending_barrier: None,
             pending_src: 0,
             stages: StageTrack::START,
+            deferred_values: Vec::new(),
             fail: None,
         })
         .map(|mut r: Recorder| {
@@ -1875,10 +1909,20 @@ impl Recorder {
         });
     }
 
+    /// Records the deferred value writes ([`Self::flush_values`]), then
+    /// emits any coalesced `pending_barrier`. Every op but a draw or a direct
+    /// dispatch (T2.6b: those are what value writes may be deferred past;
+    /// they use [`Self::emit_barrier`]) calls this before recording.
+    #[inline]
+    fn flush_barrier(&mut self) {
+        self.flush_values();
+        self.emit_barrier();
+    }
+
     /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass),
     /// narrowed by [`StageTrack::emit`] under [`barrier_opt_on`].
     #[inline]
-    fn flush_barrier(&mut self) {
+    fn emit_barrier(&mut self) {
         let Some(want) = self.pending_barrier.take() else {
             return;
         };
@@ -1923,7 +1967,7 @@ impl Recorder {
         if self.pass_open {
             return;
         }
-        self.flush_barrier();
+        self.emit_barrier();
         self.stages.gfx = true;
         let (area, layers) = begin_rendering(
             &self.dev,
@@ -2217,7 +2261,7 @@ impl Recorder {
             return false;
         };
         self.end_pass();
-        self.flush_barrier();
+        self.emit_barrier();
         self.bind_pipeline(CMP, &p);
         if !self.root_views_ready(CMP, &p) || !self.bind_heaps(CMP, &p) {
             return false;
@@ -2733,6 +2777,9 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        // T2.6b: arguments may come from a value write just before (the
+        // console's command processor runs both in order).
+        self.flush_values();
         let mesh = if kind == Indirect::DispatchMesh {
             let Some(mesh) = self.pool.mesh.as_ref() else {
                 debug_assert!(false, "indirect mesh call on a card without mesh shaders");
@@ -2819,6 +2866,8 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        // T2.6b: as in `indirect_direct`.
+        self.flush_values();
         let mesh = if kind == Indirect::DispatchMesh {
             let Some(mesh) = self.pool.mesh.as_ref() else {
                 debug_assert!(false, "indirect mesh call on a card without mesh shaders");
@@ -3287,6 +3336,7 @@ impl Recorder {
             A::MEMORY_READ | A::MEMORY_WRITE,
         );
         self.pending_src |= SRC_FULL;
+        self.flush_values();
     }
 
     /// A barrier between two of the frontend's own commands whose stages and
@@ -3360,6 +3410,7 @@ impl Recorder {
             self.end_pass();
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
+            self.flush_values();
         }
     }
 
@@ -3436,6 +3487,8 @@ impl Recorder {
     /// An open render pass is ended and later begun again with `LOAD`.
     pub fn write_value(&mut self, w: ValueWrite) {
         live!(self);
+        // Stores to one address stay in title order.
+        self.flush_values();
         DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
         self.end_pass();
@@ -3490,6 +3543,20 @@ impl Recorder {
         live!(self);
         DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
+        if value_defer_on() {
+            // T2.6b: no drain and no pass break here; see `flush_values`.
+            DRAIN_COUNTERS[DC_VALUE_DEFERRED].fetch_add(1, Ordering::Relaxed);
+            self.deferred_values.push((buffer, offset, w));
+            self.writes.push(w);
+            self.gpu_writes.push(victory_mem::Range::new(
+                w.address,
+                if w.wide { 8 } else { 4 },
+            ));
+            if self.deferred_values.len() >= MAX_DEFERRED_VALUES {
+                self.flush_values();
+            }
+            return;
+        }
         self.end_pass();
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         use vk::AccessFlags2 as A;
@@ -3531,6 +3598,70 @@ impl Recorder {
         ));
     }
 
+    /// T2.6b: records the value writes [`Self::write_value_buf`] queued, in
+    /// title order: one `ALL_COMMANDS` pre-barrier (merged into whatever
+    /// barrier is pending: the title's, when called from [`Self::barrier`]),
+    /// the `vkCmdUpdateBuffer`s (a transfer-to-transfer barrier between two
+    /// that overlap, so stores to one address stay in order), and the same
+    /// post-barrier as the undeferred path, left pending. Ends an open pass.
+    fn flush_values(&mut self) {
+        if self.deferred_values.is_empty() || self.fail.is_some() {
+            return;
+        }
+        DRAIN_COUNTERS[DC_VALUE_FLUSHES].fetch_add(1, Ordering::Relaxed);
+        self.end_pass();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::TRANSFER,
+            A::TRANSFER_WRITE,
+        );
+        self.pending_src |= SRC_VALUE;
+        let mut vals = std::mem::take(&mut self.deferred_values);
+        self.emit_barrier();
+        let mut group: Vec<(vk::DeviceAddress, vk::DeviceAddress)> = Vec::new();
+        for &(buffer, offset, w) in &vals {
+            let len: usize = if w.wide { 8 } else { 4 };
+            let r = (w.gpu, w.gpu + len as u64);
+            if group.iter().any(|g| g.0 < r.1 && r.0 < g.1) {
+                self.queue_barrier(
+                    S::TRANSFER,
+                    A::TRANSFER_WRITE,
+                    S::TRANSFER,
+                    A::TRANSFER_WRITE,
+                );
+                self.emit_barrier();
+                group.clear();
+            }
+            group.push(r);
+            self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
+            let bytes = w.value.to_le_bytes();
+            // SAFETY: `cb` is recording outside a render pass; `buffer` is
+            // valid (resolved this recording), `offset` and `len` are
+            // multiples of 4 (`write_value_buf` checked), `len <= 65536`.
+            unsafe {
+                self.dev
+                    .cmd_update_buffer(self.cb, buffer, offset, &bytes[..len]);
+            }
+        }
+        vals.clear();
+        self.deferred_values = vals;
+        self.queue_barrier(
+            S::TRANSFER,
+            A::TRANSFER_WRITE,
+            S::HOST | S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::DRAW_INDIRECT | S::TRANSFER,
+            A::HOST_READ
+                | A::SHADER_READ
+                | A::SHADER_WRITE
+                | A::INDIRECT_COMMAND_READ
+                | A::TRANSFER_READ
+                | A::TRANSFER_WRITE,
+        );
+        self.pending_src |= SRC_VALUE;
+    }
+
     /// The frontend's own commands at this place of the title's order
     /// (`VICTORY_VK_HW_RT=1`: the ray-tracing structure builds and the TLAS
     /// instance remap, step 5c/d). An open render pass is ended (and later
@@ -3547,6 +3678,7 @@ impl Recorder {
             return None;
         }
         self.may_write = true;
+        self.flush_values();
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -3626,6 +3758,8 @@ impl Recorder {
 
     /// Ends the open pass and command buffer; the segment goes to the list.
     fn close_segment(&mut self) -> Result<()> {
+        // The segment's `writes` name the deferred stores: record them here.
+        self.flush_values();
         self.end_pass();
         self.flush_barrier();
         self.card_mark(card_time::END);
@@ -4663,6 +4797,54 @@ mod tests {
             .unwrap();
         b.words().fill(0);
         b
+    }
+
+    #[test]
+    fn vk_gpu_deferred_value_writes_land_in_order_before_an_indirect_read() {
+        // T2.6b: buffer value writes may be deferred past a dispatch; two
+        // stores to one address keep their order, and an indirect call
+        // reading them (the console's command processor runs both in order)
+        // sees them.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "deferred-values");
+        let count = counter_pipeline(&w);
+        let args = args_buffer(dev);
+        let cnt = args_buffer(dev);
+        let mut r = w.recorder(dev);
+        r.set_pipeline(&count);
+        r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
+        let vw = |address: u64, gpu: u64, value: u64, wide: bool| ValueWrite {
+            address,
+            gpu,
+            value,
+            wide,
+        };
+        r.write_value_buf(vw(0x7000, args.address, 9, false), args.buffer, 0);
+        r.write_value_buf(
+            vw(0x7000, args.address, 2 | (3u64 << 32), true),
+            args.buffer,
+            0,
+        );
+        r.write_value_buf(vw(0x7008, args.address + 8, 4, false), args.buffer, 8);
+        r.dispatch(1, 1, 1);
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None, true);
+        let rec = r.finish().unwrap();
+        assert_eq!(
+            rec.segments.iter().map(|s| s.writes.len()).sum::<usize>(),
+            3
+        );
+        run_clamped(&w, dev, rec);
+        assert_eq!(&args.words()[..3], &[2, 3, 4], "the later store wins");
+        assert_eq!(
+            cnt.words()[0],
+            1 + 2 * 3 * 4,
+            "the dispatch, then 2x3x4 groups"
+        );
+        dev.free(&args);
+        dev.free(&cnt);
+        w.end(dev);
+        k.vvl_check().unwrap();
     }
 
     #[test]
