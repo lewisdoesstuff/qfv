@@ -1442,7 +1442,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     // Under vk the backend owns the queues: nothing is held here.
     #[cfg(feature = "vk")]
     if queue(this).vk.is_some() {
@@ -1481,7 +1481,7 @@ pub(crate) fn record_vk_ecl(entry_ns: u64, sync_ns: u64, submit_ns: u64) {
     ecl_meter::add(entry_ns, sync_ns, submit_ns);
 }
 
-extern "system" fn execute(this: This, count: u32, lists: *const This) {
+pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // T3.6: the submitting thread and the core it runs on (placement).
     #[cfg(windows)]
     crate::placement::note_submit();
@@ -1758,12 +1758,18 @@ fn planes_seen(planes: u32, plane_parameters: *const Plane) {
 
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+pub(crate) extern "system" fn execute_x(
+    this: This,
+    count: u32,
+    lists: *const This,
+    _token: u64,
+    _flags: u32,
+) {
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
-extern "system" fn signal2_x(
+pub(crate) extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
@@ -1774,7 +1780,7 @@ extern "system" fn signal2_x(
 }
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
-extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+pub(crate) extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -1824,7 +1830,7 @@ pub(crate) fn signal_for_test(this: This, fence: This, value: u64) -> HRESULT {
 /// reached is nothing; otherwise what the queue is given next is held
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
-extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+pub(crate) extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -1978,7 +1984,7 @@ pub(crate) fn presented() -> u64 {
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
-extern "system" fn present(
+pub(crate) extern "system" fn present(
     this: This,
     planes: u32,
     plane_parameters: *const Plane,
@@ -2275,7 +2281,7 @@ const PAGE: u64 = 64 << 10;
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
-extern "system" fn copy_page_mappings(
+pub(crate) extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
     batches: *const PageBatch,
@@ -2409,8 +2415,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+pub(crate) static FUNCTIONS: Table<36> = Table(queue_table(false));
+pub(crate) static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 
 #[cfg(all(windows, test))]
 #[path = "ecl_async_tests.rs"]

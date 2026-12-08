@@ -127,12 +127,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &SIGNATURE_IIDS).then_some(this);
     object::answer(COMMAND_SIGNATURE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Signature>(this)
 }
 
 /// IUnknown 3, object 4, device child 1.
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<COMMAND_SIGNATURE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();

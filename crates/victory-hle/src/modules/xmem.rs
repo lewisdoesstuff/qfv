@@ -35,6 +35,8 @@ use crate::{HleModule, hle_export};
 // The vk backend's memory engine: feed, guards, fault handler (WP-M7).
 mod engine;
 mod ring;
+// Capture and replay of title memory's shape (`victory_gpu::trace`).
+pub mod trace;
 
 const MIB: usize = 1 << 20;
 
@@ -164,6 +166,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
         victory_gpu::title_memory_reserved_to(at as usize + size);
     }
+    trace::virtual_alloc(base as usize, size, kind, flags, protect, at as usize);
     at
 }
 
@@ -254,9 +257,31 @@ fn virtual_alloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // The replay (`trace`): the address the capture got, freed of the
+    // replay's guard over it; the reservation is made there, as it was.
+    let forced = if constrained {
+        trace::take_forced()
+    } else {
+        None
+    };
+    if let Some(f) = forced {
+        trace::release_guard(f);
+        (lowest, highest) = (f, f + size);
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
+        if let Some(f) = forced {
+            return VirtualAlloc2(
+                GetCurrentProcess(),
+                f as *mut c_void,
+                size,
+                kind,
+                protect,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -587,6 +612,9 @@ struct Section(
     Mutex<std::collections::HashSet<usize>>,
     /// The vk memory engine's id of the section (`engine`; 0: never told it).
     std::sync::atomic::AtomicU32,
+    /// Its place in the order sections were made (`trace`: the replay
+    /// makes them again in the same order and finds them by it).
+    u64,
 );
 
 // SAFETY: a section handle may be used from any thread.
@@ -880,13 +908,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // For the GPU side's in-place census: only a committed section can
         // be opened as a host heap.
         victory_gpu::title_memory_section(handle as usize, bytes as u64, on_wine());
-        sections.push(Arc::new(Section(
+        let section = Arc::new(Section(
             handle,
             std::sync::OnceLock::new(),
             Mutex::default(),
             Mutex::default(),
             Default::default(),
-        )));
+            trace::next_ordinal(),
+        ));
+        trace::made(&section);
+        sections.push(section);
     }
     tracing::debug!(
         n,
@@ -907,6 +938,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    drop(physical);
+    trace::alloc_physical(flags, n, first);
     1
 }
 
@@ -960,6 +993,8 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // The sections the vk backend's readers held on to are let go here, not
     // on its threads (`engine::empty_graveyard`).
     engine::empty_graveyard();
+    // SAFETY: the title passes `n` page numbers.
+    trace::free_physical(unsafe { std::slice::from_raw_parts(pages, n) });
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
@@ -1515,6 +1550,7 @@ pub extern "system" fn XMemMapPhysicalPages(
 
 /// [`XMemMapPhysicalPages`], uncounted (its scatter form counts itself).
 fn map_physical_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
+    trace::map_physical(address as usize, n, pages);
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -2084,6 +2120,8 @@ pub(crate) fn module() -> HleModule {
     victory_gpu::set_physical_pages_of(physical_pages_of);
     // The vk backend's memory engine, once it exists (never, with D3D12).
     engine::register();
+    // A capture's view of title memory (`VICTORY_TRACE_OUT`).
+    trace::register();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

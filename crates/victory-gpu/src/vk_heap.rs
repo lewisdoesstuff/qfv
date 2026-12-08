@@ -571,6 +571,14 @@ impl Inner {
         let (lo, hi) = &self.bounds[purpose.index()];
         lo.store(base, Relaxed);
         hi.store(base + self.cfg.reserve, Relaxed);
+        // `VICTORY_TRACE_OUT`: the replay makes the region here again.
+        crate::trace::capture::heap_event(
+            crate::trace::capture::HEAP_REGION,
+            purpose.index() as u8,
+            base,
+            self.cfg.reserve,
+            watch,
+        );
         true
     }
 
@@ -594,6 +602,13 @@ impl Inner {
             return None;
         }
         self.report(at, len);
+        crate::trace::capture::heap_event(
+            crate::trace::capture::HEAP_PIECE,
+            purpose.index() as u8,
+            at,
+            len,
+            false,
+        );
         Some(at)
     }
 
@@ -746,6 +761,13 @@ impl Heap {
                 // The home goes now (no recorder is handed it again); its
                 // import is retired at the latest epoch, then the pages go.
                 i.glue.on_released(at, live.res);
+                crate::trace::capture::heap_event(
+                    crate::trace::capture::HEAP_GONE,
+                    purpose.index() as u8,
+                    at,
+                    live.res,
+                    false,
+                );
                 i.later.after_latest(Box::new(move || {
                     inner.space.decommit(at, live.res);
                     let mut st = inner.lock();
@@ -1232,9 +1254,84 @@ pub(crate) fn global() -> &'static Heap {
 /// Call site (`XMemAllocDefault`, `create_heap`, `allocate_upload`): under
 /// vk only. The purpose is the argument.
 pub(crate) fn alloc(size: u64, align: u64, purpose: Purpose) -> Option<Block> {
+    // The replay (`crate::trace`): the block the capture got, at its address
+    // (its piece made again from the trace; the allocator is not asked).
+    if crate::trace::replaying()
+        && let Some(at) = crate::trace::replay::take_forced()
+    {
+        FRESH.with(|f| f.set(None));
+        return Some(Block {
+            at,
+            len: size,
+            fresh: false,
+        });
+    }
     let b = global().alloc(size, align, purpose);
     FRESH.with(|f| f.set(b.filter(|b| b.fresh).map(|b| (b.at, b.len))));
     b
+}
+
+/// The replay (`crate::trace`): a region or piece of the capture made again
+/// at its address: a region reserved (nothing carved from it here: every
+/// block the replay hands out is forced), a piece committed and reported to
+/// the glue as the capture's was, or a dedicated piece let go.
+pub(crate) fn replay_event(kind: u8, purpose: u8, at: u64, len: u64, watch: bool) {
+    use windows_sys::Win32::System::Memory as mem;
+    let h = global();
+    let i = &h.inner;
+    let purpose = if purpose == 1 {
+        Purpose::Other
+    } else {
+        Purpose::Buffer
+    };
+    match kind {
+        crate::trace::capture::HEAP_REGION => {
+            let flags = mem::MEM_RESERVE | if watch { MEM_WRITE_WATCH } else { 0 };
+            // SAFETY: a reservation at the capture's address, kept free by
+            // the replay's guard (let go just before).
+            let got = unsafe {
+                mem::VirtualAlloc(
+                    at as *const std::ffi::c_void,
+                    len as usize,
+                    flags,
+                    mem::PAGE_READWRITE,
+                )
+            };
+            if got as u64 != at {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    ?purpose,
+                    "replay: a vk heap region could not be made at the capture's address"
+                );
+                return;
+            }
+            let mut st = i.lock();
+            st.regions[purpose.index()] = Some(Region {
+                base: at,
+                len,
+                cursor: at + len,
+                free: BTreeMap::new(),
+            });
+            let (lo, hi) = &i.bounds[purpose.index()];
+            lo.store(at, Relaxed);
+            hi.store(at + len, Relaxed);
+        }
+        crate::trace::capture::HEAP_PIECE => {
+            if !i.space.commit(at, len) {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len,
+                    "replay: a vk heap piece could not be committed"
+                );
+                return;
+            }
+            i.report(at, len);
+        }
+        _ => {
+            i.glue.on_released(at, len);
+            i.space.decommit(at, len);
+        }
+    }
 }
 
 /// Call site (`XMemFreeDefault`, `Upload::drop`): `true` if the block was

@@ -12035,11 +12035,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // `VICTORY_WINDOW_HIDDEN=1` (`victory replay --headless`): the flips
+        // go to a window never shown.
+        let hidden = std::env::var_os("VICTORY_WINDOW_HIDDEN").is_some_and(|v| v == "1");
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("VIctory"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            if hidden {
+                WS_OVERLAPPEDWINDOW
+            } else {
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE
+            },
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             rect.right - rect.left,

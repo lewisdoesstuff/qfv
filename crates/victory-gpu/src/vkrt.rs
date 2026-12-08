@@ -530,7 +530,13 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 }
 
 /// Puts `op` into title list `list` at its place ([`record_rt_op`]).
-fn record_op(list: This, op: VkRtOp) {
+pub(crate) fn record_op(list: This, op: VkRtOp) {
+    // `VICTORY_TRACE_OUT`: a list call of its own, and the memory it reads.
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::trace::on() {
+        crate::trace::methods::rt_op(list, &op);
+        crate::trace::content::note_rt(&op);
+    }
     #[cfg(all(windows, feature = "vk"))]
     if let Some(mut side) = crate::list::vk_side(list) {
         side.record_rt_op(op);

@@ -8,6 +8,7 @@ mod dxilq;
 mod inspect;
 #[cfg(windows)]
 mod library;
+mod replay;
 mod run;
 mod shader;
 mod translate;
@@ -219,6 +220,26 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Run a capture's frames again in a loop on the vk backend, without
+    /// the game (`VICTORY_TRACE_OUT` makes one in a game run). Set
+    /// `VICTORY_BACKEND=vk`, the run's `VICTORY_CACHE_DIR` and any
+    /// `VICTORY_VK_*` switch to compare.
+    Replay {
+        /// The `.vtrace` file.
+        trace: PathBuf,
+        /// Passes over the captured frames (a later pass starts again
+        /// from the window's start; one pass of a longer capture is the
+        /// plain way).
+        #[arg(long, default_value_t = 1)]
+        loops: u32,
+        /// Frames (presents) not measured, from the first: pipelines,
+        /// textures and the staging rings warm up there.
+        #[arg(long, default_value_t = 10)]
+        warm: u32,
+        /// Flip into a window never shown.
+        #[arg(long)]
+        headless: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -437,6 +458,12 @@ fn main() -> Result<()> {
         #[cfg(not(windows))]
         Command::Library { .. } => anyhow::bail!("victory library needs Windows (host D3D12)"),
         Command::Config => show_config(),
+        Command::Replay {
+            trace,
+            loops,
+            warm,
+            headless,
+        } => replay::run(&trace, loops, warm, headless),
     }
 }
 

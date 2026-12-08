@@ -453,7 +453,8 @@ fn reclaim_cold(
     // Every 10 s: our live card memory by allocator, beside the driver's use.
     static REPORT_MS: AtomicU64 = AtomicU64::new(0);
     let rep = REPORT_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(rep) >= 10_000
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if (now_ms.saturating_sub(rep) >= 10_000 || crate::stats_due(&SEEN))
         && REPORT_MS
             .compare_exchange(rep, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()

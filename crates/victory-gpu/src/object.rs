@@ -41,7 +41,9 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    /// The table: one of the statics, or its traced copy
+    /// (`crate::trace::methods::traced`) once a trace is asked for.
+    functions: std::sync::atomic::AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
@@ -52,7 +54,7 @@ unsafe impl Sync for Object {}
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: std::sync::atomic::AtomicPtr::new(table.0.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
@@ -63,6 +65,13 @@ pub(crate) type This = *const Object;
 
 #[repr(transparent)]
 pub(crate) struct Table<const N: usize>(pub [*const (); N]);
+
+impl<const N: usize> Table<N> {
+    /// The first slot and the count (`crate::trace`'s copies).
+    pub(crate) fn slots(&'static self) -> (*const *const (), usize) {
+        (self.0.as_ptr(), N)
+    }
+}
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
@@ -137,7 +146,25 @@ pub(crate) fn hand_out<T>(
         // Asked only whether creation would succeed.
         return S_FALSE;
     }
-    answer(kind, iid, Some(Box::into_raw(object).cast()), out)
+    let made: This = Box::into_raw(object).cast();
+    traced(made);
+    answer(kind, iid, Some(made), out)
+}
+
+/// With a trace asked for, `this` calls through the traced copy of its
+/// table (`crate::trace`); nothing otherwise.
+pub(crate) fn traced(this: This) {
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::trace::on() {
+        // SAFETY: `this` is one of our objects.
+        let o = unsafe { &*this };
+        let table = o.functions.load(Ordering::Relaxed).cast_const();
+        if let Some(t) = crate::trace::methods::traced_of(table) {
+            o.functions.store(t.cast_mut(), Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(all(windows, feature = "vk")))]
+    let _ = this;
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
@@ -381,7 +408,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions.load(Ordering::Relaxed).add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }

@@ -970,18 +970,24 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
-static FUNCTIONS: Table<24> = {
+pub(crate) static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+/// Where the pipeline library is (`use_pipeline_cache`), if set.
+#[cfg(windows)]
+pub(crate) fn library_dir() -> Option<std::path::PathBuf> {
+    library::dir().map(std::path::Path::to_path_buf)
+}
 
 #[cfg(windows)]
 pub(crate) mod host;

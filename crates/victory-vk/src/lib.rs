@@ -56,6 +56,48 @@ pub mod vram;
 
 pub use ash::vk::Format;
 pub use error::{Error, Result};
+
+/// Hooks for victory-gpu's frame capture (`VICTORY_TRACE_OUT`): unset, each
+/// is one relaxed load.
+pub mod trace_hook {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static NAMED: AtomicUsize = AtomicUsize::new(0);
+
+    /// `f` hears every title range a recording names (`None`: no one).
+    pub fn set_named(f: Option<fn(u64, u64)>) {
+        NAMED.store(f.map_or(0, |f| f as usize), Relaxed);
+    }
+
+    /// A recording named `[start, start + len)`.
+    #[inline]
+    pub fn named(start: u64, len: u64) {
+        let h = NAMED.load(Relaxed);
+        if h != 0 {
+            // SAFETY: only `set_named` stores here, a `fn(u64, u64)`.
+            let f: fn(u64, u64) = unsafe { std::mem::transmute::<usize, fn(u64, u64)>(h) };
+            f(start, len);
+        }
+    }
+}
+
+/// The 10 s lines' epoch (`victory replay`): bumping it makes each line say
+/// its totals at its next chance, so a replay's measured loops get lines of
+/// their own.
+static STATS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Starts a new stats epoch (see [`STATS_EPOCH`]).
+pub fn bump_stats_epoch() {
+    STATS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a line whose last epoch is `seen` is due now (and notes the
+/// epoch): one relaxed load when nothing changed.
+pub fn stats_due(seen: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let e = STATS_EPOCH.load(Relaxed);
+    e != seen.load(Relaxed) && seen.swap(e, Relaxed) != e
+}
 /// The memory engine crate, so users of the seam name the same types.
 pub use victory_mem;
 
