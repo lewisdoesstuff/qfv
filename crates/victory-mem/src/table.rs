@@ -116,6 +116,12 @@ impl RangeTable {
         self.len() == 0
     }
 
+    /// Every home, sorted by start and pairwise disjoint (borrowed: a diff
+    /// of two snapshots walks these without copying, XLAT-2's epochs).
+    pub fn entries(&self) -> &[(Range, Home)] {
+        &self.entries
+    }
+
     /// Adds a home for `range`. Refuses overlap (one home per address).
     pub fn insert(&mut self, range: Range, home: Home) -> Result<(), TableError> {
         if range.is_empty() {
