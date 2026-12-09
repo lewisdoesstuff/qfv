@@ -393,6 +393,155 @@ impl HeapAddrs {
 /// the driver's image descriptors are at most 4 bytes).
 mod image_shadow;
 
+// ---- vk-desc-fast-wave8: write-combined store batches ----------------------
+//
+// uProf 1777 (canal pan): the descriptor sync's per-slot functions ran at
+// IPC 0.4-0.7 (`put_buffer_fast` 50k samples, `leave_image` 21.7k at 0.42,
+// `write_null_fast` 14k, `write_image_fast` 16k, `Rev::set` 7.9k at CPI 5.5)
+// and WPR 1763 put 9% of `sync_page_fast` on an uncontended unlock. The heap
+// is write-combined (ReBAR card memory): a locked instruction (a lock, an
+// unlock, a `fetch_add`, XLAT-2's `compare_exchange`, a page pin) drains the
+// core's write-combining buffers, and each changed slot stored 16 bytes
+// (binding 0) right before one, so nearly every changed slot waited for a
+// partial line to reach the card.
+//
+// A batch ([`Heap::wc_batch`], one a page in the sync) keeps binding 0's and
+// binding 1's heap stores of its thread until it drops: the shadows take each
+// write at once (every reader on the CPU reads them), the slots are listed,
+// and the drop stores each listed slot's shadow value *now* into the heap, in
+// slot order (whole lines combine), behind one `sfence`; then an `mfence` and
+// a recheck stores again any slot whose shadow changed since (a writer on
+// another thread). The image array (binding 2) is not batched: its writes
+// keep the shard lock and store at once.
+//
+// What the card reads is unchanged: nothing reads binding 0/1 of the mapping
+// on the CPU without B4 (`gpu`, which turns batches off), and the sync's
+// pages are all settled before the submission that reads them (the batch is
+// dropped at the end of its page). Two batches writing one slot: the last
+// heap store of the slot is of its last shadow value, as with the image
+// shadow's settle (`image_shadow` module notes): a batch's recheck runs
+// after its stores are globally visible (and again after any store it made,
+// until a pass makes none), so a batch whose shadow store it missed stores
+// its own value after them. A batch reads the shadow when it settles, so a
+// write another thread made meanwhile is stored by both. An unbatched write
+// of a slot a batch writes too has the race two unbatched writes always had
+// (its unfenced store can land late); title threads write disjoint slots.
+
+/// Slots a thread's batch lists before it settles early (a page is at most
+/// 256 records of 16 bytes; the texel array adds as many).
+const WC_BATCH_MAX: usize = 1024;
+
+/// `VICTORY_VK_DESC_WC_BATCH` (default on; `0`: every heap store at once,
+/// as before).
+fn wc_batch_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_WC_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// This thread's batch of binding 0/1 heap stores ([`Heap::wc_batch`]).
+struct WcBatchState {
+    /// Binding 0's slots whose shadow changed (repeats are fine).
+    slots: Vec<u32>,
+    /// Binding 1's (the texel array).
+    texel: Vec<u32>,
+    /// The settle's scratch: what was stored, for the recheck.
+    stored: Vec<(u32, u64, u64)>,
+    /// The strides table's slots whose shadow changed ([`StridesTable::set`]).
+    strides: Vec<u32>,
+    /// Its settle's scratch.
+    strides_stored: Vec<(u32, u32, u64)>,
+}
+
+thread_local! {
+    /// The heap whose stores this thread batches (its address; 0: none).
+    /// Apart from the lists: one load tells an unbatched store.
+    static WC_HEAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The strides table whose stores this thread batches (0: none).
+    static WC_STRIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WC_BATCH: std::cell::RefCell<WcBatchState> = const {
+        std::cell::RefCell::new(WcBatchState {
+            slots: Vec::new(),
+            texel: Vec::new(),
+            stored: Vec::new(),
+            strides: Vec::new(),
+            strides_stored: Vec::new(),
+        })
+    };
+}
+
+/// A thread's batch of binding 0/1 heap stores and strides-table stores
+/// ([`Heap::wc_batch`]): the stores to the mapping happen when it drops.
+#[must_use = "the batch settles when it drops"]
+pub struct WcBatch<'a> {
+    heap: &'a Heap,
+    on: bool,
+    strides: Option<&'a StridesTable>,
+}
+
+impl WcBatch<'_> {
+    /// Whether this guard batches (inert: off, B4, or inside another batch).
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Whether it batches the strides table's stores too.
+    pub fn strides_on(&self) -> bool {
+        self.strides.is_some()
+    }
+}
+
+impl Drop for WcBatch<'_> {
+    fn drop(&mut self) {
+        if !self.on {
+            return;
+        }
+        let _ = WC_BATCH.try_with(|b| {
+            let mut b = b.borrow_mut();
+            self.heap.settle_wc(&mut b);
+            if let Some(t) = self.strides {
+                t.settle_wc(&mut b);
+            }
+        });
+        let _ = WC_HEAP.try_with(|h| h.set(0));
+        if self.strides.is_some() {
+            let _ = WC_STRIDES.try_with(|h| h.set(0));
+        }
+    }
+}
+
+/// `[settles, slots stored, slots stored again by a recheck]` of the
+/// write-combined batches since the last [`wc_batch_counts`] (one add each
+/// a settle, after its fences).
+static WC_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// vk-desc-fast-wave8: the batches' `[settles, slots stored, stored again]`
+/// since the last call (the sync's 10 s line).
+pub fn wc_batch_counts() -> [u64; 3] {
+    std::array::from_fn(|i| WC_COUNTS[i].swap(0, Ordering::Relaxed))
+}
+
+#[inline]
+fn wc_count(stored: usize, again: usize) {
+    WC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    WC_COUNTS[1].fetch_add(stored as u64, Ordering::Relaxed);
+    if again != 0 {
+        WC_COUNTS[2].fetch_add(again as u64, Ordering::Relaxed);
+    }
+}
+
+/// `sfence`: the write-combined stores issued before it are ordered before
+/// those after it.
+#[inline]
+fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` has no operands and no preconditions.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
 /// A descriptor's bytes as a slot's 16 (zero past its length); `None` if it
 /// is wider. Fixed-size loads and a mask (vk-desc-sync-opt: the copy of a
 /// run-time length was a `memcpy` call on every image write).
@@ -1103,7 +1252,163 @@ impl Heap {
         }
         self.shadow[i].store(lo, Ordering::Relaxed);
         self.shadow[i + 1].store(hi, Ordering::Relaxed);
-        self.store_heap(slot, lo, hi);
+        if !self.wc_defer(slot, false) {
+            self.store_heap(slot, lo, hi);
+        }
+    }
+
+    /// vk-desc-fast-wave8: whether this thread batches this heap's stores;
+    /// if so `slot` (of binding 1 when `texel`, else 0) is listed for the
+    /// batch's settle (whose shadow the caller has just written).
+    #[inline]
+    fn wc_defer(&self, slot: u32, texel: bool) -> bool {
+        let me = self as *const Heap as usize;
+        if WC_HEAP.try_with(std::cell::Cell::get).unwrap_or(0) != me {
+            return false;
+        }
+        WC_BATCH
+            .try_with(|b| {
+                let mut b = b.borrow_mut();
+                if texel {
+                    b.texel.push(slot);
+                } else {
+                    b.slots.push(slot);
+                }
+                if b.slots.len() + b.texel.len() >= WC_BATCH_MAX {
+                    self.settle_wc(&mut b);
+                }
+            })
+            .is_ok()
+    }
+
+    /// The heap stores of this thread's batch: each listed slot's shadow
+    /// value now, in list order, then a recheck after they are globally
+    /// visible (the module notes above `WC_BATCH_MAX`).
+    fn settle_wc(&self, b: &mut WcBatchState) {
+        if b.slots.is_empty() && b.texel.is_empty() {
+            return;
+        }
+        // This thread's earlier write-combined stores (an image store, a
+        // store made at once) go out before the batch's.
+        wc_sfence();
+        let WcBatchState {
+            slots,
+            texel,
+            stored,
+            ..
+        } = b;
+        stored.clear();
+        for &s in slots.iter() {
+            let i = s as usize * 2;
+            let lo = self.shadow[i].load(Ordering::Relaxed);
+            let hi = self.shadow[i + 1].load(Ordering::Relaxed);
+            self.store_heap(s, lo, hi);
+            stored.push((s, lo, hi));
+        }
+        let n0 = stored.len();
+        if let Some((base, stride)) = self.texel {
+            for &s in texel.iter() {
+                let i = s as usize * 2;
+                let lo = self.texel_shadow[i].load(Ordering::Relaxed);
+                let hi = self.texel_shadow[i + 1].load(Ordering::Relaxed);
+                self.store_texel_heap(base, stride, s, lo, hi);
+                stored.push((s, lo, hi));
+            }
+        }
+        // The recheck: after the stores are globally visible (`mfence`), a
+        // slot whose shadow moved on is stored again, until a pass stores
+        // nothing (a store made by a pass could land after another writer's).
+        // Binding 1's entries are tagged with the top bit of their slot.
+        const TEXEL: u32 = 1 << 31;
+        for (k, e) in stored.iter_mut().enumerate() {
+            if k >= n0 {
+                e.0 |= TEXEL;
+            }
+        }
+        let first = stored.len();
+        let mut again = 0usize;
+        for _ in 0..64 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            stored.retain_mut(|(tagged, lo, hi)| {
+                let s = *tagged & !TEXEL;
+                let i = s as usize * 2;
+                let sh = if *tagged & TEXEL == 0 {
+                    &self.shadow
+                } else {
+                    &self.texel_shadow
+                };
+                let now = (
+                    sh[i].load(Ordering::Relaxed),
+                    sh[i + 1].load(Ordering::Relaxed),
+                );
+                if now == (*lo, *hi) {
+                    return false;
+                }
+                if *tagged & TEXEL == 0 {
+                    self.store_heap(s, now.0, now.1);
+                } else if let Some((base, stride)) = self.texel {
+                    self.store_texel_heap(base, stride, s, now.0, now.1);
+                }
+                (*lo, *hi) = now;
+                true
+            });
+            if stored.is_empty() {
+                break;
+            }
+            again += stored.len();
+        }
+        if !stored.is_empty() {
+            wc_sfence();
+        }
+        wc_count(first, again);
+        slots.clear();
+        texel.clear();
+        stored.clear();
+    }
+
+    /// vk-desc-fast-wave8: until the guard drops, this thread's stores of
+    /// this heap's binding 0 and binding 1 write the shadows at once and the
+    /// heap at the guard's drop (in slot order, one fence pair), instead of
+    /// a partial write-combined line drained by the next locked instruction
+    /// every slot. The sync holds one per page. Inert with B4 (the card
+    /// writes binding 0; its shadow is not the heap's), with
+    /// `VICTORY_VK_DESC_WC_BATCH=0`, or inside another batch of this thread
+    /// (the outer one settles).
+    pub fn wc_batch(&self) -> WcBatch<'_> {
+        self.wc_batch_with(None)
+    }
+
+    /// [`Self::wc_batch`], batching `strides`' stores too (its table's
+    /// mapping is write-combined as the heap's: [`StridesTable::set`]).
+    pub fn wc_batch_with<'a>(&'a self, strides: Option<&'a StridesTable>) -> WcBatch<'a> {
+        let me = self as *const Heap as usize;
+        let on = self.gpu.is_none()
+            && wc_batch_allowed()
+            && WC_HEAP
+                .try_with(|h| {
+                    if h.get() != 0 {
+                        return false;
+                    }
+                    h.set(me);
+                    true
+                })
+                .unwrap_or(false);
+        let strides = strides.filter(|t| {
+            on && WC_STRIDES
+                .try_with(|h| {
+                    if h.get() != 0 {
+                        return false;
+                    }
+                    h.set(*t as *const StridesTable as usize);
+                    true
+                })
+                .unwrap_or(false)
+        });
+        WcBatch {
+            heap: self,
+            on,
+            strides,
+        }
     }
 
     /// Writes a slot's two words to the heap's memory (only).
@@ -1145,7 +1450,9 @@ impl Heap {
         }
         self.texel_shadow[i].store(lo, Ordering::Relaxed);
         self.texel_shadow[i + 1].store(hi, Ordering::Relaxed);
-        self.store_texel_heap(base, stride, slot, lo, hi);
+        if !self.wc_defer(slot, true) {
+            self.store_texel_heap(base, stride, slot, lo, hi);
+        }
     }
 
     /// Stores 16 bytes into `slot` of the image array (shadow and heap); a
@@ -2376,16 +2683,99 @@ impl StridesTable {
         // Title threads write disjoint slots: load, compare, store is enough
         // (and keeps an unchanged slot read-only in the cache).
         let ss = self.stride_shadow(slot);
-        if ss.load(Ordering::Relaxed) != stride {
+        let sa = self.address_shadow(slot);
+        let new_stride = ss.load(Ordering::Relaxed) != stride;
+        let new_address = sa.load(Ordering::Relaxed) != title_address;
+        if !(new_stride || new_address) {
+            return;
+        }
+        if new_stride {
             ss.store(stride, Ordering::Relaxed);
+        }
+        if new_address {
+            sa.store(title_address, Ordering::Relaxed);
+        }
+        // vk-desc-fast-wave8: inside this thread's batch the mapping's words
+        // are stored when it drops (the shadows' values then).
+        if self.wc_defer(slot) {
+            return;
+        }
+        if new_stride {
             self.stride_word(slot).store(stride, Ordering::Relaxed);
         }
-        let sa = self.address_shadow(slot);
-        if sa.load(Ordering::Relaxed) != title_address {
-            sa.store(title_address, Ordering::Relaxed);
+        if new_address {
             self.address_word(slot)
                 .store(title_address, Ordering::Relaxed);
         }
+    }
+
+    /// vk-desc-fast-wave8: whether this thread batches this table's stores
+    /// ([`Heap::wc_batch_with`]); if so `slot` is listed for the settle.
+    #[inline]
+    fn wc_defer(&self, slot: u32) -> bool {
+        let me = self as *const StridesTable as usize;
+        if WC_STRIDES.try_with(std::cell::Cell::get).unwrap_or(0) != me {
+            return false;
+        }
+        WC_BATCH
+            .try_with(|b| {
+                let mut b = b.borrow_mut();
+                b.strides.push(slot);
+                if b.strides.len() >= WC_BATCH_MAX {
+                    self.settle_wc(&mut b);
+                }
+            })
+            .is_ok()
+    }
+
+    /// The mapping's stores of this thread's listed slots: each slot's
+    /// shadow words now, then a recheck once they are globally visible (as
+    /// [`Heap`]'s settle).
+    fn settle_wc(&self, b: &mut WcBatchState) {
+        if b.strides.is_empty() {
+            return;
+        }
+        wc_sfence();
+        let WcBatchState {
+            strides,
+            strides_stored,
+            ..
+        } = b;
+        strides_stored.clear();
+        for &s in strides.iter() {
+            let st = self.stride_shadow(s).load(Ordering::Relaxed);
+            let ad = self.address_shadow(s).load(Ordering::Relaxed);
+            self.stride_word(s).store(st, Ordering::Relaxed);
+            self.address_word(s).store(ad, Ordering::Relaxed);
+            strides_stored.push((s, st, ad));
+        }
+        // The recheck until a pass stores nothing (as `Heap::settle_wc`).
+        let first = strides_stored.len();
+        let mut again = 0usize;
+        for _ in 0..64 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            strides_stored.retain_mut(|(s, st, ad)| {
+                let nst = self.stride_shadow(*s).load(Ordering::Relaxed);
+                let nad = self.address_shadow(*s).load(Ordering::Relaxed);
+                if (nst, nad) == (*st, *ad) {
+                    return false;
+                }
+                self.stride_word(*s).store(nst, Ordering::Relaxed);
+                self.address_word(*s).store(nad, Ordering::Relaxed);
+                (*st, *ad) = (nst, nad);
+                true
+            });
+            if strides_stored.is_empty() {
+                break;
+            }
+            again += strides_stored.len();
+        }
+        if !strides_stored.is_empty() {
+            wc_sfence();
+        }
+        wc_count(first, again);
+        strides.clear();
+        strides_stored.clear();
     }
 
     /// A slot that is no longer a buffer reads 0 stride, 0 address.
@@ -3138,6 +3528,223 @@ mod tests {
         );
         dev.free(&back);
         t.destroy(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-desc-fast-wave8: the strides table read back from the mapping (a
+    /// write-combined read: tests only): `slot`'s stride and title address.
+    fn strides_mapped(t: &StridesTable, slot: u32) -> (u32, u64) {
+        (
+            t.stride_word(slot).load(Ordering::Relaxed),
+            t.address_word(slot).load(Ordering::Relaxed),
+        )
+    }
+
+    /// vk-desc-fast-wave8: inside a thread's batch, binding 0's, binding 1's
+    /// and the strides table's shadows take each write at once and the
+    /// mapping keeps its old bytes; when the batch drops the mapping holds
+    /// every slot's shadow. A nested batch is inert; another thread's stores
+    /// are not batched by this thread's guard.
+    #[test]
+    fn vk_gpu_a_wc_batch_stores_the_mapping_when_it_drops() {
+        let Some(k) = Kit::for_test() else { return };
+        let heap = Heap::new(&k.dev, crate::desc::HOST_VIEW_SLOTS).unwrap();
+        let t = StridesTable::new(&k.dev).unwrap();
+        let slots = [600u32, 601, 602, 603, 9_999, TITLE_SLOTS - 1];
+        let desc = |n: u64| BufferDesc::Storage {
+            address: 0x10_0000 + n * 0x100,
+            len: 64,
+            writable: false,
+        };
+        let texel = BufferDesc::Texel {
+            address: 0x2_0000,
+            len: 256,
+            format: vk::Format::R32_UINT,
+            writable: false,
+        };
+        let before: Vec<[u8; 16]> = slots.iter().map(|&s| heap.mapped_bytes(s)).collect();
+        let texel_before: Option<Vec<Vec<u8>>> = heap.texel.map(|_| {
+            slots
+                .iter()
+                .map(|&s| side_mapped(&heap, false, s))
+                .collect()
+        });
+        {
+            let batch = heap.wc_batch_with(Some(&t));
+            if !batch.is_on() {
+                eprintln!("write-combined batches are off (VICTORY_VK_DESC_WC_BATCH=0)");
+            }
+            assert!(!batch.is_on() || batch.strides_on());
+            for (n, &s) in slots.iter().enumerate() {
+                heap.write_buffer(&k.dev, s, &desc(n as u64), None).unwrap();
+                heap.write_texel(&k.dev, s, Some(&texel)).unwrap();
+                t.set(s, 4 + n as u32, 0x5000 + n as u64);
+            }
+            // The shadows took the writes; the mapping waits.
+            for (n, &s) in slots.iter().enumerate() {
+                assert_ne!(heap.slot_bytes(s).unwrap(), [0u8; 16]);
+                assert_eq!(t.get(s), (4 + n as u32, 0x5000 + n as u64));
+                if batch.is_on() {
+                    assert_eq!(heap.mapped_bytes(s), before[n], "binding 0 {s} waits");
+                    assert_eq!(strides_mapped(&t, s), (0, 0), "strides {s} wait");
+                    if let Some(tb) = &texel_before {
+                        assert_eq!(side_mapped(&heap, false, s), tb[n], "texel {s} waits");
+                    }
+                }
+            }
+            // Nested batches do nothing; the outer one settles.
+            let inner = heap.wc_batch_with(Some(&t));
+            assert!(!inner.is_on());
+            drop(inner);
+            if batch.is_on() {
+                assert_eq!(heap.mapped_bytes(slots[0]), before[0], "an inner drop");
+            }
+            // Another thread stores at once.
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    heap.write_buffer(&k.dev, 700, &desc(70), None).unwrap();
+                    assert_eq!(heap.mapped_bytes(700), heap.slot_bytes(700).unwrap());
+                });
+            });
+        }
+        for (n, &s) in slots.iter().enumerate() {
+            assert_eq!(
+                heap.mapped_bytes(s),
+                heap.slot_bytes(s).unwrap(),
+                "binding 0 {s}"
+            );
+            assert_eq!(strides_mapped(&t, s), (4 + n as u32, 0x5000 + n as u64));
+            if let Some((_, stride)) = heap.texel {
+                assert_eq!(
+                    side_mapped(&heap, false, s),
+                    heap.texel_slot_bytes(s).unwrap()[..stride as usize].to_vec(),
+                    "texel {s}"
+                );
+            }
+        }
+        // After the batch, stores go out at once again.
+        heap.write_null(slots[0], NullKind::Storage).unwrap();
+        assert_eq!(
+            heap.mapped_bytes(slots[0]),
+            heap.slot_bytes(slots[0]).unwrap()
+        );
+        t.clear(slots[0]);
+        assert_eq!(strides_mapped(&t, slots[0]), (0, 0));
+        t.destroy(&k.dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-desc-fast-wave8: a batch longer than `WC_BATCH_MAX` settles early
+    /// and ends whole, and a slot written twice in one batch ends as its
+    /// last write.
+    #[test]
+    fn vk_gpu_a_long_wc_batch_settles_early_and_keeps_the_last_write() {
+        let Some(k) = Kit::for_test() else { return };
+        let heap = Heap::new(&k.dev, crate::desc::HOST_VIEW_SLOTS).unwrap();
+        let n = (WC_BATCH_MAX * 3 + 17) as u32;
+        let desc = |a: u64| BufferDesc::Storage {
+            address: 0x40_0000 + a * 0x40,
+            len: 32,
+            writable: true,
+        };
+        {
+            let batch = heap.wc_batch();
+            for s in 0..n {
+                heap.write_buffer(&k.dev, 20_000 + s, &desc(u64::from(s)), None)
+                    .unwrap();
+            }
+            for s in (0..n).step_by(7) {
+                heap.write_buffer(&k.dev, 20_000 + s, &desc(u64::from(s) + 1), None)
+                    .unwrap();
+            }
+            if batch.is_on() {
+                // The first WC_BATCH_MAX slots settled when the list filled.
+                assert_eq!(
+                    heap.mapped_bytes(20_001),
+                    heap.slot_bytes(20_001).unwrap(),
+                    "settled early"
+                );
+            }
+        }
+        for s in 0..n {
+            let slot = 20_000 + s;
+            assert_eq!(
+                heap.mapped_bytes(slot),
+                heap.slot_bytes(slot).unwrap(),
+                "{slot}"
+            );
+        }
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-desc-fast-wave8: batches on many threads (64-slot pages, as the
+    /// sync's) over the same slots (even ones), and an immediate writer of
+    /// their neighbours in the same lines (odd ones), leave binding 0's
+    /// mapping equal to its shadow everywhere.
+    #[test]
+    fn vk_gpu_wc_batches_and_immediate_writers_leave_the_mapping_as_the_shadow() {
+        let Some(k) = Kit::for_test() else { return };
+        let heap = Heap::new(&k.dev, crate::desc::HOST_VIEW_SLOTS).unwrap();
+        const FROM: u32 = 30_000;
+        const N: u32 = 4096;
+        let desc = |a: u64| BufferDesc::Storage {
+            address: 0x80_0000 + (a & 0xffff) * 0x10,
+            len: 16,
+            writable: a & 1 == 0,
+        };
+        std::thread::scope(|sc| {
+            for t in 0..6u32 {
+                let heap = &heap;
+                let dev = &k.dev;
+                sc.spawn(move || {
+                    let mut x = 0x2545_f491_4f6c_dd1du64.wrapping_mul(u64::from(t) + 1);
+                    for _ in 0..400 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let first = FROM + (x % u64::from(N - 128)) as u32 & !1;
+                        let _batch = heap.wc_batch();
+                        for i in 0..64 {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            let slot = first + 2 * i;
+                            if x & 3 == 0 {
+                                heap.write_null(slot, NullKind::Storage).unwrap();
+                            } else {
+                                heap.write_buffer(dev, slot, &desc(x >> 40), None).unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+            // An unbatched writer of a slot a batch writes too is the
+            // binding's old race (an unfenced write-combined store can land
+            // after anyone's recheck; title threads write disjoint slots):
+            // this one writes the odd slots, in the batches' lines.
+            for t in 0..2u32 {
+                let heap = &heap;
+                let dev = &k.dev;
+                sc.spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(u64::from(t) + 7);
+                    for _ in 0..20_000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        // Thread t's odd slots: 4k + 1 + 2t.
+                        let slot = FROM + ((x % u64::from(N / 4)) as u32) * 4 + 1 + 2 * t;
+                        heap.write_buffer(dev, slot, &desc(x >> 33), None).unwrap();
+                    }
+                });
+            }
+        });
+        for slot in FROM..FROM + N {
+            assert_eq!(
+                heap.mapped_bytes(slot),
+                heap.slot_bytes(slot).unwrap(),
+                "{slot}"
+            );
+        }
         k.vvl_check().unwrap();
     }
 }
