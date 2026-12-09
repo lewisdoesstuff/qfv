@@ -35,6 +35,7 @@
 //!   ([`leaked_readbacks`]) and panics in a debug build (see `mem::staging`).
 
 pub mod gpu_detile;
+pub mod stripe_hash;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -1316,7 +1317,7 @@ pub struct PreparedUpload {
     gpu: Vec<Option<GpuSrc>>,
     pub not_done: Vec<u32>,
     pub ring_full: bool,
-    /// `(subresource, digest)` content hashes (`fast_hash_chunk`) of the
+    /// `(subresource, digest)` content hashes ([`stripe_hash`]) of the
     /// jobs this call stages, when `prev_hashes` was given: the bytes the
     /// image holds for them once the copy runs.
     pub new_hashes: Vec<(u32, u64)>,
@@ -1326,6 +1327,12 @@ pub struct PreparedUpload {
     /// The subresources skipped for that reason (neither staged nor in
     /// `not_done`): the image already holds their bytes.
     pub hash_skipped: Vec<u32>,
+    /// With [`HashPlan::stripes`]: the stripe hashes of the subresources in
+    /// `new_hashes` (diagnostics: how much of a changed subresource changed).
+    pub stripe_hashes: Vec<(u32, Vec<u64>)>,
+    /// Of `hash_skipped`, those found by their copy ([`HashMode::Fused`] /
+    /// [`HashMode::CopyOnly`]): ring pieces taken and given back.
+    pub skipped_after_copy: u32,
 }
 
 impl PreparedUpload {
@@ -1358,6 +1365,8 @@ impl PreparedUpload {
             new_hashes,
             hash_skipped_bytes,
             hash_skipped,
+            stripe_hashes: Vec::new(),
+            skipped_after_copy: 0,
         }
     }
 
@@ -1389,56 +1398,51 @@ pub fn prepare_upload_ring(
     prepare_upload_ring_hashed(ring, engine, use_gpu_detile, t, subresources, None)
 }
 
-/// [`prepare_upload_ring`] with optional re-upload content-hash dedup.
-/// When `prev_hashes` is `Some(slice)`, each candidate subresource is hashed
-/// with `blake3` before taking staging ring space; any subresource whose hash
-/// matches `prev_hashes` is skipped cleanly (0 bytes staged, 0 GPU work).
-/// Wave 116: fast 4-lane non-cryptographic u64 hash for large texture re-upload dedup.
-/// Runs at memory-bandwidth speed (~40 GB/s across 6 threads) vs ~3 GB/s for 1-thread blake3.
-#[inline]
-fn fast_hash_chunk(bytes: &[u8]) -> u64 {
-    const P1: u64 = 0x9e37_79b1_85eb_ca87;
-    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
-    const P3: u64 = 0x1656_67b1_9e37_79f9;
-    const P4: u64 = 0x85eb_ca77_c2b2_ae63;
-    let mut a = P1 ^ (bytes.len() as u64);
-    let mut b = P2;
-    let mut c = P3;
-    let mut d = P4;
-    let chunks = bytes.chunks_exact(32);
-    let rem = chunks.remainder();
-    for ch in chunks {
-        let w0 = u64::from_le_bytes(ch[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(ch[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(ch[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(ch[24..32].try_into().unwrap());
-        a = a
-            .wrapping_add(w0.wrapping_mul(P2))
-            .rotate_left(31)
-            .wrapping_mul(P1);
-        b = b
-            .wrapping_add(w1.wrapping_mul(P3))
-            .rotate_left(31)
-            .wrapping_mul(P2);
-        c = c
-            .wrapping_add(w2.wrapping_mul(P4))
-            .rotate_left(31)
-            .wrapping_mul(P3);
-        d = d
-            .wrapping_add(w3.wrapping_mul(P1))
-            .rotate_left(31)
-            .wrapping_mul(P4);
-    }
-    let mut acc = a ^ b.rotate_left(17) ^ c.rotate_left(33) ^ d.rotate_left(49);
-    for &byte in rem {
-        acc = (acc ^ u64::from(byte)).wrapping_mul(P1);
-    }
-    acc ^= acc >> 33;
-    acc = acc.wrapping_mul(P2);
-    acc ^= acc >> 29;
-    acc
+/// How a prepared upload hashes its subresources (vk-reup-killer, 12-09;
+/// the hash itself: [`stripe_hash`]). Every mode skips a subresource whose
+/// digest is in [`HashPlan::prev`] (the image already holds those bytes),
+/// and returns the digests of what it stages ([`PreparedUpload::new_hashes`]).
+/// The modes differ only in when the title's bytes are read for the hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashMode {
+    /// Hash every subresource before any ring space is taken: a match
+    /// costs one read and nothing else. For a texture whose last hashed
+    /// re-upload skipped.
+    First,
+    /// Hash while copying: a subresource whose bytes are copied anyway (raw
+    /// into a GPU-detile piece, or a class B source into the scratch) is
+    /// hashed by that copy (one read for both); one detiled on the CPU
+    /// straight from title memory (class A) is hashed first. A match found
+    /// by the copy is skipped after it (its ring pieces given back). For a
+    /// texture whose last hashed re-upload missed: its bytes are read once,
+    /// not twice.
+    Fused,
+    /// Hash only what a copy reads anyway (no read of its own at all); a
+    /// subresource with no copy gets no hash. A match is skipped as in
+    /// `Fused`. For a texture's first upload: its hashes let the first
+    /// re-upload of unchanged bytes skip.
+    CopyOnly,
 }
 
+/// What [`prepare_upload_ring_planned`] compares with, and how it hashes.
+#[derive(Clone, Copy, Debug)]
+pub struct HashPlan<'a> {
+    /// `(subresource, digest)` of the bytes the image holds.
+    pub prev: &'a [(u32, u64)],
+    pub mode: HashMode,
+    /// Also return the stripe hashes of every subresource hashed
+    /// ([`PreparedUpload::stripe_hashes`]; diagnostics).
+    pub stripes: bool,
+}
+
+impl HashPlan<'_> {
+    fn holds(&self, index: u32, digest: u64) -> bool {
+        self.prev.iter().any(|&(i, d)| i == index && d == digest)
+    }
+}
+
+/// [`prepare_upload_ring`] with the re-upload content-hash skip, hashing
+/// first ([`HashMode::First`]) when `prev_hashes` is given.
 pub fn prepare_upload_ring_hashed(
     ring: &crate::mem::staging::StagingRing,
     engine: &victory_mem::Engine,
@@ -1447,33 +1451,205 @@ pub fn prepare_upload_ring_hashed(
     subresources: &[u32],
     prev_hashes: Option<&[(u32, u64)]>,
 ) -> Result<PreparedUpload> {
+    prepare_upload_ring_planned(
+        ring,
+        engine,
+        use_gpu_detile,
+        t,
+        subresources,
+        prev_hashes.map(|prev| HashPlan {
+            prev,
+            mode: HashMode::First,
+            stripes: false,
+        }),
+    )
+}
+
+/// The subresources asked that the image holds, each once, in the order
+/// asked (ascending ids, the usual case, need no set).
+fn asked_of(t: &Texture, subresources: &[u32]) -> Vec<u32> {
+    if subresources.windows(2).all(|w| w[0] < w[1]) {
+        return subresources
+            .iter()
+            .copied()
+            .filter(|&i| t.holds(i))
+            .collect();
+    }
+    let mut seen = HashSet::with_capacity(subresources.len());
+    subresources
+        .iter()
+        .copied()
+        .filter(|i| seen.insert(*i) && t.holds(*i))
+        .collect()
+}
+
+/// Every mapped page of the jobs' pieces once: virtual pages ascending and
+/// their physical pages (no map, no per-job vectors).
+fn job_pages(jobs: &[Job]) -> (Vec<u64>, Vec<PhysPage>) {
+    let mut v: Vec<(u64, PhysPage)> = jobs
+        .iter()
+        .flat_map(|j| j.pieces.iter())
+        .filter_map(|p| p.phys.map(|phys| (p.va, phys)))
+        .collect();
+    v.sort_unstable_by_key(|&(va, _)| va);
+    v.dedup_by_key(|&mut (va, _)| va);
+    v.into_iter().unzip()
+}
+
+/// Stripe `i` of `range` ([`stripe_hash::stripes`]) without walking them.
+fn stripe_at(range: Range, i: usize) -> (u64, usize) {
+    let start = if i == 0 {
+        range.start
+    } else {
+        (range.start & !(PAGE - 1)) + i as u64 * PAGE
+    };
+    let end = ((start & !(PAGE - 1)) + PAGE).min(range.end);
+    (start, (end - start) as usize)
+}
+
+/// Hashes `n` stripes, `at(i)` giving stripe `i`'s `(address, len)`, into
+/// `out` (cleared first): on several threads when there are 16 or more
+/// (1 MiB and up), as the old hash did.
+///
+/// # Safety
+/// Every `at(i)` is readable for its length for the whole call, and nothing
+/// writes it meanwhile.
+unsafe fn hash_stripes(n: usize, at: impl Fn(usize) -> (usize, usize) + Sync, out: &mut Vec<u64>) {
+    out.clear();
+    out.resize(n, 0);
+    if n >= 16 {
+        let h_ptr = out.as_mut_ptr() as usize;
+        crate::mem::release::run_parallel(n.min(6), |tid, nt| {
+            for i in tid * n / nt..(tid + 1) * n / nt {
+                let (addr, len) = at(i);
+                // SAFETY: the caller's contract.
+                let s = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+                // SAFETY: disjoint `i` per thread, inside `out`.
+                unsafe { *(h_ptr as *mut u64).add(i) = stripe_hash::hash(s) };
+            }
+        });
+    } else {
+        for (i, h) in out.iter_mut().enumerate() {
+            let (addr, len) = at(i);
+            // SAFETY: the caller's contract.
+            *h = stripe_hash::hash(unsafe { std::slice::from_raw_parts(addr as *const u8, len) });
+        }
+    }
+}
+
+/// A class A subresource's digest, read at its title address.
+///
+/// # Safety
+/// `range` is class A (or C) title memory readable at its own address.
+unsafe fn class_a_digest(range: Range, out: &mut Vec<u64>) -> u64 {
+    let n = stripe_hash::stripe_count(range);
+    // SAFETY: the caller's contract; every stripe is inside `range`.
+    unsafe {
+        hash_stripes(
+            n,
+            |i| {
+                let (a, l) = stripe_at(range, i);
+                (a as usize, l)
+            },
+            out,
+        )
+    };
+    stripe_hash::combine(range.end - range.start, out.iter().copied())
+}
+
+/// `move_pieces` into the scratch or a GPU piece, one job's pieces (no
+/// per-job vector), optionally hashing each piece as it is copied (a piece
+/// is a stripe). `None` if a page's section is gone or a piece lies outside
+/// `dst` (that piece is skipped; the upload fails as a whole).
+fn copy_job_pieces(
+    ptrs: &[Option<std::ptr::NonNull<u8>>],
+    vas: &[u64],
+    pieces: &[Piece],
+    base: u64,
+    dst: &mut [u8],
+    hashes: Option<&mut Vec<u64>>,
+) -> bool {
+    let mut whole = true;
+    let mut hashes = hashes;
+    if let Some(h) = hashes.as_deref_mut() {
+        h.clear();
+    }
+    for p in pieces {
+        let len = p.to - p.from;
+        let at = (p.va + p.from as u64).wrapping_sub(base) as usize;
+        let ptr = vas
+            .binary_search(&p.va)
+            .ok()
+            .and_then(|k| ptrs.get(k).copied().flatten());
+        let (Some(ptr), true) = (ptr, at.checked_add(len).is_some_and(|e| e <= dst.len())) else {
+            whole = false;
+            continue;
+        };
+        // SAFETY: `PageBytes` keeps `PAGE` bytes from `ptr` readable for the
+        // call this runs in and `from + len <= PAGE`; `at + len` is inside
+        // `dst`; different allocations.
+        unsafe {
+            let page = ptr.as_ptr().add(p.from);
+            let mine = dst.as_mut_ptr().add(at);
+            match hashes.as_deref_mut() {
+                Some(h) => h.push(stripe_hash::copy_hash(mine, page, len)),
+                None => std::ptr::copy_nonoverlapping(page, mine, len),
+            }
+        }
+    }
+    whole
+}
+
+/// A class A subresource copied raw into its GPU-detile piece, hashed as it
+/// goes when `hashes` is given (then its digest is returned).
+///
+/// # Safety
+/// `range` is class A title memory readable at its own address; `dst` is
+/// at least `range`'s length and only ours.
+unsafe fn copy_class_a(range: Range, dst: *mut u8, hashes: Option<&mut Vec<u64>>) -> Option<u64> {
+    let len = (range.end - range.start) as usize;
+    let Some(h) = hashes else {
+        // SAFETY: the caller's contract.
+        unsafe { std::ptr::copy_nonoverlapping(range.start as usize as *const u8, dst, len) };
+        return None;
+    };
+    h.clear();
+    for (start, l) in stripe_hash::stripes(range) {
+        let off = (start - range.start) as usize;
+        // SAFETY: the caller's contract; the stripe is inside `range`.
+        h.push(unsafe { stripe_hash::copy_hash(dst.add(off), start as usize as *const u8, l) });
+    }
+    Some(stripe_hash::combine(len as u64, h.iter().copied()))
+}
+
+/// [`prepare_upload_ring`] with the re-upload content-hash skip as `plan`
+/// asks ([`HashMode`]); `None`: no hashing. Class C sources (card memory
+/// seen through the BAR) and BCPack slab jobs are never hashed.
+pub fn prepare_upload_ring_planned(
+    ring: &crate::mem::staging::StagingRing,
+    engine: &victory_mem::Engine,
+    use_gpu_detile: bool,
+    t: &Texture,
+    subresources: &[u32],
+    plan: Option<HashPlan<'_>>,
+) -> Result<PreparedUpload> {
     let Some(src) = &t.desc.source else {
         return Err(Error::Other(format!(
             "texture {:?} has no title source to upload",
             t.id
         )));
     };
-    let mut seen = HashSet::new();
     // A subresource below `first_level` is not in the image (WP-20b): done,
     // nothing recorded (its title bytes are uploaded when the level grows in).
-    let asked: Vec<u32> = subresources
-        .iter()
-        .copied()
-        .filter(|i| seen.insert(*i) && t.holds(*i))
-        .collect();
+    let asked = asked_of(t, subresources);
     if asked.is_empty() {
-        return Ok(PreparedUpload {
-            image: t.image,
-            format: t.format,
-            jobs: Vec::new(),
-            staged: Vec::new(),
-            gpu: Vec::new(),
-            not_done: Vec::new(),
-            ring_full: false,
-            new_hashes: Vec::new(),
-            hash_skipped_bytes: 0,
-            hash_skipped: Vec::new(),
-        });
+        return Ok(PreparedUpload::unstaged(
+            t,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+        ));
     }
     let shape = shape(t, src)?;
     let class_b = match source_at(engine, src.address) {
@@ -1481,18 +1657,13 @@ pub fn prepare_upload_ring_hashed(
         SourceAt::InPlace => false,
         SourceAt::Homeless => {
             NOT_DONE_HOMELESS.fetch_add(asked.len() as u64, Ordering::Relaxed);
-            return Ok(PreparedUpload {
-                image: t.image,
-                format: t.format,
-                jobs: Vec::new(),
-                staged: Vec::new(),
-                gpu: Vec::new(),
-                not_done: asked,
-                ring_full: false,
-                new_hashes: Vec::new(),
-                hash_skipped_bytes: 0,
-                hash_skipped: Vec::new(),
-            });
+            return Ok(PreparedUpload::unstaged(
+                t,
+                asked,
+                Vec::new(),
+                Vec::new(),
+                0,
+            ));
         }
     };
 
@@ -1522,26 +1693,30 @@ pub fn prepare_upload_ring_hashed(
         jobs.push(Job { index, sub, pieces });
     }
 
-    // Optional re-upload content-hash dedup: skip unchanged subresources before
-    // allocating staging ring space or doing any GPU work.
-    let mut hash_skipped: HashSet<u32> = HashSet::new();
+    let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
+    // Class C: no hashing (its bytes are read across the bus; unchanged).
+    let plan = plan.filter(|_| !is_bar && !jobs.is_empty());
+    let mut hash_skipped: Vec<u32> = Vec::new();
     let mut hash_skipped_bytes = 0u64;
     let mut new_hashes: Vec<(u32, u64)> = Vec::new();
-    let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
-    if let Some(prev) = prev_hashes
-        && !jobs.is_empty()
-        && !is_bar
-    {
+    let mut stripe_hashes: Vec<(u32, Vec<u64>)> = Vec::new();
+    // One buffer of stripe hashes for the whole call.
+    let mut buf: Vec<u64> = Vec::new();
+
+    // `First`: skip unchanged subresources before allocating staging ring
+    // space or doing any GPU work.
+    if let Some(p) = plan.filter(|p| p.mode == HashMode::First) {
+        let mut digests: Vec<Option<u64>> = vec![None; jobs.len()];
+        let mut keep_stripes: Vec<Option<Vec<u64>>> = vec![None; jobs.len()];
         if class_b {
-            let mine: Vec<&Piece> = jobs.iter().flat_map(|j| j.pieces.iter()).collect();
-            let (vas, pages) = distinct_pages(&mine);
-            let mut digests: Vec<Option<u64>> = vec![None; jobs.len()];
+            let (vas, pages) = job_pages(&jobs);
+            // `(address, len)` of one job's pieces (one vector for the call).
+            let mut slices: Vec<(usize, usize)> = Vec::new();
             engine.with_page_bytes(&pages, &mut |ptrs| {
                 for (ji, job) in jobs.iter().enumerate() {
-                    let mut slices: Vec<(usize, usize)> = Vec::with_capacity(job.pieces.len());
+                    slices.clear();
                     let mut whole = true;
                     for p in &job.pieces {
-                        let len = p.to - p.from;
                         let ptr = vas
                             .binary_search(&p.va)
                             .ok()
@@ -1550,116 +1725,61 @@ pub fn prepare_upload_ring_hashed(
                             whole = false;
                             break;
                         };
-                        // SAFETY: `PageBytes` keeps `PAGE` bytes readable for this call.
-                        slices.push((unsafe { ptr.as_ptr().add(p.from) } as usize, len));
+                        slices.push((ptr.as_ptr() as usize + p.from, p.to - p.from));
                     }
-                    if whole {
-                        let n = slices.len();
-                        let mut piece_h = vec![0u64; n];
-                        if n >= 16 {
-                            let h_ptr = piece_h.as_mut_ptr() as usize;
-                            let threads = n.min(6);
-                            crate::mem::release::run_parallel(threads, |tid, nt| {
-                                let lo = tid * n / nt;
-                                let hi = (tid + 1) * n / nt;
-                                for i in lo..hi {
-                                    let (addr, len) = slices[i];
-                                    // SAFETY: valid for the duration of `with_page_bytes`.
-                                    let s = unsafe {
-                                        std::slice::from_raw_parts(addr as *const u8, len)
-                                    };
-                                    // SAFETY: disjoint index `i` in `lo..hi`.
-                                    unsafe { *(h_ptr as *mut u64).add(i) = fast_hash_chunk(s) };
-                                }
-                            });
-                        } else {
-                            for (i, &(addr, len)) in slices.iter().enumerate() {
-                                // SAFETY: valid for the duration of `with_page_bytes`.
-                                let s =
-                                    unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-                                piece_h[i] = fast_hash_chunk(s);
-                            }
-                        }
-                        let mut acc = 0x9e37_79b9_7f4a_7c15u64 ^ (n as u64);
-                        for h in piece_h {
-                            acc = (acc ^ h).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                            acc ^= acc >> 31;
-                        }
-                        digests[ji] = Some(acc);
+                    if !whole {
+                        continue;
+                    }
+                    let sl = &slices;
+                    // SAFETY: `PageBytes` keeps every piece's page readable
+                    // for this call (all of them present: checked above).
+                    unsafe { hash_stripes(sl.len(), |i| sl[i], &mut buf) };
+                    let len = job.sub.range.end - job.sub.range.start;
+                    digests[ji] = Some(stripe_hash::combine(len, buf.iter().copied()));
+                    if p.stripes {
+                        keep_stripes[ji] = Some(buf.clone());
                     }
                 }
             });
-            let mut kept = Vec::with_capacity(jobs.len());
-            for (job, digest) in jobs.into_iter().zip(digests) {
-                if let Some(d) = digest {
-                    if prev.iter().any(|&(idx, old)| idx == job.index && old == d) {
-                        hash_skipped.insert(job.index);
-                        hash_skipped_bytes += job.sub.bytes();
-                        continue;
-                    }
-                    new_hashes.push((job.index, d));
-                }
-                kept.push(job);
-            }
-            jobs = kept;
         } else {
-            let mut kept = Vec::with_capacity(jobs.len());
-            for job in jobs {
-                let len = (job.sub.range.end - job.sub.range.start) as usize;
-                let base = job.sub.range.start as usize;
-                let d = if len >= (1 << 20) {
-                    let mut parts = [0u64; 6];
-                    let p_ptr = parts.as_mut_ptr() as usize;
-                    crate::mem::release::run_parallel(6, |tid, nt| {
-                        let lo = tid * len / nt;
-                        let hi = (tid + 1) * len / nt;
-                        // SAFETY: class A title memory at its own address.
-                        let s = unsafe {
-                            std::slice::from_raw_parts((base + lo) as *const u8, hi - lo)
-                        };
-                        // SAFETY: disjoint `tid` in `0..6`.
-                        unsafe { *(p_ptr as *mut u64).add(tid) = fast_hash_chunk(s) };
-                    });
-                    let mut acc = 0x9e37_79b9_7f4a_7c15u64 ^ (len as u64);
-                    for h in parts {
-                        acc = (acc ^ h).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        acc ^= acc >> 31;
-                    }
-                    acc
-                } else {
-                    // SAFETY: class A title memory at its own address.
-                    let slice = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
-                    fast_hash_chunk(slice)
-                };
-                if prev.iter().any(|&(idx, old)| idx == job.index && old == d) {
-                    hash_skipped.insert(job.index);
+            for (ji, job) in jobs.iter().enumerate() {
+                // SAFETY: class A title memory at its own address.
+                digests[ji] = Some(unsafe { class_a_digest(job.sub.range, &mut buf) });
+                if p.stripes {
+                    keep_stripes[ji] = Some(buf.clone());
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(jobs.len());
+        for ((job, digest), stripes) in jobs.into_iter().zip(digests).zip(keep_stripes) {
+            if let Some(d) = digest {
+                if p.holds(job.index, d) {
+                    hash_skipped.push(job.index);
                     hash_skipped_bytes += job.sub.bytes();
                     continue;
                 }
                 new_hashes.push((job.index, d));
-                kept.push(job);
+                if let Some(s) = stripes {
+                    stripe_hashes.push((job.index, s));
+                }
             }
-            jobs = kept;
+            kept.push(job);
         }
+        jobs = kept;
         if jobs.is_empty() {
+            hash_skipped.sort_unstable();
             let not_done = asked
                 .into_iter()
-                .filter(|i| !hash_skipped.contains(i))
+                .filter(|i| hash_skipped.binary_search(i).is_err())
                 .collect();
-            return Ok(PreparedUpload {
-                image: t.image,
-                format: t.format,
-                jobs: Vec::new(),
-                staged: Vec::new(),
-                gpu: Vec::new(),
-                not_done,
-                ring_full: false,
-                new_hashes: Vec::new(),
-                hash_skipped_bytes,
-                hash_skipped: sorted(&hash_skipped),
-            });
+            let mut out =
+                PreparedUpload::unstaged(t, not_done, Vec::new(), hash_skipped, hash_skipped_bytes);
+            out.stripe_hashes = stripe_hashes;
+            return Ok(out);
         }
     }
+    // `Fused` / `CopyOnly`: hashed by the copy below.
+    let fuse = plan.filter(|p| p.mode != HashMode::First);
 
     // Ring space, in order, until it runs out. A job the GPU detiles
     // (`VICTORY_VK_GPU_DETILE`, Stage 4B) also takes a second piece for the
@@ -1691,33 +1811,56 @@ pub fn prepare_upload_ring_hashed(
     }
     jobs.truncate(staged.len());
     let any_cpu = gpu.iter().any(Option::is_none);
+    // The digest each job's copy (or, `Fused`, its own read) found, and
+    // with it whether the job is skipped after all (decided before any
+    // CPU detile).
+    let mut fused: Vec<Option<u64>> = vec![None; jobs.len()];
+    let mut fused_stripes: Vec<Option<Vec<u64>>> = vec![None; jobs.len()];
+    let mut skip: Vec<bool> = vec![false; jobs.len()];
+    let want_stripes = fuse.is_some_and(|p| p.stripes);
+    let decide = |fused: &[Option<u64>], skip: &mut [bool]| {
+        if let Some(p) = fuse {
+            for (ji, job) in jobs.iter().enumerate() {
+                skip[ji] = fused[ji].is_some_and(|d| p.holds(job.index, d));
+            }
+        }
+    };
 
     // The title's bytes: detiled straight into the slabs on the CPU, or
     // copied raw into the GPU jobs' source pieces.
     let size = shape.layout.size;
     let detiled = if class_b {
-        let mine: Vec<&Piece> = jobs.iter().flat_map(|j| j.pieces.iter()).collect();
-        let (vas, pages) = distinct_pages(&mine);
+        let (vas, pages) = job_pages(&jobs);
         // Only the CPU jobs need the whole-texture scratch.
         with_scratch(if any_cpu { size as usize } else { 0 }, |scratch| {
             let mut whole = true;
             engine.with_page_bytes(&pages, &mut |ptrs| {
-                for (job, g) in jobs.iter().zip(&gpu) {
-                    let refs: Vec<&Piece> = job.pieces.iter().collect();
-                    whole &= match g {
-                        // In the slab already: nothing to move.
-                        Some(g) if g.slab.is_some() => true,
+                for (ji, (job, g)) in jobs.iter().zip(&gpu).enumerate() {
+                    let hashes = if fuse.is_some() { Some(&mut buf) } else { None };
+                    let ok = match g {
+                        // In the slab already: nothing to move (and no hash).
+                        Some(g) if g.slab.is_some() => continue,
                         // SAFETY: the piece is ours (`GpuSrc::raw`).
-                        Some(g) => move_pieces(
+                        Some(g) => copy_job_pieces(
                             ptrs,
                             &vas,
-                            &refs,
+                            &job.pieces,
                             job.sub.range.start,
                             unsafe { g.raw() },
-                            false,
+                            hashes,
                         ),
-                        None => move_pieces(ptrs, &vas, &refs, src.address, scratch, false),
+                        None => {
+                            copy_job_pieces(ptrs, &vas, &job.pieces, src.address, scratch, hashes)
+                        }
                     };
+                    whole &= ok;
+                    if ok && fuse.is_some() {
+                        let len = job.sub.range.end - job.sub.range.start;
+                        fused[ji] = Some(stripe_hash::combine(len, buf.iter().copied()));
+                        if want_stripes {
+                            fused_stripes[ji] = Some(buf.clone());
+                        }
+                    }
                 }
             });
             if !whole {
@@ -1725,9 +1868,10 @@ pub fn prepare_upload_ring_hashed(
                     "a title page vanished during an upload".into(),
                 ));
             }
-            detile_all(&shape, scratch, &jobs, &staged, &gpu)
+            decide(&fused, &mut skip);
+            detile_all(&shape, scratch, &jobs, &staged, &gpu, &skip)
         })
-    } else if engine.home_class(src.address) == Some(victory_mem::Class::CardArena) {
+    } else if is_bar {
         // Class C: card memory seen through the BAR. Scattered CPU loads
         // there run far below 44 MB/s (main 12-04, run 1295: the submit
         // thread sat in `detile` over a class C source until the title's
@@ -1796,28 +1940,37 @@ pub fn prepare_upload_ring_hashed(
                 };
                 BAR_READ_BYTES.fetch_add(size, Ordering::Relaxed);
             }
-            detile_all(&shape, scratch, &jobs, &staged, &gpu)
+            detile_all(&shape, scratch, &jobs, &staged, &gpu, &skip)
         })
     } else {
-        for (job, g) in jobs.iter().zip(&gpu) {
-            if let Some(g) = g.as_ref().filter(|g| g.slab.is_none()) {
-                // SAFETY: class A title memory at its own address (the
-                // module's contract), the subresource's `bytes`; the piece is
-                // ours and at least that long; different allocations.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        job.sub.range.start as usize as *const u8,
-                        g.src.ptr,
-                        g.bytes,
-                    )
-                };
+        for (ji, (job, g)) in jobs.iter().zip(&gpu).enumerate() {
+            match g {
+                Some(g) if g.slab.is_none() => {
+                    let hashes = if fuse.is_some() { Some(&mut buf) } else { None };
+                    // SAFETY: class A title memory at its own address (the
+                    // module's contract), the subresource's `bytes`; the
+                    // piece is ours and at least that long.
+                    fused[ji] = unsafe { copy_class_a(job.sub.range, g.src.ptr, hashes) };
+                }
+                Some(_) => {}
+                // Detiled from title memory on the CPU: no copy to hash in.
+                // `Fused` reads it for the hash first; `CopyOnly` doesn't.
+                None if fuse.is_some_and(|p| p.mode == HashMode::Fused) => {
+                    // SAFETY: class A title memory at its own address.
+                    fused[ji] = Some(unsafe { class_a_digest(job.sub.range, &mut buf) });
+                }
+                None => continue,
+            }
+            if want_stripes && fused[ji].is_some() {
+                fused_stripes[ji] = Some(buf.clone());
             }
         }
+        decide(&fused, &mut skip);
         if any_cpu {
             // SAFETY: class A title memory at its own address (the
             // module's contract), `size` bytes of the texture it is.
             let tiled = unsafe { title_bytes(src.address, size) };
-            detile_all(&shape, tiled, &jobs, &staged, &gpu)
+            detile_all(&shape, tiled, &jobs, &staged, &gpu, &skip)
         } else {
             Ok(())
         }
@@ -1828,12 +1981,65 @@ pub fn prepare_upload_ring_hashed(
         return Err(e);
     }
 
-    let done: HashSet<u32> = jobs.iter().map(|j| j.index).collect();
+    // A match the copy found: its ring pieces go back, nothing is recorded.
+    let mut skipped_after_copy = 0u32;
+    if skip.iter().any(|&s| s) {
+        let mut back: Vec<Ticket> = Vec::new();
+        let (mut j2, mut s2, mut g2) = (
+            Vec::with_capacity(jobs.len()),
+            Vec::with_capacity(jobs.len()),
+            Vec::with_capacity(jobs.len()),
+        );
+        let mut f2 = Vec::with_capacity(jobs.len());
+        let mut fs2 = Vec::with_capacity(jobs.len());
+        for ((((job, s), g), (f, fs)), sk) in jobs
+            .into_iter()
+            .zip(staged)
+            .zip(gpu)
+            .zip(fused.into_iter().zip(fused_stripes))
+            .zip(skip)
+        {
+            if sk {
+                back.push(s.ticket);
+                if let Some(g) = &g {
+                    back.push(g.src.ticket);
+                }
+                hash_skipped.push(job.index);
+                hash_skipped_bytes += job.sub.bytes();
+                skipped_after_copy += 1;
+                continue;
+            }
+            j2.push(job);
+            s2.push(s);
+            g2.push(g);
+            f2.push(f);
+            fs2.push(fs);
+        }
+        ring.cancel(&back);
+        jobs = j2;
+        staged = s2;
+        gpu = g2;
+        fused = f2;
+        fused_stripes = fs2;
+    }
+    for ((job, f), fs) in jobs.iter().zip(&fused).zip(fused_stripes) {
+        if let Some(d) = f {
+            new_hashes.push((job.index, *d));
+            if let Some(s) = fs {
+                stripe_hashes.push((job.index, s));
+            }
+        }
+    }
+
     // Only return hashes for jobs that actually fit in the staging ring.
-    new_hashes.retain(|(idx, _)| done.contains(idx));
+    let mut done: Vec<u32> = jobs.iter().map(|j| j.index).collect();
+    done.sort_unstable();
+    new_hashes.retain(|(idx, _)| done.binary_search(idx).is_ok());
+    stripe_hashes.retain(|(idx, _)| done.binary_search(idx).is_ok());
+    hash_skipped.sort_unstable();
     let not_done = asked
         .into_iter()
-        .filter(|i| !done.contains(i) && !hash_skipped.contains(i))
+        .filter(|i| done.binary_search(i).is_err() && hash_skipped.binary_search(i).is_err())
         .collect();
     Ok(PreparedUpload {
         image: t.image,
@@ -1845,15 +2051,10 @@ pub fn prepare_upload_ring_hashed(
         ring_full,
         new_hashes,
         hash_skipped_bytes,
-        hash_skipped: sorted(&hash_skipped),
+        hash_skipped,
+        stripe_hashes,
+        skipped_after_copy,
     })
-}
-
-/// `set`, ascending.
-fn sorted(set: &HashSet<u32>) -> Vec<u32> {
-    let mut v: Vec<u32> = set.iter().copied().collect();
-    v.sort_unstable();
-    v
 }
 
 /// Phase 2 of [`record_upload_ring`]: records all GPU detile dispatches (with
@@ -2040,12 +2241,14 @@ fn detile_all(
     jobs: &[Job],
     staged: &[Staged],
     gpu: &[Option<GpuSrc>],
+    skip: &[bool],
 ) -> Result<()> {
-    for ((job, s), _) in jobs
+    for (((job, s), _), _) in jobs
         .iter()
         .zip(staged)
         .zip(gpu)
-        .filter(|(_, g)| g.is_none())
+        .zip(skip)
+        .filter(|((_, g), sk)| g.is_none() && !**sk)
     {
         let sub = &job.sub;
         // SAFETY: `s` is a ring piece of `sub.bytes()` bytes that nothing
@@ -3484,6 +3687,263 @@ mod tests {
             textures.push(t);
         }
         rig.end(dev, textures);
+        k.vvl_check().unwrap();
+    }
+
+    /// What one [`Rig::upload_planned`] did.
+    struct Planned {
+        up: Uploaded,
+        fresh: Vec<(u32, u64)>,
+        skipped: Vec<u32>,
+        after_copy: u32,
+        tickets: Vec<Ticket>,
+    }
+
+    impl Rig {
+        /// `prepare_upload_ring_planned` + `emit_uploads` of `subs` with
+        /// `plan` (GPU detile as the real hook has it), run and waited for.
+        fn upload_planned(
+            &self,
+            dev: &Device,
+            t: &Texture,
+            subs: &[u32],
+            plan: Option<HashPlan<'_>>,
+        ) -> Planned {
+            let mut tickets = Vec::new();
+            let mut out = None;
+            dev.once(|cb| {
+                dev.barrier(cb);
+                let p = prepare_upload_ring_planned(
+                    &self.ring,
+                    &self.engine,
+                    gpu_detile_ready(&dev.device),
+                    t,
+                    subs,
+                    plan,
+                )
+                .unwrap();
+                emit_uploads(&dev.device, cb, std::slice::from_ref(&p), &mut tickets);
+                out = Some((
+                    p.uploaded(),
+                    p.new_hashes.clone(),
+                    p.hash_skipped.clone(),
+                    p.skipped_after_copy,
+                ));
+            })
+            .unwrap();
+            let (up, fresh, skipped, after_copy) = out.unwrap();
+            Planned {
+                up,
+                fresh,
+                skipped,
+                after_copy,
+                tickets,
+            }
+        }
+    }
+
+    #[test]
+    fn vk_gpu_hashed_uploads_skip_exactly_the_unchanged_subresources_in_every_mode() {
+        // vk-reup-killer: the real prepare path, class A (a 64 KiB-tiled
+        // array, at its own address) and class B (pages through the
+        // engine). With `VICTORY_VK_GPU_DETILE=1` the larger subresources go
+        // through the GPU pieces (hashed by their copy), else all through
+        // the CPU detile. For every mode: the digests agree, unchanged bytes
+        // are skipped (no ticket for them), a changed subresource is staged
+        // and reads back as the new bytes, and nothing else moves.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "hashmodes", 4 << 20, 4);
+        let mut a = subject(formats::Swizzle::SW_64KB_S, 300, 200, 6, 2);
+        let b = subject(formats::Swizzle::LINEAR, 64, 64, 4, 3);
+        let b_va = POOL + 0x40_0000;
+        let b_src = put_class_b(&rig, &b, b_va, 0);
+        let mut b_desc = b.desc.clone();
+        b_desc.source = Some(b_src.clone());
+        let ta = rig.create(dev, 1, &a.desc);
+        let tb = rig.create(dev, 2, &b_desc);
+        rig.flush_prelude(dev);
+        let all_of = |d: &TextureDesc| -> Vec<u32> {
+            (0..d.source.as_ref().unwrap().subresources.len() as u32).collect()
+        };
+        let (all_a, all_b) = (all_of(&a.desc), all_of(&b_desc));
+
+        // A first hashed upload of everything: every subresource staged and
+        // hashed.
+        let mut held: Vec<(&Texture, Vec<u32>, Vec<(u32, u64)>)> = Vec::new();
+        for (t, all) in [(&ta, &all_a), (&tb, &all_b)] {
+            let plan = HashPlan {
+                prev: &[],
+                mode: HashMode::First,
+                stripes: false,
+            };
+            let p = rig.upload_planned(dev, t, all, Some(plan));
+            assert!(p.up.not_done.is_empty() && p.skipped.is_empty());
+            let mut fresh = p.fresh.clone();
+            fresh.sort_unstable();
+            assert_eq!(
+                fresh.iter().map(|f| f.0).collect::<Vec<_>>(),
+                *all,
+                "all hashed"
+            );
+            rig.release(&p.tickets);
+            held.push((t, all.clone(), fresh));
+        }
+        read_back_and_compare(&rig, dev, &ta, &a);
+
+        // Unchanged bytes, every mode: the digests are the same, and only a
+        // subresource that has no hash in that mode (CopyOnly: a CPU detile
+        // from class A memory) is staged.
+        for (t, all, hashes) in &held {
+            for mode in [HashMode::First, HashMode::Fused, HashMode::CopyOnly] {
+                let plan = HashPlan {
+                    prev: hashes,
+                    mode,
+                    stripes: true,
+                };
+                let p = rig.upload_planned(dev, t, all, Some(plan));
+                assert!(p.up.not_done.is_empty(), "{mode:?}: {:?}", p.up.not_done);
+                for &(s, d) in &p.fresh {
+                    assert!(
+                        hashes.contains(&(s, d)),
+                        "{mode:?}: subresource {s} hashed as before"
+                    );
+                }
+                let mut staged: Vec<u32> = all
+                    .iter()
+                    .copied()
+                    .filter(|s| !p.skipped.contains(s))
+                    .collect();
+                staged.sort_unstable();
+                match mode {
+                    HashMode::First | HashMode::Fused => {
+                        assert_eq!(staged, Vec::<u32>::new(), "{mode:?}: all skipped");
+                    }
+                    HashMode::CopyOnly => {
+                        // Every staged one is one with no hash (it would
+                        // have matched).
+                        assert!(
+                            staged.iter().all(|s| !p.fresh.iter().any(|f| f.0 == *s)),
+                            "{mode:?}"
+                        );
+                    }
+                }
+                if mode == HashMode::First {
+                    assert!(p.tickets.is_empty(), "First: no ring space for skips");
+                    assert_eq!(p.after_copy, 0);
+                }
+                rig.release(&p.tickets);
+            }
+        }
+
+        // One texel changes in subresource 0 and in the first subresource of
+        // the last layer: exactly those are staged, in every mode, and the
+        // image reads back as the new bytes.
+        let (t, all, hashes) = &held[0];
+        let src = a.desc.source.clone().unwrap();
+        let changed = [0u32, a.desc.mips * (a.desc.layers - 1)];
+        let mut hashes = hashes.clone();
+        for (round, mode) in [HashMode::First, HashMode::Fused, HashMode::CopyOnly]
+            .into_iter()
+            .enumerate()
+        {
+            for &s in &changed {
+                let off = src.subresources[s as usize].0 as usize;
+                let v = a.mem.bytes()[off];
+                a.mem.bytes_mut()[off] = v.wrapping_add(1 + round as u8);
+            }
+            let p = rig.upload_planned(
+                dev,
+                t,
+                all,
+                Some(HashPlan {
+                    prev: &hashes,
+                    mode,
+                    stripes: false,
+                }),
+            );
+            for &s in &changed {
+                assert!(!p.skipped.contains(&s), "{mode:?}: changed {s} staged");
+            }
+            for &(s, d) in &p.fresh {
+                if changed.contains(&s) {
+                    assert!(!hashes.contains(&(s, d)), "{mode:?}: a new digest for {s}");
+                } else {
+                    assert!(hashes.contains(&(s, d)), "{mode:?}: {s} unchanged");
+                }
+            }
+            if mode != HashMode::CopyOnly {
+                let mut skipped = p.skipped.clone();
+                skipped.sort_unstable();
+                let want: Vec<u32> = all
+                    .iter()
+                    .copied()
+                    .filter(|s| !changed.contains(s))
+                    .collect();
+                assert_eq!(skipped, want, "{mode:?}: everything else skipped");
+            }
+            rig.release(&p.tickets);
+            read_back_and_compare(&rig, dev, t, &a);
+            // The image holds the new bytes: their digests from now.
+            for (s, d) in p.fresh {
+                match hashes.iter_mut().find(|h| h.0 == s) {
+                    Some(h) => h.1 = d,
+                    None => hashes.push((s, d)),
+                }
+            }
+        }
+
+        // Class B: a byte of its second page changes (a mip across the
+        // seam or past it): staged and read back as the new bytes.
+        let (t, all, hashes) = &held[1];
+        let at = PAGE + 7;
+        let old = rig.fake.read(at, 1)[0];
+        rig.fake.write(at, &[old ^ 0xA5]);
+        let hit: Vec<u32> = all
+            .iter()
+            .copied()
+            .filter(|&s| {
+                let (o, l) = b_src.subresources[s as usize];
+                o <= at && at < o + l
+            })
+            .collect();
+        assert!(!hit.is_empty());
+        let p = rig.upload_planned(
+            dev,
+            t,
+            all,
+            Some(HashPlan {
+                prev: hashes,
+                mode: HashMode::Fused,
+                stripes: false,
+            }),
+        );
+        let mut staged: Vec<u32> = all
+            .iter()
+            .copied()
+            .filter(|s| !p.skipped.contains(s))
+            .collect();
+        staged.sort_unstable();
+        assert_eq!(staged, hit, "only the subresources over the changed byte");
+        rig.release(&p.tickets);
+        let dst_va = POOL + 0x80_0000;
+        let pages = b.layout.size.div_ceil(PAGE) as u32;
+        map_pages(&rig, dst_va, 40, pages);
+        read_back_into(
+            &rig,
+            dev,
+            t,
+            Source {
+                address: dst_va,
+                ..b_src.clone()
+            },
+        );
+        let got = rig.fake.read(40 * PAGE, b.layout.size as usize);
+        let want = rig.fake.read(0, b.layout.size as usize);
+        assert_eq!(got.iter().zip(&want).position(|(x, y)| x != y), None);
+
+        drop(held);
+        rig.end(dev, vec![ta, tb]);
         k.vvl_check().unwrap();
     }
 

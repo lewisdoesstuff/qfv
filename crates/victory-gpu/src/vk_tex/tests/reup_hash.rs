@@ -50,6 +50,81 @@ fn the_gate_hashes_only_repeat_uploads_of_sampled_textures_only_the_hook_writes(
     }));
 }
 
+// ---- vk-reup-killer: the hash mode ----
+
+#[test]
+fn every_eligible_upload_is_hashed_and_the_streak_only_picks_when() {
+    use tex::HashMode::*;
+    let mode = |a| hash_mode(a, true);
+    // A first upload: hashed by its copy only.
+    assert_eq!(
+        mode(HashAsk {
+            reupload: false,
+            ..ask()
+        }),
+        Some(CopyOnly)
+    );
+    // A re-upload after a skip (or the first): hashed first.
+    assert_eq!(mode(ask()), Some(First));
+    // After any number of misses: hashed while copied, never let through
+    // unhashed (the 12-07 gate's back-off).
+    for misses in [
+        1,
+        HASH_MISS_LIMIT,
+        HASH_MISS_LIMIT + 1,
+        HASH_MISS_LIMIT + HASH_PROBE_EVERY + 3,
+        u32::MAX,
+    ] {
+        assert_eq!(
+            mode(HashAsk { misses, ..ask() }),
+            Some(Fused),
+            "{misses} misses"
+        );
+    }
+    // What the card holds or may hold other bytes of: never hashed, first
+    // upload or not.
+    for reupload in [false, true] {
+        for a in [
+            HashAsk { on: false, ..ask() },
+            HashAsk {
+                sampled_only: false,
+                ..ask()
+            },
+            HashAsk {
+                card_wrote: true,
+                ..ask()
+            },
+            HashAsk {
+                aliased: true,
+                ..ask()
+            },
+        ] {
+            assert_eq!(mode(HashAsk { reupload, ..a }), None, "{a:?}");
+        }
+    }
+}
+
+#[test]
+fn with_fused_off_the_mode_is_the_12_07_gate() {
+    for misses in 0..HASH_MISS_LIMIT + 2 * HASH_PROBE_EVERY {
+        for reupload in [false, true] {
+            for card_wrote in [false, true] {
+                let a = HashAsk {
+                    misses,
+                    reupload,
+                    card_wrote,
+                    ..ask()
+                };
+                assert_eq!(
+                    hash_mode(a, false),
+                    hash_gate(a).then_some(tex::HashMode::First),
+                    "{a:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_texture_whose_bytes_keep_changing_is_only_probed() {
     let gate = |misses| hash_gate(HashAsk { misses, ..ask() });
@@ -124,36 +199,76 @@ fn image_of(a: &VkTexture) -> u64 {
     a.texture().image.as_raw()
 }
 
+fn modes(card: &FakeCard) -> Vec<tex::HashMode> {
+    card.hash_modes.lock().unwrap().clone()
+}
+
 #[test]
 fn a_re_upload_of_unchanged_bytes_is_skipped_and_a_change_is_not() {
+    use tex::HashMode::*;
     let (t, card, a) = hashing();
     let img = image_of(&a);
     let skips0 = HASH_SKIP_TOTAL[0].load(Relaxed);
-    mark(&t, &a, 0); // first upload: not hashed
-    assert_eq!(card.hashed_calls.load(Relaxed), 0);
-    mark(&t, &a, 0); // a re-upload: hashed, nothing to compare with yet
-    assert_eq!(card.hashed_calls.load(Relaxed), 1);
-    assert_eq!(uploads_to(&card, img), vec![vec![0], vec![0]]);
-    // The same bytes again, any number of times: nothing uploads.
+    // The first upload is hashed by its copy (vk-reup-killer): the image
+    // holds a digest from the start.
+    mark(&t, &a, 0);
+    assert_eq!(modes(&card), vec![CopyOnly]);
+    assert_eq!(uploads_to(&card, img), vec![vec![0]]);
+    // So the first re-upload of the same bytes is skipped already, and any
+    // number after it.
     for _ in 0..5 {
         mark(&t, &a, 0);
     }
-    assert_eq!(uploads_to(&card, img).len(), 2, "unchanged: skipped");
+    assert_eq!(uploads_to(&card, img).len(), 1, "unchanged: skipped");
+    assert_eq!(
+        modes(&card),
+        vec![CopyOnly, First, First, First, First, First]
+    );
     assert!(HASH_SKIP_TOTAL[0].load(Relaxed) >= skips0 + 5);
     // The title's bytes change: uploaded, once; then skipped again.
     card.digests.lock().unwrap().insert(0, 42);
     mark(&t, &a, 0);
     mark(&t, &a, 0);
-    assert_eq!(uploads_to(&card, img), vec![vec![0], vec![0], vec![0]]);
-    // Another subresource has a hash of its own: its first re-upload is
-    // hashed and staged.
-    mark(&t, &a, 1);
+    assert_eq!(uploads_to(&card, img), vec![vec![0], vec![0]]);
+    // Another subresource: its first upload is hashed by its copy, its
+    // re-upload of the same bytes skipped.
     mark(&t, &a, 1);
     assert_eq!(uploads_to(&card, img).last(), Some(&vec![1]));
-    assert_eq!(uploads_to(&card, img).len(), 5);
     mark(&t, &a, 1);
-    assert_eq!(uploads_to(&card, img).len(), 5);
+    assert_eq!(uploads_to(&card, img).len(), 3);
+    // The miss above made the next one after it `Fused`, its skip ended
+    // the streak.
     assert_eq!(a.hash_misses.load(Relaxed), 0);
+}
+
+#[test]
+fn bytes_that_change_every_time_are_hashed_while_copied_and_skip_once_they_stop() {
+    use tex::HashMode::*;
+    let (t, card, a) = hashing();
+    mark(&t, &a, 0); // first upload (CopyOnly)
+    let mut digest = 100;
+    let n = 3 * (HASH_MISS_LIMIT + HASH_PROBE_EVERY);
+    for _ in 0..n {
+        digest += 1;
+        card.digests.lock().unwrap().insert(0, digest);
+        mark(&t, &a, 0);
+    }
+    // Every one uploaded, every one hashed: the first re-upload first (no
+    // miss yet), every one after a miss while copied. No back-off.
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), 1 + n as usize);
+    let m = modes(&card);
+    assert_eq!(m.len(), 1 + n as usize);
+    assert_eq!(&m[..2], &[CopyOnly, First]);
+    assert!(m[2..].iter().all(|&x| x == Fused), "{m:?}");
+    assert_eq!(a.hash_misses.load(Relaxed), n);
+    // The bytes stop changing: the very next re-upload skips (the image
+    // holds the digest of its last upload), and the streak ends.
+    mark(&t, &a, 0);
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), 1 + n as usize);
+    assert_eq!(a.hash_misses.load(Relaxed), 0, "a skip ends the streak");
+    mark(&t, &a, 0);
+    assert_eq!(modes(&card).last(), Some(&First));
+    assert_eq!(uploads_to(&card, image_of(&a)).len(), 1 + n as usize);
 }
 
 #[test]
@@ -167,8 +282,13 @@ fn the_kill_switch_off_or_a_card_that_cannot_hash_uploads_every_mark() {
     assert_eq!(uploads_to(&card, image_of(&a)).len(), 4);
 }
 
+/// The 12-07 back-off through the hook: only with `VICTORY_VK_REUP_FUSED=0`
+/// (the pure rule is `with_fused_off_the_mode_is_the_12_07_gate`).
 #[test]
 fn bytes_that_change_every_time_stop_being_hashed_then_are_probed() {
+    if reup_fused_on() {
+        return;
+    }
     let (t, card, a) = hashing();
     mark(&t, &a, 0); // first upload
     let mut digest = 100;
@@ -221,18 +341,18 @@ fn a_swaps_new_image_is_uploaded_whatever_the_old_one_held() {
     card.create_first.store(0, Relaxed);
     let id = a.texture_id();
     let old = image_of(&a);
-    // Subresource 3 uploaded, then hashed into the old image.
-    mark(&t, &a, 3);
+    // Subresource 3 uploaded and hashed into the old image (by its copy).
     mark(&t, &a, 3);
     mark(&t, &a, 3); // skipped
-    assert_eq!(uploads_to(&card, old), vec![vec![3], vec![3]]);
+    mark(&t, &a, 3); // skipped
+    assert_eq!(uploads_to(&card, old), vec![vec![3]]);
     // A grow to every level: phase 1, then the title marks 3 again (the
     // same bytes): skipped on the old image, but in the swap's window.
     card.policy.stamp(&[id], 100);
     t.note_use(&a);
     assert_eq!(t.residency_step(BIG).grows, 1);
     mark(&t, &a, 3);
-    assert_eq!(uploads_to(&card, old).len(), 2);
+    assert_eq!(uploads_to(&card, old).len(), 1);
     *card.reached_to.lock().unwrap() = e(10);
     assert_eq!(t.residency_step(BIG).finished, 1);
     let new = image_of(&a);
