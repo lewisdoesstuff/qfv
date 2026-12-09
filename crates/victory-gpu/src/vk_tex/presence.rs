@@ -109,13 +109,37 @@ impl Textures {
     pub(crate) fn note_use_id(&self, id: TextureId, frame: u32) {
         if let Some(card) = self.card.get() {
             card.policy().note_use(id, frame);
-            if super::is_maybe_shrunk(id)
-                && let Some(vk) = self.by_id(id)
-                && vk.first_level() > 0
-                && !vk.queued.load(Relaxed)
-            {
-                self.note_use(&vk);
-            }
+            self.note_use_shrunk(id);
+        }
+    }
+
+    /// [`note_use_id`](Self::note_use_id) once an epoch of
+    /// [`USE_EPOCH_SHIFT`](super::USE_EPOCH_SHIFT) frames per texture
+    /// (vk-note-use-lockfree): the policy's dense stamp table is the dedupe,
+    /// so a texture named again within its epoch costs one relaxed load of
+    /// its own word. No lock, no hash, no thread-local cache. The grow-set
+    /// check runs only for the call that stored the epoch's stamp.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))] // `vk_tex::note_use` inlines it
+    pub(crate) fn note_use_epoch_id(&self, id: TextureId, frame: u32) {
+        if let Some(card) = self.card.get()
+            && card
+                .policy()
+                .note_use_epoch(id, frame, super::USE_EPOCH_SHIFT)
+        {
+            self.note_use_shrunk(id);
+        }
+    }
+
+    /// A shrunk texture named: into the grow set (`Textures::note_use`).
+    #[inline]
+    pub(crate) fn note_use_shrunk(&self, id: TextureId) {
+        if super::is_maybe_shrunk(id)
+            && let Some(vk) = self.by_id(id)
+            && vk.first_level() > 0
+            && !vk.queued.load(Relaxed)
+        {
+            self.note_use(&vk);
         }
     }
 

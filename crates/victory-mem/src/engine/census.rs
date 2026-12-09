@@ -191,4 +191,101 @@ mod tests {
         assert_eq!(c.age_30, 1);
         assert_eq!(c.under_textures_cold, 1);
     }
+
+    fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    /// vk-note-use-lockfree: `WeakCover::holds` answers "inside one range
+    /// added before" exactly as a scan of every added range does.
+    #[test]
+    fn weak_cover_holds_what_one_earlier_range_holds() {
+        let mut rnd = xorshift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..200 {
+            let mut cover = crate::engine::WeakCover::default();
+            let mut all: Vec<Range> = Vec::new();
+            for _ in 0..60 {
+                let s = rnd() % 1000;
+                // Many share an end, as root views named to their home's end.
+                let e = if rnd() % 3 == 0 {
+                    1000
+                } else {
+                    s + 1 + rnd() % 200
+                };
+                let r = Range { start: s, end: e };
+                let brute = all.iter().any(|m| m.start <= r.start && r.end <= m.end);
+                assert_eq!(cover.holds(r), brute, "{r:?} after {all:?}");
+                if !brute {
+                    cover.add(r);
+                }
+                all.push(r);
+                // The kept ranges: sorted, none inside another.
+                for w in cover.max.windows(2) {
+                    assert!(w[0].start < w[1].start && w[0].end < w[1].end, "{w:?}");
+                }
+            }
+        }
+    }
+
+    /// `name_weak_lists` over a submission's lists backs exactly the pages
+    /// that naming each range alone does (the old per-list walk), with
+    /// textures over some pages, ranges repeated across lists, ranges inside
+    /// others and partly overlapping ones.
+    #[test]
+    fn name_weak_lists_names_what_each_range_alone_names() {
+        let mut rnd = xorshift(0x2545_f491_4f6c_dd1d);
+        for round in 0..60 {
+            let (e, f) = (engine(), engine());
+            for i in 0..256u32 {
+                e.map(A + u64::from(i) * PAGE, pg(i));
+                f.map(A + u64::from(i) * PAGE, pg(i));
+            }
+            for k in 0..8u32 {
+                let at = A + rnd() % (256 * PAGE);
+                let len = 1 + rnd() % (24 * PAGE);
+                e.textures.watch(TextureId(k + 1), Range::new(at, len));
+                f.textures.watch(TextureId(k + 1), Range::new(at, len));
+            }
+            // Lists of sorted, disjoint ranges; some run to a shared end.
+            let end = A + (200 + rnd() % 56) * PAGE;
+            let lists: Vec<Vec<Range>> = (0..1 + rnd() % 12)
+                .map(|_| {
+                    let mut l = Vec::new();
+                    let mut at = A + rnd() % (64 * PAGE);
+                    while at < end && l.len() < 4 {
+                        let to = if rnd() % 2 == 0 {
+                            end
+                        } else {
+                            (at + 1 + rnd() % (48 * PAGE)).min(end)
+                        };
+                        l.push(Range { start: at, end: to });
+                        at = to + rnd() % (16 * PAGE) + 1;
+                    }
+                    l
+                })
+                .collect();
+            e.name_weak_lists(lists.iter().map(|l| l.as_slice()));
+            for l in &lists {
+                for &r in l {
+                    f.name_weak(&[r]);
+                }
+            }
+            let back = |x: &Engine| {
+                let mut v: Vec<u32> = x
+                    .begin_submission(1, &[])
+                    .back
+                    .iter()
+                    .map(|p| p.page)
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(back(&e), back(&f), "round {round}: {lists:?}");
+        }
+    }
 }
