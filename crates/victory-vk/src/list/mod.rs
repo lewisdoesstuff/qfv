@@ -97,7 +97,12 @@ const PC_PASSES: usize = 10;
 const PC_EMPTY_PASSES: usize = 11;
 const PC_SEGMENTS: usize = 12;
 const PC_EMPTY_SEGMENTS: usize = 13;
-const PC_LEN: usize = 14;
+/// Value waits, those met with nothing recorded since the command buffer
+/// began, and those folded into its wait (`VICTORY_VK_WAIT_MERGE`).
+const PC_WAITS: usize = 14;
+const PC_WAIT_ON_EMPTY: usize = 15;
+const PC_WAIT_MERGED: usize = 16;
+const PC_LEN: usize = 17;
 /// Pass ends by [`PassEnd`], then passes begun, passes ended with no draw
 /// or clear in them, command buffers ended, and those with nothing
 /// recorded (10 s, beside [`DRAIN_COUNTERS`]).
@@ -198,6 +203,174 @@ pub fn barrier_narrow_on() -> bool {
         );
         on
     })
+}
+
+/// On unless `VICTORY_VK_WAIT_MERGE=0` (run 1786's card timeline: ~63% of
+/// the command buffers ran nothing, each behind a value wait, and the card
+/// sat idle ~8 us before each). A value wait met before anything was
+/// recorded in the command buffer does not end it: the wait goes onto the
+/// buffer's own (the list's first: none) when one of the two implies the
+/// other ([`stronger_wait`]), so the empty buffer and its submission are
+/// never made. Every schedule this allows the original allowed too: the
+/// submitter may check the second wait on the same memory it saw meet the
+/// first, so "the stronger one held" is one of the original's outcomes.
+#[inline]
+pub fn wait_merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_WAIT_MERGE").as_deref() != Ok("0");
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_WAIT_MERGE (waits folded into an empty segment's)"
+        );
+        on
+    })
+}
+
+/// The values a wait accepts (`submit::holds`): an inclusive interval, or
+/// every value but one (`!=`); `None` for "never" and the empty intervals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitSet {
+    Range(u64, u64),
+    AllBut(u64),
+}
+
+fn wait_set(w: &ValueWait) -> Option<WaitSet> {
+    let max = if w.wide {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let r = w.reference & max;
+    Some(match w.comparison {
+        1 => return None,
+        2 => WaitSet::Range(0, r.checked_sub(1)?),
+        3 => WaitSet::Range(r, r),
+        4 => WaitSet::Range(0, r),
+        5 => WaitSet::Range(r.checked_add(1).filter(|&x| x <= max)?, max),
+        6 => WaitSet::AllBut(r),
+        7 => WaitSet::Range(r, max),
+        _ => WaitSet::Range(0, max),
+    })
+}
+
+/// Whether every value `b` accepts `a` accepts too (`max`: the width's top).
+fn wait_subset(b: WaitSet, a: WaitSet, max: u64) -> bool {
+    match (b, a) {
+        (WaitSet::Range(lb, hb), WaitSet::Range(la, ha)) => la <= lb && hb <= ha,
+        (WaitSet::Range(lb, hb), WaitSet::AllBut(x)) => x < lb || hb < x,
+        // Everything but `x` inside `[la, ha]`.
+        (WaitSet::AllBut(x), WaitSet::Range(la, ha)) => {
+            (la == 0 || (la == 1 && x == 0)) && (ha == max || (ha == max - 1 && x == max))
+        }
+        (WaitSet::AllBut(x), WaitSet::AllBut(y)) => x == y,
+    }
+}
+
+/// Of two value waits met back to back with nothing between them, the one
+/// that implies the other (on the same address and width), if any: waiting
+/// for it alone is waiting for both. `None`: they cannot be folded (other
+/// addresses or widths, neither implies the other, or a "never").
+fn stronger_wait(a: &ValueWait, b: &ValueWait) -> Option<ValueWait> {
+    if a.address != b.address || a.wide != b.wide {
+        return None;
+    }
+    let max = if a.wide {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let (sa, sb) = (wait_set(a)?, wait_set(b)?);
+    if wait_subset(sb, sa, max) {
+        Some(*b)
+    } else if wait_subset(sa, sb, max) {
+        Some(*a)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod wait_merge_tests {
+    use super::*;
+
+    fn w(comparison: u32, reference: u64) -> ValueWait {
+        ValueWait {
+            address: 0x1000,
+            comparison,
+            reference,
+            wide: false,
+        }
+    }
+
+    /// Exhaustive over small values: `stronger_wait` picks a wait whose
+    /// accepted values are exactly the intersection of both (so it implies
+    /// both) whenever it folds, and folds whenever one implies the other.
+    #[test]
+    fn vk_cpu_a_folded_wait_accepts_exactly_what_both_accept() {
+        let refs = [0u64, 1, 2, 5, 0xffff_fffe, 0xffff_ffff];
+        let vals = [
+            0u64,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            0xffff_fffd,
+            0xffff_fffe,
+            0xffff_ffff,
+        ];
+        for ca in 0..=9 {
+            for cb in 0..=9 {
+                for &ra in &refs {
+                    for &rb in &refs {
+                        let (a, b) = (w(ca, ra), w(cb, rb));
+                        let hold = |x: &ValueWait, v: u64| crate::submit::holds(x, v);
+                        let a_in_b = vals.iter().all(|&v| !hold(&a, v) || hold(&b, v));
+                        let b_in_a = vals.iter().all(|&v| !hold(&b, v) || hold(&a, v));
+                        match stronger_wait(&a, &b) {
+                            Some(m) => {
+                                for &v in &vals {
+                                    assert_eq!(
+                                        hold(&m, v),
+                                        hold(&a, v) && hold(&b, v),
+                                        "{a:?} {b:?} -> {m:?} at {v:#x}"
+                                    );
+                                }
+                            }
+                            None => {
+                                // A wait that accepts nothing (`never`,
+                                // `< 0`, `> max`) is never folded;
+                                // otherwise neither implies the other.
+                                let never = |x: &ValueWait| vals.iter().all(|&v| !hold(x, v));
+                                if !never(&a) && !never(&b) {
+                                    assert!(!a_in_b && !b_in_a, "{a:?} {b:?} not folded");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_waits_on_other_addresses_or_widths_are_never_folded() {
+        let a = w(7, 3);
+        let mut b = w(7, 5);
+        b.address = 0x2000;
+        assert_eq!(stronger_wait(&a, &b), None);
+        let mut c = w(7, 5);
+        c.wide = true;
+        assert_eq!(stronger_wait(&a, &c), None);
+        assert_eq!(stronger_wait(&a, &w(7, 5)), Some(w(7, 5)));
+        assert_eq!(stronger_wait(&w(7, 5), &a), Some(w(7, 5)));
+        assert_eq!(stronger_wait(&w(3, 4), &w(7, 2)), Some(w(3, 4)));
+        assert_eq!(stronger_wait(&w(2, 4), &w(7, 2)), None);
+        // 32-bit: the reference's high half is not compared.
+        assert_eq!(stronger_wait(&w(7, 0x1_0000_0003), &w(7, 5)), Some(w(7, 5)));
+    }
 }
 
 /// Where queued value writes are flushed from (a `DC_FLUSH_*` counter).
@@ -365,6 +538,10 @@ fn report_drain_counters() {
             empty_passes = pc[PC_EMPTY_PASSES],
             segs = pc[PC_SEGMENTS],
             empty_segs = pc[PC_EMPTY_SEGMENTS],
+            waits = pc[PC_WAITS],
+            waits_on_empty = pc[PC_WAIT_ON_EMPTY],
+            waits_merged = pc[PC_WAIT_MERGED],
+            wait_merge = wait_merge_on(),
             "vk Bucket 3 drain counters (10 s)"
         );
     }
@@ -3499,6 +3676,7 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        self.seg_work += 1;
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
         self.flush_values(FlushWhy::Indirect);
@@ -3605,6 +3783,7 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        self.seg_work += 1;
         // T2.6b: as in `indirect_direct`.
         self.flush_values(FlushWhy::Indirect);
         let mesh = if kind == Indirect::DispatchMesh {
@@ -4158,6 +4337,7 @@ impl Recorder {
         self.may_write = true;
         self.end_pass(PassEnd::Copy);
         self.flush_barrier();
+        self.seg_work += 1;
         let groups = pairs.div_ceil(64).max(1);
         let (x, y) = (groups.min(65_535), groups.div_ceil(65_535));
         let mut push = [0u8; DEPTH24_PUSH as usize];
@@ -4603,6 +4783,27 @@ impl Recorder {
     pub fn wait_value(&mut self, w: ValueWait) {
         live!(self);
         self.may_write = true;
+        PASS_COUNTERS[PC_WAITS].fetch_add(1, Ordering::Relaxed);
+        // Nothing recorded in this command buffer yet (no command, no queued
+        // value write, no open pass): `VICTORY_VK_WAIT_MERGE`.
+        let empty = self.seg_work == 0
+            && self.deferred_values.is_empty()
+            && self.writes.is_empty()
+            && !self.pass_open;
+        if empty {
+            PASS_COUNTERS[PC_WAIT_ON_EMPTY].fetch_add(1, Ordering::Relaxed);
+            if wait_merge_on() {
+                let merged = match self.wait {
+                    None => Some(w),
+                    Some(cur) => stronger_wait(&cur, &w),
+                };
+                if let Some(m) = merged {
+                    PASS_COUNTERS[PC_WAIT_MERGED].fetch_add(1, Ordering::Relaxed);
+                    self.wait = Some(m);
+                    return;
+                }
+            }
+        }
         if let Err(e) = self
             .close_segment()
             .and_then(|()| self.open_segment(Some(w)))
@@ -4656,6 +4857,7 @@ impl Recorder {
     /// vk-lead follow-up, not WP-09 (`debug_assert!` it doesn't happen).
     pub fn query_begin(&mut self, heap: &crate::query::QueryHeap, index: u32, precise: bool) {
         live!(self);
+        self.seg_work += 1;
         // The draws that follow are in the pass: begin the query in it too.
         if !self.st.colors.is_empty() || self.st.depth.is_some() {
             self.ensure_pass();
@@ -4676,6 +4878,7 @@ impl Recorder {
 
     pub fn query_end(&mut self, heap: &crate::query::QueryHeap, index: u32) {
         live!(self);
+        self.seg_work += 1;
         debug_assert!(self.open_queries > 0, "query_end without query_begin");
         // SAFETY: recording; the query was begun on this command buffer.
         unsafe { self.dev.cmd_end_query(self.cb, heap.pool, index) };
@@ -5454,6 +5657,59 @@ mod tests {
                 d.free_memory(mem, None);
             }
         }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// `VICTORY_VK_WAIT_MERGE`: a wait met before anything was recorded in
+    /// the command buffer folds into its wait when one implies the other
+    /// (the list's first buffer has none), and ends the buffer otherwise.
+    #[test]
+    fn vk_gpu_waits_on_an_empty_segment_fold_only_when_one_implies_the_other() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "wait-merge");
+        let _ = k.vvl_check();
+        let wait = |address: u64, comparison: u32, reference: u64| ValueWait {
+            address,
+            comparison,
+            reference,
+            wide: false,
+        };
+        let mut r = w.recorder(dev);
+        // The list's first buffer: nothing recorded, no wait of its own.
+        r.wait_value(wait(0x100, 7, 1));
+        // `>= 3` implies `>= 1`: one wait, the stronger.
+        r.wait_value(wait(0x100, 7, 3));
+        // A barrier alone records nothing yet; `>= 2` is implied by `>= 3`.
+        r.full_barrier();
+        r.wait_value(wait(0x100, 7, 2));
+        // Another address: a buffer of its own.
+        r.wait_value(wait(0x200, 3, 5));
+        // Work, then a wait the empty-buffer rule does not apply to.
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let src = dev
+            .buffer(64, vk::BufferUsageFlags::TRANSFER_SRC, host)
+            .unwrap();
+        r.copy_buffer((w.back.buffer, 64), (src.buffer, 0), 16);
+        r.wait_value(wait(0x200, 7, 5));
+        let rec = r.finish().unwrap();
+        let waits: Vec<Option<ValueWait>> = rec.segments.iter().map(|s| s.wait).collect();
+        if wait_merge_on() {
+            assert_eq!(
+                waits,
+                [
+                    Some(wait(0x100, 7, 3)),
+                    Some(wait(0x200, 3, 5)),
+                    Some(wait(0x200, 7, 5)),
+                ]
+            );
+        } else {
+            // The first buffer (no wait) and one per wait.
+            assert_eq!(waits.len(), 6);
+        }
+        w.run(dev, rec);
+        dev.free(&src);
         w.end(dev);
         k.vvl_check().unwrap();
     }
