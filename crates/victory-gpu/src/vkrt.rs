@@ -568,6 +568,24 @@ pub fn forget_slot(heap_slot: u32) {
     let _ = heap_slot;
 }
 
+/// The tag of console structure `console_va` in the heap's slot tags
+/// (`victory_vk::desc::Heap::record_refresh_accel`): its address over 256
+/// (structures are 256-byte aligned; title addresses are 40-bit, so the tag
+/// is unique), never 0.
+pub fn accel_tag(console_va: u64) -> u32 {
+    ((console_va >> 8) as u32).max(1)
+}
+
+/// Image provenance: the console TLAS `heap_slot` is refreshed with, if any.
+pub fn refresh_va_of(heap_slot: u32) -> Option<u64> {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(m) = host::manager() {
+        return m.refresh_va_of(heap_slot);
+    }
+    let _ = heap_slot;
+    None
+}
+
 /// Mirrors a descriptor range copy `[from, from + count) -> [to, to + count)`
 /// in the TLAS slot-refresh table so future GPU-timeline `refresh_slots`
 /// updates reach copied slots too.
@@ -676,7 +694,13 @@ pub(crate) const R_KEEP_DROP_NS: usize = 19;
 /// Batched TLAS build calls (`VICTORY_VK_RT_TLAS_BATCH`): `tlas` over this
 /// is the TLASes per call.
 pub(crate) const R_TLAS_BATCHES: usize = 20;
-const R_N: usize = 21;
+/// TLAS slot refreshes recorded (`Heap::record_refresh_accel`, the tagged
+/// compare-and-swap), the slots they name, and refreshes that could not be
+/// recorded (no tags or program: the slots keep what the CPU wrote).
+pub(crate) const R_REFRESH: usize = 21;
+pub(crate) const R_REFRESH_SLOTS: usize = 22;
+pub(crate) const R_REFRESH_ERR: usize = 23;
+const R_N: usize = 24;
 
 pub(crate) fn rt10(i: usize, n: u64) {
     RT10[i].fetch_add(n, Ordering::Relaxed);
@@ -1453,6 +1477,7 @@ mod host {
         /// chunks allocated, freed and taken from the stock since the last.
         pub(super) fn log_10s(&self) {
             let c: [u64; R_N] = std::array::from_fn(|i| RT10[i].swap(0, Ordering::Relaxed));
+            let tags = victory_vk::desc::heap::accel_tag_counts();
             let ch: [u64; 6] = {
                 let now: [u64; 6] =
                     std::array::from_fn(|i| rt::CHUNK_STATS[i].load(Ordering::Relaxed));
@@ -1478,6 +1503,10 @@ mod host {
                 ),
                 tlas = c[R_TLAS],
                 tlas_calls = c[R_TLAS_BATCHES],
+                tlas_refresh = %format_args!(
+                    "calls={} slots={} err={} tags=set:{}/zero:{}/cleared:{}",
+                    c[R_REFRESH], c[R_REFRESH_SLOTS], c[R_REFRESH_ERR], tags[0], tags[1], tags[2]
+                ),
                 remap = %format_args!(
                     "made={} reused={} {:.1}ms",
                     c[R_REMAP_MADE], c[R_REMAP_REUSED], ms(c[R_REMAP_NS])
@@ -1536,6 +1565,11 @@ mod host {
             slots.remove_slot(heap_slot);
         }
 
+        pub(super) fn refresh_va_of(&self, heap_slot: u32) -> Option<u64> {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.by_slot.get(&heap_slot).copied()
+        }
+
         pub(super) fn copy_slots(&self, to: u32, from: u32, count: u32) {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             let src_vas: Vec<Option<u64>> = (0..count)
@@ -1570,33 +1604,44 @@ mod host {
             if slots.is_empty() {
                 return;
             }
-            let mut wrote = false;
-            for s in slots {
-                if self
-                    .b
-                    .heap
-                    .record_write_accel(&self.b.dev, cb, s, address)
-                    .is_ok()
-                {
-                    wrote = true;
-                }
+            if self.record_refresh(cb, &slots, console_va, address) {
+                refresh_barrier(self.b, cb);
             }
-            if wrote {
-                let mb = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(
-                        vk::AccessFlags2::SHADER_READ
-                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                            | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT,
-                    )];
-                // SAFETY: `cb` is recording outside a render pass.
-                unsafe {
-                    self.b.dev.device.cmd_pipeline_barrier2(
-                        cb,
-                        &vk::DependencyInfo::default().memory_barriers(&mb),
-                    );
+        }
+
+        /// The card's refresh of `slots` to the structure at `address`, for
+        /// those still tagged `console_va` when it runs (run 1719: one the
+        /// title gave to a texture since got the TLAS address over its image
+        /// descriptor; `Heap::record_refresh_accel`). Whether anything was
+        /// recorded (the caller's barrier follows).
+        fn record_refresh(
+            &self,
+            cb: vk::CommandBuffer,
+            slots: &[u32],
+            console_va: u64,
+            address: vk::DeviceAddress,
+        ) -> bool {
+            match self.b.heap.record_refresh_accel(
+                &self.b.dev,
+                cb,
+                slots,
+                accel_tag(console_va),
+                address,
+            ) {
+                Ok(w) => {
+                    if w {
+                        rt10(R_REFRESH, 1);
+                        rt10(R_REFRESH_SLOTS, slots.len() as u64);
+                    }
+                    w
+                }
+                Err(e) => {
+                    rt10(R_REFRESH_ERR, 1);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(error = %e, "vk RT: no TLAS slot refresh");
+                    });
+                    false
                 }
             }
         }
@@ -2378,66 +2423,72 @@ mod host {
             self.maybe_log_memory();
         }
 
-        /// [`Self::refresh_slots`] for several structures: every slot write,
-        /// then one barrier. A slot written twice gets a transfer barrier
-        /// between its two writes (title order: the later one wins).
+        /// [`Self::refresh_slots`] for several structures: every structure's
+        /// tagged compare-and-swap refresh (`Heap::record_refresh_accel`), then
+        /// one barrier. A slot refreshed twice (two builds of one structure in
+        /// the call) gets a compute barrier between its two refreshes (title
+        /// order: the later one wins).
         fn refresh_slots_batch(&self, cb: vk::CommandBuffer, built: &[(u64, vk::DeviceAddress)]) {
-            let by: Vec<(Vec<u32>, vk::DeviceAddress)> = {
+            let by: Vec<(Vec<u32>, u64, vk::DeviceAddress)> = {
                 let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
                 built
                     .iter()
-                    .map(|(va, a)| (g.by_va.get(va).cloned().unwrap_or_default(), *a))
+                    .map(|(va, a)| (g.by_va.get(va).cloned().unwrap_or_default(), *va, *a))
                     .collect()
             };
-            // Slots written since the last barrier, and whether any was.
+            // Slots refreshed since the last barrier, and whether any was.
             let mut written: Vec<u32> = Vec::new();
             let mut any = false;
-            for (slots, address) in by {
-                for s in slots {
-                    if written.contains(&s) {
-                        let mb = [vk::MemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
-                        // SAFETY: `cb` is recording outside a render pass.
-                        unsafe {
-                            self.b.dev.device.cmd_pipeline_barrier2(
-                                cb,
-                                &vk::DependencyInfo::default().memory_barriers(&mb),
-                            );
-                        }
-                        written.clear();
+            for (slots, va, address) in by {
+                if slots.is_empty() {
+                    continue;
+                }
+                if slots.iter().any(|s| written.contains(s)) {
+                    let mb = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(
+                            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                        )];
+                    // SAFETY: `cb` is recording outside a render pass.
+                    unsafe {
+                        self.b.dev.device.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().memory_barriers(&mb),
+                        );
                     }
-                    if self
-                        .b
-                        .heap
-                        .record_write_accel(&self.b.dev, cb, s, address)
-                        .is_ok()
-                    {
-                        written.push(s);
-                        any = true;
-                    }
+                    written.clear();
+                }
+                if self.record_refresh(cb, &slots, va, address) {
+                    written.extend_from_slice(&slots);
+                    any = true;
                 }
             }
             if any {
-                let mb = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(
-                        vk::AccessFlags2::SHADER_READ
-                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                            | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT,
-                    )];
-                // SAFETY: `cb` is recording outside a render pass.
-                unsafe {
-                    self.b.dev.device.cmd_pipeline_barrier2(
-                        cb,
-                        &vk::DependencyInfo::default().memory_barriers(&mb),
-                    );
-                }
+                refresh_barrier(self.b, cb);
             }
+        }
+    }
+
+    /// After the TLAS slot refreshes on `cb` (compute writes of binding 0):
+    /// all later work reads the refreshed slots.
+    fn refresh_barrier(b: &Backend, cb: vk::CommandBuffer) {
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(
+                vk::AccessFlags2::SHADER_READ
+                    | vk::AccessFlags2::SHADER_WRITE
+                    | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                    | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT,
+            )];
+        // SAFETY: `cb` is recording outside a render pass.
+        unsafe {
+            b.dev
+                .device
+                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }
     }
 

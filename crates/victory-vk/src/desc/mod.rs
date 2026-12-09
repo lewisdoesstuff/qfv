@@ -14,6 +14,8 @@
 //! The console decode (T#/V#/S#) stays in victory-gpu; this takes decoded
 //! records.
 
+/// The TLAS slot refresh program: its GLSL and SPIR-V.
+pub mod accel_refresh_spv;
 pub mod cache;
 pub mod gpu;
 pub mod heap;

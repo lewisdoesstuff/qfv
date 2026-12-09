@@ -612,6 +612,155 @@ pub struct Heap {
     /// B4 (`VICTORY_VK_GPU_DESC=1`): binding 0's plain buffer descriptors
     /// written on the card ([`crate::desc::gpu`]); `None` otherwise.
     gpu: Option<std::sync::Arc<crate::desc::gpu::GpuDesc>>,
+    /// The TLAS slot refresh's tags and program ([`Heap::record_refresh_accel`]);
+    /// `None` without acceleration structures in the heap.
+    tags: Option<AccelTags>,
+}
+
+/// Which acceleration structure each slot of binding 0 names, for the card's
+/// TLAS slot refresh (`accel_refresh_spv::GLSL`): `tags[slot]` is the structure's
+/// tag while the slot holds its descriptor, 0 otherwise. Every CPU store of a
+/// slot clears its tag first and fences ([`Heap::untag`]), so a refresh
+/// recorded earlier that runs after the store leaves the slot alone.
+///
+/// Why (run 1719, the stale-image device losses since run 1319): the refresh
+/// was a `vkCmdUpdateBuffer` of every slot that named the structure when the
+/// TLAS build was *recorded*. A slot the title gave to a texture between the
+/// recording and the card running the list got the TLAS address over its
+/// image descriptor; the texture unit read that as a texture header index,
+/// which named a destroyed image whose memory the arena had given back.
+struct AccelTags {
+    buf: Buf,
+    vram: bool,
+    /// The CPU's copy of `buf` (read before a clear, so a slot without a tag
+    /// costs no write-combined store).
+    mirror: Box<[AtomicU32]>,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+}
+
+/// `[slots tagged, tags cleared by a tag write of 0, tags cleared before a
+/// CPU store]` since the last [`accel_tag_counts`].
+static TAG_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The TLAS slot tags' `[tagged, set to 0, cleared before a store]` since the
+/// last call (the RT 10 s line).
+pub fn accel_tag_counts() -> [u64; 3] {
+    std::array::from_fn(|i| TAG_COUNTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// The refresh program's push constants (`accel_refresh_spv::GLSL`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RefreshPush {
+    heap: u64,
+    tags: u64,
+    lo: u64,
+    hi: u64,
+    id: u32,
+    count: u32,
+    slots: [u32; REFRESH_SLOTS],
+}
+
+/// Slots one refresh dispatch takes (its push constants: 120 bytes).
+const REFRESH_SLOTS: usize = 20;
+
+impl AccelTags {
+    fn new(dev: &Device, slots: u32) -> std::result::Result<AccelTags, String> {
+        let (buf, vram) = heap_buffer(
+            dev,
+            u64::from(slots) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            "acceleration-structure slot tags",
+        )?;
+        // SAFETY: mapped, `buf.size` bytes, ours.
+        unsafe { std::ptr::write_bytes(buf.mapped, 0, buf.size as usize) };
+        let free = |e: String| {
+            free_heap_buffer(dev, &buf, vram);
+            e
+        };
+        let d = &dev.device;
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<RefreshPush>() as u32)];
+        // SAFETY: valid create info; destroyed by `destroy`.
+        let layout = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                None,
+            )
+        }
+        .map_err(|r| free(format!("vkCreatePipelineLayout (accel refresh): {r}")))?;
+        // SAFETY: SPIR-V of `accel_refresh_spv::GLSL` (checked by its test).
+        let module = unsafe {
+            d.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&crate::desc::accel_refresh_spv::SPIRV),
+                None,
+            )
+        };
+        let module = match module {
+            Ok(m) => m,
+            Err(r) => {
+                // SAFETY: ours, unused.
+                unsafe { d.destroy_pipeline_layout(layout, None) };
+                return Err(free(format!("vkCreateShaderModule (accel refresh): {r}")));
+            }
+        };
+        // Not robust: the program reads and writes raw addresses, by design.
+        let mut rob = crate::shader::pipeline::robustness(false);
+        let flags = if dev.dbuf.is_some() {
+            vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+        } else {
+            vk::PipelineCreateFlags::empty()
+        };
+        let ci = [vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main")
+                    .push_next(&mut rob),
+            )
+            .layout(layout)];
+        // SAFETY: valid create info; the module and `rob` outlive the call.
+        let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
+        // SAFETY: the pipeline (if made) holds what it needs.
+        unsafe { d.destroy_shader_module(module, None) };
+        match made {
+            Ok(p) => Ok(AccelTags {
+                buf,
+                vram,
+                mirror: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+                pipeline: p[0],
+                layout,
+            }),
+            Err((_, r)) => {
+                // SAFETY: ours, unused.
+                unsafe { d.destroy_pipeline_layout(layout, None) };
+                Err(free(format!(
+                    "vkCreateComputePipelines (accel refresh): {r}"
+                )))
+            }
+        }
+    }
+
+    /// The tag's word in the card's copy.
+    fn word(&self, slot: u32) -> &AtomicU32 {
+        // SAFETY: `slot < slots` (the heap's callers check), so the word is
+        // inside the mapped buffer, 4-aligned; only stored and loaded whole.
+        unsafe { AtomicU32::from_ptr(self.buf.mapped.add(slot as usize * 4).cast::<u32>()) }
+    }
+
+    fn destroy(&self, dev: &Device) {
+        // SAFETY: the caller's contract: no work uses the heap any more.
+        unsafe {
+            dev.device.destroy_pipeline(self.pipeline, None);
+            dev.device.destroy_pipeline_layout(self.layout, None);
+        }
+        free_heap_buffer(dev, &self.buf, self.vram);
+    }
 }
 
 /// Verified direct 16-byte packer for `STORAGE_BUFFER` / `UNIFORM_BUFFER`
@@ -984,7 +1133,8 @@ impl Heap {
         }
         // B4: the card's program stores into binding 0 (through its device
         // address); only with the switch, so the default heap is as before.
-        let gpu_usage = if crate::desc::gpu::requested() {
+        // The TLAS slot refresh (`accel_refresh_spv::GLSL`) stores into it too.
+        let gpu_usage = if crate::desc::gpu::requested() || with_accel {
             vk::BufferUsageFlags::STORAGE_BUFFER
         } else {
             vk::BufferUsageFlags::empty()
@@ -1042,7 +1192,18 @@ impl Heap {
             fast_storage,
             fast_uniform,
             gpu: None,
+            tags: None,
         };
+        if with_accel {
+            match AccelTags::new(dev, slots) {
+                Ok(t) => heap.tags = Some(t),
+                Err(e) => {
+                    // No refresh: TLAS slots keep what the CPU wrote.
+                    tracing::warn!(error = %e, "vk: no TLAS slot refresh (its tags or program)");
+                    eprintln!("victory-vk: no TLAS slot refresh: {e}");
+                }
+            }
+        }
         static PROBE_SAID: std::sync::Once = std::sync::Once::new();
         PROBE_SAID.call_once(|| {
             tracing::info!(
@@ -1219,6 +1380,7 @@ impl Heap {
     }
 
     fn store(&self, slot: u32, bytes: &[u8; 16]) {
+        self.untag(slot);
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
         let i = slot as usize * 2;
@@ -1409,6 +1571,96 @@ impl Heap {
             on,
             strides,
         }
+    }
+
+    /// Before any CPU store of `slot`: its tag goes, and the clear reaches the
+    /// card ahead of the store (a TLAS refresh recorded earlier must not see
+    /// the store's bytes with the tag still set: `accel_refresh_spv::GLSL`).
+    ///
+    /// Every store of binding 0 comes here first ([`Heap::store`], which
+    /// `write_buffer_fast`, `write_cbv_ssbo_inline`, `write_image_fast`,
+    /// `write_null_fast` and `write_accel` use, and [`Heap::copy_slots`]),
+    /// before the slot's shadow changes. A store the thread's
+    /// write-combined batch defers reaches the heap at the settle, later
+    /// still, so the cleared tag (drained by the `mfence` here) is ahead of
+    /// it on the card as well.
+    #[inline]
+    fn untag(&self, slot: u32) {
+        let Some(t) = &self.tags else {
+            return;
+        };
+        let m = &t.mirror[slot as usize];
+        if m.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        m.store(0, Ordering::Relaxed);
+        t.word(slot).store(0, Ordering::Relaxed);
+        // The write-combined clear is drained before the slot's store.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        TAG_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// After the CPU stored an acceleration-structure descriptor into `slot`
+    /// (its shadow): the slot names the structure tagged `tag` (0: none).
+    ///
+    /// The tag is set only after the slot's bytes are in the heap and drained
+    /// ahead of it: a refresh that sees the tag must see the structure's
+    /// bytes as `seen`, never the bytes the slot held before (an image's,
+    /// which the refresh's compare-and-swap would otherwise replace with the
+    /// TLAS address while the CPU's store is still on its way). So the
+    /// shadow's bytes are stored here at once, even when this thread's
+    /// write-combined batch ([`Heap::wc_batch`]) has the slot listed (its
+    /// settle stores the same bytes again), and an `sfence` orders that
+    /// write-combined store before the tag's (two write-combined stores to
+    /// different lines may otherwise reach the card in either order).
+    /// With B4 (`VICTORY_VK_GPU_DESC=1`) the card writes binding 0 in queue
+    /// order; the tag only follows the CPU's request.
+    #[inline]
+    fn tag(&self, slot: u32, tag: u32) {
+        let Some(t) = &self.tags else {
+            return;
+        };
+        let m = &t.mirror[slot as usize];
+        if m.load(Ordering::Relaxed) == tag {
+            return;
+        }
+        if tag != 0 {
+            if self.gpu.is_none() {
+                let i = slot as usize * 2;
+                let lo = self.shadow[i].load(Ordering::Relaxed);
+                let hi = self.shadow[i + 1].load(Ordering::Relaxed);
+                self.store_heap(slot, lo, hi);
+            }
+            wc_sfence();
+        }
+        m.store(tag, Ordering::Relaxed);
+        t.word(slot).store(tag, Ordering::Relaxed);
+        TAG_COUNTS[usize::from(tag == 0)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `slot`'s 16 bytes as the card has them (binding 0). Tests.
+    #[cfg(test)]
+    fn card_slot(&self, slot: u32) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        // SAFETY: `slot < slots`; a plain copy out of the mapped heap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.buf
+                    .mapped
+                    .add(self.base + slot as usize * self.stride as usize),
+                b.as_mut_ptr(),
+                (self.stride as usize).min(16),
+            )
+        };
+        b
+    }
+
+    /// The acceleration structure `slot` names (its tag; 0: none). Tests.
+    pub fn accel_tag(&self, slot: u32) -> u32 {
+        self.tags
+            .as_ref()
+            .and_then(|t| t.mirror.get(slot as usize))
+            .map_or(0, |m| m.load(Ordering::Relaxed))
     }
 
     /// Writes a slot's two words to the heap's memory (only).
@@ -1870,11 +2122,14 @@ impl Heap {
     }
 
     /// An acceleration structure (ray query) into `slot`.
+    /// `tag`: the structure's tag for the card's refresh
+    /// ([`Heap::record_refresh_accel`]; 0: none).
     pub fn write_accel(
         &self,
         dev: &Device,
         slot: u32,
         address: vk::DeviceAddress,
+        tag: u32,
     ) -> Result<Option<victory_mem::Range>> {
         self.check(slot)?;
         if self.accel_size == 0 {
@@ -1893,24 +2148,49 @@ impl Heap {
         // SAFETY: valid get info; the slice is the driver's size, at most 16.
         unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.accel_size]) };
         self.store(slot, &tmp);
+        self.tag(slot, tag);
         self.clear_image(slot);
         Ok(self.swap_title(slot, None))
     }
 
-    /// GPU-timeline acceleration structure descriptor write into `slot` via
-    /// `vkCmdUpdateBuffer`. Must be called outside a render pass (e.g. right
-    /// after `rt::barrier` in `build_tlas`) so in-flight GPU work never reads
-    /// an unbuilt TLAS before `vkCmdBuildAccelerationStructuresKHR` completes.
-    pub fn record_write_accel(
+    /// The card's TLAS slot refresh, recorded on `cb` (outside a render pass,
+    /// after the build's barrier): each of `slots` whose tag is still `tag`
+    /// when the card runs it gets the descriptor of the structure at
+    /// `address` (`accel_refresh_spv::GLSL`; a slot the CPU has given to another
+    /// view since is left alone). In-flight work never reads an unbuilt
+    /// structure: the slots change on the card's timeline, after the build.
+    /// Follow it with a barrier from `COMPUTE_SHADER` writes. `Ok(false)`:
+    /// nothing recorded (no slots).
+    pub fn record_refresh_accel(
         &self,
         dev: &Device,
         cb: vk::CommandBuffer,
-        slot: u32,
+        slots: &[u32],
+        tag: u32,
         address: vk::DeviceAddress,
-    ) -> Result<()> {
-        self.check(slot)?;
+    ) -> Result<bool> {
+        if slots.is_empty() {
+            return Ok(false);
+        }
         if self.accel_size == 0 {
             return Err(Error::Unsupported("acceleration structures in the heap"));
+        }
+        let Some(t) = &self.tags else {
+            return Err(Error::Unsupported(
+                "the TLAS slot refresh (no tags or program)",
+            ));
+        };
+        if tag == 0 {
+            return Err(Error::Other("a TLAS slot refresh without a tag".into()));
+        }
+        if self.stride != SLOT_BYTES {
+            // The program's slots are 16 bytes apart.
+            return Err(Error::Unsupported(
+                "the TLAS slot refresh on a heap stride other than 16",
+            ));
+        }
+        for &s in slots {
+            self.check(s)?;
         }
         let dbuf = dev
             .dbuf
@@ -1924,13 +2204,38 @@ impl Heap {
         let mut tmp = [0u8; 16];
         // SAFETY: valid get info; the slice is the driver's size, at most 16.
         unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.accel_size]) };
-        let offset = self.base as u64 + u64::from(slot) * self.stride;
-        // SAFETY: `self.buffer` has `TRANSFER_DST`, `offset` and `16` are 4-byte aligned,
-        // `cb` is recording outside a render pass.
+        let mut pc = RefreshPush {
+            heap: self.address + self.base as u64,
+            tags: t.buf.address,
+            lo: u64::from_le_bytes(tmp[..8].try_into().unwrap()),
+            hi: u64::from_le_bytes(tmp[8..].try_into().unwrap()),
+            id: tag,
+            count: 0,
+            slots: [0; REFRESH_SLOTS],
+        };
+        // SAFETY: recording outside a render pass (the caller's contract);
+        // the pipeline and layout are ours and alive; `RefreshPush` is plain
+        // data. The caller restores the compute state it had bound.
         unsafe {
-            dev.device.cmd_update_buffer(cb, self.buffer, offset, &tmp);
+            dev.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, t.pipeline);
         }
-        Ok(())
+        for chunk in slots.chunks(REFRESH_SLOTS) {
+            pc.count = chunk.len() as u32;
+            pc.slots[..chunk.len()].copy_from_slice(chunk);
+            // SAFETY: as above.
+            unsafe {
+                dev.device.cmd_push_constants(
+                    cb,
+                    t.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    crate::device::bytes_of(&pc),
+                );
+                dev.device.cmd_dispatch(cb, 1, 1, 1);
+            }
+        }
+        Ok(true)
     }
 
     /// A null of `kind` into `slot` (the precomputed bytes; no device).
@@ -1997,6 +2302,10 @@ impl Heap {
             let (a, b) = (s as usize * 2, d as usize * 2);
             let lo = self.shadow[a].load(Ordering::Relaxed);
             let hi = self.shadow[a + 1].load(Ordering::Relaxed);
+            // The source's tag goes with its bytes: cleared (and fenced)
+            // before the store, set after it.
+            let src_tag = self.accel_tag(s);
+            self.untag(d);
             let start = self.titles[a].load(Ordering::Relaxed);
             let end = self.titles[a + 1].load(Ordering::Relaxed);
             if gpu {
@@ -2011,6 +2320,9 @@ impl Heap {
                 self.shadow[b].store(lo, Ordering::Relaxed);
                 self.shadow[b + 1].store(hi, Ordering::Relaxed);
                 self.store_heap(d, lo, hi);
+            }
+            if src_tag != 0 {
+                self.tag(d, src_tag);
             }
             // r1v: the texel array's slot goes with it.
             if let Some((base, stride)) = self.texel {
@@ -2110,6 +2422,9 @@ impl Heap {
     pub fn destroy(self, dev: &Device) {
         if let Some(g) = &self.gpu {
             g.destroy(dev);
+        }
+        if let Some(t) = &self.tags {
+            t.destroy(dev);
         }
         // SAFETY: the caller's contract: no work uses the heap any more.
         unsafe {
@@ -3152,6 +3467,168 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         (finished, marker)
+    }
+
+    /// Run 1719: the TLAS slot refresh writes the slots that still name its
+    /// structure when the card runs it, and leaves one the CPU has given to
+    /// another view (or another structure) since the refresh was recorded.
+    #[test]
+    fn vk_gpu_the_tlas_refresh_writes_only_slots_still_tagged() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        if heap.accel_size == 0 || heap.tags.is_none() {
+            eprintln!("skipped: no acceleration structures or TLAS slot tags in the heap");
+            heap.destroy(dev);
+            return;
+        }
+        let (kept, given, other, probe, copy) = (100u32, 101u32, 102u32, 103u32, 104u32);
+        let (tag, other_tag) = (0x015d_3ef0u32, 0x99u32);
+        heap.write_accel(dev, kept, 0, tag).unwrap();
+        heap.write_accel(dev, given, 0, tag).unwrap();
+        heap.write_accel(dev, other, 0, other_tag).unwrap();
+        // The title gives `given` to another view before the card runs the refresh.
+        heap.write_null(given, NullKind::SampledImage).unwrap();
+        assert_eq!(heap.accel_tag(given), 0, "a CPU store clears the tag");
+        // A copy of a tagged slot names its structure too.
+        heap.copy_slots(copy, kept, 1).unwrap();
+        assert_eq!(heap.accel_tag(copy), tag);
+        let (given_before, other_before) = (heap.card_slot(given), heap.card_slot(other));
+        // The new structure's descriptor, as the CPU would write it.
+        let address = 0x0000_0042_0000_0100u64;
+        heap.write_accel(dev, probe, address, 0).unwrap();
+        let want = heap.card_slot(probe);
+        assert_ne!(
+            want,
+            heap.card_slot(kept),
+            "the structure's descriptor is new"
+        );
+        dev.once(|cb| {
+            assert!(
+                heap.record_refresh_accel(dev, cb, &[kept, given, other, copy], tag, address)
+                    .unwrap()
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            heap.card_slot(kept),
+            want,
+            "a slot still naming the structure"
+        );
+        assert_eq!(heap.card_slot(copy), want, "a copy of one");
+        assert_eq!(
+            heap.card_slot(given),
+            given_before,
+            "a slot given to a null since"
+        );
+        assert_eq!(
+            heap.card_slot(other),
+            other_before,
+            "a slot naming another structure"
+        );
+        heap.destroy(dev);
+    }
+
+    /// The card's copy of `slot`'s tag (not the mirror). Tests.
+    fn card_tag(heap: &Heap, slot: u32) -> u32 {
+        heap.tags
+            .as_ref()
+            .map_or(0, |t| t.word(slot).load(Ordering::Relaxed))
+    }
+
+    /// vk-tlas-cas-fix (runs 1807/1813/1814): the write-combined batch
+    /// (vk-desc-fast-wave8) defers a slot's heap store to its settle. A
+    /// tagged slot the batch overwrites has its tag cleared on the card at
+    /// once, so a refresh that runs before the settle leaves the slot alone
+    /// (and the settle's bytes win); a slot the batch tags gets its
+    /// structure's bytes in the heap before the tag, so a refresh never
+    /// swaps out the bytes the slot held before.
+    #[test]
+    fn vk_gpu_a_wc_batch_overwrite_of_a_tagged_slot_beats_the_tlas_refresh() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        if heap.accel_size == 0 || heap.tags.is_none() {
+            eprintln!("skipped: no acceleration structures or TLAS slot tags in the heap");
+            heap.destroy(dev);
+            return;
+        }
+        let (given, retagged, copied, kept) = (200u32, 201u32, 202u32, 203u32);
+        let tag = 0x0042_1234u32;
+        let address = 0x0000_0042_0000_0200u64;
+        // The structure's old build (an address, so its bytes are not a null's).
+        let old = 0x0000_0041_0000_0100u64;
+        heap.write_accel(dev, given, old, tag).unwrap();
+        heap.write_accel(dev, kept, old, tag).unwrap();
+        heap.write_null(retagged, NullKind::Storage).unwrap();
+        heap.write_null(copied, NullKind::Storage).unwrap();
+        let accel_old = heap.card_slot(kept);
+        let null_image = heap.nulls[NullKind::SampledImage.index()];
+        assert_ne!(accel_old, null_image);
+        // The new structure's descriptor, as the CPU would write it.
+        let probe = 210u32;
+        heap.write_accel(dev, probe, address, 0).unwrap();
+        let want = heap.card_slot(probe);
+        assert_ne!(want, accel_old);
+        {
+            let batch = heap.wc_batch();
+            if !batch.is_on() {
+                eprintln!("skipped: the write-combined batch is off");
+                drop(batch);
+                heap.destroy(dev);
+                return;
+            }
+            // Given to an image view: the store waits for the settle, the
+            // tag's clear does not.
+            heap.write_null(given, NullKind::SampledImage).unwrap();
+            assert_eq!(heap.card_slot(given), accel_old, "the store is deferred");
+            assert_eq!(card_tag(&heap, given), 0, "the clear is not");
+            // A null overwritten (deferred), then the structure written over
+            // it in the same batch: its bytes land before its tag.
+            heap.write_null(retagged, NullKind::SampledImage).unwrap();
+            heap.write_accel(dev, retagged, old, tag).unwrap();
+            assert_eq!(card_tag(&heap, retagged), tag);
+            assert_eq!(
+                heap.card_slot(retagged),
+                accel_old,
+                "tagged with its bytes in the heap"
+            );
+            // A copy of a tagged slot over a slot the batch has pending.
+            heap.write_null(copied, NullKind::SampledImage).unwrap();
+            heap.copy_slots(copied, kept, 1).unwrap();
+            assert_eq!(card_tag(&heap, copied), tag);
+            assert_eq!(
+                heap.card_slot(copied),
+                accel_old,
+                "the copy's bytes before its tag"
+            );
+            // The refresh runs on the card before the batch settles.
+            dev.once(|cb| {
+                assert!(
+                    heap.record_refresh_accel(
+                        dev,
+                        cb,
+                        &[given, retagged, copied, kept],
+                        tag,
+                        address
+                    )
+                    .unwrap()
+                );
+            })
+            .unwrap();
+            assert_eq!(
+                heap.card_slot(kept),
+                want,
+                "a slot still naming the structure"
+            );
+            assert_eq!(heap.card_slot(retagged), want, "re-tagged in the batch");
+            assert_eq!(heap.card_slot(copied), want, "copied in the batch");
+            assert_eq!(heap.card_slot(given), accel_old, "given away: left alone");
+        }
+        // The settle stores the image null over `given`.
+        assert_eq!(heap.card_slot(given), null_image, "the batch's store wins");
+        assert_eq!(card_tag(&heap, given), 0);
+        heap.destroy(dev);
     }
 
     #[test]
