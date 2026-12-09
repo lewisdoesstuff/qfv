@@ -480,6 +480,35 @@ fn fetch_batch_max() -> usize {
     1
 }
 
+/// The ranges [`Engine::name_weak_lists`] has weakly named so far in one
+/// call, as the maximal ones (none inside another), sorted by start: their
+/// ends rise with their starts.
+#[derive(Default)]
+struct WeakCover {
+    max: Vec<Range>,
+}
+
+impl WeakCover {
+    /// The last kept range starting at or before `r.start` (the one with the
+    /// furthest end among those) reaches `r.end`.
+    fn holds(&self, r: Range) -> bool {
+        let at = self.max.partition_point(|m| m.start <= r.start);
+        at > 0 && self.max[at - 1].end >= r.end
+    }
+
+    /// `r` (not held): in, and the kept ranges inside it out. Those start at
+    /// or after `r.start` (an earlier start with a later end would hold
+    /// `r`) and, ends rising, are the ones right after it up to `r.end`.
+    fn add(&mut self, r: Range) {
+        let at = self.max.partition_point(|m| m.start < r.start);
+        let mut end = at;
+        while end < self.max.len() && self.max[end].end <= r.end {
+            end += 1;
+        }
+        self.max.splice(at..end, std::iter::once(r));
+    }
+}
+
 pub struct Engine {
     pub pages: PageTable,
     pub log: WriteLog,
@@ -833,12 +862,32 @@ impl Engine {
     /// weak name does not back them (a strong name of them still does).
     /// Call before the submission's `begin_submission`, as names are.
     pub fn name_weak(&self, ranges: &[Range]) {
-        if ranges.is_empty() {
+        self.name_weak_lists([ranges]);
+    }
+
+    /// [`name_weak`](Engine::name_weak) of each of `lists` in turn (a
+    /// submission's lists), with the same result, page for page: a range
+    /// that lies inside one range an earlier list (or an earlier range of
+    /// the same call) has already weakly named is passed over, since every
+    /// page it would name is named, or skipped as done, already
+    /// (vk-note-use-lockfree: root SRVs are named to their home's end, GiBs,
+    /// by list after list of the same submission).
+    ///
+    /// Containment in a single earlier range only (a range covered by two
+    /// overlapping ones is named again: its runs of pages can differ from
+    /// either's). The earlier ranges are kept as their maximal ones, sorted
+    /// by start; their ends then rise with their starts, so the one that
+    /// starts last at or before a range's start is the only one that can
+    /// hold it.
+    pub fn name_weak_lists<'a>(&self, lists: impl IntoIterator<Item = &'a [Range]>) {
+        let mut lists = lists.into_iter().filter(|l| !l.is_empty()).peekable();
+        if lists.peek().is_none() {
             return;
         }
         self.with_ranges(|t| {
             let mut last: Option<(Range, crate::Class)> = None;
-            for &r in ranges {
+            let mut named = WeakCover::default();
+            for r in lists.flatten().copied() {
                 let home = if let Some((hr, cls)) = last
                     && r.start >= hr.start
                     && r.end <= hr.end
@@ -856,7 +905,13 @@ impl Engine {
                 {
                     continue;
                 }
+                if named.holds(r) {
+                    // Named before in this call: only the window count.
+                    self.pages.note_outside(r);
+                    continue;
+                }
                 self.pages.name_masked(r, |p| self.textures.full_bits(p));
+                named.add(r);
             }
         });
     }

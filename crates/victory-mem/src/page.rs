@@ -735,7 +735,7 @@ impl PageTable {
     }
 
     /// Counts a name (or pin) of `range` that reaches outside the window.
-    fn note_outside(&self, range: Range) {
+    pub(crate) fn note_outside(&self, range: Range) {
         if !range.is_empty() && (range.start < self.window.start || range.end > self.window.end) {
             self.outside.fetch_add(1, Ordering::Relaxed);
         }
@@ -950,10 +950,34 @@ impl PageTable {
         };
         let base = self.window.start / PAGE;
         let (w0, w1) = (i0 / 64, (i1 - 1) / 64);
+        let done = done_on();
         for w in w0..=w1 {
             let lo = if w == w0 { i0 % 64 } else { 0 };
             let hi = if w == w1 { (i1 - 1) % 64 } else { 63 };
             let keep = bit_mask(lo, hi) & !skip(base + (w as u64) * 64);
+            if keep == 0 {
+                continue;
+            }
+            // vk-note-use-lockfree (uProf 1737: `name_weak` 10.8k samples at
+            // IPC 2.6, i.e. many words, little missing): the same GiB-long
+            // weak ranges are named by every list of a submission and again
+            // by every submission of a frame. When each run below would be a
+            // no-op in `set_named` (every kept page already named with its
+            // summary bit, or every kept page done and already marked
+            // skipped), the word is passed over with one or two loads in
+            // place of the run walk and its per-run loads: the same state.
+            let word = self.named[w].load(Ordering::Acquire);
+            if word & keep == keep
+                && self.summary[w / 64].load(Ordering::Acquire) & (1u64 << (w % 64)) != 0
+            {
+                continue;
+            }
+            if done
+                && self.done[w].load(Ordering::Acquire) & keep == keep
+                && self.skipped[w].load(Ordering::Relaxed) & keep == keep
+            {
+                continue;
+            }
             // The kept bits as runs of pages, each named as `name` would.
             let mut m = keep;
             while m != 0 {
@@ -1606,6 +1630,110 @@ mod tests {
 
     const W: Range = Range::new(1 << 34, 1 << 30);
     const A: u64 = 1 << 34;
+
+    /// `name_masked` before vk-note-use-lockfree's per-word no-op skip: each
+    /// run of kept pages through `set_named`.
+    fn name_masked_reference(t: &PageTable, range: Range, skip: impl Fn(u64) -> u64) {
+        t.note_outside(range);
+        let Some((i0, i1)) = t.span(range) else {
+            return;
+        };
+        let base = t.window.start / PAGE;
+        let (w0, w1) = (i0 / 64, (i1 - 1) / 64);
+        for w in w0..=w1 {
+            let lo = if w == w0 { i0 % 64 } else { 0 };
+            let hi = if w == w1 { (i1 - 1) % 64 } else { 63 };
+            let keep = bit_mask(lo, hi) & !skip(base + (w as u64) * 64);
+            let mut m = keep;
+            while m != 0 {
+                let a = m.trailing_zeros() as usize;
+                let run = (m >> a).trailing_ones() as usize;
+                t.set_named(w * 64 + a, w * 64 + a + run, true);
+                m &= !bit_mask(a, a + run - 1);
+            }
+        }
+    }
+
+    fn words(a: &[AtomicU64]) -> Vec<u64> {
+        a.iter().map(|w| w.load(Ordering::Relaxed)).collect()
+    }
+
+    /// The per-word skip in `name_masked` leaves every bit (named, summary,
+    /// skipped, done) and the outside count as the run walk did, from random
+    /// states of those words, random masks and ranges, named again and again
+    /// (the case the skip is for).
+    #[test]
+    fn name_masked_skip_matches_the_run_walk() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // A small window (8 summary bits' worth of words, 32 MiB).
+        let win = Range::new(1 << 34, 512 * PAGE);
+        for round in 0..300 {
+            let (a, b) = (PageTable::new(win), PageTable::new(win));
+            // Sparse, dense or empty states, the same in both tables.
+            let density = rnd() % 4;
+            let pick = |r: u64| match density {
+                0 => 0,
+                1 => r & (r >> 7) & (r >> 13),
+                2 => r,
+                _ => u64::MAX,
+            };
+            for w in 0..a.named.len() {
+                let (n, d, s) = (pick(rnd()), pick(rnd()), pick(rnd()));
+                for t in [&a, &b] {
+                    t.named[w].store(n, Ordering::Relaxed);
+                    t.done[w].store(d, Ordering::Relaxed);
+                    t.skipped[w].store(s, Ordering::Relaxed);
+                }
+            }
+            for w in 0..a.summary.len() {
+                let s = pick(rnd());
+                a.summary[w].store(s, Ordering::Relaxed);
+                b.summary[w].store(s, Ordering::Relaxed);
+            }
+            // Textures over some pages, as `full_bits` would give them.
+            let tex: Vec<u64> = (0..16).map(|_| pick(rnd()) | pick(rnd())).collect();
+            let skip = |p: u64| {
+                let (w, s) = ((p / 64) as usize % 16, p % 64);
+                if s == 0 {
+                    tex[w]
+                } else {
+                    tex[w] >> s | tex[(w + 1) % 16] << (64 - s)
+                }
+            };
+            for _ in 0..6 {
+                // Some ranges reach past the window's ends.
+                let start = win.start - 4 * PAGE + rnd() % (win.len() + 8 * PAGE);
+                let len = 1 + rnd() % (win.len() / 2);
+                let r = Range::new(start, len);
+                for _ in 0..1 + rnd() % 3 {
+                    a.name_masked(r, skip);
+                    name_masked_reference(&b, r, skip);
+                }
+            }
+            assert_eq!(words(&a.named), words(&b.named), "round {round}: named");
+            assert_eq!(
+                words(&a.summary),
+                words(&b.summary),
+                "round {round}: summary"
+            );
+            assert_eq!(
+                words(&a.skipped),
+                words(&b.skipped),
+                "round {round}: skipped"
+            );
+            assert_eq!(words(&a.done), words(&b.done), "round {round}: done");
+            assert_eq!(
+                a.outside.load(Ordering::Relaxed),
+                b.outside.load(Ordering::Relaxed)
+            );
+        }
+    }
 
     fn p(s: u32, page: u32) -> PhysPage {
         PhysPage {

@@ -1289,10 +1289,9 @@ impl MemRelease {
         let engine = &*self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
         // Weak names first, as names: the take below guarantees only what
-        // was named before it.
-        for l in lists {
-            engine.name_weak(&l.named_weak);
-        }
+        // was named before it. One call for every list, so a range an
+        // earlier list already named whole is passed over.
+        engine.name_weak_lists(lists.iter().map(|l| l.named_weak.as_slice()));
         let mut plan = {
             let _t = Meter(&BEGIN_NS, std::time::Instant::now());
             engine.begin_submission_opts(frame, &named, skip_hot)
