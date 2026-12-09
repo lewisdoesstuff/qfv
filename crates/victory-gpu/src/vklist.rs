@@ -641,8 +641,10 @@ pub(crate) fn uses_memory(host: &HostShader) -> bool {
 
 /// Where a list's recording is.
 enum Phase {
-    /// Recording.
-    Open(Recorder),
+    /// Recording (boxed by `Recorder::begin`: a recorder is ~14 KB, and a
+    /// phase is moved at each reset, close and discard; WPR `1684` had those
+    /// copies in `list::reset`/`list::close`).
+    Open(Box<Recorder>),
     /// Closed: executed any number of times until Reset or Release. The
     /// `Executable` holds the recording's textures (`keep`) until the list
     /// lets go of it and every execution has passed.
@@ -780,6 +782,19 @@ struct Targets {
     samples: u32,
     /// A bound target's format cannot be rendered to: draws are skipped.
     bad: bool,
+}
+
+impl Targets {
+    /// None bound (as `default`), keeping the allocations.
+    fn clear(&mut self) {
+        self.colors.clear();
+        self.notes.clear();
+        self.formats.clear();
+        self.depth = None;
+        self.depth_format = 0;
+        self.samples = 0;
+        self.bad = false;
+    }
 }
 
 /// Slots of a bound table [`Args::tables_written`] looks at (r1q).
@@ -1020,14 +1035,17 @@ impl Side {
         let _t = RecTimer(0, std::time::Instant::now());
         self.discard();
         self.res_viewport = (0, 0);
-        self.roots = [Vec::new(), Vec::new()];
+        // Emptied, not replaced: the next recording reuses the allocations.
+        for r in &mut self.roots {
+            r.clear();
+        }
         self.heaps = [0; 2];
         self.pipeline = pipeline as usize;
         self.failed = None;
         self.topology = 0;
         self.index = IndexView::default();
         self.vertex = [VertexView::default(); 32];
-        self.targets = Targets::default();
+        self.targets.clear();
         self.values = values::State::default();
         self.last_gfx_pipe = None;
         self.last_gfx_bind = None;
@@ -1298,7 +1316,7 @@ impl Side {
     /// The recorder, while the recording is open.
     fn recorder(&mut self) -> Option<&mut Recorder> {
         match &mut self.phase {
-            Phase::Open(rec) => Some(rec),
+            Phase::Open(rec) => Some(rec.as_mut()),
             _ => None,
         }
     }

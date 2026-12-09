@@ -610,6 +610,10 @@ pub struct CmdArena {
     recorded: u32,
     /// Resets of the pool so far (`trim`: every 64th releases its memory).
     reuses: u32,
+    /// The pool was reset and its first command buffer begun by the pool's
+    /// reset thread ([`CmdArenaPool::give_back`]): the next recording starts
+    /// on it with no driver call ([`Recorder::begin`]).
+    begun: Option<vk::CommandBuffer>,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -686,6 +690,7 @@ impl CmdArena {
             rv_global: None,
             recorded: 0,
             reuses: 0,
+            begun: None,
         }
     }
 
@@ -1001,13 +1006,167 @@ fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     }
 }
 
-/// The arenas of one device (owned by the backend; re-review 2 C-new-5):
-/// free arenas wait here, unreset; the retire queue returns used ones.
-pub struct CmdArenaPool {
+/// What a pool shares with its reset thread (WPR `1684`/uProf `1710`:
+/// `vkResetCommandPool` and `vkBeginCommandBuffer` were ~90% of
+/// `Recorder::begin` on the title's serial render coordinator). An arena whose
+/// list has run goes to `dirty`; the thread resets its pool, begins its first
+/// command buffer and puts it in `free`, so a checkout is a pop. A checkout
+/// that finds `free` empty resets a `dirty` one itself.
+/// `VICTORY_VK_ARENA_RESET=0`: no thread (every checkout resets inline).
+struct Resets {
+    /// Arenas ready for a recording: reset with their first command buffer
+    /// begun ([`CmdArena::begun`]), or (a failed reset) to be reset again.
     free: Mutex<Vec<CmdArena>>,
-    made: AtomicUsize,
+    /// Arenas back from their lists, not reset yet.
+    dirty: Mutex<Vec<CmdArena>>,
+    /// Wakes the thread (with `dirty`'s lock).
+    wake: std::sync::Condvar,
+    /// Wakes a checkout waiting for the arena the thread holds (with
+    /// `free`'s lock).
+    ready: std::sync::Condvar,
+    /// Arenas the thread holds between `dirty` and `free` (changed under
+    /// `dirty`'s lock going out and `free`'s coming back).
+    inflight: AtomicUsize,
+    stop: std::sync::atomic::AtomicBool,
     /// `VICTORY_VK_CMD_POOL` (T1.3).
     mode: CmdPoolMode,
+    release_resets: AtomicU64,
+    /// Resets by the thread and by checkouts (the 10 s line).
+    by_thread: AtomicU64,
+    by_checkout: AtomicU64,
+    device: ash::Device,
+    /// `timestampPeriod` (card-time marks are harvested at the reset).
+    period: f64,
+}
+
+impl Resets {
+    /// Resets `a`'s pool (the card is done with its lists and nobody else
+    /// holds it) and begins its first command buffer. On an error the arena
+    /// is left to be reset again ([`CmdArena::begun`] `None`).
+    fn reset(&self, a: &mut CmdArena) -> Result<()> {
+        let d = &self.device;
+        a.begun = None;
+        // Main 12-03 (run 1194's driver report: 1.1-1.4 GB of command
+        // memory in system memory, 118 MB on the card):
+        // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
+        // reset, to see whether NVIDIA's driver returns it.
+        static RELEASE: OnceLock<bool> = OnceLock::new();
+        let release = match self.mode {
+            CmdPoolMode::Default => *RELEASE
+                .get_or_init(|| std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1")),
+            CmdPoolMode::Release => true,
+            // T1.3: the memory goes back only after a big recording (its
+            // buffers or calls) and on every 64th reuse; otherwise the
+            // driver keeps it for the next recording.
+            CmdPoolMode::Trim => {
+                a.reuses = a.reuses.wrapping_add(1);
+                a.used > 4 || a.recorded > 4096 || a.reuses % 64 == 0
+            }
+        };
+        let flags = if release {
+            self.release_resets.fetch_add(1, Ordering::Relaxed);
+            vk::CommandPoolResetFlags::RELEASE_RESOURCES
+        } else {
+            vk::CommandPoolResetFlags::empty()
+        };
+        // SAFETY: the arena's lists have finished on the card (or were never
+        // submitted) and only this thread holds it.
+        let reset = unsafe { d.reset_command_pool(a.pool, flags) };
+        if let Some(m) = a.marks.as_mut() {
+            m.harvest(d, self.period);
+        }
+        reset.map_err(|r| Error::vk("vkResetCommandPool", r))?;
+        a.used = 0;
+        a.ts_used = 0;
+        let cb = a.next_cb(d)?;
+        if let Err(e) = begin_cb(d, cb) {
+            a.used = 0;
+            return Err(e);
+        }
+        a.begun = Some(cb);
+        Ok(())
+    }
+
+    /// The reset thread: resets `dirty` arenas into `free` until stopped.
+    fn run(&self) {
+        loop {
+            let mut a = {
+                let mut dirty = lock(&self.dirty);
+                loop {
+                    if self.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(a) = dirty.pop() {
+                        self.inflight.fetch_add(1, Ordering::Relaxed);
+                        break a;
+                    }
+                    dirty = self.wake.wait(dirty).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            if let Err(e) = self.reset(&mut a) {
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "vk: an arena reset failed on the reset thread (the checkout tries again)");
+                }
+            }
+            self.by_thread.fetch_add(1, Ordering::Relaxed);
+            let mut free = lock(&self.free);
+            free.push(a);
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+            drop(free);
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// A pool's reset thread, made at the first [`CmdArenaPool::give_back`];
+/// stopped and joined when the pool goes (or at its `destroy`).
+struct ResetThread {
+    resets: Arc<Resets>,
+    handle: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl ResetThread {
+    fn ensure(&self) {
+        self.handle.get_or_init(|| {
+            if std::env::var("VICTORY_VK_ARENA_RESET").as_deref() == Ok("0") {
+                return Mutex::new(None);
+            }
+            let r = self.resets.clone();
+            let made = std::thread::Builder::new()
+                .name("vk-arena-reset".into())
+                .spawn(move || r.run());
+            if let Err(e) = &made {
+                // Without it every checkout resets an arena itself.
+                tracing::warn!(error = %e, "vk: no arena reset thread");
+            }
+            Mutex::new(made.ok())
+        });
+    }
+
+    fn stop(&self) {
+        self.resets.stop.store(true, Ordering::Release);
+        drop(lock(&self.resets.dirty));
+        self.resets.wake.notify_all();
+        if let Some(h) = self.handle.get().and_then(|m| lock(m).take()) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ResetThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The arenas of one device (owned by the backend; re-review 2 C-new-5):
+/// free arenas wait here, reset by the pool's reset thread; the retire queue
+/// returns used ones.
+pub struct CmdArenaPool {
+    resets: ResetThread,
+    made: AtomicUsize,
     /// Arenas checked out now, the most at once in this 10 s window and in
     /// the last one (`trim` caps the free list at twice that).
     live: AtomicUsize,
@@ -1018,7 +1177,6 @@ pub struct CmdArenaPool {
     doomed: Mutex<Vec<CmdArena>>,
     doomed_n: AtomicUsize,
     destroyed: AtomicUsize,
-    release_resets: AtomicU64,
     /// The 10 s `vk cmd arenas` line: the start and the last line's ms.
     started: std::time::Instant,
     report_ms: AtomicU64,
@@ -1036,16 +1194,30 @@ impl CmdArenaPool {
         let mesh = (dev.has("VK_EXT_mesh_shader") && dev.feats.mesh.mesh_shader == vk::TRUE)
             .then(|| ash::ext::mesh_shader::Device::new(&dev.instance, &dev.device));
         CmdArenaPool {
-            free: Mutex::new(Vec::new()),
+            resets: ResetThread {
+                resets: Arc::new(Resets {
+                    free: Mutex::new(Vec::new()),
+                    dirty: Mutex::new(Vec::new()),
+                    wake: std::sync::Condvar::new(),
+                    ready: std::sync::Condvar::new(),
+                    inflight: AtomicUsize::new(0),
+                    stop: std::sync::atomic::AtomicBool::new(false),
+                    mode: CmdPoolMode::from_env(),
+                    release_resets: AtomicU64::new(0),
+                    by_thread: AtomicU64::new(0),
+                    by_checkout: AtomicU64::new(0),
+                    device: dev.device.clone(),
+                    period: f64::from(dev.props.limits.timestamp_period),
+                }),
+                handle: OnceLock::new(),
+            },
             made: AtomicUsize::new(0),
-            mode: CmdPoolMode::from_env(),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             peak_last: AtomicUsize::new(0),
             doomed: Mutex::new(Vec::new()),
             doomed_n: AtomicUsize::new(0),
             destroyed: AtomicUsize::new(0),
-            release_resets: AtomicU64::new(0),
             started: std::time::Instant::now(),
             report_ms: AtomicU64::new(0),
             mesh,
@@ -1068,7 +1240,8 @@ impl CmdArenaPool {
         Some(g)
     }
 
-    /// Takes a free arena (resetting its pool on this thread) or makes one.
+    /// Takes a free arena (reset by the reset thread, or here when it is
+    /// behind) or makes one.
     pub fn checkout(&self, dev: &crate::device::Device) -> Result<CmdArena> {
         self.tick();
         if self.doomed_n.load(Ordering::Relaxed) != 0 {
@@ -1092,42 +1265,43 @@ impl CmdArenaPool {
     }
 
     fn checkout_inner(&self, dev: &crate::device::Device) -> Result<CmdArena> {
-        let taken = lock(&self.free).pop();
-        if let Some(mut a) = taken {
-            // SAFETY: the arena came back after its lists finished on the card
-            // and nobody else holds it; the reset is on this thread.
-            // Main 12-03 (run 1194's driver report: 1.1-1.4 GB of command
-            // memory in system memory, 118 MB on the card):
-            // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
-            // reset, to see whether NVIDIA's driver returns it.
-            static RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let release = match self.mode {
-                CmdPoolMode::Default => *RELEASE.get_or_init(|| {
-                    std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1")
-                }),
-                CmdPoolMode::Release => true,
-                // T1.3: the memory goes back only after a big recording (its
-                // buffers or calls) and on every 64th reuse; otherwise the
-                // driver keeps it for the next recording.
-                CmdPoolMode::Trim => {
-                    a.reuses = a.reuses.wrapping_add(1);
-                    a.used > 4 || a.recorded > 4096 || a.reuses % 64 == 0
+        let rs = &self.resets.resets;
+        // A ready arena (the reset thread's), else one still to reset (the
+        // thread is behind, or there is none): reset here. One the thread is
+        // resetting now is waited for (microseconds), not replaced by a new
+        // arena.
+        let taken = {
+            let mut free = lock(&rs.free);
+            loop {
+                if let Some(a) = free.pop() {
+                    break Some(a);
                 }
-            };
-            let flags = if release {
-                self.release_resets.fetch_add(1, Ordering::Relaxed);
-                vk::CommandPoolResetFlags::RELEASE_RESOURCES
-            } else {
-                vk::CommandPoolResetFlags::empty()
-            };
-            let reset = unsafe { dev.device.reset_command_pool(a.pool, flags) };
-            if let Some(m) = a.marks.as_mut() {
-                m.harvest(&dev.device, f64::from(dev.props.limits.timestamp_period));
+                if let Some(a) = lock(&rs.dirty).pop() {
+                    break Some(a);
+                }
+                if rs.inflight.load(Ordering::Relaxed) == 0 {
+                    break None;
+                }
+                // (Bounded: should the thread never come back, a new arena.)
+                let (f, waited) = rs
+                    .ready
+                    .wait_timeout(free, std::time::Duration::from_millis(20))
+                    .unwrap_or_else(|p| p.into_inner());
+                free = f;
+                if waited.timed_out() {
+                    break free.pop();
+                }
             }
+        };
+        if let Some(mut a) = taken {
+            let reset = if a.begun.is_some() {
+                Ok(())
+            } else {
+                rs.by_checkout.fetch_add(1, Ordering::Relaxed);
+                rs.reset(&mut a)
+            };
             return match reset {
                 Ok(()) => {
-                    a.used = 0;
-                    a.ts_used = 0;
                     for r in &mut a.rings {
                         r.reset();
                     }
@@ -1163,9 +1337,9 @@ impl CmdArenaPool {
                     a.rv_at = 0;
                     Ok(a)
                 }
-                Err(r) => {
-                    lock(&self.free).push(a);
-                    Err(Error::vk("vkResetCommandPool", r))
+                Err(e) => {
+                    lock(&rs.free).push(a);
+                    Err(e)
                 }
             };
         }
@@ -1192,34 +1366,38 @@ impl CmdArenaPool {
             rv_global: self.rv_global(dev),
             recorded: 0,
             reuses: 0,
+            begun: None,
         })
     }
 
-    /// An arena whose list has finished on the card (from the retire queue).
-    /// It is not reset here: the next owner resets it on its own thread.
-    /// `trim`: one over the free list's cap (twice the most arenas out at
-    /// once in the last 10-20 s, at least 16) is destroyed instead, at the
-    /// next checkout.
+    /// An arena whose list has finished on the card (from the retire queue),
+    /// or that was never submitted. It is not reset here: the pool's reset
+    /// thread resets it (else the next checkout does). `trim`: one over the
+    /// free list's cap (twice the most arenas out at once in the last
+    /// 10-20 s, at least 16) is destroyed instead, at the next checkout.
     pub fn give_back(&self, mut a: CmdArena) {
         // T3.2 A1: the card is done with the arena's list, so its chunks of
         // the global ring are free now, not when the arena is next used
         // (arenas waiting in the free list hold none).
         a.rv_return_chunks();
+        a.begun = None;
         self.live.fetch_sub(1, Ordering::Relaxed);
-        let mut free = lock(&self.free);
-        if self.mode == CmdPoolMode::Trim {
+        let rs = &self.resets.resets;
+        if rs.mode == CmdPoolMode::Trim {
             let peak = self
                 .peak
                 .load(Ordering::Relaxed)
                 .max(self.peak_last.load(Ordering::Relaxed));
-            if free.len() > 16.max(2 * peak) {
-                drop(free);
+            let back = lock(&rs.free).len() + lock(&rs.dirty).len();
+            if back > 16.max(2 * peak) {
                 lock(&self.doomed).push(a);
                 self.doomed_n.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
-        free.push(a);
+        lock(&rs.dirty).push(a);
+        rs.wake.notify_one();
+        self.resets.ensure();
     }
 
     /// Every 10 s: rolls the peak window and logs `vk cmd arenas`.
@@ -1237,14 +1415,18 @@ impl CmdArenaPool {
         let live = self.live.load(Ordering::Relaxed);
         let peak = self.peak.swap(live, Ordering::Relaxed);
         self.peak_last.store(peak, Ordering::Relaxed);
+        let rs = &self.resets.resets;
         tracing::info!(
-            mode = ?self.mode,
+            mode = ?rs.mode,
             made = self.made.load(Ordering::Relaxed),
             live,
             peak,
-            free = lock(&self.free).len(),
+            free = lock(&rs.free).len(),
+            dirty = lock(&rs.dirty).len(),
             destroyed = self.destroyed.load(Ordering::Relaxed),
-            release_resets = self.release_resets.swap(0, Ordering::Relaxed),
+            release_resets = rs.release_resets.swap(0, Ordering::Relaxed),
+            resets_thread = rs.by_thread.swap(0, Ordering::Relaxed),
+            resets_checkout = rs.by_checkout.swap(0, Ordering::Relaxed),
             "vk cmd arenas"
         );
     }
@@ -1266,17 +1448,29 @@ impl CmdArenaPool {
             .ok_or_else(|| Error::Other("clamp program missing".into()))
     }
 
-    /// (arenas that exist, arenas back: free or waiting to be destroyed).
+    /// (arenas that exist, arenas back: free, waiting for or in their reset,
+    /// or waiting to be destroyed).
     pub fn counts(&self) -> (usize, usize) {
+        let rs = &self.resets.resets;
+        // Both queues held: the reset thread is not between them, so
+        // `inflight` counts the one it holds exactly once.
+        let free = lock(&rs.free);
+        let dirty = lock(&rs.dirty);
+        let back = free.len() + dirty.len() + rs.inflight.load(Ordering::Relaxed);
+        drop((free, dirty));
         (
             self.made.load(Ordering::Relaxed) - self.destroyed.load(Ordering::Relaxed),
-            lock(&self.free).len() + lock(&self.doomed).len(),
+            back + lock(&self.doomed).len(),
         )
     }
 
     /// Destroys every arena (after a device wait; all must be back).
     pub fn destroy(self, dev: &crate::device::Device) {
-        let mut free = std::mem::take(&mut *lock(&self.free));
+        // The reset thread first: it may hold an arena (and calls the device).
+        self.resets.stop();
+        let rs = &self.resets.resets;
+        let mut free = std::mem::take(&mut *lock(&rs.free));
+        free.append(&mut lock(&rs.dirty));
         free.append(&mut lock(&self.doomed));
         debug_assert_eq!(
             free.len(),
@@ -1924,7 +2118,7 @@ pub struct Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         // A list abandoned without `finish`: its arena is free again (its
-        // buffers were never submitted; the next owner resets the pool).
+        // buffers were never submitted; the pool's reset thread resets it).
         if let Some(mut a) = self.arena.take() {
             a.recorded = self.calls;
             self.pool.give_back(a);
@@ -1949,14 +2143,19 @@ impl Recorder {
         arenas: &std::sync::Arc<CmdArenaPool>,
         writer: &std::sync::Arc<ValueWriter>,
         heaps: crate::desc::HeapAddrs,
-    ) -> Result<Recorder> {
+    ) -> Result<Box<Recorder>> {
         let Some(dbuf) = dev.dbuf.clone() else {
             return Err(Error::Unsupported("VK_EXT_descriptor_buffer"));
         };
         let mut arena = arenas.checkout(dev)?;
-        let started = arena
-            .next_cb(&dev.device)
-            .and_then(|cb| begin_cb(&dev.device, cb).map(|()| cb));
+        // A reused arena's first command buffer was begun at its reset (the
+        // pool's reset thread, `CmdArenaPool::give_back`).
+        let started = match arena.begun.take() {
+            Some(cb) => Ok(cb),
+            None => arena
+                .next_cb(&dev.device)
+                .and_then(|cb| begin_cb(&dev.device, cb).map(|()| cb)),
+        };
         let cb = match started {
             Ok(cb) => cb,
             Err(e) => {
@@ -1966,7 +2165,9 @@ impl Recorder {
         };
         let limits = &dev.props.limits;
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        Ok(Recorder {
+        // Boxed (WPR 1684: the ~14 KB recorder was memcpy'd at each list's
+        // begin, close and discard); it stays at this address until dropped.
+        let mut r = Box::new(Recorder {
             crumbs: dev.crumbs.clone(),
             seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             calls: 0,
@@ -2006,11 +2207,9 @@ impl Recorder {
             stages: StageTrack::START,
             deferred_values: Vec::new(),
             fail: None,
-        })
-        .map(|mut r: Recorder| {
-            r.card_mark(card_time::OWN);
-            r
-        })
+        });
+        r.card_mark(card_time::OWN);
+        Ok(r)
     }
 
     /// The frontend: the list names title range `r` (see the module notes).
@@ -4030,9 +4229,8 @@ impl Recorder {
         self.open_queries = self.open_queries.saturating_sub(1);
     }
 
-    pub fn finish(self) -> Result<Recorded> {
-        let mut this = self;
-        this.finish_inner()
+    pub fn finish(mut self: Box<Self>) -> Result<Recorded> {
+        self.finish_inner()
     }
 
     fn finish_inner(&mut self) -> Result<Recorded> {
@@ -4426,7 +4624,7 @@ mod tests {
     }
 
     impl World {
-        fn recorder(&self, dev: &Device) -> Recorder {
+        fn recorder(&self, dev: &Device) -> Box<Recorder> {
             Recorder::begin(
                 dev,
                 &self.arenas,
