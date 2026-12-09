@@ -46,9 +46,10 @@
 use crate::fxhash::FxHashMap as HashMap;
 use crate::fxhash::FxHashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::TextureId;
+use crate::dense::{self, DenseAtomic};
 
 /// What a texture holds now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,24 +162,37 @@ fn sync_shrinkable(shrinkable: &mut FxHashSet<TextureId>, t: TextureId, tex: &Te
     }
 }
 
-/// Slots of the lock-free use table (WP-M17): a power of two.
-const USE_SLOTS: usize = 1 << 16;
+/// Slots of the lock-free use table for ids past [`dense::CAP`] (WP-M17's
+/// hashed table, kept as the fallback): a power of two.
+const USE_SLOTS: usize = 1 << 12;
+
+/// A dense use stamp: the frame, 0 = never stamped. Frame 0 is stored as
+/// `u32::MAX` (it then reads one frame older, the safe side: never younger).
+#[inline]
+fn stamp_word(frame: u32) -> u32 {
+    if frame == 0 { u32::MAX } else { frame }
+}
 
 pub struct ResidencyPolicy {
     inner: Mutex<Inner>,
     /// Textures `to_grow_among` has examined, all-time. A counter, not a
     /// log: the test of "no full scan" reads the difference around a call.
     grow_visited: AtomicU64,
-    /// **The lock-free use stamps** ([`ResidencyPolicy::note_use`], WP-M17):
-    /// one word per slot, `frame << 32 | texture id`, the slot being the id's
-    /// low bits. The recorder stamps a texture per descriptor written, on
-    /// every title thread, so a store must not take `inner`. A slot belongs
-    /// to the id it names: a reader for another id finds it "not stamped
-    /// here" (the locked stamp, if any, is what remains), and a later id
-    /// overwrites an earlier one that shared its slot. A collision therefore
-    /// only makes the evicted-first side older, never a texture look newer
-    /// than it is, and ids are never reused, so a slot is never stale for the
-    /// id it names. 0 = empty (id 0 is never stamped).
+    /// **The lock-free use stamps** ([`ResidencyPolicy::note_use`], WP-M17;
+    /// dense since vk-note-use-lockfree): one `u32` per texture id, indexed
+    /// by the id itself ([`DenseAtomic`]), the frame of its newest use (0 =
+    /// never; see [`stamp_word`]). The recorder stamps a texture per
+    /// descriptor written, on every title thread, so a store must not take
+    /// `inner`. Exact per id: the old 64K-slot hashed table lost the stamps
+    /// of ids that shared a slot (runs reach ~230k ids, ~53k live), which
+    /// made those textures look never used to the eviction.
+    dense: DenseAtomic<AtomicU32>,
+    /// Ids at or past [`dense::CAP`]: the old hashed table, one word per
+    /// slot, `frame << 32 | texture id`, the slot being the id's low bits. A
+    /// slot belongs to the id it names: a reader for another id finds it
+    /// "not stamped here" (the locked stamp, if any, is what remains). A
+    /// collision only makes the evicted-first side older, never a texture
+    /// look newer than it is. 0 = empty.
     uses: Box<[AtomicU64]>,
     /// The newest frame `note_use` named, with bit 32 set once it has named
     /// one (the lock-free half of `Inner::clock`).
@@ -204,13 +218,19 @@ impl ResidencyPolicy {
         ResidencyPolicy {
             inner: Mutex::new(Inner::default()),
             grow_visited: AtomicU64::new(0),
+            dense: DenseAtomic::new(),
             uses: (0..USE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
             fast_clock: AtomicU64::new(0),
         }
     }
 
-    /// The frame `note_use` last named for `t`, if its slot still has it.
+    /// The frame `note_use` last named for `t`, if any (for an id past the
+    /// dense table: if its hashed slot still has it).
     fn fast_use(&self, t: TextureId) -> Option<u32> {
+        if u64::from(t.0) < dense::CAP {
+            let w = self.dense.get(u64::from(t.0))?.load(Ordering::Relaxed);
+            return (w != 0).then_some(w);
+        }
         let w = self.uses[use_slot(t)].load(Ordering::Relaxed);
         (w != 0 && w as u32 == t.0).then_some((w >> 32) as u32)
     }
@@ -341,23 +361,60 @@ impl ResidencyPolicy {
     ///
     /// [`stamp`]: ResidencyPolicy::stamp
     pub fn note_use(&self, t: TextureId, frame: u32) {
+        self.store_use(t, frame, None);
+    }
+
+    /// [`note_use`](ResidencyPolicy::note_use) at most once per epoch of
+    /// `1 << shift` frames per texture (vk-note-use-lockfree; the descriptor
+    /// sync's ~30k+ unchanged slots a frame): stores only when `t`'s stamp
+    /// is from an earlier epoch (or there is none), so a texture named every
+    /// frame keeps the first frame of the current epoch, as the per-thread
+    /// cache that this replaces kept it at best. Returns whether it stored:
+    /// the caller's once-an-epoch work follows a `true`. Ids past
+    /// [`dense::CAP`] stamp as `note_use` does and return whether that
+    /// stored. The clock still follows every frame.
+    #[inline]
+    pub fn note_use_epoch(&self, t: TextureId, frame: u32, shift: u32) -> bool {
+        self.store_use(t, frame, Some(shift))
+    }
+
+    #[inline]
+    fn store_use(&self, t: TextureId, frame: u32, epoch_shift: Option<u32>) -> bool {
         if t.0 == 0 {
-            return;
+            return false;
         }
-        let slot = &self.uses[use_slot(t)];
-        let cur = slot.load(Ordering::Relaxed);
-        // Same texture, same or a newer frame already there: nothing to store
-        // (the common case: the same texture named again within a frame).
-        let newer = cur as u32 != t.0
-            || (frame != (cur >> 32) as u32 && at_or_after(frame, (cur >> 32) as u32));
-        if newer {
-            slot.store((u64::from(frame) << 32) | u64::from(t.0), Ordering::Relaxed);
-        }
+        let stored = if let Some(slot) = self.dense.entry(u64::from(t.0)) {
+            let cur = slot.load(Ordering::Relaxed);
+            let w = stamp_word(frame);
+            // Never stamped, or a newer frame (of a later epoch, when
+            // throttled). The same frame again, or an older one: nothing.
+            let newer = cur == 0
+                || (w != cur
+                    && at_or_after(frame, cur)
+                    && epoch_shift.is_none_or(|s| cur >> s != frame >> s));
+            if newer {
+                slot.store(w, Ordering::Relaxed);
+            }
+            newer
+        } else {
+            let slot = &self.uses[use_slot(t)];
+            let cur = slot.load(Ordering::Relaxed);
+            // Same texture, same or a newer frame already there: nothing to
+            // store (the common case: the same texture named again within a
+            // frame).
+            let newer = cur as u32 != t.0
+                || (frame != (cur >> 32) as u32 && at_or_after(frame, (cur >> 32) as u32));
+            if newer {
+                slot.store((u64::from(frame) << 32) | u64::from(t.0), Ordering::Relaxed);
+            }
+            newer
+        };
         let c = self.fast_clock.load(Ordering::Relaxed);
         if c >> 32 == 0 || (frame != c as u32 && at_or_after(frame, c as u32)) {
             self.fast_clock
                 .store((1 << 32) | u64::from(frame), Ordering::Relaxed);
         }
+        stored
     }
 
     /// The level `t`'s image should be made at (or swapped to) given what the
@@ -1041,17 +1098,139 @@ mod tests {
     #[test]
     fn two_ids_in_one_slot_never_borrow_each_others_stamp() {
         let p = ResidencyPolicy::new();
-        let far = TextureId(T.0 + (1 << 16)); // the same slot as T
+        // The old hashed table's same slot: the dense table keeps both.
+        let far = TextureId(T.0 + (1 << 16));
         all_present_and_resident(&p, T);
         all_present_and_resident(&p, far);
         p.note_use(T, 10);
-        p.note_use(far, 90); // takes the slot
+        p.note_use(far, 90);
         assert_eq!(p.resident(far).unwrap().last_used_frame, 90);
-        // T's own use is lost to the collision, but it never reads far's 90.
-        assert_ne!(p.resident(T).unwrap().last_used_frame, 90);
-        // The locked stamp is what remains of T.
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 10);
         p.stamp(&[T], 12);
         assert_eq!(p.resident(T).unwrap().last_used_frame, 12);
+        // Past the dense table: the hashed fallback, where a collision loses
+        // the earlier id's use but never lends it the later one's.
+        let a = TextureId(dense::CAP as u32 + 1);
+        let b = TextureId(a.0 + USE_SLOTS as u32);
+        all_present_and_resident(&p, a);
+        all_present_and_resident(&p, b);
+        p.note_use(a, 20);
+        assert_eq!(p.resident(a).unwrap().last_used_frame, 20);
+        p.note_use(b, 95);
+        assert_eq!(p.resident(b).unwrap().last_used_frame, 95);
+        assert_ne!(p.resident(a).unwrap().last_used_frame, 95);
+        assert_eq!(p.clock(), 95);
+    }
+
+    /// vk-note-use-lockfree: ~260k ids, each its own exact stamp (the old
+    /// 64K-slot table kept only one id per slot), read back by the eviction.
+    #[test]
+    fn dense_stamps_are_exact_for_high_ids() {
+        let p = ResidencyPolicy::new();
+        let ids: Vec<TextureId> = (1..=262_200u32).step_by(997).map(TextureId).collect();
+        for (k, &t) in ids.iter().enumerate() {
+            p.note_use(t, 1000 + k as u32);
+        }
+        let got = p.last_uses(&ids);
+        for (k, g) in got.iter().enumerate() {
+            assert_eq!(*g, Some(1000 + k as u32), "id {}", ids[k].0);
+        }
+        // An id never noted reads none, in an allocated chunk or not.
+        assert_eq!(
+            p.last_uses(&[TextureId(2), TextureId(3_000_000)]),
+            vec![None, None]
+        );
+        // Frame 0 is a stamp (one frame older at most, never younger).
+        p.note_use(TextureId(9), 0);
+        let f = p.last_uses(&[TextureId(9)])[0].unwrap();
+        assert!(f == 0 || f == u32::MAX, "{f}");
+        p.note_use(TextureId(9), 1);
+        assert_eq!(p.last_uses(&[TextureId(9)]), vec![Some(1)]);
+    }
+
+    /// `note_use_epoch` stores once an epoch per texture (the first frame of
+    /// it), never moves a stamp back, and keeps the clock on every frame.
+    #[test]
+    fn note_use_epoch_stores_once_an_epoch() {
+        let p = ResidencyPolicy::new();
+        all_present_and_resident(&p, T);
+        assert!(p.note_use_epoch(T, 16, 3), "first use");
+        for f in 17..24 {
+            assert!(!p.note_use_epoch(T, f, 3), "frame {f}: the same epoch");
+            assert_eq!(p.clock(), f, "the clock follows every frame");
+        }
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 16);
+        assert!(p.note_use_epoch(T, 24, 3), "the next epoch");
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 24);
+        // A lagging thread's older frame (an earlier epoch): nothing.
+        assert!(!p.note_use_epoch(T, 23, 3));
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 24);
+        // The exact stamp still moves within an epoch.
+        p.note_use(T, 26);
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 26);
+        assert!(!p.note_use_epoch(T, 27, 3));
+        // Across the wrap: MAX-1 is epoch (MAX >> 3), 2 is epoch 0: stores.
+        let p = ResidencyPolicy::new();
+        assert!(p.note_use_epoch(U, u32::MAX - 1, 3));
+        assert!(!p.note_use_epoch(U, u32::MAX, 3));
+        assert!(p.note_use_epoch(U, 2, 3));
+        assert_eq!(p.last_uses(&[U]), vec![Some(2)]);
+        assert_eq!(p.clock(), 2);
+        // Id 0 is never stamped.
+        assert!(!p.note_use_epoch(TextureId(0), 50, 3));
+        // Past the dense table: stamps as `note_use` does.
+        let far = TextureId(dense::CAP as u32 + 7);
+        assert!(p.note_use_epoch(far, 40, 3));
+        assert!(!p.note_use_epoch(far, 40, 3));
+        assert!(p.note_use_epoch(far, 41, 3));
+        assert_eq!(p.last_uses(&[far]), vec![Some(41)]);
+    }
+
+    /// Epoch stamps order the eviction and the grow window as the exact
+    /// stamps of the same frames would, up to the epoch's first frame.
+    #[test]
+    fn epoch_stamps_drive_eviction_and_grow() {
+        let p = ResidencyPolicy::new();
+        let (v, w) = (TextureId(3), TextureId(4));
+        for t in [T, U, v, w] {
+            all_present_and_resident(&p, t);
+        }
+        // T used in frames 8..16 (stamp 8), U 48..56 (48), v at 30 (stamp 30).
+        for f in 8..16 {
+            p.note_use_epoch(T, f, 3);
+        }
+        for f in 48..56 {
+            p.note_use_epoch(U, f, 3);
+        }
+        p.note_use_epoch(v, 30, 3);
+        let order: Vec<TextureId> = p
+            .pick_evictions(200, 20, 1000)
+            .into_iter()
+            .map(|e| e.texture)
+            .fold(Vec::new(), |mut acc, t| {
+                if acc.last() != Some(&t) {
+                    acc.push(t);
+                }
+                acc
+            });
+        assert_eq!(order, vec![w, T, v, U]);
+        // min_age protects U (stamp 48) at now 60, not T (8).
+        let hit: Vec<TextureId> = p
+            .pick_evictions(60, 20, 1000)
+            .iter()
+            .map(|e| e.texture)
+            .collect();
+        assert!(hit.contains(&T) && !hit.contains(&U));
+        // Grow window: U shrunk and named in the latest epoch grows back.
+        p.set_resident(U, Some(2));
+        assert_eq!(
+            p.to_grow_among(55u32.wrapping_sub(8), 10, &[U]),
+            vec![(U, 0)]
+        );
+        assert!(
+            p.to_grow_among(50, 10, &[U]).is_empty(),
+            "stamp 48 is before 50"
+        );
     }
 
     #[test]

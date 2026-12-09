@@ -899,6 +899,61 @@ fn a_use_stamped_by_note_use_makes_a_candidate_fresh() {
     bare.note_use_id(TextureId(1), 5);
 }
 
+/// vk-note-use-lockfree: the descriptor sync's path stamps a texture once an
+/// 8-frame epoch (the epoch's first frame) in the policy's dense table, the
+/// clock follows every frame, and a shrunk texture named that way joins the
+/// grow set and grows back, as through `note_use_id`.
+#[test]
+fn note_use_epoch_id_stamps_once_an_epoch_and_feeds_the_grow_set() {
+    let (t, card) = presence_setup();
+    card.create_first.store(2, Relaxed);
+    let a = t
+        .get_or_create(key(1), &plain(256, 256, RGBA8, MIPS), addr(1))
+        .expect("create");
+    card.create_first.store(0, Relaxed);
+    let b = made(&t, &card, 2, [true; 4]);
+    assert!(crate::vk_tex::is_maybe_shrunk(a.texture_id()));
+    for f in 96..104 {
+        t.note_use_epoch_id(a.texture_id(), f);
+        t.note_use_epoch_id(b.texture_id(), f);
+    }
+    assert_eq!(
+        card.policy.last_uses(&[a.texture_id(), b.texture_id()]),
+        vec![Some(96), Some(96)]
+    );
+    assert_eq!(card.policy.clock(), 103);
+    // Only the shrunk one is a candidate (the full one fails `first_level`).
+    assert_eq!(t.grow_candidates(), 1);
+    assert_eq!(t.residency_step(BIG).grows, 1);
+    finish_all(&t, &card);
+    assert_eq!(a.first_level(), 0);
+    // The next epoch stamps again.
+    t.note_use_epoch_id(b.texture_id(), 104);
+    assert_eq!(card.policy.last_uses(&[b.texture_id()]), vec![Some(104)]);
+    // Before a card is attached: dropped, never a panic.
+    Textures::new().note_use_epoch_id(TextureId(1), 5);
+}
+
+/// The shrunk filter is exact per id (the old 64K-bit one aliased ids 64Ki
+/// apart) and a swap back to every level clears it. Ids far above what the
+/// other tests make (the filter is process-wide).
+#[test]
+fn the_shrunk_filter_is_exact_per_id_and_clears() {
+    use crate::vk_tex::{clear_shrunk, is_maybe_shrunk, mark_shrunk};
+    let a = TextureId(3_000_001);
+    let alias = TextureId(a.0 + (1 << 16));
+    mark_shrunk(a);
+    assert!(is_maybe_shrunk(a));
+    assert!(!is_maybe_shrunk(alias), "no alias 64Ki ids apart");
+    assert!(!is_maybe_shrunk(TextureId(a.0 + 1)));
+    clear_shrunk(a);
+    assert!(!is_maybe_shrunk(a));
+    clear_shrunk(alias); // never set, chunk or not: fine
+    clear_shrunk(TextureId(3_900_000));
+    // Past the dense table: always "maybe" (the safe side).
+    assert!(is_maybe_shrunk(TextureId(u32::MAX)));
+}
+
 // ---- the real backend (gpu_: through gpu-test.sh, one test at a time) ----
 //
 // Written for WP-M17, NOT RUN yet (the card was held by main's rung 1 jobs).
