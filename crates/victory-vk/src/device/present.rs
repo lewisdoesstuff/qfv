@@ -50,6 +50,10 @@ pub struct PresentOp {
     /// The magenta watch's dispatch over `src`, recorded before the blit
     /// (`VICTORY_VK_MAGENTA_WATCH=1`), if any.
     pub watch: Option<crate::magenta::WatchDispatch>,
+    /// The graphics timeline value the flip's blit signals: set by the
+    /// submitter when it releases the flip (0 before), for the present
+    /// gate (`VICTORY_VK_PRESENT_GATE`).
+    pub value: u64,
 }
 
 /// A box of B8G8R8A8 texels copied onto the swapchain image after the

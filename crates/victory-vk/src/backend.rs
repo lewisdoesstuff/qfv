@@ -766,6 +766,7 @@ impl Backend {
             index,
             acquired,
             done: f.sc.render_done[index as usize],
+            value: 0,
             overlay: overlay.as_ref().map(|ov| OverlayCopy {
                 buffer: ov.buffer.buffer(),
                 offset: ov.offset,

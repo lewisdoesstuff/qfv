@@ -77,7 +77,7 @@
 //!   order.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ash::vk;
@@ -473,6 +473,33 @@ pub struct SubmitDeps {
     pub slab: Arc<FenceSlab>,
     pub read: TitleRead,
     pub on_release: Option<ReleaseHook>,
+}
+
+/// The present gate's longest wait for a flip's blit, then the present goes
+/// anyway.
+const PRESENT_GATE_NS: u64 = 100_000_000;
+
+/// `VICTORY_VK_PRESENT_GATE` (on by default; `=0` off): before
+/// `vkQueuePresentKHR`, wait for the card to run the flip's blit
+/// ([`Shared::queue_present_on`]). victory-gpu sets it every frame (the
+/// in-run A/B flips it); unset, the environment's.
+static PRESENT_GATE: AtomicU8 = AtomicU8::new(2);
+
+/// Sets the present gate (see [`PRESENT_GATE`]).
+pub fn set_present_gate(on: bool) {
+    PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
+}
+
+fn present_gate() -> bool {
+    match PRESENT_GATE.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("VICTORY_VK_PRESENT_GATE").as_deref() != Ok("0");
+            PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Sub-phase ns totals (10 s): `[on_release_hook, vk_queue_submit2, mem_after,
@@ -963,6 +990,18 @@ impl Shared {
         // swapchain and the semaphore are live (`Backend::present` re-makes or
         // drops a swapchain only once its flips have passed), and `info` and
         // its arrays outlive the call.
+        // Frame pacing (12-09): the present gate. NVIDIA's
+        // `vkQueuePresentKHR` blocks, every few frames, until the card has
+        // run the flip (13-28 ms, runs 1854/1857), and while it does the
+        // driver holds `vkQueueSubmit2` on the submit thread too: the
+        // title's next lists wait, the card goes idle, and the frame is
+        // 13-29 ms long. Waiting for the blit here first (no driver lock
+        // held) leaves the present nothing to block on.
+        if present_gate() && op.value != 0 {
+            let t_gate = std::time::Instant::now();
+            let _ = self.tl[qi].wait(&self.dev, op.value, PRESENT_GATE_NS)?;
+            crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
+        }
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
         let t_khr = std::time::Instant::now();
         let res = unsafe { fns.queue_present(queue, &info) };
@@ -1546,7 +1585,9 @@ impl Shared {
             if let Work::Present { id } = p.item.work
                 && let Some(op) = st.presents.remove(&id)
             {
-                flips.push((qi, op));
+                // The value the flip's blit signals (the present gate).
+                let value = p.item.value;
+                flips.push((qi, crate::device::present::PresentOp { value, ..op }));
             }
         }
         let did_mem = prepared.is_some();

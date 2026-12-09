@@ -26,6 +26,8 @@ pub enum P {
     /// `vkQueuePresentKHR` (whichever thread calls it), and how many.
     PresKhrNs,
     PresKhrCalls,
+    /// The present gate's wait for the flip's blit before it.
+    PresentGateNs,
     /// `vkQueueSubmit2` in the submitter's release: the queue lock, the call.
     QsubLockNs,
     QsubCallNs,

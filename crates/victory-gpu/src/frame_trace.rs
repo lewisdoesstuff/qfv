@@ -57,6 +57,7 @@ mod vkp {
         Flips,
         PresKhrNs,
         PresKhrCalls,
+        PresentGateNs,
         QsubLockNs,
         QsubCallNs,
         ReleaseHookNs,
@@ -210,6 +211,7 @@ struct Cols {
     flip_acquire: f64,
     pres_khr: f64,
     pres_khr_calls: f64,
+    present_gate: f64,
     qsub_lock: f64,
     qsub_call: f64,
     hook: f64,
@@ -315,6 +317,7 @@ fn cols(a: &Snap, b: &Snap, paced_us: u64) -> Cols {
         flip_acquire: vm(P::FlipAcquireNs),
         pres_khr: vm(P::PresKhrNs),
         pres_khr_calls: v(P::PresKhrCalls),
+        present_gate: vm(P::PresentGateNs),
         qsub_lock: vm(P::QsubLockNs),
         qsub_call: vm(P::QsubCallNs),
         hook: vm(P::ReleaseHookNs),
@@ -338,7 +341,7 @@ fn text(c: &Cols, dt: f64) -> String {
     format!(
         "title: present call {:.1} (pipe: present-job wait {:.1}, push wait {:.1}, drain {:.1}), paced {:.1}, \
          render thread cpu {:.1}, {:.0} ECLs {:.1}, fence block {:.1} | flip {:.1} (N-2 wait {:.1}, handoff {:.1}, \
-         acquire {:.1}) | QueuePresentKHR {:.1} in {:.0} | submit: qsub lock {:.1} call {:.1}, release hook {:.1}, \
+         acquire {:.1}) | present gate {:.1}, QueuePresentKHR {:.1} in {:.0} | submit: qsub lock {:.1} call {:.1}, release hook {:.1}, \
          pipe worker busy {:.1} | card busy {:.1} idle {:.1} | process cpu {:.0} ({:.1} cores) | pipelines: on_frame \
          {:.2}, evicted {:.0}, destroyed {:.0}, re-made {:.0} | reclaim {:.0} runs {:.1} | entry steps {:.1} (residency \
          {:.1}), sync heaps {:.1} | texture audit {:.0} runs {:.0} ms | frame lines {:.0}",
@@ -355,6 +358,7 @@ fn text(c: &Cols, dt: f64) -> String {
         c.flip_n2,
         c.flip_handoff,
         c.flip_acquire,
+        c.present_gate,
         c.pres_khr,
         c.pres_khr_calls,
         c.qsub_lock,
@@ -443,6 +447,7 @@ fn add_cols(a: &mut Cols, b: &Cols) {
         flip_acquire,
         pres_khr,
         pres_khr_calls,
+        present_gate,
         qsub_lock,
         qsub_call,
         hook,
@@ -485,6 +490,7 @@ fn scale_cols(a: &Cols, k: f64) -> Cols {
         flip_acquire,
         pres_khr,
         pres_khr_calls,
+        present_gate,
         qsub_lock,
         qsub_call,
         hook,
@@ -597,11 +603,12 @@ pub(crate) fn presented(present_ns: u64) {
     }
     if level() >= 2 {
         tracing::info!(
-            "vk frame trace frame: n={} dt={:.1} busy={:.1} idle={:.1} khr={:.1} flip={:.1} hook={:.1} worker={:.1} qsub={:.1} ecl={:.1}/{:.0} resid={:.1} sync={:.1} cpu={:.0} tags={}",
+            "vk frame trace frame: n={} dt={:.1} busy={:.1} idle={:.1} gate={:.1} khr={:.1} flip={:.1} hook={:.1} worker={:.1} qsub={:.1} ecl={:.1}/{:.0} resid={:.1} sync={:.1} cpu={:.0} tags={}",
             s.n,
             dt,
             (dt - c.card_idle).max(0.0),
             c.card_idle,
+            c.present_gate,
             c.pres_khr,
             c.flip,
             c.hook,
