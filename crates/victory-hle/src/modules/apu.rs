@@ -378,6 +378,40 @@ fn run(decoder: &mut Option<OpusDecoder>, options: u32, command: &Command, resul
     }
 }
 
+/// `VICTORY_AUDIO_PRIORITY` (on by default; `=0` off): our audio decoding
+/// threads (the "victory apu" workers here and the "victory XMA decoder" in
+/// `audio.rs`) run at `THREAD_PRIORITY_BELOW_NORMAL`. AMD uProf at canal-pan
+/// (wave 11): Opus and XMA decoding took 17.6% of the process's cycles, about
+/// a core, and at normal priority they competed with the title's render
+/// workers and our submit chain on equal terms. Their work has slack (the
+/// title keeps a packet's result pending and an XMA ring holds several
+/// blocks), so below normal they take the processors the title leaves idle;
+/// Windows' starvation boost still runs one that has waited about 4 s.
+/// The 5 s `apu:` line's `dequeue_pending/s` shows a title waiting on us.
+/// Applied once, at each thread's start, like `VICTORY_DSTORAGE_PRIORITY`.
+pub(crate) fn audio_thread_below_normal() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_AUDIO_PRIORITY").is_none_or(|v| v != "0");
+        tracing::info!(
+            below_normal = on,
+            "audio decoding threads' priority (VICTORY_AUDIO_PRIORITY)"
+        );
+        on
+    });
+    if !on {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: a plain call on our own thread's pseudo-handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
+
 /// A command for a worker; its result is the slot with this ticket.
 struct Job {
     shared: Arc<Shared>,
@@ -403,6 +437,7 @@ fn workers() -> &'static [Sender<Job>] {
                 std::thread::Builder::new()
                     .name(format!("victory apu {i}"))
                     .spawn(move || {
+                        audio_thread_below_normal();
                         for job in receive {
                             work(job);
                         }
