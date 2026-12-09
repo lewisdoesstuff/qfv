@@ -595,6 +595,11 @@ mod vkdesc;
 // Execute's hand-over to the submitter).
 #[cfg(all(windows, feature = "vk"))]
 mod vklist;
+// Texture readback under vk: shader-written textures of `VICTORY_TEXTURE_BACK`'s
+// kinds (the ocean's height and displacement maps) copied back into title
+// memory after their list has run (`crate::texback`'s vk side).
+#[cfg(all(windows, feature = "vk"))]
+mod vk_texback;
 #[cfg(feature = "vk")]
 mod vkq;
 // P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's

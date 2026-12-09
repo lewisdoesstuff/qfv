@@ -1441,9 +1441,50 @@ pub(crate) struct VkTexture {
     /// Main 12-04: the colour twins of a depth texture the title writes as
     /// unordered access ([`twin`]).
     twin: Option<Arc<twin::Twin>>,
+    /// Of a kind whose GPU writes are copied back into its title memory
+    /// (`crate::vk_texback`; `VICTORY_TEXTURE_BACK`), with a source to land
+    /// in. Fixed at creation.
+    back_kind: bool,
+    /// `crate::vk_texback`'s state bits: [`BACK_EXEMPT`].
+    back: std::sync::atomic::AtomicU8,
 }
 
+/// [`VkTexture::back`]: a texback landing wrote the texture's source where
+/// the write watch can't tell it from the title's own stores (class B: the
+/// landing is logged like any producer's write, and the drain marks the
+/// texture). From then on its dirty re-uploads are skipped
+/// ([`Textures::visit`], [`Textures::defer`]): the card is the writer of
+/// these textures, and a re-upload would put the landed (older) bytes back
+/// over what it wrote since. Class A sources need no exemption: their
+/// landing's own write-watch bits are dropped (`vk_heap::own_write`).
+const BACK_EXEMPT: u8 = 1;
+
+/// Dirty re-uploads skipped for [`BACK_EXEMPT`] textures, all time.
+pub(crate) static BACK_EXEMPT_SKIPS: AtomicU64 = AtomicU64::new(0);
+
 impl VkTexture {
+    /// See [`VkTexture::back_kind`].
+    #[inline]
+    pub(crate) fn texback(&self) -> bool {
+        self.back_kind
+    }
+
+    /// See [`BACK_EXEMPT`].
+    pub(crate) fn set_back_exempt(&self) {
+        if self.back.load(Relaxed) & BACK_EXEMPT == 0 {
+            self.back.fetch_or(BACK_EXEMPT, Relaxed);
+        }
+    }
+
+    /// See [`BACK_EXEMPT`].
+    pub(crate) fn back_exempt(&self) -> bool {
+        self.back.load(Relaxed) & BACK_EXEMPT != 0
+    }
+
+    /// Released by the title ([`Textures::release`] stored its `last`).
+    pub(crate) fn released(&self) -> bool {
+        self.last.get().is_some()
+    }
     /// See the field.
     pub(crate) fn twin(&self) -> Option<&Arc<twin::Twin>> {
         self.twin.as_ref()
@@ -3125,8 +3166,22 @@ impl Textures {
         } else {
             None
         };
+        // A texture of a kind whose GPU writes are copied back into its title
+        // memory (`crate::vk_texback`, `VICTORY_TEXTURE_BACK`): only with a
+        // source to land in.
+        let back_kind = td.source.is_some()
+            && crate::texback::desc_wanted(
+                desc.dimension,
+                desc.sample_count,
+                desc.width,
+                desc.height,
+                desc.format,
+            );
         // Wave 10: alias transient 2D 1-mip 1-layer render/depth/UAV targets
         // over shared physical pages (`VICTORY_VK_ALIAS_TARGETS`, default on).
+        // Not a texback texture: its readback, recorded at its list's close,
+        // must read what its own writes left, and a pooled image's tiles can
+        // be taken over (and discarded) by another target meanwhile.
         let alias_keys: Option<Vec<(usize, usize)>> = {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let on = *ON.get_or_init(|| {
@@ -3144,7 +3199,8 @@ impl Textures {
                 std::env::var("VICTORY_VK_ALIAS_DEPTH_UAV").is_ok_and(|v| v == "1")
             });
             let twinned = desc.flags & 4 != 0 && is_depth_stencil(desc.flags, td.dxgi);
-            let target_like = desc.flags & (1 | 2 | 4) != 0 && (depth_uav_ok || !twinned);
+            let target_like =
+                desc.flags & (1 | 2 | 4) != 0 && (depth_uav_ok || !twinned) && !back_kind;
             let shape_ok = td.image_type == vk::ImageType::TYPE_2D
                 && td.mips == 1
                 && td.layers == 1
@@ -3311,6 +3367,8 @@ impl Textures {
             copy_src: AtomicBool::new(false),
             stale: Mutex::new(false),
             twin,
+            back_kind,
+            back: std::sync::atomic::AtomicU8::new(0),
         }))
     }
 
@@ -4286,6 +4344,12 @@ impl Textures {
         }
         card.rearm_source(id);
         self.counts.src_rearms.fetch_add(1, Relaxed);
+        // As in `visit`: the marks of a [`BACK_EXEMPT`] texture are its
+        // texback landings'.
+        if t.back_exempt() {
+            BACK_EXEMPT_SKIPS.fetch_add(1, Relaxed);
+            return;
+        }
         let mut subs = BTreeSet::new();
         {
             let shape = t.texture();
@@ -4385,6 +4449,20 @@ impl Textures {
                 // a re-upload from it on a CPU store nearby put stale bytes
                 // over the card's. The card's writes win: no re-upload.
                 // `VICTORY_VK_KEEP_CARD_WRITTEN=0`: as before.
+                // A texback texture whose landings the write watch can't
+                // tell from the title's stores ([`BACK_EXEMPT`]): its marks
+                // are ours; the card holds the newer bytes.
+                if item.dirty && t.back_exempt() {
+                    let n = BACK_EXEMPT_SKIPS.fetch_add(1, Relaxed) + 1;
+                    if n == 1 {
+                        tracing::info!(
+                            id = item.id.0,
+                            class = t.class.name(),
+                            "vk texback: a dirty re-upload over a texture the card writes and texback lands, skipped (first)"
+                        );
+                    }
+                    return false;
+                }
                 if item.dirty && keep_card_written() && card_wrote(&t) {
                     let n = CARD_WRITTEN_SKIPS.fetch_add(1, Relaxed) + 1;
                     if n.is_power_of_two() {

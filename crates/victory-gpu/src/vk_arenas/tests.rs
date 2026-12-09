@@ -3096,6 +3096,77 @@ fn tex_id(n: u32) -> victory_mem::TextureId {
     victory_mem::TextureId(n)
 }
 
+/// vk texback (the re-upload loop): a readback landing in a class A texture's
+/// source runs inside `own_write`, which drops the write-watch bits of its own
+/// range (the landing's, and a title store before it that the landing
+/// overwrote), so the harvest never marks the texture and the release hook
+/// never uploads the landed bytes back over the card's. A neighbour sharing
+/// the edge page is still marked, and its other writes are left for the
+/// harvest.
+#[test]
+fn texback_own_write_drops_its_own_watch_bits_and_marks_a_neighbour() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    let t1 = A2 + 0x1_0000;
+    // The landing's texture ends mid-page; the neighbour starts there.
+    let (len1, t2, len2) = (0x3800, A2 + 0x1_3800, 0x2000);
+    assert_eq!(
+        heap.register_texture(1, t1, len1),
+        SourceClass::TitleWatched
+    );
+    assert_eq!(
+        heap.register_texture(2, t2, len2),
+        SourceClass::TitleWatched
+    );
+    card.engine()
+        .textures
+        .watch(tex_id(1), Range::new(t1, len1));
+    card.engine()
+        .textures
+        .watch(tex_id(2), Range::new(t2, len2));
+    // A title store before the landing, inside the landing's range.
+    space.dirty.lock().unwrap().push((t1 + 0x2000, 0x1000));
+    let (out, ours) = heap.own_write(t1, len1, || {
+        // The landing's own writes: two whole pages and the shared edge
+        // page; and a write of the neighbour's own past the edge page.
+        space.dirty.lock().unwrap().extend([
+            (t1, 0x2000),
+            (t1 + 0x3000, 0x1000),
+            (t1 + 0x4000, 0x1000),
+        ]);
+        7
+    });
+    assert_eq!(out, 7, "the write's result");
+    assert_eq!(
+        ours, 4,
+        "pages of ours dropped: 2 written, 1 before, the edge"
+    );
+    assert_eq!(
+        space.take_asked(),
+        vec![(t1, 0x4000)],
+        "the pages that hold the range"
+    );
+    let plan = card.engine().begin_submission(1, &[]);
+    assert!(
+        plan.dirty_textures.iter().all(|(id, _)| *id != tex_id(1)),
+        "the landing's texture is not marked: {:?}",
+        plan.dirty_textures
+    );
+    assert!(
+        plan.dirty_textures
+            .iter()
+            .any(|(id, r)| *id == tex_id(2) && r.start == t2 && r.end <= t1 + 0x4000),
+        "the neighbour's part of the edge page is: {:?}",
+        plan.dirty_textures
+    );
+    // The neighbour's own page is the harvest's.
+    assert_eq!(heap.harvest_writes(), 1, "the neighbour's page");
+    let plan = card.engine().begin_submission(2, &[]);
+    assert!(plan.dirty_textures.iter().all(|(id, _)| *id == tex_id(2)));
+    // Nothing of ours is left for a later pass.
+    assert_eq!(heap.harvest_writes(), 0);
+}
+
 /// A texture over a write-watched class A reservation: the CPU writes a page
 /// of it; the next harvest marks the texture, with the part written.
 #[test]

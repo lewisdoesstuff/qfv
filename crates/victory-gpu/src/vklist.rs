@@ -783,6 +783,9 @@ pub(crate) enum Take {
 pub(crate) struct ListKeep {
     pub(crate) held: Box<[Held]>,
     pub(crate) alias: crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    /// The recording's texture readbacks (`crate::vk_texback`): landed
+    /// after each execution, ended when the keep goes.
+    pub(crate) backs: Option<Arc<crate::vk_texback::Backs>>,
 }
 
 /// One use of a pooled image recorded now (`vk_alias_own`): a handover
@@ -972,6 +975,12 @@ pub(crate) struct Side {
     /// bound read-only): noted at each draw, not at the bind (main 12-07: a
     /// bind no draw writes through took tiles it never wrote).
     alias_bound: Vec<Arc<crate::vk_tex::TexImage>>,
+    /// The texback textures this recording writes (`crate::vk_texback`),
+    /// each once: read back into the down ring at Close.
+    back: Vec<Arc<VkTexture>>,
+    /// The texback textures bound as colour targets, moved into `back` at
+    /// the next draw (a bind no draw writes through writes nothing).
+    back_bound: Vec<Arc<VkTexture>>,
     /// An Execute took this recording already.
     ran: bool,
     /// What the value, indirect and query calls keep (P7).
@@ -1197,6 +1206,8 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         alias: Default::default(),
         alias_draw_uavs: Vec::new(),
         alias_bound: Vec::new(),
+        back: Vec::new(),
+        back_bound: Vec::new(),
         ran: false,
         values: values::State::default(),
         last_gfx_pipe: None,
@@ -1225,6 +1236,7 @@ fn empty_keep() -> Arc<ListKeep> {
     Arc::new(ListKeep {
         held: Box::new([]),
         alias: Default::default(),
+        backs: None,
     })
 }
 
@@ -1367,6 +1379,8 @@ impl Side {
         self.alias = Default::default();
         self.alias_draw_uavs.clear();
         self.alias_bound.clear();
+        self.back.clear();
+        self.back_bound.clear();
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
@@ -1435,20 +1449,37 @@ impl Side {
             // Closed twice, or never begun: what it was stays.
             return;
         }
-        let Phase::Open(rec) = std::mem::replace(&mut self.phase, Phase::Submitted) else {
+        let Phase::Open(mut rec) = std::mem::replace(&mut self.phase, Phase::Submitted) else {
             return;
         };
+        self.back_bound.clear();
         if let Some(why) = self.failed.take() {
             drop(rec);
+            self.back.clear();
             self.phase = Phase::Failed(why);
             return;
         }
+        // The texback textures it wrote: into the down ring, last
+        // (`crate::vk_texback`). Each is held with the list. Dropped with
+        // the recording if it cannot finish (never submitted: cancelled).
+        let backs = {
+            let holds = &mut self.holds;
+            crate::vk_texback::record(self.b, &mut rec, std::mem::take(&mut self.back), |tex| {
+                let held = Held::new(tex);
+                let snap = held.snap.clone();
+                if !holds.iter().any(|h| Arc::ptr_eq(&h.snap, &snap)) {
+                    holds.push(held);
+                }
+                snap
+            })
+        };
         self.phase = match rec.finish() {
             Ok(r) => {
                 count(C::Recorded, 1);
                 let holds = Arc::new(ListKeep {
                     held: std::mem::take(&mut self.holds).into(),
                     alias: std::mem::take(&mut self.alias),
+                    backs,
                 });
                 self.alias_draw_uavs.clear();
                 self.alias_bound.clear();
@@ -1579,6 +1610,7 @@ impl Side {
             heaps,
             failed,
             alias,
+            back,
             heaps_gen,
             memo,
             pend,
@@ -1652,7 +1684,7 @@ impl Side {
         // Main 12-04: depth textures written through UAVs go through their
         // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
         // program) come before the title's state is bound.
-        let (twins, pooled) = twin_uses(&roots[1], std::slice::from_ref(shader));
+        let (twins, pooled) = twin_uses(&roots[1], std::slice::from_ref(shader), back);
         // Main 12-07: pooled images it writes take their tiles (a handover
         // inside the list is discarded here, ahead of the dispatch).
         for p in &pooled {
@@ -1939,6 +1971,16 @@ impl Side {
                 }
             }
         }
+        // Texback colour targets (`crate::vk_texback`): noted at the next
+        // draw.
+        self.back_bound.clear();
+        if !t.bad {
+            for held in made.iter().take(t.colors.len()) {
+                if held._tex.texback() {
+                    self.back_bound.push(held._tex.clone());
+                }
+            }
+        }
         for held in made {
             // One hold per image: a texture swapped between two recordings of
             // the same list is held at both images.
@@ -1992,6 +2034,8 @@ impl Side {
             alias,
             alias_draw_uavs,
             alias_bound,
+            back,
+            back_bound,
             memo,
             last_used,
             pend,
@@ -2259,6 +2303,16 @@ impl Side {
             alias_draw_uavs.clear();
             if crate::vk_alias_own::on() {
                 *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
+            }
+            // Texback textures its table UAVs write (`crate::vk_texback`;
+            // the recording keeps them, so a draw with the same bound state
+            // adds nothing).
+            back_uavs(&roots[0], shaders, back);
+        }
+        // Texback textures bound as colour targets: written from this draw.
+        if !back_bound.is_empty() {
+            for t in back_bound.drain(..) {
+                crate::vk_texback::note(back, &t);
             }
         }
         for p in alias_draw_uavs.iter().chain(alias_bound.iter()) {
@@ -4203,6 +4257,45 @@ fn claim_table_uavs(
     complete
 }
 
+/// The texback textures (`crate::vk_texback`) `shaders` name through table
+/// UAVs, into `back` (each once). Nothing to walk while no kind is wanted.
+fn back_uavs(
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+    back: &mut Vec<Arc<VkTexture>>,
+) {
+    if !crate::texback::any() {
+        return;
+    }
+    for shader in shaders {
+        let Some(t) = shader.translated() else {
+            continue;
+        };
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        {
+            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            else {
+                continue;
+            };
+            if !matches!(
+                v,
+                crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
+            ) {
+                continue;
+            }
+            if let Some(tex) = crate::vkdesc::texture_of(&v) {
+                crate::vk_texback::note(back, &tex);
+            }
+        }
+    }
+}
+
 /// Main 12-07: the alias-pool images `shaders` name through table UAVs
 /// (`vk_alias_own`), each once.
 fn pooled_uavs(
@@ -4248,9 +4341,13 @@ fn pooled_uavs(
 /// `shaders` name through table UAVs, each once, with the planes named
 /// (with twins on); and (main 12-07, with `vk_alias_own` on) the alias-pool
 /// images they name so, each once.
+///
+/// And the texback textures they name so (`crate::vk_texback`) go into
+/// `back`, each once.
 fn twin_uses(
     roots: &[Root],
     shaders: &[Arc<crate::pipeline::Shader>],
+    back: &mut Vec<Arc<VkTexture>>,
 ) -> (
     Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)>,
     Vec<Arc<crate::vk_tex::TexImage>>,
@@ -4258,9 +4355,10 @@ fn twin_uses(
     use crate::vk_tex::twin::Planes;
     let twins_on = crate::vk_tex::twin::twins_on();
     let alias_on = crate::vk_alias_own::on();
+    let back_on = crate::texback::any();
     let mut out: Vec<(Arc<VkTexture>, Planes)> = Vec::new();
     let mut pooled: Vec<Arc<crate::vk_tex::TexImage>> = Vec::new();
-    if !twins_on && !alias_on {
+    if !twins_on && !alias_on && !back_on {
         return (out, pooled);
     }
     for shader in shaders {
@@ -4288,6 +4386,7 @@ fn twin_uses(
             let Some(tex) = crate::vkdesc::texture_of(&v) else {
                 continue;
             };
+            crate::vk_texback::note(back, &tex);
             if alias_on {
                 let img = tex.texture();
                 if img.alias().is_some() && !pooled.iter().any(|o| Arc::ptr_eq(o, &img)) {
@@ -4941,6 +5040,11 @@ pub(crate) fn execute_taken(
             }
             for img in holds.iter().flat_map(|l| l.alias.items()) {
                 img.used_until(epoch);
+            }
+            // Texture readbacks land once this execution has run
+            // (`crate::vk_texback`).
+            for backs in holds.iter().filter_map(|l| l.backs.as_ref()) {
+                backs.executed(b, epoch);
             }
         }
         Err(e) => {

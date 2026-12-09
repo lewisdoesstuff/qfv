@@ -2659,6 +2659,16 @@ pub fn finish_readback(
     out
 }
 
+/// [`finish_readback`]'s copy without ending the readback: for a recording
+/// that runs more than once (a title list executed again), whose piece the
+/// card writes at every execution. After each execution's epoch has passed,
+/// the bytes are written into the title's memory again; the ticket stays in
+/// `r`. End it once, when no execution is left to come: [`abandon_readback`]
+/// at the latest execution's epoch, or [`cancel_readback`] if it never ran.
+pub fn land_readback(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<()> {
+    copy_out(engine, t, r)
+}
+
 /// Gives back the ring space of a readback that is never finished, at once.
 /// Only when the card is not going to write the piece: the recording was
 /// dropped unsubmitted. For a readback whose list was submitted, use
@@ -4727,6 +4737,76 @@ mod tests {
         assert!(rig.ring.counts()[1].0 > 0, "epoch 8 has not passed 9");
         rig.ring.recycle(e(9));
         assert_eq!(rig.ring.counts()[1].0, 0, "free once the epoch passed");
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_land_readback_lands_again_and_keeps_the_piece_until_abandoned() {
+        // A list the title executes again lands its readback after each run
+        // (`land_readback`, victory-gpu's texback): the bytes go into title
+        // memory each time, the piece stays held through any recycle, and
+        // `abandon_readback` at the last run's epoch ends it with no leak.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let slab: u64 = 64 << 10;
+        let rig = Rig::new(dev, "rbland", slab, 1);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 1, 1);
+        let src = s.desc.source.clone().unwrap();
+        let t = rig.create(dev, 1, &s.desc);
+        rig.flush_prelude(dev);
+        let (rest, tickets) = rig.upload(dev, &t, &[0]);
+        assert!(rest.is_empty());
+        rig.release(&tickets);
+
+        let copy = TitleMem::new(s.layout.size as usize, s.layout.alignment.max(256) as usize);
+        let t2 = Texture {
+            id: t.id,
+            image: t.image,
+            format: t.format,
+            place: t.place,
+            first_level: t.first_level,
+            desc: TextureDesc {
+                source: Some(Source {
+                    address: copy.address(),
+                    ..src
+                }),
+                ..t.desc.clone()
+            },
+        };
+        let leaked = leaked_readbacks();
+        let mut rec = rig.recorder(dev);
+        let b = record_readback(&mut rec, &rig.ring, &t, 0).unwrap();
+        let held = rig.run(dev, rec.finish().unwrap());
+        rig.release(&held);
+        let epoch = e(rig.epoch.get());
+        let (off, len) = s.desc.source.as_ref().unwrap().subresources[0];
+        let (off, len) = (off as usize, len as usize);
+        let want = s.mem.bytes()[off..off + len].to_vec();
+
+        land_readback(&rig.engine, &t2, &b).unwrap();
+        assert_eq!(&copy.bytes()[off..off + len], &want[..], "first landing");
+        // The title (or anyone) changes the bytes; a later landing of the
+        // same piece writes them again.
+        // SAFETY: our own title buffer, `len` bytes from `off`.
+        unsafe { std::ptr::write_bytes((copy.address() as usize + off) as *mut u8, 0xa5, len) };
+        land_readback(&rig.engine, &t2, &b).unwrap();
+        // The texels again; the row padding (zero in the source) keeps what
+        // title memory held, as a landing writes texels only.
+        let got = &copy.bytes()[off..off + len];
+        let wrong = got
+            .iter()
+            .zip(&want)
+            .position(|(&g, &w)| g != w && !(w == 0 && g == 0xa5));
+        assert_eq!(wrong, None, "landed again (first difference)");
+        assert!(got.iter().zip(&want).filter(|(g, w)| g == w).count() > len / 2);
+        // Landing ends nothing: a recycle past the epoch keeps the piece.
+        rig.ring.recycle(epoch);
+        assert!(rig.ring.counts()[1].0 > 0, "held by the readback");
+        abandon_readback(&rig.ring, b, epoch);
+        rig.ring.recycle(epoch);
+        assert_eq!(rig.ring.counts()[1].0, 0, "free once abandoned");
+        assert_eq!(leaked_readbacks(), leaked, "nothing leaked");
         rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }

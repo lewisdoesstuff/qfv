@@ -861,6 +861,52 @@ impl Heap {
         self.inner.skipped.load(Relaxed)
     }
 
+    /// A write of ours (`write`) into the write-watched title memory
+    /// `[at, at + len)` (`crate::vk_texback`: a texture readback landing in
+    /// its class A source) that the harvest must not take for the title's:
+    /// it would mark the texture, and the release hook would upload the
+    /// landed bytes back over what the card has written since (the
+    /// re-upload loop). With the pass lock held (no harvest or sweep reads in
+    /// between), `write` runs, then the watch over the pages that hold the
+    /// range is read and reset: what lies inside the range is dropped (the
+    /// landing wrote all of it, so a title store before it is gone from
+    /// title memory as well), what lies outside it (a neighbour sharing an
+    /// edge page) is marked as the harvest marks it. A title store into the
+    /// range while `write` runs is dropped too (the textures this serves are
+    /// ones the card writes and the title only reads). Returns `write`'s
+    /// result and the pages of ours dropped.
+    pub(crate) fn own_write<R>(&self, at: u64, len: u64, write: impl FnOnce() -> R) -> (R, u64) {
+        let i = &*self.inner;
+        let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let out = write();
+        let end = at.saturating_add(len);
+        let (lo, hi) = (at / GRAIN * GRAIN, end.div_ceil(GRAIN) * GRAIN);
+        if len == 0 || hi <= lo {
+            return (out, 0);
+        }
+        let mut found = Vec::new();
+        // A range the OS does not watch reads nothing: nothing to undo.
+        let _ = i.space.take_dirty(lo, hi - lo, &mut found);
+        let mut ours = 0;
+        for (start, bytes) in found {
+            let stop = start + bytes;
+            let (a, b) = (start.max(at), stop.min(end));
+            if a < b {
+                ours += (b.div_ceil(GRAIN) * GRAIN - a / GRAIN * GRAIN) / GRAIN;
+            }
+            // The parts outside the range: a neighbour's, as the harvest
+            // would mark them.
+            if start < at {
+                i.glue.mark_textures(start, at.min(stop) - start);
+            }
+            if stop > end {
+                let from = start.max(end);
+                i.glue.mark_textures(from, stop - from);
+            }
+        }
+        (out, ours)
+    }
+
     /// One watched class's pass at sequence number `seq`: `GetWriteWatch`
     /// (reset) over each span of the class's plan (the hot one, or all of
     /// them if `cold`), cut to the texture runs: pages inside a run are
@@ -1338,6 +1384,15 @@ pub(crate) fn replay_event(kind: u8, purpose: u8, at: u64, len: u64, watch: bool
 /// ours (and is freed).
 pub(crate) fn free(at: u64) -> bool {
     GLOBAL.get().is_some_and(|h| h.free(at))
+}
+
+/// [`Heap::own_write`] on the global heap (without one: just `write`, no
+/// page dropped).
+pub(crate) fn own_write<R>(at: u64, len: u64, write: impl FnOnce() -> R) -> (R, u64) {
+    match GLOBAL.get() {
+        Some(h) => h.own_write(at, len, write),
+        None => (write(), 0),
+    }
 }
 
 /// Whether `at` lies in the title heap's regions (the probe).

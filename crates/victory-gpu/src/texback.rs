@@ -30,22 +30,7 @@ use crate::object::This;
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
-        let list = match std::env::var("VICTORY_TEXTURE_BACK").as_deref() {
-            // Unset: on, but not in tests (they set their own).
-            Ok("1") => DEFAULT.to_owned(),
-            Err(_) if !cfg!(test) => DEFAULT.to_owned(),
-            Ok("0") | Err(_) => String::new(),
-            Ok(spec) => spec.to_owned(),
-        };
-        let kinds: Vec<(u64, u32, u32)> = list
-            .split(',')
-            .filter_map(|k| {
-                let (size, format) = k.trim().split_once('f')?;
-                let (w, h) = size.split_once('x')?;
-                Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
-            })
-            .collect();
+        let kinds = parse_kinds(std::env::var("VICTORY_TEXTURE_BACK").ok().as_deref(), !cfg!(test));
         if !kinds.is_empty() {
             tracing::info!(?kinds, "textures of these kinds that shaders write are copied back into title memory (VICTORY_TEXTURE_BACK)");
         }
@@ -53,15 +38,87 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
+/// `VICTORY_TEXTURE_BACK`'s value (`None`: unset) as kinds: `1`, or unset
+/// when `default_on`, the water's four; `0` none; else the list
+/// (`<width>x<height>f<format>`, comma-separated; malformed entries dropped).
+fn parse_kinds(spec: Option<&str>, default_on: bool) -> Vec<(u64, u32, u32)> {
+    const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+    let list = match spec {
+        Some("1") => DEFAULT,
+        None if default_on => DEFAULT,
+        Some("0") | None => "",
+        Some(spec) => spec,
+    };
+    list.split(',')
+        .filter_map(|k| {
+            let (size, format) = k.trim().split_once('f')?;
+            let (w, h) = size.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the kinds this thread sees in place of [`kinds`] (`None`: those).
+    static TEST_KINDS: std::cell::RefCell<Option<Vec<(u64, u32, u32)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: this thread sees `kinds` as the kinds copied back (`None`: the
+/// process's again).
+#[cfg(test)]
+pub(crate) fn set_test_kinds(kinds: Option<Vec<(u64, u32, u32)>>) {
+    TEST_KINDS.with(|k| *k.borrow_mut() = kinds);
+}
+
+/// [`kinds`], or this test thread's.
+fn with_kinds<R>(f: impl FnOnce(&[(u64, u32, u32)]) -> R) -> R {
+    #[cfg(test)]
+    {
+        let mine = TEST_KINDS.with(|k| k.borrow().clone());
+        if let Some(k) = mine {
+            return f(&k);
+        }
+    }
+    f(kinds())
+}
+
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
-    let kinds = kinds();
-    !kinds.is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    any() && crate::resource::texture_kind(resource).is_some_and(kind_wanted)
+}
+
+/// Whether any kind is copied back (`VICTORY_TEXTURE_BACK` not `0`). The
+/// first call logs the kinds. No D3D12 types: the Vulkan path
+/// (`crate::vk_texback`) asks it too.
+pub(crate) fn any() -> bool {
+    with_kinds(|k| !k.is_empty())
+}
+
+/// Whether a 2-D single-sample title texture of `(width, height, format)`
+/// (the title's own description, as `resource::texture_kind` gives it) is of
+/// a kind copied back.
+pub(crate) fn kind_wanted(kind: (u64, u32, u32)) -> bool {
+    with_kinds(|k| k.contains(&kind))
+}
+
+/// [`kind_wanted`] from a title description's fields: only a 2-D (dimension
+/// 3) texture of one sample is copied back.
+pub(crate) fn desc_wanted(
+    dimension: u32,
+    samples: u32,
+    width: u64,
+    height: u32,
+    format: u32,
+) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    dimension == TEXTURE_2D && samples <= 1 && kind_wanted((width, height, format))
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
-struct Ticket {
+pub(crate) struct Ticket {
     owner: usize,
     at: usize,
     end: usize,
@@ -101,6 +158,33 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
             }
             true
         });
+}
+
+/// A ticket for a write of ours into title memory `[at, end)` of the
+/// texture whose resource object is `owner` (0: none known; then only a
+/// replace or remap of the memory ends it). [`released`], [`replaced`] and
+/// [`remapped`] invalidate it.
+pub(crate) fn ticket(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
+    track(owner, at, end)
+}
+
+#[cfg(test)]
+impl Ticket {
+    /// Whether the allocation is still the one the ticket was made for.
+    pub(crate) fn valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire)
+    }
+}
+
+/// Runs `write` (a write of ours into the ticket's title memory) only if the
+/// ticket is still valid, holding what [`land`] holds: no mapping changes
+/// meanwhile, and a release, replace or remap of the memory waits until
+/// `write` returns (they take the ticket table to invalidate). `None`: the
+/// allocation changed, nothing was written.
+pub(crate) fn while_valid<R>(ticket: &Ticket, write: impl FnOnce() -> R) -> Option<R> {
+    let _mapping = crate::watch::title_memory_reading();
+    let _tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    ticket.valid.load(Ordering::Acquire).then(write)
 }
 
 pub(crate) fn released(owner: usize) {
@@ -506,6 +590,99 @@ mod tests {
         assert!(take(a).is_none(), "off: not taken");
         POOL.lock().unwrap().clear();
         POOL_TEST.with(|t| t.set(None));
+    }
+
+    /// `VICTORY_TEXTURE_BACK`: unset is the water's four outside tests, `1`
+    /// the same, `0` none, a list its kinds (malformed entries dropped).
+    #[test]
+    fn texture_back_kinds_parse_as_documented() {
+        let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+        assert_eq!(parse_kinds(None, true), water);
+        assert_eq!(parse_kinds(None, false), vec![]);
+        assert_eq!(parse_kinds(Some("1"), false), water);
+        assert_eq!(parse_kinds(Some("0"), true), vec![]);
+        assert_eq!(
+            parse_kinds(Some("256x256f41, 32x8f28,bad,9xf1"), true),
+            vec![(256, 256, 41), (32, 8, 28)]
+        );
+    }
+
+    /// The filter the vk path asks (no D3D12 types): 2-D, one sample, a kind
+    /// of the list.
+    #[test]
+    fn the_filter_takes_two_d_single_sample_textures_of_the_kinds() {
+        set_test_kinds(Some(vec![(256, 256, 41), (256, 256, 16)]));
+        assert!(any());
+        assert!(desc_wanted(3, 1, 256, 256, 41));
+        assert!(desc_wanted(3, 0, 256, 256, 16), "0 samples counts as 1");
+        assert!(!desc_wanted(3, 1, 256, 256, 2), "another format");
+        assert!(!desc_wanted(3, 1, 128, 256, 41), "another size");
+        assert!(!desc_wanted(3, 4, 256, 256, 41), "multisampled");
+        assert!(!desc_wanted(4, 1, 256, 256, 41), "3-D");
+        set_test_kinds(Some(Vec::new()));
+        assert!(!any());
+        assert!(!desc_wanted(3, 1, 256, 256, 41), "VICTORY_TEXTURE_BACK=0");
+        set_test_kinds(None);
+    }
+
+    /// A landing of the vk path ([`while_valid`]) runs only while the
+    /// allocation is the ticket's: not after the texture's release, a new
+    /// texture over its memory or a remap of it.
+    #[test]
+    fn writes_while_valid_stop_at_release_replace_and_remap() {
+        let released_one = ticket(0x7_1000, 0x91_0000, 0x92_0000);
+        let replaced_one = ticket(0x7_2000, 0x93_0000, 0x94_0000);
+        let remapped_one = ticket(0x7_3000, 0x95_0000, 0x96_0000);
+        let kept = ticket(0x7_4000, 0x97_0000, 0x98_0000);
+        let placed = ticket(0, 0x99_0000, 0x9a_0000);
+        for t in [&released_one, &replaced_one, &remapped_one, &kept, &placed] {
+            assert_eq!(while_valid(t, || 1), Some(1));
+        }
+        released(0x7_1000);
+        replaced(0x93_0000);
+        remapped(0x95_8000, 0x1000);
+        released(0);
+        assert_eq!(while_valid(&released_one, || 1), None, "released");
+        assert_eq!(while_valid(&replaced_one, || 1), None, "replaced");
+        assert_eq!(while_valid(&remapped_one, || 1), None, "remapped");
+        assert_eq!(while_valid(&kept, || 1), Some(1), "another allocation");
+        assert!(kept.valid());
+        // A placed texture's ticket (no owner) ends only with its memory.
+        assert_eq!(while_valid(&placed, || 1), None, "owner 0 released");
+    }
+
+    /// A release waits for a landing under way, so the title never frees the
+    /// memory while it is written.
+    #[test]
+    fn serial_a_release_waits_for_a_landing_under_way() {
+        let t = ticket(0x7_5000, 0x9b_0000, 0x9c_0000);
+        let (inside, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let landing = {
+            let t = t.clone();
+            let (inside, go) = (inside.0, go.1);
+            std::thread::spawn(move || {
+                while_valid(&t, || {
+                    inside.send(()).unwrap();
+                    go.recv().unwrap();
+                })
+            })
+        };
+        inside.1.recv().unwrap();
+        let released_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let releaser = {
+            let at = released_at.clone();
+            std::thread::spawn(move || {
+                released(0x7_5000);
+                *at.lock().unwrap() = Some(std::time::Instant::now());
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(released_at.lock().unwrap().is_none(), "the release waits");
+        go.0.send(()).unwrap();
+        assert_eq!(landing.join().unwrap(), Some(()));
+        releaser.join().unwrap();
+        assert!(released_at.lock().unwrap().is_some());
+        assert!(!t.valid());
     }
 
     #[test]

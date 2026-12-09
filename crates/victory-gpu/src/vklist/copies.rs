@@ -819,6 +819,8 @@ struct Open<'a> {
     holds: &'a mut Vec<super::Held>,
     /// The recording's uses of alias-pool images (`vk_alias_own`).
     alias: &'a mut crate::vk_alias_own::InList<Arc<TexImage>>,
+    /// The texback textures the recording writes (`crate::vk_texback`).
+    back: &'a mut Vec<Arc<VkTexture>>,
 }
 
 impl Side {
@@ -830,6 +832,7 @@ impl Side {
             holds,
             failed,
             alias,
+            back,
             ..
         } = self;
         if failed.is_some() {
@@ -846,6 +849,7 @@ impl Side {
             rec,
             holds,
             alias,
+            back,
         })
     }
 
@@ -1292,6 +1296,16 @@ impl Open<'_> {
         Ok(snap)
     }
 
+    /// A copy or resolve writes title texture `resource`: a texback texture
+    /// is read back at the recording's close (`crate::vk_texback`).
+    fn written(&mut self, resource: This) {
+        if crate::texback::any()
+            && let Some(t) = crate::vk_tex::global().lookup(&TexKey::Resource(resource as usize))
+        {
+            crate::vk_texback::note(self.back, &t);
+        }
+    }
+
     fn barriers(&mut self, barriers: impl Iterator<Item = TitleBarrier>) {
         let mut list = Vec::new();
         let mut buffers = false;
@@ -1430,6 +1444,7 @@ impl Open<'_> {
         super::flip::note_copy(u64::from(dt.id.0));
         crate::vk_tex::global().note_card_copy(dt.id);
         super::alias_use(self.alias, self.rec, &dt);
+        self.written(dst);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
         if !copy_compatible(s.desc.dxgi, s.format, d.format)
@@ -1491,6 +1506,7 @@ impl Open<'_> {
         super::flip::note_copy(u64::from(dt.id.0));
         crate::vk_tex::global().note_card_copy(dt.id);
         super::alias_use(self.alias, self.rec, &dt);
+        self.written(dst.resource);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let same = copy_compatible(s.desc.dxgi, s.format, d.format);
         let blocks = if same {
@@ -1727,6 +1743,7 @@ impl Open<'_> {
         super::flip::note_copy(u64::from(vt.id.0));
         crate::vk_tex::global().note_card_copy(vt.id);
         super::alias_use(self.alias, self.rec, &vt);
+        self.written(dst.resource);
         let t: &Texture = &vt;
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
@@ -1805,6 +1822,7 @@ impl Open<'_> {
         super::flip::note_copy(u64::from(dt.id.0));
         crate::vk_tex::global().note_card_copy(dt.id);
         super::alias_use(self.alias, self.rec, &dt);
+        self.written(dst);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);
         if d.format != s.format || aspects_of(d.format) != vk::ImageAspectFlags::COLOR {
@@ -1896,6 +1914,7 @@ impl Open<'_> {
             first_layer: m.first_layer,
         };
         super::alias_use(self.alias, self.rec, &m.snap);
+        crate::vk_texback::note(self.back, &m.tex);
         self.rec.clear_color(&target, *color, &cut);
         count(K::ColorClears, 1);
         Ok(())
@@ -2762,6 +2781,43 @@ mod tests {
         out
     }
 
+    /// A 2-D texture placed over title memory at `address` (device 0x428), in title layout
+    /// `layout` (1: linear).
+    fn texture_placed_at(address: usize, t: Tex, layout: u32) -> This {
+        let mut desc = [0u32; 14];
+        desc[0] = 3;
+        desc[4] = t.width;
+        desc[6] = t.height;
+        desc[7] = t.layers | t.mips << 16;
+        desc[8] = t.format;
+        desc[9] = t.samples;
+        desc[11] = layout;
+        desc[12] = t.flags;
+        type At = extern "system" fn(
+            This,
+            u64,
+            *const [u32; 14],
+            u32,
+            *const c_void,
+            *const Iid,
+            *mut This,
+        ) -> HRESULT;
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            slot::<At>(dev(), 0x428)(
+                dev(),
+                address as u64,
+                &desc,
+                u32::MAX,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut out
+            ),
+            S_OK
+        );
+        out
+    }
+
     /// A committed 2-D texture.
     #[derive(Clone, Copy)]
     struct Tex {
@@ -2776,6 +2832,11 @@ mod tests {
     }
 
     fn texture(t: Tex) -> This {
+        texture_laid(t, 0)
+    }
+
+    /// [`texture`] in title layout `layout` (0: the library's pick, 1: linear).
+    fn texture_laid(t: Tex, layout: u32) -> This {
         let heap: [u32; 5] = [1, 0, 0, 0, 0];
         let mut desc = [0u32; 14];
         desc[0] = 3;
@@ -2784,6 +2845,7 @@ mod tests {
         desc[7] = t.layers | t.mips << 16;
         desc[8] = t.format;
         desc[9] = t.samples;
+        desc[11] = layout;
         desc[12] = t.flags;
         let mut out: This = std::ptr::null();
         let create = slot::<
@@ -3731,6 +3793,245 @@ mod tests {
             assert_eq!(release(o), 0);
         }
         assert!(crate::vk_heap::free(block.at));
+        vvl_clean();
+    }
+
+    // ---- vk texback (`crate::vk_texback`) ------------------------------------------------
+
+    /// Runs the texback card test in a child of its own: the vk backend, the water's 256x256
+    /// `R32_FLOAT` kind copied back, and no background sweep of the write watch (the test reads
+    /// it itself).
+    fn in_vk_texback(name: &str) -> bool {
+        if crate::backend::selected() == crate::backend::Backend::Vk
+            && std::env::var("VICTORY_TEXTURE_BACK").is_ok_and(|v| v == "256x256f41")
+        {
+            return true;
+        }
+        // Validation where its layer is found (`VK_ADD_LAYER_PATH`, BRINGUP.md): without it,
+        // `VICTORY_VK_VVL=1` makes no backend.
+        let vvl = if std::env::var_os("VK_ADD_LAYER_PATH").is_some() {
+            "1"
+        } else {
+            "0"
+        };
+        crate::test_child::run_in_child(
+            "vktexback",
+            &["vklist::copies::tests::gpu_vk_texback_"],
+            &[
+                ("VICTORY_BACKEND", "vk"),
+                ("VICTORY_VK_VVL", vvl),
+                ("VICTORY_TEXTURE_BACK", "256x256f41"),
+                ("VICTORY_VK_HARVEST_COLD_MS", "0"),
+            ],
+            &format!("{name}: the backend and the kinds are chosen once per process"),
+        );
+        false
+    }
+
+    /// Texture `tex`'s title memory, detiled (mip 0, slice 0, 4 bytes a texel).
+    fn title_texels(tex: This, width: usize, height: usize) -> Vec<u32> {
+        let (layout, at, size) = crate::resource::title_texture(tex).expect("a title layout");
+        // SAFETY: the texture's title memory, `size` bytes, alive while `tex` is.
+        let tiled = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        let mut linear = vec![0u8; width * height * 4];
+        layout
+            .detile(tiled, 0, 0, &mut linear, width * 4, width * height * 4)
+            .expect("detiles");
+        linear
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Mission 1's ocean maps under vk: a list that writes a 256x256 `R32_FLOAT` render target
+    /// and UAV texture (here by a copy) reads it back at its close, and once the list has run
+    /// the texels are in the texture's class A title memory, in the title's layout. The
+    /// landing's own write-watch bits are dropped (no re-upload loop: the next sweep finds
+    /// nothing). The same list executed again lands again (over bytes the title changed). A
+    /// list executed after the title released the texture lands nothing (its ticket is gone).
+    /// A list never executed gives its ring space back at its release. No readback leaks.
+    /// VVL clean.
+    #[test]
+    fn gpu_vk_texback_a_written_ocean_map_lands_in_title_memory() {
+        if !in_vk_texback("gpu_vk_texback_a_written_ocean_map_lands_in_title_memory") {
+            return;
+        }
+        let _b = backend();
+        let base = title();
+        let (w, h) = (256usize, 256usize);
+        let up_at = base + 0x20_0000;
+        let word = |y: usize, x: usize| 0x4000_0000u32 | (y as u32) << 8 | x as u32;
+        for y in 0..h {
+            let row: Vec<u32> = (0..w).map(|x| word(y, x)).collect();
+            put_words(up_at + y * w * 4, &row);
+        }
+        let want: Vec<u32> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| word(y, x)))
+            .collect();
+        let up = buffer_at(up_at, (w * h * 4) as u64);
+        let ocean = Tex {
+            format: 41,
+            width: w as u32,
+            height: h as u32,
+            layers: 1,
+            mips: 1,
+            samples: 1,
+            flags: 1 | 4,
+        };
+        // What validation said while the backend was made is not this test's (on c683d7788 too,
+        // the first card test of a VVL process meets 9 `vkGetDescriptorEXT` storage-buffer
+        // address errors from the backend's creation): from here on, nothing may be said.
+        let _ = victory_vk::device::take_messages();
+        // The map over the title's write-watched class A memory (as Mission 1's are), and one
+        // committed (memory the write watch does not cover here).
+        let tex = texture_placed_at(base + 0x40_0000, ocean, 1);
+        let other = texture_laid(ocean, 1);
+        for t in [tex, other] {
+            assert!(
+                title_texels(t, w, h).iter().all(|&v| v == 0),
+                "a fresh texture's title memory is zero"
+            );
+        }
+        let leaked = victory_vk::tex::leaked_readbacks();
+        let before = crate::vk_texback::totals();
+        let a = allocator();
+        let l = new_list(a);
+        for t in [tex, other] {
+            copy_texture(
+                l,
+                &sub(t, 0),
+                &placed(up, 0, 41, w as u32, h as u32, (w * 4) as u32),
+                None,
+            );
+        }
+        close(l);
+        let vk_of = |t: This| {
+            crate::vk_tex::global()
+                .lookup(&TexKey::Resource(t as usize))
+                .expect("made by the copy")
+        };
+        let (vt, vo) = (vk_of(tex), vk_of(other));
+        assert!(vt.texback() && vo.texback(), "texback textures");
+        for v in [&vt, &vo] {
+            eprintln!(
+                "texback test: a map's source class is {}",
+                v.source_class().name()
+            );
+        }
+        assert!(
+            vt.source_class().watched().is_some(),
+            "the placed map is in write-watched title memory"
+        );
+        assert_eq!(
+            crate::vk_texback::totals().textures - before.textures,
+            2,
+            "two readbacks recorded at the close"
+        );
+
+        // Run 1: the texels land in title memory.
+        run(&[l]);
+        assert!(
+            within(Duration::from_secs(5), || crate::vk_texback::totals()
+                .landed
+                >= before.landed + 2),
+            "landed after the list ran"
+        );
+        for t in [tex, other] {
+            assert_eq!(
+                title_texels(t, w, h),
+                want,
+                "the title's layout holds the texels"
+            );
+        }
+        // Class A: the landing's watch bits were dropped under the pass lock, so the harvest
+        // marks nothing (no re-upload of the landed bytes over the card's).
+        assert!(
+            crate::vk_texback::totals().own_pages > before.own_pages,
+            "the landing's own pages were dropped"
+        );
+        assert_eq!(
+            crate::vk_heap::global().sweep_cold(),
+            0,
+            "no page of the landing is left for the harvest"
+        );
+        assert!(!vt.back_exempt(), "class A needs no exemption");
+        if vo.source_class().watched().is_none() {
+            assert!(vo.back_exempt(), "elsewhere: exempt from dirty re-uploads");
+        }
+
+        // Run 2: the title scribbles over the map; the list runs again and lands again.
+        let (_, at, size) = crate::resource::title_texture(tex).expect("a title layout");
+        // SAFETY: the texture's title memory.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0x5a, size) };
+        let landed = crate::vk_texback::totals().landed;
+        run(&[l]);
+        assert!(
+            within(Duration::from_secs(5), || crate::vk_texback::totals()
+                .landed
+                >= landed + 2),
+            "landed after the second run"
+        );
+        assert_eq!(title_texels(tex, w, h), want, "landed again");
+
+        // A list executed after the title released the texture: nothing lands.
+        let l2 = new_list(a);
+        copy_texture(
+            l2,
+            &sub(tex, 0),
+            &placed(up, 0, 41, w as u32, h as u32, (w * 4) as u32),
+            None,
+        );
+        close(l2);
+        drop((vt, vo));
+        assert_eq!(release(tex), 0);
+        let stale = crate::vk_texback::totals();
+        run(&[l2]);
+        assert!(
+            within(Duration::from_secs(5), || {
+                let n = crate::vk_texback::totals();
+                n.stale + n.released > stale.stale + stale.released
+            }),
+            "the released texture's landing is skipped"
+        );
+        assert_eq!(
+            crate::vk_texback::totals().landed,
+            stale.landed,
+            "nothing landed"
+        );
+
+        // A list closed with a readback and never executed: cancelled at its release.
+        let tex2 = texture_laid(ocean, 1);
+        let l3 = new_list(a);
+        copy_texture(
+            l3,
+            &sub(tex2, 0),
+            &placed(up, 0, 41, w as u32, h as u32, (w * 4) as u32),
+            None,
+        );
+        close(l3);
+        assert!(crate::vk_texback::totals().held > 0, "ring space held");
+        for o in [l, l2, l3, a] {
+            assert_eq!(release(o), 0);
+        }
+        assert!(
+            within(Duration::from_secs(5), || crate::vk_texback::totals().held
+                == 0),
+            "every readback ended: {:?}",
+            crate::vk_texback::totals()
+        );
+        assert_eq!(
+            victory_vk::tex::leaked_readbacks(),
+            leaked,
+            "no readback leaked"
+        );
+        assert_eq!(
+            crate::vk_texback::totals().failed,
+            before.failed,
+            "no landing failed"
+        );
+        for o in [up, tex2, other] {
+            assert_eq!(release(o), 0);
+        }
         vvl_clean();
     }
 }
