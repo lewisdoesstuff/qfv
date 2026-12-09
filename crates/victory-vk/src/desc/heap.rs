@@ -389,18 +389,9 @@ impl HeapAddrs {
     }
 }
 
-/// 64-way page-aligned lock shard for binding 2 (`image_shadow` + WC `buf.mapped`)
-/// so concurrent writers to the same slot can never leave `image_shadow == null`
-/// while `buf.mapped` still holds a retired image descriptor.
-const IMAGE_LOCK_SHARDS: usize = 64;
-
-#[repr(align(64))]
-struct PaddedLock(Mutex<()>);
-
-#[inline]
-fn image_lock_shard(slot: u32) -> usize {
-    ((slot as usize) >> 7) & (IMAGE_LOCK_SHARDS - 1)
-}
+/// Binding 2's shadow and its shard locks (vk-wave4: one `u32` a slot when
+/// the driver's image descriptors are at most 4 bytes).
+mod image_shadow;
 
 /// A descriptor's bytes as a slot's 16 (zero past its length); `None` if it
 /// is wider. Fixed-size loads and a mask (vk-desc-sync-opt: the copy of a
@@ -460,11 +451,11 @@ pub struct Heap {
     /// r1w: byte offset of binding 2, the image array ([`IMAGE_BINDING`]),
     /// and its stride; `None` with `VICTORY_VK_IMAGE_ARRAY=0`.
     image: Option<(usize, u64)>,
-    /// CPU shadow of binding 2: two words per slot (empty without it).
-    image_shadow: Box<[AtomicU64]>,
-    /// Page-aligned shard locks serializing `image_shadow` + WC `buf.mapped`
-    /// writes on binding 2.
-    image_locks: Box<[PaddedLock]>,
+    /// CPU shadow of binding 2 (empty without it): one word a slot with a
+    /// driver image stride of at most 4 bytes, two otherwise; with the
+    /// page-aligned shard locks that serialize its writes with the WC
+    /// `buf.mapped` ones ([`image_shadow`]).
+    image_shadow: image_shadow::ImageShadow,
     /// Self-verified direct 16-byte descriptor packers for storage/uniform
     /// buffers (skipping `vkGetDescriptorEXT` per slot write).
     fast_storage: Option<FastBufDesc>,
@@ -894,10 +885,11 @@ impl Heap {
             texel: texel_base.map(|t| (t as usize, texel_stride)),
             texel_shadow: zeroed_atomics(if with_texel { slots as usize * 2 } else { 0 }),
             image: image_base.map(|t| (t as usize, image_stride)),
-            image_shadow: zeroed_atomics(if with_image { slots as usize * 2 } else { 0 }),
-            image_locks: (0..IMAGE_LOCK_SHARDS)
-                .map(|_| PaddedLock(Mutex::new(())))
-                .collect(),
+            image_shadow: if with_image {
+                image_shadow::ImageShadow::new(slots, image_stride)
+            } else {
+                image_shadow::ImageShadow::empty()
+            },
             fast_storage,
             fast_uniform,
             gpu: None,
@@ -952,7 +944,13 @@ impl Heap {
                 heap.store_image(slot, &n);
             }
             eprintln!(
-                "victory-vk: the view heap has the image array (binding {IMAGE_BINDING}, VICTORY_VK_IMAGE_ARRAY)"
+                "victory-vk: the view heap has the image array (binding {IMAGE_BINDING}, VICTORY_VK_IMAGE_ARRAY); its shadow is {} ({} MiB, VICTORY_VK_IMAGE_SHADOW_NARROW)",
+                if heap.image_shadow.is_narrow() {
+                    "narrow, one u32 a slot"
+                } else {
+                    "wide, two u64 a slot"
+                },
+                heap.image_shadow.bytes() >> 20
             );
         }
         // r1s (runs 1137/1138: shaders read slots the mirror never wrote,
@@ -1155,29 +1153,21 @@ impl Heap {
     /// the write-combined GPU buffer `buf.mapped` can never diverge.
     #[inline]
     fn store_image(&self, slot: u32, bytes: &[u8; 16]) {
+        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        self.store_image_words(slot, lo, hi);
+    }
+
+    /// [`Self::store_image`] of a slot's two words (`image_shadow` decides
+    /// whether it changed and runs the WC store under its shard lock).
+    #[inline]
+    fn store_image_words(&self, slot: u32, lo: u64, hi: u64) {
         let Some((base, stride)) = self.image else {
             return;
         };
-        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-        let i = slot as usize * 2;
-        if self.image_shadow[i].load(Ordering::Acquire) == lo
-            && self.image_shadow[i + 1].load(Ordering::Acquire) == hi
-        {
-            return;
-        }
-        let _g = self.image_locks[image_lock_shard(slot)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.image_shadow[i].load(Ordering::Relaxed) == lo
-            && self.image_shadow[i + 1].load(Ordering::Relaxed) == hi
-        {
-            return;
-        }
-        self.store_texel_heap(base, stride, slot, lo, hi);
-        self.image_shadow[i].store(lo, Ordering::Release);
-        self.image_shadow[i + 1].store(hi, Ordering::Release);
+        self.image_shadow.store(slot, lo, hi, |lo, hi| {
+            self.store_texel_heap(base, stride, slot, lo, hi)
+        });
     }
 
     /// The image null into `slot` of the image array (a slot that now holds
@@ -1217,16 +1207,7 @@ impl Heap {
                 Some((lo, hi))
             })
             .collect();
-        let mut hits = Vec::new();
-        for slot in 0..self.slots {
-            let i = slot as usize * 2;
-            let lo = self.image_shadow[i].load(Ordering::Relaxed);
-            let hi = self.image_shadow[i + 1].load(Ordering::Relaxed);
-            if needles.iter().any(|&(nlo, nhi)| nlo == lo && nhi == hi) {
-                hits.push(slot);
-            }
-        }
-        hits
+        self.image_shadow.find(&needles)
     }
 
     /// Whether this heap has the image array ([`IMAGE_BINDING`]).
@@ -1238,13 +1219,7 @@ impl Heap {
     /// without the array or past the end.
     pub fn image_slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
         self.image?;
-        let i = (slot as usize).checked_mul(2)?;
-        let lo = self.image_shadow.get(i)?.load(Ordering::Acquire);
-        let hi = self.image_shadow.get(i + 1)?.load(Ordering::Acquire);
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&lo.to_le_bytes());
-        b[8..].copy_from_slice(&hi.to_le_bytes());
-        Some(b)
+        self.image_shadow.slot_bytes(slot)
     }
 
     /// Writes a side-array slot's two words (binding 1 or 2) to the heap's
@@ -1745,13 +1720,10 @@ impl Heap {
             // r1w: and the image array's (serialized via `store_image` so
             // `image_shadow` and `buf.mapped` never diverge, and unchanged
             // image-null slots skip the WC write).
-            if self.image.is_some() {
-                let lo = self.image_shadow[a].load(Ordering::Acquire);
-                let hi = self.image_shadow[a + 1].load(Ordering::Acquire);
-                let mut tmp = [0u8; 16];
-                tmp[..8].copy_from_slice(&lo.to_le_bytes());
-                tmp[8..].copy_from_slice(&hi.to_le_bytes());
-                self.store_image(d, &tmp);
+            if self.image.is_some()
+                && let Some((lo, hi)) = self.image_shadow.get(s)
+            {
+                self.store_image_words(d, lo, hi);
             }
             if end != 0 || self.titles[b + 1].load(Ordering::Relaxed) != 0 {
                 let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
@@ -2886,7 +2858,7 @@ mod tests {
             let got = side_mapped(&heap, true, slot);
             assert_eq!(
                 got,
-                shadow(&heap.image_shadow, slot, image_stride),
+                heap.image_shadow.slot_bytes(slot).unwrap()[..image_stride as usize].to_vec(),
                 "image {slot}"
             );
             assert_eq!(&got[..usize::from(len)], &bytes[..usize::from(len)]);

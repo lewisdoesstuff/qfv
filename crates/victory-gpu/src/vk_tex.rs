@@ -43,7 +43,10 @@
 //!   (collect the Arcs, drop them after unlocking). A title thread never
 //!   holds it while calling `submitted()` or anything that takes `st`.
 //! - **The drain takes `q` to swap the vector out, then calls the card with
-//!   nothing held** (no table, no `q`).
+//!   nothing held** (no table, no `q`). vk-wave4: under vk it runs on
+//!   `vk-dead-drain` (`vk_tex/dead_drain.rs`; `VICTORY_VK_DEAD_ASYNC=0`
+//!   off), which holds nothing of ours either; a title entry's
+//!   [`Textures::drain_dead`] only wakes it.
 //! - **The release hook** ([`Textures::on_release`]) runs under `st`. It
 //!   takes `table` (a lookup, released before the upload is recorded) and
 //!   whatever `tex::record_upload` takes (the engine's page table, sparse,
@@ -218,6 +221,7 @@ const CLASS_LOGGED: u32 = 16;
 pub(crate) mod alias_watch;
 mod audit;
 mod class_c;
+mod dead_drain;
 mod feed;
 mod id_map;
 pub(crate) use alias_watch::alias_watch_tick;
@@ -2016,6 +2020,9 @@ pub(crate) struct Textures {
     /// The last id given; ids start at 1 and are never reused.
     next_id: AtomicU64,
     dead: Arc<DeadQueue>,
+    /// vk-wave4: `vk-dead-drain`, which drains `dead` off the title's
+    /// threads once started ([`Textures::start_dead_drain`]).
+    drainer: dead_drain::Drainer,
     /// See the module doc: map operations only.
     table: Mutex<Table>,
     /// Wave 13: 16-way sharded read-mostly `FxHashMap` mirror of `Slot::Ready`
@@ -2954,7 +2961,18 @@ impl Textures {
     /// times a frame, so a burst of thousands of drops is spread over a few
     /// calls instead of one multi-ms stall (run 1749: `drain_dead_ms` up to
     /// 2.1 s / 10 s in bursts). [`Self::drain_dead_all`] empties the queue.
+    ///
+    /// vk-wave4: with `vk-dead-drain` running ([`Self::start_dead_drain`],
+    /// `VICTORY_VK_DEAD_ASYNC`, default on) this only wakes it when the
+    /// queue holds something, and returns 0: no lock, no card call on the
+    /// caller's thread (`dead_drain.rs`).
     pub(crate) fn drain_dead(&self) -> usize {
+        if self.drainer.running() {
+            if self.dead_depth_now() > 0 {
+                self.drainer.kick();
+            }
+            return 0;
+        }
         self.drain_dead_up_to(dead_batch())
     }
 
@@ -2971,11 +2989,18 @@ impl Textures {
     /// the card with nothing held. Returns how many textures (not replaced
     /// images) retired. Never from a `Retire` closure, the watcher or the hook.
     fn drain_dead_up_to(&self, batch: usize) -> usize {
-        if self.dead.depth.load(Relaxed) + self.dead.depth_replaced.load(Relaxed) == 0 {
-            return 0;
+        self.drain_dead_batch(batch).0
+    }
+
+    /// [`Self::drain_dead_up_to`]'s body: returns (textures retired, images
+    /// taken out of the queue, replaced ones included). `vk-dead-drain`
+    /// calls it until nothing is taken.
+    fn drain_dead_batch(&self, batch: usize) -> (usize, usize) {
+        if self.dead_depth_now() == 0 {
+            return (0, 0);
         }
         let Some(card) = self.card.get() else {
-            return 0;
+            return (0, 0);
         };
         let items: std::collections::VecDeque<Dead> = {
             let mut q = lock(&self.dead.q);
@@ -2989,7 +3014,13 @@ impl Textures {
                 q.drain(..take).collect()
             }
         };
+        let taken = items.len();
         let mut gone = Vec::with_capacity(items.len());
+        // vk-wave4: `submitted()` (the submitter's `st`) once a batch, not
+        // once a never-released image: every image here was dead when it
+        // was taken out of the queue above, so one read after that covers
+        // the uses of all of them, as a read per image did.
+        let mut now: Option<GpuEpoch> = None;
         for Dead {
             tex,
             last,
@@ -3003,7 +3034,7 @@ impl Textures {
                 if !replaced {
                     self.counts.retired_unreleased.fetch_add(1, Relaxed);
                 }
-                card.submitted()
+                *now.get_or_insert_with(|| card.submitted())
             });
             // A list that recorded against the image may be submitted after
             // `last` was read: the later of the two.
@@ -3035,7 +3066,7 @@ impl Textures {
                 }
             }
         }
-        gone.len()
+        (gone.len(), taken)
     }
 
     /// Release (R09) of the texture of `key`, in D4's order (module doc).
@@ -5033,9 +5064,30 @@ fn entry_steps(light: bool, mutate: bool) {
             let o = SUB_NS[4].swap(0, Relaxed) as f64 / 1e6;
             let rs: [f64; 8] =
                 std::array::from_fn(|i| RESID_SUB_NS[i].swap(0, Relaxed) as f64 / 1e6);
+            // vk-wave4: `vk-dead-drain`'s share of the 10 s (its own thread).
+            static DD_LAST: Mutex<dead_drain::DrainerCounts> =
+                Mutex::new(dead_drain::DrainerCounts {
+                    wakes: 0,
+                    passes: 0,
+                    drained: 0,
+                    dropped: 0,
+                    busy_ms: 0.0,
+                });
+            let dd = global().dead_drain_counts();
+            let dd_prev = std::mem::replace(&mut *lock(&DD_LAST), dd);
             tracing::info!(
                 calls,
                 drain_dead_ms = %format_args!("{d:.1}"),
+                dead_async = global().drainer.running(),
+                dead_drain = %format_args!(
+                    "wakes={} passes={} images={} drops={} busy_ms={:.1} depth={}",
+                    dd.wakes - dd_prev.wakes,
+                    dd.passes - dd_prev.passes,
+                    dd.drained - dd_prev.drained,
+                    dd.dropped - dd_prev.dropped,
+                    dd.busy_ms - dd_prev.busy_ms,
+                    global().dead_depth_now()
+                ),
                 residency_ms = %format_args!("{r:.1}"),
                 resid_split = %format_args!(
                     "fin={:.0} rec={:.0} pg={:.0} g={:.0} ps={:.0} ss={:.0} ev={:.0} dr={:.0}",
@@ -5662,6 +5714,11 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
         let _ = POLICY.set(&backend.policy);
     }
     t.set_log_from_frame(log_from_frame_from_env());
+    // vk-wave4: the dead queue drains on `vk-dead-drain`, off the title's
+    // threads (`VICTORY_VK_DEAD_ASYNC=0`: on the title entries, as before).
+    if dead_drain::on_from_env() && t.start_dead_drain() {
+        tracing::info!("vk_tex: the dead queue drains on vk-dead-drain (VICTORY_VK_DEAD_ASYNC)");
+    }
     if residency_on() {
         t.set_presence(true);
         if let Some(n) = presence::shrink_frames_from_env() {

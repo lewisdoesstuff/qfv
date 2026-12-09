@@ -102,6 +102,8 @@ mod presence;
 mod retire;
 // Main 12-07: the re-upload content-hash skip (`tests/reup_hash.rs`).
 mod reup_hash;
+// vk-wave4: the dead-queue drain on `vk-dead-drain` (`tests/dead_drain.rs`).
+mod dead_drain;
 
 // ---- descriptions (the decode tests' helpers) ----
 

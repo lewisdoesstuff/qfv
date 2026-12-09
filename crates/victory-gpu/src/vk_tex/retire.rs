@@ -286,7 +286,13 @@ impl Textures {
             s.ready.split_off(at)
         };
         self.retire.dropped.fetch_add(gone.len() as u64, Relaxed);
-        drop(gone);
+        // vk-wave4: with `vk-dead-drain` running, the drops (and the drain
+        // of what they queue) run there, off the title entry.
+        if self.drainer.running() {
+            self.drainer.drop_later(gone);
+        } else {
+            drop(gone);
+        }
     }
 
     /// (unlinked, relinked, repointed, dropped, deferred, in limbo, ready).
