@@ -622,7 +622,9 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   registers at once: neither drains (v1 drained at every flush reason);
 //   pages and a queue's release still drain;
 // - the title entry's mutating steps run only while no flush job is queued
-//   or running (I1; after 8 deferrals in a row, one drain);
+//   or running (I1; after 8 deferrals in a row, one drain; with
+//   `VICTORY_VK_ENTRY_ON_PIPE`, on, a deferred entry runs them as a light
+//   job on `vk-pipe-submit` instead, between flush jobs, with no drain);
 // - a fence poll and the stall breaker never wait for room while holding
 //   `CO`: with the pipe full the work stays parked;
 // - `CO`, the submitter's `st` and the ring hub are ranked locks
@@ -880,18 +882,53 @@ mod coalesce {
     /// holds, so none starts before this one's). After
     /// [`ENTRY_DEFER_MOST`] deferrals in a row a blocking caller drains the
     /// pipe once and runs them (`entry_drains=`).
+    ///
+    /// vk-pipe-entry-opt (`VICTORY_VK_ENTRY_ON_PIPE`, on; `=0`: the drain
+    /// above): a deferred entry instead pushes one light job that runs them
+    /// on `vk-pipe-submit` ([`crate::vk_tex::title_entry_mutate_on_pipe`]),
+    /// at most one queued at a time (`entry_piped=`, `entry_coalesced=`).
+    /// The worker runs jobs one at a time and holds no lock between them, so
+    /// the job overlaps no release (I1), and it runs before this flush's
+    /// job, as the drain's inline run did. In run 1797 the drains cost
+    /// `canal-pan-r` 1.77 ms a frame (33 a 10 s, ~14 ms each). A pending
+    /// decoration bake keeps the drain (its flush may wait for grows for up
+    /// to `VICTORY_BAKE_TEXTURES_MS` and must run before the bake's submit),
+    /// at once for a blocking caller. `VICTORY_VK_ENTRY_ON_PIPE_ALWAYS=1`
+    /// (off) pushes the job with the pipe idle too, so the title thread never
+    /// runs the steps.
     fn title_entry(how: Push) {
         let Some(p) = pipe::q() else {
             crate::vk_tex::title_entry();
             return;
         };
         crate::vk_tex::title_entry_light();
-        if p.heavy_out() == 0 && !pipe::present_in_flight(p) {
+        let idle = p.heavy_out() == 0 && !pipe::present_in_flight(p);
+        let bake = crate::vk_tex::bake_pending();
+        if idle && (bake || !entry_always_on_pipe()) {
             ENTRY_SKIPS.store(0, Ordering::Relaxed);
             crate::vk_tex::title_entry_mutate();
             return;
         }
-        if how == Push::Block && ENTRY_SKIPS.load(Ordering::Relaxed) + 1 >= ENTRY_DEFER_MOST {
+        if !bake && entry_on_pipe() {
+            ENTRY_SKIPS.store(0, Ordering::Relaxed);
+            if !idle {
+                ENTRY_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            }
+            // Cleared by the job as it starts, so an entry while one runs
+            // queues the next (it sees this entry's state).
+            if ENTRY_JOB_QUEUED.swap(true, Ordering::AcqRel) {
+                ENTRY_COALESCED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            ENTRY_PIPED.fetch_add(1, Ordering::Relaxed);
+            pipe::push(p, JobKind::Light, how, || {
+                ENTRY_JOB_QUEUED.store(false, Ordering::Release);
+                crate::vk_tex::title_entry_mutate_on_pipe();
+            });
+            return;
+        }
+        let bound = if bake { 1 } else { ENTRY_DEFER_MOST };
+        if how == Push::Block && ENTRY_SKIPS.load(Ordering::Relaxed) + 1 >= bound {
             pipe::drain(pipe::DrainWhy::Entry);
             ENTRY_DRAINS.fetch_add(1, Ordering::Relaxed);
             ENTRY_SKIPS.store(0, Ordering::Relaxed);
@@ -909,6 +946,23 @@ mod coalesce {
     static ENTRY_SKIPS: AtomicU32 = AtomicU32::new(0);
     static ENTRY_DEFERRED: AtomicU64 = AtomicU64::new(0);
     static ENTRY_DRAINS: AtomicU64 = AtomicU64::new(0);
+    /// vk-pipe-entry-opt: a mutate job is queued on the pipe and has not
+    /// started; entry jobs pushed, and entries the queued one covered.
+    static ENTRY_JOB_QUEUED: AtomicBool = AtomicBool::new(false);
+    static ENTRY_PIPED: AtomicU64 = AtomicU64::new(0);
+    static ENTRY_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+    /// `VICTORY_VK_ENTRY_ON_PIPE` (on): deferred title-entry mutators run as
+    /// a job on the pipe instead of behind an entry drain.
+    fn entry_on_pipe() -> bool {
+        crate::toggled!("VICTORY_VK_ENTRY_ON_PIPE", on)
+    }
+
+    /// `VICTORY_VK_ENTRY_ON_PIPE_ALWAYS` (off; needs the above): the job
+    /// with the pipe idle too.
+    fn entry_always_on_pipe() -> bool {
+        entry_on_pipe() && crate::toggled!("VICTORY_VK_ENTRY_ON_PIPE_ALWAYS")
+    }
 
     /// The pipeline the uncoalesced `ExecuteCommandLists` runs per call,
     /// once for `f`'s calls, then `f`'s parked signals in title order on
@@ -1859,6 +1913,8 @@ mod coalesce {
             drain_ns: [u64; DrainWhy::COUNT],
             deferred: u64,
             entry_drains: u64,
+            entry_piped: u64,
+            entry_coalesced: u64,
             refused: u64,
             violations: u64,
             /// The vk-par pool's `(waited, inline, nested)` (run 1670 fix).
@@ -1870,6 +1926,8 @@ mod coalesce {
                 drain_ns: std::array::from_fn(|i| DRAIN_NS[i].load(Ordering::Relaxed)),
                 deferred: super::ENTRY_DEFERRED.load(Ordering::Relaxed),
                 entry_drains: super::ENTRY_DRAINS.load(Ordering::Relaxed),
+                entry_piped: super::ENTRY_PIPED.load(Ordering::Relaxed),
+                entry_coalesced: super::ENTRY_COALESCED.load(Ordering::Relaxed),
                 refused: REFUSED.load(Ordering::Relaxed),
                 violations: victory_vk::lockrank::violations(),
                 pool: victory_vk::mem::release::pool_stats(),
@@ -1936,6 +1994,8 @@ mod coalesce {
                 present_wait_ms = format!("{:.2}", ms(s.done_wait_ns - s0.done_wait_ns)),
                 entry_deferred = n.deferred - n0.deferred,
                 entry_drains = n.entry_drains - n0.entry_drains,
+                entry_piped = n.entry_piped - n0.entry_piped,
+                entry_coalesced = n.entry_coalesced - n0.entry_coalesced,
                 try_push_refused = n.refused - n0.refused,
                 lockrank = n.violations - n0.violations,
                 errors = s.errors - s0.errors,
@@ -1945,7 +2005,9 @@ mod coalesce {
                 pool_nested = n.pool.2 - n0.pool.2,
                 "vk pipe_submit: flushes on vk-pipe-submit (10 s; *_ms per frame; overlap = \
                  worker - wait - drain; drain_by = time in drains by why; light_by = light \
-                 jobs by kind; pool_* = vk-par pool calls that waited for it, ran inline \
+                 jobs by kind; entry_piped/coalesced = title-entry mutator jobs pushed / \
+                 entries a queued one covered (VICTORY_VK_ENTRY_ON_PIPE); pool_* = vk-par \
+                 pool calls that waited for it, ran inline \
                  past VICTORY_VK_POOL_WAIT_US, or ran inline nested)"
             );
             *g = Some((Instant::now(), frame, s, n));

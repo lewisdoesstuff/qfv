@@ -5718,7 +5718,7 @@ static EV_PICKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (`ExecuteCommandLists`). Under vk: retires dead textures and advances
 /// residency. Nothing under D3D12.
 pub fn title_entry() {
-    entry_steps(true, true);
+    entry_steps(true, true, true);
 }
 
 /// T2.3 v2 (`VICTORY_VK_PIPE_SUBMIT=1`; `STRUCTURAL-REWRITES-PLAN-2026-12-08`
@@ -5727,7 +5727,7 @@ pub fn title_entry() {
 /// [`drain_dead_entry`]), `source_tick`, `kernel_writes::reap_done` and
 /// `vk_hostmem::tick`.
 pub fn title_entry_light() {
-    entry_steps(true, false);
+    entry_steps(true, false, false);
 }
 
 /// T2.3 v2: the steps of [`title_entry`] that change texture residency,
@@ -5737,12 +5737,30 @@ pub fn title_entry_light() {
 /// (invariant I1): their swaps take `repoint` then the submitter's `st`,
 /// the reverse of a release's hook.
 pub fn title_entry_mutate() {
-    entry_steps(false, true);
+    entry_steps(false, true, true);
+}
+
+/// vk-pipe-entry-opt (`VICTORY_VK_ENTRY_ON_PIPE`, on): the mutating steps
+/// of [`title_entry_mutate`] run as a job on `vk-pipe-submit`, between two
+/// flush jobs, instead of a title thread draining the pipe for them. The
+/// worker runs its jobs one at a time and holds no lock between them, so no
+/// release hook overlaps them there (I1) and no title thread waits. All but
+/// [`bake_flush`]: it may wait up to `VICTORY_BAKE_TEXTURES_MS` for grows,
+/// which must not hold up the pipe, and the bake's submit must wait for it,
+/// so a pending bake ([`bake_pending`]) stays for the title thread.
+pub fn title_entry_mutate_on_pipe() {
+    entry_steps(false, true, false);
+}
+
+/// A decoration-bake draw was recorded and its [`bake_flush`] has not run.
+pub fn bake_pending() -> bool {
+    BAKE_SEEN.load(Relaxed)
 }
 
 /// The title entry's steps in their order: the light ones with `light`,
-/// the mutating ones with `mutate` (both: [`title_entry`]).
-fn entry_steps(light: bool, mutate: bool) {
+/// the mutating ones with `mutate` (both: [`title_entry`]); `bake`: a
+/// mutating entry runs a pending [`bake_flush`] (all but the pipe's).
+fn entry_steps(light: bool, mutate: bool, bake: bool) {
     if active() {
         static SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
         static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -5762,7 +5780,7 @@ fn entry_steps(light: bool, mutate: bool) {
         }
         let t1 = std::time::Instant::now();
         if mutate && residency_on() {
-            if BAKE_SEEN.swap(false, Relaxed) {
+            if bake && BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }
             global().residency_step(pressure_budget(global()).unwrap_or(StepBudget::DEFAULT));
