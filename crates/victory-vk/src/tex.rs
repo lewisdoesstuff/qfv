@@ -850,7 +850,11 @@ pub fn retire_image(
     };
     // The heap slots first: a descriptor must never name an image on its way
     // out. Each gets a null of its own kind (the program would misread another).
-    for (slot, kind) in views.forget_image(t.image, retire, last) {
+    // vk-fix-slot-audit: the image is dying from here (a copy of one of its
+    // slots that notes the copy later is refused) until the tombstone is
+    // lifted, after the destroy below: no image can have its handle before.
+    let (slots, tomb) = views.forget_image_held(t.image, retire, last);
+    for (slot, kind) in slots {
         // A slot the heap no longer has holds nothing of ours: nothing to null.
         let _ = heap.write_null(slot, kind);
     }
@@ -876,6 +880,7 @@ pub fn retire_image(
         say_depth_image("retired", image, id, last.0);
     }
     if keep_images() {
+        retire.after(last, Box::new(move || tomb.lift()));
         return;
     }
     retire.after(
@@ -892,6 +897,8 @@ pub fn retire_image(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .free(&d, place);
+            // Destroyed: a new image may take the handle now.
+            tomb.lift();
         }),
     );
 }

@@ -3772,28 +3772,70 @@ fn is_image_kind(k: NullKind) -> bool {
     matches!(k, NullKind::SampledImage | NullKind::StorageImage)
 }
 
+/// vk-fix-slot-audit's fixes, each switched off by a test that shows the bug
+/// it fixes (the old behaviour first, then the fixed one, in one process:
+/// the vk tests run one at a time in their child).
+#[cfg(test)]
+static UNFIXED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// [`copy_views`]: checked notes and the retire check after the stores.
+const FIX_COPY: usize = 0;
+/// [`leave_image`]: the index let go of under the shard lock, entry or not.
+const FIX_LEAVE: usize = 1;
+
+#[inline(always)]
+fn fixed(which: usize) -> bool {
+    #[cfg(test)]
+    if UNFIXED[which].load(Relaxed) {
+        return false;
+    }
+    let _ = which;
+    true
+}
+
 /// A slot that held an image is written with something that is not one:
 /// the reverse map and the view cache's index let go of it. Before the new
 /// descriptor is stored (a repoint cannot write an image over it after), and
 /// only for a slot whose kind says it held one.
 fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     // vk-desc-sync-opt (uProf 1737: `Rev::remove` IPC 0.48): a slot of an
-    // image kind with no reverse-map entry (a null image view, an
-    // acceleration structure, a view naming no texture) takes no shard lock
-    // and no probe. The caller read `before` with `Acquire` from the kind
-    // `name_texture_slot` published after its `Rev::set`, so an entry made
-    // by that write has its bit seen here.
-    if before.is_some_and(is_image_kind) && rev_maybe_present(slot) {
-        let removed = {
-            let mut rev = rev_slot(slot);
-            rev.remove(slot)
-        };
-        // Wave 32: only lock `ViewCache::index` when `slot` actually held a
-        // live image in `Rev` (skips `Plan::Accel` and `Null(SampledImage)`).
-        if removed.is_some_and(|n| n.image.is_some()) {
-            b.views.slot_cleared(slot);
-        }
+    // image kind with no reverse-map entry and no view-index entry (a null
+    // image view, an acceleration structure, a view naming no texture)
+    // takes no shard lock and no probe. The caller read `before` with
+    // `Acquire` from the kind `name_texture_slot` published after its
+    // `Rev::set`, so an entry made by that write has its bit seen here.
+    if !before.is_some_and(is_image_kind) {
+        return;
     }
+    if !fixed(FIX_LEAVE) {
+        // Before vk-fix-slot-audit (tests only).
+        if rev_maybe_present(slot) {
+            let removed = rev_slot(slot).remove(slot);
+            if removed.is_some_and(|n| n.image.is_some()) {
+                b.views.slot_cleared(slot);
+            }
+        }
+        return;
+    }
+    // vk-fix-slot-audit: the view index is let go of whether or not the
+    // reverse map has an entry (`Rev::set` drops the slots of a key's other
+    // texture from the map only, so such a slot stayed in the index, and the
+    // image's retire later nulled whatever the slot held then: a buffer's
+    // descriptor in binding 0, and its pin). `maybe_noted` is the index's
+    // own lock-free filter.
+    if !rev_maybe_present(slot) && !b.views.maybe_noted(slot) {
+        return;
+    }
+    // vk-fix-slot-audit: both under the slot's shard lock. An image writer
+    // (`texture_view_fast`, `tex_xlat_apply`, `repoint`, `copy_views`) notes
+    // and stores under that lock; a clear outside it could land between its
+    // note and its store and leave the slot holding the image with no index
+    // entry, which the image's retire then never nulls (DEVICE_LOST on the
+    // destroyed image, run playtest-house-20261209). Ours runs whole before
+    // or after the writer's; the null our caller stores next clears binding 2
+    // (`was_image`) or loses to the writer's store, which is in the index.
+    let mut rev = rev_slot(slot);
+    rev.remove(slot);
+    b.views.slot_cleared(slot);
 }
 
 // ---- texture views -------------------------------------------------------
@@ -4208,7 +4250,13 @@ fn texture_view_fast(
             _ => None,
         };
         let filled = match (&texture, &pre) {
-            (Some(t), Some((base_img, res))) if t.current_image() == *base_img => {
+            // vk-fix-slot-audit: the swap count too, not only the handle: two
+            // swaps between the pre-resolve and here can bring back the old
+            // image's handle on a new image (the old one destroyed), and the
+            // pre-resolved bytes are then a destroyed view's descriptor.
+            (Some(t), Some((base_img, res)))
+                if t.swap_gen() == swaps && t.current_image() == *base_img =>
+            {
                 let kind = image_kind(unordered);
                 match res {
                     Ok((img, bytes)) => {
@@ -5235,16 +5283,31 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // bytes in `b.heap`, so a concurrent `forget_image` cannot miss `to`
     // while `to` already holds the copied image descriptor.
     let mut named = Vec::new();
-    let mut noted_image = vec![false; n];
+    let mut noted_image: Vec<Option<vk::Image>> = vec![None; n];
+    // vk-fix-slot-audit: a retire running beside the copy ([`copy_retire_check`]).
+    let gen0 = b.views.take_gen();
     if let Some(shards) = texture_map.as_mut() {
         let (ops, first_named) = copy_sharded(shards, to, from, count_);
         named = first_named;
         for op in ops {
             match op {
                 IndexOp::Note(image, slot, kind) => {
-                    b.views.note_slot(image, slot, kind);
-                    if slot >= to && (slot - to) < count_ {
-                        noted_image[(slot - to) as usize] = true;
+                    // An image a retire has taken out of the index (the
+                    // reverse map never forgets a retired image: the slot
+                    // the copy reads may still name it) is refused: the
+                    // destination gets the image null below.
+                    let noted = if fixed(FIX_COPY) {
+                        b.views.note_slot_checked(image, slot, kind)
+                    } else {
+                        b.views.note_slot(image, slot, kind);
+                        true
+                    };
+                    if noted {
+                        if slot >= to && (slot - to) < count_ {
+                            noted_image[(slot - to) as usize] = Some(image);
+                        }
+                    } else {
+                        copy_dying(slot, image);
                     }
                 }
                 IndexOp::Clear(slot) => b.views.slot_cleared(slot),
@@ -5257,10 +5320,18 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // Ensure no untracked image descriptor is ever propagated in binding 2
     // (`heap.image`): any destination slot that did not copy a live image
     // tracked in `rev` must hold the image null in binding 2.
-    for (i, &is_img) in noted_image.iter().enumerate() {
-        if !is_img {
+    for (i, img) in noted_image.iter().enumerate() {
+        if img.is_none() {
             b.heap.clear_image_slot(to + i as u32);
         }
+    }
+    if fixed(FIX_COPY) {
+        copy_retire_check(b, to, gen0, &mut noted_image);
+    }
+    // The destinations whose image is gone (refused or dying) name none in
+    // the reverse map either (it would note the image again on a copy).
+    if let Some(shards) = texture_map.as_mut() {
+        drop_dead_images(shards, to, &noted_image);
     }
     // Stage 4A Phase 2: the records the card decodes follow (their flags
     // follow below, with the kinds).
@@ -5311,6 +5382,70 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     }
     count(COPIED_SLOTS, u64::from(count_));
     true
+}
+
+/// vk-fix-slot-audit: copies whose destination's image was being retired
+/// (its note refused, or its slots taken while the copy ran): the
+/// destination got the image null.
+pub(crate) static COPY_DYING: AtomicU64 = AtomicU64::new(0);
+
+/// Counts (and logs the first few of) the copies [`COPY_DYING`] counts.
+fn copy_dying(slot: u32, image: vk::Image) {
+    let n = COPY_DYING.fetch_add(1, Relaxed);
+    if n < 8 {
+        tracing::info!(
+            slot,
+            image = format_args!("{:#x}", vk::Handle::as_raw(image)),
+            "vk: a slot copy named an image being retired: the destination gets the image null (vk-fix-slot-audit)"
+        );
+    }
+}
+
+/// [`copy_views`]'s check after its stores, for the destinations it noted
+/// (`noted[i]`: the image `to + i` was noted under): when a retire took its
+/// slots since `gen0` (`ViewCache::take_gen`), a destination whose image is
+/// dying in its shard may have been nulled by that retire before the copy
+/// stored the image's descriptor there; it gets the image null and leaves
+/// the index (`noted[i]` becomes `None`). Unchanged generation: nothing to do
+/// (a retire bumps it between its takes and its nulls, so its nulls cannot
+/// have landed before the stores).
+fn copy_retire_check(b: &Backend, to: u32, gen0: u64, noted: &mut [Option<vk::Image>]) {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if b.views.take_gen() == gen0 {
+        return;
+    }
+    for (i, img) in noted.iter_mut().enumerate() {
+        let Some(image) = *img else { continue };
+        let dst = to + i as u32;
+        if b.views.slot_dying(dst, image) {
+            b.heap.clear_image_slot(dst);
+            b.views.slot_cleared(dst);
+            *img = None;
+            copy_dying(dst, image);
+        }
+    }
+}
+
+/// After [`copy_retire_check`]: a destination of the run `to..` the copy
+/// gave an image in the reverse map but not in the heap (`noted[i]` is
+/// `None`) keeps its entry (the key, for a later repoint) with no image.
+fn drop_dead_images(
+    shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
+    to: u32,
+    noted: &[Option<vk::Image>],
+) {
+    for (i, img) in noted.iter().enumerate() {
+        if img.is_some() {
+            continue;
+        }
+        let dst = to + i as u32;
+        let Some(rev) = shards[rev_shard_of(dst)].as_deref_mut() else {
+            continue;
+        };
+        if let Some(n) = rev.by_slot.get(&dst).filter(|n| n.image.is_some()).cloned() {
+            rev.set(dst, Named { image: None, ..n });
+        }
+    }
 }
 
 /// The null kind slot `index` of the view heap holds (tests, the r1l log).
@@ -8420,6 +8555,241 @@ mod tests {
         release(a);
         release(c);
         vvl_clean();
+    }
+
+    /// The image array's word of `slot` is a null.
+    fn image_null_at(b: &Backend, slot: u32) -> bool {
+        let (_, nulls) = b.heap.image_array_words().expect("the image array");
+        let w = b.heap.image_slot_shadow_word(slot).expect("a slot of the heap");
+        w == 0 || nulls.contains(&w)
+    }
+
+    // vk-fix-slot-audit (playtest-house-20261209: device lost reading an image
+    // destroyed 14-19 s before). A retire takes its image's slots out of the
+    // view index, then nulls them; a `CopyDescriptors` of one of them in
+    // between read the reverse map (which never forgets a retired image) and
+    // noted the copy under the image *after* the take: an index entry no
+    // retire takes again, on a slot holding the image's descriptor, which was
+    // then destroyed. Now the take leaves the image dying (a checked note is
+    // refused) and the copy gives the destination the image null, in the map
+    // too. The other order (the copy noted first, the retire's null landed
+    // before the copy's store) is caught by the check after the stores.
+    #[test]
+    fn gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image() {
+        if !in_vk("gpu_vk_a_copy_racing_a_retire_never_keeps_the_dying_image") {
+            return;
+        }
+        let b = backend();
+        let base = title() + 10 * MIB;
+        let heap = make_heap(0, 256, true, Some(base));
+        let resource = committed_texture(1, 4);
+        let key = TexKey::Resource(resource as usize);
+        flush_prelude(b);
+        for unfixed in [true, false] {
+            UNFIXED[FIX_COPY].store(unfixed, Relaxed);
+            make_srv(resource, srv_2d(), heap.handle(10));
+            let image = image_of(resource);
+            assert!(!image_null_at(b, 10));
+            // The image's retire (`tex::retire_image`), between its take and
+            // its nulls.
+            let (slots, tomb) = b.views.forget_image_held(
+                image,
+                b.submit.retire(),
+                b.submit.handle().submitted(),
+            );
+            assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
+            // The title copies slot 10, still holding the descriptor, to 20.
+            copy_simple(1, heap.handle(20), heap.handle(10), 0);
+            let (held, listed) = (!image_null_at(b, 20), b.views.slot_image(20));
+            if unfixed {
+                // The bug: 20 holds the dying image, listed where no retire
+                // looks again (the retire's take is done: `slots` above).
+                assert!(held, "before the fix the copy keeps the descriptor");
+                assert_eq!(listed, Some((image, NullKind::SampledImage)));
+            } else {
+                assert!(!held, "the copy of a dying image is the image null");
+                assert_eq!(listed, None, "and not in the index");
+                assert_eq!(rev().by_slot[&20].image, None, "nor in the map");
+                assert_eq!(rev().by_slot[&20].key, key, "the key stays for a repoint");
+            }
+            // The retire's nulls, then the image is gone.
+            for s in [10, 20] {
+                let _ = b.heap.write_null(s, NullKind::SampledImage);
+                b.views.slot_cleared(s);
+            }
+            tomb.lift();
+        }
+        UNFIXED[FIX_COPY].store(false, Relaxed);
+        // The other order: the copy noted 30 before the take, and its store
+        // landed after the retire's null of 30.
+        make_srv(resource, srv_2d(), heap.handle(10));
+        let image = image_of(resource);
+        let bytes = b.views.image_descriptors(image)[0];
+        b.views.note_slot(image, 30, NullKind::SampledImage);
+        let gen0 = b.views.take_gen();
+        let (slots, tomb) =
+            b.views
+                .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
+        let mut slots: Vec<u32> = slots.into_iter().map(|(s, _)| s).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, vec![10, 30]);
+        let _ = b.heap.write_null(30, NullKind::SampledImage);
+        b.heap.write_image(30, &bytes).expect("the copy's store");
+        let mut noted = vec![Some(image)];
+        copy_retire_check(b, 30, gen0, &mut noted);
+        assert_eq!(noted, vec![None]);
+        assert!(image_null_at(b, 30), "the check nulls what the retire missed");
+        assert_eq!(b.views.slot_image(30), None);
+        // An unchanged generation: nothing to check (a copy beside no retire).
+        let mut kept = vec![Some(image)];
+        copy_retire_check(b, 30, b.views.take_gen(), &mut kept);
+        assert_eq!(kept, vec![Some(image)]);
+        let _ = b.heap.write_null(10, NullKind::SampledImage);
+        tomb.lift();
+        drop(heap);
+        release(resource);
+        vvl_clean();
+    }
+
+    // vk-fix-slot-audit: `Rev::set` drops the slots of a key's other texture
+    // from the reverse map only; such a slot stayed in the view index. When
+    // the title then wrote a buffer view over it, `leave_image` (keyed on the
+    // map's entry) left the index alone, and the image's retire later nulled
+    // the slot's binding 0, the buffer's descriptor (and let its pin go
+    // unaccounted). Now the index lets go of any image-kind slot written with
+    // a non-image, under the slot's shard lock.
+    #[test]
+    fn gpu_vk_a_slot_the_map_dropped_leaves_the_index_when_overwritten() {
+        if !in_vk("gpu_vk_a_slot_the_map_dropped_leaves_the_index_when_overwritten") {
+            return;
+        }
+        let b = backend();
+        let base = title() + 11 * MIB;
+        let heap = make_heap(0, 256, true, Some(base));
+        let data = (base + 0x20000) as u64;
+        let resource = committed_texture(1, 4);
+        let key = TexKey::Resource(resource as usize);
+        flush_prelude(b);
+        for unfixed in [true, false] {
+            UNFIXED[FIX_LEAVE].store(unfixed, Relaxed);
+            make_srv(resource, srv_2d(), heap.handle(10));
+            let image = image_of(resource);
+            let id = crate::vk_tex::global().lookup(&key).expect("the texture").id();
+            assert_eq!(b.views.slot_image(10), Some((image, NullKind::SampledImage)));
+            // Another texture of the key names slot 11 (same shard): the map
+            // drops slot 10, the index keeps it.
+            rev().set(
+                11,
+                Named {
+                    key,
+                    view: View::Shader(resource as usize, Some(srv_2d())),
+                    unordered: false,
+                    texture_id: id + 1_000_000,
+                    image: None,
+                },
+            );
+            assert!(!rev().by_slot.contains_key(&10));
+            assert_eq!(b.views.slot_image(10), Some((image, NullKind::SampledImage)));
+            // The title writes a buffer view over slot 10.
+            create_cbv(heap.handle(10), data, 256);
+            assert_eq!(b.heap.title_of(10), range(data, 256));
+            assert!(image_null_at(b, 10));
+            let taken = index_of(b, image);
+            if unfixed {
+                // The bug: the image's retire would null the buffer's slot.
+                assert_eq!(taken, vec![(10, NullKind::SampledImage)]);
+            } else {
+                assert_eq!(taken, vec![], "the buffer's slot is no image's");
+            }
+            assert_eq!(b.heap.title_of(10), range(data, 256));
+        }
+        UNFIXED[FIX_LEAVE].store(false, Relaxed);
+        drop(heap);
+        release(resource);
+        vvl_clean();
+    }
+
+    // vk-fix-slot-audit: the slot audit's classes on facts read together (run
+    // 1822's audit read the map and the heap 100-300 ms apart). A depth
+    // texture's unordered view names its twin, not the current image: not
+    // "not current" (1822's 316). A slot holding a live view the index does
+    // not list it under is "unindexed" (the image's retire would miss it);
+    // one holding no live view is "dangling".
+    #[test]
+    fn vk_cpu_slot_audit_classes() {
+        use slot_audit::{Books, Class, Snap, classify};
+        let (cur, twin, old, other) = (
+            vk::Image::from_raw(0x100),
+            vk::Image::from_raw(0x200),
+            vk::Image::from_raw(0x300),
+            vk::Image::from_raw(0x400),
+        );
+        let (w_cur, w_twin, w_old, w_other) = (0x11u64, 0x22, 0x33, 0x44);
+        let live: HashMap<u64, vk::Image> =
+            [(w_cur, cur), (w_twin, twin), (w_old, old), (w_other, other)].into();
+        let words_of: HashMap<vk::Image, Vec<u64>> = [
+            (cur, vec![w_cur]),
+            (twin, vec![w_twin]),
+            (old, vec![w_old]),
+            (other, vec![w_other]),
+        ]
+        .into();
+        let current: HashMap<u64, Option<(vk::Image, Vec<vk::Image>)>> =
+            [(7, Some((cur, vec![twin]))), (9, None)].into();
+        let books = Books {
+            live: &live,
+            words_of: &words_of,
+            current: &current,
+            nulls: [0xAA, 0xBB],
+        };
+        let key = TexKey::Resource(0x1000);
+        let snap = |entry: Option<(TexKey, u64, Option<vk::Image>)>,
+                    mapped: u64,
+                    indexed: Option<vk::Image>| Snap {
+            slot: 5,
+            entry,
+            mapped,
+            shadow: mapped,
+            indexed,
+        };
+        let c = |s: Snap| classify(&s, &books);
+        // Sound: the current image, a twin, a null.
+        assert_eq!(c(snap(Some((key, 7, Some(cur))), w_cur, Some(cur))), vec![]);
+        assert_eq!(c(snap(Some((key, 7, Some(twin))), w_twin, Some(twin))), vec![]);
+        assert_eq!(c(snap(Some((key, 7, None)), 0xAA, None)), vec![]);
+        assert_eq!(c(snap(None, 0, None)), vec![]);
+        // An old image of the texture (a repoint missed it): not current.
+        assert_eq!(
+            c(snap(Some((key, 7, Some(old))), w_old, Some(old))),
+            vec![Class::NotCurrent]
+        );
+        // A texture that is gone.
+        assert_eq!(
+            c(snap(Some((key, 9, Some(cur))), w_cur, Some(cur))),
+            vec![Class::NotCurrent]
+        );
+        // The map names one image, the heap holds another's view.
+        assert_eq!(
+            c(snap(Some((key, 7, Some(cur))), w_other, Some(other))),
+            vec![Class::Wrong]
+        );
+        // No map entry: untracked; harmless while the index lists it.
+        assert_eq!(c(snap(None, w_cur, Some(cur))), vec![Class::Untracked]);
+        // Not under its image in the index: the image's retire misses it.
+        assert_eq!(
+            c(snap(None, w_cur, None)),
+            vec![Class::Untracked, Class::Unindexed]
+        );
+        assert_eq!(
+            c(snap(Some((key, 7, Some(cur))), w_cur, Some(other))),
+            vec![Class::Unindexed]
+        );
+        // A descriptor of no live view.
+        assert_eq!(c(snap(None, 0x99, None)), vec![Class::Untracked, Class::Dangling]);
+        // The heap and the shadow differ.
+        let mut s = snap(Some((key, 7, Some(cur))), w_cur, Some(cur));
+        s.shadow = 0xAA;
+        assert_eq!(c(s), vec![Class::Diverged]);
     }
 
     // vk-take-pin-batch: a key's slot set across the list/hash boundary

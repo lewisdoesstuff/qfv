@@ -103,6 +103,16 @@ pub(crate) enum Planes {
 }
 
 impl Twin {
+    /// The twin images (stencil, then depth plane), for the slot audit: an
+    /// unordered view of the depth texture names one of them, not the
+    /// texture's current image.
+    pub(crate) fn images(&self) -> impl Iterator<Item = vk::Image> + '_ {
+        self.stencil
+            .iter()
+            .chain(self.plane.iter())
+            .map(|t| t.image)
+    }
+
     /// The twin image an unordered view of `format` (a PC format number)
     /// names, and the plane: R8 formats the stencil's, others the depth
     /// plane's.

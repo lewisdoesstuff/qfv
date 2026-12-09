@@ -2,20 +2,35 @@
 //! 12-09): every few seconds a background thread checks the view heap's
 //! image array (binding 2, what the shaders sample) against what we think
 //! it holds, reading the **mapped heap** (what the card reads), not only the
-//! shadow:
+//! shadow.
 //!
-//! - **tracked** slots (the reverse map names a texture and an image): the
-//!   heap's descriptor must be one of the view cache's views of that image,
-//!   the shadow must equal the heap, and the image should be the texture's
-//!   current one;
-//! - **untracked** slots (no reverse-map entry): the image array must hold a
-//!   null (or zero).
+//! vk-fix-slot-audit (12-09): each slot's facts (its reverse-map entry, the
+//! heap and shadow words, its view-index entry) are read **together, under
+//! the slot's reverse-map shard lock**, the lock every image writer holds
+//! across its note and store. Run 1822's first audit read the map shard by
+//! shard and the heap 100-300 ms later, so slots of the title's per-frame
+//! descriptor rings that changed in between showed as "wrong" (ping-pong
+//! pairs such as textures 1380/1381 crossed) or "untracked". The classes:
+//!
+//! - **diverged**: the heap word differs from the shadow;
+//! - **wrong**: a tracked slot's heap word is no live view of the image the
+//!   reverse map names (or it names none);
+//! - **not current**: a tracked slot names an image that is neither its
+//!   texture's current image nor one of its depth twins (1822's 316 were the
+//!   twins: an unordered view of a depth texture names its colour twin);
+//! - **untracked**: a slot with no reverse-map entry holds a non-null
+//!   descriptor (harmless while the view index has it: the image's retire
+//!   nulls it, but no repoint moves it);
+//! - **unindexed**: the slot holds a live view of an image the view index
+//!   does not list it under. **Dangerous**: that image's retire will not null
+//!   it, and the card reads the destroyed image afterwards (device lost);
+//! - **dangling**: the slot holds a descriptor of no live view (one the view
+//!   cache forgot, which names a destroyed image, or nothing we know).
 //!
 //! A mismatch seen in two rounds in a row (same slot, same descriptor) is
-//! persistent and logged with what the descriptor is: a live view of which
-//! image, a view forgotten how long ago and of which image (the cache's
-//! graveyard), or nothing we know. Transient mismatches (a write between the
-//! snapshot and the read) are counted only.
+//! persistent and logged with what the descriptor is. Transient mismatches
+//! (a writer outside the shard lock: the nulls of a retire, a buffer write's
+//! clear of binding 2) are counted only.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -48,16 +63,79 @@ pub(super) fn start() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Class {
+pub(super) enum Class {
     /// Heap word differs from the shadow.
     Diverged,
     /// A tracked slot's heap word is no live view of its image.
     Wrong,
     /// A tracked slot names an image that is not its texture's current one
-    /// (or a texture that is gone).
+    /// or a twin of it (or a texture that is gone).
     NotCurrent,
     /// An untracked slot holds a non-null descriptor.
     Untracked,
+    /// The slot holds a live view of an image the view index does not list
+    /// it under: that image's retire would leave it.
+    Unindexed,
+    /// The slot holds a descriptor of no live view.
+    Dangling,
+}
+
+/// One slot's facts, read under its reverse-map shard lock.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Snap {
+    pub slot: u32,
+    /// The reverse map's entry: key, texture id, image.
+    pub entry: Option<(TexKey, u64, Option<vk::Image>)>,
+    pub mapped: u64,
+    pub shadow: u64,
+    /// The image the view index lists the slot under.
+    pub indexed: Option<vk::Image>,
+}
+
+/// What the classes are judged against: the live views (word -> image,
+/// image -> its words), each texture's current image and twins, and the
+/// image array's nulls.
+pub(super) struct Books<'a> {
+    pub live: &'a HashMap<u64, vk::Image>,
+    pub words_of: &'a HashMap<vk::Image, Vec<u64>>,
+    /// Texture id -> (current image, twin images); `None`: gone.
+    pub current: &'a HashMap<u64, Option<(vk::Image, Vec<vk::Image>)>>,
+    pub nulls: [u64; 2],
+}
+
+/// The classes `s` falls in (pure: the tests' entry point).
+pub(super) fn classify(s: &Snap, k: &Books<'_>) -> Vec<Class> {
+    let is_null = |w: u64| w == 0 || k.nulls.contains(&w);
+    let mut out = Vec::new();
+    if s.mapped != s.shadow {
+        out.push(Class::Diverged);
+    }
+    if is_null(s.mapped) {
+        return out;
+    }
+    match s.entry {
+        Some((_, tid, Some(img))) => {
+            if !k.words_of.get(&img).is_some_and(|w| w.contains(&s.mapped)) {
+                out.push(Class::Wrong);
+            }
+            let ok = match k.current.get(&tid) {
+                Some(Some((cur, twins))) => *cur == img || twins.contains(&img),
+                _ => false,
+            };
+            if !ok {
+                out.push(Class::NotCurrent);
+            }
+        }
+        // A tracked slot waiting for its texture holds a null.
+        Some((_, _, None)) => out.push(Class::Wrong),
+        None => out.push(Class::Untracked),
+    }
+    match k.live.get(&s.mapped) {
+        Some(img) if s.indexed != Some(*img) => out.push(Class::Unindexed),
+        Some(_) => {}
+        None => out.push(Class::Dangling),
+    }
+    out
 }
 
 /// What a descriptor word is.
@@ -86,6 +164,46 @@ fn owner(
     }
 }
 
+/// The slots worth a look, each read under its shard lock: every slot with
+/// a reverse-map entry or a non-null shadow word.
+fn snaps(b: &Backend, is_null: impl Fn(u64) -> bool) -> Vec<Snap> {
+    let slots = b.heap.slots.min(TITLE_SLOTS);
+    let mut out = Vec::new();
+    for slot in 0..slots {
+        let Some(shadow0) = b.heap.image_slot_shadow_word(slot) else {
+            break;
+        };
+        if is_null(shadow0) && !rev_maybe_present(slot) {
+            continue;
+        }
+        let rev = rev_slot(slot);
+        let entry = rev
+            .by_slot
+            .get(&slot)
+            .map(|n| (n.key, n.texture_id, n.image));
+        let (Some(mapped), Some(shadow)) = (
+            b.heap.image_slot_mapped(slot),
+            b.heap.image_slot_shadow_word(slot),
+        ) else {
+            continue;
+        };
+        // Rev -> index, the writers' order.
+        let indexed = b.views.slot_image(slot).map(|(i, _)| i);
+        drop(rev);
+        if entry.is_none() && is_null(mapped) && is_null(shadow) {
+            continue;
+        }
+        out.push(Snap {
+            slot,
+            entry,
+            mapped,
+            shadow,
+            indexed,
+        });
+    }
+    out
+}
+
 /// One round; returns this round's findings (the next round's `prev`).
 fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32, u64)> {
     let t0 = Instant::now();
@@ -103,30 +221,27 @@ fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32,
             words_of.entry(img).or_default().push(w);
         }
     });
-    // The reverse map, copied out shard by shard.
-    let mut tracked: Vec<(u32, TexKey, u64, Option<vk::Image>)> = Vec::new();
-    for s in rev_shards() {
-        let rev = s.lock().unwrap_or_else(|e| e.into_inner());
-        for (slot, n) in rev.by_slot.slots.iter().zip(rev.by_slot.entries.iter()) {
-            tracked.push((*slot, n.key, n.texture_id, n.image));
-        }
-    }
-    let tracked_set: HashSet<u32> = tracked.iter().map(|t| t.0).collect();
-    // The textures' current images (by texture id), for the owner lookups.
+    let snaps = snaps(b, is_null);
+    // The textures' current images and twins (by texture id), with no lock
+    // of the reverse map held.
     let mut images: HashMap<vk::Image, (u64, u32)> = HashMap::new();
-    let mut current: HashMap<u64, Option<vk::Image>> = HashMap::new();
+    let mut current: HashMap<u64, Option<(vk::Image, Vec<vk::Image>)>> = HashMap::new();
     // WP-M28: textures a live slot names that are stale (their title writes
     // go unseen until a 0 -> 1 naming, which a slot that stays never makes).
     let mut stale_named: Vec<(u64, TexKey, (bool, bool, bool, u32, bool), String)> = Vec::new();
     let mut held_small_named = 0u64;
     let table = crate::vk_tex::global();
-    for (_, key, tid, _) in &tracked {
-        current.entry(*tid).or_insert_with(|| {
-            let t = u32::try_from(*tid)
+    let mut tracked = 0usize;
+    for s in &snaps {
+        let Some((key, tid, _)) = s.entry else { continue };
+        tracked += 1;
+        current.entry(tid).or_insert_with(|| {
+            let t = u32::try_from(tid)
                 .ok()
                 .and_then(|id| table.by_id(victory_mem::TextureId(id)))?;
             let img = t.current_image();
-            images.insert(img, (*tid, t.first_level()));
+            images.insert(img, (tid, t.first_level()));
+            let twins: Vec<vk::Image> = t.twin().map(|tw| tw.images().collect()).unwrap_or_default();
             let st = t.stale_state();
             if st.4 {
                 held_small_named += 1;
@@ -134,8 +249,8 @@ fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32,
             if st.0 {
                 let d = &t.texture().desc;
                 stale_named.push((
-                    *tid,
-                    *key,
+                    tid,
+                    key,
                     st,
                     format!(
                         "{}x{}x{} mips {} dxgi {} first {}",
@@ -148,7 +263,7 @@ fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32,
                     ),
                 ));
             }
-            Some(img)
+            Some((img, twins))
         });
     }
     for (tid, key, st, shape) in stale_named.iter().take(EXAMPLES) {
@@ -160,92 +275,67 @@ fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32,
             st.4
         );
     }
+    let books = Books {
+        live: &live,
+        words_of: &words_of,
+        current: &current,
+        nulls,
+    };
     let mut counts: HashMap<Class, (u64, u64)> = HashMap::new();
     let mut said: HashMap<Class, usize> = HashMap::new();
-    let mut note = |class: Class, slot: u32, word: u64, detail: &dyn Fn() -> String| {
-        found.insert((class, slot, word));
-        let persistent = prev.contains(&(class, slot, word));
-        let c = counts.entry(class).or_default();
-        c.0 += 1;
-        if persistent {
+    for s in &snaps {
+        for class in classify(s, &books) {
+            found.insert((class, s.slot, s.mapped));
+            let persistent = prev.contains(&(class, s.slot, s.mapped));
+            let c = counts.entry(class).or_default();
+            c.0 += 1;
+            if !persistent {
+                continue;
+            }
             c.1 += 1;
             let n = said.entry(class).or_default();
-            if *n < EXAMPLES {
-                *n += 1;
-                tracing::warn!(class = ?class, slot, word = format_args!("{word:#x}"), "{}", detail());
+            if *n >= EXAMPLES {
+                continue;
             }
+            *n += 1;
+            let heap = owner(s.mapped, stride, &live, &images);
+            let named = match s.entry {
+                Some((key, tid, img)) => format!(
+                    "texture {tid} key {key:?} on image {} (current {:?})",
+                    img.map_or("none".into(), |i| format!("{:#x}", vk::Handle::as_raw(i))),
+                    current
+                        .get(&tid)
+                        .and_then(|o| o.as_ref())
+                        .map(|(c, _)| format!("{:#x}", vk::Handle::as_raw(*c)))
+                ),
+                None => "no reverse-map entry".into(),
+            };
+            let indexed = s
+                .indexed
+                .map_or("none".into(), |i| format!("{:#x}", vk::Handle::as_raw(i)));
+            tracing::warn!(
+                class = ?class,
+                slot = s.slot,
+                word = format_args!("{:#x}", s.mapped),
+                shadow = format_args!("{:#x}", s.shadow),
+                "vk slot audit: {named}; heap holds {heap}; index lists it under {indexed}"
+            );
         }
-    };
-    for (slot, key, tid, img) in &tracked {
-        let (Some(mapped), Some(shadow)) = (
-            b.heap.image_slot_mapped(*slot),
-            b.heap.image_slot_shadow_word(*slot),
-        ) else {
-            continue;
-        };
-        if mapped != shadow {
-            note(Class::Diverged, *slot, mapped, &|| {
-                format!(
-                    "vk slot audit: heap {mapped:#x} != shadow {shadow:#x}; texture {tid} key {key:?}; heap is {}; shadow is {}",
-                    owner(mapped, stride, &live, &images),
-                    owner(shadow, stride, &live, &images)
-                )
-            });
-        }
-        let Some(img) = img else { continue };
-        if is_null(mapped) {
-            continue;
-        }
-        let ok = words_of.get(img).is_some_and(|w| w.contains(&mapped));
-        if !ok {
-            note(Class::Wrong, *slot, mapped, &|| {
-                format!(
-                    "vk slot audit: tracked slot of texture {tid} key {key:?} on image {:#x} holds {}",
-                    vk::Handle::as_raw(*img),
-                    owner(mapped, stride, &live, &images)
-                )
-            });
-        }
-        let cur = current.get(tid).copied().flatten();
-        if cur != Some(*img) {
-            note(Class::NotCurrent, *slot, mapped, &|| {
-                format!(
-                    "vk slot audit: slot names image {:#x} of texture {tid} key {key:?}, whose current image is {:?}; heap holds {}",
-                    vk::Handle::as_raw(*img),
-                    cur.map(|c| format!("{:#x}", vk::Handle::as_raw(c))),
-                    owner(mapped, stride, &live, &images)
-                )
-            });
-        }
-    }
-    let slots = b.heap.slots.min(TITLE_SLOTS);
-    for slot in 0..slots {
-        if tracked_set.contains(&slot) {
-            continue;
-        }
-        let Some(shadow) = b.heap.image_slot_shadow_word(slot) else {
-            break;
-        };
-        if is_null(shadow) {
-            continue;
-        }
-        let mapped = b.heap.image_slot_mapped(slot).unwrap_or(shadow);
-        note(Class::Untracked, slot, mapped, &|| {
-            format!(
-                "vk slot audit: untracked slot holds {} (shadow {shadow:#x})",
-                owner(mapped, stride, &live, &images)
-            )
-        });
     }
     let c = |k: Class| counts.get(&k).copied().unwrap_or_default();
+    let pc = |k: Class| format!("{}/{}", c(k).1, c(k).0);
     tracing::info!(
-        tracked = tracked.len(),
+        tracked,
+        looked = snaps.len(),
         views = live.len(),
         ms = t0.elapsed().as_millis() as u64,
-        diverged = format_args!("{}/{}", c(Class::Diverged).1, c(Class::Diverged).0),
-        wrong = format_args!("{}/{}", c(Class::Wrong).1, c(Class::Wrong).0),
-        not_current = format_args!("{}/{}", c(Class::NotCurrent).1, c(Class::NotCurrent).0),
-        untracked = format_args!("{}/{}", c(Class::Untracked).1, c(Class::Untracked).0),
+        diverged = %pc(Class::Diverged),
+        wrong = %pc(Class::Wrong),
+        not_current = %pc(Class::NotCurrent),
+        untracked = %pc(Class::Untracked),
+        unindexed = %pc(Class::Unindexed),
+        dangling = %pc(Class::Dangling),
+        copy_dying = COPY_DYING.load(Relaxed),
         stale_named = stale_named.len(),
         held_small_named,
         "vk slot audit (persistent/seen)"

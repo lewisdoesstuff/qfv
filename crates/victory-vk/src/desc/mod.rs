@@ -23,7 +23,7 @@ pub mod heap;
 mod test_shaders;
 pub mod view_table;
 
-pub use cache::{DescBytes, SamplerDesc, ViewCache, ViewDesc};
+pub use cache::{DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};
 pub use heap::{
     BufferDesc, Heap, HeapAddrs, IMAGE_BINDING, NullKind, RootViewLayout, RootViewSet, SamplerHeap,
     StridesTable, TEXEL_BINDING, cbv_ssbo, image_array, texel_array,
