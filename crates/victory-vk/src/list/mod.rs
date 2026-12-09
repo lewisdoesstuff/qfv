@@ -2084,6 +2084,13 @@ pub struct Recorder {
     counters: ListCounters,
     /// The set-2 record in use per bind point (D3).
     rv: [RvRec; 2],
+    /// Per bind point: `rv` was brought up to date with the bound pipeline's
+    /// bounded root views, and since then no root view's (address, range) and
+    /// not the pipeline has changed (`root_views_ready` then checks only that
+    /// the record is still in the bound ring; WPR 1736 / uProf 1737: the scan
+    /// of every bounded view on every draw was a top hotspot of the render
+    /// workers). Cleared by `set_root_view*` and `set_pipeline`.
+    rv_clean: [bool; 2],
     /// The card's `maxStorageBufferRange`: a bounded view's range is cut to it.
     rv_limit: u64,
     st: Shadow,
@@ -2194,6 +2201,7 @@ impl Recorder {
             staged: Vec::new(),
             counters: ListCounters::default(),
             rv: [RvRec::new(), RvRec::new()],
+            rv_clean: [false; 2],
             rv_limit: u64::from(limits.max_storage_buffer_range),
             st: Shadow::new(),
             max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
@@ -2416,6 +2424,11 @@ impl Recorder {
         if !p.robust {
             return true;
         }
+        if self.rv_clean[b] && self.rv[b].have && self.rv[b].ring == arena.rv_key() {
+            // Nothing the loop below reads has changed since it last found
+            // the record up to date (or made it so): it would find n == 0.
+            return true;
+        }
         // What each bounded view should be now, against what the record holds.
         let mut want = [(0u32, 0u64, 0u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize];
         let mut n = 0;
@@ -2449,6 +2462,7 @@ impl Recorder {
         }
         let in_bound_ring = rec.have && rec.ring == arena.rv_key();
         if n == 0 && in_bound_ring {
+            self.rv_clean[b] = true;
             return true;
         }
         let rec = &mut self.rv[b];
@@ -2465,6 +2479,7 @@ impl Recorder {
             Err(e) => return self.failed(e),
         };
         (rec.have, rec.ring, rec.at) = (true, ring, at);
+        self.rv_clean[b] = true;
         self.counters.root_view_sets += 1;
         self.counters.root_view_writes += n as u32;
         true
@@ -2687,6 +2702,7 @@ impl Recorder {
             self.st.pipe_dirty[b] = true;
             // Another pipeline: its layout and part offsets may differ.
             self.st.args_dirty[b] = true;
+            self.rv_clean[b] = false;
         }
     }
 
@@ -2732,10 +2748,14 @@ impl Recorder {
         if args.views[i] != address {
             args.views[i] = address;
             self.st.args_dirty[b] = true;
+            self.rv_clean[b] = false;
         }
         // Its length isn't known: a bounded descriptor over it is as long as
         // the card allows (raw-address behaviour, as before D3).
-        args.ranges[i] = RANGE_UNKNOWN;
+        if args.ranges[i] != RANGE_UNKNOWN {
+            args.ranges[i] = RANGE_UNKNOWN;
+            self.rv_clean[b] = false;
+        }
     }
 
     /// Root view `index` of `stage` = `address`, `range` bytes long (the
@@ -2769,10 +2789,14 @@ impl Recorder {
         if args.views[i] != address {
             args.views[i] = address;
             self.st.args_dirty[b] = true;
+            self.rv_clean[b] = false;
         }
         // The descriptor is written at the next draw or dispatch that needs it
         // (`root_views_ready`), and only if (address, range) changed there.
-        args.ranges[i] = range;
+        if args.ranges[i] != range {
+            args.ranges[i] = range;
+            self.rv_clean[b] = false;
+        }
     }
 
     pub fn set_targets(&mut self, colors: &[ColorTarget], depth: Option<DepthTarget>) {
