@@ -673,7 +673,10 @@ pub(crate) const R_AS_FREED: usize = 17;
 /// pool or stock, the structures let go).
 pub(crate) const R_KEEP_DROP: usize = 18;
 pub(crate) const R_KEEP_DROP_NS: usize = 19;
-const R_N: usize = 20;
+/// Batched TLAS build calls (`VICTORY_VK_RT_TLAS_BATCH`): `tlas` over this
+/// is the TLASes per call.
+pub(crate) const R_TLAS_BATCHES: usize = 20;
+const R_N: usize = 21;
 
 pub(crate) fn rt10(i: usize, n: u64) {
     RT10[i].fetch_add(n, Ordering::Relaxed);
@@ -784,6 +787,35 @@ mod host {
     /// the destination, instead of full builds.
     fn refit_on() -> bool {
         crate::toggled!("VICTORY_VK_RT_REFIT")
+    }
+
+    /// `VICTORY_VK_RT_TLAS_BATCH` (default on; `=0` one TLAS at a time):
+    /// consecutive TLAS builds of one title call ([`tlas_run`]) are recorded
+    /// together: one remap table upload, one pre-barrier, every remap
+    /// dispatch, one remap barrier, one `vkCmdBuildAccelerationStructuresKHR`
+    /// over all of them (the card overlaps the builds), one build barrier and
+    /// one descriptor-slot barrier, instead of that chain once per TLAS with
+    /// an `ALL_COMMANDS` drain between them (run 1786: ~2 TLAS per call, 5 a
+    /// frame). The same structures, slots and postbuild sizes, in title order.
+    fn tlas_batch_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_TLAS_BATCH", on)
+    }
+
+    /// How many TLAS builds at the head of `builds` go into one batch: the
+    /// consecutive ones up to (not including) the first that names a
+    /// destination already in the run (a race inside one build call, and the
+    /// later build must win its slots). At least 1 when the head is a TLAS.
+    pub(super) fn tlas_run(builds: &[OwnedBuild]) -> usize {
+        let mut seen: Vec<u64> = Vec::new();
+        let mut n = 0;
+        for b in builds {
+            if !b.is_tlas || (n > 0 && seen.contains(&b.dest_va)) {
+                break;
+            }
+            seen.push(b.dest_va);
+            n += 1;
+        }
+        n
     }
 
     /// The shape of a BLAS build (what its storage size and an update's
@@ -1445,6 +1477,7 @@ mod host {
                     c[R_T_UPDATE], c[R_T_ALLOW], c[R_SAME_DESC], c[R_SAME_SHAPE]
                 ),
                 tlas = c[R_TLAS],
+                tlas_calls = c[R_TLAS_BATCHES],
                 remap = %format_args!(
                     "made={} reused={} {:.1}ms",
                     c[R_REMAP_MADE], c[R_REMAP_REUSED], ms(c[R_REMAP_NS])
@@ -1464,10 +1497,11 @@ mod host {
                     if stock_on() { "" } else { " off" }
                 ),
                 switches = %format_args!(
-                    "inplace={} refit={} remap_cache={}",
+                    "inplace={} refit={} remap_cache={} tlas_batch={}",
                     u8::from(inplace_on()),
                     u8::from(refit_on()),
-                    u8::from(remap_cache_on())
+                    u8::from(remap_cache_on()),
+                    u8::from(tlas_batch_on())
                 ),
                 "vk RT: 10 s"
             );
@@ -1687,6 +1721,19 @@ mod host {
                             if blas_dirty {
                                 rt::barrier(&self.b.dev, cb);
                                 blas_dirty = false;
+                            }
+                            if tlas_batch_on() {
+                                let run = tlas_run(&builds[i..]);
+                                self.build_tlas_batch(
+                                    snap,
+                                    cb,
+                                    scratch,
+                                    keep,
+                                    &builds[i..i + run],
+                                    &mut done,
+                                );
+                                i += run;
+                                continue;
                             }
                             if !self.build_tlas(snap, cb, scratch, keep, &builds[i], &mut done) {
                                 count(S_SKIPPED, "a structure build was skipped");
@@ -2134,6 +2181,263 @@ mod host {
             self.maybe_evict_idle();
             self.maybe_log_memory();
             true
+        }
+
+        /// [`Self::build_tlas`] for a run of TLAS builds with distinct
+        /// destinations ([`tlas_run`], `VICTORY_VK_RT_TLAS_BATCH`): the
+        /// BLAS set cannot change inside the run, so one remap table serves
+        /// every build; one pre-barrier orders the title's instance writes
+        /// before every remap dispatch; one remap barrier, one build call
+        /// over all of them, one build barrier; then the entries and the
+        /// descriptor slots in title order behind one slot barrier. A build
+        /// that cannot be prepared is skipped alone (as before); a failed
+        /// build call skips the run.
+        fn build_tlas_batch(
+            &self,
+            snap: &mut Arc<AddrTable>,
+            cb: vk::CommandBuffer,
+            scratch: &mut BuildScratch,
+            keep: &RtKeep,
+            builds: &[OwnedBuild],
+            done: &mut Executed,
+        ) {
+            let skip = |n: usize| {
+                for _ in 0..n {
+                    count(S_SKIPPED, "a structure build was skipped");
+                }
+            };
+            // The builds the instance records of can be found.
+            let mut ready: Vec<(&OwnedBuild, vk::DeviceAddress)> = Vec::with_capacity(builds.len());
+            for b in builds {
+                if b.dest_va == 0 || b.num_descs == 0 || b.instance_descs_va == 0 {
+                    SKIP_WHY[W_TLAS_EMPTY].fetch_add(1, Ordering::Relaxed);
+                    skip(1);
+                    continue;
+                }
+                let bytes = u64::from(b.num_descs) * 64;
+                let Ok(src) = self.b.resolve(snap, b.instance_descs_va, Some(bytes)) else {
+                    SKIP_WHY[W_TLAS_RESOLVE].fetch_add(1, Ordering::Relaxed);
+                    skip(1);
+                    continue;
+                };
+                ready.push((b, src.address));
+            }
+            if ready.is_empty() {
+                return;
+            }
+            let Some((table, refs)) = self.remap_for_tlas() else {
+                SKIP_WHY[W_TLAS_ERR].fetch_add(ready.len() as u64, Ordering::Relaxed);
+                skip(ready.len());
+                return;
+            };
+            let dev = &self.b.dev;
+            let sample_liveness = crate::frame::current() % 8 == 0;
+            let (table_va, table_at) = match scratch.stage(dev, table.bytes(), 16) {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!(error = %e, n = ready.len(), "vk RT: a TLAS batch's remap table could not be placed");
+                    SKIP_WHY[W_TLAS_ERR].fetch_add(ready.len() as u64, Ordering::Relaxed);
+                    skip(ready.len());
+                    return;
+                }
+            };
+            // SAFETY: `table.bytes()` of host-visible coherent memory of the
+            // scratch, 16-aligned (`stage`); the card reads it after the submit.
+            let words = unsafe {
+                std::slice::from_raw_parts_mut(table_at.cast::<u32>(), table.words().len() * 2)
+            };
+            table.write_to(words);
+            // Each build's remapped records and its structure.
+            struct Pending<'b> {
+                b: &'b OwnedBuild,
+                src: vk::DeviceAddress,
+                dst_va: vk::DeviceAddress,
+                tlas: Accel,
+            }
+            let mut pending: Vec<Pending<'_>> = Vec::with_capacity(ready.len());
+            for (b, src) in ready {
+                let bytes = u64::from(b.num_descs) * 64;
+                let made = (|| -> Result<(vk::DeviceAddress, Accel), String> {
+                    let (dst_va, _) = scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?;
+                    let tlas = rt::new_tlas(dev, b.num_descs).map_err(|e| e.to_string())?;
+                    let one = rt::TlasFromBuffer {
+                        storage: &tlas,
+                        instances_va: dst_va,
+                        count: b.num_descs,
+                    };
+                    if let Err(e) = rt::check_tlas_from_buffer(dev, &one) {
+                        rt::destroy(dev, tlas);
+                        return Err(e.to_string());
+                    }
+                    Ok((dst_va, tlas))
+                })();
+                match made {
+                    Ok((dst_va, tlas)) => pending.push(Pending {
+                        b,
+                        src,
+                        dst_va,
+                        tlas,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(error = %e, dest = %format_args!("{:#x}", b.dest_va), "vk RT: a TLAS build failed");
+                        SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
+                        skip(1);
+                    }
+                }
+            }
+            if pending.is_empty() {
+                return;
+            }
+            // The title's card-written instance records before every remap
+            // dispatch (as `build_tlas`, once for the run).
+            let pre = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+            // SAFETY: `cb` is recording outside a render pass.
+            unsafe {
+                dev.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&pre),
+                );
+            }
+            let mut i = 0;
+            while i < pending.len() {
+                let p = &pending[i];
+                if let Err(e) = self.remap.record(
+                    dev,
+                    cb,
+                    p.src,
+                    p.dst_va,
+                    table_va,
+                    table.mask(),
+                    p.b.num_descs,
+                ) {
+                    tracing::warn!(error = %e, dest = %format_args!("{:#x}", p.b.dest_va), "vk RT: a TLAS build failed");
+                    SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
+                    skip(1);
+                    let p = pending.remove(i);
+                    rt::destroy(dev, p.tlas);
+                    continue;
+                }
+                i += 1;
+            }
+            if pending.is_empty() {
+                return;
+            }
+            RemapPass::barrier(dev, cb);
+            let all: Vec<rt::TlasFromBuffer<'_>> = pending
+                .iter()
+                .map(|p| rt::TlasFromBuffer {
+                    storage: &p.tlas,
+                    instances_va: p.dst_va,
+                    count: p.b.num_descs,
+                })
+                .collect();
+            let built = rt::build_tlases_from_buffers(dev, cb, scratch, &all);
+            drop(all);
+            if let Err(e) = built {
+                tracing::warn!(error = %e, n = pending.len(), "vk RT: a TLAS batch build failed");
+                SKIP_WHY[W_TLAS_ERR].fetch_add(pending.len() as u64, Ordering::Relaxed);
+                skip(pending.len());
+                for p in pending {
+                    rt::destroy(dev, p.tlas);
+                }
+                return;
+            }
+            rt::barrier(dev, cb);
+            rt10(R_TLAS_BATCHES, 1);
+            if sample_liveness && !table_at.is_null() {
+                keep.liveness_tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((table_at as usize, table.words().len()));
+            }
+            let mut slots: Vec<(u64, vk::DeviceAddress)> = Vec::with_capacity(pending.len());
+            for p in pending {
+                let size = p.tlas.size;
+                let owned = Owned::with_refs(self.b, p.tlas, Some(refs.clone()));
+                let address = owned.address();
+                keep.held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(owned.clone());
+                self.insert_entry(p.b.dest_va, Entry::new(AsKind::Tlas, owned, 0, false, 0));
+                slots.push((p.b.dest_va, address));
+                done.named.push(Range::new(
+                    p.b.instance_descs_va,
+                    u64::from(p.b.num_descs) * 64,
+                ));
+                postbuild(p.b, size, done);
+                count(S_TLAS, "TLAS builds");
+                rt10(R_TLAS, 1);
+            }
+            self.refresh_slots_batch(cb, &slots);
+            self.maybe_evict_idle();
+            self.maybe_log_memory();
+        }
+
+        /// [`Self::refresh_slots`] for several structures: every slot write,
+        /// then one barrier. A slot written twice gets a transfer barrier
+        /// between its two writes (title order: the later one wins).
+        fn refresh_slots_batch(&self, cb: vk::CommandBuffer, built: &[(u64, vk::DeviceAddress)]) {
+            let by: Vec<(Vec<u32>, vk::DeviceAddress)> = {
+                let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                built
+                    .iter()
+                    .map(|(va, a)| (g.by_va.get(va).cloned().unwrap_or_default(), *a))
+                    .collect()
+            };
+            // Slots written since the last barrier, and whether any was.
+            let mut written: Vec<u32> = Vec::new();
+            let mut any = false;
+            for (slots, address) in by {
+                for s in slots {
+                    if written.contains(&s) {
+                        let mb = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                        // SAFETY: `cb` is recording outside a render pass.
+                        unsafe {
+                            self.b.dev.device.cmd_pipeline_barrier2(
+                                cb,
+                                &vk::DependencyInfo::default().memory_barriers(&mb),
+                            );
+                        }
+                        written.clear();
+                    }
+                    if self
+                        .b
+                        .heap
+                        .record_write_accel(&self.b.dev, cb, s, address)
+                        .is_ok()
+                    {
+                        written.push(s);
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                            | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT,
+                    )];
+                // SAFETY: `cb` is recording outside a render pass.
+                unsafe {
+                    self.b.dev.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&mb),
+                    );
+                }
+            }
         }
     }
 
@@ -2933,5 +3237,44 @@ mod tests {
             vertex_stride: 12,
         };
         assert_ne!(host::desc_key(&build(TITLE_ALLOW_UPDATE, vec![other])), d);
+    }
+
+    /// `VICTORY_VK_RT_TLAS_BATCH`: a batch is the consecutive TLAS builds
+    /// at the head, up to a BLAS build or a destination already in it (the
+    /// later build of one address must land after the earlier one).
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn a_tlas_batch_stops_at_a_blas_or_a_repeated_destination() {
+        let b = |is_tlas: bool, dest_va: u64| OwnedBuild {
+            dest_va,
+            source_va: 0,
+            is_tlas,
+            is_rehydrate: false,
+            flags: 0,
+            num_descs: 1,
+            instance_descs_va: 0x1000,
+            geometries: Vec::new(),
+            postbuild: Vec::new(),
+        };
+        let run = |v: &[OwnedBuild]| host::tlas_run(v);
+        assert_eq!(run(&[]), 0);
+        assert_eq!(run(&[b(false, 0x10)]), 0, "a BLAS head is no TLAS run");
+        assert_eq!(run(&[b(true, 0x10)]), 1);
+        assert_eq!(run(&[b(true, 0x10), b(true, 0x20), b(true, 0x30)]), 3);
+        assert_eq!(
+            run(&[b(true, 0x10), b(true, 0x20), b(false, 0x30), b(true, 0x40)]),
+            2,
+            "stops at a BLAS"
+        );
+        assert_eq!(
+            run(&[b(true, 0x10), b(true, 0x20), b(true, 0x10), b(true, 0x30)]),
+            2,
+            "stops at a repeated destination"
+        );
+        assert_eq!(
+            run(&[b(true, 0x10), b(true, 0x10)]),
+            1,
+            "one address twice: one at a time"
+        );
     }
 }

@@ -1357,4 +1357,235 @@ mod tests {
         dev.free(&vb);
         k.vvl_check().unwrap();
     }
+
+    /// The batched step 5b (`VICTORY_VK_RT_TLAS_BATCH`): two TLASes over
+    /// different instance records, both remapped, then one barrier and one
+    /// build call over both (`build_tlases_from_buffers`). Each answers its
+    /// own ray queries (B swaps instances 0 and 2's console BLAS addresses,
+    /// so its instance 0 misses and its instance 2 hits). One destination
+    /// twice and a TLAS too small are refused before anything is recorded.
+    #[test]
+    fn vk_gpu_two_tlas_builds_in_one_call() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            eprintln!("SKIPPED: no ray query on this card");
+            return;
+        }
+        let d = &dev.device;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        const NA: u32 = 128;
+        const NB: u32 = 4;
+        let vb = dev
+            .buffer(
+                36,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                host,
+            )
+            .unwrap();
+        for (w, f) in vb
+            .words()
+            .iter_mut()
+            .zip([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0f32])
+        {
+            *w = f.to_bits();
+        }
+        let geometry = [Geometry {
+            vertices: vb.address,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_vertex: 2,
+            indices: None,
+            triangles: 1,
+            opaque: true,
+        }];
+        let src_buf = |n: u32| {
+            dev.buffer(
+                u64::from(n) * RECORD,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                host,
+            )
+            .unwrap()
+        };
+        let (src_a, src_b) = (src_buf(NA), src_buf(NB));
+        let dst_buf = |n: u32| {
+            dev.buffer(
+                u64::from(n) * RECORD,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+                host,
+            )
+            .unwrap()
+        };
+        let (dst_a, dst_b) = (dst_buf(NA), dst_buf(NB));
+        let out_a = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        let out_b = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+
+        let bytes: Vec<u8> = rayq_spv::RAYQ_COMP
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let module = dev.shader_module(&bytes).unwrap();
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<TracePush>() as u32)];
+        let mut rob = crate::shader::pipeline::robustness(false);
+        // SAFETY: valid create infos; `rob` and the module outlive the call.
+        let (layout, pipe) = unsafe {
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                    None,
+                )
+                .unwrap();
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main")
+                        .push_next(&mut rob),
+                )
+                .layout(layout)];
+            let pipe = d
+                .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
+                .map_err(|(_, e)| e)
+                .unwrap()[0];
+            (layout, pipe)
+        };
+
+        let pass = RemapPass::new(dev).unwrap();
+        let tlas_a = new_tlas(dev, NA).unwrap();
+        let tlas_b = new_tlas(dev, NB).unwrap();
+        let small = new_tlas(dev, 1).unwrap();
+        let mut scratch = BuildScratch::new(dev);
+        let console_blas = |i: u32| 0x0000_6000_0000_0000u64 + u64::from(i) * 0x200;
+        for i in 0..NA {
+            let r = console_record(i, console_blas(i));
+            src_a.words()[i as usize * 16..(i as usize + 1) * 16].copy_from_slice(&r);
+        }
+        let swap = |i: u32| match i {
+            0 => 2,
+            2 => 0,
+            i => i,
+        };
+        for i in 0..NB {
+            let r = console_record(i, console_blas(swap(i)));
+            src_b.words()[i as usize * 16..(i as usize + 1) * 16].copy_from_slice(&r);
+        }
+        // Refused before anything is recorded: one destination twice, and
+        // more instances than the storage holds.
+        fn one(t: &Accel, va: u64, n: u32) -> TlasFromBuffer<'_> {
+            TlasFromBuffer {
+                storage: t,
+                instances_va: va,
+                count: n,
+            }
+        }
+        let mut refused = None;
+        dev.once(|cb| {
+            refused = Some((
+                build_tlases_from_buffers(
+                    dev,
+                    cb,
+                    &mut scratch,
+                    &[
+                        one(&tlas_a, dst_a.address, NA),
+                        one(&tlas_a, dst_b.address, NB),
+                    ],
+                ),
+                build_tlases_from_buffers(dev, cb, &mut scratch, &[one(&small, dst_b.address, NB)]),
+            ));
+        })
+        .unwrap();
+        let (twice, over) = refused.unwrap();
+        assert!(twice.is_err(), "one destination twice in one call");
+        assert!(matches!(over, Err(Error::Exhausted(_))));
+        assert_eq!(scratch.bytes().0, 0, "a refused batch takes no scratch");
+
+        let mut table_buf = None;
+        let mut built = None;
+        dev.once(|cb| {
+            built = Some((|| -> Result<Accel> {
+                let blas = build_blas(dev, cb, &mut scratch, &geometry)?;
+                barrier(dev, cb);
+                let entries: Vec<(u64, u64)> = (0..NA)
+                    .filter(|&i| mapped(i))
+                    .map(|i| (console_blas(i), blas.address))
+                    .collect();
+                let t = RemapTable::build(&entries);
+                let tb = dev
+                    .buffer(t.bytes(), vk::BufferUsageFlags::STORAGE_BUFFER, host)
+                    .map_err(Error::Other)?;
+                t.write_to(tb.words());
+                pass.record(
+                    dev,
+                    cb,
+                    src_a.address,
+                    dst_a.address,
+                    tb.address,
+                    t.mask(),
+                    NA,
+                )?;
+                pass.record(
+                    dev,
+                    cb,
+                    src_b.address,
+                    dst_b.address,
+                    tb.address,
+                    t.mask(),
+                    NB,
+                )?;
+                RemapPass::barrier(dev, cb);
+                build_tlases_from_buffers(
+                    dev,
+                    cb,
+                    &mut scratch,
+                    &[
+                        one(&tlas_a, dst_a.address, NA),
+                        one(&tlas_b, dst_b.address, NB),
+                    ],
+                )?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas_a, &out_a);
+                trace(dev, cb, pipe, layout, &tlas_b, &out_b);
+                table_buf = Some(tb);
+                Ok(blas)
+            })());
+        })
+        .unwrap();
+        let blas = built.unwrap().unwrap();
+        let res = |out: &Buf| -> Vec<(u32, u32)> {
+            out.words().chunks_exact(2).map(|w| (w[0], w[1])).collect()
+        };
+        assert_eq!(res(&out_a), [(0, T10), (1, T10), MISS, (3, T10)]);
+        assert_eq!(res(&out_b), [MISS, (1, T10), (2, T10), (3, T10)]);
+
+        scratch.destroy(dev);
+        pass.destroy(dev);
+        destroy(dev, small);
+        destroy(dev, tlas_b);
+        destroy(dev, tlas_a);
+        destroy(dev, blas);
+        // SAFETY: the card is idle (`once` waits).
+        unsafe {
+            d.destroy_pipeline(pipe, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_shader_module(module, None);
+        }
+        dev.free(&table_buf.unwrap());
+        dev.free(&out_b);
+        dev.free(&out_a);
+        dev.free(&dst_b);
+        dev.free(&dst_a);
+        dev.free(&src_b);
+        dev.free(&src_a);
+        dev.free(&vb);
+        k.vvl_check().unwrap();
+    }
 }

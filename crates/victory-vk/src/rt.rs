@@ -1556,6 +1556,121 @@ pub fn build_tlas_from_buffer(
     )
 }
 
+/// One build of [`build_tlases_from_buffers`]: `count` instance records at
+/// `instances_va` (as [`build_tlas_from_buffer`] takes them) into `storage`.
+#[derive(Clone, Copy)]
+pub struct TlasFromBuffer<'a> {
+    pub storage: &'a Accel,
+    pub instances_va: vk::DeviceAddress,
+    pub count: u32,
+}
+
+/// What [`build_tlas_from_buffer`] checks of one build before it records
+/// anything: a top level, 16-byte aligned instance records, and storage
+/// with room for `count` instances.
+pub fn check_tlas_from_buffer(dev: &Device, t: &TlasFromBuffer<'_>) -> Result<()> {
+    if t.storage.ty != vk::AccelerationStructureTypeKHR::TOP_LEVEL {
+        return Err(Error::Other(
+            "build_tlases_from_buffers: not a top level".into(),
+        ));
+    }
+    if t.instances_va & 15 != 0 {
+        return Err(Error::Other(format!(
+            "build_tlases_from_buffers: instance address {:#x} not 16-byte aligned",
+            t.instances_va
+        )));
+    }
+    if tlas_sizes(dev, t.count)?.structure > t.storage.size {
+        return Err(Error::Exhausted(
+            "TLAS storage (instances over its capacity)",
+        ));
+    }
+    Ok(())
+}
+
+/// [`build_tlas_from_buffer`] for several TLASes at once: one
+/// `vkCmdBuildAccelerationStructuresKHR` call over all of them (the card
+/// overlaps the builds instead of running them one after another), each with
+/// its own scratch block. The destinations must be distinct (a race inside
+/// the one call otherwise; refused) and none may be read by another build of
+/// the call (top levels read only instance records and bottom levels). The
+/// caller's barrier makes the records visible to the build stage; the next
+/// reader needs [`barrier`]. An error records nothing.
+pub fn build_tlases_from_buffers(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    builds: &[TlasFromBuffer<'_>],
+) -> Result<()> {
+    if builds.is_empty() {
+        return Ok(());
+    }
+    let f = accel_fns(dev)?;
+    for (i, t) in builds.iter().enumerate() {
+        check_tlas_from_buffer(dev, t)?;
+        if builds[..i]
+            .iter()
+            .any(|o| o.storage.handle == t.storage.handle)
+        {
+            return Err(Error::Other(
+                "build_tlases_from_buffers: one destination built twice".into(),
+            ));
+        }
+    }
+    let geoms: Vec<[vk::AccelerationStructureGeometryKHR<'_>; 1]> = builds
+        .iter()
+        .map(|t| {
+            [vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                .geometry(vk::AccelerationStructureGeometryDataKHR {
+                    instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                        .array_of_pointers(false)
+                        .data(vk::DeviceOrHostAddressConstKHR {
+                            device_address: t.instances_va,
+                        }),
+                })]
+        })
+        .collect();
+    let mut at = Vec::with_capacity(builds.len());
+    for t in builds {
+        let need = tlas_sizes(dev, t.count)?.build_scratch;
+        at.push(scratch.scratch(dev, need)?);
+    }
+    let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> = builds
+        .iter()
+        .zip(&geoms)
+        .zip(&at)
+        .map(|((t, g), &a)| {
+            vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+                .flags(TLAS_FLAGS)
+                .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                .geometries(g)
+                .dst_acceleration_structure(t.storage.handle)
+                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: a })
+        })
+        .collect();
+    let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = builds
+        .iter()
+        .map(|t| {
+            [vk::AccelerationStructureBuildRangeInfoKHR {
+                primitive_count: t.count,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }]
+        })
+        .collect();
+    let range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+        ranges.iter().map(|r| r.as_slice()).collect();
+    // SAFETY: `cb` is recording outside a render pass; every instance buffer,
+    // scratch block and destination is valid and alive for this call, the
+    // scratch blocks are distinct (`scratch` bumps) and no destination is
+    // written twice (checked above).
+    unsafe { f.cmd_build_acceleration_structures(cb, &infos, &range_slices) };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
