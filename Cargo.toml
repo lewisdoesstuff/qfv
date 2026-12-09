@@ -48,6 +48,10 @@ twox-hash = { version = "2.1.5", default-features = false, features = ["std", "x
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate bindings (MIT; libdeflate-sys builds the vendored libdeflate C
+# sources with `cc`, no network, no other build-time work; audited 2026-12-09,
+# local/vk-libdeflate). DirectStorage's whole-buffer zlib inflate (dstorage.rs).
+libdeflater = { version = "1.27.0", default-features = false }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).

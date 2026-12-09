@@ -486,6 +486,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        // Logs the inflate engine once, at start.
+        inflate_fast();
         WORKERS.store(started, Ordering::Relaxed);
         scheduler.lock().workers = started;
     });
@@ -1681,12 +1683,23 @@ impl Lanes {
             } else {
                 String::new()
             };
+            // libdeflate's streams it refused and short ones, since start.
+            let inflate = if inflate_fast() {
+                format!(
+                    " libdeflate: retried={} short={}",
+                    INFLATE_RETRIED.load(Ordering::Relaxed),
+                    INFLATE_SHORT.load(Ordering::Relaxed)
+                )
+            } else {
+                String::new()
+            };
             tracing::info!(
-                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}",
+                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}",
                 info_elapsed.as_secs_f64(),
                 self.info.0,
                 self.info.1 as f64 / 1e6,
                 prof::info_line(info_elapsed),
+                inflate,
                 batch,
                 gpu
             );
@@ -2283,15 +2296,106 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. Bytes after the stream's trailer are
+/// ignored.
+///
+/// The engine is libdeflate unless `VICTORY_INFLATE` says otherwise
+/// ([`inflate_fast`]). libdeflate takes the whole stream at once (1.5-1.8x
+/// zlib-rs's MB/s on one thread, `inflate_engines_speed`); a stream it refuses is decoded
+/// again by zlib-rs, so every error, and every stream only zlib-rs takes,
+/// ends as it did before. One difference stays: on a stream that ends short
+/// of `out`, libdeflate may have written up to 47 bytes of scratch past the
+/// returned length (its fast loop copies whole words), where zlib-rs leaves
+/// them alone. Such streams are counted and logged once.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let (phase, bytes) = (prof::decode_phase(false), out.len());
+    let started = std::time::Instant::now();
+    let result = if inflate_fast() {
+        match inflate_libdeflate(source, out) {
+            Ok(n) => {
+                if n < out.len() {
+                    inflate_note_short(n, out.len());
+                }
+                Ok(n)
+            }
+            Err(error) => {
+                let n = INFLATE_RETRIED.fetch_add(1, Ordering::Relaxed);
+                let result = inflate_zlib(source, out);
+                if n == 0 {
+                    tracing::debug!(
+                        ?error,
+                        ?result,
+                        "dstorage: libdeflate refused a stream; zlib-rs retried it"
+                    );
+                }
+                result
+            }
+        }
+    } else {
+        inflate_zlib(source, out)
+    };
+    prof::add(phase, started.elapsed(), bytes);
+    result
+}
+
+/// Streams libdeflate refused, each then decoded by zlib-rs.
+static INFLATE_RETRIED: AtomicU64 = AtomicU64::new(0);
+/// Streams libdeflate decoded that ended short of their destination.
+static INFLATE_SHORT: AtomicU64 = AtomicU64::new(0);
+
+fn inflate_note_short(n: usize, len: usize) {
+    if INFLATE_SHORT.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            n,
+            len,
+            "dstorage: a zlib stream ended short of its destination (libdeflate)"
+        );
+    }
+}
+
+/// Whether DirectStorage inflates with libdeflate (`VICTORY_INFLATE` unset,
+/// empty or `fast`, the default) or with zlib-rs (`VICTORY_INFLATE=zlib`, or
+/// any other value). Read once; the first call logs the engine.
+fn inflate_fast() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        let fast = inflate_fast_from(std::env::var("VICTORY_INFLATE").ok().as_deref());
+        tracing::info!(
+            engine = if fast { "libdeflate" } else { "zlib-rs" },
+            "dstorage: inflate engine (VICTORY_INFLATE=fast|zlib)"
+        );
+        fast
+    })
+}
+
+/// [`inflate_fast`]'s reading of `VICTORY_INFLATE`.
+fn inflate_fast_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        v.is_empty() || v.eq_ignore_ascii_case("fast")
+    })
+}
+
+/// libdeflate's one-shot zlib inflate, with a decompressor per thread.
+fn inflate_libdeflate(
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<usize, libdeflater::DecompressionError> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.zlib_decompress(source, out))
+}
+
+/// zlib-rs's streaming inflate (`VICTORY_INFLATE=zlib`, and the retry when
+/// libdeflate refuses a stream).
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    let (phase, bytes) = (prof::decode_phase(false), out.len());
-    let started = std::time::Instant::now();
-    let result = INFLATE.with_borrow_mut(|state| {
+    INFLATE.with_borrow_mut(|state| {
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
@@ -2327,9 +2431,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
                 Err(INVALID_DATA)
             }
         }
-    });
-    prof::add(phase, started.elapsed(), bytes);
-    result
+    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -3594,5 +3696,274 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    fn compress_zlib_level(plain: &[u8], level: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(plain.len())];
+        let (packed, rc) =
+            zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(level));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
+    /// A small LCG: the same bytes on every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n.max(1)
+        }
+    }
+
+    /// Bytes like a mixed asset: runs, repeats of earlier text, a small
+    /// alphabet and some noise; zlib packs them about 2-4x.
+    fn mixed(n: usize, seed: u64) -> Vec<u8> {
+        let mut rng = Lcg(seed);
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            match rng.below(4) {
+                0 => {
+                    let b = rng.next() as u8;
+                    out.extend(std::iter::repeat_n(b, 1 + rng.below(40)));
+                }
+                1 if out.len() > 64 => {
+                    let back = 1 + rng.below(out.len().min(32_768));
+                    let at = out.len() - back;
+                    for i in 0..(3 + rng.below(200)) {
+                        out.push(out[at + i % back]);
+                    }
+                }
+                2 => {
+                    for _ in 0..rng.below(64) {
+                        out.push(b"etaoin shrdlu"[rng.below(13)]);
+                    }
+                }
+                _ => {
+                    for _ in 0..rng.below(16) {
+                        out.push(rng.next() as u8);
+                    }
+                }
+            }
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// What one engine made of a stream: its result and the bytes it wrote.
+    fn run_engine(
+        engine: fn(&[u8], &mut [u8]) -> Result<usize, HRESULT>,
+        source: &[u8],
+        len: usize,
+    ) -> (Result<usize, HRESULT>, Vec<u8>) {
+        let mut out = vec![0xC3u8; len];
+        let result = engine(source, &mut out);
+        let n = result.unwrap_or(0);
+        out.truncate(n);
+        (result, out)
+    }
+
+    fn libdeflate_only(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+        inflate_libdeflate(source, out).map_err(|_| INVALID_DATA)
+    }
+
+    /// Compares libdeflate alone, zlib-rs alone and `inflate` (libdeflate,
+    /// then zlib-rs on a refusal) on one stream and destination length.
+    /// `inflate` must match zlib-rs exactly; returns whether libdeflate
+    /// alone took a stream zlib-rs refuses (counted by the callers).
+    fn engines_agree(source: &[u8], len: usize, what: &str) -> bool {
+        let zlib = run_engine(inflate_zlib, source, len);
+        let fast = run_engine(libdeflate_only, source, len);
+        let both = run_engine(inflate, source, len);
+        if let Ok(n) = fast.0 {
+            // A stream libdeflate takes, zlib-rs takes the same way.
+            if zlib.0.is_ok() {
+                assert_eq!(zlib.0, Ok(n), "{what}: lengths");
+                assert!(zlib.1 == fast.1, "{what}: bytes differ");
+            }
+        }
+        assert_eq!(both.0, zlib.0, "{what}: inflate result vs zlib-rs");
+        assert!(both.1 == zlib.1, "{what}: inflate bytes vs zlib-rs");
+        fast.0.is_ok() && zlib.0.is_err()
+    }
+
+    #[test]
+    fn inflate_engine_switch_reads_fast_and_zlib() {
+        assert!(inflate_fast_from(None));
+        assert!(inflate_fast_from(Some("")));
+        assert!(inflate_fast_from(Some("fast")));
+        assert!(inflate_fast_from(Some(" FAST ")));
+        assert!(!inflate_fast_from(Some("zlib")));
+        assert!(!inflate_fast_from(Some("0")));
+        assert!(!inflate_fast_from(Some("libdeflate")));
+    }
+
+    #[test]
+    fn inflate_engines_agree_on_edge_cases() {
+        let mut lenient = 0;
+        let mut corpora: Vec<(String, Vec<u8>)> = vec![
+            ("empty".into(), Vec::new()),
+            ("one".into(), vec![42]),
+            ("pattern".into(), pattern(65_537)),
+            ("mixed".into(), mixed(300_000, 1)),
+            ("zeros".into(), vec![0; 1 << 20]),
+        ];
+        let mut rng = Lcg(7);
+        corpora.push((
+            "noise".into(),
+            (0..100_000).map(|_| rng.next() as u8).collect(),
+        ));
+        for (name, plain) in &corpora {
+            // Level 0 is stored blocks only; 1 and 9 many Huffman blocks.
+            for level in [0, 1, 6, 9] {
+                let packed = compress_zlib_level(plain, level);
+                let what = format!("{name} level {level}");
+                let n = plain.len();
+                // Exact, oversized, one short, empty destination.
+                for len in [n, n + 1, n + 4096, n.saturating_sub(1), 0] {
+                    lenient += engines_agree(&packed, len, &format!("{what} len {len}")) as usize;
+                }
+                let mut out = vec![0u8; n];
+                assert_eq!(inflate(&packed, &mut out), Ok(n), "{what}");
+                assert!(out == *plain, "{what}: bytes");
+                // Trailing bytes after the Adler-32 trailer are ignored.
+                for tail in [&[0u8][..], &[0xFF; 7][..], &packed[..packed.len().min(100)]] {
+                    let mut with_tail = packed.clone();
+                    with_tail.extend_from_slice(tail);
+                    lenient += engines_agree(&with_tail, n, &format!("{what} tail")) as usize;
+                    assert_eq!(inflate(&with_tail, &mut out), Ok(n), "{what} tail");
+                }
+                // Truncated anywhere.
+                let cuts: Vec<usize> = if packed.len() <= 64 {
+                    (0..packed.len()).collect()
+                } else {
+                    (0..64)
+                        .map(|_| rng.below(packed.len()))
+                        .chain([1, 2, 6, packed.len() - 1])
+                        .collect()
+                };
+                for cut in cuts {
+                    lenient +=
+                        engines_agree(&packed[..cut], n, &format!("{what} cut {cut}")) as usize;
+                    assert_eq!(
+                        inflate(&packed[..cut], &mut out),
+                        Err(INVALID_DATA),
+                        "{what} cut {cut}"
+                    );
+                }
+            }
+        }
+        // Headers: preset dictionary, a 64 KiB window, a bad check, not deflate.
+        let packed = compress_zlib(&pattern(1000));
+        for header in [[0x78, 0xBB], [0x88, 0x1C], [0x78, 0x9D], [0x79, 0x9C]] {
+            let mut bad = packed.clone();
+            bad[..2].copy_from_slice(&header);
+            lenient += engines_agree(&bad, 1000, &format!("header {header:02x?}")) as usize;
+        }
+        // Small windows in the header (CINFO 0..7) on a stream that reaches
+        // back 32 KiB.
+        let plain = mixed(100_000, 3);
+        let packed = compress_zlib_level(&plain, 9);
+        for cinfo in 0..8u16 {
+            let mut hdr = (cinfo << 12) | (8 << 8) | (2 << 6);
+            hdr += (31 - hdr % 31) % 31;
+            let mut bad = packed.clone();
+            bad[..2].copy_from_slice(&hdr.to_be_bytes());
+            lenient += engines_agree(&bad, plain.len(), &format!("cinfo {cinfo}")) as usize;
+        }
+        assert_eq!(lenient, 0, "streams libdeflate took and zlib-rs refused");
+    }
+
+    #[test]
+    fn inflate_engines_agree_on_corrupt_streams() {
+        let mut rng = Lcg(11);
+        let mut lenient = 0;
+        let mut checked = 0;
+        for (seed, level) in [(1u64, 1), (2, 6), (3, 9), (4, 0)] {
+            let plain = mixed(2_000 + 3_000 * seed as usize, seed);
+            let packed = compress_zlib_level(&plain, level);
+            let len = plain.len() + 64;
+            // Every byte, flipped one bit and wholly.
+            for at in 0..packed.len() {
+                for x in [1u8 << (at % 8), 0xFF] {
+                    let mut bad = packed.clone();
+                    bad[at] ^= x;
+                    lenient += engines_agree(&bad, len, &format!("flip {at}^{x:#x}")) as usize;
+                    checked += 1;
+                }
+            }
+            // Random multi-byte damage, with random destination lengths.
+            for i in 0..2_000 {
+                let mut bad = packed.clone();
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(bad.len());
+                    bad[at] = rng.next() as u8;
+                }
+                let dest = rng.below(len + 1);
+                lenient += engines_agree(&bad, dest, &format!("damage {i}")) as usize;
+                checked += 1;
+            }
+        }
+        // Wholly random streams behind a valid header.
+        for i in 0..5_000 {
+            let mut bad = vec![0x78, 0x9C];
+            bad.extend((0..rng.below(600)).map(|_| rng.next() as u8));
+            lenient += engines_agree(&bad, 4096, &format!("random {i}")) as usize;
+            checked += 1;
+        }
+        eprintln!("corrupt streams checked: {checked}, libdeflate-only accepts: {lenient}");
+        // `inflate` matched zlib-rs on every one (asserted per stream).
+    }
+
+    /// `cargo test -p victory-hle inflate_engines_speed -- --ignored --nocapture`:
+    /// MB/s of output for libdeflate and zlib-rs on one thread, on the test
+    /// exe's own bytes, mixed asset-like bytes and a regular pattern, packed in
+    /// 64 KiB and 1 MiB chunks at zlib levels 6 and 9.
+    #[test]
+    #[ignore]
+    fn inflate_engines_speed() {
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let exe = exe[..exe.len().min(16 << 20)].to_vec();
+        let corpora = [
+            ("exe", exe),
+            ("mixed", mixed(16 << 20, 5)),
+            ("pattern", pattern(16 << 20)),
+        ];
+        for (name, plain) in &corpora {
+            for chunk in [64 << 10, 1 << 20] {
+                for level in [6, 9] {
+                    let packs: Vec<(Vec<u8>, usize)> = plain
+                        .chunks(chunk)
+                        .map(|c| (compress_zlib_level(c, level), c.len()))
+                        .collect();
+                    let packed: usize = packs.iter().map(|p| p.0.len()).sum();
+                    let mut out = vec![0u8; chunk];
+                    let mut speed = |engine: fn(&[u8], &mut [u8]) -> Result<usize, HRESULT>| {
+                        let mut best = f64::MAX;
+                        for _ in 0..5 {
+                            let t = std::time::Instant::now();
+                            for (p, n) in &packs {
+                                assert_eq!(engine(p, &mut out[..*n]), Ok(*n));
+                            }
+                            best = best.min(t.elapsed().as_secs_f64());
+                        }
+                        plain.len() as f64 / 1e6 / best
+                    };
+                    let zlib = speed(inflate_zlib);
+                    let fast = speed(libdeflate_only);
+                    eprintln!(
+                        "{name:>8} chunk {:>4} KiB level {level}: ratio {:.2}  zlib-rs {zlib:7.0} MB/s  libdeflate {fast:7.0} MB/s  x{:.2}",
+                        chunk >> 10,
+                        plain.len() as f64 / packed as f64,
+                        fast / zlib
+                    );
+                }
+            }
+        }
     }
 }
