@@ -5107,6 +5107,7 @@ fn bake_flush(t: &Textures) {
     let before = (t.presence_backlog(), t.pending_swaps(), t.grow_candidates());
     let skipped = grows_only && t.grow_room_now() == 0 && t.pending_grows() == 0;
     if !skipped {
+        let mut grows_before = t.pending_grows();
         loop {
             let r = t.residency_step(wide);
             steps += 1;
@@ -5114,10 +5115,17 @@ fn bake_flush(t: &Textures) {
             rep.finished += r.finished;
             rep.failed += r.failed;
             let stop = if grows_only {
-                // Nothing more to wait for: no grow started by this step and
-                // none in flight (shrinks and moves do not count).
+                // The old rule, counting grows only (shrinks and moves do not
+                // keep the bake waiting): stop when no grow started, none
+                // finished this step and none is in flight. A step that
+                // finished grows goes on (run 1755: the boot bake's second
+                // step finished its 256 grows and started none, and stopped
+                // with 3,934 left; the next step would have started more).
                 let grows = t.pending_grows();
-                (t.presence_backlog() == 0 && grows == 0) || (r.grows == 0 && grows == 0)
+                let grows_finished = (grows_before + r.grows).saturating_sub(grows);
+                grows_before = grows;
+                (t.presence_backlog() == 0 && grows == 0)
+                    || (r.grows == 0 && grows_finished == 0 && grows == 0)
             } else {
                 (t.presence_backlog() == 0 && t.pending_swaps() == 0)
                     || (r.grows == 0 && r.finished == 0 && t.pending_swaps() == 0)
