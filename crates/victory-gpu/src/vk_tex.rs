@@ -1186,7 +1186,9 @@ struct Dead {
 /// Images to retire. `q` is a leaf lock (see the module doc).
 #[derive(Default)]
 pub(crate) struct DeadQueue {
-    q: Mutex<Vec<Dead>>,
+    /// Oldest first: a bounded drain ([`Textures::drain_dead`]) takes from
+    /// the front.
+    q: Mutex<std::collections::VecDeque<Dead>>,
     /// Textures' images in `q` (the counter; `created == live + dead_depth +
     /// retired`).
     depth: AtomicU64,
@@ -1303,7 +1305,7 @@ impl Drop for TexImage {
         };
         let replaced = self.replaced.load(Relaxed);
         let until = GpuEpoch(std::array::from_fn(|i| self.until[i].load(Relaxed)));
-        lock(&self.dead.q).push(Dead {
+        lock(&self.dead.q).push_back(Dead {
             tex,
             last: self.last.get().copied(),
             until,
@@ -2352,6 +2354,9 @@ struct Pending {
     /// Bytes a shrink frees once done (0 for a grow): counted against the
     /// pressure while the swap is in flight.
     freed: u64,
+    /// A grow (`to` finer than the image it replaces), not a shrink or a
+    /// move: [`bake_flush`] waits only for these.
+    grow: bool,
     /// Subresources the release hook handled for this texture in calls
     /// numbered above `seq0` (uploaded to the old image, or returned not
     /// done): outstanding for the new image at the swap.
@@ -2942,20 +2947,48 @@ impl Textures {
         weak.upgrade()
     }
 
-    /// Retires every dead texture: `card.retire(texture, last)` with the
-    /// `last` stored at Release, or `card.submitted()` read now for one
-    /// never released. Swaps the queue out under its leaf lock and calls the
-    /// card with nothing held. Returns how many. Title-thread entry points
-    /// (Release, `ExecuteCommandLists`, `Create*`) call it; never from a
-    /// `Retire` closure, the watcher or the hook.
+    /// Retires dead textures, oldest first, a bounded batch a call
+    /// ([`dead_batch`]: `VICTORY_VK_DEAD_BATCH`, 64, or an eighth of the
+    /// queue if that is more; 0: all). Title-thread entry points (Release,
+    /// `ExecuteCommandLists`, `Create*`, the residency step) call it, 20-40
+    /// times a frame, so a burst of thousands of drops is spread over a few
+    /// calls instead of one multi-ms stall (run 1749: `drain_dead_ms` up to
+    /// 2.1 s / 10 s in bursts). [`Self::drain_dead_all`] empties the queue.
     pub(crate) fn drain_dead(&self) -> usize {
+        self.drain_dead_up_to(dead_batch())
+    }
+
+    /// Retires every dead texture (shutdown, tests).
+    #[allow(dead_code)]
+    pub(crate) fn drain_dead_all(&self) -> usize {
+        self.drain_dead_up_to(usize::MAX)
+    }
+
+    /// Retires up to `batch` dead textures (or an eighth of the queue if
+    /// more; `usize::MAX`: all): `card.retire(texture, last)` with the `last`
+    /// stored at Release, or `card.submitted()` read now for one never
+    /// released. Takes them out of the queue under its leaf lock and calls
+    /// the card with nothing held. Returns how many textures (not replaced
+    /// images) retired. Never from a `Retire` closure, the watcher or the hook.
+    fn drain_dead_up_to(&self, batch: usize) -> usize {
         if self.dead.depth.load(Relaxed) + self.dead.depth_replaced.load(Relaxed) == 0 {
             return 0;
         }
         let Some(card) = self.card.get() else {
             return 0;
         };
-        let items = std::mem::take(&mut *lock(&self.dead.q));
+        let items: std::collections::VecDeque<Dead> = {
+            let mut q = lock(&self.dead.q);
+            let n = q.len();
+            // A backlog larger than 8 batches drains by an eighth a call, so
+            // it can never grow without bound.
+            let take = batch.max(n / 8);
+            if take >= n {
+                std::mem::take(&mut *q)
+            } else {
+                q.drain(..take).collect()
+            }
+        };
         let mut gone = Vec::with_capacity(items.len());
         for Dead {
             tex,
@@ -2992,11 +3025,14 @@ impl Textures {
             self.dead.depth.fetch_sub(1, Relaxed);
         }
         // A texture that dropped without a Release left its id lookup behind.
-        let mut table = lock(&self.table);
-        for id in &gone {
-            if table.by_id.get(id).is_some_and(|w| w.strong_count() == 0) {
-                table.by_id.remove(id);
-                table.pending.remove(id);
+        // (Only replaced images: the table is not taken.)
+        if !gone.is_empty() {
+            let mut table = lock(&self.table);
+            for id in &gone {
+                if table.by_id.get(id).is_some_and(|w| w.strong_count() == 0) {
+                    table.by_id.remove(id);
+                    table.pending.remove(id);
+                }
             }
         }
         gone.len()
@@ -4142,6 +4178,17 @@ impl Textures {
         lock(&self.resid).pending.len()
     }
 
+    /// Grow swaps between phase 1 and phase 2 (shrinks and moves left out).
+    pub(crate) fn pending_grows(&self) -> usize {
+        lock(&self.resid).pending.iter().filter(|p| p.grow).count()
+    }
+
+    /// The room a grow may take now (`TexCard::grow_room`; 0 with no card).
+    /// Presence grows start nothing without it ([`Self::presence_grows`]).
+    pub(crate) fn grow_room_now(&self) -> u64 {
+        self.card.get().map_or(0, |c| c.grow_room())
+    }
+
     /// One pass of the residency mechanism, within `budget` (module doc):
     ///
     /// 1. **Phase 2 first**, for pending swaps (oldest first) whose
@@ -4635,6 +4682,7 @@ impl Textures {
                 e_copy: GpuEpoch::default(),
                 to,
                 freed,
+                grow: to < from,
                 window: BTreeSet::new(),
                 not_done: Vec::new(),
             });
@@ -4861,6 +4909,22 @@ pub fn note_allocate_upload(bytes: u64) {
     global().note_allocate_upload(bytes);
 }
 
+/// The dead textures one [`Textures::drain_dead`] call retires at least
+/// (`VICTORY_VK_DEAD_BATCH`, 64; 0: all of them, the old drain).
+fn dead_batch() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("VICTORY_VK_DEAD_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(n) => n,
+            None => 64,
+        }
+    })
+}
+
 /// Lightweight `Create*` entry point (Wave 121): retires dead textures only,
 /// without running `residency_step()` on high-frequency streaming-thread
 /// `CreatePlacedResource` / `CreateCommittedResource` calls (~42 calls/frame
@@ -4928,7 +4992,7 @@ fn entry_steps(light: bool, mutate: bool) {
             if BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }
-            global().residency_step(StepBudget::DEFAULT);
+            global().residency_step(pressure_budget(global()).unwrap_or(StepBudget::DEFAULT));
         }
         let t2 = std::time::Instant::now();
         if light {
@@ -5008,14 +5072,30 @@ pub(crate) fn note_bake_draw() {
     }
 }
 
+/// Whether [`bake_flush`] waits for grows only (`VICTORY_VK_BAKE_GROWS_ONLY`,
+/// on; `=0`: the old loop, which waited for every swap).
+fn bake_grows_only() -> bool {
+    crate::toggled!("VICTORY_VK_BAKE_GROWS_ONLY", on)
+}
+
 /// Runs the residency step with a wide budget until the presence grows'
-/// backlog and the pending swaps are gone, or `VICTORY_BAKE_TEXTURES_MS`
-/// (1500; 0: never) has passed.
+/// backlog and the pending grows are gone, or no grow started and none is in
+/// flight, or `VICTORY_BAKE_TEXTURES_MS` (1500; 0: never) has passed.
+///
+/// main 12-09 (run 1749, canal-pan): with the card near its budget no
+/// presence grow can start (`grow_room() == 0`), yet the old loop ran until no
+/// swap at all was pending. Each wide step finished the shrinks the step
+/// before had started and started up to 256 more, so a bake draw held the
+/// title thread for 14-106 steps (26-847 ms) with `grows=0`. The bake only
+/// needs its sources' grows: shrinks, evictions and moves are left to the
+/// ordinary per-entry step. With no room and no grow in flight the wide step
+/// is not run at all.
 fn bake_flush(t: &Textures) {
     let (_, ms) = crate::draw::early_budgets();
     if ms == 0 {
         return;
     }
+    let grows_only = bake_grows_only();
     let start = std::time::Instant::now();
     let wide = StepBudget {
         max_items: 256,
@@ -5025,25 +5105,43 @@ fn bake_flush(t: &Textures) {
     let mut steps = 0u32;
     let mut rep = StepReport::default();
     let before = (t.presence_backlog(), t.pending_swaps(), t.grow_candidates());
-    loop {
-        let r = t.residency_step(wide);
-        steps += 1;
-        rep.grows += r.grows;
-        rep.finished += r.finished;
-        rep.failed += r.failed;
-        if (t.presence_backlog() == 0 && t.pending_swaps() == 0)
-            || (r.grows == 0 && r.finished == 0 && t.pending_swaps() == 0)
-        {
-            break;
+    let skipped = grows_only && t.grow_room_now() == 0 && t.pending_grows() == 0;
+    if !skipped {
+        let mut grows_before = t.pending_grows();
+        loop {
+            let r = t.residency_step(wide);
+            steps += 1;
+            rep.grows += r.grows;
+            rep.finished += r.finished;
+            rep.failed += r.failed;
+            let stop = if grows_only {
+                // The old rule, counting grows only (shrinks and moves do not
+                // keep the bake waiting): stop when no grow started, none
+                // finished this step and none is in flight. A step that
+                // finished grows goes on (run 1755: the boot bake's second
+                // step finished its 256 grows and started none, and stopped
+                // with 3,934 left; the next step would have started more).
+                let grows = t.pending_grows();
+                let grows_finished = (grows_before + r.grows).saturating_sub(grows);
+                grows_before = grows;
+                (t.presence_backlog() == 0 && grows == 0)
+                    || (r.grows == 0 && grows_finished == 0 && grows == 0)
+            } else {
+                (t.presence_backlog() == 0 && t.pending_swaps() == 0)
+                    || (r.grows == 0 && r.finished == 0 && t.pending_swaps() == 0)
+            };
+            if stop || start.elapsed() >= Duration::from_millis(ms) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        if start.elapsed() >= Duration::from_millis(ms) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
     }
+    let ms_taken = start.elapsed().as_millis() as u64;
+    BAKE_FLUSH_MAX_MS.fetch_max(ms_taken, Relaxed);
     tracing::info!(
-        ms = start.elapsed().as_millis() as u64,
+        ms = ms_taken,
         steps,
+        skipped,
         grows = rep.grows,
         finished = rep.finished,
         failed = rep.failed,
@@ -5052,9 +5150,66 @@ fn bake_flush(t: &Textures) {
         before_candidates = before.2,
         after_backlog = t.presence_backlog(),
         after_pending = t.pending_swaps(),
+        max_ms = BAKE_FLUSH_MAX_MS.load(Relaxed),
         "vk: the bake flush (VICTORY_BAKE_TEXTURES_MS)"
     );
 }
+
+/// The step budget for a title entry while the card is over its budget: at
+/// most once every [`PRESSURE_STEP_EVERY_MS`], `VICTORY_VK_PRESSURE_STEP_ITEMS`
+/// (32; 0: never) items in up to 1 ms, else `None` (the default step).
+///
+/// main 12-09 (run 1754): the old [`bake_flush`] stalls were also where most
+/// of the pressure shrinks ran (1749: 80,936 superseded shrinks, 107k shrinks
+/// in all; with the flush skipped: 14,560 and 32k, and the card ended 1 GB
+/// further over its budget). The default step (4 items, 0.2 ms) spends its
+/// items on phase 2 and the presence grows first, so the shrinks starve. This
+/// gives the shrinks the same throughput as a steady trickle (≤ 1 ms every
+/// 4 ms of entries, never a multi-ms stall).
+fn pressure_budget(t: &Textures) -> Option<StepBudget> {
+    static ITEMS: OnceLock<usize> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let items = *ITEMS.get_or_init(|| {
+        std::env::var("VICTORY_VK_PRESSURE_STEP_ITEMS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32)
+    });
+    if items == 0 {
+        return None;
+    }
+    // Milliseconds since the first call, +1 so 0 means "never".
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_MS.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < PRESSURE_STEP_EVERY_MS {
+        return None;
+    }
+    if t.card.get().is_none_or(|c| c.pressure() == 0) {
+        return None;
+    }
+    if LAST_MS
+        .compare_exchange(last, now, Relaxed, Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    Some(StepBudget {
+        max_items: items,
+        max_time: Duration::from_millis(1),
+        max_grow_bytes: StepBudget::DEFAULT.max_grow_bytes,
+    })
+}
+
+/// How often a title entry may run the wider pressure step ([`pressure_budget`]).
+const PRESSURE_STEP_EVERY_MS: u64 = 4;
+
+/// The longest [`bake_flush`] so far, ms (its log line carries it).
+static BAKE_FLUSH_MAX_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Once a period (`VICTORY_VK_HOSTMEM_SECS`, default 15 s: the same knob as
 /// the host-memory line, so a short run still shows it), from

@@ -3,6 +3,9 @@
 //! (`VICTORY_ALIAS_TARGETS` saves ~1 GB on D3D12; built after M2's first
 //! picture gate, interface now). Package: WP-14 (needs WP-03).
 
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
+
 use ash::vk;
 
 use crate::device::Device;
@@ -37,6 +40,42 @@ struct Block {
     used: u64,
     /// Size class of the places it takes (`class_of`; 12-03).
     class: u8,
+    /// The longest range in `free` (0 if none): a block with
+    /// `max_free < size` cannot take the place, without a look at `free`.
+    max_free: u64,
+}
+
+impl Block {
+    /// Recomputes `max_free` from `free` (after a take or a give-back).
+    fn refresh_max_free(&mut self) {
+        self.max_free = self.free.iter().map(|&(_, l)| l).max().unwrap_or(0);
+    }
+
+    /// Whether some free range holds `size` bytes at an `align`-aligned
+    /// offset (what `take_range` would find).
+    fn fits(&self, size: u64, align: u64) -> bool {
+        if self.max_free < size {
+            return false;
+        }
+        // The aligned start is at most `align - 1` into a range.
+        if self.max_free >= size.saturating_add(align - 1) {
+            return true;
+        }
+        self.free
+            .iter()
+            .any(|&(off, len)| len >= size && align_up(off, align) + size <= off + len)
+    }
+}
+
+/// `off` rounded up to a multiple of `align` (a mask for the powers of two
+/// Vulkan reports; a division otherwise).
+#[inline]
+fn align_up(off: u64, align: u64) -> u64 {
+    if align.is_power_of_two() {
+        (off + align - 1) & !(align - 1)
+    } else {
+        off.div_ceil(align) * align
+    }
 }
 
 /// `VICTORY_VK_ARENA_FIT=first`: first fit over every block, as before
@@ -88,6 +127,17 @@ pub struct ImageArena {
     quarantine: Vec<(vk::DeviceMemory, u64, std::time::Instant)>,
     /// Wave 10: physical-page aliasing pool for transient render targets.
     alias: AliasPool,
+    /// main 12-09 (WPR 1750: `alloc` was the process's top self-time
+    /// function, a walk of every block and every free range under the
+    /// arena's lock): the standard blocks of each (memory type, size class),
+    /// fullest first and then by index, as `alloc` prefers them.
+    by_class: HashMap<(u32, u8), BTreeSet<(Reverse<u64>, u32)>>,
+    /// The empty standard blocks, by (bytes, index): a warm spare of the
+    /// wanted block size takes a place of any class.
+    empty: BTreeSet<(u64, u32)>,
+    /// Slots of `blocks` that are `None`, lowest first (`insert` reuses the
+    /// lowest).
+    vacant: BTreeSet<u32>,
 }
 
 /// Main 12-04 (Wave 8): block size for `class_small` (`< 1 MiB` textures),
@@ -149,6 +199,9 @@ impl ImageArena {
             draining: Vec::new(),
             quarantine: Vec::new(),
             alias: AliasPool::new(),
+            by_class: HashMap::new(),
+            empty: BTreeSet::new(),
+            vacant: BTreeSet::new(),
         }
     }
 
@@ -233,14 +286,26 @@ impl ImageArena {
                 dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
             })
             .ok_or(Error::Unsupported("no device-local memory for this image"))?;
-        let size = req.size;
-        let align = req.alignment.max(1);
+        self.alloc_with(ty, req.size, req.alignment.max(1), |ty, bytes| {
+            allocate(dev, ty, bytes)
+        })
+    }
+
+    /// `alloc` for memory type `ty`, with the driver's allocation as
+    /// `allocate(ty, bytes)` (a test's fake has no device).
+    fn alloc_with(
+        &mut self,
+        ty: u32,
+        size: u64,
+        align: u64,
+        mut allocate: impl FnMut(u32, u64) -> Result<vk::DeviceMemory>,
+    ) -> Result<ImagePlace> {
         // A request that cannot fit in a block with its alignment slack, or
         // meets `dedicated_min()` (Wave 7: large textures return 100% of VRAM
         // on shrink/free with zero arena fragmentation), gets its own memory.
         let ded_min = dedicated_min();
         if size.saturating_add(align - 1) > self.block_bytes || (ded_min > 0 && size >= ded_min) {
-            let memory = allocate(dev, ty, size)?;
+            let memory = allocate(ty, size)?;
             let block = self.insert(Block {
                 memory,
                 bytes: size,
@@ -249,6 +314,7 @@ impl ImageArena {
                 free: Vec::new(),
                 used: size,
                 class: 3,
+                max_free: 0,
             });
             self.driver_bytes += size;
             self.in_use += size;
@@ -260,17 +326,118 @@ impl ImageArena {
                 block: block as u32,
             });
         }
+        let (class, target_block_bytes) = self.class_and_target(size);
+        self.say_shape();
+        // The fullest non-draining block of this type and class that fits
+        // (or first fit by index with VICTORY_VK_ARENA_FIT=first), else an
+        // empty warm block of `target_block_bytes`, else a new block.
+        let pick = if first_fit() {
+            self.pick_linear(ty, class, size, align, target_block_bytes)
+        } else {
+            self.pick(ty, class, size, align, target_block_bytes)
+        };
+        let (bi, offset) =
+            match pick.and_then(|bi| Some((bi, self.take_in(bi, class, size, align)?))) {
+                Some(hit) => hit,
+                None => {
+                    let block_sz = target_block_bytes.max(size.saturating_add(align - 1));
+                    let memory = allocate(ty, block_sz)?;
+                    let bi = self.insert(Block {
+                        memory,
+                        bytes: block_sz,
+                        ty,
+                        dedicated: false,
+                        free: vec![(0, block_sz)],
+                        used: 0,
+                        class,
+                        max_free: block_sz,
+                    });
+                    self.driver_bytes += block_sz;
+                    // The block is empty and at least `size + align - 1` bytes,
+                    // so the first fit always succeeds.
+                    let offset = self
+                        .take_in(bi, class, size, align)
+                        .expect("fresh block holds a request that fits a block");
+                    (bi, offset)
+                }
+            };
+        self.in_use += size;
+        crate::vram::placed(size as i64);
+        Ok(ImagePlace {
+            memory: self.blocks[bi]
+                .as_ref()
+                .expect("found block is live")
+                .memory,
+            offset,
+            size,
+            block: bi as u32,
+        })
+    }
+
+    /// A standard place's size class and the size of a block made for it.
+    fn class_and_target(&self, size: u64) -> (u8, u64) {
         let class = class_of(size);
-        let target_block_bytes = if (class == 0 || class == 1) && !first_fit() {
+        let target = if (class == 0 || class == 1) && !first_fit() {
             small_block_bytes(self.block_bytes)
         } else {
             self.block_bytes
         };
-        self.say_shape();
-        // Single-pass zero-alloc selection: pick the fullest non-draining block
-        // of this type and class that fits (or first-fit by index when
-        // VICTORY_VK_ARENA_FIT=first). Falls back to an empty warm block of
-        // `target_block_bytes` if no partially-filled block fits.
+        (class, target)
+    }
+
+    /// Whether standard block `i` may take a place of `class`: its own class,
+    /// or empty and of the block size such a place gets (the warm spare).
+    fn admits(b: &Block, class: u8, target: u64) -> bool {
+        b.class == class || (b.used == 0 && b.bytes == target)
+    }
+
+    fn is_draining(&self, i: usize) -> bool {
+        !self.draining.is_empty() && self.draining.contains(&(i as u32))
+    }
+
+    /// The block `alloc` puts a place in, through the indexes: the fullest
+    /// standard block of `(ty, class)` that fits and is not draining (ties:
+    /// the lowest index); if that is an empty one, or none fits, the lowest
+    /// index among it and the empty blocks of `target` bytes of `ty`. The
+    /// same block as [`Self::pick_linear`].
+    fn pick(&self, ty: u32, class: u8, size: u64, align: u64, target: u64) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        if let Some(set) = self.by_class.get(&(ty, class)) {
+            for &(Reverse(used), i) in set {
+                let i = i as usize;
+                let b = self.blocks[i].as_ref().expect("indexed block is live");
+                if b.bytes - b.used < size || self.is_draining(i) || !b.fits(size, align) {
+                    continue;
+                }
+                if used > 0 {
+                    // Fuller than any empty spare.
+                    return Some(i);
+                }
+                best = Some(i);
+                break;
+            }
+        }
+        // An empty block of `target` bytes takes any class; the lowest index
+        // wins among the empty ones.
+        for &(_, i) in self.empty.range((target, 0)..=(target, u32::MAX)) {
+            let i = i as usize;
+            if best.is_some_and(|b| b <= i) {
+                break;
+            }
+            let b = self.blocks[i].as_ref().expect("indexed block is live");
+            if b.ty != ty || b.bytes < size || self.is_draining(i) || !b.fits(size, align) {
+                continue;
+            }
+            best = Some(i);
+            break;
+        }
+        best
+    }
+
+    /// The walk over every block that `alloc` did before 12-09 (and does
+    /// with `VICTORY_VK_ARENA_FIT=first`): the fullest qualifying block, ties
+    /// to the lowest index, or the first by index under first fit.
+    fn pick_linear(&self, ty: u32, class: u8, size: u64, align: u64, target: u64) -> Option<usize> {
         let use_first = first_fit();
         let mut best: Option<(usize, u64)> = None;
         for (i, s) in self.blocks.iter().enumerate() {
@@ -278,69 +445,88 @@ impl ImageArena {
             if b.dedicated || b.ty != ty || b.bytes - b.used < size {
                 continue;
             }
-            if b.class != class && !(b.used == 0 && b.bytes == target_block_bytes) {
+            if !Self::admits(b, class, target) {
                 continue;
             }
             if !use_first && best.is_some_and(|(_, used)| b.used <= used) {
                 continue;
             }
-            if !self.draining.is_empty() && self.draining.contains(&(i as u32)) {
+            if self.is_draining(i) {
                 continue;
             }
-            let fits = b.free.iter().any(|&(off, len)| {
-                let at = off.div_ceil(align) * align;
-                at + size <= off + len
-            });
-            if fits {
+            if b.fits(size, align) {
                 best = Some((i, b.used));
                 if use_first {
                     break;
                 }
             }
         }
-        let mut found = None;
-        if let Some((bi, _)) = best {
-            if let Some(b) = self.blocks[bi].as_mut()
-                && let Some(offset) = take_range(&mut b.free, size, align)
-            {
-                // An empty block (the warm spare) joins this class.
-                b.class = class;
-                found = Some((bi, offset));
+        best.map(|(i, _)| i)
+    }
+
+    /// Takes a place of `size` at `align` in standard block `bi`, which
+    /// joins `class` (an empty spare may come from another), keeping the
+    /// indexes. `None` if it does not fit.
+    fn take_in(&mut self, bi: usize, class: u8, size: u64, align: u64) -> Option<u64> {
+        let (ty, old_class, old_used) = {
+            let b = self.blocks[bi].as_ref()?;
+            (b.ty, b.class, b.used)
+        };
+        let offset = {
+            let b = self.blocks[bi].as_mut().expect("checked above");
+            let offset = take_range(&mut b.free, size, align)?;
+            b.used += size;
+            b.class = class;
+            b.refresh_max_free();
+            offset
+        };
+        self.unindex(bi, ty, old_class, old_used);
+        self.index(bi);
+        Some(offset)
+    }
+
+    /// Adds standard block `bi` (as it is now) to the indexes.
+    fn index(&mut self, bi: usize) {
+        let b = self.blocks[bi].as_ref().expect("indexing a live block");
+        if b.dedicated {
+            return;
+        }
+        let (ty, class, used, bytes) = (b.ty, b.class, b.used, b.bytes);
+        self.by_class
+            .entry((ty, class))
+            .or_default()
+            .insert((Reverse(used), bi as u32));
+        if used == 0 {
+            self.empty.insert((bytes, bi as u32));
+        }
+    }
+
+    /// Takes standard block `bi` out of the indexes, under the type, class
+    /// and use it was indexed with.
+    fn unindex(&mut self, bi: usize, ty: u32, class: u8, used: u64) {
+        if let Some(set) = self.by_class.get_mut(&(ty, class)) {
+            set.remove(&(Reverse(used), bi as u32));
+            if set.is_empty() {
+                self.by_class.remove(&(ty, class));
             }
         }
-        let (bi, offset) = match found {
-            Some(hit) => hit,
-            None => {
-                let block_sz = target_block_bytes.max(size.saturating_add(align - 1));
-                let memory = allocate(dev, ty, block_sz)?;
-                let bi = self.insert(Block {
-                    memory,
-                    bytes: block_sz,
-                    ty,
-                    dedicated: false,
-                    free: vec![(0, block_sz)],
-                    used: 0,
-                    class,
-                });
-                self.driver_bytes += block_sz;
-                let b = self.blocks[bi].as_mut().expect("block just inserted");
-                // The block is empty and at least `size + align - 1` bytes,
-                // so the first fit always succeeds.
-                let offset = take_range(&mut b.free, size, align)
-                    .expect("fresh block holds a request that fits a block");
-                (bi, offset)
-            }
+        if used == 0 {
+            let bytes = self.blocks[bi].as_ref().map_or(0, |b| b.bytes);
+            self.empty.remove(&(bytes, bi as u32));
+        }
+    }
+
+    /// Takes block `bi` out of the arena (its slot is free again).
+    fn remove_block(&mut self, bi: usize) -> Block {
+        let (ty, class, used, dedicated) = {
+            let b = self.blocks[bi].as_ref().expect("removing a live block");
+            (b.ty, b.class, b.used, b.dedicated)
         };
-        let b = self.blocks[bi].as_mut().expect("found block is live");
-        b.used += size;
-        self.in_use += size;
-        crate::vram::placed(size as i64);
-        Ok(ImagePlace {
-            memory: b.memory,
-            offset,
-            size,
-            block: bi as u32,
-        })
+        if !dedicated {
+            self.unindex(bi, ty, class, used);
+        }
+        self.vacant.insert(bi as u32);
+        self.blocks[bi].take().expect("checked above")
     }
 
     /// Wave 10: allocates 64 KiB sparse tiles from [`AliasPool`] keyed by the
@@ -388,6 +574,14 @@ impl ImageArena {
             self.alias.free(place.offset);
             return;
         }
+        if let Some((memory, bytes)) = self.give_place(place) {
+            self.let_go(dev, memory, bytes);
+        }
+    }
+
+    /// `free` of a block place, without the driver: returns the memory of a
+    /// block that is to go back (dedicated, or a second empty spare).
+    fn give_place(&mut self, place: ImagePlace) -> Option<(vk::DeviceMemory, u64)> {
         let bi = place.block as usize;
         let b = self
             .blocks
@@ -398,14 +592,18 @@ impl ImageArena {
         self.in_use -= place.size;
         crate::vram::placed(-(place.size as i64));
         if b.dedicated {
-            let block = self.blocks[bi].take().expect("checked above");
-            self.let_go(dev, block.memory, block.bytes);
-            return;
+            let block = self.remove_block(bi);
+            return Some((block.memory, block.bytes));
         }
+        let (ty, class, old_used) = (b.ty, b.class, b.used);
         give_back(&mut b.free, place.offset, place.size);
         b.used -= place.size;
-        if b.used != 0 {
-            return;
+        b.refresh_max_free();
+        let (used, my_bytes) = (b.used, b.bytes);
+        self.unindex(bi, ty, class, old_used);
+        self.index(bi);
+        if used != 0 {
+            return None;
         }
         self.draining.retain(|&d| d as usize != bi);
         // `VICTORY_VK_ARENA_KEEP_EMPTY=1` (diagnostic, main 12-04, runs
@@ -413,20 +611,19 @@ impl ImageArena {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *KEEP.get_or_init(|| std::env::var("VICTORY_VK_ARENA_KEEP_EMPTY").as_deref() == Ok("1"))
         {
-            return;
+            return None;
         }
         // An empty standard block stays warm as the one spare of its block
         // size; any further empty block goes back to the driver.
-        let my_bytes = b.bytes;
-        let spare_elsewhere = self.blocks.iter().enumerate().any(|(i, s)| {
-            i != bi
-                && s.as_ref()
-                    .is_some_and(|o| !o.dedicated && o.used == 0 && o.bytes == my_bytes)
-        });
+        let spare_elsewhere = self
+            .empty
+            .range((my_bytes, 0)..=(my_bytes, u32::MAX))
+            .any(|&(_, i)| i as usize != bi);
         if spare_elsewhere {
-            let block = self.blocks[bi].take().expect("checked above");
-            self.let_go(dev, block.memory, block.bytes);
+            let block = self.remove_block(bi);
+            return Some((block.memory, block.bytes));
         }
+        None
     }
 
     /// Every 30 s: the standard blocks by fill, and the free bytes in them.
@@ -483,15 +680,20 @@ impl ImageArena {
         (self.driver_bytes, self.in_use)
     }
 
-    /// Puts `b` in a free slot (or a new one) and returns its index.
+    /// Puts `b` in the lowest free slot (or a new one), indexes it and
+    /// returns its index.
     fn insert(&mut self, b: Block) -> usize {
-        if let Some(i) = self.blocks.iter().position(Option::is_none) {
+        let i = if let Some(i) = self.vacant.pop_first() {
+            let i = i as usize;
+            debug_assert!(self.blocks[i].is_none());
             self.blocks[i] = Some(b);
             i
         } else {
             self.blocks.push(Some(b));
             self.blocks.len() - 1
-        }
+        };
+        self.index(i);
+        i
     }
 }
 
@@ -526,19 +728,26 @@ fn release(dev: &ash::Device, memory: vk::DeviceMemory, bytes: u64) {
 fn take_range(free: &mut Vec<(u64, u64)>, size: u64, align: u64) -> Option<u64> {
     for i in 0..free.len() {
         let (off, len) = free[i];
+        if len < size {
+            continue;
+        }
         let end_of_range = off + len;
-        let at = off.div_ceil(align) * align;
+        let at = align_up(off, align);
         if at + size > end_of_range {
             continue;
         }
-        let mut pieces = Vec::with_capacity(2);
-        if at > off {
-            pieces.push((off, at - off));
+        let before = (at > off).then_some((off, at - off));
+        let after = (at + size < end_of_range).then_some((at + size, end_of_range - at - size));
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                free[i] = b;
+                free.insert(i + 1, a);
+            }
+            (Some(p), None) | (None, Some(p)) => free[i] = p,
+            (None, None) => {
+                free.remove(i);
+            }
         }
-        if at + size < end_of_range {
-            pieces.push((at + size, end_of_range - at - size));
-        }
-        free.splice(i..=i, pieces);
         return Some(at);
     }
     None
@@ -770,8 +979,256 @@ impl AliasPool {
 mod tests {
     use ash::vk;
 
-    use super::{ImageArena, ImagePlace};
+    use std::cmp::Reverse;
+
+    use ash::vk::Handle;
+
+    use super::{ImageArena, ImagePlace, align_up, dedicated_min, take_range};
     use crate::testkit::Kit;
+
+    impl ImageArena {
+        /// Every index agrees with the blocks, and every `max_free` with its
+        /// block's free list.
+        fn check_indexes(&self) {
+            let mut std_blocks = 0usize;
+            let mut empties = 0usize;
+            for (i, s) in self.blocks.iter().enumerate() {
+                assert_eq!(
+                    s.is_none(),
+                    self.vacant.contains(&(i as u32)),
+                    "slot {i}: vacant set"
+                );
+                let Some(b) = s else { continue };
+                let longest = b.free.iter().map(|&(_, l)| l).max().unwrap_or(0);
+                assert_eq!(b.max_free, longest, "block {i}: max_free");
+                if b.dedicated {
+                    continue;
+                }
+                std_blocks += 1;
+                assert!(
+                    self.by_class
+                        .get(&(b.ty, b.class))
+                        .is_some_and(|s| s.contains(&(Reverse(b.used), i as u32))),
+                    "block {i}: not in its class index"
+                );
+                assert_eq!(
+                    b.used == 0,
+                    self.empty.contains(&(b.bytes, i as u32)),
+                    "block {i}: empty set"
+                );
+                if b.used == 0 {
+                    empties += 1;
+                }
+            }
+            let indexed: usize = self.by_class.values().map(|s| s.len()).sum();
+            assert_eq!(indexed, std_blocks, "class index size");
+            assert_eq!(self.empty.len(), empties, "empty set size");
+            assert!(
+                self.vacant
+                    .iter()
+                    .all(|&v| (v as usize) < self.blocks.len()),
+                "vacant past the end"
+            );
+        }
+    }
+
+    fn fake_memory(n: &mut u64) -> super::Result<vk::DeviceMemory> {
+        *n += 1;
+        Ok(vk::DeviceMemory::from_raw(*n))
+    }
+
+    #[test]
+    fn align_up_matches_div_ceil() {
+        for align in [1u64, 2, 256, 4096, 65536, 3, 768, 1000] {
+            for off in [0u64, 1, 255, 256, 257, 4095, 4096, 65535, 65537, 1 << 30] {
+                assert_eq!(
+                    align_up(off, align),
+                    off.div_ceil(align) * align,
+                    "{off} {align}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn take_range_keeps_the_pieces_around_an_aligned_place() {
+        let mut free = vec![(100, 1000)];
+        assert_eq!(take_range(&mut free, 200, 256), Some(256));
+        assert_eq!(free, vec![(100, 156), (456, 644)]);
+        assert_eq!(take_range(&mut free, 644, 8), Some(456));
+        assert_eq!(free, vec![(100, 156)]);
+        assert_eq!(take_range(&mut free, 157, 1), None);
+        assert_eq!(take_range(&mut free, 156, 4), Some(100));
+        assert!(free.is_empty());
+    }
+
+    /// `max_free` follows takes and give-backs, and a block whose longest
+    /// range is too short is passed over without its list being read.
+    #[test]
+    fn max_free_is_kept_and_short_blocks_are_skipped() {
+        let mut arena = ImageArena::new(16 << 20);
+        let mut n = 0;
+        let a = arena
+            .alloc_with(0, 64 << 10, 256, |_, _| fake_memory(&mut n))
+            .unwrap();
+        let bi = a.block as usize;
+        let small = arena.blocks[bi].as_ref().unwrap().bytes;
+        assert_eq!(
+            arena.blocks[bi].as_ref().unwrap().max_free,
+            small - (64 << 10)
+        );
+        let b = arena
+            .alloc_with(0, 64 << 10, 256, |_, _| fake_memory(&mut n))
+            .unwrap();
+        assert_eq!(b.block, a.block, "the same class block takes the second");
+        arena.check_indexes();
+        // Free the first: two ranges, the longest is the tail.
+        assert!(arena.give_place(a).is_none());
+        let blk = arena.blocks[bi].as_ref().unwrap();
+        assert_eq!(blk.free.len(), 2);
+        assert_eq!(blk.max_free, small - (128 << 10));
+        // The fast path: the longest range fits with any alignment slack.
+        assert!(blk.fits(64 << 10, 65536));
+        // Too long for any range: skipped on `max_free` alone.
+        assert!(!blk.fits(small, 1));
+        // A range just long enough only at the right alignment.
+        let mut odd = super::Block {
+            memory: vk::DeviceMemory::null(),
+            bytes: 8192,
+            ty: 0,
+            dedicated: false,
+            free: vec![(100, 4096)],
+            used: 4096,
+            class: 0,
+            max_free: 0,
+        };
+        odd.refresh_max_free();
+        assert_eq!(odd.max_free, 4096);
+        // Fast path (longest >= size + align - 1), the walk, and a miss.
+        assert!(odd.fits(3996, 1) && odd.fits(3840, 256));
+        assert!(odd.fits(3940, 256), "fits only at the aligned 256");
+        assert!(!odd.fits(3997, 256));
+        arena.check_indexes();
+        assert!(
+            arena.give_place(b).is_none(),
+            "the one empty block stays warm"
+        );
+        arena.check_indexes();
+    }
+
+    /// The fullest block of the class that fits takes the place, and an
+    /// empty spare of the wanted size takes a place of another class.
+    #[test]
+    fn fullest_block_first_and_a_spare_crosses_classes() {
+        let mut arena = ImageArena::new(16 << 20);
+        let mut n = 0;
+        let mut al = |arena: &mut ImageArena, size: u64| {
+            arena
+                .alloc_with(0, size, 256, |_, _| fake_memory(&mut n))
+                .unwrap()
+        };
+        // Two class-1 (small) blocks: fill the first, then force a second.
+        let small = super::small_block_bytes(16 << 20);
+        let per = small / (512 << 10);
+        let first: Vec<_> = (0..per).map(|_| al(&mut arena, 512 << 10)).collect();
+        let second = al(&mut arena, 512 << 10);
+        assert_ne!(second.block, first[0].block);
+        // Room in the first again, less full than the second? No: the first
+        // has per-1 places, the second 1, so the first is fuller.
+        let freed = first[1];
+        assert!(arena.give_place(freed).is_none());
+        let next = al(&mut arena, 512 << 10);
+        assert_eq!(next.block, first[0].block, "the fuller block wins");
+        // Empty the second block: it stays as the warm spare...
+        assert!(arena.give_place(second).is_none());
+        arena.check_indexes();
+        // ...and a tiny (class 0) place takes it, since no class-0 block exists.
+        let tiny = al(&mut arena, 4 << 10);
+        assert_eq!(tiny.block, second.block, "the spare joins class 0");
+        assert_eq!(arena.blocks[tiny.block as usize].as_ref().unwrap().class, 0);
+        arena.check_indexes();
+    }
+
+    /// Random churn over two memory types and every class: the indexed pick
+    /// is the old walk's block every time, the indexes stay right, and
+    /// places never overlap.
+    #[test]
+    fn indexed_pick_matches_the_linear_walk_under_churn() {
+        let mut arena = ImageArena::new(16 << 20);
+        let mut live: Vec<ImagePlace> = Vec::new();
+        let mut handles = 0u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let ded = dedicated_min();
+        let mut compared = 0u32;
+        for round in 0..30_000 {
+            if round % 1009 == 0 {
+                let n = (next() % 4) as usize;
+                arena.pick_drain(0, 90, n);
+            }
+            if live.len() < 600 && (next() % 5 < 3 || live.is_empty()) {
+                let ty = (next() % 2) as u32;
+                let size = match next() % 8 {
+                    0..=2 => 256 * (1 + next() % 512),
+                    3..=5 => 4096 * (1 + next() % 256),
+                    6 => 65536 * (1 + next() % 80),
+                    _ => (1 << 20) * (1 + next() % 20),
+                };
+                let align = [256u64, 4096, 65536, 1 << 20][(next() % 4) as usize];
+                let dedicated =
+                    size.saturating_add(align - 1) > arena.block_bytes || (ded > 0 && size >= ded);
+                let (class, target) = arena.class_and_target(size);
+                let want = arena.pick_linear(ty, class, size, align, target);
+                let got = arena.pick(ty, class, size, align, target);
+                if !dedicated {
+                    assert_eq!(
+                        got, want,
+                        "round {round}: size {size} align {align} ty {ty}"
+                    );
+                    compared += 1;
+                }
+                let p = arena
+                    .alloc_with(ty, size, align, |_, _| fake_memory(&mut handles))
+                    .unwrap();
+                if !dedicated && let Some(w) = want {
+                    assert_eq!(p.block as usize, w, "round {round}: placed elsewhere");
+                }
+                assert_eq!(p.offset % align, 0, "round {round}: misaligned");
+                for q in &live {
+                    if q.memory == p.memory {
+                        assert!(
+                            p.offset + p.size <= q.offset || q.offset + q.size <= p.offset,
+                            "round {round}: overlap"
+                        );
+                    }
+                }
+                live.push(p);
+            } else {
+                let i = (next() % live.len() as u64) as usize;
+                let _ = arena.give_place(live.swap_remove(i));
+            }
+            if round % 7 == 0 {
+                arena.check_indexes();
+            }
+            let (_, used) = arena.counters();
+            assert_eq!(
+                used,
+                live.iter().map(|p| p.size).sum::<u64>(),
+                "round {round}"
+            );
+        }
+        for p in live.drain(..) {
+            let _ = arena.give_place(p);
+        }
+        arena.check_indexes();
+        assert_eq!(arena.counters().1, 0);
+        assert!(compared > 10_000, "{compared} picks compared");
+    }
 
     /// The memory types a 2D colour image may use on this card.
     fn image_bits(k: &Kit) -> u32 {
