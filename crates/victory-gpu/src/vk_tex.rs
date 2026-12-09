@@ -1454,6 +1454,18 @@ impl VkTexture {
         *lock(&self.stale)
     }
 
+    /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): (stale, superseded, superseded
+    /// and unslotted at the last audit, re-uploads, held small).
+    pub(crate) fn stale_state(&self) -> (bool, bool, bool, u32, bool) {
+        (
+            self.is_stale(),
+            self.superseded.load(Relaxed),
+            self.superseded_unslotted.load(Relaxed),
+            self.reup_count.load(Relaxed),
+            self.held_small.load(Relaxed),
+        )
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2294,6 +2306,49 @@ pub(crate) struct StepReport {
     /// Swaps refused for the texture's usage (counted, never started, and
     /// the texture is out of the policy so it is not offered again).
     pub refused: usize,
+}
+
+/// `VICTORY_VK_STALE_NAMED=1` (vk-fix-mottled-tex; default off): the 12-06
+/// "hot" and "cold" superseded staling (w93-w100, 675c5475e) again: a
+/// superseded texture went stale after two re-uploads, or once its
+/// last-named stamp was [`COLD_SUPER_FRAMES`] old, even while live heap
+/// slots named it. A stale texture's title writes are dropped until a slot
+/// names it 0 -> 1, which a slot that stays never does: the texture kept
+/// whatever its image held (runs 1813/1816/1817: a billboard showing other
+/// textures, a generator in mottled BC blocks, until exit). Off, only a
+/// texture no slot names goes stale. Kept for a perf A/B only: it is wrong.
+pub(crate) fn stale_while_named_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_STALE_NAMED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`stale_while_named_allowed`]'s "cold": frames since last named.
+pub(crate) const COLD_SUPER_FRAMES: u32 = 15;
+
+/// WP-M28: whether the audit marks a texture "superseded and unslotted"
+/// (the stale decision's gate): superseded, and no heap slot names it
+/// (`slots == Some(0)`; `None`, the card could not say, never). `cold`
+/// (only with [`stale_while_named_allowed`]): also when its last-named
+/// stamp is that many frames old, slots or not.
+pub(crate) fn unslotted(
+    superseded: bool,
+    slots: Option<u32>,
+    last_use: Option<u32>,
+    now: u32,
+    cold: Option<u32>,
+) -> bool {
+    if !superseded {
+        return false;
+    }
+    if slots == Some(0) {
+        return true;
+    }
+    cold.is_some_and(|frames| {
+        last_use.is_none_or(|l| {
+            let age = now.wrapping_sub(l);
+            age >= frames && age <= i32::MAX as u32
+        })
+    })
 }
 
 /// vk-residency-batch: dirty subresources the hook dropped because the
@@ -3238,30 +3293,19 @@ impl Textures {
             }
             t4 = std::time::Instant::now();
             let now = card.policy().clock();
-            let cold_super_on = {
-                static ON: OnceLock<bool> = OnceLock::new();
-                *ON.get_or_init(|| {
-                    std::env::var("VICTORY_VK_STALE_COLD_SUPERSEDED").map_or(true, |v| v != "0")
-                })
-            };
-            let cold_super_frames: u32 = {
-                static N: OnceLock<u32> = OnceLock::new();
-                *N.get_or_init(|| {
-                    std::env::var("VICTORY_VK_STALE_COLD_FRAMES")
-                        .ok()
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(15)
-                })
-            };
+            // vk-fix-mottled-tex: "unslotted" means what it says, no heap slot
+            // names the texture. The 12-06 "cold superseded" rule (a last-named
+            // stamp 15+ frames old) also flagged textures live slots still
+            // name: a stamp is "last named", not "last sampled" (a bindless
+            // slot written once is sampled every frame with an old stamp), so
+            // such a texture went stale while drawn, never came back (only a
+            // 0 -> 1 naming revives one) and showed whatever its image held
+            // when it stopped (runs 1813/1816/1817: the wrong billboard and the
+            // mottled generator). See [`stale_while_named_allowed`].
+            let cold = stale_while_named_allowed().then_some(COLD_SUPER_FRAMES);
             for (a, it) in live.iter().zip(&items) {
-                let cold_super = cold_super_on
-                    && it.superseded
-                    && it.last_use.is_none_or(|l| {
-                        let age = now.wrapping_sub(l);
-                        age >= cold_super_frames && age <= i32::MAX as u32
-                    });
                 a.superseded_unslotted.store(
-                    it.superseded && (it.slots == Some(0) || cold_super),
+                    unslotted(it.superseded, it.slots, it.last_use, now, cold),
                     Relaxed,
                 );
             }
@@ -3902,12 +3946,10 @@ impl Textures {
             // a live heap slot still names skips `on_named_with` (which only
             // fires on 0 -> 1 slot transitions) and causes stale/magenta texels!
             if stale_all_super {
-                let hot_super = {
-                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *ON.get_or_init(|| {
-                        std::env::var("VICTORY_VK_STALE_HOT_SUPERSEDED").as_deref() != Ok("0")
-                    })
-                } && t.reup_count.load(Relaxed) >= 2;
+                // vk-fix-mottled-tex: the 12-06 "hot superseded" rule (two
+                // re-uploads) staled textures whatever slots named them; only
+                // with `VICTORY_VK_STALE_NAMED=1` now.
+                let hot_super = stale_while_named_allowed() && t.reup_count.load(Relaxed) >= 2;
                 if !t.superseded_unslotted.load(Relaxed) && !hot_super {
                     return false;
                 }
