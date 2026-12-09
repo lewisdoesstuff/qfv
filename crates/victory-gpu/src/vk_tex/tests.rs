@@ -354,6 +354,8 @@ struct FakeCard {
     digests: Mutex<std::collections::HashMap<u32, u64>>,
     /// `prepare_upload` calls given hashes to compare with.
     hashed_calls: AtomicU64,
+    /// vk-reup-killer: the hash mode of each hashed `prepare_upload` call.
+    hash_modes: Mutex<Vec<tex::HashMode>>,
 }
 
 impl FakeCard {
@@ -442,6 +444,7 @@ impl FakeCard {
             hashing: AtomicBool::new(false),
             digests: Mutex::new(std::collections::HashMap::new()),
             hashed_calls: AtomicU64::new(0),
+            hash_modes: Mutex::new(Vec::new()),
         }
     }
 
@@ -658,21 +661,24 @@ impl TexCard for FakeCard {
         self.hashing.load(Relaxed)
     }
 
-    /// As `tex::prepare_upload_ring_hashed`, with `digests` for the title's
+    /// As `tex::prepare_upload_ring_planned`, with `digests` for the title's
     /// bytes: a subresource the image does not hold is done with nothing
-    /// staged; with `prev_hashes`, one whose digest is in them is skipped and
-    /// every other one staged gets its digest in `new_hashes`. What is staged
+    /// staged; with a hash plan, one whose digest is in its `prev` is
+    /// skipped and every other one staged gets its digest in `new_hashes`
+    /// (in every mode: the fake has no class A CPU detile). What is staged
     /// is logged as one upload (`emit_uploads` adds nothing).
     fn prepare_upload(
         &self,
         t: &tex::Texture,
         subresources: &[u32],
         _use_gpu_detile: bool,
-        prev_hashes: Option<&[(u32, u64)]>,
+        hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         self.probe(true);
-        if prev_hashes.is_some() {
+        let prev_hashes = hash.map(|h| h.prev);
+        if let Some(h) = hash {
             self.hashed_calls.fetch_add(1, Relaxed);
+            self.hash_modes.lock().unwrap().push(h.mode);
         }
         let digests = self.digests.lock().unwrap().clone();
         let bytes = |s: u32| {

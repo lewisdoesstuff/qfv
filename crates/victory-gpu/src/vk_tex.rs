@@ -569,7 +569,7 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         _t: &tex::Texture,
         _subresources: &[u32],
         _use_gpu_detile: bool,
-        _prev_hashes: Option<&[(u32, u64)]>,
+        _hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         Err("batched upload not supported on this card".into())
     }
@@ -952,16 +952,16 @@ impl TexCard for BackendTexCard {
         t: &tex::Texture,
         subresources: &[u32],
         use_gpu_detile: bool,
-        prev_hashes: Option<&[(u32, u64)]>,
+        hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         let b = self.backend;
-        tex::prepare_upload_ring_hashed(
+        tex::prepare_upload_ring_planned(
             &b.staging,
             &b.engine,
             use_gpu_detile,
             t,
             subresources,
-            prev_hashes,
+            hash,
         )
         .map_err(|e| e.to_string())
     }
@@ -1642,6 +1642,18 @@ struct BatchItem {
     cur: Arc<TexImage>,
     subs: Vec<u32>,
     prev_hashes: Option<Vec<(u32, u64)>>,
+    /// How it is hashed (`Some` exactly when `prev_hashes` is).
+    mode: Option<tex::HashMode>,
+}
+
+impl BatchItem {
+    fn plan(&self) -> Option<tex::HashPlan<'_>> {
+        Some(tex::HashPlan {
+            prev: self.prev_hashes.as_deref()?,
+            mode: self.mode?,
+            stripes: false,
+        })
+    }
 }
 
 struct TexHookStats {
@@ -1660,8 +1672,69 @@ struct TexHookStats {
     hash_skip_subs: AtomicU64,
     /// Bytes hashed (skipped or uploaded after all).
     hashed_bytes: AtomicU64,
+    /// vk-reup-killer: hook uploads by hash mode (`First`, `Fused`,
+    /// `CopyOnly`, none).
+    mode_n: [AtomicU64; 4],
+    /// Skipped subresources the staging copy found (ring pieces given back).
+    after_copy_subs: AtomicU64,
+    /// Uploads not hashed because the texture is not sampled-only, the
+    /// card wrote it, or its image is on the alias pool.
+    gate_not_so: AtomicU64,
+    gate_card_wrote: AtomicU64,
+    gate_aliased: AtomicU64,
     last_ms: AtomicU64,
-    hot: OnceLock<Mutex<HashMap<u32, (u64, u32, u32, u32, u32, u32, bool, bool, bool)>>>,
+    hot: OnceLock<Mutex<HashMap<u32, HotTex>>>,
+}
+
+/// One texture's hook uploads in a 10 s split (the `top=` list).
+#[derive(Clone, Debug, Default)]
+struct HotTex {
+    bytes: u64,
+    /// Uploads that staged something.
+    cnt: u32,
+    w: u32,
+    h: u32,
+    m: u32,
+    dxgi: u32,
+    so: bool,
+    sup: bool,
+    unsl: bool,
+    /// `SourceClass` index.
+    class: u8,
+    /// Visits by hash mode (`First`, `Fused`, `CopyOnly`, none).
+    modes: [u32; 4],
+    /// Subresources skipped by hash, and of them found by their copy.
+    skips: u32,
+    after_copy: u32,
+    /// At the last visit: the miss streak, card-written, aliased.
+    misses: u32,
+    cw: bool,
+    al: bool,
+    /// Visits from a dirty mark / from `pending` only.
+    dirty: u32,
+    pend: u32,
+    /// Stripes changed / compared over its hashed misses.
+    chg: u64,
+    tot: u64,
+}
+
+/// What one visit of the hook did, for [`TexHookStats::record_visit`].
+struct Visit {
+    bytes: u64,
+    mode: Option<tex::HashMode>,
+    skips: u32,
+    after_copy: u32,
+    dirty: bool,
+    chg: (u64, u64),
+}
+
+fn mode_index(m: Option<tex::HashMode>) -> usize {
+    match m {
+        Some(tex::HashMode::First) => 0,
+        Some(tex::HashMode::Fused) => 1,
+        Some(tex::HashMode::CopyOnly) => 2,
+        None => 3,
+    }
 }
 
 static TEX_HOOK_STATS: TexHookStats = TexHookStats {
@@ -1678,29 +1751,67 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     hash_skip_bytes: AtomicU64::new(0),
     hash_skip_subs: AtomicU64::new(0),
     hashed_bytes: AtomicU64::new(0),
+    mode_n: [const { AtomicU64::new(0) }; 4],
+    after_copy_subs: AtomicU64::new(0),
+    gate_not_so: AtomicU64::new(0),
+    gate_card_wrote: AtomicU64::new(0),
+    gate_aliased: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
 
 impl TexHookStats {
     fn record_tex(&self, t: &VkTexture, cur: &TexImage, bytes: u64) {
+        self.record_visit(
+            t,
+            cur,
+            &Visit {
+                bytes,
+                mode: None,
+                skips: 0,
+                after_copy: 0,
+                dirty: false,
+                chg: (0, 0),
+            },
+            false,
+        );
+    }
+
+    /// One visit of `t` (bytes staged, hash mode, skips...). `full`: the
+    /// visit's own counters too (not only the bytes).
+    fn record_visit(&self, t: &VkTexture, cur: &TexImage, v: &Visit, full: bool) {
         let map = self.hot.get_or_init(|| Mutex::new(HashMap::new()));
         let mut g = lock(map);
-        let e = g.entry(t.texture_id().0).or_insert((
-            0,
-            0,
-            cur.desc.extent.width,
-            cur.desc.extent.height,
-            cur.desc.mips,
-            cur.desc.dxgi,
-            t.sampled_only,
-            t.superseded(),
-            t.superseded_unslotted.load(Relaxed),
-        ));
-        e.0 += bytes;
-        e.1 += 1;
-        e.7 = t.superseded();
-        e.8 = t.superseded_unslotted.load(Relaxed);
+        let e = g.entry(t.texture_id().0).or_insert_with(|| HotTex {
+            w: cur.desc.extent.width,
+            h: cur.desc.extent.height,
+            m: cur.desc.mips,
+            dxgi: cur.desc.dxgi,
+            so: t.sampled_only,
+            class: t.class.index() as u8,
+            ..HotTex::default()
+        });
+        if v.bytes > 0 {
+            e.bytes += v.bytes;
+            e.cnt += 1;
+        }
+        e.sup = t.superseded();
+        e.unsl = t.superseded_unslotted.load(Relaxed);
+        if full {
+            e.modes[mode_index(v.mode)] += 1;
+            e.skips += v.skips;
+            e.after_copy += v.after_copy;
+            e.misses = t.hash_misses.load(Relaxed);
+            e.cw = card_wrote(t);
+            e.al = cur.alias().is_some();
+            if v.dirty {
+                e.dirty += 1;
+            } else {
+                e.pend += 1;
+            }
+            e.chg += v.chg.0;
+            e.tot += v.chg.1;
+        }
     }
 
     fn maybe_report(&self) {
@@ -1736,22 +1847,50 @@ impl TexHookStats {
         let hashed_mb = self.hashed_bytes.swap(0, Relaxed) >> 20;
         let hash_skip_total_n = HASH_SKIP_TOTAL[0].load(Relaxed);
         let hash_skip_total_mb = HASH_SKIP_TOTAL[1].load(Relaxed) >> 20;
-        let mut top: Vec<(u32, (u64, u32, u32, u32, u32, u32, bool, bool, bool))> = self
+        let modes: Vec<u64> = self.mode_n.iter().map(|n| n.swap(0, Relaxed)).collect();
+        let after_copy_n = self.after_copy_subs.swap(0, Relaxed);
+        let gate_not_so = self.gate_not_so.swap(0, Relaxed);
+        let gate_cw = self.gate_card_wrote.swap(0, Relaxed);
+        let gate_al = self.gate_aliased.swap(0, Relaxed);
+        let mut top: Vec<(u32, HotTex)> = self
             .hot
             .get()
             .map(|m| lock(m).drain().collect())
             .unwrap_or_default();
-        top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        top.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
+        // The bytes' prefix as before; then (vk-reup-killer) the source
+        // class, visits by hash mode First/Fused/CopyOnly/none, skips (and
+        // of them found by the copy), the miss streak, card-written,
+        // aliased, dirty/pending visits, stripes changed/compared.
         let top_str: Vec<String> = top
             .into_iter()
-            .take(6)
-            .map(|(id, (b, cnt, w, h, m, dxgi, so, sup, unsl))| {
+            .take(8)
+            .map(|(id, e)| {
                 format!(
-                    "#{id}:{}MB({cnt}x,{w}x{h}m{m}f{dxgi},so={},sup={},unsl={})",
-                    b >> 20,
-                    u8::from(so),
-                    u8::from(sup),
-                    u8::from(unsl),
+                    "#{id}:{}MB({}x,{}x{}m{}f{},so={},sup={},unsl={},c={},hm={}/{}/{}/{},sk={}/{},mi={},cw={},al={},dp={}/{},chg={}/{})",
+                    e.bytes >> 20,
+                    e.cnt,
+                    e.w,
+                    e.h,
+                    e.m,
+                    e.dxgi,
+                    u8::from(e.so),
+                    u8::from(e.sup),
+                    u8::from(e.unsl),
+                    e.class,
+                    e.modes[0],
+                    e.modes[1],
+                    e.modes[2],
+                    e.modes[3],
+                    e.skips,
+                    e.after_copy,
+                    e.misses,
+                    u8::from(e.cw),
+                    u8::from(e.al),
+                    e.dirty,
+                    e.pend,
+                    e.chg,
+                    e.tot,
                 )
             })
             .collect();
@@ -1771,6 +1910,14 @@ impl TexHookStats {
             hashed_mb,
             hash_skip_total_n,
             hash_skip_total_mb,
+            hm_first = modes[0],
+            hm_fused = modes[1],
+            hm_copyonly = modes[2],
+            hm_none = modes[3],
+            after_copy_n,
+            gate_not_so,
+            gate_cw,
+            gate_al,
             top = %top_str.join(" "),
             "vk tex_hook 10s split"
         );
@@ -2233,20 +2380,77 @@ pub(crate) fn settle_hashes(
     }
 }
 
-/// Whether `t`'s upload of `subs` into `cur` is hashed ([`hash_gate`]). An
-/// eligible upload let through unhashed (backing off) moves the streak on,
-/// so the probe comes round.
-fn hash_decide(card: &dyn TexCard, t: &VkTexture, cur: &TexImage, subs: &[u32]) -> bool {
-    let on = reup_hash_on() && card.supports_batch_upload();
-    if !on || !t.sampled_only {
-        return false;
+// ---- vk-reup-killer (12-09): every eligible upload hashed ------------------
+//
+// Run 1762 (canal-fast): `hashed_mb` was 10-40% of `reup_mb`. Past
+// `HASH_MISS_LIMIT` misses a texture was let through unhashed 15 times in
+// 16, so an unchanged re-upload after a run of changes was copied anyway;
+// a first upload was never hashed, so the first re-upload of unchanged
+// bytes (DirectStorage writing the same bytes again) could not skip; and a
+// hashed miss read its bytes twice (hash, then copy).
+//
+// Now (`VICTORY_VK_REUP_FUSED`, on; `=0`: the 12-07 gate above) every
+// upload of an eligible texture (sampled-only, the card never wrote it,
+// off the alias pool) is hashed, and the miss streak only picks *when*:
+//
+// - a first upload: `CopyOnly` (hashed by the staging copy itself, no read
+//   of its own; a CPU detile from class A memory gets no hash);
+// - a re-upload after a skip (or the first): `First` (hash, then copy only
+//   what changed: a skip costs one read);
+// - a re-upload after a miss: `Fused` (hash while copying: one read; a
+//   match found by the copy gives its ring pieces back).
+//
+// The skip rule is the 12-07 one in every mode: a subresource whose digest
+// is the image's own last-upload digest of it ([`settle_hashes`]).
+
+/// `VICTORY_VK_REUP_FUSED` (on; `=0` off).
+pub(crate) fn reup_fused_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_REUP_FUSED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// How an upload is hashed (`None`: not at all). `fused`: [`reup_fused_on`].
+pub(crate) fn hash_mode(a: HashAsk, fused: bool) -> Option<tex::HashMode> {
+    if !fused {
+        return hash_gate(a).then_some(tex::HashMode::First);
     }
+    if !(a.on && a.sampled_only && !a.card_wrote && !a.aliased) {
+        return None;
+    }
+    Some(if !a.reupload {
+        tex::HashMode::CopyOnly
+    } else if a.misses == 0 {
+        tex::HashMode::First
+    } else {
+        tex::HashMode::Fused
+    })
+}
+
+/// How `t`'s upload of `subs` into `cur` is hashed ([`hash_mode`]). With
+/// the 12-07 gate (`VICTORY_VK_REUP_FUSED=0`), an eligible upload let
+/// through unhashed (backing off) moves the streak on, so the probe comes
+/// round.
+fn hash_decide(
+    card: &dyn TexCard,
+    t: &VkTexture,
+    cur: &TexImage,
+    subs: &[u32],
+) -> Option<tex::HashMode> {
+    let on = reup_hash_on() && card.supports_batch_upload();
+    if !on {
+        return None;
+    }
+    if !t.sampled_only {
+        TEX_HOOK_STATS.gate_not_so.fetch_add(1, Relaxed);
+        return None;
+    }
+    let fused = reup_fused_on();
     let reupload = {
         let seen = lock(&t.uploaded);
         subs.iter().any(|s| seen.contains(s))
     };
-    if !reupload {
-        return false;
+    if !reupload && !fused {
+        return None;
     }
     let a = HashAsk {
         on,
@@ -2256,13 +2460,45 @@ fn hash_decide(card: &dyn TexCard, t: &VkTexture, cur: &TexImage, subs: &[u32]) 
         reupload,
         misses: t.hash_misses.load(Relaxed),
     };
-    if hash_gate(a) {
-        return true;
+    if a.card_wrote {
+        TEX_HOOK_STATS.gate_card_wrote.fetch_add(1, Relaxed);
+    } else if a.aliased {
+        TEX_HOOK_STATS.gate_aliased.fetch_add(1, Relaxed);
     }
-    if hash_eligible(a) {
+    let mode = hash_mode(a, fused);
+    if mode.is_none() && !fused && hash_eligible(a) {
         t.hash_misses.fetch_add(1, Relaxed);
     }
-    false
+    mode
+}
+
+/// Changed stripes of hot textures' re-uploads (diagnostics only): the
+/// stripe hashes of each `(texture, subresource)`'s last hashed staging.
+/// Bounded: emptied when it passes [`STRIPE_DIAG_MAX`] entries.
+static STRIPE_DIAG: OnceLock<Mutex<HashMap<(u32, u32), Vec<u64>>>> = OnceLock::new();
+const STRIPE_DIAG_MAX: usize = 1024;
+/// A texture's re-uploads before its changed stripes are measured.
+const STRIPE_DIAG_HOT: u32 = 8;
+
+/// Compares `fresh` stripe hashes with the last ones kept for the same
+/// subresources: `(changed, compared)` stripes. Keeps `fresh`.
+fn stripe_changes(id: u32, fresh: Vec<(u32, Vec<u64>)>) -> (u64, u64) {
+    let map = STRIPE_DIAG.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = lock(map);
+    if g.len() > STRIPE_DIAG_MAX {
+        g.clear();
+    }
+    let (mut chg, mut tot) = (0u64, 0u64);
+    for (sub, new) in fresh {
+        if let Some(old) = g.get(&(id, sub))
+            && old.len() == new.len()
+        {
+            tot += new.len() as u64;
+            chg += old.iter().zip(&new).filter(|(a, b)| a != b).count() as u64;
+        }
+        g.insert((id, sub), new);
+    }
+    (chg, tot)
 }
 
 /// After a hook upload of `t` into `cur`: the image's hashes
@@ -3734,30 +3970,51 @@ impl Textures {
             // ring user's: the release path's page uploads share the up ring).
             let mut ring_full = false;
             // Main 12-07: a re-upload of bytes the image already holds is
-            // skipped by content hash (`hash_gate`, the section above it).
-            let hashed = hash_decide(card, &t, &cur, &subs);
+            // skipped by content hash (`hash_gate`, the section above it);
+            // vk-reup-killer: every upload of an eligible texture is hashed
+            // (`hash_mode`).
+            let mut mode = hash_decide(card, &t, &cur, &subs);
             let mut hash_skipped_b = 0u64;
             let mut fresh_hashes: Vec<(u32, u64)> = Vec::new();
             let mut hash_skipped: Vec<u32> = Vec::new();
+            let mut after_copy = 0u32;
+            let mut chg = (0u64, 0u64);
             // The hashes compared with, once a hashed prepare went through.
             let mut compared: Option<Vec<(u32, u64)>> = None;
-            let upload_res = if hashed {
+            let upload_res = if let Some(m) = mode {
                 let prev = lock(&cur.hashes).clone();
-                match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(&prev)) {
+                let plan = tex::HashPlan {
+                    prev: &prev,
+                    mode: m,
+                    stripes: t.reup_count.load(Relaxed) >= STRIPE_DIAG_HOT,
+                };
+                match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(plan)) {
                     Ok(mut prepared) => {
                         compared = Some(prev);
                         let up = prepared.uploaded();
                         fresh_hashes = std::mem::take(&mut prepared.new_hashes);
                         hash_skipped = std::mem::take(&mut prepared.hash_skipped);
                         hash_skipped_b = prepared.hash_skipped_bytes;
+                        after_copy = prepared.skipped_after_copy;
+                        let stripes = std::mem::take(&mut prepared.stripe_hashes);
+                        if !stripes.is_empty() {
+                            chg = stripe_changes(item.id.0, stripes);
+                        }
                         card.emit_uploads(rec, &[prepared], uploads);
                         Ok(up)
                     }
-                    Err(_) => card.record_upload(rec, &cur, &subs, uploads),
+                    Err(_) => {
+                        mode = None;
+                        card.record_upload(rec, &cur, &subs, uploads)
+                    }
                 }
             } else {
                 card.record_upload(rec, &cur, &subs, uploads)
             };
+            TEX_HOOK_STATS.mode_n[mode_index(mode)].fetch_add(1, Relaxed);
+            TEX_HOOK_STATS
+                .after_copy_subs
+                .fetch_add(u64::from(after_copy), Relaxed);
             match upload_res {
                 Ok(tex::Uploaded {
                     not_done: rest,
@@ -3814,8 +4071,20 @@ impl Textures {
                             if t.superseded() {
                                 TEX_HOOK_STATS.super_bytes.fetch_add(actual_bytes, Relaxed);
                             }
-                            TEX_HOOK_STATS.record_tex(&t, &cur, actual_bytes);
                         }
+                        TEX_HOOK_STATS.record_visit(
+                            &t,
+                            &cur,
+                            &Visit {
+                                bytes: actual_bytes,
+                                mode,
+                                skips: hash_skipped.len() as u32,
+                                after_copy,
+                                dirty: item.dirty,
+                                chg,
+                            },
+                            true,
+                        );
                         if t.superseded() {
                             self.counts.done_subs_superseded.fetch_add(done, Relaxed);
                             self.counts
@@ -3906,17 +4175,15 @@ impl Textures {
         self.note_window(item.id, seq, &subs);
         let cur = t.texture();
         // Main 12-07: the same content-hash skip as `visit`'s.
-        let prev_hashes = if hash_decide(card, &t, &cur, &subs) {
-            Some(lock(&cur.hashes).clone())
-        } else {
-            None
-        };
+        let mode = hash_decide(card, &t, &cur, &subs);
+        let prev_hashes = mode.map(|_| lock(&cur.hashes).clone());
         Some(BatchItem {
             id: item.id,
             t,
             cur,
             subs,
             prev_hashes,
+            mode,
         })
     }
 
@@ -3963,7 +4230,7 @@ impl Textures {
                         &batch[i].cur,
                         &batch[i].subs,
                         use_gpu_detile,
-                        batch[i].prev_hashes.as_deref(),
+                        batch[i].plan(),
                     );
                     if matches!(&res, Ok(p) if p.ring_full) {
                         ring_full.store(true, Relaxed);
@@ -3980,7 +4247,7 @@ impl Textures {
                     &batch[i].cur,
                     &batch[i].subs,
                     use_gpu_detile,
-                    batch[i].prev_hashes.as_deref(),
+                    batch[i].plan(),
                 );
                 if matches!(&res, Ok(p) if p.ring_full) {
                     ring_full.store(true, Relaxed);
