@@ -494,12 +494,13 @@ fn release_slots() {
         bda.reset_records();
     }
     let mut gone = Vec::new();
-    for s in rev_shards() {
+    for (i, s) in rev_shards().iter().enumerate() {
         let map = {
             let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
-            let map = std::mem::replace(&mut *g, Rev::sharded());
+            let map = std::mem::replace(&mut *g, Rev::of_shard(i));
             // Under the lock: the shard's slots have no entry from here.
             map.by_slot.untrack_all();
+            map.clear_key_shards();
             map
         };
         for k in map.by_key.keys() {
@@ -1888,16 +1889,23 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
     let kind = image_kind(x.unordered);
     let (slot_named, old) = {
         let mut rev = rev_slot(slot);
+        // vk-repoint-res-cut: the key's bucket is held in this shard before
+        // `holds_for` reads the texture's image ([`KEY_SHARDS`]).
+        let held = rev.hold(&key);
         if !x.holds_for(&t) {
+            rev.unhold(held);
             return Err(TexMiss::Stale);
         }
         b.views.note_slot(x.image, slot, kind);
         // The index moved on a refusal: the full path that follows writes
         // the slot.
-        let old = b
-            .heap
-            .write_image_fast(slot, &x.bytes, false)
-            .map_err(|_| TexMiss::Refused)?;
+        let old = match b.heap.write_image_fast(slot, &x.bytes, false) {
+            Ok(old) => old,
+            Err(_) => {
+                rev.unhold(held);
+                return Err(TexMiss::Refused);
+            }
+        };
         let named = name_texture_slot(
             &mut rev,
             slot,
@@ -1907,6 +1915,7 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
             t.id(),
             Fill::Image(x.image),
         );
+        rev.unhold(held);
         (named, old)
     };
     finish_texture_slot(
@@ -3181,6 +3190,14 @@ struct Rev {
     by_key: victory_mem::fxhash::FxHashMap<TexKey, KeySlots>,
     /// The size at which the next sweep of released textures runs.
     prune_at: usize,
+    /// vk-repoint-res-cut: which of the global shards this map is (`None`:
+    /// a test's own map, which leaves [`KEY_SHARDS`] alone).
+    shard: Option<u8>,
+    /// Per key bucket ([`key_ref_bucket`]): the keys of the bucket in
+    /// `by_key`, plus the writers' holds in flight ([`Rev::hold`]). The
+    /// shard's bit in `KEY_SHARDS[bucket]` is set while this is above 0.
+    /// Empty unless `shard` is set.
+    bucket_refs: Box<[u32]>,
 }
 
 impl Rev {
@@ -3189,6 +3206,100 @@ impl Rev {
             by_slot: SlotMap::tracked(REV_SHARDS.trailing_zeros() as u8),
             by_key: Default::default(),
             prune_at: 0,
+            shard: None,
+            bucket_refs: Box::default(),
+        }
+    }
+
+    /// Global shard `shard`: [`Self::sharded`], and its keys' buckets are
+    /// mirrored in [`KEY_SHARDS`].
+    fn of_shard(shard: usize) -> Self {
+        Self {
+            shard: Some(shard as u8),
+            bucket_refs: vec![0u32; KEY_REF_BUCKETS].into_boxed_slice(),
+            ..Self::sharded()
+        }
+    }
+
+    /// One more reference to `bucket` in this shard: the first sets the
+    /// shard's bit (`SeqCst`: see [`KEY_SHARDS`]). Under the shard's lock.
+    #[inline]
+    fn bucket_up(&mut self, bucket: usize) {
+        if let Some(s) = self.shard {
+            let c = &mut self.bucket_refs[bucket];
+            *c += 1;
+            if *c == 1 {
+                KEY_SHARDS[bucket].fetch_or(1u64 << s, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// One reference to `bucket` fewer: the last clears the shard's bit.
+    /// Under the shard's lock.
+    #[inline]
+    fn bucket_down(&mut self, bucket: usize) {
+        if let Some(s) = self.shard {
+            let c = &mut self.bucket_refs[bucket];
+            debug_assert!(*c > 0, "bucket {bucket} of shard {s} let go more than held");
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                KEY_SHARDS[bucket].fetch_and(!(1u64 << s), std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// `key` enters `by_key`.
+    #[inline]
+    fn key_in(&mut self, key: &TexKey) {
+        let b = key_ref_bucket(key);
+        KEY_REFS[b].fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.bucket_up(b);
+    }
+
+    /// `key` leaves `by_key`.
+    #[inline]
+    fn key_out(&mut self, key: &TexKey) {
+        let b = key_ref_bucket(key);
+        KEY_REFS[b].fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.bucket_down(b);
+    }
+
+    /// vk-repoint-res-cut: a writer that is about to read a texture's
+    /// current image and name it in a slot of this shard holds the key's
+    /// bucket first (under the shard's lock, until [`Self::unhold`] in the
+    /// same lock): the shard's bit is set, and seen set with `SeqCst`,
+    /// before the image is read (`VkTexture::current_image`, `SeqCst`).
+    /// That is one side of the pair [`lock_key_shards`] relies on (see
+    /// [`KEY_SHARDS`]). `None` for a test's own map.
+    #[inline]
+    fn hold(&mut self, key: &TexKey) -> Option<usize> {
+        let s = self.shard?;
+        let b = key_ref_bucket(key);
+        self.bucket_up(b);
+        let seen = KEY_SHARDS[b].load(std::sync::atomic::Ordering::SeqCst);
+        debug_assert!(seen & (1u64 << s) != 0);
+        let _ = seen;
+        Some(b)
+    }
+
+    /// Ends a [`Self::hold`] (still under the shard's lock): the entry the
+    /// writer made, if any, keeps the bucket referenced.
+    #[inline]
+    fn unhold(&mut self, held: Option<usize>) {
+        if let Some(b) = held {
+            self.bucket_down(b);
+        }
+    }
+
+    /// The map is let go whole (`release_slots`, under its shard's lock):
+    /// its buckets' bits are cleared.
+    fn clear_key_shards(&self) {
+        if let Some(s) = self.shard {
+            for (b, &c) in self.bucket_refs.iter().enumerate() {
+                if c != 0 {
+                    KEY_SHARDS[b].fetch_and(!(1u64 << s), std::sync::atomic::Ordering::SeqCst);
+                }
+            }
         }
     }
 
@@ -3246,6 +3357,9 @@ impl Rev {
                 ent.pending = ent.pending.saturating_sub(u32::from(old_pending));
                 if ent.slots.is_empty() {
                     self.by_key.remove(&old_key);
+                    // vk-repoint-res-cut: the key's count goes too (it was
+                    // left behind here, so `KEY_REFS` only grew).
+                    self.key_out(&old_key);
                 }
             }
         }
@@ -3267,10 +3381,10 @@ impl Rev {
             ent.id = n.texture_id;
         }
         ent.slots.insert(slot);
-        if was_absent {
-            KEY_REFS[key_ref_bucket(&n.key)].fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
         ent.pending += u32::from(n.image.is_none());
+        if was_absent {
+            self.key_in(&n.key);
+        }
         slot_tex(slot, n.texture_id);
         self.by_slot.insert(slot, n);
         first
@@ -3285,7 +3399,7 @@ impl Rev {
             ent.pending = ent.pending.saturating_sub(u32::from(n.image.is_none()));
             if ent.slots.is_empty() {
                 self.by_key.remove(&n.key);
-                KEY_REFS[key_ref_bucket(&n.key)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+                self.key_out(&n.key);
             }
         }
         Some(n)
@@ -3362,7 +3476,7 @@ impl Rev {
         let Some(ent) = self.by_key.remove(key) else {
             return Vec::new();
         };
-        KEY_REFS[key_ref_bucket(key)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.key_out(key);
         let mut out = Vec::with_capacity(ent.slots.len());
         ent.slots.for_each(|s| {
             if let Some(n) = self.by_slot.remove(&s) {
@@ -3392,16 +3506,114 @@ enum IndexOp {
 /// key hashing to that bucket. Lets `repoint` and `forget_key` skip locking all
 /// 64 reverse-map shards for the 95%+ of shrunk/superseded textures that have
 /// zero descriptor heap slots naming them.
-const KEY_REF_BUCKETS: usize = 4096;
+///
+/// vk-repoint-res-cut: 65,536 buckets (was 4,096), picked by the hash's top
+/// bits ([`key_ref_bucket`]). Run 1794 locked 61.6 of 64 shards a call with
+/// 4,096 buckets of the low bits: FxHash's low bits follow the key's low
+/// bits only, and resource addresses are aligned, so a few hundred buckets
+/// held every key and every shard referenced all of them.
+const KEY_REF_BITS: u32 = 16;
+const KEY_REF_BUCKETS: usize = 1 << KEY_REF_BITS;
 static KEY_REFS: [std::sync::atomic::AtomicU32; KEY_REF_BUCKETS] =
     [const { std::sync::atomic::AtomicU32::new(0) }; KEY_REF_BUCKETS];
+
+/// vk-repoint-res-cut: per key bucket, a bit for each reverse-map shard
+/// whose `by_key` holds a key of the bucket, or in which a writer holds the
+/// bucket ([`Rev::hold`]). A shard's bit is set and cleared only under that
+/// shard's lock, always by a `SeqCst` read-modify-write of the one word, so
+/// the word's modification order is the order of every shard's changes.
+/// [`repoint`] and [`forget_key`] lock only the shards of the key's bucket
+/// ([`lock_key_shards`]); they used to lock all 64 for each of the
+/// 2,600-9,000 swaps a 10 s window (run 1792: `repoint` 115-214 ms a
+/// window on the title's threads).
+///
+/// **Why no stale image is missed.** A swap stores the new image
+/// (`VkTexture::swap_image`, `cur_image` `SeqCst`), and `repoint` then runs a
+/// `SeqCst` fence and reads this word (`SeqCst`). A writer, under its slot's
+/// shard lock, holds the bucket (its bit set by its own `SeqCst` RMW, or
+/// seen set by a `SeqCst` load of a set made under the same lock earlier)
+/// and only then reads the image (`SeqCst`). In the single total order of
+/// `SeqCst` operations either the writer's image read comes after the
+/// fence, and it sees the new image, or it comes before, and then the bit's
+/// set precedes the fence and `repoint`'s read of the word sees it (or a
+/// later value: every later change is an RMW, and the bit is cleared only
+/// once the shard holds no key of the bucket). Seen, `repoint` locks the
+/// shard and waits for the writer, then re-points what it wrote.
+///
+/// **Copies.** `copy_views` moves entries between shards under both shards'
+/// locks, setting the destination's bit there. `lock_key_shards` reads the
+/// word again once it holds its shards, and starts over with the union
+/// when a bit was added: a copy out of a held shard that ran before the lock
+/// set its bit before the lock was let go (so the second read sees it), and
+/// one after waits for the shards `repoint` holds; a shard whose bit was
+/// never seen held no stale entry to copy (the same argument, one copy at a
+/// time: a copy's destination bit is set before its source's is cleared, in
+/// the one word's order).
+static KEY_SHARDS: [std::sync::atomic::AtomicU64; KEY_REF_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; KEY_REF_BUCKETS];
+
+/// `VICTORY_VK_REPOINT_MASK` (default on; `0`: `repoint` and `forget_key`
+/// lock all 64 shards, as before). The bits are kept either way.
+fn repoint_mask_on() -> bool {
+    crate::toggled!("VICTORY_VK_REPOINT_MASK", on)
+}
+
+/// [`repoint_mask_on`], for the 10 s line.
+pub(crate) fn repoint_mask_enabled() -> bool {
+    repoint_mask_on()
+}
+
+/// vk-repoint-res-cut: 10 s totals of [`lock_key_shards`]: calls, shards
+/// locked, retries (a bit added between the two reads), calls that locked
+/// none.
+static KEY_SHARD_LOCKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`KEY_SHARD_LOCKS`] taken (and zeroed): (calls, shards locked, retries,
+/// calls with no shard).
+pub(crate) fn take_key_shard_locks() -> [u64; 4] {
+    std::array::from_fn(|i| KEY_SHARD_LOCKS[i].swap(0, Relaxed))
+}
+
+/// The guards of the shards that may hold a key of `bucket` (every shard
+/// with `VICTORY_VK_REPOINT_MASK=0`), locked in ascending order; `None`
+/// when no shard can (nothing to do). The caller has already made the
+/// change the shards' writers must see (the swap's new image, the release's
+/// lookups): the fence orders it before the read of the word ([`KEY_SHARDS`]).
+fn lock_key_shards(bucket: usize) -> Option<[Option<MutexGuard<'static, Rev>>; REV_SHARDS]> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !repoint_mask_on() {
+        if KEY_REFS[bucket].load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        return Some(rev_masked(u64::MAX));
+    }
+    std::sync::atomic::fence(SeqCst);
+    let mut mask = KEY_SHARDS[bucket].load(SeqCst);
+    KEY_SHARD_LOCKS[0].fetch_add(1, Relaxed);
+    loop {
+        if mask == 0 {
+            KEY_SHARD_LOCKS[3].fetch_add(1, Relaxed);
+            return None;
+        }
+        let held = rev_masked(mask);
+        let now = KEY_SHARDS[bucket].load(SeqCst);
+        if now & !mask == 0 {
+            KEY_SHARD_LOCKS[1].fetch_add(u64::from(mask.count_ones()), Relaxed);
+            return Some(held);
+        }
+        drop(held);
+        KEY_SHARD_LOCKS[2].fetch_add(1, Relaxed);
+        mask |= now;
+    }
+}
 
 #[inline]
 fn key_ref_bucket(key: &TexKey) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = victory_mem::fxhash::FxHasher::default();
     key.hash(&mut h);
-    (h.finish() as usize) & (KEY_REF_BUCKETS - 1)
+    // The top bits: a product's low bits depend on its inputs' low bits only.
+    (h.finish() >> (64 - KEY_REF_BITS)) as usize
 }
 
 /// Wave 11 + Wave 26 + Wave 52: 64-way page-aligned sharded reverse map
@@ -3472,7 +3684,7 @@ impl std::ops::Deref for PaddedRev {
 
 fn rev_shards() -> &'static [PaddedRev; REV_SHARDS] {
     static REV: OnceLock<[PaddedRev; REV_SHARDS]> = OnceLock::new();
-    REV.get_or_init(|| std::array::from_fn(|_| PaddedRev(Mutex::new(Rev::sharded()))))
+    REV.get_or_init(|| std::array::from_fn(|i| PaddedRev(Mutex::new(Rev::of_shard(i)))))
 }
 
 #[inline]
@@ -3983,6 +4195,12 @@ fn texture_view_fast(
     let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes)> = None;
     let (filled, slot_named) = {
         let mut rev = rev_slot(slot);
+        // vk-repoint-res-cut: the key's bucket is held in this shard before
+        // the texture's image is read below ([`KEY_SHARDS`]).
+        let held = match (&texture, &source) {
+            (Some(_), Some(s)) => rev.hold(&s.key),
+            _ => None,
+        };
         let filled = match (&texture, &pre) {
             (Some(t), Some((base_img, res))) if t.current_image() == *base_img => {
                 let kind = image_kind(unordered);
@@ -4020,6 +4238,7 @@ fn texture_view_fast(
             texture_id,
             filled,
         );
+        rev.unhold(held);
         (filled, slot_named)
     };
     finish_texture_slot(
@@ -4171,17 +4390,19 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     if bindless::on() {
         bindless::repoint(key, t);
     }
-    if KEY_REFS[key_ref_bucket(&key)].load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
-    }
     let mut old = Vec::new();
     let mut rewritten = 0u64;
     let mut moved = false;
-    // Hold all reverse-map shards in canonical order so a concurrent
-    // `copy_slots(to, from)` cannot copy an old descriptor from a higher
-    // shard into a lower shard that `repoint` already visited (runs
-    // 1319/1320/1323/1463 `VK_ERROR_DEVICE_LOST` on freed ImageArena blocks).
-    let mut all_shards = rev_masked(u64::MAX);
+    // Hold every reverse-map shard that may name the key at once, in
+    // canonical order, so a concurrent `copy_slots(to, from)` cannot copy an
+    // old descriptor from a higher shard into a lower shard that `repoint`
+    // already visited (runs 1319/1320/1323/1463 `VK_ERROR_DEVICE_LOST` on
+    // freed ImageArena blocks). vk-repoint-res-cut: only the shards of the
+    // key's bucket ([`KEY_SHARDS`]: the swap's new image is stored, so the
+    // fence there orders it before the read); was all 64.
+    let Some(mut all_shards) = lock_key_shards(key_ref_bucket(&key)) else {
+        return;
+    };
     for rev in all_shards.iter_mut().flatten() {
         let slots = rev.slots_of(&key);
         if slots.is_empty() {
@@ -4309,13 +4530,14 @@ const SLOTS_NAMING_SNAPSHOT_MIN: usize = 2048;
 /// `copy_views` cannot copy a dying image's descriptor into another slot
 /// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`).
 pub(crate) fn forget_key(key: TexKey) {
-    if KEY_REFS[key_ref_bucket(&key)].load(std::sync::atomic::Ordering::Acquire) == 0 {
+    // vk-repoint-res-cut: the shards of the key's bucket ([`KEY_SHARDS`]),
+    // all held at once as before (was all 64).
+    let Some(mut all_shards) = lock_key_shards(key_ref_bucket(&key)) else {
         return;
-    }
+    };
     let b = active();
     let mut dropped = 0usize;
     let mut unpin = Vec::new();
-    let mut all_shards = rev_masked(u64::MAX);
     for rev in all_shards.iter_mut().flatten() {
         let slots = rev.drop_key_slots(&key);
         dropped += slots.len();
@@ -6742,6 +6964,285 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// vk-repoint-res-cut: under a shard's lock, its bit in each bucket's
+    /// `KEY_SHARDS` word is exactly "the shard references the bucket", and
+    /// every key of the bucket in the shard's `by_key` is a reference.
+    fn assert_key_shards(rev: &Rev, keys: &[TexKey], what: &str) {
+        let s = rev.shard.expect("a global shard") as usize;
+        for k in keys {
+            let b = key_ref_bucket(k);
+            let bit = KEY_SHARDS[b].load(std::sync::atomic::Ordering::SeqCst) >> s & 1;
+            let refs = rev.bucket_refs[b];
+            assert_eq!(
+                bit,
+                u64::from(refs > 0),
+                "{what}: shard {s} bucket {b} refs {refs}"
+            );
+            let mine = keys
+                .iter()
+                .filter(|o| key_ref_bucket(o) == b && rev.by_key.contains_key(o))
+                .count();
+            assert!(
+                refs as usize >= mine,
+                "{what}: shard {s} bucket {b} refs {refs} < {mine}"
+            );
+        }
+    }
+
+    /// vk-repoint-res-cut: keys of aligned resource addresses (as the
+    /// title's objects are) spread over the buckets; the low bits of FxHash
+    /// put 4,096 of them, 4 KiB apart, in one bucket (run 1794).
+    #[test]
+    fn vk_cpu_aligned_keys_spread_over_the_buckets() {
+        for step in [0x10usize, 0x40, 0x1000, 0x10000] {
+            let buckets: std::collections::HashSet<usize> = (0..4096usize)
+                .map(|i| key_ref_bucket(&TexKey::Resource(0x7ff6_1000_0000 + i * step)))
+                .collect();
+            // 4,096 keys into 65,536 buckets: ~3,970 distinct when random.
+            assert!(
+                buckets.len() > 3800,
+                "step {step:#x}: {} buckets",
+                buckets.len()
+            );
+        }
+    }
+
+    /// Three 128-slot pages, each its own shard (pages 9000-9002: shards
+    /// 40-42), that no other test uses.
+    const KS_PAGE: u32 = 9000 * 128;
+
+    /// vk-repoint-res-cut: the shard bits follow every change of the global
+    /// shards' keys (set, a set that moves the slot's key, one that drops
+    /// another texture's slots, remove, copy, a dropped key, a writer's hold
+    /// with and without an entry after it), and a map let go whole clears
+    /// its bits.
+    #[test]
+    fn vk_cpu_key_shard_bits_follow_the_keys() {
+        let (p0, p1) = (KS_PAGE, KS_PAGE + 128);
+        assert_ne!(rev_shard_of(p0), rev_shard_of(p1));
+        let ka = 0x5ee0_0a00usize;
+        let kb = 0x5ee0_0b00usize;
+        let keys = [TexKey::Resource(ka), TexKey::Resource(kb)];
+        let check = |slot: u32, what: &str| assert_key_shards(&rev_slot(slot), &keys, what);
+        rev_slot(p0).set(p0 + 1, named(ka, 1, Some(5), false));
+        rev_slot(p0).set(p0 + 2, named(ka, 1, Some(5), false));
+        rev_slot(p1).set(p1 + 1, named(kb, 2, None, false));
+        check(p0, "set p0");
+        check(p1, "set p1");
+        assert!(KEY_SHARDS[key_ref_bucket(&keys[0])].load(Relaxed) >> rev_shard_of(p0) & 1 == 1);
+        // Moved to the other key, then back with another texture of `ka`.
+        rev_slot(p0).set(p0 + 1, named(kb, 2, Some(6), false));
+        check(p0, "moved key");
+        rev_slot(p0).set(p0 + 3, named(ka, 9, Some(7), false));
+        check(p0, "another texture of the key");
+        // A writer's hold over a slot it then names, and one it does not.
+        {
+            let mut rev = rev_slot(p1);
+            let h = rev.hold(&keys[0]);
+            assert!(h.is_some());
+            assert_key_shards(&rev, &keys, "held");
+            let b = key_ref_bucket(&keys[0]);
+            assert_eq!(
+                KEY_SHARDS[b].load(Relaxed) >> rev_shard_of(p1) & 1,
+                1,
+                "held: bit set"
+            );
+            rev.set(p1 + 2, named(ka, 9, Some(7), false));
+            rev.unhold(h);
+            assert_key_shards(&rev, &keys, "held and named");
+            let h = rev.hold(&keys[1]);
+            rev.unhold(h);
+            assert_key_shards(&rev, &keys, "held, nothing named");
+        }
+        // A copy across the two shards.
+        {
+            let mut shards = rev_masked(1 << rev_shard_of(p0) | 1 << rev_shard_of(p1));
+            copy_sharded(&mut shards, p1 + 10, p0 + 1, 3);
+            assert_key_shards(
+                shards[rev_shard_of(p0)].as_deref().unwrap(),
+                &keys,
+                "copy p0",
+            );
+            assert_key_shards(
+                shards[rev_shard_of(p1)].as_deref().unwrap(),
+                &keys,
+                "copy p1",
+            );
+        }
+        // Removes and a dropped key (`p0 + 2` went when `ka`'s other
+        // texture took the key; `p0 + 3` holds it now).
+        assert!(rev_slot(p0).remove(p0 + 2).is_none());
+        assert!(rev_slot(p0).remove(p0 + 3).is_some());
+        check(p0, "removed");
+        rev_slot(p1).drop_key(&keys[1]);
+        check(p1, "dropped key");
+        for s in [p0, p1] {
+            let mut rev = rev_slot(s);
+            for k in &keys {
+                rev.drop_key(k);
+            }
+            assert_key_shards(&rev, &keys, "all gone");
+            assert!(keys.iter().all(|k| rev.slots_of(k).is_empty()));
+        }
+        // A test's own map never touches the words.
+        let mut own = Rev::sharded();
+        assert!(own.hold(&keys[0]).is_none());
+        own.set(p0 + 5, named(ka, 1, Some(5), false));
+        own.remove(p0 + 5);
+        own.by_slot.untrack_all();
+    }
+
+    /// vk-repoint-res-cut: `lock_key_shards` holds the shards that name the
+    /// key (and only shards whose bit is set), and none for a bucket no
+    /// shard references.
+    #[test]
+    fn vk_cpu_lock_key_shards_takes_only_the_keys_shards() {
+        if !repoint_mask_on() {
+            return;
+        }
+        let (p0, p1) = (KS_PAGE + 2 * 128, KS_PAGE + 2 * 128 + 5 * 128);
+        let (s0, s1) = (rev_shard_of(p0), rev_shard_of(p1));
+        assert_ne!(s0, s1);
+        let k = 0x5ee0_1c00usize;
+        let key = TexKey::Resource(k);
+        let b = key_ref_bucket(&key);
+        rev_slot(p0).set(p0, named(k, 1, Some(5), false));
+        rev_slot(p1).set(p1, named(k, 1, Some(5), false));
+        {
+            let held = lock_key_shards(b).expect("two shards name the key");
+            assert!(held[s0].is_some() && held[s1].is_some());
+            let word = KEY_SHARDS[b].load(std::sync::atomic::Ordering::SeqCst);
+            for (i, g) in held.iter().enumerate() {
+                if let Some(g) = g {
+                    // Held: its bit cannot clear while held, and was set
+                    // when the shards were picked (unless it references
+                    // nothing now, which only a writer's hold could undo).
+                    assert!(word >> i & 1 == 1 || g.bucket_refs[b] == 0, "shard {i}");
+                }
+            }
+        }
+        rev_slot(p0).remove(p0);
+        rev_slot(p1).remove(p1);
+        assert_key_shards(&rev_slot(p0), &[key], "removed p0");
+        assert_key_shards(&rev_slot(p1), &[key], "removed p1");
+    }
+
+    /// vk-repoint-res-cut: the pair `repoint` relies on ([`KEY_SHARDS`]).
+    /// Writers on four shards name a key's current image the way
+    /// `texture_view_fast` does (shard lock, hold, `SeqCst` image read,
+    /// entry, unhold; sometimes the entry goes again), copiers copy their
+    /// slots into a fifth and sixth shard the way `copy_views` does, and a
+    /// swapper stores a new image (`SeqCst`) and re-points the key under
+    /// `lock_key_shards` the way `repoint` does. After every re-point, no
+    /// slot in any shard names an image older than the one it re-pointed
+    /// to: a writer that read the old image was always seen and waited for,
+    /// a copied stale entry always found.
+    #[test]
+    fn vk_cpu_repoint_never_misses_a_racing_writer_or_copy() {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !repoint_mask_on() {
+            return;
+        }
+        // Pages 9008-9015: shards 48-55 (writers 48-51, copies 52-55).
+        let page = |i: u32| (9008 + i) * 128;
+        let writers: Vec<u32> = (0..4).map(|i| page(i) + 7).collect();
+        let copies: Vec<u32> = (4..8).map(|i| page(i) + 9).collect();
+        let shards: std::collections::BTreeSet<usize> = writers
+            .iter()
+            .chain(&copies)
+            .map(|&s| rev_shard_of(s))
+            .collect();
+        assert_eq!(shards.len(), 8);
+        let k = 0x5ee0_d000usize;
+        let key = TexKey::Resource(k);
+        let bucket = key_ref_bucket(&key);
+        let cur = AtomicU64::new(1);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        const ROUNDS: u64 = 4000;
+        std::thread::scope(|s| {
+            for (w, &slot) in writers.iter().enumerate() {
+                let (cur, stop) = (&cur, &stop);
+                s.spawn(move || {
+                    let mut x = 0x2545_F491u32 ^ w as u32;
+                    while !stop.load(Relaxed) {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        let mut rev = rev_slot(slot);
+                        if x % 8 == 0 {
+                            rev.remove(slot);
+                            continue;
+                        }
+                        let held = rev.hold(&key);
+                        let img = cur.load(SeqCst);
+                        rev.set(slot, named(k, 1, Some(img), false));
+                        rev.unhold(held);
+                    }
+                });
+            }
+            for (c, &dst) in copies.iter().enumerate() {
+                let (stop, writers) = (&stop, &writers);
+                s.spawn(move || {
+                    let mut i = c;
+                    while !stop.load(Relaxed) {
+                        i = (i + 1) % writers.len();
+                        let src = writers[i];
+                        let mut held =
+                            rev_masked(1u64 << rev_shard_of(src) | 1u64 << rev_shard_of(dst));
+                        copy_sharded(&mut held, dst, src, 1);
+                    }
+                });
+            }
+            // A failed assert below stops the other threads (the scope
+            // joins them before the panic goes on).
+            struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Relaxed);
+                }
+            }
+            let _stop = StopOnDrop(&stop);
+            let mut checked = 0;
+            for round in 2..ROUNDS + 2 {
+                cur.store(round, SeqCst);
+                if let Some(mut held) = lock_key_shards(bucket) {
+                    for rev in held.iter_mut().flatten() {
+                        for slot in rev.slots_of(&key) {
+                            let Some(n) = rev.by_slot.get(&slot).cloned() else {
+                                continue;
+                            };
+                            rev.set(
+                                slot,
+                                Named {
+                                    image: Some(vk::Image::from_raw(round)),
+                                    ..n
+                                },
+                            );
+                        }
+                    }
+                }
+                // Every slot of the test, each under its shard's lock.
+                for &slot in writers.iter().chain(&copies) {
+                    let rev = rev_slot(slot);
+                    if let Some(n) = rev.by_slot.get(&slot) {
+                        let img = n.image.map_or(0, |i| i.as_raw());
+                        assert!(
+                            img >= round,
+                            "round {round}: slot {slot} (shard {}) names stale image {img}",
+                            rev_shard_of(slot)
+                        );
+                    }
+                }
+                checked += 1;
+            }
+            stop.store(true, Relaxed);
+            assert_eq!(checked, ROUNDS);
+        });
+        for &slot in writers.iter().chain(&copies) {
+            rev_slot(slot).remove(slot);
+        }
     }
 
     /// WP-M25: how many slots name a texture (the audit's read-only question).

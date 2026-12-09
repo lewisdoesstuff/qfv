@@ -206,6 +206,86 @@ fn the_repoint_comes_before_the_old_images_retire_and_retire_is_at_last() {
     assert_eq!(card.violations.load(Relaxed), 0);
 }
 
+/// vk-repoint-res-cut (`VICTORY_VK_FIN_LAST_ASYNC`, on by default): with
+/// `vk-dead-drain` running, phase 2 re-points and finishes without reading
+/// `submitted()` (it completes while another thread holds the submitter's
+/// `st`), and the old image retires on the drainer at a `last` it read after
+/// taking the image out of its queue: never earlier than the epoch phase 2
+/// would have read after the re-point.
+#[test]
+fn with_the_drainer_phase_two_leaves_last_to_it_and_never_waits_for_st() {
+    if !crate::vk_tex::fin_last_async_on() {
+        return;
+    }
+    let (t, card) = setup();
+    assert!(t.start_dead_drain());
+    card.set_epoch(5);
+    // A list submitted while the re-point runs moves `submitted()` on: the
+    // epoch phase 2 would have read is e(6).
+    card.repoint_submits.store(true, Relaxed);
+    let a = partial(&t, &card, 1, 3);
+    let old = image_of(&a);
+    used(&t, &card, &a, 100);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.finished), (1, 0), "{r:?}");
+    let new = begins(&card).last().expect("a phase 1").3;
+    *card.reached_to.lock().unwrap() = e(10);
+    let retired_old = || {
+        card.retired_images
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(i, _)| *i == old)
+            .map(|&(_, l)| l)
+    };
+    std::thread::scope(|s| {
+        // `vk-pipe-submit` holds `st` across a release.
+        let st = card.st.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (t2, tx2) = (&t, tx);
+        s.spawn(move || {
+            let _ = tx2.send(t2.residency_step(BIG));
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("phase 2 waited for the submitter's lock");
+        assert_eq!(r.finished, 1, "{r:?}");
+        assert_eq!(image_of(&a), new);
+        // The drainer is the one waiting: nothing retired yet.
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(retired_old(), None, "retired before `last` could be read");
+        drop(st);
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let last = loop {
+        if let Some(l) = retired_old() {
+            break l;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the old image never retired"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    // The re-point came first; `last` was read after it.
+    let log = card.log();
+    let repoint = pos(&log, "Repoint", |op| matches!(op, Op::Repoint { .. }));
+    let retire = pos(&log, "RetireReplaced", |op| {
+        matches!(op, Op::RetireReplaced { .. })
+    });
+    assert!(
+        log[repoint..retire].contains(&Op::Submitted),
+        "`last` read between the re-point and the retire: {log:?}"
+    );
+    assert!(
+        e(6).passed(&last),
+        "`last` {last:?} is at or after the epoch read after the re-point (e(6))"
+    );
+    assert_eq!(*card.retired_images.lock().unwrap(), vec![(old, last)]);
+    assert_eq!(card.violations.load(Relaxed), 0);
+    t.stop_dead_drain();
+}
+
 #[test]
 fn the_old_images_views_retire_at_last_and_the_repoint_makes_fresh_views() {
     let (t, card) = setup();

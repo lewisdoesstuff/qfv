@@ -1212,6 +1212,22 @@ pub(crate) struct DeadQueue {
     live: AtomicU64,
 }
 
+impl DeadQueue {
+    /// vk-repoint-res-cut: a replaced image no list ever named (a swap's new
+    /// image whose texture was released meanwhile) queued with no `last`:
+    /// the drain reads `submitted()` after taking it, which is after
+    /// everything that came before this push.
+    fn push_replaced(&self, tex: tex::Texture) {
+        lock(&self.q).push_back(Dead {
+            tex,
+            last: None,
+            until: GpuEpoch::default(),
+            replaced: true,
+        });
+        self.depth_replaced.fetch_add(1, Relaxed);
+    }
+}
+
 /// One image of a texture, shared: `VkTexture` holds the current one, and a
 /// list (P5) holds the snapshot it recorded against, so the image outlives a
 /// swap until the last list that names it is done (WP-20b). The final drop
@@ -1285,6 +1301,16 @@ impl TexImage {
     /// image is a replaced one (the texture names another).
     fn replace_at(&self, last: GpuEpoch) {
         let _ = self.last.set(last);
+        self.replaced.store(true, Relaxed);
+    }
+
+    /// vk-repoint-res-cut: [`Self::replace_at`] without reading `last` here:
+    /// the re-point is done, and the image's final drop (this caller's, or a
+    /// later list's) queues it with no `last` (unless a Release stored one),
+    /// so the drain reads `submitted()` once it has taken it out of the
+    /// queue: after the re-point, so at or after the epoch the caller would
+    /// have read.
+    fn replace_later(&self) {
         self.replaced.store(true, Relaxed);
     }
 
@@ -1461,9 +1487,14 @@ impl VkTexture {
     }
 
     /// Wave 23: current `vk::Image` handle readable lock-free.
+    /// vk-repoint-res-cut: `SeqCst` (a plain load on x86), paired with
+    /// [`Self::swap_image`]'s store and `vkdesc`'s shard mask: a writer that
+    /// reads an old image here has its shard seen by the swap's re-point
+    /// (`vkdesc::KEY_SHARDS`); one that reads the new one also sees the new
+    /// `cur` (the store comes after its write lock).
     #[inline]
     pub(crate) fn current_image(&self) -> vk::Image {
-        vk::Handle::from_raw(self.cur_image.load(Relaxed))
+        vk::Handle::from_raw(self.cur_image.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// T2.1b: see the field (read before the image a translation is made
@@ -1491,7 +1522,9 @@ impl VkTexture {
             &mut *self.cur.write().unwrap_or_else(|e| e.into_inner()),
             new,
         );
-        self.cur_image.store(raw_img, Relaxed);
+        // vk-repoint-res-cut: `SeqCst` ([`Self::current_image`]).
+        self.cur_image
+            .store(raw_img, std::sync::atomic::Ordering::SeqCst);
         self.first.store(first, Relaxed);
         if first > 0 {
             mark_shrunk(self.texture_id());
@@ -2670,6 +2703,17 @@ pub(crate) fn resid_batch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("VICTORY_VK_RESID_BATCH").is_ok_and(|v| v.trim() == "0"))
 }
+
+/// vk-repoint-res-cut: `VICTORY_VK_FIN_LAST_ASYNC` (default on; `0` off):
+/// phase 2 ([`Textures::finish_swaps`]) leaves the replaced images' `last`
+/// to `vk-dead-drain` instead of reading `submitted()` itself (only while
+/// the drainer runs).
+fn fin_last_async_on() -> bool {
+    crate::toggled!("VICTORY_VK_FIN_LAST_ASYNC", on)
+}
+
+/// vk-repoint-res-cut: phase-2 batches that left `last` to the drainer (10 s).
+static FIN_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// vk-residency-batch: 10 s totals of the batches begun: items (card
 /// calls), swaps in them, the largest, and ns spent beginning them; then the
@@ -5402,16 +5446,33 @@ impl Textures {
         // After every re-point: a list submitted before one read its old
         // image. A texture released meanwhile has its new image retired at
         // the same `last` (was one `submitted()` each).
-        let last = card.submitted();
+        // vk-repoint-res-cut: with `vk-dead-drain` running, not read here
+        // (`submitted()` waits for the submitter's `st`: 133-950 ms a 10 s
+        // window on the title's threads in run 1792); the drain reads it
+        // after taking the images out of its queue, which they enter after
+        // these re-points ([`TexImage::replace_later`]).
+        let defer = fin_last_async_on() && self.drainer.running();
+        let last = (!defer).then(|| card.submitted());
         let t3 = std::time::Instant::now();
         for (id, new) in gone {
-            card.retire_replaced(new, last);
-            self.counts.retired_replaced.fetch_add(1, Relaxed);
+            match last {
+                Some(last) => {
+                    card.retire_replaced(new, last);
+                    self.counts.retired_replaced.fetch_add(1, Relaxed);
+                }
+                None => self.dead.push_replaced(new),
+            }
             self.take_pending(id);
+        }
+        if defer {
+            FIN_DEFERRED.fetch_add(1, Relaxed);
         }
         if swapped.is_empty() {
             FIN_SUB_NS[0].fetch_add(t1.saturating_duration_since(t0).as_nanos() as u64, Relaxed);
             FIN_SUB_NS[2].fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Relaxed);
+            if defer {
+                self.drain_dead();
+            }
             return 0;
         }
         let n = swapped.len();
@@ -5430,7 +5491,10 @@ impl Textures {
         let mut outstanding_all: Vec<(TextureId, BTreeSet<u32>)> = Vec::new();
         let mut resident: Vec<(TextureId, Option<u32>)> = Vec::with_capacity(n);
         for ((id, to, old), p) in swapped.into_iter().zip(taken) {
-            old.replace_at(last);
+            match last {
+                Some(last) => old.replace_at(last),
+                None => old.replace_later(),
+            }
             drop(old);
             // The new image's outstanding subresources: what the old image
             // had outstanding stays in `table.pending[id]` (not-done ones
@@ -5482,6 +5546,11 @@ impl Textures {
         FIN_SUB_NS[3].fetch_add(t4.saturating_duration_since(t3).as_nanos() as u64, Relaxed);
         RESID_BATCH[4].fetch_add(1, Relaxed);
         RESID_BATCH[5].fetch_add(n as u64, Relaxed);
+        if defer {
+            // The old images whose last Arc this was are queued: wake the
+            // drainer (an atomic swap when it is already woken).
+            self.drain_dead();
+        }
         n
     }
 
@@ -5783,6 +5852,22 @@ fn entry_steps(light: bool, mutate: bool) {
                     "claim={:.1} repoint={:.1} submitted={:.1} tail={:.1}",
                     fs[0], fs[1], fs[2], fs[3]
                 ),
+                // vk-repoint-res-cut: phase-2 batches whose `last` the
+                // drainer reads; `repoint`/`forget_key` shard locking.
+                fin_last_deferred = FIN_DEFERRED.swap(0, Relaxed),
+                key_shards = %{
+                    let k = crate::vkdesc::take_key_shard_locks();
+                    format_args!(
+                        "on={} calls={} shards={} per_call={:.2} retries={} none={}",
+                        crate::vkdesc::repoint_mask_enabled(),
+                        k[0],
+                        k[1],
+                        k[1] as f64 / k[0].max(1) as f64,
+                        k[2],
+                        k[3]
+                    )
+                    .to_string()
+                },
                 ev_picks = %format_args!(
                     "n={} ms={:.1} max_ms={:.2} named={}",
                     ep[0],
