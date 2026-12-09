@@ -61,6 +61,14 @@ pub fn is_tlas_slot(slot: u8) -> bool {
     (SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&slot)
 }
 
+/// The instances a new host TLAS for `count` gets room for when TLASes are
+/// rebuilt in place (`VICTORY_VK_RT_TLAS_INPLACE`): the next power of two, at
+/// least 256, so a title whose instance count moves from frame to frame keeps
+/// its structure (and its address) instead of outgrowing it every few frames.
+pub(crate) fn tlas_capacity(count: u32) -> u32 {
+    count.max(256).checked_next_power_of_two().unwrap_or(count)
+}
+
 /// `VICTORY_VK_HW_RT=1` (off by default) with the Vulkan backend selected:
 /// the title's structure builder is ours and the structures are built on the
 /// card's RT cores. Read once.
@@ -700,7 +708,10 @@ pub(crate) const R_TLAS_BATCHES: usize = 20;
 pub(crate) const R_REFRESH: usize = 21;
 pub(crate) const R_REFRESH_SLOTS: usize = 22;
 pub(crate) const R_REFRESH_ERR: usize = 23;
-const R_N: usize = 24;
+/// TLAS builds into the structure already at their console address
+/// (`VICTORY_VK_RT_TLAS_INPLACE`); `tlas` less this made a new one.
+pub(crate) const R_TLAS_INPLACE: usize = 24;
+const R_N: usize = 25;
 
 pub(crate) fn rt10(i: usize, n: u64) {
     RT10[i].fetch_add(n, Ordering::Relaxed);
@@ -825,6 +836,22 @@ mod host {
         crate::toggled!("VICTORY_VK_RT_TLAS_BATCH", on)
     }
 
+    /// `VICTORY_VK_RT_TLAS_INPLACE` (default on; `=0` a new structure every
+    /// build, as before): a TLAS build at a console address whose host TLAS
+    /// has room for the instances rebuilds that structure in place, as the
+    /// console does, so a console TLAS keeps one host address. The lifted
+    /// ray queries take that address when their dispatch is *recorded*
+    /// (`vklist` `bind_stage`, a root SRV), and a TLAS build changes the map
+    /// when it is recorded too, not when the card runs it. With a new
+    /// structure per build a trace could name a TLAS whose build the card
+    /// had not run yet (lists recorded in another order than submitted),
+    /// or one older than the console's: the RT reflections (the deck's
+    /// glass door, run 1817) flickered between those states. In place, a
+    /// trace reads whatever the card built there last, in queue order.
+    fn tlas_inplace_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_TLAS_INPLACE", on)
+    }
+
     /// How many TLAS builds at the head of `builds` go into one batch: the
     /// consecutive ones up to (not including) the first that names a
     /// destination already in the run (a race inside one build call, and the
@@ -888,8 +915,10 @@ mod host {
         /// when this TLAS was built. Kept alive until this TLAS itself is
         /// retired so an infrequently-rebuilt TLAS can never trace into a freed
         /// BLAS buffer (runs 1567/1569 `CS_RaytracingResolve` UAF). Shared by
-        /// every TLAS built over the same BLAS set (`RemapCache`).
-        _refs: Option<Arc<Vec<Arc<Owned>>>>,
+        /// every TLAS built over the same BLAS set (`RemapCache`). A TLAS
+        /// rebuilt in place (`tlas_inplace_on`) swaps in the set of its
+        /// newest build ([`Owned::swap_refs`]).
+        refs: Mutex<Option<Arc<Vec<Arc<Owned>>>>>,
         b: &'static Backend,
     }
 
@@ -906,9 +935,20 @@ mod host {
             rt10(R_AS_MADE, 1);
             Arc::new(Owned {
                 accel: Some(accel),
-                _refs: refs,
+                refs: Mutex::new(refs),
                 b,
             })
+        }
+
+        /// A TLAS rebuilt in place: `refs` (the BLASes its new build names)
+        /// replaces what the last build named, which is returned (the
+        /// building list holds it until it has run: traces of the old
+        /// contents are before the rebuild on the card).
+        fn swap_refs(&self, refs: Arc<Vec<Arc<Owned>>>) -> Option<Arc<Vec<Arc<Owned>>>> {
+            self.refs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(refs)
         }
 
         fn accel(&self) -> Option<&Accel> {
@@ -973,6 +1013,32 @@ mod host {
         }
     }
 
+    /// Where a TLAS build goes (`VkRtManager::tlas_storage`).
+    enum TlasStorage {
+        /// A new structure (not in the map until it is built).
+        Fresh(Accel),
+        /// The structure already at the console address, rebuilt in place.
+        InPlace(Arc<Owned>),
+    }
+
+    impl TlasStorage {
+        fn accel(&self) -> &Accel {
+            match self {
+                TlasStorage::Fresh(a) => a,
+                // `inplace_tlas` takes only a structure that has one.
+                TlasStorage::InPlace(o) => o.accel().expect("an in-place TLAS has storage"),
+            }
+        }
+
+        /// A build that was not recorded: a new structure is destroyed, an
+        /// old one stays as it is.
+        fn discard(self, dev: &victory_vk::device::Device) {
+            if let TlasStorage::Fresh(a) = self {
+                rt::destroy(dev, a);
+            }
+        }
+    }
+
     /// The BLAS remap table made for one BLAS set (`VkRtManager::blas_gen`)
     /// and the BLASes it names, which every TLAS built over it pins.
     struct RemapCache {
@@ -988,6 +1054,9 @@ mod host {
         b: &'static Backend,
         scratch: Mutex<Option<BuildScratch>>,
         held: Mutex<Vec<Arc<Owned>>>,
+        /// The BLAS sets the TLASes this recording rebuilds in place named
+        /// before (`Owned::swap_refs`).
+        held_refs: Mutex<Vec<Arc<Vec<Arc<Owned>>>>>,
         /// `(mapped_u64_ptr, u64_word_len)` of host-visible remap tables inside
         /// `self.scratch` to scan for GPU-stamped bit-63 BLAS liveness hits
         /// once the command buffer finishes (in `Drop`, before `scratch` is
@@ -1005,6 +1074,7 @@ mod host {
                 b,
                 scratch: Mutex::new(Some(scratch)),
                 held: Mutex::new(Vec::new()),
+                held_refs: Mutex::new(Vec::new()),
                 liveness_tables: Mutex::new(Vec::new()),
             }
         }
@@ -1016,6 +1086,10 @@ mod host {
             self.release();
             // The structures it held go with it (most stay in the map).
             self.held
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.held_refs
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -1503,6 +1577,7 @@ mod host {
                 ),
                 tlas = c[R_TLAS],
                 tlas_calls = c[R_TLAS_BATCHES],
+                tlas_inplace = c[R_TLAS_INPLACE],
                 tlas_refresh = %format_args!(
                     "calls={} slots={} err={} tags=set:{}/zero:{}/cleared:{}",
                     c[R_REFRESH], c[R_REFRESH_SLOTS], c[R_REFRESH_ERR], tags[0], tags[1], tags[2]
@@ -1526,11 +1601,12 @@ mod host {
                     if stock_on() { "" } else { " off" }
                 ),
                 switches = %format_args!(
-                    "inplace={} refit={} remap_cache={} tlas_batch={}",
+                    "inplace={} refit={} remap_cache={} tlas_batch={} tlas_inplace={}",
                     u8::from(inplace_on()),
                     u8::from(refit_on()),
                     u8::from(remap_cache_on()),
-                    u8::from(tlas_batch_on())
+                    u8::from(tlas_batch_on()),
+                    u8::from(tlas_inplace_on())
                 ),
                 "vk RT: 10 s"
             );
@@ -2107,6 +2183,93 @@ mod host {
             Some((table, refs))
         }
 
+        /// `tlas_inplace_on`: the host TLAS at `dest_va` when a build of
+        /// `count` instances can go into it (a TLAS of this address alone,
+        /// with room for them).
+        fn inplace_tlas(&self, dest_va: u64, count: u32) -> Option<Arc<Owned>> {
+            if !tlas_inplace_on() {
+                return None;
+            }
+            let owned = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                let e = map.get(&dest_va)?;
+                if e.kind != AsKind::Tlas || e.aliased {
+                    return None;
+                }
+                e.accel.clone()
+            };
+            owned.accel()?;
+            let need = rt::tlas_sizes(&self.b.dev, count).ok()?.structure;
+            (need <= owned.size()).then_some(owned)
+        }
+
+        /// The storage of a TLAS build at `dest_va`: the structure there
+        /// (`inplace_tlas`) or a new one (with room for more when TLASes are
+        /// rebuilt in place, [`tlas_capacity`]).
+        fn tlas_storage(&self, dest_va: u64, count: u32) -> Result<TlasStorage, String> {
+            if let Some(o) = self.inplace_tlas(dest_va, count) {
+                return Ok(TlasStorage::InPlace(o));
+            }
+            let room = if tlas_inplace_on() {
+                tlas_capacity(count)
+            } else {
+                count
+            };
+            rt::new_tlas(&self.b.dev, room)
+                .map(TlasStorage::Fresh)
+                .map_err(|e| e.to_string())
+        }
+
+        /// The size the title is told of TLAS build `b` (its postbuild
+        /// requests): what `b`'s instances need, not the room a structure
+        /// made for in-place rebuilds has (`storage`'s size when the driver
+        /// cannot say, and when nothing asks).
+        fn tlas_told(&self, b: &OwnedBuild, storage: &Accel) -> u64 {
+            if b.postbuild.is_empty() || !tlas_inplace_on() {
+                return storage.size;
+            }
+            rt::tlas_sizes(&self.b.dev, b.num_descs).map_or(storage.size, |s| s.structure)
+        }
+
+        /// After a TLAS build into `storage` at `dest_va` over the BLASes
+        /// `refs`: the structure (a new one goes into the map, an old one
+        /// names `refs` from now on, the BLASes it named before held by this
+        /// recording), held by this recording; its address.
+        fn tlas_built(
+            &self,
+            keep: &RtKeep,
+            dest_va: u64,
+            storage: TlasStorage,
+            refs: &Arc<Vec<Arc<Owned>>>,
+        ) -> vk::DeviceAddress {
+            let owned = match storage {
+                TlasStorage::Fresh(tlas) => {
+                    let owned = Owned::with_refs(self.b, tlas, Some(refs.clone()));
+                    self.insert_entry(
+                        dest_va,
+                        Entry::new(AsKind::Tlas, owned.clone(), 0, false, 0),
+                    );
+                    owned
+                }
+                TlasStorage::InPlace(owned) => {
+                    rt10(R_TLAS_INPLACE, 1);
+                    if let Some(old) = owned.swap_refs(refs.clone()) {
+                        keep.held_refs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(old);
+                    }
+                    owned
+                }
+            };
+            let address = owned.address();
+            keep.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(owned);
+            address
+        }
+
         /// A build wrote `owned` in place at `dest_va`: its entry (if still
         /// `owned`'s) is used now and remembers the descriptors.
         fn touch_entry(&self, dest_va: u64, owned: &Arc<Owned>, desc: u64) {
@@ -2149,7 +2312,7 @@ mod host {
             let dev = &self.b.dev;
             let mut liveness_table: Option<(usize, usize)> = None;
             let sample_liveness = crate::frame::current() % 8 == 0;
-            let made = (|| -> Result<Accel, String> {
+            let made = (|| -> Result<TlasStorage, String> {
                 let (table_va, table_at) = scratch
                     .stage(dev, table.bytes(), 16)
                     .map_err(|e| e.to_string())?;
@@ -2164,13 +2327,18 @@ mod host {
                 if sample_liveness && !table_at.is_null() {
                     liveness_table = Some((table_at as usize, table.words().len()));
                 }
-                let tlas = rt::new_tlas(dev, count_in).map_err(|e| e.to_string())?;
+                let tlas = self.tlas_storage(b.dest_va, count_in)?;
                 // Ensure the title's GPU-written instance descriptors are visible
-                // to the compute remap shader before `remap_and_build_tlas`.
+                // to the compute remap shader before `remap_and_build_tlas`,
+                // and every earlier reader of an in-place TLAS is done
+                // before the build writes it.
                 let pre = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                    )
                     .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
                 // SAFETY: `cb` is recording outside a render pass.
                 unsafe {
@@ -2184,14 +2352,14 @@ mod host {
                     cb,
                     &self.remap,
                     scratch,
-                    &tlas,
+                    tlas.accel(),
                     src.address,
                     dst_va,
                     table_va,
                     table.mask(),
                     count_in,
                 ) {
-                    rt::destroy(dev, tlas);
+                    tlas.discard(dev);
                     return Err(e.to_string());
                 }
                 rt::barrier(dev, cb);
@@ -2204,20 +2372,14 @@ mod host {
                     return false;
                 }
             };
-            let size = tlas.size;
-            let owned = Owned::with_refs(self.b, tlas, Some(refs));
-            let address = owned.address();
-            {
-                let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
-                held.push(owned.clone());
-            }
+            let size = self.tlas_told(b, tlas.accel());
             if let Some(lt) = liveness_table {
                 keep.liveness_tables
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(lt);
             }
-            self.insert_entry(b.dest_va, Entry::new(AsKind::Tlas, owned, 0, false, 0));
+            let address = self.tlas_built(keep, b.dest_va, tlas, &refs);
             self.refresh_slots(cb, b.dest_va, address);
             done.named.push(Range::new(b.instance_descs_va, bytes));
             postbuild(b, size, done);
@@ -2297,21 +2459,21 @@ mod host {
                 b: &'b OwnedBuild,
                 src: vk::DeviceAddress,
                 dst_va: vk::DeviceAddress,
-                tlas: Accel,
+                tlas: TlasStorage,
             }
             let mut pending: Vec<Pending<'_>> = Vec::with_capacity(ready.len());
             for (b, src) in ready {
                 let bytes = u64::from(b.num_descs) * 64;
-                let made = (|| -> Result<(vk::DeviceAddress, Accel), String> {
+                let made = (|| -> Result<(vk::DeviceAddress, TlasStorage), String> {
                     let (dst_va, _) = scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?;
-                    let tlas = rt::new_tlas(dev, b.num_descs).map_err(|e| e.to_string())?;
+                    let tlas = self.tlas_storage(b.dest_va, b.num_descs)?;
                     let one = rt::TlasFromBuffer {
-                        storage: &tlas,
+                        storage: tlas.accel(),
                         instances_va: dst_va,
                         count: b.num_descs,
                     };
                     if let Err(e) = rt::check_tlas_from_buffer(dev, &one) {
-                        rt::destroy(dev, tlas);
+                        tlas.discard(dev);
                         return Err(e.to_string());
                     }
                     Ok((dst_va, tlas))
@@ -2334,11 +2496,15 @@ mod host {
                 return;
             }
             // The title's card-written instance records before every remap
-            // dispatch (as `build_tlas`, once for the run).
+            // dispatch, and every earlier reader of an in-place TLAS before
+            // the builds (as `build_tlas`, once for the run).
             let pre = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                )
                 .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
             // SAFETY: `cb` is recording outside a render pass.
             unsafe {
@@ -2363,7 +2529,7 @@ mod host {
                     SKIP_WHY[W_TLAS_ERR].fetch_add(1, Ordering::Relaxed);
                     skip(1);
                     let p = pending.remove(i);
-                    rt::destroy(dev, p.tlas);
+                    p.tlas.discard(dev);
                     continue;
                 }
                 i += 1;
@@ -2375,7 +2541,7 @@ mod host {
             let all: Vec<rt::TlasFromBuffer<'_>> = pending
                 .iter()
                 .map(|p| rt::TlasFromBuffer {
-                    storage: &p.tlas,
+                    storage: p.tlas.accel(),
                     instances_va: p.dst_va,
                     count: p.b.num_descs,
                 })
@@ -2387,7 +2553,7 @@ mod host {
                 SKIP_WHY[W_TLAS_ERR].fetch_add(pending.len() as u64, Ordering::Relaxed);
                 skip(pending.len());
                 for p in pending {
-                    rt::destroy(dev, p.tlas);
+                    p.tlas.discard(dev);
                 }
                 return;
             }
@@ -2401,14 +2567,8 @@ mod host {
             }
             let mut slots: Vec<(u64, vk::DeviceAddress)> = Vec::with_capacity(pending.len());
             for p in pending {
-                let size = p.tlas.size;
-                let owned = Owned::with_refs(self.b, p.tlas, Some(refs.clone()));
-                let address = owned.address();
-                keep.held
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(owned.clone());
-                self.insert_entry(p.b.dest_va, Entry::new(AsKind::Tlas, owned, 0, false, 0));
+                let size = self.tlas_told(p.b, p.tlas.accel());
+                let address = self.tlas_built(keep, p.b.dest_va, p.tlas, &refs);
                 slots.push((p.b.dest_va, address));
                 done.named.push(Range::new(
                     p.b.instance_descs_va,
@@ -3068,6 +3228,21 @@ mod tests {
         assert_eq!(postbuild_size(3, 10), Some(256));
         assert_eq!(postbuild_size(2, 10), None);
         assert_eq!(postbuild_size(1, 10), None);
+    }
+
+    #[test]
+    fn an_inplace_tlas_has_room_for_the_next_power_of_two_instances() {
+        assert_eq!(tlas_capacity(0), 256);
+        assert_eq!(tlas_capacity(1), 256);
+        assert_eq!(tlas_capacity(256), 256);
+        assert_eq!(tlas_capacity(257), 512);
+        assert_eq!(tlas_capacity(5000), 8192);
+        assert_eq!(tlas_capacity(1 << 20), 1 << 20);
+        // No power of two above: the count itself.
+        assert_eq!(tlas_capacity(u32::MAX), u32::MAX);
+        for n in [3u32, 300, 4097, 70_000] {
+            assert!(tlas_capacity(n) >= n);
+        }
     }
 
     #[test]
