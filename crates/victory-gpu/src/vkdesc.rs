@@ -3506,7 +3506,14 @@ enum IndexOp {
 /// key hashing to that bucket. Lets `repoint` and `forget_key` skip locking all
 /// 64 reverse-map shards for the 95%+ of shrunk/superseded textures that have
 /// zero descriptor heap slots naming them.
-const KEY_REF_BUCKETS: usize = 4096;
+///
+/// vk-repoint-res-cut: 65,536 buckets (was 4,096), picked by the hash's top
+/// bits ([`key_ref_bucket`]). Run 1794 locked 61.6 of 64 shards a call with
+/// 4,096 buckets of the low bits: FxHash's low bits follow the key's low
+/// bits only, and resource addresses are aligned, so a few hundred buckets
+/// held every key and every shard referenced all of them.
+const KEY_REF_BITS: u32 = 16;
+const KEY_REF_BUCKETS: usize = 1 << KEY_REF_BITS;
 static KEY_REFS: [std::sync::atomic::AtomicU32; KEY_REF_BUCKETS] =
     [const { std::sync::atomic::AtomicU32::new(0) }; KEY_REF_BUCKETS];
 
@@ -3605,7 +3612,8 @@ fn key_ref_bucket(key: &TexKey) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = victory_mem::fxhash::FxHasher::default();
     key.hash(&mut h);
-    (h.finish() as usize) & (KEY_REF_BUCKETS - 1)
+    // The top bits: a product's low bits depend on its inputs' low bits only.
+    (h.finish() >> (64 - KEY_REF_BITS)) as usize
 }
 
 /// Wave 11 + Wave 26 + Wave 52: 64-way page-aligned sharded reverse map
@@ -6983,6 +6991,24 @@ mod tests {
         }
     }
 
+    /// vk-repoint-res-cut: keys of aligned resource addresses (as the
+    /// title's objects are) spread over the buckets; the low bits of FxHash
+    /// put 4,096 of them, 4 KiB apart, in one bucket (run 1794).
+    #[test]
+    fn vk_cpu_aligned_keys_spread_over_the_buckets() {
+        for step in [0x10usize, 0x40, 0x1000, 0x10000] {
+            let buckets: std::collections::HashSet<usize> = (0..4096usize)
+                .map(|i| key_ref_bucket(&TexKey::Resource(0x7ff6_1000_0000 + i * step)))
+                .collect();
+            // 4,096 keys into 65,536 buckets: ~3,970 distinct when random.
+            assert!(
+                buckets.len() > 3800,
+                "step {step:#x}: {} buckets",
+                buckets.len()
+            );
+        }
+    }
+
     /// Three 128-slot pages, each its own shard (pages 9000-9002: shards
     /// 40-42), that no other test uses.
     const KS_PAGE: u32 = 9000 * 128;
@@ -7169,6 +7195,15 @@ mod tests {
                     }
                 });
             }
+            // A failed assert below stops the other threads (the scope
+            // joins them before the panic goes on).
+            struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Relaxed);
+                }
+            }
+            let _stop = StopOnDrop(&stop);
             let mut checked = 0;
             for round in 2..ROUNDS + 2 {
                 cur.store(round, SeqCst);
