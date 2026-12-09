@@ -532,6 +532,17 @@ impl ViewCache {
         Ok(s)
     }
 
+    /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): every cached view's image and
+    /// descriptor bytes, one shard's read lock at a time.
+    pub fn for_each_view(&self, mut f: impl FnMut(vk::Image, &DescBytes)) {
+        for shard in self.shards.iter() {
+            let s = shard.read().unwrap_or_else(|e| e.into_inner());
+            for (k, e) in s.views.iter() {
+                f(k.image, &e.bytes);
+            }
+        }
+    }
+
     /// Diagnostic (`VICTORY_VK_AUDIT_RETIRE=1`): descriptor bytes of all cached
     /// views currently belonging to `image`.
     pub fn image_descriptors(&self, image: vk::Image) -> Vec<DescBytes> {
@@ -571,6 +582,9 @@ impl ViewCache {
                 let mut out = Vec::with_capacity(keys.len());
                 for k in keys {
                     if let Some(e) = s.views.remove(&k) {
+                        if slot_audit_on() {
+                            graveyard_note(&e.bytes, image);
+                        }
                         out.push(e.view);
                     }
                 }
@@ -728,6 +742,58 @@ impl ViewCache {
         }
         slots
     }
+}
+
+/// `VICTORY_VK_SLOT_AUDIT=1` (diagnostic, default off): the forgotten
+/// views' descriptors are kept in [`graveyard`] so the slot audit can name
+/// the image a dangling slot's descriptor was made for.
+pub fn slot_audit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SLOT_AUDIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A forgotten view's descriptor (its first 8 bytes): the image it was of
+/// and when ([`slot_audit_on`] only).
+#[derive(Clone, Copy, Debug)]
+pub struct Grave {
+    pub image: vk::Image,
+    pub at: std::time::Instant,
+}
+
+fn graveyard_map() -> &'static Mutex<HashMap<u64, Grave>> {
+    static G: OnceLock<Mutex<HashMap<u64, Grave>>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn graveyard_note(bytes: &DescBytes, image: vk::Image) {
+    let mut b = [0u8; 8];
+    let n = usize::from(bytes.len).min(8);
+    b[..n].copy_from_slice(&bytes.bytes[..n]);
+    let mut g = graveyard_map().lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 1 << 21 {
+        g.clear();
+    }
+    g.insert(
+        u64::from_le_bytes(b),
+        Grave {
+            image,
+            at: std::time::Instant::now(),
+        },
+    );
+}
+
+/// The forgotten view whose descriptor's first `stride` bytes are `word`
+/// ([`slot_audit_on`] only; the latest one forgotten with those bytes).
+pub fn graveyard(word: u64, stride: u64) -> Option<Grave> {
+    // The image array keeps a descriptor's first `stride` bytes, and image
+    // descriptors are that long (NVIDIA: 4), so the key is the word itself.
+    let mask = if stride >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (stride.max(1) * 8)) - 1
+    };
+    let g = graveyard_map().lock().unwrap_or_else(|e| e.into_inner());
+    g.get(&(word & mask)).copied()
 }
 
 /// A view of `key`'s image, made with `vkCreateImageView`.
