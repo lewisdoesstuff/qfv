@@ -87,11 +87,16 @@ impl FenceVk {
         // having moved since the last poll (a spin on it), flushes at once
         // (after `VICTORY_VK_ECL_COALESCE_SIG_POLL_US`); a one-off check of
         // it does not break the batch.
+        // F3 (T3.3 §6): only a spin on a parked signal flushes here; the age
+        // flush of a plain poll goes to the stall breaker (`coalesce::kick`).
         #[cfg(windows)]
-        coalesce::poll(
-            self.parked.load(Ordering::Acquire) > 0
-                && self.seen.load(Ordering::Relaxed) == self.slot.value(),
-        );
+        {
+            let spin = self.parked.load(Ordering::Acquire) > 0
+                && self.seen.load(Ordering::Relaxed) == self.slot.value();
+            if spin || !coalesce::kick() {
+                coalesce::poll(spin);
+            }
+        }
         let v = self.slot.value();
         // r1m (run 1127: the title sat at the logo): a fence the title polls
         // over and over without its value moving is said at 4096 polls in a
@@ -527,6 +532,8 @@ pub(crate) fn enqueue_present(graphics: bool, frame: u64, resource: Option<This>
 pub(crate) fn note_page_call(q: &QueueVk, pages: crate::vk_pages::Pages) {
     // B1: the page table changes at the call; lists given before it go
     // first, so they are no more exposed to it than without coalescing.
+    // F1 (`VICTORY_VK_PAGES_NODRAIN`): onto the pipe in order, not waited
+    // for (`coalesce::drains`).
     coalesce_flush(victory_vk::submit::FlushReason::Pages);
     let held = q.b.submit.handle().held(q.kind);
     crate::vk_pages::note_page_call(q.kind, held, pages);
@@ -1041,6 +1048,12 @@ mod coalesce {
             sig_polls = sig_polls - q0,
             perq_parallel_parks = s.perq_parallel_parks - s0.perq_parallel_parks,
             reasons = format!("[{}]", reasons.join(" ")),
+            // F3: fence polls that handed their age flush to the breaker,
+            // and the flushes it ran for them (since the start).
+            poll_kicks = KICKS.load(Ordering::Relaxed),
+            kick_flushes = KICK_FLUSHES.load(Ordering::Relaxed),
+            // F1: page calls that left flushes on the pipe (since the start).
+            pages_behind_pipe = PAGES_BEHIND.load(Ordering::Relaxed),
             ecl_tids,
             flush_tids,
             "ecl_coalesce: ExecuteCommandLists calls parked and flushed (10 s; park_ms per frame)"
@@ -1048,24 +1061,34 @@ mod coalesce {
         c.line = Some((Instant::now(), frame, s, c.park_ns, sig_polls));
     }
 
-    /// The stall breaker: started with the first parked call.
+    /// The stall breaker: started with the first parked call. F3 (T3.3 §6,
+    /// `VICTORY_VK_POLL_KICK`): it also runs the flushes a fence poll asks
+    /// for ([`kick`]), so they leave the polling title thread.
     fn start_breaker() {
         let stall = env().stall_ns;
         if stall == 0 || BREAKER.swap(true, Ordering::AcqRel) {
             return;
         }
         let tick = Duration::from_nanos((stall / 4).clamp(1_000_000, 10_000_000));
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("vk-ecl-stall".into())
             .spawn(move || {
                 loop {
-                    std::thread::sleep(tick);
+                    // Woken early by a kick (`unpark`; a kick that comes
+                    // before this park makes it return at once).
+                    std::thread::park_timeout(tick);
+                    let kicked = KICKED.swap(false, Ordering::AcqRel);
                     let n = PENDING.load(Ordering::Acquire);
-                    if n == 0 || clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < stall {
+                    let (reason, limit) = if kicked {
+                        (FlushReason::Poll, env().cfg.max_age_ns)
+                    } else {
+                        (FlushReason::Stall, stall)
+                    };
+                    if n == 0 || clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < limit {
                         continue;
                     }
                     // A title thread holding `CO` is flushing or parking:
-                    // it publishes; look again next tick.
+                    // it publishes; look again next tick (or next kick).
                     let Ok(mut g) = CO.try_lock() else {
                         continue;
                     };
@@ -1076,22 +1099,62 @@ mod coalesce {
                         continue;
                     }
                     let c = co(&mut g);
-                    for f in c.core.flush_if_older(FlushReason::Stall, stall, clock()) {
+                    for f in c.core.flush_if_older(reason, limit, clock()) {
                         static SAID: AtomicU64 = AtomicU64::new(0);
-                        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                        if !kicked && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                             tracing::warn!(
                                 lists = f.lists,
                                 queue = f.qi,
                                 stall_ms = stall / 1_000_000,
-                                "vk: parked ExecuteCommandLists flushed by the stall breaker \
-                                 (no title call flushed them; said 8 times)"
+                                "vk: parked ExecuteCommandLists flushed by the stall breaker                                  (no title call flushed them; said 8 times)"
                             );
+                        }
+                        if kicked {
+                            KICK_FLUSHES.fetch_add(1, Ordering::Relaxed);
                         }
                         run(&mut c.flush_tids, f, Push::Block);
                     }
                     publish(c);
                 }
             });
+        if let Ok(h) = spawned {
+            let _ = BREAKER_THREAD.set(h.thread().clone());
+        }
+    }
+
+    /// The breaker's thread, once it runs.
+    static BREAKER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+    /// A fence poll asked the breaker for an age flush ([`kick`]).
+    static KICKED: AtomicBool = AtomicBool::new(false);
+    /// Kicks given and flushes the breaker ran for them (cumulative).
+    pub(super) static KICKS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static KICK_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+    /// F3 (T3.3 §6; `VICTORY_VK_POLL_KICK`, toggled!, on; `=0` off): a fence
+    /// poll that finds parked lists past the age limit, on a fence with no
+    /// parked signal, does not flush them itself: it wakes the breaker,
+    /// which does (WPR 1684: `GetCompletedValue` from the title's bump
+    /// allocator ran whole flushes, `sync_heaps` included, on the render
+    /// workers, 1.8 thread-ms a frame). False when there is no breaker
+    /// (`VICTORY_VK_ECL_COALESCE_STALL_MS=0`): the caller polls as before.
+    pub(super) fn kick() -> bool {
+        if !crate::toggled!("VICTORY_VK_POLL_KICK", on) {
+            return false;
+        }
+        if PENDING.load(Ordering::Acquire) == 0 || IN_FLUSH.with(Cell::get) {
+            return true;
+        }
+        if clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < env().cfg.max_age_ns {
+            return true;
+        }
+        let Some(t) = BREAKER_THREAD.get() else {
+            return false;
+        };
+        if !KICKED.swap(true, Ordering::AcqRel) {
+            KICKS.fetch_add(1, Ordering::Relaxed);
+            t.unpark();
+        }
+        true
     }
 
     /// `ExecuteCommandLists` on `q` with coalescing on: the recordings are
@@ -1211,9 +1274,37 @@ mod coalesce {
         match reason {
             FlushReason::Wait | FlushReason::CpuWait => false,
             FlushReason::Present => !pipe::present_on(),
+            FlushReason::Pages => {
+                if pages_no_drain() {
+                    if pipe::q().is_some_and(|p| p.outstanding() > 0) {
+                        PAGES_BEHIND.fetch_add(1, Ordering::Relaxed);
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
             _ => true,
         }
     }
+
+    /// F1 (T3.3 §6; `VICTORY_VK_PAGES_NODRAIN`, toggled!, on; `=0` off): a
+    /// page-mapping call puts the parked `ExecuteCommandLists` on the pipe
+    /// in order and returns; it no longer waits for the pipe to run them
+    /// (WPR 1684: the title's render coordinator waited 2.4 ms a frame in
+    /// that drain, its mapping thread 1.8). Their releases may then see the
+    /// new mapping: the same as work the submitter holds behind a wait,
+    /// which every page call has met since P2c (`vk_pages`' "while the
+    /// queue holds work", counted, Q09 option B), never ordered apart. The
+    /// card reads class B memory by virtual offset (stable across maps);
+    /// what moves is which pages back it, as for held work.
+    fn pages_no_drain() -> bool {
+        crate::toggled!("VICTORY_VK_PAGES_NODRAIN", on)
+    }
+
+    /// F1: page-mapping calls that returned while the pipe held flushes
+    /// (cumulative).
+    static PAGES_BEHIND: AtomicU64 = AtomicU64::new(0);
 
     /// T2.3 v2 (§3.2 A1): a queue `Wait` while `vk-pipe-submit` holds jobs
     /// not run yet: it goes behind them (a light job; `wait_title_fence`
@@ -1347,7 +1438,8 @@ mod coalesce {
                 if !super::on() || std::env::var("VICTORY_VK_PIPE_SUBMIT").as_deref() != Ok("1") {
                     return None;
                 }
-                match PipeQueue::new("vk-pipe-submit", 1, || {
+                let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
+                match PipeQueue::new("vk-pipe-submit", depth, || {
                     super::IN_FLUSH.with(|c| c.set(true));
                 }) {
                     Ok(q) => {
@@ -1360,7 +1452,7 @@ mod coalesce {
                             start_watch(Duration::from_millis(hang_ms));
                         }
                         tracing::info!(
-                            depth = 1,
+                            depth,
                             hang_ms,
                             present = present_env(),
                             lock_rank = victory_vk::lockrank::checking(),

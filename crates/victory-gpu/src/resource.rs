@@ -3917,8 +3917,19 @@ fn hand_out_resource(
     // and advances residency (keeping `presence_backlog` drained during
     // heavy streaming; run 1600 showed skipping `residency_step` here let
     // VRAM rise +330 MB and triggered lap-1 re-streaming).
+    // F2 (T3.3 §6; `VICTORY_VK_PLACED_LIGHT`, toggled!, on; `=0` off): a
+    // resource we make for a placed view (`texture_at`, inside the title's
+    // `CreateShaderResourceView` and under `PLACED_TEXTURES`) runs the light
+    // steps only, not the residency step and its submitter lock (WPR 1684:
+    // the render coordinator blocked 1 ms a frame there, holding
+    // `PLACED_TEXTURES` against the render workers' views, and ran swaps).
+    // The title's own `Create*` calls and every Execute still run it all.
     #[cfg(all(windows, feature = "vk"))]
-    crate::vk_tex::title_entry();
+    if INTERNAL_MAKE.get() && crate::toggled!("VICTORY_VK_PLACED_LIGHT", on) {
+        crate::vk_tex::title_entry_light();
+    } else {
+        crate::vk_tex::title_entry();
+    }
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -4321,6 +4332,13 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(*found as This)
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// This thread makes a resource of ours for a placed view
+    /// ([`texture_at_asked`]), not the title's `Create*` call (F2).
+    static INTERNAL_MAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -4396,6 +4414,7 @@ fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     let mut out = std::ptr::null();
+    let was = INTERNAL_MAKE.replace(true);
     let made = create_at_address(
         std::ptr::null(),
         address,
@@ -4405,6 +4424,7 @@ fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
         &RESOURCE_IIDS[0],
         &mut out,
     );
+    INTERNAL_MAKE.set(was);
     if made != S_OK {
         return None;
     }
