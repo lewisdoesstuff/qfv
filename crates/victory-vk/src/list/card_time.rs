@@ -73,8 +73,44 @@ fn own_name(label: u64) -> String {
 const PER_ARENA: u32 = 32768;
 
 pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_CARD_TIME").is_ok_and(|v| v == "1"))
+    mode() != Mode::Off
+}
+
+/// `VICTORY_VK_CARD_TIME`: `1` a mark before every call; `lists` (frame
+/// pacing, 12-09) only at each command buffer's start and end and around
+/// the RT builds, each segment named by its first call's program, so the
+/// card's per-list times come without a timestamp between every two draws
+/// (an `ALL_COMMANDS` mark waits for all earlier work and changes the
+/// frame it measures).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Off,
+    Calls,
+    Lists,
+}
+
+pub fn mode() -> Mode {
+    static M: OnceLock<Mode> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("VICTORY_VK_CARD_TIME").as_deref() {
+        Ok("1") => Mode::Calls,
+        Ok("lists") => Mode::Lists,
+        _ => Mode::Off,
+    })
+}
+
+/// Whether a mark with `label` writes a timestamp in [`Mode::Lists`]: the
+/// start and end of a command buffer and the RT builds' edges.
+fn list_edge(label: u64) -> bool {
+    label == OWN || label == END || label == RT || label == OWN_AFTER_RT
+}
+
+/// A timeline asked for now (`timeline_start`), taken at the next harvest.
+static TIMELINE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the 3 s timeline at the next harvest (once a run; the bench's
+/// `VICTORY_VK_CARD_TIMELINE_SEG` calls it as the named segment opens).
+pub fn timeline_start() {
+    TIMELINE_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// One command-buffer segment on the card (`VICTORY_VK_CARD_TIMELINE`).
@@ -99,14 +135,17 @@ fn timeline_from() -> Option<f64> {
 }
 
 fn timeline_due(b: &mut Books) -> bool {
-    let Some(from) = timeline_from() else {
-        return false;
-    };
     if b.timeline_done {
         return false;
     }
     let t0 = *b.t0.get_or_insert_with(Instant::now);
     let s = t0.elapsed().as_secs_f64();
+    if b.forced_from.is_none() && TIMELINE_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        b.forced_from = Some(s);
+    }
+    let Some(from) = b.forced_from.or_else(timeline_from) else {
+        return false;
+    };
     if s < from {
         return false;
     }
@@ -180,6 +219,8 @@ struct Books {
     segs: Vec<Seg>,
     t0: Option<Instant>,
     timeline_done: bool,
+    /// When [`timeline_start`] asked (s after `t0`).
+    forced_from: Option<f64>,
     by_label: HashMap<u64, (f64, u64)>,
     names: HashMap<u64, String>,
     busy_ms: f64,
@@ -203,6 +244,8 @@ pub fn name(label: u64, name: &str) {
 pub(crate) struct Marks {
     pool: vk::QueryPool,
     labels: Vec<u64>,
+    /// [`Mode::Lists`]: the first program after each mark (0: none yet).
+    first: Vec<u64>,
     dropped: u64,
 }
 
@@ -218,12 +261,23 @@ impl Marks {
         Some(Marks {
             pool,
             labels: Vec::new(),
+            first: Vec::new(),
             dropped: 0,
         })
     }
 
     /// A timestamp into `cb` charged to `label` until the next one.
     pub(crate) fn mark(&mut self, d: &ash::Device, cb: vk::CommandBuffer, label: u64) {
+        if mode() == Mode::Lists && !list_edge(label) {
+            // Names the interval of the last mark (its first program).
+            if !is_own(label)
+                && let Some(f) = self.first.last_mut()
+                && *f == 0
+            {
+                *f = label;
+            }
+            return;
+        }
         let slot = self.labels.len() as u32;
         if slot >= PER_ARENA {
             self.dropped += 1;
@@ -235,6 +289,7 @@ impl Marks {
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, slot)
         };
         self.labels.push(label);
+        self.first.push(0);
     }
 
     /// Reads the marks of lists that have finished (the arena came back),
@@ -272,7 +327,12 @@ impl Marks {
                     }
                     let mut v: Vec<(u64, f64)> = by.into_iter().collect();
                     v.sort_by(|x, y| y.1.total_cmp(&x.1));
-                    let top: Vec<(u64, f64)> = v.into_iter().take(3).collect();
+                    let mut top: Vec<(u64, f64)> = v.into_iter().take(3).collect();
+                    if mode() == Mode::Lists {
+                        // The segment by its first program.
+                        let name = self.first[first..i].iter().copied().find(|&f| f != 0);
+                        top = vec![(name.unwrap_or(OWN), (z - a) as f64 * period_ns / 1e6)];
+                    }
                     b.segs.push(Seg {
                         start: a,
                         end: z,
@@ -285,7 +345,10 @@ impl Marks {
         }
         if ok {
             for i in 0..n.saturating_sub(1) {
-                let label = self.labels[i];
+                let mut label = self.labels[i];
+                if mode() == Mode::Lists && label == OWN && self.first[i] != 0 {
+                    label = self.first[i];
+                }
                 if label == END {
                     b.lists += 1;
                     continue;
@@ -317,6 +380,7 @@ impl Marks {
         // SAFETY: the lists that wrote the slots have finished.
         unsafe { d.reset_query_pool(self.pool, 0, n as u32) };
         self.labels.clear();
+        self.first.clear();
     }
 
     pub(crate) fn destroy(self, d: &ash::Device) {

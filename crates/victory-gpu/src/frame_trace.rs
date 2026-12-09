@@ -31,7 +31,58 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use victory_vk::pace::{self as vkp, P};
+use vkp::P;
+
+/// victory-vk's totals (all zero without the vk backend).
+#[cfg(feature = "vk")]
+mod vkp {
+    pub(super) use victory_vk::pace::{COUNT, P, set_flip_times, snapshot, take_flip_times};
+
+    pub(super) fn card_idle_ns() -> u64 {
+        victory_vk::submit::card_idle_ns()
+    }
+}
+
+#[cfg(not(feature = "vk"))]
+#[allow(dead_code)]
+mod vkp {
+    /// `victory_vk::pace::P`'s names.
+    #[derive(Clone, Copy)]
+    #[repr(usize)]
+    pub(super) enum P {
+        FlipN2WaitNs,
+        FlipHandoffNs,
+        FlipAcquireNs,
+        FlipNs,
+        Flips,
+        PresKhrNs,
+        PresKhrCalls,
+        QsubLockNs,
+        QsubCallNs,
+        ReleaseHookNs,
+        PipeOnFrameNs,
+        PipeDestroyed,
+        PipeEvicted,
+        PipeRecreated,
+        MemReclaimNs,
+        MemReclaims,
+        Count,
+    }
+
+    pub(super) const COUNT: usize = P::Count as usize;
+
+    pub(super) fn snapshot() -> [u64; COUNT] {
+        [0; COUNT]
+    }
+
+    pub(super) fn set_flip_times(_: bool) {}
+
+    pub(super) fn take_flip_times(_: &mut Vec<u64>) {}
+
+    pub(super) fn card_idle_ns() -> u64 {
+        0
+    }
+}
 
 /// This crate's totals (ns unless said otherwise).
 #[derive(Clone, Copy)]
@@ -105,18 +156,29 @@ pub(crate) fn paced_here(us: u64) {
 
 /// `VICTORY_VK_FRAME_TRACE=1`.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VK_FRAME_TRACE").is_ok_and(|v| v.trim() == "1");
-        if on {
+    level() > 0
+}
+
+/// `VICTORY_VK_FRAME_TRACE`: 0 off, 1 spikes and cadence, 2 also a short
+/// line for every frame.
+fn level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_VK_FRAME_TRACE").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
             vkp::set_flip_times(true);
             tracing::info!(
+                level,
                 spike_ms = SPIKE_MS,
                 window_s = WINDOW_S,
-                "vk frame trace on (VICTORY_VK_FRAME_TRACE=1): a line per spike, a cadence line every window"
+                "vk frame trace on (VICTORY_VK_FRAME_TRACE): a line per spike, a cadence line every window (2: and a line per frame)"
             );
         }
-        on
+        level
     })
 }
 
@@ -222,7 +284,7 @@ fn snap() -> Snap {
         at: Instant::now(),
         vk: vkp::snapshot(),
         g: std::array::from_fn(|i| GTOT[i].load(Relaxed)),
-        card_idle_ns: victory_vk::submit::card_idle_ns(),
+        card_idle_ns: vkp::card_idle_ns(),
         thread_us: tu + tk,
         process_us: pu + pk,
         pipe,
@@ -532,6 +594,26 @@ pub(crate) fn presented(present_ns: u64) {
     } else {
         add_cols(&mut s.sum, &c);
         s.sum_n += 1;
+    }
+    if level() >= 2 {
+        tracing::info!(
+            "vk frame trace frame: n={} dt={:.1} busy={:.1} idle={:.1} khr={:.1} flip={:.1} hook={:.1} worker={:.1} qsub={:.1} ecl={:.1}/{:.0} resid={:.1} sync={:.1} cpu={:.0} tags={}",
+            s.n,
+            dt,
+            (dt - c.card_idle).max(0.0),
+            c.card_idle,
+            c.pres_khr,
+            c.flip,
+            c.hook,
+            c.pipe_worker,
+            c.qsub_call,
+            c.ecl,
+            c.ecls,
+            c.residency,
+            c.sync_heaps,
+            c.process_cpu,
+            tag_letters(tags)
+        );
     }
     s.rows.push(Row {
         n: s.n,

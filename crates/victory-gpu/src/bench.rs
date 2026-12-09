@@ -629,6 +629,31 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
         (now - start).as_secs_f64(),
         engine_ms()
     );
+    // `VICTORY_VK_CARD_TIMELINE_SEG=<segment name>` (frame pacing, 12-09):
+    // the card time's 3 s timeline (`VICTORY_VK_CARD_TIME`) starts as the
+    // first segment of that name opens, plus 2 s.
+    #[cfg(feature = "vk")]
+    {
+        static WANT: OnceLock<Option<String>> = OnceLock::new();
+        static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WANT
+            .get_or_init(|| std::env::var("VICTORY_VK_CARD_TIMELINE_SEG").ok())
+            .as_deref()
+            == Some(seg.name.as_str())
+            && !FIRED.swap(true, Relaxed)
+        {
+            let _ = std::thread::Builder::new()
+                .name("bench-timeline".into())
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    victory_vk::list::card_time::timeline_start();
+                });
+            tracing::info!(
+                "bench: the card timeline starts in 2 s (VICTORY_VK_CARD_TIMELINE_SEG={})",
+                seg.name
+            );
+        }
+    }
     #[cfg(windows)]
     {
         static BURST: std::sync::OnceLock<(u64, u32)> = std::sync::OnceLock::new();
