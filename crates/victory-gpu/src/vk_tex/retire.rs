@@ -236,13 +236,18 @@ impl Textures {
 
     /// Phase 1 for `cands`: out of every lookup, into `limbo`.
     fn retire_unlink(&self, cands: Vec<Arc<VkTexture>>) {
-        const CHUNK: usize = 1024;
+        // vk-audit-spike-killer: the table's lock per chunk is held for a
+        // few tens of µs (was 1024 textures, each with a fast-mirror write).
+        const CHUNK: usize = 256;
         // A swap in flight keeps its texture (looked at outside the table
         // lock; one that starts after this finds no texture at phase 2 and
-        // retires its own image).
+        // retires its own image). The swaps in flight are read once (was
+        // one `resid` lock and walk per candidate: tens of thousands a pass).
+        let in_flight: HashSet<TextureId> =
+            lock(&self.resid).pending.iter().map(|p| p.id).collect();
         let cands: Vec<Arc<VkTexture>> = cands
             .into_iter()
-            .filter(|a| !self.has_pending(a.texture_id()))
+            .filter(|a| !in_flight.contains(&a.texture_id()))
             .collect();
         let mut out = Vec::with_capacity(cands.len());
         for chunk in cands.chunks(CHUNK) {
@@ -265,8 +270,20 @@ impl Textures {
                 out.push((a.clone(), backlog));
             }
         }
-        for (a, _) in &out {
-            self.forget_presence(a.texture_id());
+        // Their presence work goes (`forget_presence` for each, under one
+        // `resid` lock and one pass over the presence grows).
+        if !out.is_empty() {
+            let gone: HashSet<TextureId> = out.iter().map(|(a, _)| a.texture_id()).collect();
+            let mut r = lock(&self.resid);
+            let mut grows = false;
+            for id in &gone {
+                r.recompute.remove(id);
+                grows |= r.presence_set.remove(id);
+                r.shrink_wait.remove(id);
+            }
+            if grows {
+                r.presence_grow.retain(|id| !gone.contains(id));
+            }
         }
         self.retire.unlinked.fetch_add(out.len() as u64, Relaxed);
         lock(&self.retire.state).limbo.extend(out);

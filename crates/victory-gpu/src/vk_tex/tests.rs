@@ -104,6 +104,9 @@ mod retire;
 mod reup_hash;
 // vk-wave4: the dead-queue drain on `vk-dead-drain` (`tests/dead_drain.rs`).
 mod dead_drain;
+// vk-audit-spike-killer: the audit's lock-light snapshot and the batched
+// phase 2 (`tests/audit_snapshot.rs`).
+mod audit_snapshot;
 
 // ---- descriptions (the decode tests' helpers) ----
 
@@ -293,6 +296,9 @@ struct FakeCard {
     copy_epoch: Mutex<GpuEpoch>,
     /// What `reached(e)` compares against.
     reached_to: Mutex<GpuEpoch>,
+    /// `reached` calls (vk-audit-spike-killer: the step asks once per
+    /// epoch it cannot rule out).
+    reached_calls: AtomicU64,
     /// `swap_begin` fails while set.
     fail_begin: AtomicBool,
     /// `repoint` moves `submitted()` forward by one, as a list submitted
@@ -444,6 +450,7 @@ impl FakeCard {
             pressure: AtomicU64::new(0),
             copy_epoch: Mutex::new(e(10)),
             reached_to: Mutex::new(GpuEpoch::default()),
+            reached_calls: AtomicU64::new(0),
             fail_begin: AtomicBool::new(false),
             repoint_submits: AtomicBool::new(false),
             uploads_to: Mutex::new(Vec::new()),
@@ -1004,6 +1011,7 @@ impl TexCard for FakeCard {
     fn reached(&self, e: GpuEpoch) -> bool {
         // Lock-free as the real one: no `st`.
         self.probe(false);
+        self.reached_calls.fetch_add(1, Relaxed);
         e.passed(&self.reached_to.lock().unwrap())
     }
 
