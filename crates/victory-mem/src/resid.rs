@@ -44,7 +44,6 @@
 //! resident).
 
 use crate::fxhash::FxHashMap as HashMap;
-use crate::fxhash::FxHashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -150,16 +149,64 @@ struct Inner {
     /// small superseded ones), and the full walk under this lock was the
     /// residency step's largest part (`ev`, ~500 ms per 10 s on the title
     /// thread).
-    shrinkable: FxHashSet<TextureId>,
+    ///
+    /// vk-audit-spike-killer (run 1773: `ev` 113-158 ms per 10 s): each
+    /// entry carries what the pick reads of the texture (the bytes one shrink
+    /// frees and the locked stamp), so the walk reads this map only, not a
+    /// `Tex` and its level vector per texture (two to three cache misses
+    /// each, under the policy's lock).
+    shrinkable: HashMap<TextureId, Shrink>,
+}
+
+/// A shrinkable texture's figures for [`ResidencyPolicy::pick_evictions`],
+/// kept in step with its [`Tex`] by `sync_shrinkable` and `stamp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shrink {
+    /// What one shrink frees at most: the bytes of the levels held above the
+    /// floor (`level_bytes[resident_first..floor]`).
+    freeable: u64,
+    /// The locked stamp (`tex.stamped.then_some(tex.last_used)`).
+    slow: Option<u32>,
 }
 
 /// `shrinkable` after `tex`'s `resident_first` changed.
-fn sync_shrinkable(shrinkable: &mut FxHashSet<TextureId>, t: TextureId, tex: &Tex) {
-    if tex.resident_first.is_some_and(|f| f < tex.floor()) {
-        shrinkable.insert(t);
-    } else {
-        shrinkable.remove(&t);
+fn sync_shrinkable(shrinkable: &mut HashMap<TextureId, Shrink>, t: TextureId, tex: &Tex) {
+    match tex.resident_first {
+        Some(f) if f < tex.floor() => {
+            let freeable = tex.level_bytes[f as usize..tex.floor() as usize]
+                .iter()
+                .sum();
+            shrinkable.insert(
+                t,
+                Shrink {
+                    freeable,
+                    slow: tex.stamped.then_some(tex.last_used),
+                },
+            );
+        }
+        _ => {
+            shrinkable.remove(&t);
+        }
     }
+}
+
+/// [`ResidencyPolicy::set_resident`] under the held lock.
+fn set_resident_locked(g: &mut Inner, t: TextureId, first: Option<u32>) {
+    let Inner {
+        textures,
+        total,
+        shrinkable,
+        ..
+    } = g;
+    let Some(tex) = textures.get_mut(&t) else {
+        return;
+    };
+    let first = first.filter(|&f| f < tex.levels());
+    let bytes = first.map_or(0, |f| tex.bytes_from(f));
+    *total = *total - tex.resident_bytes + bytes;
+    tex.resident_first = first;
+    tex.resident_bytes = bytes;
+    sync_shrinkable(shrinkable, t, tex);
 }
 
 /// Slots of the lock-free use table for ids past [`dense::CAP`] (WP-M17's
@@ -237,7 +284,12 @@ impl ResidencyPolicy {
 
     /// `t`'s last use: the later of the locked stamp and the lock-free one.
     fn last_use(&self, t: TextureId, tex: &Tex) -> Option<u32> {
-        let slow = tex.stamped.then_some(tex.last_used);
+        self.last_use_with(t, tex.stamped.then_some(tex.last_used))
+    }
+
+    /// [`Self::last_use`] given the locked stamp `slow`.
+    #[inline]
+    fn last_use_with(&self, t: TextureId, slow: Option<u32>) -> Option<u32> {
         match (slow, self.fast_use(t)) {
             (Some(a), Some(b)) => Some(later(a, b)),
             (a, b) => a.or(b),
@@ -324,22 +376,20 @@ impl ResidencyPolicy {
 
     /// The backend made `t` hold levels `first..` (`None`: nothing).
     pub fn set_resident(&self, t: TextureId, first: Option<u32>) {
-        let mut g = self.lock();
-        let Inner {
-            textures,
-            total,
-            shrinkable,
-            ..
-        } = &mut *g;
-        let Some(tex) = textures.get_mut(&t) else {
+        set_resident_locked(&mut self.lock(), t, first);
+    }
+
+    /// [`Self::set_resident`] for each of `items`, in order, under **one**
+    /// lock (vk-audit-spike-killer: a residency step's phase 2 finishes up to
+    /// 32 swaps at once and took the policy's lock once per swap).
+    pub fn set_resident_many(&self, items: &[(TextureId, Option<u32>)]) {
+        if items.is_empty() {
             return;
-        };
-        let first = first.filter(|&f| f < tex.levels());
-        let bytes = first.map_or(0, |f| tex.bytes_from(f));
-        *total = *total - tex.resident_bytes + bytes;
-        tex.resident_first = first;
-        tex.resident_bytes = bytes;
-        sync_shrinkable(shrinkable, t, tex);
+        }
+        let mut g = self.lock();
+        for &(t, first) in items {
+            set_resident_locked(&mut g, t, first);
+        }
     }
 
     pub fn resident(&self, t: TextureId) -> Option<Resident> {
@@ -443,12 +493,21 @@ impl ResidencyPolicy {
             g.clock = frame;
             g.any_stamp = true;
         }
+        let Inner {
+            textures,
+            shrinkable,
+            ..
+        } = &mut *g;
         for t in ts {
-            if let Some(tex) = g.textures.get_mut(t) {
+            if let Some(tex) = textures.get_mut(t) {
                 // A late, older stamp never moves the last use back.
                 if !tex.stamped || at_or_after(frame, tex.last_used) {
                     tex.last_used = frame;
                     tex.stamped = true;
+                    // The pick's copy of the locked stamp.
+                    if let Some(s) = shrinkable.get_mut(t) {
+                        s.slow = Some(frame);
+                    }
                 }
             }
         }
@@ -547,19 +606,15 @@ impl ResidencyPolicy {
         // set is walked (the others hold nothing above their floor), and the
         // heap is built in O(n) and popped only until `bytes` is reached, in
         // place of a full sort: the same evictions, in the same order.
+        //
+        // vk-audit-spike-killer: the walk reads the shrinkable map's own
+        // figures (`Shrink`: the freeable bytes and the locked stamp, kept in
+        // step by `set_resident`, `track`, `forget` and `stamp`) and the
+        // lock-free stamp; no `Tex` is looked up until the heap is popped.
         let mut eligible: Vec<(u64, u64, std::cmp::Reverse<TextureId>)> =
             Vec::with_capacity(g.shrinkable.len());
-        for &id in &g.shrinkable {
-            let Some(tex) = g.textures.get(&id) else {
-                continue;
-            };
-            let Some(first) = tex.resident_first else {
-                continue;
-            };
-            if first >= tex.floor() {
-                continue; // nothing but the tail
-            }
-            let age = if let Some(last_used) = self.last_use(id, tex) {
+        for (&id, s) in &g.shrinkable {
+            let age = if let Some(last_used) = self.last_use_with(id, s.slow) {
                 let age = now.wrapping_sub(last_used);
                 if age < min_age || age > i32::MAX as u32 {
                     continue; // used lately (or stamped ahead of `now`)
@@ -568,12 +623,7 @@ impl ResidencyPolicy {
             } else {
                 u64::MAX
             };
-            // What one shrink of it frees at most: the levels held above the
-            // tail (`first < floor` here).
-            let freeable: u64 = tex.level_bytes[first as usize..tex.floor() as usize]
-                .iter()
-                .sum();
-            eligible.push((freeable, age, std::cmp::Reverse(id)));
+            eligible.push((s.freeable, age, std::cmp::Reverse(id)));
         }
         let mut heap = std::collections::BinaryHeap::from(eligible);
         let mut freed = 0u64;
@@ -1402,17 +1452,108 @@ mod tests {
         for k in (5..n as usize).step_by(41) {
             p.track(ids[k], &levels[k].clone(), tails[k]);
         }
-        for (now, min_age, bytes) in [
+        let cases = [
             (200, 20, 1),
             (200, 20, 5000),
             (250, 0, u64::MAX),
             (210, 120, 700),
-        ] {
+        ];
+        for (now, min_age, bytes) in cases {
             assert_eq!(
                 p.pick_evictions(now, min_age, bytes),
                 reference(&p, &ids, &levels, &tails, now, min_age, bytes),
                 "now {now} min_age {min_age} bytes {bytes}"
             );
         }
+        shrinkable_in_step(&p);
+        // vk-audit-spike-killer: the pick's copies (`Shrink`) after locked
+        // stamps of textures already shrinkable (late and older ones too),
+        // lock-free stamps, and residency changes made one at a time and in
+        // one `set_resident_many`.
+        for _ in 0..3 {
+            for &id in &ids {
+                match rnd() % 6 {
+                    0 => p.stamp(&[id], rnd() % 260),
+                    1 => p.note_use(id, rnd() % 260),
+                    2 => p.set_resident(id, Some(rnd() % 6)),
+                    _ => {}
+                }
+            }
+            let mut many: Vec<(TextureId, Option<u32>)> = Vec::new();
+            for &id in &ids {
+                if rnd() % 3 == 0 {
+                    let f = rnd() % 7;
+                    many.push((id, (f < 6).then_some(f)));
+                }
+            }
+            p.set_resident_many(&many);
+            shrinkable_in_step(&p);
+            for (now, min_age, bytes) in cases {
+                assert_eq!(
+                    p.pick_evictions(now, min_age, bytes),
+                    reference(&p, &ids, &levels, &tails, now, min_age, bytes),
+                    "now {now} min_age {min_age} bytes {bytes}"
+                );
+            }
+        }
+    }
+
+    /// Every tracked texture with levels held above its floor is in
+    /// `shrinkable` with the figures its `Tex` gives, and nothing else is.
+    fn shrinkable_in_step(p: &ResidencyPolicy) {
+        let g = p.lock();
+        let mut want = 0;
+        for (&id, tex) in &g.textures {
+            match tex.resident_first {
+                Some(f) if f < tex.floor() => {
+                    want += 1;
+                    let s = g.shrinkable.get(&id).expect("shrinkable");
+                    assert_eq!(
+                        *s,
+                        Shrink {
+                            freeable: tex.level_bytes[f as usize..tex.floor() as usize]
+                                .iter()
+                                .sum(),
+                            slow: tex.stamped.then_some(tex.last_used),
+                        },
+                        "texture {id:?}"
+                    );
+                }
+                _ => assert!(!g.shrinkable.contains_key(&id), "texture {id:?}"),
+            }
+        }
+        assert_eq!(g.shrinkable.len(), want);
+    }
+
+    #[test]
+    fn set_resident_many_is_set_resident_in_order() {
+        let a = ResidencyPolicy::new();
+        let b = ResidencyPolicy::new();
+        for p in [&a, &b] {
+            tracked(p, T);
+            tracked(p, U);
+        }
+        let items = [
+            (T, Some(0)),
+            (U, Some(2)),
+            (T, Some(1)),
+            (TextureId(77), Some(0)), // not tracked: nothing
+            (U, None),
+            (U, Some(9)), // past the last level: None
+        ];
+        for &(t, f) in &items {
+            a.set_resident(t, f);
+        }
+        b.set_resident_many(&items);
+        for t in [T, U] {
+            assert_eq!(a.resident(t), b.resident(t));
+        }
+        assert_eq!(a.resident_bytes(), b.resident_bytes());
+        assert_eq!(b.resident(T).unwrap().first_level, 1);
+        assert_eq!(b.resident(U), None);
+        shrinkable_in_step(&a);
+        shrinkable_in_step(&b);
+        b.set_resident_many(&[]);
+        assert_eq!(a.resident_bytes(), b.resident_bytes());
     }
 }

@@ -3101,18 +3101,11 @@ impl Textures {
 
     /// Diagnostics (vk-lead r1l, the green movie): the live textures whose
     /// source starts at `address` (one allocation the title views in several
-    /// formats is several textures under vk). The table's lock is let go
-    /// before any texture is looked at.
+    /// formats is several textures under vk). No table lock: the live
+    /// textures are [`Self::live_snapshot`]'s.
     pub(crate) fn at_source(&self, address: u64) -> Vec<Arc<VkTexture>> {
-        let all: Vec<Arc<VkTexture>> = lock(&self.table)
-            .slots
-            .values()
-            .filter_map(|s| match s {
-                Slot::Ready(a) => Some(a.clone()),
-                Slot::Creating(_) => None,
-            })
-            .collect();
-        all.into_iter()
+        self.live_snapshot()
+            .into_iter()
             .filter(|a| {
                 a.texture()
                     .desc
@@ -3123,34 +3116,71 @@ impl Textures {
             .collect()
     }
 
+    /// The live textures (every `Slot::Ready` of the table), for a walk
+    /// outside every lock: read from the fast mirror (`fast_slots`, which
+    /// the table's writers keep in step with its ready slots under the
+    /// table's lock), never under `table`.
+    ///
+    /// vk-audit-spike-killer (run 1773, 63,590 live textures): the audit
+    /// cloned every Arc under `table`, which every texture lookup, creation,
+    /// release and `by_id` takes. Here each shard's keys are copied under its
+    /// read lock (no Arc touched; lookups, which read, are not held up), then
+    /// the Arcs are cloned [`LIVE_CHUNK`] at a time under a fresh read lock.
+    /// A texture made or released between the two reads is in or out as it
+    /// falls, as with any snapshot.
+    pub(crate) fn live_snapshot(&self) -> Vec<Arc<VkTexture>> {
+        let mut live = Vec::new();
+        let mut keys: Vec<TexKey> = Vec::new();
+        for shard in &self.fast_slots {
+            keys.clear();
+            keys.extend(
+                shard
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .copied(),
+            );
+            live.reserve(keys.len());
+            for chunk in keys.chunks(LIVE_CHUNK) {
+                let s = shard.read().unwrap_or_else(|e| e.into_inner());
+                live.extend(chunk.iter().filter_map(|k| s.get(k).cloned()));
+            }
+        }
+        live
+    }
+
     /// WP-M23: what the live textures are made of (`audit.rs`), with the
     /// upload backlog (textures and subresources in `table.pending`). The
-    /// table's lock is held for the clones of the Arcs and the backlog count,
-    /// then let go; every texture is read after, with no lock of ours
-    /// (the page table reads are lock-free). Cost: one pass over the live
-    /// textures, so a worker thread runs it ([`audit_tick`]).
+    /// live textures come from [`Self::live_snapshot`] (no `table` lock);
+    /// the table's lock is held for the backlog count only. Every texture is
+    /// read after, with no lock of ours (the page table reads are
+    /// lock-free). Cost: one pass over the live textures, so the audit's own
+    /// thread runs it ([`audit_tick`]); each part's time goes to
+    /// [`AUDIT_PHASE_US`] for the audit line.
     pub(crate) fn audit(&self) -> (audit::Report, u64, u64) {
-        let (live, pending_textures, pending_subs) = {
-            let table = lock(&self.table);
-            let live: Vec<Arc<VkTexture>> = table
-                .slots
-                .values()
-                .filter_map(|s| match s {
-                    Slot::Ready(a) => Some(a.clone()),
-                    Slot::Creating(_) => None,
-                })
-                .collect();
-            let subs: u64 = table.pending.values().map(|s| s.len() as u64).sum();
-            (live, table.pending.len() as u64, subs)
+        let t0 = std::time::Instant::now();
+        let live = {
+            let _normal = audit_prio::Normal::raise();
+            self.live_snapshot()
         };
+        let (pending_textures, pending_subs) = {
+            let table = lock(&self.table);
+            let subs: u64 = table.pending.values().map(|s| s.len() as u64).sum();
+            (table.pending.len() as u64, subs)
+        };
+        let t1 = std::time::Instant::now();
         let card = self.card.get().map(|c| &**c);
         let full = self.audit_full.load(Relaxed);
         let mut items: Vec<audit::Item> = live.iter().map(|a| audit_item(card, a, full)).collect();
+        let t2 = std::time::Instant::now();
         let mut report = if full {
             audit::analyse(&mut items)
         } else {
             audit::analyse_lean(&mut items)
         };
+        let t3 = std::time::Instant::now();
+        let mut t4 = t3;
+        let mut t5 = t3;
         // WP-M25: the textures a newer one overlaps are flagged (the hook
         // counts what lands on them), and for the old ones of the overlap
         // clusters the heap slots that name them and their last use are read.
@@ -3158,7 +3188,11 @@ impl Textures {
             a.superseded.store(it.superseded, Relaxed);
         }
         if let Some(card) = card {
-            read_old(card, &live, &mut items, full);
+            {
+                let _normal = audit_prio::Normal::raise();
+                read_old(card, &live, &mut items, full);
+            }
+            t4 = std::time::Instant::now();
             let now = card.policy().clock();
             let cold_super_on = {
                 static ON: OnceLock<bool> = OnceLock::new();
@@ -3212,12 +3246,31 @@ impl Textures {
                     r.super_shrink = ids;
                 }
             }
+            t5 = std::time::Instant::now();
             if retire::on() {
                 let cands = retire::candidates(&live, &items, now);
+                let _normal = audit_prio::Normal::raise();
                 self.retire_pass(card, cands);
             }
         }
+        let t6 = std::time::Instant::now();
+        drop(items);
         drop(live);
+        let t7 = std::time::Instant::now();
+        let us = |a: std::time::Instant, b: std::time::Instant| {
+            b.saturating_duration_since(a).as_micros() as u64
+        };
+        for (slot, v) in AUDIT_PHASE_US.iter().zip([
+            us(t0, t1),
+            us(t1, t2),
+            us(t2, t3),
+            us(t3, t4),
+            us(t4, t5),
+            us(t5, t6),
+            us(t6, t7),
+        ]) {
+            slot.store(v, Relaxed);
+        }
         (report, pending_textures, pending_subs)
     }
 
@@ -4659,11 +4712,22 @@ impl Textures {
         // vk-residency-batch: the re-points first, then one `submitted()`
         // (the submitter's lock) for all of them ([`Self::finish_swaps`]).
         let mut reached = Vec::new();
+        // vk-audit-spike-killer: an epoch at or past one the card has not
+        // reached is not reached either; it is not asked (each `reached`
+        // that says no reads the three timeline semaphores from the driver,
+        // and the step asked once for every pending swap, every entry).
+        let mut not_yet: Vec<GpuEpoch> = Vec::new();
         for (id, e_copy) in ready {
             if !may(done) {
                 break;
             }
+            if not_yet.iter().any(|n| n.passed(&e_copy)) {
+                continue;
+            }
             if !card.reached(e_copy) {
+                if not_yet.len() < 8 {
+                    not_yet.push(e_copy);
+                }
                 continue;
             }
             if resid_batch_on() {
@@ -4881,7 +4945,14 @@ impl Textures {
                     let now = card.policy().clock();
                     // One swap per texture: to the coarsest level named.
                     let mut at: HashMap<TextureId, usize> = HashMap::new();
-                    for ev in card.policy().pick_evictions(now, EVICT_MIN_AGE, want) {
+                    let p0 = std::time::Instant::now();
+                    let picked_evs = card.policy().pick_evictions(now, EVICT_MIN_AGE, want);
+                    let pick_ns = p0.elapsed().as_nanos() as u64;
+                    EV_PICKS[0].fetch_add(1, Relaxed);
+                    EV_PICKS[1].fetch_add(pick_ns, Relaxed);
+                    EV_PICKS[2].fetch_max(pick_ns, Relaxed);
+                    EV_PICKS[3].fetch_add(picked_evs.len() as u64, Relaxed);
+                    for ev in picked_evs {
                         match at.get(&ev.texture) {
                             Some(&i) => {
                                 let g: &mut (TextureId, u32, u64) = &mut q[i];
@@ -5277,30 +5348,49 @@ impl Textures {
     /// set and policy. A texture released meanwhile has its new image
     /// retired instead (not counted).
     fn finish_swaps(&self, card: &dyn TexCard, ids: &[TextureId]) -> usize {
-        let mut swapped = Vec::with_capacity(ids.len());
-        for &id in ids {
-            // Claim the new image: another thread's step skips an entry
-            // without one.
-            let claimed = {
-                let mut r = lock(&self.resid);
-                r.pending
-                    .iter_mut()
-                    .find(|p| p.id == id)
-                    .and_then(|p| p.new.take().map(|n| (n, p.to)))
-            };
-            let Some((new, to)) = claimed else {
-                continue;
-            };
-            let vk = match self.by_id(id) {
-                Some(v) if v.last().is_none() => v,
-                _ => {
-                    let last = card.submitted();
-                    card.retire_replaced(new, last);
-                    self.counts.retired_replaced.fetch_add(1, Relaxed);
-                    self.take_pending(id);
-                    continue;
+        if ids.is_empty() {
+            return 0;
+        }
+        let t0 = std::time::Instant::now();
+        // Claim the new images: another thread's step skips an entry without
+        // one. vk-audit-spike-killer: one `resid` lock and one walk of the
+        // swaps in flight for all of `ids` (was a lock and a walk each), and
+        // one `table` lock for their textures (was `by_id` each).
+        let claimed: Vec<(TextureId, tex::Texture, u32)> = {
+            let mut r = lock(&self.resid);
+            let mut out = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if let Some(p) = r.pending.iter_mut().find(|p| p.id == id)
+                    && let Some(n) = p.new.take()
+                {
+                    out.push((id, n, p.to));
                 }
-            };
+            }
+            out
+        };
+        if claimed.is_empty() {
+            return 0;
+        }
+        let weaks: Vec<Option<Weak<VkTexture>>> = {
+            let table = lock(&self.table);
+            claimed
+                .iter()
+                .map(|(id, _, _)| table.by_id.get(id).cloned())
+                .collect()
+        };
+        // Upgraded with the table let go (an Arc may be the last one).
+        let mut gone: Vec<(TextureId, tex::Texture)> = Vec::new();
+        let mut to_swap: Vec<(TextureId, tex::Texture, u32, Arc<VkTexture>)> =
+            Vec::with_capacity(claimed.len());
+        for ((id, new, to), w) in claimed.into_iter().zip(weaks) {
+            match w.and_then(|w| w.upgrade()) {
+                Some(v) if v.last().is_none() => to_swap.push((id, new, to, v)),
+                _ => gone.push((id, new)),
+            }
+        }
+        let t1 = std::time::Instant::now();
+        let mut swapped = Vec::with_capacity(to_swap.len());
+        for (id, new, to, vk) in to_swap {
             // The swap first, then the entry's window is read (a hook call
             // that noted itself before the swap is in it; one after sees the
             // new image).
@@ -5308,42 +5398,88 @@ impl Textures {
             card.repoint(vk.key(), &vk);
             swapped.push((id, to, old));
         }
+        let t2 = std::time::Instant::now();
+        // After every re-point: a list submitted before one read its old
+        // image. A texture released meanwhile has its new image retired at
+        // the same `last` (was one `submitted()` each).
+        let last = card.submitted();
+        let t3 = std::time::Instant::now();
+        for (id, new) in gone {
+            card.retire_replaced(new, last);
+            self.counts.retired_replaced.fetch_add(1, Relaxed);
+            self.take_pending(id);
+        }
         if swapped.is_empty() {
+            FIN_SUB_NS[0].fetch_add(t1.saturating_duration_since(t0).as_nanos() as u64, Relaxed);
+            FIN_SUB_NS[2].fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Relaxed);
             return 0;
         }
-        // After every re-point: a list submitted before one read its old image.
-        let last = card.submitted();
         let n = swapped.len();
-        for (id, to, old) in swapped {
+        // Their entries, under one `resid` lock.
+        let taken: Vec<Option<Pending>> = {
+            let mut r = lock(&self.resid);
+            swapped
+                .iter()
+                .map(|(id, _, _)| {
+                    let at = r.pending.iter().position(|p| p.id == *id)?;
+                    Some(r.pending.remove(at))
+                })
+                .collect()
+        };
+        let mut freed: Vec<u64> = Vec::new();
+        let mut outstanding_all: Vec<(TextureId, BTreeSet<u32>)> = Vec::new();
+        let mut resident: Vec<(TextureId, Option<u32>)> = Vec::with_capacity(n);
+        for ((id, to, old), p) in swapped.into_iter().zip(taken) {
             old.replace_at(last);
             drop(old);
             // The new image's outstanding subresources: what the old image
             // had outstanding stays in `table.pending[id]` (not-done ones
             // count); to it come what the hook handled after the copy was
             // ordered and what phase 1 itself left not done.
-            if let Some(p) = self.take_pending(id) {
+            if let Some(p) = p {
                 // A pressure shrink's bytes are still in the budget reading
                 // for a moment: the ledger keeps them "covered"
                 // ([`RETIRE_LAG_MS`]).
-                self.note_freed(card, p.freed);
+                if p.freed > 0 {
+                    freed.push(p.freed);
+                }
                 let mut outstanding = p.window;
                 outstanding.extend(p.not_done);
                 if !outstanding.is_empty() {
-                    let mut table = lock(&self.table);
-                    if table.by_id.contains_key(&id) {
-                        table.pending.entry(id).or_default().extend(outstanding);
-                    }
+                    outstanding_all.push((id, outstanding));
                 }
             }
-            card.policy().set_resident(id, Some(to));
-            self.counts.swaps_finished.fetch_add(1, Relaxed);
-            // The title may have mapped or unmapped more while the swap ran
-            // (the step compared its presence with the image of that time):
-            // look once more, with the image it has now.
-            if self.presence_on.load(Relaxed) {
-                lock(&self.resid).recompute.insert(id);
+            resident.push((id, Some(to)));
+        }
+        if !outstanding_all.is_empty() {
+            let mut table = lock(&self.table);
+            for (id, outstanding) in outstanding_all {
+                if table.by_id.contains_key(&id) {
+                    table.pending.entry(id).or_default().extend(outstanding);
+                }
             }
         }
+        card.policy().set_resident_many(&resident);
+        self.counts.swaps_finished.fetch_add(n as u64, Relaxed);
+        {
+            let presence = self.presence_on.load(Relaxed);
+            if presence || !freed.is_empty() {
+                let at = if freed.is_empty() { 0 } else { card.now_ms() };
+                let mut r = lock(&self.resid);
+                r.freed_recent.extend(freed.into_iter().map(|b| (at, b)));
+                // The title may have mapped or unmapped more while the swap
+                // ran (the step compared its presence with the image of that
+                // time): look once more, with the image it has now.
+                if presence {
+                    r.recompute.extend(resident.iter().map(|&(id, _)| id));
+                }
+            }
+        }
+        let t4 = std::time::Instant::now();
+        FIN_SUB_NS[0].fetch_add(t1.saturating_duration_since(t0).as_nanos() as u64, Relaxed);
+        FIN_SUB_NS[1].fetch_add(t2.saturating_duration_since(t1).as_nanos() as u64, Relaxed);
+        FIN_SUB_NS[2].fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Relaxed);
+        FIN_SUB_NS[3].fetch_add(t4.saturating_duration_since(t3).as_nanos() as u64, Relaxed);
         RESID_BATCH[4].fetch_add(1, Relaxed);
         RESID_BATCH[5].fetch_add(n as u64, Relaxed);
         n
@@ -5500,6 +5636,15 @@ pub fn drain_dead_entry() {
 /// `[finish, recompute, pgrow, grow, pshrink, sshrink, evict, drain]`.
 static RESID_SUB_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// vk-audit-spike-killer: 10 s ns totals of [`Textures::finish_swaps`]'
+/// parts: `[claim (resid + table reads), swap + repoint, submitted(),
+/// tail (entries, policy, ledger)]`.
+static FIN_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// vk-audit-spike-killer: 10 s figures of the pressure picks
+/// (`pick_evictions`): `[picks, ns in all, the longest ns, evictions named]`.
+static EV_PICKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Call site: a title-thread entry point with no backend lock held
 /// (`ExecuteCommandLists`). Under vk: retires dead textures and advances
 /// residency. Nothing under D3D12.
@@ -5593,6 +5738,8 @@ fn entry_steps(light: bool, mutate: bool) {
             let rs: [f64; 8] =
                 std::array::from_fn(|i| RESID_SUB_NS[i].swap(0, Relaxed) as f64 / 1e6);
             let rb: [u64; 6] = std::array::from_fn(|i| RESID_BATCH[i].swap(0, Relaxed));
+            let fs: [f64; 4] = std::array::from_fn(|i| FIN_SUB_NS[i].swap(0, Relaxed) as f64 / 1e6);
+            let ep: [u64; 4] = std::array::from_fn(|i| EV_PICKS[i].swap(0, Relaxed));
             // vk-wave4: `vk-dead-drain`'s share of the 10 s (its own thread).
             static DD_LAST: Mutex<dead_drain::DrainerCounts> =
                 Mutex::new(dead_drain::DrainerCounts {
@@ -5631,6 +5778,17 @@ fn entry_steps(light: bool, mutate: bool) {
                     rb[3] as f64 / 1e6,
                     rb[4],
                     rb[5]
+                ),
+                fin_split = %format_args!(
+                    "claim={:.1} repoint={:.1} submitted={:.1} tail={:.1}",
+                    fs[0], fs[1], fs[2], fs[3]
+                ),
+                ev_picks = %format_args!(
+                    "n={} ms={:.1} max_ms={:.2} named={}",
+                    ep[0],
+                    ep[1] as f64 / 1e6,
+                    ep[2] as f64 / 1e6,
+                    ep[3]
                 ),
                 unheld_drops = UNHELD_DROPS.swap(0, Relaxed),
                 source_tick_ms = %format_args!("{s:.1}"),
@@ -5857,8 +6015,13 @@ fn log_audit(t: &Textures, reason: &str) {
             card.pool_free = Some(free);
         }
     }
+    let p: [u64; 7] = std::array::from_fn(|i| AUDIT_PHASE_US[i].load(Relaxed));
     tracing::info!(
         reason,
+        parts_us = %format_args!(
+            "snap={} items={} analyse={} read_old={} marks={} retire={} drop={}",
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6]
+        ),
         "{}{}",
         audit::format_line(
             &report,
@@ -5902,13 +6065,84 @@ fn log_audit(t: &Textures, reason: &str) {
     );
 }
 
-/// WP-M23: the audit line once a period (the host-memory knob), on a worker
-/// thread of its own, one at a time: the pass reads every live texture
-/// (48k in run 1139), which the title thread must not wait for.
+/// The Arcs [`Textures::live_snapshot`] clones under one read lock of a
+/// fast-mirror shard (~10-30 µs of hold).
+const LIVE_CHUNK: usize = 256;
+
+/// The last audit pass's parts, µs: `[snapshot, items, analyse, read_old,
+/// marks, retire, drop]` (the audit line's `parts`).
+static AUDIT_PHASE_US: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// vk-audit-spike-killer: the audit thread's priority. It runs below normal
+/// (`THREAD_PRIORITY_BELOW_NORMAL`, so its ~60-90 ms of CPU every period
+/// yields to the title's and our own threads), and back at normal while it
+/// takes locks the title's threads also take ([`Normal::raise`]): a
+/// below-normal holder that is preempted would keep them waiting (no SRW lock
+/// passes its waiters' priority on).
+pub(crate) mod audit_prio {
+    /// Puts the calling thread below normal (the audit thread, at start).
+    pub(crate) fn lower_this_thread() {
+        #[cfg(windows)]
+        set(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    #[cfg(windows)]
+    fn set(p: windows_sys::Win32::System::Threading::THREAD_PRIORITY) {
+        // SAFETY: the pseudo-handle of the calling thread; no memory is passed.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                p,
+            );
+        }
+    }
+
+    /// Normal priority until dropped, on the audit thread only (any other
+    /// thread: nothing).
+    pub(crate) struct Normal(bool);
+
+    impl Normal {
+        pub(crate) fn raise() -> Normal {
+            let on = super::on_audit_thread();
+            #[cfg(windows)]
+            if on {
+                set(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+            }
+            Normal(on)
+        }
+    }
+
+    impl Drop for Normal {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            if self.0 {
+                set(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static AUDIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is the audit's own ([`audit_tick`]).
+fn on_audit_thread() -> bool {
+    AUDIT_THREAD.with(|c| c.get())
+}
+
+/// WP-M23: the audit line once a period (the host-memory knob), on the
+/// audit's own thread, one at a time: the pass reads every live texture
+/// (48k in run 1139, 63k in 1773), which the title thread must not wait for.
+///
+/// vk-audit-spike-killer: one persistent thread (`vk-tex-audit`, made at the
+/// first tick, below normal priority: [`audit_prio`]) that a tick wakes,
+/// in place of a new OS thread every period.
 fn audit_tick() {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     static BUSY: AtomicBool = AtomicBool::new(false);
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
     let now = START
         .get_or_init(std::time::Instant::now)
         .elapsed()
@@ -5929,16 +6163,28 @@ fn audit_tick() {
     {
         return;
     }
-    let t = global().clone();
-    let spawned = std::thread::Builder::new()
-        .name("vk-tex-audit".into())
-        .spawn(move || {
-            log_audit(&t, "periodic");
-            sparse_dup::log("periodic");
-            BUSY.store(false, Relaxed);
-        });
-    if spawned.is_err() {
-        BUSY.store(false, Relaxed);
+    let worker = WORKER.get_or_init(|| {
+        // One tick waiting at most: a tick while a pass runs is dropped
+        // (BUSY), as before.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let t = global().clone();
+        std::thread::Builder::new()
+            .name("vk-tex-audit".into())
+            .spawn(move || {
+                AUDIT_THREAD.with(|c| c.set(true));
+                audit_prio::lower_this_thread();
+                while rx.recv().is_ok() {
+                    log_audit(&t, "periodic");
+                    sparse_dup::log("periodic");
+                    BUSY.store(false, Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match worker {
+        Some(tx) if tx.try_send(()).is_ok() => {}
+        _ => BUSY.store(false, Relaxed),
     }
 }
 

@@ -562,14 +562,6 @@ impl Textures {
         recent + r.pending.iter().map(|p| p.freed).sum::<u64>()
     }
 
-    /// A pressure shrink finished: its bytes stay "covered" for a second.
-    pub(super) fn note_freed(&self, card: &dyn TexCard, bytes: u64) {
-        if bytes > 0 {
-            let at = card.now_ms();
-            lock(&self.resid).freed_recent.push((at, bytes));
-        }
-    }
-
     /// The textures with presence work waiting (the recompute set).
     #[allow(dead_code)]
     pub(crate) fn presence_recompute_len(&self) -> usize {
