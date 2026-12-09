@@ -564,9 +564,24 @@ static BG_SYNC: std::sync::LazyLock<BgSync> = std::sync::LazyLock::new(|| BgSync
 
 #[cfg(all(windows, feature = "vk"))]
 fn drain_bg_batch(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
+    // vk-sync-contention-opt: the heap list's read lock before the batch
+    // counts this thread as active. The submit thread may hold a read lock
+    // (its own take, overlapped with the batch: `sync_heaps_vk`) while it
+    // waits for `active` to reach 0; a writer queued in between holds new
+    // readers off, so a thread counted before its read lock would wait on
+    // the writer, the writer on the submit thread, and that on the count. A
+    // thread held off finds the batch's cursor at its end when it comes in.
+    let _heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    drain_bg_batch_held(batch, is_bg);
+}
+
+/// [`drain_bg_batch`] for a caller whose heaps are kept alive already (a
+/// read lock of [`SHADER_HEAPS`] held by it or, inside `run_parallel`, by
+/// the submit thread that called it).
+#[cfg(all(windows, feature = "vk"))]
+fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     use std::sync::atomic::Ordering;
     batch.active.fetch_add(1, Ordering::AcqRel);
-    let _heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let len = batch.pages.len();
     let mut done_here = 0u64;
     loop {
@@ -578,7 +593,6 @@ fn drain_bg_batch(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
         sync_pages(&batch.pages[lo..hi]);
         done_here += (hi - lo) as u64;
     }
-    drop(_heaps);
     if is_bg && done_here != 0 {
         BG_SYNC.bg_pages.fetch_add(done_here, Ordering::Relaxed);
     }
@@ -766,32 +780,78 @@ fn ensure_vk_sync_thread() {
 #[cfg(all(windows, feature = "vk"))]
 static BG_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// vk-sync-contention-opt: `bg_wait`'s parts on the submit thread (10 s
+/// line, ns): `[waiting for the bg take, helping drain the bg batch,
+/// waiting for its last pages, syncs whose own take overlapped the batch]`.
+#[cfg(all(windows, feature = "vk"))]
+static BG_SPLIT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `VICTORY_VK_SYNC_BG_OVERLAP` (default on; `0`: off). With a bg batch in
+/// flight when the submit thread syncs, the submit thread takes its own
+/// pages (the write watch's drain, ~2.4 ms a frame in run 1762's `take_ms`)
+/// while the bg workers go on draining the batch, and only then helps them;
+/// before, it drained the batch first and took after.
+#[cfg(all(windows, feature = "vk"))]
+fn bg_overlap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_BG_OVERLAP").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 #[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk() {
+    use std::sync::atomic::Ordering::Relaxed;
     ensure_vk_sync_thread();
-    if vk_sync_bg_threads() > 0 {
-        let t_bg = std::time::Instant::now();
-        let active_batch = {
-            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.submit_waiting = true;
-            while st.taking {
-                st = BG_SYNC.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+    if vk_sync_bg_threads() == 0 {
+        sync_heaps_vk_with(sync_threads());
+        return;
+    }
+    let t_bg = std::time::Instant::now();
+    let active_batch = {
+        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.submit_waiting = true;
+        while st.taking {
+            st = BG_SYNC.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.batch.clone()
+    };
+    BG_SPLIT[0].fetch_add(t_bg.elapsed().as_nanos() as u64, Relaxed);
+    let threads = sync_threads();
+    // vk-sync-contention-opt: the own take first, while the bg workers drain.
+    // The order every page is synced in stays: the batch's pages (taken
+    // before) are all done before any page of the own take is looked at, and
+    // a batch page done after the take reads the page as it is then.
+    let mut own: Option<(OwnSync, u64)> = None;
+    if let Some(b) = active_batch {
+        if bg_overlap_on() {
+            let o = OwnSync::take(false);
+            let take_ns = o.started.elapsed().as_nanos() as u64;
+            own = Some((o, take_ns));
+        }
+        // Holding the heap list's read lock (the own take): the helpers must
+        // not take it again (a writer queued meanwhile would hold them off).
+        let held = own.is_some();
+        let drain = |b: &std::sync::Arc<BgBatch>| {
+            if held {
+                drain_bg_batch_held(b, false);
+            } else {
+                drain_bg_batch(b, false);
             }
-            st.batch.clone()
         };
-        if let Some(b) = active_batch {
-            let rem = b
-                .pages
-                .len()
-                .saturating_sub(b.cursor.load(std::sync::atomic::Ordering::Relaxed));
-            if rem >= SYNC_SPLIT_MIN {
-                let threads = sync_threads();
-                victory_vk::mem::release::run_parallel(threads, |_, _| {
-                    drain_bg_batch(&b, false);
-                });
-            } else if rem > 0 {
-                drain_bg_batch(&b, false);
-            }
+        let t_drain = std::time::Instant::now();
+        let rem = b
+            .pages
+            .len()
+            .saturating_sub(b.cursor.load(std::sync::atomic::Ordering::Relaxed));
+        if rem >= SYNC_SPLIT_MIN {
+            victory_vk::mem::release::run_parallel(threads, |_, _| drain(&b));
+        } else if rem > 0 {
+            drain(&b);
+        }
+        let t_tail = std::time::Instant::now();
+        {
             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
             while b.active.load(std::sync::atomic::Ordering::Acquire) > 0 {
                 st = BG_SYNC.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -804,26 +864,110 @@ fn sync_heaps_vk() {
                 st.batch = None;
             }
         }
-        BG_WAIT_NS.fetch_add(
-            t_bg.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        sync_heaps_vk_with(sync_threads());
-        {
-            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.submit_waiting = false;
-            BG_SYNC.wake_bg.notify_all();
+        BG_SPLIT[1].fetch_add((t_tail - t_drain).as_nanos() as u64, Relaxed);
+        BG_SPLIT[2].fetch_add(t_tail.elapsed().as_nanos() as u64, Relaxed);
+    }
+    match own {
+        Some((mut o, take_ns)) => {
+            // B1: what the batch's pages could not read comes back now.
+            o.add_retries();
+            let waited = (t_bg.elapsed().as_nanos() as u64).saturating_sub(take_ns);
+            BG_WAIT_NS.fetch_add(waited, Relaxed);
+            BG_SPLIT[3].fetch_add(1, Relaxed);
+            o.run(threads, take_ns);
         }
-    } else {
-        sync_heaps_vk_with(sync_threads());
+        None => {
+            BG_WAIT_NS.fetch_add(t_bg.elapsed().as_nanos() as u64, Relaxed);
+            sync_heaps_vk_with(threads);
+        }
+    }
+    {
+        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.submit_waiting = false;
+        BG_SYNC.wake_bg.notify_all();
     }
 }
 
 #[cfg(all(windows, feature = "vk"))]
 fn sync_heaps_vk_with(threads: usize) {
-    let t_take = std::time::Instant::now();
-    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let o = OwnSync::take(true);
+    let take_ns = o.started.elapsed().as_nanos() as u64;
+    o.run(threads, take_ns);
+}
+
+/// The submit thread's own sync: the pages taken under [`SYNCING`] and the
+/// heap list's read lock, both held until the pages are done (a heap is not
+/// dropped meanwhile).
+#[cfg(all(windows, feature = "vk"))]
+struct OwnSync {
+    started: std::time::Instant,
+    _one: std::sync::MutexGuard<'static, ()>,
+    heaps: std::sync::RwLockReadGuard<'static, Vec<(u64, u64, usize)>>,
+    work: Vec<SyncPage>,
+}
+
+#[cfg(all(windows, feature = "vk"))]
+impl OwnSync {
+    /// The written pages of every claimed heap (`retries`: and the ranges
+    /// kept for a retry; else [`Self::add_retries`] later).
+    fn take(retries: bool) -> OwnSync {
+        let started = std::time::Instant::now();
+        let one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut work = take_own_pages(&heaps);
+        if retries {
+            push_retries(&heaps, &mut work);
+        }
+        OwnSync {
+            started,
+            _one: one,
+            heaps,
+            work,
+        }
+    }
+
+    /// The ranges a sync could not read (B1), kept since the take.
+    fn add_retries(&mut self) {
+        push_retries(&self.heaps, &mut self.work);
+    }
+
+    /// The pages, split over `threads`, and the 10 s line.
+    fn run(self, threads: usize, take_ns: u64) {
+        sync_own_pages(&self.work, threads, take_ns);
+        drop(self);
+    }
+}
+
+/// B1 (Neon 12-03): the ranges a sync could not read come back, as pages.
+#[cfg(all(windows, feature = "vk"))]
+fn push_retries(heaps: &[(u64, u64, usize)], work: &mut Vec<SyncPage>) {
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while the list is read-locked.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        if !crate::vkdesc::claimed(at, heap.samplers()) {
+            continue;
+        }
+        for (f, t) in heap_retries(at) {
+            push_sync_pages(
+                work,
+                at,
+                start,
+                end,
+                u64::from(step),
+                f,
+                t,
+                crate::vram_home::DESC_PAGE,
+            );
+        }
+    }
+}
+
+/// The written ranges of every claimed heap in `heaps`, as pages.
+#[cfg(all(windows, feature = "vk"))]
+fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
     let mut work: Vec<SyncPage> = Vec::new();
     let mut cpu_writes: Vec<victory_mem::Range> = Vec::new();
     for &(start, end, at) in heaps.iter() {
@@ -839,7 +983,7 @@ fn sync_heaps_vk_with(threads: usize) {
         // The written ranges: the kernel's write watch, or (H08, run 1118:
         // the title's heaps sit in section views it cannot watch) the memory
         // engine's CPU watch (vk-mem WP-M19).
-        let mut ranges: Vec<(usize, usize, u8)> = match &heap.written {
+        let ranges: Vec<(usize, usize, u8)> = match &heap.written {
             Some(written) => written
                 .take(start as usize, end as usize)
                 .into_iter()
@@ -892,23 +1036,22 @@ fn sync_heaps_vk_with(threads: usize) {
                 out
             }
         };
-        // B1 (Neon 12-03): the ranges a sync could not read come back.
-        ranges.extend(
-            heap_retries(at)
-                .into_iter()
-                .map(|(f, t)| (f, t, crate::vram_home::DESC_PAGE)),
-        );
+        // (B1's retries: `push_retries`, by the caller.)
         for (range_from, range_end, kind) in ranges {
             push_sync_pages(&mut work, at, start, end, step, range_from, range_end, kind);
         }
     }
-    // `heaps` stays read-locked until the pages are done (a heap is not
-    // dropped meanwhile).
+    work
+}
+
+/// The own take's pages (the caller keeps the heaps read-locked until they
+/// are done: a heap is not dropped meanwhile), and the 10 s line.
+#[cfg(all(windows, feature = "vk"))]
+fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
     // Main 12-04 (ECL meter, runs 1323/1324): the title changes ~96k records
     // a frame (one table per draw), 60-70 ms a frame on the submit thread.
     // Pages are independent (disjoint slots; title threads write slots
     // concurrently anyway): with enough of them, split over threads.
-    let take_ns = t_take.elapsed().as_nanos() as u64;
     let t_pages = std::time::Instant::now();
     if threads > 1 && work.len() >= SYNC_SPLIT_MIN {
         let len = work.len();
@@ -925,7 +1068,7 @@ fn sync_heaps_vk_with(threads: usize) {
             }
         });
     } else {
-        sync_pages(&work);
+        sync_pages(work);
     }
     let pages_ns = t_pages.elapsed().as_nanos() as u64;
     {
@@ -967,6 +1110,7 @@ fn sync_heaps_vk_with(threads: usize) {
                 let fs = victory_mem::Engine::take_fault_split();
                 let flt_w = fs[0] as f64 / 1e6;
                 let flt_f = fs[1] as f64 / 1e6;
+                let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
@@ -992,6 +1136,15 @@ fn sync_heaps_vk_with(threads: usize) {
                     outside_ecl_cpu = %format_args!(
                         "rec_reset={r_rst:.0}ms rec_close={r_cls:.0}ms rec_draw={r_drw:.0}ms flt_w={flt_w:.0}ms/{} flt_f={flt_f:.0}ms/{}",
                         fs[2], fs[3]
+                    ),
+                    // vk-sync-contention-opt: bg_wait's parts and the syncs
+                    // whose own take overlapped a bg batch.
+                    bg_split = %format_args!(
+                        "taking={:.0}ms drain={:.0}ms tail={:.0}ms overlapped={}",
+                        bs[0] as f64 / 1e6,
+                        bs[1] as f64 / 1e6,
+                        bs[2] as f64 / 1e6,
+                        bs[3]
                     ),
                     "vk sync_heaps_vk split (10 s totals)"
                 );
