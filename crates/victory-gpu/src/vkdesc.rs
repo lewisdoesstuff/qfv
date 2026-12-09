@@ -495,10 +495,13 @@ fn release_slots() {
     }
     let mut gone = Vec::new();
     for s in rev_shards() {
-        let map = std::mem::replace(
-            &mut *s.lock().unwrap_or_else(|e| e.into_inner()),
-            Rev::sharded(),
-        );
+        let map = {
+            let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+            let map = std::mem::replace(&mut *g, Rev::sharded());
+            // Under the lock: the shard's slots have no entry from here.
+            map.by_slot.untrack_all();
+            map
+        };
         for k in map.by_key.keys() {
             KEY_REFS[key_ref_bucket(k)].fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
@@ -1142,9 +1145,19 @@ pub(crate) fn sync_page_fast(
         prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
         meta_pf += META_PER_LINE;
     }
+    // vk-desc-sync-opt (uProf 1737: `write_buffer_fast` / `write_null_fast`
+    // IPC 0.65, each a load of the heap's 20 MiB shadow): from a page's
+    // first changed slot on, the heap shadow's lines (16 bytes a slot, as
+    // the metas) are prefetched with the metas'. A page with no change
+    // prefetches none.
+    let heap_pf = !samplers;
+    let mut shadow_pf = false;
     for index in indices {
         if meta_pf < meta_end && index + META_AHEAD >= meta_pf {
             prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
+            if shadow_pf {
+                b.heap.prefetch_slot(meta_pf as u32);
+            }
             meta_pf += META_PER_LINE;
         }
         let handle = start + index * step;
@@ -1185,6 +1198,16 @@ pub(crate) fn sync_page_fast(
             unch_n += 1;
             m.paths[P_EMPTY] += 1;
             continue;
+        }
+        // The page's first slot the heap is written for: its shadow lines
+        // from here to the metas' prefetch point, then on with the metas.
+        if heap_pf && !shadow_pf {
+            shadow_pf = true;
+            let mut s = index & !(META_PER_LINE - 1);
+            while s < meta_pf {
+                b.heap.prefetch_slot(s as u32);
+                s += META_PER_LINE;
+            }
         }
         // T3.1: the shader finds a kind-0 record's view in the view table, not
         // in this slot: no translation. The slot keeps the entry's texture id
@@ -2915,6 +2938,47 @@ struct SlotMap {
     entries: Vec<Named>,
     slots: Vec<u32>,
     shift: u8,
+    /// Whether this map is one of the process's reverse-map shards, whose
+    /// entries [`REV_PRESENT`] mirrors (the tests' own maps are not).
+    tracked: bool,
+}
+
+/// One bit per title slot (`TITLE_SLOTS / 64` words, ~152 KB): set while the
+/// slot has an entry in its reverse-map shard's [`SlotMap`]. Written only
+/// under that shard's lock (a word's 64 slots share one 128-slot shard page,
+/// [`REV_PAGE_SHIFT`]), read without it: [`leave_image`] skips the shard
+/// lock and the map's probe for a slot whose bit is clear.
+static REV_PRESENT: [AtomicU64; REV_PRESENT_WORDS] =
+    [const { AtomicU64::new(0) }; REV_PRESENT_WORDS];
+const REV_PRESENT_WORDS: usize = (TITLE_SLOTS as usize).div_ceil(64);
+const _: () = assert!(
+    1 << REV_PAGE_SHIFT >= 64,
+    "a presence word spans one shard page"
+);
+
+/// Whether `slot` may have a reverse-map entry (`false`: it has none). A
+/// slot past [`REV_PRESENT`] always may. `Acquire`, pairing with the
+/// `Release` RMWs of [`SlotMap::insert`] / [`SlotMap::remove`]: whoever saw
+/// a store made after an insert (such as the slot's kind, published under
+/// the shard lock after `Rev::set`) sees its bit.
+#[inline]
+fn rev_maybe_present(slot: u32) -> bool {
+    REV_PRESENT
+        .get(slot as usize / 64)
+        .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & (1 << (slot % 64)) != 0)
+}
+
+#[inline]
+fn rev_mark_present(slot: u32, present: bool) {
+    use std::sync::atomic::Ordering::Release;
+    if let Some(w) = REV_PRESENT.get(slot as usize / 64) {
+        let bit = 1u64 << (slot % 64);
+        if present {
+            w.fetch_or(bit, Release);
+        } else {
+            w.fetch_and(!bit, Release);
+        }
+    }
 }
 
 impl SlotMap {
@@ -2926,6 +2990,25 @@ impl SlotMap {
             entries: Vec::new(),
             slots: Vec::new(),
             shift,
+            tracked: false,
+        }
+    }
+
+    /// A shard's map: its entries are mirrored into [`REV_PRESENT`].
+    fn tracked(shift: u8) -> Self {
+        Self {
+            tracked: true,
+            ..Self::with_shift(shift)
+        }
+    }
+
+    /// The map is let go whole (under its shard's lock): its slots' bits
+    /// are cleared.
+    fn untrack_all(&self) {
+        if self.tracked {
+            for &s in &self.slots {
+                rev_mark_present(s, false);
+            }
         }
     }
 
@@ -2982,6 +3065,9 @@ impl SlotMap {
             self.entries.push(n);
             self.slots.push(slot);
             self.idx[k] = new_i;
+            if self.tracked {
+                rev_mark_present(slot, true);
+            }
             None
         }
     }
@@ -2994,6 +3080,9 @@ impl SlotMap {
             return None;
         }
         self.idx[k] = Self::EMPTY;
+        if self.tracked {
+            rev_mark_present(*slot, false);
+        }
         let idx = i as usize;
         let removed = self.entries.swap_remove(idx);
         self.slots.swap_remove(idx);
@@ -3034,7 +3123,7 @@ struct Rev {
 impl Rev {
     fn sharded() -> Self {
         Self {
-            by_slot: SlotMap::with_shift(REV_SHARDS.trailing_zeros() as u8),
+            by_slot: SlotMap::tracked(REV_SHARDS.trailing_zeros() as u8),
             by_key: Default::default(),
             prune_at: 0,
         }
@@ -3408,7 +3497,13 @@ fn is_image_kind(k: NullKind) -> bool {
 /// descriptor is stored (a repoint cannot write an image over it after), and
 /// only for a slot whose kind says it held one.
 fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
-    if before.is_some_and(is_image_kind) {
+    // vk-desc-sync-opt (uProf 1737: `Rev::remove` IPC 0.48): a slot of an
+    // image kind with no reverse-map entry (a null image view, an
+    // acceleration structure, a view naming no texture) takes no shard lock
+    // and no probe. The caller read `before` with `Acquire` from the kind
+    // `name_texture_slot` published after its `Rev::set`, so an entry made
+    // by that write has its bit seen here.
+    if before.is_some_and(is_image_kind) && rev_maybe_present(slot) {
         let removed = {
             let mut rev = rev_slot(slot);
             rev.remove(slot)
@@ -6464,6 +6559,126 @@ mod tests {
         assert_eq!(rev.drop_key(&a), 4);
         assert!(rev.slots_of(&a).is_empty());
         assert_eq!(rev.by_slot.len(), 1);
+    }
+
+    /// The presence bit of every slot of `slots` is whether `rev` has an
+    /// entry for it (`rev` a tracked shard map holding these slots alone).
+    fn assert_presence(rev: &Rev, slots: impl IntoIterator<Item = u32>, what: &str) {
+        for s in slots {
+            assert_eq!(
+                rev_maybe_present(s),
+                rev.by_slot.get(&s).is_some(),
+                "slot {s}: {what}"
+            );
+        }
+    }
+
+    /// vk-desc-sync-opt: a shard map's entries are mirrored in
+    /// `REV_PRESENT` through every change (set, a set that moves the slot's
+    /// key, one that drops another texture's slots, remove, copy, a dropped
+    /// key, a re-insert), and the map let go whole clears them; a map of the
+    /// tests' own (`Rev::default`) leaves them alone. Slots of two pages of
+    /// one shard near the table's end, which no other test uses.
+    #[test]
+    fn vk_cpu_rev_presence_bits_follow_the_entries() {
+        let page = 1_199_872u32; // 128-aligned, shard (page >> 7) & 63
+        let other = page + (REV_SHARDS as u32) * 128; // the same shard
+        assert_eq!(rev_shard_of(page), rev_shard_of(other));
+        assert!(other + 128 <= TITLE_SLOTS);
+        let all = || (page..page + 128).chain(other..other + 128);
+        let mut rev = Rev::sharded();
+        assert_presence(&rev, all(), "empty");
+        rev.set(page + 3, named(0x1a0, 1, Some(5), false));
+        rev.set(page + 64, named(0x1a0, 1, Some(5), true));
+        rev.set(other + 1, named(0x1b0, 2, None, false));
+        assert_presence(&rev, all(), "three sets");
+        // Rewritten with another key, then the key's other texture takes
+        // the slots of the one that went.
+        rev.set(page + 3, named(0x1b0, 2, Some(6), false));
+        rev.set(page + 4, named(0x1a0, 9, Some(7), false));
+        assert!(rev.by_slot.get(&(page + 64)).is_none());
+        assert_presence(&rev, all(), "moved keys");
+        assert!(rev.remove(page + 3).is_some() && rev.remove(page + 3).is_none());
+        assert_presence(&rev, all(), "removed");
+        rev.set(page + 3, named(0x1b0, 2, Some(6), false));
+        assert_presence(&rev, all(), "re-inserted");
+        // A copy within the page and one over slots of nothing.
+        rev.copy(page + 10, page + 3, 2);
+        rev.copy(other + 1, page + 100, 1);
+        assert_presence(&rev, all(), "copies");
+        rev.drop_key(&TexKey::Resource(0x1b0));
+        assert_presence(&rev, all(), "dropped key");
+        assert!(rev.by_slot.len() > 0);
+        // Let go whole (as `release_slots`, under the lock).
+        let gone = std::mem::replace(&mut rev, Rev::sharded());
+        gone.by_slot.untrack_all();
+        assert!(all().all(|s| !rev_maybe_present(s)), "let go whole");
+        // A test's own map: no bits.
+        let mut own = Rev::default();
+        own.set(page + 5, named(0x1a0, 1, Some(5), false));
+        assert!(!rev_maybe_present(page + 5));
+        own.remove(page + 5);
+        // Past the table: always maybe (the lock is taken).
+        assert!(rev_maybe_present(TITLE_SLOTS + 7));
+    }
+
+    /// vk-desc-sync-opt: writers of the global shards on several threads,
+    /// each on its own slots of one presence word (one shard): under the
+    /// shard's lock every bit of the word is exactly its slot's entry (no
+    /// RMW lost to a neighbour's), and without the lock a writer always sees
+    /// its own last insert (`Acquire` after its `Release`) and never a bit
+    /// of a slot it removed.
+    #[test]
+    fn vk_cpu_rev_presence_bits_hold_under_concurrent_writers() {
+        let word = 1_199_488u32; // 64-aligned; no other test uses it
+        assert_eq!(word % 64, 0);
+        const THREADS: u32 = 8;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    let mine: Vec<u32> = (0..64 / THREADS).map(|k| word + t * 8 + k).collect();
+                    let mut held = [false; 8];
+                    let mut x = 0x9E37_79B9u32 ^ t;
+                    for round in 0..4000u32 {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        let k = (x % 8) as usize;
+                        let slot = mine[k];
+                        {
+                            let mut rev = rev_slot(slot);
+                            if x & 0x100 != 0 {
+                                rev.set(slot, named(0x2000 + slot as usize, 1, Some(9), false));
+                                held[k] = true;
+                            } else {
+                                rev.remove(slot);
+                                held[k] = false;
+                            }
+                            if round % 64 == 0 {
+                                for s in word..word + 64 {
+                                    assert_eq!(
+                                        rev_maybe_present(s),
+                                        rev.by_slot.get(&s).is_some(),
+                                        "slot {s} under its shard's lock"
+                                    );
+                                }
+                            }
+                        }
+                        // Only this thread writes its slots (a `release_slots`
+                        // of another test may clear them: never set them).
+                        if !held[k] {
+                            assert!(!rev_maybe_present(slot), "slot {slot} removed");
+                        } else if !rev_maybe_present(slot) {
+                            assert!(rev_slot(slot).by_slot.get(&slot).is_none());
+                        }
+                    }
+                    for &slot in &mine {
+                        rev_slot(slot).remove(slot);
+                        assert!(!rev_maybe_present(slot));
+                    }
+                });
+            }
+        });
     }
 
     /// WP-M25: how many slots name a texture (the audit's read-only question).

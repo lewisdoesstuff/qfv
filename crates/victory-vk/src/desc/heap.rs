@@ -402,6 +402,25 @@ fn image_lock_shard(slot: u32) -> usize {
     ((slot as usize) >> 7) & (IMAGE_LOCK_SHARDS - 1)
 }
 
+/// A descriptor's bytes as a slot's 16 (zero past its length); `None` if it
+/// is wider. Fixed-size loads and a mask (vk-desc-sync-opt: the copy of a
+/// run-time length was a `memcpy` call on every image write).
+#[inline]
+fn desc_bytes_16(d: &crate::desc::DescBytes) -> Option<[u8; 16]> {
+    let len = u32::from(d.len);
+    if len > SLOT_BYTES as u32 {
+        return None;
+    }
+    let mut head = [0u8; 16];
+    head.copy_from_slice(&d.bytes[..16]);
+    let mask = if len == 16 {
+        u128::MAX
+    } else {
+        (1u128 << (len * 8)) - 1
+    };
+    Some((u128::from_le_bytes(head) & mask).to_le_bytes())
+}
+
 /// The resource heap.
 pub struct Heap {
     pub buffer: vk::Buffer,
@@ -1033,6 +1052,25 @@ impl Heap {
         true
     }
 
+    /// A hint: `slot`'s shadow line (four slots' 16 bytes) is wanted soon
+    /// (the sync prefetches it ahead of the slots it is about to write; past
+    /// the end, nothing). Never faults, changes nothing.
+    #[inline(always)]
+    pub fn prefetch_slot(&self, slot: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(w) = self.shadow.get(slot as usize * 2) {
+            // SAFETY: `prefetcht0` only hints the cache; it never faults.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    w.as_ptr().cast::<i8>().cast_const(),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = slot;
+    }
+
     fn store(&self, slot: u32, bytes: &[u8; 16]) {
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
@@ -1214,14 +1252,29 @@ impl Heap {
     #[inline]
     fn store_texel_heap(&self, base: usize, stride: u64, slot: u32, lo: u64, hi: u64) {
         let at = base + slot as usize * stride as usize;
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&lo.to_le_bytes());
-        b[8..].copy_from_slice(&hi.to_le_bytes());
-        // SAFETY: `slot < slots` (callers check), and the layout holds binding
-        // 1's `slots * stride` bytes from `base` (checked in `new`), inside
-        // the mapped buffer.
+        // SAFETY: `slot < slots` (callers check), and the layout holds the
+        // binding's `slots * stride` bytes from `base` (checked in `new`),
+        // inside the mapped buffer. vk-desc-sync-opt (uProf 1737:
+        // `store_image` IPC 0.53, misaligned-access heavy): the driver's
+        // descriptor sizes (4 for images on NVIDIA, 16 for texels) are
+        // single stores of the slot's first `stride` bytes (little-endian,
+        // as the copy wrote them), not a `memcpy` call of a run-time length.
         unsafe {
-            std::ptr::copy_nonoverlapping(b.as_ptr(), self.buf.mapped.add(at), stride as usize)
+            let p = self.buf.mapped.add(at);
+            match stride {
+                4 => p.cast::<u32>().write_unaligned(lo as u32),
+                8 => p.cast::<u64>().write_unaligned(lo),
+                16 => {
+                    p.cast::<u64>().write_unaligned(lo);
+                    p.add(8).cast::<u64>().write_unaligned(hi);
+                }
+                _ => {
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&lo.to_le_bytes());
+                    b[8..].copy_from_slice(&hi.to_le_bytes());
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), p, stride as usize)
+                }
+            }
         };
     }
 
@@ -1521,14 +1574,9 @@ impl Heap {
         had_title: bool,
     ) -> Result<Option<victory_mem::Range>> {
         self.check(slot)?;
-        let b = bytes.as_slice();
-        if b.len() > SLOT_BYTES as usize {
-            return Err(Error::Unsupported(
-                "a view descriptor wider than the heap stride",
-            ));
-        }
-        let mut tmp = [0u8; 16];
-        tmp[..b.len()].copy_from_slice(b);
+        let tmp = desc_bytes_16(bytes).ok_or(Error::Unsupported(
+            "a view descriptor wider than the heap stride",
+        ))?;
         self.store(slot, &tmp);
         self.store_image(slot, &tmp);
         let old = if had_title {
@@ -2775,6 +2823,107 @@ mod tests {
             "a store through a never-written slot lost the device (run 1118)"
         );
         assert_eq!(marker, 0xC0FFEE);
+    }
+
+    /// vk-desc-sync-opt: a descriptor's bytes as a slot's 16 are its own
+    /// bytes, zero past its length, whatever the rest of its buffer holds;
+    /// a wider one is refused.
+    #[test]
+    fn desc_bytes_16_keeps_the_descriptor_and_zeroes_the_rest() {
+        let bytes: [u8; 32] = std::array::from_fn(|k| 0xA0 ^ k as u8);
+        for len in 0..=32u8 {
+            let d = crate::desc::DescBytes { bytes, len };
+            let got = desc_bytes_16(&d);
+            if len > 16 {
+                assert_eq!(got, None, "len {len}");
+                continue;
+            }
+            let mut want = [0u8; 16];
+            want[..usize::from(len)].copy_from_slice(&bytes[..usize::from(len)]);
+            assert_eq!(got, Some(want), "len {len}");
+        }
+    }
+
+    /// Binding 1's (`image: false`) or 2's slot `slot`, read from the
+    /// mapping: its stride's bytes (a write-combined read: tests only).
+    fn side_mapped(heap: &Heap, image: bool, slot: u32) -> Vec<u8> {
+        let (base, stride) = if image { heap.image } else { heap.texel }.unwrap();
+        let at = base + slot as usize * stride as usize;
+        // SAFETY: inside the binding (`slot < slots`), in the mapping.
+        (0..stride as usize)
+            .map(|k| unsafe { std::ptr::read_volatile(heap.buf.mapped.add(at + k)) })
+            .collect()
+    }
+
+    /// vk-desc-sync-opt: the side arrays' stores (one store of the driver's
+    /// descriptor size, no `memcpy`) put each slot's descriptor bytes in the
+    /// mapping, as its shadow holds them, and leave the neighbours alone:
+    /// image writes, image nulls over them, texels and texel nulls.
+    #[test]
+    fn vk_gpu_side_array_stores_put_the_shadows_bytes_in_the_mapping() {
+        let Some(k) = Kit::for_test() else { return };
+        let heap = Heap::new(&k.dev, crate::desc::HOST_VIEW_SLOTS).unwrap();
+        let (Some((_, image_stride)), Some((_, texel_stride))) = (heap.image, heap.texel) else {
+            return; // no side arrays (`VICTORY_VK_TEXEL_ARRAY=0`)
+        };
+        eprintln!("side strides: image {image_stride}, texel {texel_stride}");
+        let shadow = |s: &[AtomicU64], slot: u32, n: u64| {
+            let i = slot as usize * 2;
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&s[i].load(Ordering::Relaxed).to_le_bytes());
+            b[8..].copy_from_slice(&s[i + 1].load(Ordering::Relaxed).to_le_bytes());
+            b[..n as usize].to_vec()
+        };
+        let slots = [500u32, 501, 502, 77_777, TITLE_SLOTS - 1];
+        let neighbour = side_mapped(&heap, true, 503);
+        // A made-up image descriptor (its size the driver's): bytes the
+        // card never reads, written and read back from the mapping only.
+        let len = heap.sizes.sampled.max(heap.sizes.storage_image) as u8;
+        for (n, &slot) in slots.iter().enumerate() {
+            let bytes: [u8; 32] = std::array::from_fn(|j| 0x31 + j as u8 + n as u8 * 7);
+            let d = crate::desc::DescBytes { bytes, len };
+            heap.write_image(slot, &d).unwrap();
+            let got = side_mapped(&heap, true, slot);
+            assert_eq!(
+                got,
+                shadow(&heap.image_shadow, slot, image_stride),
+                "image {slot}"
+            );
+            assert_eq!(&got[..usize::from(len)], &bytes[..usize::from(len)]);
+            assert_eq!(heap.slot_bytes(slot).unwrap(), desc_bytes_16(&d).unwrap());
+        }
+        // Slot 503, after 502, was not written by 502's store.
+        assert_eq!(side_mapped(&heap, true, 503), neighbour, "a neighbour");
+        for &slot in &slots {
+            heap.write_null(slot, NullKind::Storage).unwrap();
+            assert_eq!(
+                side_mapped(&heap, true, slot),
+                heap.nulls[NullKind::SampledImage.index()][..image_stride as usize],
+                "the image null over {slot}"
+            );
+        }
+        let d = BufferDesc::Texel {
+            address: 0x1_0000,
+            len: 256,
+            format: vk::Format::R32_UINT,
+            writable: false,
+        };
+        for &slot in &slots {
+            heap.write_texel(&k.dev, slot, Some(&d)).unwrap();
+            let got = side_mapped(&heap, false, slot);
+            assert_eq!(
+                got,
+                shadow(&heap.texel_shadow, slot, texel_stride),
+                "texel {slot}"
+            );
+            heap.write_texel(&k.dev, slot, None).unwrap();
+            assert_eq!(
+                side_mapped(&heap, false, slot),
+                heap.nulls[NullKind::UniformTexel.index()][..texel_stride as usize],
+                "the texel null over {slot}"
+            );
+        }
+        k.vvl_check().unwrap();
     }
 
     #[test]

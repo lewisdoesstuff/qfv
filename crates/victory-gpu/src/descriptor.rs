@@ -1827,6 +1827,8 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        // Under the write lock, before any record names the number.
+        publish_shape(at, shape);
         Some(at)
     }
 
@@ -1834,7 +1836,7 @@ impl Views {
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let n = payload(i, generation) >> PLACED_ADDRESS_BITS;
         let &shape = self.shapes.get(n as usize)?;
-        Some(placed_view(shape, i, generation))
+        Some(placed_view(&shape, i, generation))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -2129,12 +2131,18 @@ fn placed_tagged(i: u32, generation: u32) -> Option<View> {
             shape
         }
     };
-    Some(placed_view(shape, i, generation))
+    Some(placed_view(&shape, i, generation))
 }
 
 /// [`Views::placed_of`] with [`views_quick`]: the shape from this thread's
 /// [`QUICK`] if it has it (a shape never changes).
 fn placed_quick(i: u32, generation: u32) -> Option<View> {
+    // The shared shapes first (no thread-local, no lock). Every numbered
+    // shape is there; the paths below stay for one that is not.
+    if let Some(shape) = shape_shared(payload(i, generation) >> PLACED_ADDRESS_BITS) {
+        count_view_at(At::ShapeKept);
+        return Some(placed_view(shape, i, generation));
+    }
     if view_tags() {
         return placed_tagged(i, generation);
     }
@@ -2166,13 +2174,65 @@ fn placed_quick(i: u32, generation: u32) -> Option<View> {
             shape
         }
     };
-    Some(placed_view(shape, i, generation))
+    Some(placed_view(&shape, i, generation))
+}
+
+/// Shapes a chunk of [`SHAPES_SHARED`] holds.
+const SHAPE_CHUNK: usize = 1024;
+
+/// vk-desc-sync-opt (uProf 1737: `view_at` IPC 0.59): every shape of
+/// [`Views::shapes`], by number, readable without the lock or a thread's
+/// [`QUICK`]: a shape is never changed or removed once numbered, so each
+/// cell is set once ([`publish_shape`], under the write lock, before a
+/// record can name it) and read through its `OnceLock`'s `Acquire`. One
+/// table for every thread (the per-thread copies were ~475 KB each); chunks
+/// are made as shapes are numbered and never freed.
+static SHAPES_SHARED: [std::sync::atomic::AtomicPtr<[std::sync::OnceLock<Shape>; SHAPE_CHUNK]>;
+    SHAPES / SHAPE_CHUNK] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPES / SHAPE_CHUNK];
+
+/// Shape `n` in [`SHAPES_SHARED`] (none: not numbered yet).
+#[inline]
+fn shape_shared(n: u64) -> Option<&'static Shape> {
+    use std::sync::atomic::Ordering::Acquire;
+    let n = usize::try_from(n).ok()?;
+    let chunk = SHAPES_SHARED.get(n / SHAPE_CHUNK)?.load(Acquire);
+    // SAFETY: a chunk, once made, is never freed.
+    (!chunk.is_null())
+        .then(|| unsafe { &*chunk }[n % SHAPE_CHUNK].get())
+        .flatten()
+}
+
+/// Shape number `at` is `shape` (under [`VIEWS`]' write lock, so no two
+/// threads make a chunk).
+fn publish_shape(at: u32, shape: Shape) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let at = at as usize;
+    let Some(cell) = SHAPES_SHARED.get(at / SHAPE_CHUNK) else {
+        return;
+    };
+    let mut chunk = cell.load(Acquire);
+    if chunk.is_null() {
+        // Made on the heap (~120 KB: not through the stack of a title
+        // thread).
+        let cells: Box<[std::sync::OnceLock<Shape>]> = (0..SHAPE_CHUNK)
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        let Ok(cells) = <Box<[std::sync::OnceLock<Shape>; SHAPE_CHUNK]>>::try_from(cells) else {
+            return;
+        };
+        chunk = Box::into_raw(cells);
+        cell.store(chunk, Release);
+    }
+    // SAFETY: as in `shape_shared`. A number is given once, so the cell is
+    // empty (a set that finds it full would keep the same shape).
+    let _ = unsafe { &*chunk }[at % SHAPE_CHUNK].set(shape);
 }
 
 /// The view of placed memory of `shape` that the record words name.
-fn placed_view(shape: Shape, i: u32, generation: u32) -> View {
+fn placed_view(shape: &Shape, i: u32, generation: u32) -> View {
     let address = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let (unordered, resource, rest) = shape;
+    let &(unordered, resource, rest) = shape;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -4424,6 +4484,51 @@ mod tests {
             assert_eq!(find(i, generation), locked, "from the thread's shapes");
         }
         assert_eq!(locked, Some(View::Placed(false, resource, desc)));
+    }
+
+    /// vk-desc-sync-opt: every numbered shape is in the shared table, the
+    /// same as under the lock, from any thread, and a placed view found
+    /// through it is the one found under the lock (two shapes, several
+    /// addresses each).
+    #[test]
+    fn shared_shapes_are_the_locked_ones() {
+        let null = std::ptr::null();
+        let slots = [0u64; 4 * 4];
+        let base = slots.as_ptr() as u64;
+        let mut resource = [0x63u32; 14];
+        (resource[1], resource[13]) = (0, 0);
+        let mut records = Vec::new();
+        for (n, format) in [(0u64, 29u32), (1, 2), (2, 29), (3, 2)] {
+            let mut desc = [0u32; 16];
+            desc[0] = format;
+            desc[10] = 0x9000 + n as u32 * 0x100; // the address
+            let at = base + n * 32;
+            create_placed_srv(null, &resource, &desc, at);
+            // SAFETY: a slot of `slots`.
+            let words = unsafe { *(at as *const [u32; 3]) };
+            if words[2] >> KIND_SHIFT != PLACED {
+                return; // `VICTORY_VIEW_INLINE=0`: entries
+            }
+            records.push((words, View::Placed(false, resource, desc)));
+        }
+        let shapes = views_read().shapes.clone();
+        assert!(!shapes.is_empty());
+        for (n, shape) in shapes.iter().enumerate() {
+            assert_eq!(shape_shared(n as u64), Some(shape), "shape {n}");
+        }
+        assert_eq!(shape_shared(shapes.len() as u64 + (1 << 20)), None);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (words, view) in &records {
+                    let [_, i, generation] = *words;
+                    let n = payload(i, generation) >> PLACED_ADDRESS_BITS;
+                    assert!(shape_shared(n).is_some(), "published before the record");
+                    assert_eq!(placed_quick(i, generation).as_ref(), Some(view));
+                    assert_eq!(views_read().placed_of(i, generation).as_ref(), Some(view));
+                    assert_eq!(view_at(i, generation).as_ref(), Some(view));
+                }
+            });
+        });
     }
 
     /// A released resource's views go stale; the same view of a new
