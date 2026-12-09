@@ -4992,7 +4992,7 @@ fn entry_steps(light: bool, mutate: bool) {
             if BAKE_SEEN.swap(false, Relaxed) {
                 bake_flush(global());
             }
-            global().residency_step(StepBudget::DEFAULT);
+            global().residency_step(pressure_budget(global()).unwrap_or(StepBudget::DEFAULT));
         }
         let t2 = std::time::Instant::now();
         if light {
@@ -5146,6 +5146,59 @@ fn bake_flush(t: &Textures) {
         "vk: the bake flush (VICTORY_BAKE_TEXTURES_MS)"
     );
 }
+
+/// The step budget for a title entry while the card is over its budget: at
+/// most once every [`PRESSURE_STEP_EVERY_MS`], `VICTORY_VK_PRESSURE_STEP_ITEMS`
+/// (32; 0: never) items in up to 1 ms, else `None` (the default step).
+///
+/// main 12-09 (run 1754): the old [`bake_flush`] stalls were also where most
+/// of the pressure shrinks ran (1749: 80,936 superseded shrinks, 107k shrinks
+/// in all; with the flush skipped: 14,560 and 32k, and the card ended 1 GB
+/// further over its budget). The default step (4 items, 0.2 ms) spends its
+/// items on phase 2 and the presence grows first, so the shrinks starve. This
+/// gives the shrinks the same throughput as a steady trickle (≤ 1 ms every
+/// 4 ms of entries, never a multi-ms stall).
+fn pressure_budget(t: &Textures) -> Option<StepBudget> {
+    static ITEMS: OnceLock<usize> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let items = *ITEMS.get_or_init(|| {
+        std::env::var("VICTORY_VK_PRESSURE_STEP_ITEMS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32)
+    });
+    if items == 0 {
+        return None;
+    }
+    // Milliseconds since the first call, +1 so 0 means "never".
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_MS.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < PRESSURE_STEP_EVERY_MS {
+        return None;
+    }
+    if t.card.get().is_none_or(|c| c.pressure() == 0) {
+        return None;
+    }
+    if LAST_MS
+        .compare_exchange(last, now, Relaxed, Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    Some(StepBudget {
+        max_items: items,
+        max_time: Duration::from_millis(1),
+        max_grow_bytes: StepBudget::DEFAULT.max_grow_bytes,
+    })
+}
+
+/// How often a title entry may run the wider pressure step ([`pressure_budget`]).
+const PRESSURE_STEP_EVERY_MS: u64 = 4;
 
 /// The longest [`bake_flush`] so far, ms (its log line carries it).
 static BAKE_FLUSH_MAX_MS: AtomicU64 = AtomicU64::new(0);
