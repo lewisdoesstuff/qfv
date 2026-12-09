@@ -1327,12 +1327,16 @@ pub struct PreparedUpload {
     /// The subresources skipped for that reason (neither staged nor in
     /// `not_done`): the image already holds their bytes.
     pub hash_skipped: Vec<u32>,
-    /// With [`HashPlan::stripes`]: the stripe hashes of the subresources in
-    /// `new_hashes` (diagnostics: how much of a changed subresource changed).
+    /// With [`HashPlan::stripes`] or [`HashPlan::keep`]: the stripe hashes
+    /// of the subresources in `new_hashes` (the image's once the copy runs).
     pub stripe_hashes: Vec<(u32, Vec<u64>)>,
     /// Of `hash_skipped`, those found by their copy ([`HashMode::Fused`] /
     /// [`HashMode::CopyOnly`]): ring pieces taken and given back.
     pub skipped_after_copy: u32,
+    /// [`Narrow`] subresources hashed: the bytes read for them, and their
+    /// whole size (what a whole hash would have read).
+    pub narrow_bytes: u64,
+    pub narrow_full_bytes: u64,
 }
 
 impl PreparedUpload {
@@ -1367,6 +1371,8 @@ impl PreparedUpload {
             hash_skipped,
             stripe_hashes: Vec::new(),
             skipped_after_copy: 0,
+            narrow_bytes: 0,
+            narrow_full_bytes: 0,
         }
     }
 
@@ -1433,12 +1439,89 @@ pub struct HashPlan<'a> {
     /// Also return the stripe hashes of every subresource hashed
     /// ([`PreparedUpload::stripe_hashes`]; diagnostics).
     pub stripes: bool,
+    /// Return the stripe hashes of every subresource hashed, for the caller
+    /// to keep with the image ([`Narrow`]).
+    pub keep: bool,
+    /// [`HashMode::First`] only: subresources hashed only where they may
+    /// have changed ([`Narrow`]).
+    pub narrow: &'a [Narrow],
 }
 
 impl HashPlan<'_> {
     fn holds(&self, index: u32, digest: u64) -> bool {
         self.prev.iter().any(|&(i, d)| i == index && d == digest)
     }
+
+    fn has(&self, index: u32) -> bool {
+        self.prev.iter().any(|&(i, _)| i == index)
+    }
+}
+
+/// vk-reup-narrow (12-09): a subresource whose title bytes can differ from
+/// the image's last upload of them only inside `dirty`, with that upload's
+/// stripe hashes (`stripes`, one per 64 KiB stripe, [`stripe_hash`]).
+///
+/// Run 1827: superseded textures that live heap slots name (no longer let
+/// go stale, 21e31b532) were marked dirty about once a frame by sparse
+/// title writes (one or two 4 KiB guard units of 16 MiB), and every mark
+/// hashed the whole subresource to find it unchanged: 13-18 GB a 10 s pan.
+/// The guard says where bytes can have changed: a fault reports its whole
+/// unit, a remap or first-use mark its range, and nothing else changes a
+/// guarded source's bytes. So the digest is rebuilt from the kept stripe
+/// hashes with only the stripes over `dirty` read again, which is the
+/// digest a whole hash would give unless a byte outside `dirty` changed
+/// with no mark, and then the whole-subresource rule (marks name the
+/// subresources to upload) would miss it too.
+///
+/// The caller passes one only when every mark since the image's last
+/// upload of the subresource reached this upload as a range; a
+/// subresource asked whole (pending, deferred, revived, a first upload)
+/// is hashed whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Narrow {
+    pub index: u32,
+    pub stripes: Vec<u64>,
+    pub dirty: Vec<Range>,
+}
+
+/// [`Narrow`]'s digest: `prev` (the kept stripe hashes, one per stripe)
+/// with the stripes that meet `dirty` hashed again. `n` stripes; `va(i)` is
+/// stripe `i`'s title range, `at(i)` where its bytes can be read. `None`
+/// when `prev` is not `n` long (another cut). Returns the digest, the new
+/// stripe hashes (in `out`) and the bytes read.
+///
+/// # Safety
+/// Every `at(i)` of a stripe that meets `dirty` is readable for its length
+/// for the whole call, and nothing writes it meanwhile.
+pub unsafe fn narrow_digest(
+    len: u64,
+    n: usize,
+    prev: &[u64],
+    dirty: &[Range],
+    va: impl Fn(usize) -> (u64, u64),
+    at: impl Fn(usize) -> (usize, usize) + Sync,
+    out: &mut Vec<u64>,
+) -> Option<(u64, u64)> {
+    if prev.len() != n {
+        return None;
+    }
+    let idx: Vec<usize> = (0..n)
+        .filter(|&i| {
+            let (s, e) = va(i);
+            dirty.iter().any(|r| r.start < e && s < r.end)
+        })
+        .collect();
+    let mut fresh = Vec::new();
+    // SAFETY: the caller's contract, for the stripes that meet `dirty`.
+    unsafe { hash_stripes(idx.len(), |k| at(idx[k]), &mut fresh) };
+    out.clear();
+    out.extend_from_slice(prev);
+    let mut bytes = 0u64;
+    for (k, &i) in idx.iter().enumerate() {
+        out[i] = fresh[k];
+        bytes += at(i).1 as u64;
+    }
+    Some((stripe_hash::combine(len, out.iter().copied()), bytes))
 }
 
 /// [`prepare_upload_ring`] with the re-upload content-hash skip, hashing
@@ -1461,6 +1544,8 @@ pub fn prepare_upload_ring_hashed(
             prev,
             mode: HashMode::First,
             stripes: false,
+            keep: false,
+            narrow: &[],
         }),
     )
 }
@@ -1705,9 +1790,20 @@ pub fn prepare_upload_ring_planned(
 
     // `First`: skip unchanged subresources before allocating staging ring
     // space or doing any GPU work.
+    let mut narrow_bytes = 0u64;
+    let mut narrow_full_bytes = 0u64;
     if let Some(p) = plan.filter(|p| p.mode == HashMode::First) {
         let mut digests: Vec<Option<u64>> = vec![None; jobs.len()];
         let mut keep_stripes: Vec<Option<Vec<u64>>> = vec![None; jobs.len()];
+        let want = p.stripes || p.keep;
+        // vk-reup-narrow: the [`Narrow`] one of a job, when the image has a
+        // digest of it to compare with.
+        let narrow_of = |job: &Job| {
+            p.narrow
+                .iter()
+                .find(|n| n.index == job.index)
+                .filter(|_| p.has(job.index))
+        };
         if class_b {
             let (vas, pages) = job_pages(&jobs);
             // `(address, len)` of one job's pieces (one vector for the call).
@@ -1731,21 +1827,78 @@ pub fn prepare_upload_ring_planned(
                         continue;
                     }
                     let sl = &slices;
-                    // SAFETY: `PageBytes` keeps every piece's page readable
-                    // for this call (all of them present: checked above).
-                    unsafe { hash_stripes(sl.len(), |i| sl[i], &mut buf) };
                     let len = job.sub.range.end - job.sub.range.start;
-                    digests[ji] = Some(stripe_hash::combine(len, buf.iter().copied()));
-                    if p.stripes {
+                    // A piece is a stripe (cut at the 64 KiB pages).
+                    let narrowed = narrow_of(job).and_then(|nw| {
+                        let pc = &job.pieces;
+                        // SAFETY: as below, for the pieces read.
+                        let r = unsafe {
+                            narrow_digest(
+                                len,
+                                sl.len(),
+                                &nw.stripes,
+                                &nw.dirty,
+                                |i| (pc[i].va + pc[i].from as u64, pc[i].va + pc[i].to as u64),
+                                |i| sl[i],
+                                &mut buf,
+                            )
+                        };
+                        r.map(|(d, b)| {
+                            narrow_bytes += b;
+                            narrow_full_bytes += len;
+                            d
+                        })
+                    });
+                    digests[ji] = Some(match narrowed {
+                        Some(d) => d,
+                        None => {
+                            // SAFETY: `PageBytes` keeps every piece's page
+                            // readable for this call (all of them present:
+                            // checked above).
+                            unsafe { hash_stripes(sl.len(), |i| sl[i], &mut buf) };
+                            stripe_hash::combine(len, buf.iter().copied())
+                        }
+                    });
+                    if want {
                         keep_stripes[ji] = Some(buf.clone());
                     }
                 }
             });
         } else {
             for (ji, job) in jobs.iter().enumerate() {
-                // SAFETY: class A title memory at its own address.
-                digests[ji] = Some(unsafe { class_a_digest(job.sub.range, &mut buf) });
-                if p.stripes {
+                let range = job.sub.range;
+                let len = range.end - range.start;
+                let narrowed = narrow_of(job).and_then(|nw| {
+                    // SAFETY: class A title memory at its own address.
+                    let r = unsafe {
+                        narrow_digest(
+                            len,
+                            stripe_hash::stripe_count(range),
+                            &nw.stripes,
+                            &nw.dirty,
+                            |i| {
+                                let (a, l) = stripe_at(range, i);
+                                (a, a + l as u64)
+                            },
+                            |i| {
+                                let (a, l) = stripe_at(range, i);
+                                (a as usize, l)
+                            },
+                            &mut buf,
+                        )
+                    };
+                    r.map(|(d, b)| {
+                        narrow_bytes += b;
+                        narrow_full_bytes += len;
+                        d
+                    })
+                });
+                digests[ji] = Some(match narrowed {
+                    Some(d) => d,
+                    // SAFETY: class A title memory at its own address.
+                    None => unsafe { class_a_digest(range, &mut buf) },
+                });
+                if want {
                     keep_stripes[ji] = Some(buf.clone());
                 }
             }
@@ -1775,6 +1928,8 @@ pub fn prepare_upload_ring_planned(
             let mut out =
                 PreparedUpload::unstaged(t, not_done, Vec::new(), hash_skipped, hash_skipped_bytes);
             out.stripe_hashes = stripe_hashes;
+            out.narrow_bytes = narrow_bytes;
+            out.narrow_full_bytes = narrow_full_bytes;
             return Ok(out);
         }
     }
@@ -1817,7 +1972,7 @@ pub fn prepare_upload_ring_planned(
     let mut fused: Vec<Option<u64>> = vec![None; jobs.len()];
     let mut fused_stripes: Vec<Option<Vec<u64>>> = vec![None; jobs.len()];
     let mut skip: Vec<bool> = vec![false; jobs.len()];
-    let want_stripes = fuse.is_some_and(|p| p.stripes);
+    let want_stripes = fuse.is_some_and(|p| p.stripes || p.keep);
     let decide = |fused: &[Option<u64>], skip: &mut [bool]| {
         if let Some(p) = fuse {
             for (ji, job) in jobs.iter().enumerate() {
@@ -2054,6 +2209,8 @@ pub fn prepare_upload_ring_planned(
         hash_skipped,
         stripe_hashes,
         skipped_after_copy,
+        narrow_bytes,
+        narrow_full_bytes,
     })
 }
 
@@ -3697,6 +3854,8 @@ mod tests {
         skipped: Vec<u32>,
         after_copy: u32,
         tickets: Vec<Ticket>,
+        stripes: Vec<(u32, Vec<u64>)>,
+        narrow: (u64, u64),
     }
 
     impl Rig {
@@ -3728,18 +3887,188 @@ mod tests {
                     p.new_hashes.clone(),
                     p.hash_skipped.clone(),
                     p.skipped_after_copy,
+                    p.stripe_hashes.clone(),
+                    (p.narrow_bytes, p.narrow_full_bytes),
                 ));
             })
             .unwrap();
-            let (up, fresh, skipped, after_copy) = out.unwrap();
+            let (up, fresh, skipped, after_copy, stripes, narrow) = out.unwrap();
             Planned {
                 up,
                 fresh,
                 skipped,
                 after_copy,
                 tickets,
+                stripes,
+                narrow,
             }
         }
+    }
+
+    #[test]
+    fn vk_gpu_a_narrowed_first_hash_is_the_whole_hash_through_the_real_prepare_path() {
+        // vk-reup-narrow: class A (64 KiB-tiled, at its own address) and
+        // class B (pages through the engine; a piece is a stripe). A first
+        // whole hash keeps the stripes; a byte changes; a `First` upload
+        // narrowed to a mark over that byte stages exactly the subresources
+        // under it, with the digest and stripes a whole hash gives, reading
+        // a stripe or so of each; the image reads back as the new bytes; and
+        // the same narrowed ask again skips them, reading as little.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "narrow", 4 << 20, 4);
+        let mut a = subject(formats::Swizzle::SW_64KB_S, 300, 200, 6, 2);
+        let b = subject(formats::Swizzle::LINEAR, 64, 64, 4, 3);
+        let b_va = POOL + 0x40_0000;
+        let b_src = put_class_b(&rig, &b, b_va, 0);
+        let mut b_desc = b.desc.clone();
+        b_desc.source = Some(b_src.clone());
+        let ta = rig.create(dev, 1, &a.desc);
+        let tb = rig.create(dev, 2, &b_desc);
+        rig.flush_prelude(dev);
+        let all_of = |d: &TextureDesc| -> Vec<u32> {
+            (0..d.source.as_ref().unwrap().subresources.len() as u32).collect()
+        };
+        for (t, desc, class_b) in [(&ta, a.desc.clone(), false), (&tb, b_desc.clone(), true)] {
+            let src = desc.source.clone().unwrap();
+            let all = all_of(&desc);
+            // The whole first hash: digests and stripes of everything.
+            let p = rig.upload_planned(
+                dev,
+                t,
+                &all,
+                Some(HashPlan {
+                    prev: &[],
+                    mode: HashMode::First,
+                    stripes: false,
+                    keep: true,
+                    narrow: &[],
+                }),
+            );
+            assert_eq!(p.fresh.len(), all.len());
+            assert_eq!(p.stripes.len(), all.len(), "stripes of every one kept");
+            rig.release(&p.tickets);
+            let (hashes, stripes) = (p.fresh, p.stripes);
+            // The largest subresource; a byte in its middle changes.
+            let s = *all
+                .iter()
+                .max_by_key(|&&s| src.subresources[s as usize].1)
+                .unwrap();
+            let (off, len) = src.subresources[s as usize];
+            let at = src.address + off + len / 2;
+            if class_b {
+                let old = rig.fake.read(at - b_va, 1)[0];
+                rig.fake.write(at - b_va, &[old ^ 0xA5]);
+            } else {
+                let i = (off + len / 2) as usize;
+                a.mem.bytes_mut()[i] ^= 0xA5;
+            }
+            let hit: Vec<u32> = all
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    let (o, l) = src.subresources[s as usize];
+                    let st = src.address + o;
+                    st <= at && at < st + l
+                })
+                .collect();
+            assert!(hit.contains(&s));
+            let mark = Range {
+                start: at,
+                end: at + 1,
+            };
+            let narrow: Vec<Narrow> = hit
+                .iter()
+                .map(|&i| Narrow {
+                    index: i,
+                    stripes: stripes.iter().find(|e| e.0 == i).unwrap().1.clone(),
+                    dirty: vec![mark],
+                })
+                .collect();
+            let p = rig.upload_planned(
+                dev,
+                t,
+                &hit,
+                Some(HashPlan {
+                    prev: &hashes,
+                    mode: HashMode::First,
+                    stripes: false,
+                    keep: true,
+                    narrow: &narrow,
+                }),
+            );
+            assert!(
+                p.skipped.is_empty(),
+                "class_b {class_b}: the changed ones staged"
+            );
+            let (read, full) = p.narrow;
+            assert!(
+                full >= len && read <= 2 * PAGE * hit.len() as u64,
+                "{read}/{full}"
+            );
+            rig.release(&p.tickets);
+            // The whole hash of the new bytes (a plain First, no narrow).
+            let w = rig.upload_planned(
+                dev,
+                t,
+                &hit,
+                Some(HashPlan {
+                    prev: &[],
+                    mode: HashMode::First,
+                    stripes: false,
+                    keep: true,
+                    narrow: &[],
+                }),
+            );
+            rig.release(&w.tickets);
+            let sorted = |mut v: Vec<(u32, u64)>| {
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(
+                sorted(p.fresh.clone()),
+                sorted(w.fresh.clone()),
+                "class_b {class_b}"
+            );
+            let mut ps = p.stripes.clone();
+            let mut ws = w.stripes.clone();
+            ps.sort_unstable();
+            ws.sort_unstable();
+            assert_eq!(ps, ws, "class_b {class_b}: the stripes a whole hash gives");
+            // Unchanged since: the same narrowed ask skips, reading as little.
+            let mut hashes2 = hashes.clone();
+            for &(i, d) in &p.fresh {
+                hashes2.iter_mut().find(|h| h.0 == i).unwrap().1 = d;
+            }
+            let narrow2: Vec<Narrow> = ps
+                .into_iter()
+                .map(|(i, st)| Narrow {
+                    index: i,
+                    stripes: st,
+                    dirty: vec![mark],
+                })
+                .collect();
+            let q = rig.upload_planned(
+                dev,
+                t,
+                &hit,
+                Some(HashPlan {
+                    prev: &hashes2,
+                    mode: HashMode::First,
+                    stripes: false,
+                    keep: true,
+                    narrow: &narrow2,
+                }),
+            );
+            let mut sk = q.skipped.clone();
+            sk.sort_unstable();
+            assert_eq!(sk, hit, "class_b {class_b}: unchanged: skipped");
+            assert!(q.tickets.is_empty());
+            assert!(q.narrow.0 <= 2 * PAGE * hit.len() as u64);
+        }
+        read_back_and_compare(&rig, dev, &ta, &a);
+        rig.end(dev, vec![ta, tb]);
+        k.vvl_check().unwrap();
     }
 
     #[test]
@@ -3776,6 +4105,8 @@ mod tests {
                 prev: &[],
                 mode: HashMode::First,
                 stripes: false,
+                keep: false,
+                narrow: &[],
             };
             let p = rig.upload_planned(dev, t, all, Some(plan));
             assert!(p.up.not_done.is_empty() && p.skipped.is_empty());
@@ -3800,6 +4131,8 @@ mod tests {
                     prev: hashes,
                     mode,
                     stripes: true,
+                    keep: false,
+                    narrow: &[],
                 };
                 let p = rig.upload_planned(dev, t, all, Some(plan));
                 assert!(p.up.not_done.is_empty(), "{mode:?}: {:?}", p.up.not_done);
@@ -3860,6 +4193,8 @@ mod tests {
                     prev: &hashes,
                     mode,
                     stripes: false,
+                    keep: false,
+                    narrow: &[],
                 }),
             );
             for &s in &changed {
@@ -3916,6 +4251,8 @@ mod tests {
                 prev: hashes,
                 mode: HashMode::Fused,
                 stripes: false,
+                keep: false,
+                narrow: &[],
             }),
         );
         let mut staged: Vec<u32> = all
@@ -4828,4 +5165,115 @@ mod tests {
     // WP-20b's card tests (`src/tex/tests/residency.rs`): a child of this
     // module, because they use its rig and its private fields.
     mod residency;
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    //! vk-reup-narrow: [`narrow_digest`] over class A bytes at their own
+    //! address (a heap buffer), against the whole hash.
+    use super::*;
+
+    fn range_of(b: &[u8]) -> Range {
+        let start = b.as_ptr() as u64;
+        Range {
+            start,
+            end: start + b.len() as u64,
+        }
+    }
+
+    /// `narrow_digest` of `range` with `prev` and `dirty`, class A cut.
+    fn narrow(range: Range, prev: &[u64], dirty: &[Range]) -> Option<(u64, u64, Vec<u64>)> {
+        let mut out = Vec::new();
+        // SAFETY: `range` is a live buffer of the test.
+        let r = unsafe {
+            narrow_digest(
+                range.end - range.start,
+                stripe_hash::stripe_count(range),
+                prev,
+                dirty,
+                |i| {
+                    let (a, l) = stripe_at(range, i);
+                    (a, a + l as u64)
+                },
+                |i| {
+                    let (a, l) = stripe_at(range, i);
+                    (a as usize, l)
+                },
+                &mut out,
+            )
+        };
+        r.map(|(d, b)| (d, b, out))
+    }
+
+    #[test]
+    fn a_narrowed_digest_is_the_whole_hash_when_only_marked_bytes_changed() {
+        // Five-odd stripes, not 64 KiB aligned (a heap buffer).
+        let mut buf: Vec<u8> = (0..(5 * PAGE as usize + 777))
+            .map(|i| (i * 7 + 3) as u8)
+            .collect();
+        let range = range_of(&buf);
+        let n = stripe_hash::stripe_count(range);
+        assert!(n >= 6);
+        let mut prev = Vec::new();
+        // SAFETY: a live buffer of the test.
+        let d0 = unsafe { class_a_digest(range, &mut prev) };
+        // Nothing changed, a mark somewhere inside: the same digest, and
+        // only the stripes over the mark were read.
+        let mark = Range {
+            start: range.start + 2 * PAGE + 5,
+            end: range.start + 2 * PAGE + 9,
+        };
+        let (d, read, stripes) = narrow(range, &prev, &[mark]).unwrap();
+        assert_eq!(d, d0);
+        assert_eq!(stripes, prev);
+        assert!(read <= PAGE && read > 0, "{read}");
+        // A byte under the mark changes: the digest of the new bytes, as a
+        // whole hash gives, and the new stripes are the whole hash's.
+        let at = (mark.start - range.start) as usize;
+        buf[at] ^= 0x5A;
+        let mut whole = Vec::new();
+        // SAFETY: a live buffer of the test.
+        let d1 = unsafe { class_a_digest(range, &mut whole) };
+        assert_ne!(d1, d0);
+        let (d, _, stripes) = narrow(range, &prev, &[mark]).unwrap();
+        assert_eq!((d, &stripes), (d1, &whole));
+        // Marks across a stripe seam and at both ends: still the whole hash.
+        buf[0] ^= 1;
+        let last = buf.len() - 1;
+        buf[last] ^= 1;
+        let seam = Range {
+            start: (range.start & !(PAGE - 1)) + 3 * PAGE - 2,
+            end: (range.start & !(PAGE - 1)) + 3 * PAGE + 2,
+        };
+        let ends = [
+            Range {
+                start: range.start,
+                end: range.start + 1,
+            },
+            Range {
+                start: range.end - 1,
+                end: range.end,
+            },
+            seam,
+        ];
+        let mut whole2 = Vec::new();
+        // SAFETY: a live buffer of the test.
+        let d2 = unsafe { class_a_digest(range, &mut whole2) };
+        let (d, read, _) = narrow(range, &whole, &ends).unwrap();
+        assert_eq!(d, d2);
+        assert!(read <= 4 * PAGE, "four stripes at most: {read}");
+        // A mark outside the subresource reads nothing and keeps `prev`.
+        let (d, read, _) = narrow(
+            range,
+            &whole2,
+            &[Range {
+                start: range.end + PAGE,
+                end: range.end + 2 * PAGE,
+            }],
+        )
+        .unwrap();
+        assert_eq!((d, read), (d2, 0));
+        // Another cut (a stale stripe count): no narrowed digest.
+        assert!(narrow(range, &whole2[1..], &[mark]).is_none());
+    }
 }

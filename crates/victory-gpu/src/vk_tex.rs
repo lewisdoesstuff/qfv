@@ -1257,6 +1257,12 @@ pub(crate) struct TexImage {
     /// an upload into an image a swap has just replaced never lands here for
     /// the new one. A leaf lock.
     hashes: Mutex<Vec<(u32, u64)>>,
+    /// vk-reup-narrow: per subresource of more than one stripe, the stripe
+    /// hashes behind its digest in `hashes` ([`tex::Narrow`]); kept and let
+    /// go with it ([`settle_stripes`]), and also let go when an upload asked
+    /// for the subresource and did not do it (its marks went with that ask).
+    /// A leaf lock, never held with `hashes`.
+    stripes: Mutex<Vec<(u32, Vec<u64>)>>,
 }
 
 impl TexImage {
@@ -1279,6 +1285,7 @@ impl TexImage {
             dead,
             alias,
             hashes: Mutex::new(Vec::new()),
+            stripes: Mutex::new(Vec::new()),
         })
     }
 
@@ -1707,6 +1714,8 @@ impl BatchItem {
             prev: self.prev_hashes.as_deref()?,
             mode: self.mode?,
             stripes: false,
+            keep: true,
+            narrow: &[],
         })
     }
 }
@@ -1727,6 +1736,11 @@ struct TexHookStats {
     hash_skip_subs: AtomicU64,
     /// Bytes hashed (skipped or uploaded after all).
     hashed_bytes: AtomicU64,
+    /// vk-reup-narrow: bytes read for [`tex::Narrow`] subresources, their
+    /// whole size, and the visits made `First` for it.
+    narrow_bytes: AtomicU64,
+    narrow_full_bytes: AtomicU64,
+    narrow_first: AtomicU64,
     /// vk-reup-killer: hook uploads by hash mode (`First`, `Fused`,
     /// `CopyOnly`, none).
     mode_n: [AtomicU64; 4],
@@ -1806,6 +1820,9 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     hash_skip_bytes: AtomicU64::new(0),
     hash_skip_subs: AtomicU64::new(0),
     hashed_bytes: AtomicU64::new(0),
+    narrow_bytes: AtomicU64::new(0),
+    narrow_full_bytes: AtomicU64::new(0),
+    narrow_first: AtomicU64::new(0),
     mode_n: [const { AtomicU64::new(0) }; 4],
     after_copy_subs: AtomicU64::new(0),
     gate_not_so: AtomicU64::new(0),
@@ -1900,6 +1917,9 @@ impl TexHookStats {
         let hash_skip_mb = self.hash_skip_bytes.swap(0, Relaxed) >> 20;
         let hash_skip_n = self.hash_skip_subs.swap(0, Relaxed);
         let hashed_mb = self.hashed_bytes.swap(0, Relaxed) >> 20;
+        let narrow_mb = self.narrow_bytes.swap(0, Relaxed) >> 20;
+        let narrow_full_mb = self.narrow_full_bytes.swap(0, Relaxed) >> 20;
+        let narrow_first = self.narrow_first.swap(0, Relaxed);
         let hash_skip_total_n = HASH_SKIP_TOTAL[0].load(Relaxed);
         let hash_skip_total_mb = HASH_SKIP_TOTAL[1].load(Relaxed) >> 20;
         let modes: Vec<u64> = self.mode_n.iter().map(|n| n.swap(0, Relaxed)).collect();
@@ -1963,6 +1983,10 @@ impl TexHookStats {
             hash_skip_mb,
             hash_skip_n,
             hashed_mb,
+            narrow_mb,
+            narrow_full_mb,
+            narrow_first,
+            hashed_read_mb = (hashed_mb + narrow_mb).saturating_sub(narrow_full_mb),
             hash_skip_total_n,
             hash_skip_total_mb,
             hm_first = modes[0],
@@ -2518,6 +2542,80 @@ pub(crate) fn settle_hashes(
     }
 }
 
+/// vk-reup-narrow: an image's kept stripe hashes after a hook upload that
+/// asked for `asked` and did `done` (asked, not left not done; skipped ones
+/// included), with `fresh` the stripe hashes of the bytes staged and
+/// `skipped` the ones the hash skipped. Like [`settle_hashes`], and also a
+/// subresource asked and not done loses its stripes: that ask took its
+/// marks, so the next one may come with no range over the bytes that moved.
+/// Only subresources of more than one stripe are kept (one stripe is the
+/// whole hash).
+pub(crate) fn settle_stripes(
+    store: &mut Vec<(u32, Vec<u64>)>,
+    asked: &[u32],
+    done: &[u32],
+    fresh: Vec<(u32, Vec<u64>)>,
+    skipped: &[u32],
+) {
+    store.retain(|(s, _)| {
+        !asked.contains(s)
+            || (done.contains(s) && (skipped.contains(s) || fresh.iter().any(|(f, _)| f == s)))
+    });
+    for (s, v) in fresh {
+        if !done.contains(&s) || skipped.contains(&s) {
+            continue;
+        }
+        match store.iter_mut().find(|(k, _)| *k == s) {
+            Some(slot) if v.len() > 1 => slot.1 = v,
+            Some(_) => store.retain(|(k, _)| *k != s),
+            None if v.len() > 1 => store.push((s, v)),
+            None => {}
+        }
+    }
+}
+
+/// vk-reup-narrow: the [`tex::Narrow`]s of an upload of `subs` of `shape`,
+/// asked through `ranges` (its marks) and `whole` (asked whole: pending,
+/// deferred, a revived or first upload): each subresource not in `whole`
+/// that `kept` (the image's [`settle_stripes`]) has stripes of, with the
+/// marks over it.
+pub(crate) fn narrow_plan(
+    shape: &tex::Texture,
+    subs: &[u32],
+    whole: &BTreeSet<u32>,
+    ranges: &[Range],
+    kept: &[(u32, Vec<u64>)],
+) -> Vec<tex::Narrow> {
+    let Some(src) = shape.desc.source.as_ref() else {
+        return Vec::new();
+    };
+    subs.iter()
+        .filter(|s| !whole.contains(s))
+        .filter_map(|&s| {
+            let (off, len) = *src.subresources.get(s as usize)?;
+            let start = src.address.checked_add(off)?;
+            let own = Range {
+                start,
+                end: start.checked_add(len)?,
+            };
+            let dirty: Vec<Range> = ranges
+                .iter()
+                .filter(|r| own.intersect(r).is_some())
+                .copied()
+                .collect();
+            if dirty.is_empty() {
+                return None;
+            }
+            let (_, stripes) = kept.iter().find(|(k, _)| *k == s)?;
+            Some(tex::Narrow {
+                index: s,
+                stripes: stripes.clone(),
+                dirty,
+            })
+        })
+        .collect()
+}
+
 // ---- vk-reup-killer (12-09): every eligible upload hashed ------------------
 //
 // Run 1762 (canal-fast): `hashed_mb` was 10-40% of `reup_mb`. Past
@@ -2686,6 +2784,38 @@ fn after_upload(
     } else if missed {
         t.hash_misses.fetch_add(1, Relaxed);
     }
+}
+
+/// vk-reup-narrow: [`settle_stripes`] on `cur`'s kept stripes after a hook
+/// upload that asked for `asked` (see [`after_upload`] for the rest).
+fn keep_stripes(
+    cur: &TexImage,
+    asked: &[u32],
+    done: &[u32],
+    fresh: Vec<(u32, Vec<u64>)>,
+    skipped: &[u32],
+) {
+    let mut store = lock(&cur.stripes);
+    if !store.is_empty() || !fresh.is_empty() {
+        settle_stripes(&mut store, asked, done, fresh, skipped);
+    }
+}
+
+/// vk-reup-narrow: an upload of `subs` into `cur` failed: their marks are
+/// gone with it, so their kept stripes go too (the digests stay: the image
+/// still holds what they describe).
+fn forget_stripes(cur: &TexImage, subs: &[u32]) {
+    let mut store = lock(&cur.stripes);
+    if !store.is_empty() {
+        store.retain(|(s, _)| !subs.contains(s));
+    }
+}
+
+/// `VICTORY_VK_REUP_NARROW` (on; `=0`: every hashed subresource is hashed
+/// whole, as before vk-reup-narrow).
+pub(crate) fn reup_narrow_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_REUP_NARROW").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Since the start: subresource uploads the re-upload hash skipped, and
@@ -4193,11 +4323,13 @@ impl Textures {
                 }
             }
             // The subresources come from the description (the same for every
-            // image of the texture).
-            let mut subs = item.subs;
+            // image of the texture). vk-reup-narrow: those asked whole are
+            // kept apart from those only the marks (`item.ranges`) name.
+            let whole = item.subs;
+            let mut subs = whole.clone();
             {
                 let shape = t.texture();
-                for r in item.ranges {
+                for &r in &item.ranges {
                     subs.extend(tex::dirty_subresources(&shape, r));
                 }
             }
@@ -4233,12 +4365,35 @@ impl Textures {
             let mut chg = (0u64, 0u64);
             // The hashes compared with, once a hashed prepare went through.
             let mut compared: Option<Vec<(u32, u64)>> = None;
+            let mut fresh_stripes: Vec<(u32, Vec<u64>)> = Vec::new();
             let upload_res = if let Some(m) = mode {
                 let prev = lock(&cur.hashes).clone();
+                // vk-reup-narrow: the subresources only marks name, hashed
+                // only where they were marked ([`tex::Narrow`]). When every
+                // one is, hash first (a skip reads a stripe or two) rather
+                // than while copying (a skip copies it all to find out).
+                let narrow = if reup_narrow_on() {
+                    let kept = lock(&cur.stripes).clone();
+                    narrow_plan(&cur, &subs, &whole, &item.ranges, &kept)
+                } else {
+                    Vec::new()
+                };
+                let m = if m == tex::HashMode::Fused
+                    && !narrow.is_empty()
+                    && narrow.len() == subs.len()
+                {
+                    TEX_HOOK_STATS.narrow_first.fetch_add(1, Relaxed);
+                    tex::HashMode::First
+                } else {
+                    m
+                };
+                mode = Some(m);
                 let plan = tex::HashPlan {
                     prev: &prev,
                     mode: m,
-                    stripes: t.reup_count.load(Relaxed) >= STRIPE_DIAG_HOT,
+                    stripes: false,
+                    keep: true,
+                    narrow: &narrow,
                 };
                 match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(plan)) {
                     Ok(mut prepared) => {
@@ -4248,9 +4403,17 @@ impl Textures {
                         hash_skipped = std::mem::take(&mut prepared.hash_skipped);
                         hash_skipped_b = prepared.hash_skipped_bytes;
                         after_copy = prepared.skipped_after_copy;
-                        let stripes = std::mem::take(&mut prepared.stripe_hashes);
-                        if !stripes.is_empty() {
-                            chg = stripe_changes(item.id.0, stripes);
+                        fresh_stripes = std::mem::take(&mut prepared.stripe_hashes);
+                        TEX_HOOK_STATS
+                            .narrow_bytes
+                            .fetch_add(prepared.narrow_bytes, Relaxed);
+                        TEX_HOOK_STATS
+                            .narrow_full_bytes
+                            .fetch_add(prepared.narrow_full_bytes, Relaxed);
+                        if !fresh_stripes.is_empty()
+                            && t.reup_count.load(Relaxed) >= STRIPE_DIAG_HOT
+                        {
+                            chg = stripe_changes(item.id.0, fresh_stripes.clone());
                         }
                         card.emit_uploads(rec, &[prepared], uploads);
                         Ok(up)
@@ -4285,6 +4448,7 @@ impl Textures {
                         &hash_skipped,
                         hash_skipped_b,
                     );
+                    keep_stripes(&cur, &subs, &done, fresh_stripes, &hash_skipped);
                     // WP-M20a: first upload of a subresource, or another.
                     {
                         let k = t.class.index();
@@ -4375,6 +4539,7 @@ impl Textures {
                 }
                 Err(e) => {
                     self.counts.hook_errors.fetch_add(1, Relaxed);
+                    forget_stripes(&cur, &subs);
                     tracing::warn!(texture = item.id.0, error = %e, "vk texture upload failed");
                 }
             }
@@ -4518,8 +4683,15 @@ impl Textures {
         TEX_HOOK_STATS.items.fetch_add(n as u64, Relaxed);
 
         let mut ready: Vec<tex::PreparedUpload> = Vec::with_capacity(n);
-        // (result, fresh hashes, hash-skipped subresources, their bytes)
-        type Outcome = (tex::Uploaded, Vec<(u32, u64)>, Vec<u32>, u64);
+        // (result, fresh hashes, hash-skipped subresources, their bytes,
+        // fresh stripe hashes)
+        type Outcome = (
+            tex::Uploaded,
+            Vec<(u32, u64)>,
+            Vec<u32>,
+            u64,
+            Vec<(u32, Vec<u64>)>,
+        );
         let mut outcomes: Vec<Option<Result<Outcome, String>>> = Vec::with_capacity(n);
         for slot in slots {
             match slot
@@ -4532,7 +4704,8 @@ impl Textures {
                     let new_h = std::mem::take(&mut p.new_hashes);
                     let skipped = std::mem::take(&mut p.hash_skipped);
                     let skipped_b = p.hash_skipped_bytes;
-                    outcomes.push(Some(Ok((up, new_h, skipped, skipped_b))));
+                    let stripes = std::mem::take(&mut p.stripe_hashes);
+                    outcomes.push(Some(Ok((up, new_h, skipped, skipped_b, stripes))));
                     ready.push(p);
                 }
                 Some(Err(e)) => outcomes.push(Some(Err(e))),
@@ -4559,6 +4732,7 @@ impl Textures {
                     new_hashes,
                     hash_skipped,
                     hash_skipped_b,
+                    fresh_stripes,
                 ))) => {
                     let done: Vec<u32> = entry
                         .subs
@@ -4575,6 +4749,7 @@ impl Textures {
                         &hash_skipped,
                         hash_skipped_b,
                     );
+                    keep_stripes(&entry.cur, &entry.subs, &done, fresh_stripes, &hash_skipped);
                     self.counts.hook_uploads.fetch_add(1, Relaxed);
                     let entry_bytes: u64;
                     let mut entry_reup_bytes = 0u64;
@@ -4636,6 +4811,7 @@ impl Textures {
                 }
                 Some(Err(e)) => {
                     self.counts.hook_errors.fetch_add(1, Relaxed);
+                    forget_stripes(&entry.cur, &entry.subs);
                     tracing::warn!(texture = entry.id.0, error = %e, "vk texture upload failed");
                 }
             }

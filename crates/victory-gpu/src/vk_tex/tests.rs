@@ -374,6 +374,11 @@ struct FakeCard {
     hashed_calls: AtomicU64,
     /// vk-reup-killer: the hash mode of each hashed `prepare_upload` call.
     hash_modes: Mutex<Vec<tex::HashMode>>,
+    /// vk-reup-narrow: stripes per subresource the card says it hashed
+    /// (0: it gives no stripe hashes back), and the `Narrow`s of each hashed
+    /// call.
+    stripe_count: AtomicU64,
+    narrows: Mutex<Vec<Vec<tex::Narrow>>>,
 }
 
 impl FakeCard {
@@ -469,6 +474,8 @@ impl FakeCard {
             digests: Mutex::new(std::collections::HashMap::new()),
             hashed_calls: AtomicU64::new(0),
             hash_modes: Mutex::new(Vec::new()),
+            stripe_count: AtomicU64::new(0),
+            narrows: Mutex::new(Vec::new()),
         }
     }
 
@@ -703,7 +710,13 @@ impl TexCard for FakeCard {
         if let Some(h) = hash {
             self.hashed_calls.fetch_add(1, Relaxed);
             self.hash_modes.lock().unwrap().push(h.mode);
+            self.narrows.lock().unwrap().push(h.narrow.to_vec());
         }
+        let n_stripes = if hash.is_some_and(|h| h.keep) {
+            self.stripe_count.load(Relaxed)
+        } else {
+            0
+        };
         let digests = self.digests.lock().unwrap().clone();
         let bytes = |s: u32| {
             t.desc
@@ -736,13 +749,15 @@ impl TexCard for FakeCard {
                 subs: staged,
             });
         }
-        Ok(tex::PreparedUpload::unstaged(
-            t,
-            Vec::new(),
-            fresh,
-            skipped,
-            skipped_b,
-        ))
+        let mut out = tex::PreparedUpload::unstaged(t, Vec::new(), fresh, skipped, skipped_b);
+        if n_stripes > 0 {
+            out.stripe_hashes = out
+                .new_hashes
+                .iter()
+                .map(|&(s, d)| (s, (0..n_stripes).map(|i| d ^ i).collect()))
+                .collect();
+        }
+        Ok(out)
     }
 
     fn submitted(&self) -> GpuEpoch {

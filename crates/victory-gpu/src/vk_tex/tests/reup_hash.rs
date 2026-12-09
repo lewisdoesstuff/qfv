@@ -367,3 +367,129 @@ fn a_swaps_new_image_is_uploaded_whatever_the_old_one_held() {
     mark(&t, &a, 3);
     assert_eq!(uploads_to(&card, new).len(), 2);
 }
+
+// ---- vk-reup-narrow: a marked re-upload hashed only where it was marked ----
+
+/// The kept stripes follow the digests ([`settle_hashes`]'s rules), and a
+/// subresource asked and not done loses them (its marks went with the ask).
+#[test]
+fn narrow_kept_stripes_follow_the_digests_and_go_when_asked_and_not_done() {
+    let mut store: Vec<(u32, Vec<u64>)> = vec![
+        (0, vec![1, 2]),
+        (1, vec![3, 4]),
+        (2, vec![5, 6]),
+        (3, vec![7, 8]),
+        (9, vec![0, 0]),
+    ];
+    // Asked 0-3: 0 staged with new stripes, 1 skipped, 2 staged with no
+    // stripes, 3 not done; 9 not asked.
+    settle_stripes(
+        &mut store,
+        &[0, 1, 2, 3],
+        &[0, 1, 2],
+        vec![(0, vec![9, 9])],
+        &[1],
+    );
+    store.sort_unstable();
+    assert_eq!(
+        store,
+        vec![(0, vec![9, 9]), (1, vec![3, 4]), (9, vec![0, 0])]
+    );
+    // A first set is kept, unless it is one stripe (the whole hash).
+    settle_stripes(
+        &mut store,
+        &[4, 5],
+        &[4, 5],
+        vec![(4, vec![1]), (5, vec![1, 2])],
+        &[],
+    );
+    store.sort_unstable();
+    assert_eq!(
+        store.iter().map(|e| e.0).collect::<Vec<_>>(),
+        vec![0, 1, 5, 9]
+    );
+    // New stripes for one not done are not taken; a one-stripe set for a
+    // kept one drops it.
+    settle_stripes(
+        &mut store,
+        &[5, 6],
+        &[5],
+        vec![(5, vec![7]), (6, vec![1, 2])],
+        &[],
+    );
+    assert_eq!(store.iter().map(|e| e.0).collect::<Vec<_>>(), vec![0, 1, 9]);
+    // A plain upload (no stripes at all) drops what it wrote.
+    settle_stripes(&mut store, &[0], &[0], Vec::new(), &[]);
+    assert_eq!(store.iter().map(|e| e.0).collect::<Vec<_>>(), vec![1, 9]);
+}
+
+/// Only a subresource the marks name (not asked whole) with kept stripes is
+/// narrowed, and only to the marks over it.
+#[test]
+fn narrow_plan_names_mark_asked_subresources_with_kept_stripes_and_their_marks() {
+    let (_t, _card, a) = hashing();
+    let cur = a.texture();
+    let (r0, r1, r2) = (sub_range(&a, 0), sub_range(&a, 1), sub_range(&a, 2));
+    let kept = vec![(0, vec![1, 2]), (1, vec![3, 4])];
+    let inner = Range {
+        start: r0.start + 10,
+        end: r0.start + 20,
+    };
+    // 0 by a mark inside it; 1 asked whole; 2 has no stripes kept.
+    let whole: BTreeSet<u32> = [1].into();
+    let plan = narrow_plan(&cur, &[0, 1, 2], &whole, &[inner, r1, r2], &kept);
+    assert_eq!(
+        plan,
+        vec![tex::Narrow {
+            index: 0,
+            stripes: vec![1, 2],
+            dirty: vec![inner],
+        }]
+    );
+    // A subresource no mark reaches (asked whole by the caller's own rule)
+    // is not narrowed.
+    assert!(narrow_plan(&cur, &[0], &BTreeSet::new(), &[r1], &kept).is_empty());
+}
+
+/// Through the hook: a first upload keeps its stripes; a marked re-upload is
+/// narrowed to its mark (and skipped when unchanged); after a miss the next
+/// one hashes first (narrowed) instead of while copying.
+#[test]
+fn a_marked_re_upload_is_narrowed_to_its_mark_and_hashes_first_even_after_a_miss() {
+    use tex::HashMode::*;
+    if !reup_narrow_on() {
+        return;
+    }
+    let (t, card, a) = hashing();
+    card.stripe_count.store(4, Relaxed);
+    let img = image_of(&a);
+    let kept =
+        |a: &VkTexture| -> Vec<u32> { lock(&a.texture().stripes).iter().map(|e| e.0).collect() };
+    mark(&t, &a, 0);
+    assert_eq!(modes(&card), vec![CopyOnly]);
+    assert!(
+        card.narrows.lock().unwrap()[0].is_empty(),
+        "a first upload is whole"
+    );
+    assert_eq!(kept(&a), vec![0], "its stripes are kept");
+    mark(&t, &a, 0);
+    let n = card.narrows.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(n.len(), 1);
+    assert_eq!((n[0].index, n[0].stripes.len()), (0, 4));
+    assert_eq!(n[0].dirty, vec![sub_range(&a, 0)]);
+    assert_eq!(uploads_to(&card, img).len(), 1, "unchanged: skipped");
+    // A change: uploaded (a miss); the next re-upload would hash while
+    // copying, but narrowed it hashes first.
+    card.digests.lock().unwrap().insert(0, 42);
+    mark(&t, &a, 0);
+    assert_eq!(uploads_to(&card, img).len(), 2);
+    assert_eq!(a.hash_misses.load(Relaxed), 1);
+    mark(&t, &a, 0);
+    assert_eq!(modes(&card), vec![CopyOnly, First, First, First]);
+    assert_eq!(uploads_to(&card, img).len(), 2, "unchanged since: skipped");
+    assert_eq!(a.hash_misses.load(Relaxed), 0);
+    // A subresource never uploaded: its first upload is whole.
+    mark(&t, &a, 1);
+    assert!(card.narrows.lock().unwrap().last().unwrap().is_empty());
+    assert_eq!(kept(&a), vec![0, 1]);
+}
