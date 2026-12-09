@@ -224,6 +224,7 @@ const CLASS_LOGGED: u32 = 16;
 pub(crate) mod alias_watch;
 mod audit;
 mod class_c;
+pub(crate) mod class_c_refresh;
 mod dead_drain;
 mod feed;
 mod id_map;
@@ -2287,6 +2288,9 @@ pub(crate) struct Textures {
     audit_full: AtomicBool,
     /// Opt-in retirement of dead superseded textures (`vk_tex/retire.rs`).
     retire: retire::Retire,
+    /// Sampled class C textures re-uploaded from the card once a frame while
+    /// in use (`vk_tex/class_c_refresh.rs`: the UI glyph cache).
+    class_c_refresh: class_c_refresh::Refresh,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -3273,6 +3277,17 @@ impl Textures {
         if made.first_level > 0 {
             mark_shrunk(TextureId(id as u32));
         }
+        // The UI glyph cache (`class_c_refresh`): a sampled-only texture over
+        // class C is re-read from the card while in use (its CPU writes cannot
+        // be seen).
+        let sampled_only = tex::residency_eligible(td.usage);
+        if class == SourceClass::ClassC
+            && sampled_only
+            && class_c_refresh::on()
+            && let Some(h) = td.source.as_ref().and_then(class_c_refresh::hull)
+        {
+            self.class_c_refresh.register(TextureId(engine_id), h);
+        }
         Ok(Arc::new(VkTexture {
             id,
             key,
@@ -3292,7 +3307,7 @@ impl Textures {
             superseded: AtomicBool::new(false),
             superseded_unslotted: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
-            sampled_only: tex::residency_eligible(td.usage),
+            sampled_only,
             copy_src: AtomicBool::new(false),
             stale: Mutex::new(false),
             twin,
@@ -3787,6 +3802,56 @@ impl Textures {
         had
     }
 
+    /// `class_c_refresh`: the sampled class C textures used lately, once a
+    /// frame (the first release hook call of it), each over its whole
+    /// source. Textures gone from the table leave the set here. Read on the
+    /// card when the GPU detile is ready; else (the BAR read on the CPU) at
+    /// most every `CPU_INTERVAL` frames a texture.
+    fn class_c_refresh_due(&self, card: &dyn TexCard, rec: &Rec<'_>) -> Vec<(TextureId, Range)> {
+        if !class_c_refresh::on() {
+            return Vec::new();
+        }
+        let frame = crate::frame::current() as u32;
+        let interval = if card.gpu_detile_ready(rec) {
+            1
+        } else {
+            class_c_refresh::CPU_INTERVAL
+        };
+        let mut due = self.class_c_refresh.due(frame, interval, |ids| {
+            residency_on().then(|| card.policy().last_uses(ids))
+        });
+        due.retain(|(id, _)| {
+            let live = self.by_id(*id).is_some();
+            if !live {
+                self.class_c_refresh.forget(*id);
+            }
+            live
+        });
+        if frame % 1200 == 0 && !due.is_empty() {
+            let (registered, marks, bytes, excluded) = self.class_c_refresh.counts();
+            tracing::info!(
+                registered,
+                marks,
+                mb = bytes >> 20,
+                excluded,
+                now = due.len(),
+                interval,
+                bar_copy_subs = tex::BAR_COPY_SUBS.load(Relaxed),
+                bar_copy_mb = tex::BAR_COPY_BYTES.load(Relaxed) >> 20,
+                card_detile_subs = victory_vk::vram::CLASS_C_CARD_SUBS.load(Relaxed),
+                cpu_read_mb = victory_vk::vram::CLASS_C_CPU_BYTES.load(Relaxed) >> 20,
+                "vk class C sampled textures refreshed from the card (VICTORY_VK_CLASS_C_REFRESH; totals)"
+            );
+        }
+        due
+    }
+
+    /// The card copied into texture `id` (`vklist::copies`): a class C one
+    /// is no longer refreshed from its title bytes (`class_c_refresh`).
+    pub(crate) fn note_card_copy(&self, id: TextureId) {
+        self.class_c_refresh.exclude(id);
+    }
+
     /// The `ReleaseHook` body, split from [`Textures::on_release`] so a test
     /// can call it: for each distinct id of `dirty` (in order of first
     /// appearance), look it up (`table`, released at once); an id nothing has
@@ -3825,9 +3890,12 @@ impl Textures {
         // arithmetic on the description), then wait in `pending` too. The
         // refused texture's own not-done set goes back as before, and being
         // the lowest id still waiting, it is the first tried next time.
+        // The sampled class C textures in use, once a frame
+        // (`class_c_refresh`: the UI glyph cache), as dirty in full.
+        let class_c = self.class_c_refresh_due(&**card, rec);
         let mut fresh: HashMap<TextureId, Vec<Range>> = HashMap::new();
         let mut fresh_order: Vec<TextureId> = Vec::new();
-        for &(id, range) in dirty {
+        for &(id, range) in dirty.iter().chain(class_c.iter()) {
             fresh
                 .entry(id)
                 .or_insert_with(|| {
