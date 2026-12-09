@@ -76,6 +76,11 @@ pub(crate) mod xlat2;
 #[path = "bindless.rs"]
 pub(crate) mod bindless;
 
+/// vk-fix-mottled-tex: the image array's consistency audit
+/// (`VICTORY_VK_SLOT_AUDIT=1`, diagnostic, default off).
+#[path = "vkdesc_slot_audit.rs"]
+mod slot_audit;
+
 /// B4's 10 s line and CHECK pass (nothing with the card path off), and
 /// T3.1's (nothing with `VICTORY_VK_BINDLESS_VIEWS` off).
 pub(crate) fn gpu_log_10s() {
@@ -4139,6 +4144,7 @@ fn texture_view_fast(
     had_title: bool,
     out: Option<&mut Option<TexXlat>>,
 ) -> bool {
+    slot_audit::start();
     let source = texture_source(view);
     // The texture, made on first use, with no lock of ours held.
     let texture = source.as_ref().and_then(|s| {

@@ -542,6 +542,20 @@ fn wc_sfence() {
     std::sync::atomic::fence(Ordering::SeqCst);
 }
 
+/// The first `stride` bytes (at most 8) of a slot's 16 as a little-endian
+/// word: what the image array holds of a descriptor (diagnostics).
+pub fn word_of(b: &[u8; 16], stride: u64) -> u64 {
+    let n = stride.clamp(1, 8) as usize;
+    let mut w = [0u8; 8];
+    w[..n].copy_from_slice(&b[..n]);
+    u64::from_le_bytes(w)
+}
+
+/// [`word_of`] of a descriptor's bytes (diagnostics).
+pub fn desc_word(d: &crate::desc::DescBytes, stride: u64) -> Option<u64> {
+    desc_bytes_16(d).map(|b| word_of(&b, stride))
+}
+
 /// A descriptor's bytes as a slot's 16 (zero past its length); `None` if it
 /// is wider. Fixed-size loads and a mask (vk-desc-sync-opt: the copy of a
 /// run-time length was a `memcpy` call on every image write).
@@ -1779,6 +1793,54 @@ impl Heap {
     pub fn image_slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
         self.image?;
         self.image_shadow.slot_bytes(slot)
+    }
+
+    /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): the image array's `slot` as the
+    /// card reads it (the mapped heap, not the shadow), its first `stride`
+    /// bytes (at most 8) as a word; `None` without the array or past the end.
+    /// An uncached read of write-combined memory: slow, never on a hot path.
+    pub fn image_slot_mapped(&self, slot: u32) -> Option<u64> {
+        let (base, stride) = self.image?;
+        if slot >= self.slots {
+            return None;
+        }
+        let at = base + slot as usize * stride as usize;
+        // SAFETY: `slot < slots`, and the binding holds `slots * stride`
+        // bytes from `base` inside the mapped buffer (checked in `new`).
+        let v = unsafe {
+            let p = self.buf.mapped.add(at);
+            match stride {
+                4 => u64::from(p.cast::<u32>().read_volatile()),
+                s if s >= 8 => p.cast::<u64>().read_unaligned(),
+                s => {
+                    let mut b = [0u8; 8];
+                    std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), s as usize);
+                    u64::from_le_bytes(b)
+                }
+            }
+        };
+        Some(v)
+    }
+
+    /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): the image array's shadow of
+    /// `slot` reduced as [`Self::image_slot_mapped`] reads the heap.
+    pub fn image_slot_shadow_word(&self, slot: u32) -> Option<u64> {
+        let (_, stride) = self.image?;
+        let b = self.image_shadow.slot_bytes(slot)?;
+        Some(word_of(&b, stride))
+    }
+
+    /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): the image array's stride and
+    /// its two nulls (sampled, storage) as words ([`Self::image_slot_mapped`]).
+    pub fn image_array_words(&self) -> Option<(u64, [u64; 2])> {
+        let (_, stride) = self.image?;
+        Some((
+            stride,
+            [
+                word_of(&self.nulls[NullKind::SampledImage.index()], stride),
+                word_of(&self.nulls[NullKind::StorageImage.index()], stride),
+            ],
+        ))
     }
 
     /// Writes a side-array slot's two words (binding 1 or 2) to the heap's

@@ -3925,6 +3925,8 @@ fn m28_a_texture_that_is_not_superseded_does_not_go_stale() {
 fn m28_a_texture_a_slot_names_does_not_go_stale() {
     let (t, card, old, _new, _lone) = stale_setup();
     *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    // The gate is the audit's answer (`superseded_unslotted`): audit again.
+    t.audit();
     dirty_one(&t, &old, 0);
     assert!(!old.is_stale());
     assert_eq!(rearms_of(&card, old.texture_id()), 1);
@@ -3932,11 +3934,89 @@ fn m28_a_texture_a_slot_names_does_not_go_stale() {
     assert_eq!(t.counters().went_stale, 0);
 }
 
+/// vk-fix-mottled-tex (runs 1813/1816/1817: a billboard showing other
+/// textures and a generator in mottled BC blocks until exit): a superseded
+/// texture a live heap slot names never goes stale, however cold (last named
+/// long ago: a bindless slot written once and sampled every frame) or hot
+/// (re-uploaded again and again) it is. Every title write lands; a stale one
+/// would keep its old image, since only a 0 -> 1 naming revives it and a slot
+/// that stays never makes one.
+#[test]
+fn m28_a_superseded_texture_a_live_slot_names_never_goes_stale_cold_or_hot() {
+    let (t, card) = setup();
+    t.stale_on.store(true, Relaxed);
+    let old = make(&t, 1);
+    let new = over(&t, 101, 1);
+    // One slot names the old texture; it was last named 999 frames before
+    // the clock (cold by the 12-06 rule's 15 frames).
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    card.policy.note_use(old.texture_id(), 1);
+    card.policy.note_use(new.texture_id(), 1000);
+    t.audit();
+    assert!(old.superseded() && !new.superseded());
+    assert!(
+        !old.superseded_unslotted.load(Relaxed),
+        "named: not unslotted, however cold"
+    );
+    // Hot: written and uploaded again and again (the 12-06 rule staled it
+    // from the second re-upload).
+    for round in 0..6 {
+        dirty_one(&t, &old, round % 2);
+    }
+    assert!(old.reup_count.load(Relaxed) >= 2, "hot");
+    // The audit again (it runs every few seconds): still not unslotted.
+    t.audit();
+    dirty_one(&t, &old, 0);
+    assert!(!old.is_stale());
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.stale_bytes_skipped), (0, 0), "{c:?}");
+    assert!(
+        uploaded(&card, old.texture_id()).len() >= 3,
+        "the writes landed: {:?}",
+        uploaded(&card, old.texture_id())
+    );
+    // The slot goes: from the next audit on, it may go stale. (The count is
+    // cleared so the hot deferral, 4+ re-uploads in one frame, does not hold
+    // the write back before the decision: every release here is frame 1.)
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    old.reup_count.store(0, Relaxed);
+    t.audit();
+    dirty_one(&t, &old, 1);
+    assert!(old.is_stale());
+    drop(new);
+}
+
+/// The audit's gate, as a function: superseded and no slot (`Some(0)`).
+/// The 12-06 cold rule (`VICTORY_VK_STALE_NAMED=1` only) also took a named
+/// texture whose last-named stamp was old.
+#[test]
+fn m28_unslotted_is_superseded_and_named_by_no_slot() {
+    assert!(unslotted(true, Some(0), Some(990), 1000, None));
+    assert!(unslotted(true, Some(0), None, 1000, None));
+    assert!(
+        !unslotted(true, Some(1), Some(5), 1000, None),
+        "named, however cold"
+    );
+    assert!(!unslotted(true, Some(3), None, 1000, None));
+    assert!(!unslotted(true, None, None, 1000, None), "slots unknown");
+    assert!(
+        !unslotted(false, Some(0), None, 1000, None),
+        "not superseded"
+    );
+    // The old rule: a stamp at least `cold` frames old counts, slots or not.
+    let cold = Some(COLD_SUPER_FRAMES);
+    assert!(unslotted(true, Some(1), Some(5), 1000, cold));
+    assert!(unslotted(true, Some(1), None, 1000, cold));
+    assert!(!unslotted(true, Some(1), Some(990), 1000, cold));
+    assert!(!unslotted(false, Some(1), Some(5), 1000, cold));
+}
+
 /// The card cannot say which slots name textures: never stale.
 #[test]
 fn m28_a_card_that_does_not_know_the_slots_never_makes_a_texture_stale() {
     let (t, card, old, _new, _lone) = stale_setup();
     *card.named_slots.lock().unwrap() = None;
+    t.audit();
     dirty_one(&t, &old, 0);
     assert!(!old.is_stale());
     assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
