@@ -75,6 +75,8 @@ mod final_class_tests;
 mod loom_log;
 #[cfg(all(test, loom))]
 mod loom_own;
+#[cfg(all(test, not(loom)))]
+mod page_golden_tests;
 pub mod table;
 pub mod texidx;
 
