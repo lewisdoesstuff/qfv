@@ -3167,6 +3167,54 @@ fn texback_own_write_drops_its_own_watch_bits_and_marks_a_neighbour() {
     assert_eq!(heap.harvest_writes(), 0);
 }
 
+/// vk texback lands a list's textures under one hold (`own_writes`): two
+/// landings sharing an edge page drop it between them (neither marks the
+/// other), each page span is read and reset once, and a third texture on
+/// the far edge page is still marked.
+#[test]
+fn texback_own_writes_share_an_edge_page_without_marking_each_other() {
+    let (heap, arenas, card, space, _later) = heap();
+    class_a(&arenas, A2, 4 * MIB);
+    // t1 [0x1_0000, 0x1_1800), t2 [0x1_1800, 0x1_3800), t3 from 0x1_3800.
+    let (t1, len1) = (A2 + 0x1_0000, 0x1800);
+    let (t2, len2) = (A2 + 0x1_1800, 0x2000);
+    let (t3, len3) = (A2 + 0x1_3800, 0x1000);
+    for (id, at, len) in [(1, t1, len1), (2, t2, len2), (3, t3, len3)] {
+        assert_eq!(
+            heap.register_texture(id, at, len),
+            SourceClass::TitleWatched
+        );
+        card.engine()
+            .textures
+            .watch(tex_id(id as u32), Range::new(at, len));
+    }
+    let (out, w) = heap.own_writes(&[(t2, len2), (t1, len1)], || {
+        // Both landings' pages, including the shared one and t3's edge.
+        space.dirty.lock().unwrap().push((t1, 0x4000));
+        "ok"
+    });
+    assert_eq!(out, "ok");
+    assert_eq!(w.pages, 4, "the four pages under the two ranges");
+    assert_eq!(
+        space.take_asked(),
+        vec![(t1, 0x4000)],
+        "one span over both ranges, read once"
+    );
+    let plan = card.engine().begin_submission(1, &[]);
+    assert!(
+        plan.dirty_textures
+            .iter()
+            .all(|(id, _)| *id != tex_id(1) && *id != tex_id(2)),
+        "neither landing is marked: {:?}",
+        plan.dirty_textures
+    );
+    assert!(
+        plan.dirty_textures.iter().any(|(id, _)| *id == tex_id(3)),
+        "the neighbour on the far edge page is: {:?}",
+        plan.dirty_textures
+    );
+}
+
 /// A texture over a write-watched class A reservation: the CPU writes a page
 /// of it; the next harvest marks the texture, with the part written.
 #[test]

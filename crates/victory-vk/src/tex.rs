@@ -2669,6 +2669,159 @@ pub fn land_readback(engine: &victory_mem::Engine, t: &Texture, r: &Readback) ->
     copy_out(engine, t, r)
 }
 
+/// Whether `t`'s readbacks land at the title address itself (class A, class
+/// C, memory the engine does not hold): then [`tile_readbacks`] and
+/// [`store_tiled`] can split [`land_readback`]'s work, the tiling into a
+/// buffer of the caller's and the store into title memory. Elsewhere (class
+/// B pages, or nothing there) only [`land_readback`] does it.
+pub fn lands_in_place(engine: &victory_mem::Engine, t: &Texture) -> bool {
+    t.desc
+        .source
+        .as_ref()
+        .is_some_and(|src| source_at(engine, src.address) == SourceAt::InPlace)
+}
+
+/// Byte runs `(offset, len)` from the source address, sorted and merged.
+pub type Runs = std::sync::Arc<[(usize, usize)]>;
+
+/// The bytes the tiling of a subresource writes, by shape (computed once a
+/// shape: what a tile of zero texels into a buffer of 0xff turns to zero).
+type CoverKey = (u32, i32, [u32; 3], u32, u32, u32, u32, Vec<(u64, u64)>, u32);
+static COVER: Mutex<Option<std::collections::HashMap<CoverKey, Runs>>> = Mutex::new(None);
+
+fn cover(t: &Texture, src: &Source, shape: &Shape, sub: &Sub, index: u32) -> Result<Runs> {
+    let d = &t.desc;
+    let key: CoverKey = (
+        d.dxgi,
+        d.image_type.as_raw(),
+        [d.extent.width, d.extent.height, d.extent.depth],
+        d.mips,
+        d.layers,
+        d.samples.as_raw(),
+        src.tiling,
+        src.subresources.clone(),
+        index,
+    );
+    if let Some(r) = COVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return Ok(r.clone());
+    }
+    let size = shape.layout.size as usize;
+    let row = sub.row_bytes as usize;
+    let depth_pitch = row * sub.rows as usize;
+    let linear = vec![0u8; (sub.depth as usize) * depth_pitch];
+    let mut tiled = vec![0xffu8; size];
+    shape
+        .layout
+        .tile(&mut tiled, sub.mip, sub.layer, &linear, row, depth_pitch)
+        .map_err(|e| Error::Other(format!("tile of subresource {index}: {e:?}")))?;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < size {
+        if tiled[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < size && tiled[i] == 0 {
+            i += 1;
+        }
+        runs.push((start, i - start));
+    }
+    let runs: Runs = runs.into();
+    COVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(key, runs.clone());
+    Ok(runs)
+}
+
+/// [`land_readback`] of each of `rs` (readbacks of `t`), into `scratch`
+/// instead of title memory: `scratch` becomes the texture's title bytes
+/// from its source address (its layout's size), with the readbacks' texels
+/// tiled in, and the runs of it they wrote are returned (sorted, merged).
+/// The rest of `scratch` is not title memory's: [`store_tiled`] writes only
+/// the runs. For a texture that [`lands_in_place`]: the tiling (the slow
+/// part) runs before any lock the store needs, and the store is plain
+/// sequential copies (write-combined class C memory takes them at speed;
+/// the tiling's scattered small stores into it would not).
+pub fn tile_readbacks(t: &Texture, rs: &[Readback], scratch: &mut Vec<u8>) -> Result<Runs> {
+    let Some(src) = &t.desc.source else {
+        return Err(Error::Other(format!(
+            "texture {:?} has no title source to write back to",
+            t.id
+        )));
+    };
+    let shape = shape(t, src)?;
+    let size = shape.layout.size as usize;
+    if scratch.len() < size {
+        scratch.resize(size, 0);
+    }
+    let tiled = &mut scratch[..size];
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    for r in rs {
+        let sub = sub_of(t, src, &shape, r.subresource)?;
+        let row = r.row_pitch as usize;
+        let depth_pitch = row * sub.rows as usize;
+        let need =
+            (sub.depth - 1) * depth_pitch as u64 + (sub.rows - 1) * r.row_pitch + sub.row_bytes;
+        if r.row_pitch < sub.row_bytes || r.staged.len < need {
+            return Err(Error::Other(format!(
+                "readback of subresource {} is smaller than its rows",
+                r.subresource
+            )));
+        }
+        // SAFETY: as in `copy_out`: a piece of the down ring the card has
+        // finished writing, not reused until its ticket's epoch has passed.
+        let linear = unsafe { std::slice::from_raw_parts(r.staged.ptr, r.staged.len as usize) };
+        shape
+            .layout
+            .tile(tiled, sub.mip, sub.layer, linear, row, depth_pitch)
+            .map_err(|e| Error::Other(format!("tile of subresource {}: {e:?}", r.subresource)))?;
+        all.extend_from_slice(&cover(t, src, &shape, &sub, r.subresource)?);
+    }
+    all.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+    for (off, len) in all {
+        match merged.last_mut() {
+            Some((o, l)) if off <= *o + *l => *l = (*l).max(off + len - *o),
+            _ => merged.push((off, len)),
+        }
+    }
+    Ok(merged.into())
+}
+
+/// Writes the `runs` of `tiled` ([`tile_readbacks`]) into `t`'s title
+/// memory at its source address. Only for a texture that
+/// [`lands_in_place`]; the caller holds what keeps the allocation there.
+pub fn store_tiled(t: &Texture, tiled: &[u8], runs: &[(usize, usize)]) -> Result<()> {
+    let Some(src) = &t.desc.source else {
+        return Err(Error::Other("no title source".into()));
+    };
+    for &(off, len) in runs {
+        if off + len > tiled.len() {
+            return Err(Error::Other("a tiled run past the buffer".into()));
+        }
+        // SAFETY: class A or C title memory (or memory the engine does not
+        // hold) at the texture's own address: `runs` lie inside its
+        // layout's size (`tile_readbacks`); the caller's ticket keeps the
+        // allocation. As `copy_out`'s in-place tiling, written only by us.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                tiled.as_ptr().add(off),
+                (src.address as usize + off) as *mut u8,
+                len,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Gives back the ring space of a readback that is never finished, at once.
 /// Only when the card is not going to write the piece: the recording was
 /// dropped unsubmitted. For a readback whose list was submitted, use
@@ -4808,6 +4961,108 @@ mod tests {
         assert_eq!(rig.ring.counts()[1].0, 0, "free once abandoned");
         assert_eq!(leaked_readbacks(), leaked, "nothing leaked");
         rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_tile_readbacks_and_store_tiled_write_what_land_readback_writes() {
+        // victory-gpu's texback lands a list's readbacks in two steps: the
+        // tiling into a buffer of its own with no lock held
+        // (`tile_readbacks`), then the tiled runs into title memory
+        // (`store_tiled`). Title memory ends up byte for byte as
+        // `land_readback` leaves it, whatever the buffer held before and
+        // whatever lies between the runs (padding, subresources not read
+        // back keep the title's bytes): a linear texture with row padding
+        // (33x17) and a 64 KiB-swizzled one with mips and layers, part of
+        // whose subresources are read back.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "rbtile", 4 << 20, 4);
+        let leaked = leaked_readbacks();
+        let mut made = Vec::new();
+        for (id, (s, picked)) in [
+            (subject(formats::Swizzle::LINEAR, 33, 17, 1, 1), vec![0u32]),
+            (
+                subject(formats::Swizzle::SW_64KB_S, 300, 200, 6, 2),
+                vec![0, 3, 5, 7],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let src = s.desc.source.clone().unwrap();
+            let t = rig.create(dev, id as u32 + 1, &s.desc);
+            rig.flush_prelude(dev);
+            let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+            let (rest, tickets) = rig.upload(dev, &t, &all);
+            assert!(rest.is_empty());
+            rig.release(&tickets);
+            let mut rec = rig.recorder(dev);
+            let rbs: Vec<Readback> = picked
+                .iter()
+                .map(|&i| record_readback(&mut rec, &rig.ring, &t, i).unwrap())
+                .collect();
+            let held = rig.run(dev, rec.finish().unwrap());
+            rig.release(&held);
+            let epoch = e(rig.epoch.get());
+
+            let size = s.layout.size as usize;
+            let align = s.layout.alignment.max(256) as usize;
+            let at = |mem: &TitleMem| Texture {
+                id: t.id,
+                image: t.image,
+                format: t.format,
+                place: t.place,
+                first_level: t.first_level,
+                desc: TextureDesc {
+                    source: Some(Source {
+                        address: mem.address(),
+                        ..src.clone()
+                    }),
+                    ..t.desc.clone()
+                },
+            };
+            let mut by_land = TitleMem::new(size, align);
+            let mut by_store = TitleMem::new(size, align);
+            by_land.bytes_mut().fill(0xa5);
+            by_store.bytes_mut().fill(0xa5);
+            let (tl, ts) = (at(&by_land), at(&by_store));
+            for r in &rbs {
+                land_readback(&rig.engine, &tl, r).unwrap();
+            }
+            assert!(
+                lands_in_place(&rig.engine, &ts),
+                "memory the engine does not hold"
+            );
+            // A buffer that held other bytes (another texture's).
+            let mut scratch = vec![0x3cu8; size + 4096];
+            let runs = tile_readbacks(&ts, &rbs, &mut scratch).unwrap();
+            assert!(!runs.is_empty());
+            assert!(
+                runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0),
+                "sorted and merged: {runs:?}"
+            );
+            store_tiled(&ts, &scratch, &runs).unwrap();
+            let (a, b) = (by_land.bytes(), by_store.bytes());
+            assert_eq!(
+                a.iter().zip(b).position(|(x, y)| x != y),
+                None,
+                "{:?}: the same bytes as land_readback (first difference)",
+                s.desc.extent
+            );
+            // The runs are what the readbacks cover: the texels of the
+            // subresources read back, nothing else.
+            let covered: usize = runs.iter().map(|r| r.1).sum();
+            assert!(covered < size || (picked.len() == all.len() && s.desc.mips == 1));
+            assert!(a.iter().filter(|&&x| x != 0xa5).count() <= covered);
+            for r in rbs {
+                abandon_readback(&rig.ring, r, epoch);
+            }
+            rig.ring.recycle(epoch);
+            made.push(t);
+        }
+        rig.end(dev, made);
+        assert_eq!(leaked_readbacks(), leaked, "nothing leaked");
         k.vvl_check().unwrap();
     }
 

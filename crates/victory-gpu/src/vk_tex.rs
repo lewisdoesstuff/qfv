@@ -1445,8 +1445,13 @@ pub(crate) struct VkTexture {
     /// (`crate::vk_texback`; `VICTORY_TEXTURE_BACK`), with a source to land
     /// in. Fixed at creation.
     back_kind: bool,
-    /// `crate::vk_texback`'s state bits: [`BACK_EXEMPT`].
+    /// `crate::vk_texback`'s state bits: [`BACK_EXEMPT`], [`BACK_SEEN`].
     back: std::sync::atomic::AtomicU8,
+    /// `crate::vk_texback`: the sequence number of the latest execution
+    /// carrying a readback of it whose epoch has passed (its landing is
+    /// queued or done: a landing of an earlier one is skipped, as the later
+    /// one brings newer bytes).
+    back_seq: AtomicU64,
 }
 
 /// [`VkTexture::back`]: a texback landing wrote the texture's source where
@@ -1458,6 +1463,10 @@ pub(crate) struct VkTexture {
 /// over what it wrote since. Class A sources need no exemption: their
 /// landing's own write-watch bits are dropped (`vk_heap::own_write`).
 const BACK_EXEMPT: u8 = 1;
+
+/// [`VkTexture::back`]: recorded by `crate::vk_texback` once (its first
+/// recording logs it).
+const BACK_SEEN: u8 = 2;
 
 /// Dirty re-uploads skipped for [`BACK_EXEMPT`] textures, all time.
 pub(crate) static BACK_EXEMPT_SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -1479,6 +1488,17 @@ impl VkTexture {
     /// See [`BACK_EXEMPT`].
     pub(crate) fn back_exempt(&self) -> bool {
         self.back.load(Relaxed) & BACK_EXEMPT != 0
+    }
+
+    /// See [`BACK_SEEN`]: `true` the first time only.
+    pub(crate) fn back_first_seen(&self) -> bool {
+        self.back.load(Relaxed) & BACK_SEEN == 0
+            && self.back.fetch_or(BACK_SEEN, Relaxed) & BACK_SEEN == 0
+    }
+
+    /// See [`VkTexture::back_seq`].
+    pub(crate) fn back_seq(&self) -> &AtomicU64 {
+        &self.back_seq
     }
 
     /// Released by the title ([`Textures::release`] stored its `last`).
@@ -3369,6 +3389,7 @@ impl Textures {
             twin,
             back_kind,
             back: std::sync::atomic::AtomicU8::new(0),
+            back_seq: AtomicU64::new(0),
         }))
     }
 

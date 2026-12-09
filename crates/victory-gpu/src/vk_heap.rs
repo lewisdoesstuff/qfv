@@ -874,37 +874,92 @@ impl Heap {
     /// edge page) is marked as the harvest marks it. A title store into the
     /// range while `write` runs is dropped too (the textures this serves are
     /// ones the card writes and the title only reads). Returns `write`'s
-    /// result and the pages of ours dropped.
+    /// result and the pages of ours dropped. (Tests; the landings use
+    /// [`Heap::own_writes`].)
+    #[cfg(test)]
     pub(crate) fn own_write<R>(&self, at: u64, len: u64, write: impl FnOnce() -> R) -> (R, u64) {
+        let (out, w) = self.own_writes(&[(at, len)], write);
+        (out, w.pages)
+    }
+
+    /// [`Heap::own_write`] over several ranges at once (a list's landings,
+    /// `crate::vk_texback`): one hold of the pass lock, `write` writes them
+    /// all, then the pages that hold any of them are read and reset once
+    /// each. What lies inside any range is dropped; only what lies outside
+    /// all of them is marked (two landings sharing an edge page do not mark
+    /// each other).
+    pub(crate) fn own_writes<R>(
+        &self,
+        ranges: &[(u64, u64)],
+        write: impl FnOnce() -> R,
+    ) -> (R, OwnWrites) {
         let i = &*self.inner;
         let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
         let out = write();
-        let end = at.saturating_add(len);
-        let (lo, hi) = (at / GRAIN * GRAIN, end.div_ceil(GRAIN) * GRAIN);
-        if len == 0 || hi <= lo {
-            return (out, 0);
+        let t0 = std::time::Instant::now();
+        // The ranges, sorted and merged.
+        let mut rs: Vec<(u64, u64)> = ranges
+            .iter()
+            .filter(|&&(_, len)| len != 0)
+            .map(|&(at, len)| (at, at.saturating_add(len)))
+            .collect();
+        rs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(rs.len());
+        for (a, b) in rs {
+            match merged.last_mut() {
+                Some((_, e)) if a <= *e => *e = (*e).max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        // The pages that hold them, each span once.
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(merged.len());
+        for &(a, b) in &merged {
+            let (lo, hi) = (a / GRAIN * GRAIN, b.div_ceil(GRAIN) * GRAIN);
+            match spans.last_mut() {
+                Some((_, e)) if lo <= *e => *e = (*e).max(hi),
+                _ => spans.push((lo, hi)),
+            }
         }
         let mut found = Vec::new();
-        // A range the OS does not watch reads nothing: nothing to undo.
-        let _ = i.space.take_dirty(lo, hi - lo, &mut found);
+        for &(lo, hi) in &spans {
+            if hi > lo {
+                // A range the OS does not watch reads nothing: nothing to undo.
+                let _ = i.space.take_dirty(lo, hi - lo, &mut found);
+            }
+        }
         let mut ours = 0;
         for (start, bytes) in found {
             let stop = start + bytes;
-            let (a, b) = (start.max(at), stop.min(end));
-            if a < b {
-                ours += (b.div_ceil(GRAIN) * GRAIN - a / GRAIN * GRAIN) / GRAIN;
+            let mut cursor = start;
+            for &(a, b) in &merged {
+                if b <= cursor || a >= stop {
+                    continue;
+                }
+                // Before this range: a neighbour's, as the harvest would
+                // mark it.
+                if cursor < a {
+                    i.glue.mark_textures(cursor, a - cursor);
+                }
+                let (x, y) = (cursor.max(a), stop.min(b));
+                if x < y {
+                    ours += (y.div_ceil(GRAIN) * GRAIN - x / GRAIN * GRAIN) / GRAIN;
+                }
+                cursor = cursor.max(b);
+                if cursor >= stop {
+                    break;
+                }
             }
-            // The parts outside the range: a neighbour's, as the harvest
-            // would mark them.
-            if start < at {
-                i.glue.mark_textures(start, at.min(stop) - start);
-            }
-            if stop > end {
-                let from = start.max(end);
-                i.glue.mark_textures(from, stop - from);
+            if cursor < stop {
+                i.glue.mark_textures(cursor, stop - cursor);
             }
         }
-        (out, ours)
+        (
+            out,
+            OwnWrites {
+                pages: ours,
+                reset_ns: t0.elapsed().as_nanos() as u64,
+            },
+        )
     }
 
     /// One watched class's pass at sequence number `seq`: `GetWriteWatch`
@@ -1386,12 +1441,20 @@ pub(crate) fn free(at: u64) -> bool {
     GLOBAL.get().is_some_and(|h| h.free(at))
 }
 
-/// [`Heap::own_write`] on the global heap (without one: just `write`, no
+/// What [`Heap::own_writes`] dropped, and how long its watch reads and
+/// resets took (with the pass lock held).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OwnWrites {
+    pub(crate) pages: u64,
+    pub(crate) reset_ns: u64,
+}
+
+/// [`Heap::own_writes`] on the global heap (without one: just `write`, no
 /// page dropped).
-pub(crate) fn own_write<R>(at: u64, len: u64, write: impl FnOnce() -> R) -> (R, u64) {
+pub(crate) fn own_writes<R>(ranges: &[(u64, u64)], write: impl FnOnce() -> R) -> (R, OwnWrites) {
     match GLOBAL.get() {
-        Some(h) => h.own_write(at, len, write),
-        None => (write(), 0),
+        Some(h) => h.own_writes(ranges, write),
+        None => (write(), OwnWrites::default()),
     }
 }
 

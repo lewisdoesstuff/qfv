@@ -180,11 +180,27 @@ impl Ticket {
 /// ticket is still valid, holding what [`land`] holds: no mapping changes
 /// meanwhile, and a release, replace or remap of the memory waits until
 /// `write` returns (they take the ticket table to invalidate). `None`: the
-/// allocation changed, nothing was written.
+/// allocation changed, nothing was written. (Tests: the vk landings use
+/// [`while_valid_each`].)
+#[cfg(test)]
 pub(crate) fn while_valid<R>(ticket: &Ticket, write: impl FnOnce() -> R) -> Option<R> {
+    while_valid_each([ticket], |valid| valid[0].then(write))
+}
+
+/// [`while_valid`] over several tickets at once (a list's landings under
+/// vk): `write` runs with both locks held once and is told which tickets
+/// are still valid (it writes only for those).
+pub(crate) fn while_valid_each<'a, R>(
+    tickets: impl IntoIterator<Item = &'a Ticket>,
+    write: impl FnOnce(&[bool]) -> R,
+) -> R {
     let _mapping = crate::watch::title_memory_reading();
     let _tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    ticket.valid.load(Ordering::Acquire).then(write)
+    let valid: Vec<bool> = tickets
+        .into_iter()
+        .map(|t| t.valid.load(Ordering::Acquire))
+        .collect();
+    write(&valid)
 }
 
 pub(crate) fn released(owner: usize) {
