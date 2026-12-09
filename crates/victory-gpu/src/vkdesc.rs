@@ -1101,9 +1101,6 @@ pub(crate) fn sync_page_fast(
     // end, before the submission that reads them), not one partial line a
     // slot drained by the next locked instruction (`Heap::wc_batch`).
     let _wc = (!samplers).then(|| b.heap.wc_batch_with(Some(&b.strides)));
-    // vk-take-pin-batch: the page's pins and unpins, netted per range and
-    // applied when the page is done (`pin_net_on`).
-    let _pins = (!samplers).then(|| PinNetScope::open(&b.engine)).flatten();
     let is_claimed = claimed(heap as *const Heap as usize, samplers);
     let t = table(samplers);
     let resid = !samplers && crate::vk_tex::residency_on();
@@ -2337,164 +2334,6 @@ fn resolve_with(
     }
 }
 
-// ---- per-page pin netting (vk-take-pin-batch) -----------------------------
-
-/// `VICTORY_VK_PIN_NET` (default on; `0`: off). While a page of a heap is
-/// synced ([`sync_page_fast`]), its slots' pins and unpins of Class B title
-/// ranges are summed per exact range and applied once at the page's end:
-/// pins first, then unpins, so no page's count dips below where slot-by-slot
-/// order would have left it. A range one slot lets go of and another takes
-/// (the same constant buffer, named again by the next draw's table on the
-/// page) costs nothing, instead of two RMW loops on `PageTable::pins` lines
-/// every sync thread shares. A range whose pins and unpins cancel skips
-/// `set_named` too, as `put_buffer_fast`'s same-pages skip already does: its
-/// pages stay pinned throughout, and a pinned page's remap names it again.
-fn pin_net_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_PIN_NET").map_or(true, |v| v.trim() != "0"))
-}
-
-/// Distinct ranges one page's batch holds before it is applied early.
-const PIN_NET_CAP: usize = 32;
-
-/// `[pins and unpins asked, applied]` since the last 10 s line.
-pub(crate) static PIN_NET_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// One thread's open page batch: each range and its net count.
-struct PinNet {
-    /// Open scopes on this thread (0: none, pins go straight through).
-    depth: u32,
-    n: usize,
-    ents: [(Range, i32); PIN_NET_CAP],
-    /// Pins and unpins asked since the batch was last applied.
-    asked: u64,
-}
-
-impl PinNet {
-    const fn new() -> Self {
-        PinNet {
-            depth: 0,
-            n: 0,
-            ents: [(Range { start: 0, end: 0 }, 0); PIN_NET_CAP],
-            asked: 0,
-        }
-    }
-
-    /// Adds `delta` (+1 a pin, -1 an unpin) of `r`. False: the batch is
-    /// full of other ranges (the caller applies it and asks again).
-    fn add(&mut self, r: Range, delta: i32) -> bool {
-        for e in &mut self.ents[..self.n] {
-            if e.0 == r {
-                e.1 += delta;
-                self.asked += 1;
-                return true;
-            }
-        }
-        if self.n == PIN_NET_CAP {
-            return false;
-        }
-        self.ents[self.n] = (r, delta);
-        self.n += 1;
-        self.asked += 1;
-        true
-    }
-
-    /// Applies the batch: every net pin, then every net unpin. Returns how
-    /// many calls were made.
-    fn apply(&mut self, mut pin: impl FnMut(Range), mut unpin: impl FnMut(Range)) -> u64 {
-        let mut made = 0u64;
-        for &(r, d) in &self.ents[..self.n] {
-            for _ in 0..d.max(0) {
-                pin(r);
-                made += 1;
-            }
-        }
-        for &(r, d) in &self.ents[..self.n] {
-            for _ in 0..(-d).max(0) {
-                unpin(r);
-                made += 1;
-            }
-        }
-        self.n = 0;
-        made
-    }
-}
-
-thread_local! {
-    static PIN_NET: std::cell::RefCell<PinNet> = const { std::cell::RefCell::new(PinNet::new()) };
-}
-
-/// A page's batch, applied when the outermost one on the thread drops.
-struct PinNetScope<'a> {
-    engine: &'a victory_mem::Engine,
-}
-
-impl<'a> PinNetScope<'a> {
-    fn open(engine: &'a victory_mem::Engine) -> Option<Self> {
-        if !pin_net_on() {
-            return None;
-        }
-        PIN_NET
-            .try_with(|p| p.borrow_mut().depth += 1)
-            .ok()
-            .map(|()| PinNetScope { engine })
-    }
-}
-
-impl Drop for PinNetScope<'_> {
-    fn drop(&mut self) {
-        let engine = self.engine;
-        let _ = PIN_NET.try_with(|p| {
-            let mut p = p.borrow_mut();
-            p.depth -= 1;
-            if p.depth == 0 {
-                pin_net_flush(&mut p, engine);
-            }
-        });
-    }
-}
-
-fn pin_net_flush(p: &mut PinNet, engine: &victory_mem::Engine) {
-    let made = p.apply(|r| engine.pin(r), |r| engine.unpin(r));
-    if p.asked != 0 {
-        PIN_NET_COUNTS[0].fetch_add(p.asked, Relaxed);
-        PIN_NET_COUNTS[1].fetch_add(made, Relaxed);
-        p.asked = 0;
-    }
-}
-
-/// `delta` of `r` into this thread's open batch; false: no batch is open.
-fn pin_net_add(engine: &victory_mem::Engine, r: Range, delta: i32) -> bool {
-    PIN_NET
-        .try_with(|p| {
-            let mut p = p.borrow_mut();
-            if p.depth == 0 {
-                return false;
-            }
-            if !p.add(r, delta) {
-                pin_net_flush(&mut p, engine);
-                let added = p.add(r, delta);
-                debug_assert!(added);
-            }
-            true
-        })
-        .unwrap_or(false)
-}
-
-/// A heap record names `r` now (batched while a page is synced).
-fn pin_r(b: &Backend, r: Range) {
-    if !pin_net_add(&b.engine, r, 1) {
-        b.engine.pin(r);
-    }
-}
-
-/// The record that named `r` is overwritten (batched while a page is synced).
-fn unpin_r(b: &Backend, r: Range) {
-    if !pin_net_add(&b.engine, r, -1) {
-        b.engine.unpin(r);
-    }
-}
-
 /// A descriptor naming title memory `title` (Class B only; Class A/C have no
 /// sparse pages to pin or back) into `slot`, pinning it and letting go of what
 /// the slot named before.
@@ -2527,10 +2366,10 @@ fn put_buffer_fast(
                 });
                 if !same_pages {
                     if let Some(t) = title {
-                        pin_r(b, t);
+                        b.engine.pin(t);
                     }
                     if let Some(old) = old {
-                        unpin_r(b, old);
+                        b.engine.unpin(old);
                     }
                 }
             }
@@ -2549,7 +2388,7 @@ fn null_of(b: &Backend, slot: u32, kind: NullKind) -> bool {
     match b.heap.write_null(slot, kind) {
         Ok(old) => {
             if let Some(old) = old {
-                unpin_r(b, old);
+                b.engine.unpin(old);
             }
             true
         }
@@ -4293,7 +4132,7 @@ fn finish_texture_slot(
         crate::vk_tex::on_named(key, id);
     }
     if let Some(o) = old {
-        unpin_r(b, o);
+        b.engine.unpin(o);
     }
     match filled {
         Fill::Image(_) => count_tex(T_VIEWS, 1),
@@ -4680,7 +4519,7 @@ fn bda_release_slot(b: &Backend, index: u32, kind: NullKind, was_image: bool, ha
     }
     if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
         if let Some(old) = old {
-            unpin_r(b, old);
+            b.engine.unpin(old);
         }
     }
 }
@@ -4742,7 +4581,7 @@ fn write_view_out(
             }
             if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
                 if let Some(old) = old {
-                    unpin_r(b, old);
+                    b.engine.unpin(old);
                 }
                 count(NULLS, 1);
             }
@@ -4962,7 +4801,7 @@ fn write_view_out(
         Plan::Null(kind) => {
             if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
                 if let Some(old) = old {
-                    unpin_r(b, old);
+                    b.engine.unpin(old);
                 }
                 count(NULLS, 1);
             }
@@ -4980,7 +4819,7 @@ fn write_view_out(
             };
             if let Ok(old) = b.heap.write_accel(&b.dev, index, host_va) {
                 if let Some(old) = old {
-                    unpin_r(b, old);
+                    b.engine.unpin(old);
                 }
                 if ACCEL_VIEWS[0].fetch_add(1, Relaxed).is_power_of_two() {
                     tracing::info!(
@@ -8119,142 +7958,6 @@ mod tests {
             assert!(set.is_empty() && matches!(set, KeySlotSet::Empty));
         }
         assert!(saw_big, "the large pool never made a Big set");
-    }
-
-    // vk-take-pin-batch: a page's batch nets each range, applies every net
-    // pin before any net unpin, and makes no call for a range that cancels.
-    #[test]
-    fn vk_cpu_pin_net_nets_per_range_pins_before_unpins() {
-        let a = Range::new(0x10_0000, 0x100);
-        let c = Range::new(0x20_0000, 0x2_0000);
-        let mut p = PinNet::new();
-        // Slot 1: a -> c; slot 2: c -> a; slot 3: nothing -> a; slot 4: c -> none.
-        for (r, d) in [(c, 1), (a, -1), (a, 1), (c, -1), (a, 1), (c, -1)] {
-            assert!(p.add(r, d));
-        }
-        let calls = std::cell::RefCell::new(Vec::new());
-        let made = p.apply(
-            |r| calls.borrow_mut().push(("pin", r)),
-            |r| calls.borrow_mut().push(("unpin", r)),
-        );
-        let calls = calls.into_inner();
-        assert_eq!(made, 2);
-        assert_eq!(calls, vec![("pin", a), ("unpin", c)]);
-        // Applied, the batch is empty.
-        assert_eq!(p.apply(|_| panic!("pin"), |_| panic!("unpin")), 0);
-        // Full of other ranges, a new one is refused (the caller applies).
-        for i in 0..PIN_NET_CAP as u64 {
-            assert!(p.add(Range::new(i << 16, 16), 1));
-        }
-        assert!(p.add(Range::new(0, 16), -1), "a held range still nets");
-        assert!(!p.add(Range::new(0xdead_0000, 16), 1));
-        let made = p.apply(|_| {}, |_| {});
-        assert_eq!(made, PIN_NET_CAP as u64 - 1);
-    }
-
-    // vk-take-pin-batch: 8 threads each sync "pages" of their own slots
-    // against one class B page table, through the thread-local batch
-    // (`PinNetScope` / `pin_net_add`, overflowing it on purpose), with
-    // slot-by-slot `pin(new)` then `unpin(old)` as `put_buffer_fast` makes
-    // them. Between rounds and at the end every page's pinned state is
-    // exactly what the slots hold (a debug build panics on an unpin below
-    // 0), and once every slot lets go nothing is pinned.
-    #[test]
-    fn vk_cpu_pin_net_keeps_exact_pins_across_threads() {
-        const BASE: u64 = 0x4000_0000;
-        const PAGES: u64 = 48;
-        let engine = std::sync::Arc::new(victory_mem::Engine::new(Range::new(
-            BASE,
-            PAGES * victory_mem::PAGE,
-        )));
-        // Ranges over 1-3 pages, many sharing pages with others.
-        let pool: Vec<Range> = (0..96u64)
-            .map(|i| {
-                let page = (i * 7) % (PAGES - 3);
-                let off = (i * 0x1234) % victory_mem::PAGE;
-                let len = 0x100 + (i % 3) * victory_mem::PAGE;
-                Range::new(BASE + page * victory_mem::PAGE + off, len)
-            })
-            .collect();
-        let expected = |held: &[Vec<Option<Range>>]| -> Vec<u32> {
-            let mut n = vec![0u32; PAGES as usize];
-            for r in held.iter().flatten().flatten() {
-                for p in ((r.start - BASE) / victory_mem::PAGE)
-                    ..=((r.end - 1 - BASE) / victory_mem::PAGE)
-                {
-                    n[p as usize] += 1;
-                }
-            }
-            n
-        };
-        let check = |held: &[Vec<Option<Range>>]| {
-            let want = expected(held);
-            for (p, &w) in want.iter().enumerate() {
-                let va = BASE + p as u64 * victory_mem::PAGE;
-                assert_eq!(engine.pages.pinned(va), w > 0, "page {p} wants {w} pins");
-            }
-            let pinned = want.iter().filter(|&&w| w > 0).count() as u64;
-            assert_eq!(engine.pages.counters().pinned, pinned);
-        };
-        const THREADS: usize = 8;
-        const SLOTS: usize = 64;
-        let mut held: Vec<Vec<Option<Range>>> = vec![vec![None; SLOTS]; THREADS];
-        for round in 0..6u64 {
-            held = std::thread::scope(|s| {
-                let hs: Vec<_> = held
-                    .into_iter()
-                    .enumerate()
-                    .map(|(t, mut mine)| {
-                        let engine = engine.clone();
-                        let pool = &pool;
-                        s.spawn(move || {
-                            let mut seed =
-                                (t as u64 + 1).wrapping_mul(0x2545_f491_4f6c_dd1d) ^ round;
-                            let mut rnd = |n: u64| {
-                                seed ^= seed << 13;
-                                seed ^= seed >> 7;
-                                seed ^= seed << 17;
-                                seed % n
-                            };
-                            for _page in 0..400 {
-                                let _scope = PinNetScope::open(&engine).expect("on by default");
-                                // A page: up to 48 slot writes (past the cap of
-                                // distinct ranges, so it applies early too).
-                                for _ in 0..rnd(48) {
-                                    let slot = rnd(SLOTS as u64) as usize;
-                                    let new = (rnd(5) != 0).then(|| pool[rnd(96) as usize]);
-                                    let old = mine[slot];
-                                    if new == old {
-                                        continue;
-                                    }
-                                    if let Some(n) = new {
-                                        assert!(pin_net_add(&engine, n, 1));
-                                    }
-                                    if let Some(o) = old {
-                                        assert!(pin_net_add(&engine, o, -1));
-                                    }
-                                    mine[slot] = new;
-                                }
-                            }
-                            mine
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            check(&held);
-        }
-        // Outside a scope, pins go straight through.
-        assert!(!pin_net_add(&engine, pool[0], 1));
-        // Every slot lets go: nothing is pinned.
-        {
-            let _scope = PinNetScope::open(&engine).unwrap();
-            for r in held.iter().flatten().flatten() {
-                assert!(pin_net_add(&engine, *r, -1));
-            }
-        }
-        check(&vec![vec![None; SLOTS]; THREADS]);
-        assert_eq!(engine.pages.counters().pinned, 0);
     }
 
     // WP-M17: a slot filled before a grow reads the new image after it (a

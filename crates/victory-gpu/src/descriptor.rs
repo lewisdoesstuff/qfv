@@ -1134,11 +1134,8 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
                 // vk-desc-fast-wave8: the pages' write-combined batches.
                 let wc = victory_vk::desc::heap::wc_batch_counts();
-                // vk-take-pin-batch: the ring's drains, the pages' netted
-                // pins (asked/applied) and key sets made `Big`.
+                // vk-take-pin-batch: the ring's drains and key sets made `Big`.
                 let ring_ww = crate::vram_home::ring_ww_line();
-                let pn: [u64; 2] =
-                    std::array::from_fn(|i| crate::vkdesc::PIN_NET_COUNTS[i].swap(0, Relaxed));
                 let kb = crate::vkdesc::KEY_SETS_BIG.swap(0, Relaxed);
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
@@ -1179,7 +1176,6 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                     // recheck (another thread's write; 0 with the batch off).
                     wc_batch = %format_args!("{}/{}/{}", wc[0], wc[1], wc[2]),
                     ring_ww = %ring_ww,
-                    pin_net = %format_args!("{}/{}", pn[0], pn[1]),
                     key_big = kb,
                     "vk sync_heaps_vk split (10 s totals)"
                 );
