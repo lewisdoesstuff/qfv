@@ -2672,8 +2672,9 @@ pub(crate) fn resid_batch_on() -> bool {
 }
 
 /// vk-residency-batch: 10 s totals of the batches begun: items (card
-/// calls), swaps in them, the largest, and ns spent beginning them.
-static RESID_BATCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// calls), swaps in them, the largest, and ns spent beginning them; then the
+/// phase-2 batches (one `submitted()` each) and the swaps they finished.
+static RESID_BATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Frames a use stays "fresh" for a grow: the step asks `to_grow_among` for
 /// textures used within this many frames of the policy's clock.
@@ -4655,6 +4656,9 @@ impl Textures {
             .filter(|p| p.new.is_some())
             .map(|p| (p.id, p.e_copy))
             .collect();
+        // vk-residency-batch: the re-points first, then one `submitted()`
+        // (the submitter's lock) for all of them ([`Self::finish_swaps`]).
+        let mut reached = Vec::new();
         for (id, e_copy) in ready {
             if !may(done) {
                 break;
@@ -4662,11 +4666,14 @@ impl Textures {
             if !card.reached(e_copy) {
                 continue;
             }
-            if self.finish_swap(card, id) {
+            if resid_batch_on() {
+                reached.push(id);
+            } else if self.finish_swap(card, id) {
                 rep.finished += 1;
             }
             done += 1;
         }
+        rep.finished += self.finish_swaps(card, &reached);
         let ts1 = std::time::Instant::now();
 
         // 1b. Presence (WP-M17): what the title mapped and unmapped since the
@@ -5258,61 +5265,88 @@ impl Textures {
     /// old image's retire, the dirty set, the policy. `false` when the texture
     /// was released meanwhile (the new image is retired instead).
     fn finish_swap(&self, card: &dyn TexCard, id: TextureId) -> bool {
-        // Claim the new image: another thread's step skips an entry without one.
-        let claimed = {
-            let mut r = lock(&self.resid);
-            r.pending
-                .iter_mut()
-                .find(|p| p.id == id)
-                .and_then(|p| p.new.take().map(|n| (n, p.to)))
-        };
-        let Some((new, to)) = claimed else {
-            return false;
-        };
-        let vk = match self.by_id(id) {
-            Some(v) if v.last().is_none() => v,
-            _ => {
-                let last = card.submitted();
-                card.retire_replaced(new, last);
-                self.counts.retired_replaced.fetch_add(1, Relaxed);
-                self.take_pending(id);
-                return false;
-            }
-        };
-        // The swap first, then the entry's window is read (a hook call that
-        // noted itself before the swap is in it; one after sees the new image).
-        let old = vk.swap_image(new);
-        card.repoint(vk.key(), &vk);
-        // After the re-point: a list submitted before it read the old image.
+        self.finish_swaps(card, &[id]) == 1
+    }
+
+    /// Phase 2 for every texture of `ids` (each copy reached), counting the
+    /// ones finished: each swap and re-point in turn, then **one** `last =
+    /// submitted()` read after all the re-points for all the old images
+    /// (vk-residency-batch: `submitted()` takes the submitter's lock, which
+    /// the step waited for once per swap behind `vk-pipe-submit`; a later
+    /// `last` only retires an old image later), then each texture's dirty
+    /// set and policy. A texture released meanwhile has its new image
+    /// retired instead (not counted).
+    fn finish_swaps(&self, card: &dyn TexCard, ids: &[TextureId]) -> usize {
+        let mut swapped = Vec::with_capacity(ids.len());
+        for &id in ids {
+            // Claim the new image: another thread's step skips an entry
+            // without one.
+            let claimed = {
+                let mut r = lock(&self.resid);
+                r.pending
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .and_then(|p| p.new.take().map(|n| (n, p.to)))
+            };
+            let Some((new, to)) = claimed else {
+                continue;
+            };
+            let vk = match self.by_id(id) {
+                Some(v) if v.last().is_none() => v,
+                _ => {
+                    let last = card.submitted();
+                    card.retire_replaced(new, last);
+                    self.counts.retired_replaced.fetch_add(1, Relaxed);
+                    self.take_pending(id);
+                    continue;
+                }
+            };
+            // The swap first, then the entry's window is read (a hook call
+            // that noted itself before the swap is in it; one after sees the
+            // new image).
+            let old = vk.swap_image(new);
+            card.repoint(vk.key(), &vk);
+            swapped.push((id, to, old));
+        }
+        if swapped.is_empty() {
+            return 0;
+        }
+        // After every re-point: a list submitted before one read its old image.
         let last = card.submitted();
-        old.replace_at(last);
-        drop(old);
-        // The new image's outstanding subresources: what the old image had
-        // outstanding stays in `table.pending[id]` (not-done ones count); to
-        // it come what the hook handled after the copy was ordered and what
-        // phase 1 itself left not done.
-        if let Some(p) = self.take_pending(id) {
-            // A pressure shrink's bytes are still in the budget reading for a
-            // moment: the ledger keeps them "covered" ([`RETIRE_LAG_MS`]).
-            self.note_freed(card, p.freed);
-            let mut outstanding = p.window;
-            outstanding.extend(p.not_done);
-            if !outstanding.is_empty() {
-                let mut table = lock(&self.table);
-                if table.by_id.contains_key(&id) {
-                    table.pending.entry(id).or_default().extend(outstanding);
+        let n = swapped.len();
+        for (id, to, old) in swapped {
+            old.replace_at(last);
+            drop(old);
+            // The new image's outstanding subresources: what the old image
+            // had outstanding stays in `table.pending[id]` (not-done ones
+            // count); to it come what the hook handled after the copy was
+            // ordered and what phase 1 itself left not done.
+            if let Some(p) = self.take_pending(id) {
+                // A pressure shrink's bytes are still in the budget reading
+                // for a moment: the ledger keeps them "covered"
+                // ([`RETIRE_LAG_MS`]).
+                self.note_freed(card, p.freed);
+                let mut outstanding = p.window;
+                outstanding.extend(p.not_done);
+                if !outstanding.is_empty() {
+                    let mut table = lock(&self.table);
+                    if table.by_id.contains_key(&id) {
+                        table.pending.entry(id).or_default().extend(outstanding);
+                    }
                 }
             }
+            card.policy().set_resident(id, Some(to));
+            self.counts.swaps_finished.fetch_add(1, Relaxed);
+            // The title may have mapped or unmapped more while the swap ran
+            // (the step compared its presence with the image of that time):
+            // look once more, with the image it has now.
+            if self.presence_on.load(Relaxed) {
+                lock(&self.resid).recompute.insert(id);
+            }
         }
-        card.policy().set_resident(id, Some(to));
-        self.counts.swaps_finished.fetch_add(1, Relaxed);
-        // The title may have mapped or unmapped more while the swap ran (the
-        // step compared its presence with the image of that time): look once
-        // more, with the image it has now.
-        if self.presence_on.load(Relaxed) {
-            lock(&self.resid).recompute.insert(id);
-        }
-        true
+        RESID_BATCH[4].fetch_add(1, Relaxed);
+        RESID_BATCH[5].fetch_add(n as u64, Relaxed);
+        n
     }
 
     /// WP-M20a: the frame (`TexCard::frame`) from which textures are logged
@@ -5558,7 +5592,7 @@ fn entry_steps(light: bool, mutate: bool) {
             let o = SUB_NS[4].swap(0, Relaxed) as f64 / 1e6;
             let rs: [f64; 8] =
                 std::array::from_fn(|i| RESID_SUB_NS[i].swap(0, Relaxed) as f64 / 1e6);
-            let rb: [u64; 4] = std::array::from_fn(|i| RESID_BATCH[i].swap(0, Relaxed));
+            let rb: [u64; 6] = std::array::from_fn(|i| RESID_BATCH[i].swap(0, Relaxed));
             // vk-wave4: `vk-dead-drain`'s share of the 10 s (its own thread).
             static DD_LAST: Mutex<dead_drain::DrainerCounts> =
                 Mutex::new(dead_drain::DrainerCounts {
@@ -5589,12 +5623,14 @@ fn entry_steps(light: bool, mutate: bool) {
                     rs[0], rs[1], rs[2], rs[3], rs[4], rs[5], rs[6], rs[7]
                 ),
                 resid_batch = %format_args!(
-                    "on={} items={} swaps={} max={} begin_ms={:.1}",
+                    "on={} items={} swaps={} max={} begin_ms={:.1} fin_batches={} fin_swaps={}",
                     resid_batch_on(),
                     rb[0],
                     rb[1],
                     rb[2],
-                    rb[3] as f64 / 1e6
+                    rb[3] as f64 / 1e6,
+                    rb[4],
+                    rb[5]
                 ),
                 unheld_drops = UNHELD_DROPS.swap(0, Relaxed),
                 source_tick_ms = %format_args!("{s:.1}"),

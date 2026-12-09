@@ -1525,3 +1525,52 @@ fn a_dropped_level_reaches_a_grow_through_the_title_bytes_or_the_window() {
         "the window carried it; the level dropped before the grow is not repeated"
     );
 }
+
+#[test]
+fn the_phase_twos_of_a_step_read_last_once_after_every_repoint() {
+    // vk-residency-batch: `submitted()` takes the submitter's lock; a step
+    // re-points every reached swap first, then reads `last` once, after all
+    // of them, and every old image retires at that `last` (each a list
+    // submitted during any of the re-points could have read).
+    let (t, card) = setup();
+    card.set_epoch(5);
+    card.repoint_submits.store(true, Relaxed);
+    let all: Vec<_> = (1..=3).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    let olds: Vec<u64> = all.iter().map(|a| image_of(a)).collect();
+    assert_eq!(t.residency_step(BIG).grows, 3);
+    let before = card.log().len();
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 3);
+    let log = card.log()[before..].to_vec();
+    let repoints: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, Op::Repoint { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(repoints.len(), 3);
+    let reads: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| **op == Op::Submitted)
+        .map(|(i, _)| i)
+        .collect();
+    // One read for the three phase 2s, after the last re-point (the step's
+    // other reads, if any, come after it too).
+    assert!(!reads.is_empty());
+    assert!(reads[0] > *repoints.last().unwrap(), "{log:?}");
+    // Three re-points moved the epoch 5 -> 8: every old image retires at
+    // e(8), none at an epoch read before a re-point.
+    let got = card.retired_images.lock().unwrap().clone();
+    for old in olds {
+        assert!(got.contains(&(old, e(8))), "{old}: {got:?}");
+    }
+    for a in &all {
+        assert_eq!(a.first_level(), 0);
+    }
+    assert_eq!(t.counters().swaps_finished, 3);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
