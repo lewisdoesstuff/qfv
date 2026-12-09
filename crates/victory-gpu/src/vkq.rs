@@ -623,8 +623,8 @@ pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
 //   pages and a queue's release still drain;
 // - the title entry's mutating steps run only while no flush job is queued
 //   or running (I1; after 8 deferrals in a row, one drain; with
-//   `VICTORY_VK_ENTRY_ON_PIPE`, on, a deferred entry runs them as a light
-//   job on `vk-pipe-submit` instead, between flush jobs, with no drain);
+//   `VICTORY_VK_ENTRY_ON_PIPE`, on, that bound pushes them as a light job
+//   on `vk-pipe-submit` instead, between flush jobs, with no drain);
 // - a fence poll and the stall breaker never wait for room while holding
 //   `CO`: with the pipe full the work stays parked;
 // - `CO`, the submitter's `st` and the ring hub are ranked locks
@@ -884,18 +884,20 @@ mod coalesce {
     /// pipe once and runs them (`entry_drains=`).
     ///
     /// vk-pipe-entry-opt (`VICTORY_VK_ENTRY_ON_PIPE`, on; `=0`: the drain
-    /// above): a deferred entry instead pushes one light job that runs them
-    /// on `vk-pipe-submit` ([`crate::vk_tex::title_entry_mutate_on_pipe`]),
-    /// at most one queued at a time (`entry_piped=`, `entry_coalesced=`).
-    /// The worker runs jobs one at a time and holds no lock between them, so
-    /// the job overlaps no release (I1), and it runs before this flush's
-    /// job, as the drain's inline run did. In run 1797 the drains cost
-    /// `canal-pan-r` 1.77 ms a frame (33 a 10 s, ~14 ms each). A pending
-    /// decoration bake keeps the drain (its flush may wait for grows for up
-    /// to `VICTORY_BAKE_TEXTURES_MS` and must run before the bake's submit),
-    /// at once for a blocking caller. `VICTORY_VK_ENTRY_ON_PIPE_ALWAYS=1`
-    /// (off) pushes the job with the pipe idle too, so the title thread never
-    /// runs the steps.
+    /// above): at the same bound, the entry pushes one light job that runs
+    /// them on `vk-pipe-submit` ([`crate::vk_tex::title_entry_mutate_on_pipe`])
+    /// instead of draining, at most one queued at a time (`entry_piped=`,
+    /// `entry_coalesced=`). The worker runs jobs one at a time and holds no
+    /// lock between them, so the job overlaps no release (I1), and it runs
+    /// before this flush's job, as the drain's inline run did. The mutators
+    /// run as often as before (run 1800 pushed one at every deferral: twice
+    /// the residency steps, and lap 1 lost 11 ms on `canal-pan-r`). In run
+    /// 1797 the drains cost `canal-pan-r` 1.77 ms a frame (33 a 10 s, ~14 ms
+    /// each). A pending decoration bake keeps the drain at the bound, as
+    /// before: the pipe's job never runs [`crate::vk_tex::bake_pending`]'s
+    /// flush (it may wait for grows for up to `VICTORY_BAKE_TEXTURES_MS`).
+    /// `VICTORY_VK_ENTRY_ON_PIPE_ALWAYS=1` (off) pushes the job at every
+    /// entry with the pipe idle too, so the title thread never runs them.
     fn title_entry(how: Push) {
         let Some(p) = pipe::q() else {
             crate::vk_tex::title_entry();
@@ -909,11 +911,9 @@ mod coalesce {
             crate::vk_tex::title_entry_mutate();
             return;
         }
-        if !bake && entry_on_pipe() {
+        let bound = ENTRY_SKIPS.load(Ordering::Relaxed) + 1 >= ENTRY_DEFER_MOST;
+        if !bake && entry_on_pipe() && (bound || idle) {
             ENTRY_SKIPS.store(0, Ordering::Relaxed);
-            if !idle {
-                ENTRY_DEFERRED.fetch_add(1, Ordering::Relaxed);
-            }
             // Cleared by the job as it starts, so an entry while one runs
             // queues the next (it sees this entry's state).
             if ENTRY_JOB_QUEUED.swap(true, Ordering::AcqRel) {
@@ -927,8 +927,7 @@ mod coalesce {
             });
             return;
         }
-        let bound = if bake { 1 } else { ENTRY_DEFER_MOST };
-        if how == Push::Block && ENTRY_SKIPS.load(Ordering::Relaxed) + 1 >= bound {
+        if how == Push::Block && bound {
             pipe::drain(pipe::DrainWhy::Entry);
             ENTRY_DRAINS.fetch_add(1, Ordering::Relaxed);
             ENTRY_SKIPS.store(0, Ordering::Relaxed);
