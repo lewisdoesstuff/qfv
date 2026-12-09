@@ -878,7 +878,16 @@ impl CmdArena {
             .rv_rings
             .get(self.rv_at)
             .ok_or_else(|| Error::Other("set-2 ring missing".into()))?;
-        Ok(self.rv_geom(r)?.0)
+        // `rv_geom(r)?.0` without the chunk's offset, size and mapping
+        // (twice a draw or dispatch: `root_views_ready`, `bind_heaps`).
+        match &r.mem {
+            RvMem::Own(b) => Ok(b.address),
+            RvMem::Chunk(_) => self
+                .rv_global
+                .as_ref()
+                .map(|g| g.address())
+                .ok_or_else(|| Error::Other("set-2 chunk without its ring".into())),
+        }
     }
 
     /// Wave 26: allocate a new set-2 record of `shadow.len()` bytes at `align`
@@ -3325,7 +3334,24 @@ impl Recorder {
         } else {
             None
         };
-        CLAMP_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // T2.7 (uProf 1777: `indirect_direct` 9% L1 misses): the five render
+        // workers added each call to one shared line; this thread's count
+        // goes in 64 at a time (the counter is a 10 s log line's).
+        {
+            std::thread_local! {
+                static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            }
+            let n = HERE
+                .try_with(|h| {
+                    let n = h.get() + 1;
+                    h.set(if n >= 64 { 0 } else { n });
+                    if n >= 64 { n } else { 0 }
+                })
+                .unwrap_or(1);
+            if n != 0 {
+                CLAMP_DIAG[2].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         self.crumb();
         let (args_buf, args_off) = args;
         match kind {

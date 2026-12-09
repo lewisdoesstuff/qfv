@@ -308,8 +308,12 @@ enum C {
     RectLostNoStage,
     /// ... or the pipeline was refused or did not come for another reason.
     RectLostOther,
+    /// T2.7: stages given to the recorder at a draw's or dispatch's bind ...
+    StageBinds,
+    /// ... and stages a bind kept as they were ([`BindMemo`]).
+    StageKept,
 }
-const COUNTERS: usize = C::RectLostOther as usize + 1;
+const COUNTERS: usize = C::StageKept as usize + 1;
 
 static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
@@ -473,6 +477,8 @@ fn log_now() {
         rect_lost_title_gs = COUNTS[C::RectLostTitleGs as usize].load(Relaxed),
         rect_lost_no_stage = COUNTS[C::RectLostNoStage as usize].load(Relaxed),
         rect_lost_other = COUNTS[C::RectLostOther as usize].load(Relaxed),
+        stage_binds = COUNTS[C::StageBinds as usize].load(Relaxed),
+        stage_binds_kept = COUNTS[C::StageKept as usize].load(Relaxed),
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
@@ -987,6 +993,19 @@ pub(crate) struct Side {
     last_bake: bool,
     last_vb_bound: Option<(u32, u64)>,
     last_ib_bound: Option<u64>,
+    /// T2.7: per bind point (graphics, compute), the root slots set since
+    /// its last complete bind and what each stage of that bind read
+    /// ([`BindMemo`]): a bind of the same pipeline under the same heaps
+    /// gives the recorder again only the stages whose roots changed.
+    memo: [BindMemo; 2],
+    /// T2.7: the vertex slots the input layout of pipeline `.0` reads
+    /// (computed when the pipeline changes, not at every draw).
+    last_used: Option<(usize, u32)>,
+    /// T2.7: root-constant buffers of earlier recordings and of slots that
+    /// became another kind of root, reused by `set_constants` (one
+    /// allocation each time a slot became constants: uProf 1777's
+    /// `mi_malloc_aligned` on the render workers).
+    spare_constants: Vec<Vec<u32>>,
     /// `VICTORY_VK_HW_RT=1`: the scratch and the structures this recording's
     /// ray-tracing builds use (`crate::vkrt`); at Close it goes with the
     /// `Executable`, which keeps it until the list has run its last time.
@@ -1012,6 +1031,149 @@ struct Pending {
     draws: u64,
     dispatches: u64,
     ns: u64,
+    /// T2.7: stage binds given to the recorder, and those a [`BindMemo`]
+    /// kept (their roots had not changed).
+    binds: u64,
+    kept: u64,
+}
+
+/// The most stages of a pipeline a [`BindMemo`] keeps masks for (vertex,
+/// hull, domain, geometry, pixel; or amplification, mesh, pixel).
+const MEMO_STAGES: usize = 8;
+
+/// T2.7 (`VICTORY_VK_BIND_MEMO`, on unless `0`): any root call used to make
+/// the next draw give the recorder every stage's arguments again. A stage's
+/// arguments are a function of the pipeline, the bound heaps and the root
+/// slots its user data and root views read ([`stage_roots`]); the
+/// recorder keeps each stage's part of the push block until it is set
+/// again. So when only roots changed since the last complete bind of the
+/// same pipeline under the same heaps, a stage none of whose slots changed
+/// would be given the same words and views: it is left as it is.
+/// Read through `toggled!`, so an in-run A/B can flip it.
+fn bind_memo_on() -> bool {
+    crate::toggled!("VICTORY_VK_BIND_MEMO", on)
+}
+
+/// The bit of root slot `slot` in a [`BindMemo`] mask: slots from 63 up
+/// share the top bit (a change to any of them counts for all).
+fn root_bit(slot: usize) -> u64 {
+    1u64 << slot.min(63)
+}
+
+/// T2.7: the title root slots a stage's binding reads (its user data and
+/// root views, as [`Args::bind_stage`] reads them), or `None` when it also
+/// reads what can change without a root call (title memory by address, a
+/// ray-tracing structure, the bindless records or verify counters): such a
+/// stage is given again at every bind, as before.
+pub(crate) fn stage_roots(host: &HostShader) -> Option<u64> {
+    if uses_memory(host) {
+        return None;
+    }
+    let mut mask = 0;
+    for u in &host.user_data {
+        mask |= root_bit(usize::from(u.slot));
+    }
+    for (_, slots) in view_slots(host) {
+        for &slot in slots {
+            if crate::vkrt::is_tlas_slot(slot) {
+                return None;
+            }
+            if slot >= HOST_SLOTS {
+                // The strides table is the backend's, made once.
+                if slot == SLOT_STRIDES {
+                    continue;
+                }
+                return None;
+            }
+            mask |= root_bit(usize::from(slot));
+        }
+    }
+    Some(mask)
+}
+
+/// T2.7: the root slots of the descriptor-table UAVs `shaders` reach (what
+/// `claim_table_uavs` and `pooled_uavs` read of the roots), or `None` when
+/// one has no translation.
+fn uav_table_roots(shaders: &[Arc<crate::pipeline::Shader>]) -> Option<u64> {
+    let mut mask = 0;
+    for s in shaders {
+        let t = s.translated()?;
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        {
+            mask |= root_bit(usize::from(u.slot));
+        }
+    }
+    Some(mask)
+}
+
+/// T2.7: what the last complete bind of one bind point read, and the root
+/// slots set since ([`bind_memo_on`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BindMemo {
+    /// Root slots set since the last complete bind ([`root_bit`]).
+    dirty: u64,
+    /// That bind's (pipeline, heaps generation); `None`: there is none to
+    /// build on (none yet, or one that did not finish).
+    base: Option<(usize, u64)>,
+    /// Per stage (the pipeline's stage order), the root slots it read
+    /// ([`stage_roots`]; `None`: given again at every bind).
+    stages: [Option<u64>; MEMO_STAGES],
+    /// The root slots of the shaders' table UAVs ([`uav_table_roots`]).
+    uavs: Option<u64>,
+}
+
+impl BindMemo {
+    /// Root slot `slot` was set to something else.
+    pub(crate) fn set(&mut self, slot: u32) {
+        self.dirty |= root_bit(slot as usize);
+    }
+
+    /// A bind of `pipeline` (with `stages` stages) under heaps generation
+    /// `heaps` starts: whether it may keep stages of the last complete bind
+    /// (`on`: [`bind_memo_on`] and no per-call tags wanted). Nothing builds
+    /// on this memo again until [`Self::done`].
+    pub(crate) fn start(&mut self, on: bool, pipeline: usize, heaps: u64, stages: usize) -> bool {
+        let partial = on && stages <= MEMO_STAGES && self.base == Some((pipeline, heaps));
+        self.base = None;
+        partial
+    }
+
+    /// Whether stage `i` of a partial bind keeps what it was given.
+    pub(crate) fn keeps(&self, partial: bool, i: usize) -> bool {
+        partial && i < MEMO_STAGES && self.stages[i].is_some_and(|m| m & self.dirty == 0)
+    }
+
+    /// Whether a partial bind keeps the table UAVs claimed and pooled.
+    pub(crate) fn keeps_uavs(&self, partial: bool) -> bool {
+        partial && self.uavs.is_some_and(|m| m & self.dirty == 0)
+    }
+
+    /// The stage masks so far (a partial bind keeps those of kept stages).
+    pub(crate) fn stages(&self) -> [Option<u64>; MEMO_STAGES] {
+        self.stages
+    }
+
+    /// The table-UAV mask so far.
+    pub(crate) fn uavs(&self) -> Option<u64> {
+        self.uavs
+    }
+
+    /// The bind finished: what it read is what the next builds on.
+    pub(crate) fn done(
+        &mut self,
+        pipeline: usize,
+        heaps: u64,
+        stages: [Option<u64>; MEMO_STAGES],
+        uavs: Option<u64>,
+    ) {
+        self.dirty = 0;
+        self.base = Some((pipeline, heaps));
+        self.stages = stages;
+        self.uavs = uavs;
+    }
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -1046,6 +1208,9 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         last_bake: false,
         last_vb_bound: None,
         last_ib_bound: None,
+        memo: Default::default(),
+        last_used: None,
+        spare_constants: Vec::new(),
         rt: None,
         res_viewport: (0, 0),
         res_draws: 0,
@@ -1070,6 +1235,81 @@ fn set_root(roots: &mut Vec<Root>, slot: u32, root: Root) {
         roots.resize(slot + 1, Root::None);
     }
     roots[slot] = root;
+}
+
+/// The most root-constant buffers a list keeps for reuse (T2.7).
+const SPARE_CONSTANTS: usize = 64;
+
+/// Keeps `v` for a later `set_constants` (up to [`SPARE_CONSTANTS`]).
+fn keep_spare(spare: &mut Vec<Vec<u32>>, v: Vec<u32>) {
+    if spare.len() < SPARE_CONSTANTS && v.capacity() != 0 {
+        spare.push(v);
+    }
+}
+
+/// One bind point's roots as a root call changes them (T2.7): the array,
+/// its generation (`Side::roots_gen`), its [`BindMemo`], and the list's
+/// spare constant buffers.
+pub(crate) struct RootsMut<'a> {
+    pub(crate) roots: &'a mut Vec<Root>,
+    pub(crate) generation: &'a mut u64,
+    pub(crate) memo: &'a mut BindMemo,
+    pub(crate) spare: &'a mut Vec<Vec<u32>>,
+}
+
+/// Sets a table or view root. With `same_skips` ([`bind_memo_on`]) one
+/// equal to what the slot holds changes nothing (the generation stays, so
+/// the next draw's bind may be skipped whole); constants it replaces give
+/// their buffer to `spare`.
+pub(crate) fn put_root(r: RootsMut<'_>, slot: u32, root: Root, same_skips: bool) {
+    let s = slot as usize;
+    if same_skips && r.roots.get(s) == Some(&root) {
+        return;
+    }
+    if let Some(old) = r.roots.get_mut(s)
+        && let Root::Constants(v) = std::mem::replace(old, Root::None)
+    {
+        keep_spare(r.spare, v);
+    }
+    set_root(r.roots, slot, root);
+    *r.generation = r.generation.wrapping_add(1);
+    r.memo.set(slot);
+}
+
+/// Sets `values` at dword `offset` of root constants `slot` (a slot of
+/// another kind becomes constants, zeros before `offset`). With
+/// `same_skips`, the words it holds already change nothing. A slot that
+/// becomes constants takes a spare buffer (no allocation once the list has
+/// run a while: uProf 1777's `mi_malloc_aligned`).
+pub(crate) fn put_constants(
+    r: RootsMut<'_>,
+    slot: u32,
+    values: &[u32],
+    offset: u32,
+    same_skips: bool,
+) {
+    let s = slot as usize;
+    let start = offset as usize;
+    let end = start + values.len();
+    if same_skips
+        && let Some(Root::Constants(c)) = r.roots.get(s)
+        && c.get(start..end) == Some(values)
+    {
+        return;
+    }
+    *r.generation = r.generation.wrapping_add(1);
+    r.memo.set(slot);
+    if !matches!(r.roots.get(s), Some(Root::Constants(_))) {
+        let mut v = r.spare.pop().unwrap_or_default();
+        v.clear();
+        set_root(r.roots, slot, Root::Constants(v));
+    }
+    if let Root::Constants(c) = &mut r.roots[s] {
+        if c.len() < end {
+            c.resize(end, 0);
+        }
+        c[start..end].copy_from_slice(values);
+    }
 }
 
 impl Drop for Side {
@@ -1160,10 +1400,17 @@ impl Side {
         let _t = RecTimer(0, std::time::Instant::now());
         self.discard();
         self.res_viewport = (0, 0);
-        // Emptied, not replaced: the next recording reuses the allocations.
+        // Emptied, not replaced: the next recording reuses the allocations
+        // (T2.7: the root constants' buffers too).
         for r in &mut self.roots {
-            r.clear();
+            for root in r.drain(..) {
+                if let Root::Constants(v) = root {
+                    keep_spare(&mut self.spare_constants, v);
+                }
+            }
         }
+        self.memo = Default::default();
+        self.last_used = None;
         self.heaps = [0; 2];
         self.pipeline = pipeline as usize;
         self.failed = None;
@@ -1252,32 +1499,44 @@ impl Side {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        let idx = usize::from(compute);
-        set_root(&mut self.roots[idx], slot, Root::Table(handle));
-        self.roots_gen[idx] = self.roots_gen[idx].wrapping_add(1);
+        self.set_plain_root(compute, slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        let idx = usize::from(compute);
-        set_root(&mut self.roots[idx], slot, Root::View(address));
-        self.roots_gen[idx] = self.roots_gen[idx].wrapping_add(1);
+        self.set_plain_root(compute, slot, Root::View(address));
     }
 
+    /// A table or view root ([`put_root`]).
+    fn set_plain_root(&mut self, compute: bool, slot: u32, root: Root) {
+        let i = usize::from(compute);
+        put_root(
+            RootsMut {
+                roots: &mut self.roots[i],
+                generation: &mut self.roots_gen[i],
+                memo: &mut self.memo[i],
+                spare: &mut self.spare_constants,
+            },
+            slot,
+            root,
+            bind_memo_on(),
+        );
+    }
+
+    /// `SetXRoot32BitConstant(s)` ([`put_constants`]).
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let idx = usize::from(compute);
-        self.roots_gen[idx] = self.roots_gen[idx].wrapping_add(1);
-        let roots = &mut self.roots[idx];
-        let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set_root(roots, slot, Root::Constants(Vec::new()));
-        }
-        if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
-        }
+        let i = usize::from(compute);
+        put_constants(
+            RootsMut {
+                roots: &mut self.roots[i],
+                generation: &mut self.roots_gen[i],
+                memo: &mut self.memo[i],
+                spare: &mut self.spare_constants,
+            },
+            slot,
+            values,
+            offset,
+            bind_memo_on(),
+        );
     }
 
     /// `Dispatch` / `DispatchX`.
@@ -1300,6 +1559,12 @@ impl Side {
         if p.ns != 0 {
             REC_CPU_NS[2].fetch_add(p.ns, Relaxed);
         }
+        if p.binds != 0 {
+            count(C::StageBinds, p.binds);
+        }
+        if p.kept != 0 {
+            count(C::StageKept, p.kept);
+        }
     }
 
     /// A dispatch whose last call is `record`, made once the pipeline and the
@@ -1314,6 +1579,9 @@ impl Side {
             heaps,
             failed,
             alias,
+            heaps_gen,
+            memo,
+            pend,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1391,15 +1659,33 @@ impl Side {
             alias_use(alias, rec, p);
         }
         twins_before(b, rec, &twins);
-        let args = Args {
-            b,
-            roots: &roots[1],
-            heaps,
-            bind: Bind::Compute,
-        };
-        if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
-            skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
-            return;
+        // T2.7: the last complete bind of this pipeline under these heaps
+        // gave the recorder what this one would, unless a root it reads was
+        // set since (`BindMemo`; per-call tags want every bind).
+        let memo_on = bind_memo_on() && !rec.crumbs_on() && !victory_vk::list::card_time::on();
+        let memo = &mut memo[1];
+        let partial = memo.start(memo_on, *pipeline, *heaps_gen, 1);
+        let mut masks = memo.stages();
+        if memo.keeps(partial, 0) {
+            pend.kept += 1;
+        } else {
+            let args = Args {
+                b,
+                roots: &roots[1],
+                heaps,
+                bind: Bind::Compute,
+                missed: Default::default(),
+            };
+            if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
+                skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
+                return;
+            }
+            pend.binds += 1;
+            masks[0] = if args.missed.get() {
+                None
+            } else {
+                shader.translated().and_then(|t| stage_roots(&t.host))
+            };
         }
         keep_call(
             rec,
@@ -1416,9 +1702,19 @@ impl Side {
         // clamps inline by itself; only one whose writes were not all
         // declared (a table UAV that did not resolve or was too large to
         // claim) does.
-        if !claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader)) {
+        // T2.7: claims last the whole recording, so a partial bind whose
+        // table UAV roots did not change would make the same ones again:
+        // left out. Only after a complete claim (one that missed a view may
+        // find it later).
+        let uavs = if memo.keeps_uavs(partial) {
+            memo.uavs()
+        } else if claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader)) {
+            uav_table_roots(std::slice::from_ref(shader))
+        } else {
             rec.note_unknown_writer();
-        }
+            None
+        };
+        memo.done(*pipeline, *heaps_gen, masks, uavs);
         if flip::uav_targets_on() {
             note_uav_targets(&roots[1], shader);
         }
@@ -1696,6 +1992,9 @@ impl Side {
             alias,
             alias_draw_uavs,
             alias_bound,
+            memo,
+            last_used,
+            pend,
             ..
         } = self;
         let b: &'static Backend = *b;
@@ -1855,36 +2154,69 @@ impl Side {
             });
         }
         let bake = *last_bake;
+        // T2.7: a bind of the pipeline and heaps of the last complete one
+        // gives again only the stages whose roots were set since (`BindMemo`;
+        // per-call tags want every stage bound).
+        let memo = &mut memo[0];
+        let mut partial = false;
+        let mut masks = [None; MEMO_STAGES];
         if !same_bind {
             *last_gfx_bind = None;
+            let memo_on = bind_memo_on() && !rec.crumbs_on() && !victory_vk::list::card_time::on();
+            partial = memo.start(memo_on, *pipeline, *heaps_gen, stages.len());
+            if partial {
+                masks = memo.stages();
+            }
             let args = Args {
                 b,
                 roots: &roots[0],
                 heaps,
                 bind: Bind::Graphics,
+                missed: Default::default(),
             };
-            for p in stages {
+            for (i, p) in stages.iter().enumerate() {
                 let name = stage_name(p.stage);
                 let Some(shader) = shaders.iter().find(|s| s.stage == name) else {
                     skip(Skip::NoPipeline, "a stage without its shader");
                     return;
                 };
+                if memo.keeps(partial, i) {
+                    pend.kept += 1;
+                    continue;
+                }
+                args.missed.set(false);
                 if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
                     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
                     skip_shaders(why, "draw", &hashes);
                     return;
                 }
+                pend.binds += 1;
+                if i < MEMO_STAGES {
+                    masks[i] = if args.missed.get() {
+                        None
+                    } else {
+                        shader.translated().and_then(|t| stage_roots(&t.host))
+                    };
+                }
             }
         }
         if let Some(primitive) = primitive {
             // The vertex buffers the input layout reads, and the index
-            // buffer of an indexed draw.
-            let mut used = 0u32;
-            for e in vk.state().map_or(&[][..], |s| &s.inputs[..]) {
-                if e.slot < 32 {
-                    used |= 1 << e.slot;
+            // buffer of an indexed draw (T2.7: the layout's slots found when
+            // the pipeline changes).
+            let used = match *last_used {
+                Some((p, used)) if p == *pipeline => used,
+                _ => {
+                    let mut used = 0u32;
+                    for e in vk.state().map_or(&[][..], |s| &s.inputs[..]) {
+                        if e.slot < 32 {
+                            used |= 1 << e.slot;
+                        }
+                    }
+                    *last_used = Some((*pipeline, used));
+                    used
                 }
-            }
+            };
             if *last_vb_bound != Some((used, *vb_gen)) {
                 *last_vb_bound = None;
                 for slot in (0..32usize).filter(|s| used & 1 << s != 0) {
@@ -1934,7 +2266,15 @@ impl Side {
         }
         if !same_bind {
             keep_call(rec, "draw", shaders, &roots[0], heaps);
-            claim_table_uavs(rec, &roots[0], shaders);
+            // T2.7: as at a dispatch, after a complete claim only.
+            let uavs = if memo.keeps_uavs(partial) {
+                memo.uavs()
+            } else if claim_table_uavs(rec, &roots[0], shaders) {
+                uav_table_roots(shaders)
+            } else {
+                None
+            };
+            memo.done(*pipeline, *heaps_gen, masks, uavs);
             if !readers_of().is_empty() {
                 for s in shaders {
                     note_readers(&roots[0], s, "draw");
@@ -3252,6 +3592,11 @@ struct Args<'a> {
     roots: &'a [Root],
     heaps: &'a [usize; 2],
     bind: Bind,
+    /// T2.7: set when a stage's binding found something it could not
+    /// resolve (a table outside the heaps, a buffer view or a root view
+    /// with no address): what it gave may differ at the next bind with the
+    /// same roots, so that stage is not kept ([`BindMemo`]).
+    missed: std::cell::Cell<bool>,
 }
 
 impl Args<'_> {
@@ -3389,6 +3734,10 @@ impl Args<'_> {
             if n != 0 {
                 count(which, u64::from(n));
             }
+        }
+        // (Unset arguments follow from the roots: not a miss.)
+        if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
+            self.missed.set(true);
         }
         rec.set_user_data(self.bind, stage, 0, &words.words);
         for (kind, slots) in view_slots(host) {
@@ -3540,6 +3889,7 @@ impl Args<'_> {
         };
         let Ok(r) = self.b.resolve(snap, address, None) else {
             count(C::ViewMisses, 1);
+            self.missed.set(true);
             null(rec);
             return;
         };
@@ -3566,6 +3916,10 @@ impl Args<'_> {
         // CBV is at most 64 KiB (D3D12's `draw::root_view` clamps it too);
         // `VICTORY_VK_ROOT_VIEW_MB=n` caps a root SRV or UAV (unset: no cap).
         let known = extent.is_some();
+        if !known {
+            // T2.7: a buffer made later may hold it.
+            self.missed.set(true);
+        }
         let left = match kind {
             RootViewKind::Cbv => left.min(1 << 16),
             _ => left.min(root_view_cap()),
@@ -7125,5 +7479,409 @@ mod tests {
             return;
         }
         check_rect_draw("triangle type", 3);
+    }
+
+    // ---- T2.7: the bind path's memo (CPU) -----------------------------------------------------
+
+    /// A stage reading `user_data`, root CBVs `cbvs` and root SRVs `srvs`.
+    fn stage_host(user_data: Vec<UserData>, cbvs: Vec<u8>, srvs: Vec<u8>) -> HostShader {
+        let mut h = host_shader(Vec::new(), user_data, srvs, Vec::new());
+        h.root_cbvs = cbvs;
+        h
+    }
+
+    // A stage's mask holds every root slot its user data and root views read; the strides
+    // table is the backend's (no slot); title memory, the bindless records and a lifted
+    // ray-tracing structure can change with no root call, so such a stage has no mask.
+    #[test]
+    fn vk_cpu_t27_stage_roots_are_the_slots_a_stage_reads() {
+        let h = stage_host(
+            vec![
+                user(0, 0, RootType::Constants, 0),
+                user(1, 2, RootType::Table, 0),
+                user(2, 4, RootType::Other(USER_VIEW_ADDRESS), 1),
+            ],
+            vec![1],
+            vec![3, SLOT_STRIDES],
+        );
+        assert_eq!(stage_roots(&h), Some(0b1_1111));
+        let mut uav = stage_host(Vec::new(), Vec::new(), Vec::new());
+        uav.root_uavs = vec![6];
+        assert_eq!(stage_roots(&uav), Some(1 << 6));
+        // Slots from 63 up share the top bit.
+        let high = stage_host(
+            vec![user(0, 70, RootType::Constants, 0)],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(stage_roots(&high), Some(1 << 63));
+        let mut b = BindMemo::default();
+        b.set(64);
+        assert_eq!(b.dirty, 1 << 63, "a high slot set marks the shared bit");
+        // Nothing read: an empty mask (kept whatever roots change).
+        assert_eq!(
+            stage_roots(&stage_host(Vec::new(), Vec::new(), Vec::new())),
+            Some(0)
+        );
+        for (what, h) in [
+            (
+                "memory directory",
+                stage_host(
+                    Vec::new(),
+                    Vec::new(),
+                    vec![victory_shader::emit::SLOT_MEMORY],
+                ),
+            ),
+            (
+                "memory base word",
+                stage_host(
+                    vec![user(0, 0, RootType::Other(USER_MEMORY_BASE), 0)],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ),
+            (
+                "bindless records",
+                stage_host(
+                    Vec::new(),
+                    Vec::new(),
+                    vec![victory_shader::emit::SLOT_RECORDS],
+                ),
+            ),
+            (
+                "lifted TLAS",
+                stage_host(Vec::new(), Vec::new(), vec![crate::vkrt::SLOT_TLAS_BASE]),
+            ),
+        ] {
+            assert_eq!(stage_roots(&h), None, "{what}");
+        }
+    }
+
+    // The memo builds only on a complete bind of the same pipeline under the same heaps, with
+    // the switch on and no more stages than it keeps; then it keeps exactly the stages none of
+    // whose slots were set since, and a stage with no mask never.
+    #[test]
+    fn vk_cpu_t27_memo_keeps_only_untouched_stages_of_the_same_bind() {
+        let (p, q, h) = (0x1000usize, 0x2000usize, 7u64);
+        let mut m = BindMemo::default();
+        assert!(!m.start(true, p, h, 3), "nothing to build on yet");
+        let mut stages = [None; MEMO_STAGES];
+        stages[0] = Some(0b0011);
+        stages[1] = Some(0b0100);
+        stages[2] = None;
+        m.done(p, h, stages, Some(0b1000));
+        assert_eq!(m.dirty, 0);
+        // Slot 2 set: stage 1 rebinds, stage 0 keeps, stage 2 (no mask) always rebinds.
+        m.set(2);
+        let mut probe = m;
+        assert!(probe.start(true, p, h, 3));
+        let partial = true;
+        assert!(probe.keeps(partial, 0));
+        assert!(!probe.keeps(partial, 1));
+        assert!(!probe.keeps(partial, 2));
+        assert!(probe.keeps_uavs(partial), "slot 3 not set");
+        assert!(
+            !probe.start(true, p, h, 3),
+            "a started bind is no base until done"
+        );
+        // Slot 3 set: the claims are made again.
+        let mut uavs = m;
+        uavs.set(3);
+        assert!(uavs.start(true, p, h, 3));
+        assert!(!uavs.keeps_uavs(true));
+        // Another pipeline, other heaps, the switch off, too many stages: a whole bind.
+        for (on, pipe, heaps, n) in [
+            (true, q, h, 3),
+            (true, p, h + 1, 3),
+            (false, p, h, 3),
+            (true, p, h, MEMO_STAGES + 1),
+        ] {
+            let mut t = m;
+            assert!(!t.start(on, pipe, heaps, n), "{on} {pipe:#x} {heaps} {n}");
+            assert!(!t.keeps(false, 0) && !t.keeps_uavs(false));
+        }
+        // A finished bind clears the slots set and takes the new masks.
+        let mut d = m;
+        let mut next = [None; MEMO_STAGES];
+        next[0] = Some(1);
+        d.done(q, h, next, None);
+        assert_eq!(
+            (d.dirty, d.base, d.stages()[0], d.uavs()),
+            (0, Some((q, h)), Some(1), None)
+        );
+        assert!(d.start(true, q, h, 1));
+        assert!(!d.keeps_uavs(true), "no UAV mask: claimed at every bind");
+    }
+
+    // Root calls: a value equal to the slot's is no change (generation and memo stay); any
+    // other bumps the generation and marks the slot, for its bind point only; with the switch
+    // off every call counts, as before.
+    #[test]
+    fn vk_cpu_t27_root_calls_mark_only_real_changes_per_bind_point() {
+        let mut roots = [Vec::new(), Vec::new()];
+        let mut generation = [0u64; 2];
+        let mut memo = [BindMemo::default(); 2];
+        let mut spare = Vec::new();
+        macro_rules! at {
+            ($i:expr) => {
+                RootsMut {
+                    roots: &mut roots[$i],
+                    generation: &mut generation[$i],
+                    memo: &mut memo[$i],
+                    spare: &mut spare,
+                }
+            };
+        }
+        put_root(at!(0), 3, Root::Table(0x40), true);
+        assert_eq!(
+            (generation, memo[0].dirty, memo[1].dirty),
+            ([1, 0], 1 << 3, 0)
+        );
+        memo[0].done(1, 0, [None; MEMO_STAGES], None);
+        put_root(at!(0), 3, Root::Table(0x40), true);
+        assert_eq!(
+            (generation[0], memo[0].dirty),
+            (1, 0),
+            "the same table again"
+        );
+        put_root(at!(0), 3, Root::Table(0x80), true);
+        assert_eq!((generation[0], memo[0].dirty), (2, 1 << 3));
+        put_root(at!(0), 3, Root::View(0x80), true);
+        assert_eq!(generation[0], 3, "a view where a table was is a change");
+        // Compute: its own generation and memo.
+        put_constants(at!(1), 1, &[5, 6], 0, true);
+        assert_eq!((generation, memo[1].dirty), ([3, 1], 1 << 1));
+        memo[1].done(2, 0, [None; MEMO_STAGES], None);
+        put_constants(at!(1), 1, &[5, 6], 0, true);
+        put_constants(at!(1), 1, &[6], 1, true);
+        assert_eq!((generation[1], memo[1].dirty), (1, 0), "the words it holds");
+        put_constants(at!(1), 1, &[7], 1, true);
+        assert_eq!((generation[1], memo[1].dirty), (2, 1 << 1));
+        assert_eq!(roots[1][1], Root::Constants(vec![5, 7]));
+        // Past the words it holds: a change (the slot grows).
+        put_constants(at!(1), 1, &[], 4, true);
+        assert_eq!(
+            (generation[1], &roots[1][1]),
+            (3, &Root::Constants(vec![5, 7, 0, 0]))
+        );
+        assert_eq!(memo[0].dirty, 1 << 3, "graphics untouched by compute");
+        // Switch off: equal values still count.
+        put_root(at!(0), 3, Root::View(0x80), false);
+        put_constants(at!(1), 1, &[5], 0, false);
+        assert_eq!(generation, [4, 4]);
+    }
+
+    // Root constants past the user-data words' inline cap keep every word, zeros before the
+    // first offset set, and a slot that becomes constants again takes a buffer an earlier slot
+    // gave back (no allocation); a stage reads the same words through either.
+    #[test]
+    fn vk_cpu_t27_constants_past_the_inline_cap_reuse_spare_buffers() {
+        let mut roots = Vec::new();
+        let mut generation = 0u64;
+        let mut memo = BindMemo::default();
+        let mut spare = Vec::new();
+        macro_rules! at {
+            () => {
+                RootsMut {
+                    roots: &mut roots,
+                    generation: &mut generation,
+                    memo: &mut memo,
+                    spare: &mut spare,
+                }
+            };
+        }
+        let words: Vec<u32> = (100..180).collect();
+        put_constants(at!(), 2, &words[..40], 10, true);
+        put_constants(at!(), 2, &words[40..], 50, true);
+        let Root::Constants(c) = &roots[2] else {
+            panic!("constants");
+        };
+        assert_eq!(c.len(), 90);
+        assert!(c[..10].iter().all(|&w| w == 0));
+        assert_eq!(&c[10..], &words[..]);
+        let ptr = c.as_ptr();
+        let data: Vec<UserData> = (0..80)
+            .map(|i| user(i, 2, RootType::Constants, i + 10))
+            .collect();
+        let none = |_: u64| None;
+        let read = |roots: &[Root]| {
+            user_words(&data, 80, roots, none, none, None)
+                .expect("no memory path")
+                .words
+                .to_vec()
+        };
+        assert_eq!(read(&roots), words);
+        // A table over it gives the buffer back; constants on another slot take it.
+        put_root(at!(), 2, Root::Table(0x10), true);
+        assert_eq!(spare.len(), 1);
+        put_constants(at!(), 5, &words, 10, true);
+        let Root::Constants(c) = &roots[5] else {
+            panic!("constants");
+        };
+        assert_eq!(c.as_ptr(), ptr, "the spare buffer, not a new one");
+        assert!(c[..10].iter().all(|&w| w == 0), "emptied before reuse");
+        assert_eq!(&c[10..], &words[..]);
+        assert!(spare.is_empty());
+        let data5: Vec<UserData> = (0..80)
+            .map(|i| user(i, 5, RootType::Constants, i + 10))
+            .collect();
+        assert_eq!(
+            user_words(&data5, 80, &roots, none, none, None)
+                .expect("no memory path")
+                .words
+                .to_vec(),
+            words
+        );
+        // At most SPARE_CONSTANTS are kept, and no empty buffer.
+        let mut many = Vec::new();
+        for _ in 0..SPARE_CONSTANTS + 4 {
+            keep_spare(&mut many, vec![1]);
+        }
+        keep_spare(&mut many, Vec::new());
+        assert_eq!(many.len(), SPARE_CONSTANTS);
+    }
+
+    /// The draw path's bind as `Side::draw_timed` makes it, over a model recorder that keeps
+    /// each stage's words until they are set again (`Recorder::set_user_data`): `stages` are
+    /// the pipeline's stages (their user data), `heap` the bound heap's start. Returns the
+    /// stages given to the recorder.
+    #[allow(clippy::too_many_arguments)]
+    fn model_bind(
+        memo: &mut BindMemo,
+        last: &mut Option<(usize, u64, u64)>,
+        recorder: &mut [Vec<u32>; MEMO_STAGES],
+        pipeline: usize,
+        generation: u64,
+        heap: u64,
+        stages: &[Vec<UserData>],
+        roots: &[Root],
+    ) -> usize {
+        let words = |data: &[UserData]| {
+            user_words(data, 8, roots, |_| Some(heap), |_| None, None)
+                .expect("no memory path")
+                .words
+                .to_vec()
+        };
+        let key = (pipeline, generation, heap);
+        if *last == Some(key) {
+            return 0;
+        }
+        *last = None;
+        let partial = memo.start(true, pipeline, heap, stages.len());
+        let mut masks = if partial {
+            memo.stages()
+        } else {
+            [None; MEMO_STAGES]
+        };
+        let mut bound = 0;
+        for (i, data) in stages.iter().enumerate() {
+            if memo.keeps(partial, i) {
+                continue;
+            }
+            recorder[i] = words(data);
+            bound += 1;
+            masks[i] = stage_roots(&stage_host(data.clone(), Vec::new(), Vec::new()));
+        }
+        memo.done(pipeline, heap, masks, None);
+        *last = Some(key);
+        bound
+    }
+
+    // Exactness: over a long random run of root calls (tables, constants past the inline cap,
+    // views, equal values), pipeline changes and heap changes, the model recorder's words after
+    // every bind with the memo are those of a full bind, for graphics and compute alike; and
+    // the memo keeps a good share of the stages.
+    #[test]
+    fn vk_cpu_t27_memo_binds_give_the_words_of_a_full_bind() {
+        let t = |slot: u8, dword: u32, i: u32| user(i, slot, RootType::Table, dword);
+        let k = |slot: u8, dword: u32, i: u32| user(i, slot, RootType::Constants, dword);
+        // Two graphics pipelines (vertex / pixel, and a three-stage one) and one compute one.
+        let gfx: [Vec<Vec<UserData>>; 2] = [
+            vec![vec![k(0, 0, 0), t(1, 0, 1)], vec![t(2, 0, 0), k(3, 70, 1)]],
+            vec![
+                vec![k(0, 1, 0)],
+                vec![t(4, 0, 0)],
+                vec![k(3, 0, 0), t(2, 0, 1)],
+            ],
+        ];
+        let cmp: Vec<Vec<UserData>> = vec![vec![k(0, 2, 0), t(5, 0, 1), k(6, 0, 2)]];
+        let mut roots = [Vec::new(), Vec::new()];
+        let mut generation = [0u64; 2];
+        let mut memo = [BindMemo::default(); 2];
+        let mut spare = Vec::new();
+        let mut last = [None; 2];
+        let mut rec = [
+            std::array::from_fn::<_, MEMO_STAGES, _>(|_| Vec::new()),
+            std::array::from_fn::<_, MEMO_STAGES, _>(|_| Vec::new()),
+        ];
+        let (mut pipe, mut heap) = (0usize, 0x1_0000u64);
+        let (mut bound, mut binds) = (0usize, 0usize);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..20_000 {
+            let point = next(2) as usize;
+            let slot = next(7) as u32;
+            let r = RootsMut {
+                roots: &mut roots[point],
+                generation: &mut generation[point],
+                memo: &mut memo[point],
+                spare: &mut spare,
+            };
+            match next(10) {
+                0..=2 => put_root(r, slot, Root::Table(0x1_0000 + 0x40 * next(4)), true),
+                3 => put_root(r, slot, Root::View(0x9000 + next(3)), true),
+                4..=6 => {
+                    let n = 1 + next(80) as usize;
+                    let v: Vec<u32> = (0..n).map(|_| next(3) as u32).collect();
+                    put_constants(r, slot, &v, next(4) as u32, true);
+                }
+                7 => pipe = next(2) as usize,
+                8 if next(8) == 0 => heap = 0x1_0000 - 0x100 * next(2),
+                _ => {}
+            }
+            // A draw and a dispatch.
+            let stages = &gfx[pipe];
+            let p = 0x100 + pipe;
+            bound += model_bind(
+                &mut memo[0],
+                &mut last[0],
+                &mut rec[0],
+                p,
+                generation[0],
+                heap,
+                stages,
+                &roots[0],
+            );
+            binds += stages.len();
+            bound += model_bind(
+                &mut memo[1],
+                &mut last[1],
+                &mut rec[1],
+                0x300,
+                generation[1],
+                heap,
+                &cmp,
+                &roots[1],
+            );
+            binds += cmp.len();
+            for (point, stages) in [(0, stages), (1, &cmp)] {
+                for (i, data) in stages.iter().enumerate() {
+                    let full = user_words(data, 8, &roots[point], |_| Some(heap), |_| None, None)
+                        .expect("no memory path")
+                        .words
+                        .to_vec();
+                    assert_eq!(rec[point][i], full, "bind point {point}, stage {i}");
+                }
+            }
+        }
+        assert!(
+            bound * 2 < binds,
+            "the memo kept most stages: {bound} of {binds} bound"
+        );
     }
 }

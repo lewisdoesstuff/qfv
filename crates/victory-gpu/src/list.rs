@@ -2699,9 +2699,38 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::thread_local! {
+        static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    count_batched(&DRAWS, &HERE);
     crate::barrier_census::command();
     crate::ei_runs::other();
+}
+
+/// Adds one to `sum` through this thread's `here`, 64 at a time (T2.7:
+/// every draw, dispatch and ExecuteIndirect of the five render workers
+/// added to one shared line, which bounced between them; the counts are
+/// for the log line at power-of-two frames).
+fn count_batched(
+    sum: &'static std::sync::atomic::AtomicU64,
+    here: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+) {
+    const EVERY: u64 = 64;
+    let flush = here.try_with(|h| {
+        let n = h.get() + 1;
+        if n >= EVERY {
+            h.set(0);
+            n
+        } else {
+            h.set(n);
+            0
+        }
+    });
+    // A thread being torn down counts at once.
+    let n = flush.unwrap_or(1);
+    if n != 0 {
+        sum.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2828,7 +2857,10 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::thread_local! {
+        static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    count_batched(&DISPATCHES, &HERE);
     crate::barrier_census::command();
     crate::ei_runs::other();
 }
