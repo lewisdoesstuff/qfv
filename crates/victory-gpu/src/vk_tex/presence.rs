@@ -310,6 +310,7 @@ impl Textures {
     /// this call; the first grow always runs) and the budget's room. A grow
     /// that starts takes its bytes out of the room, so several in one call do
     /// not each count the same headroom.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_grow(
         &self,
         card: &dyn TexCard,
@@ -318,6 +319,7 @@ impl Textures {
         budget: StepBudget,
         spent: &mut u64,
         room: &mut u64,
+        batch: &mut SwapBatch,
     ) -> Grow {
         let Some(vk) = self.by_id(id) else {
             return Grow::Started(Started::Skipped);
@@ -330,7 +332,7 @@ impl Textures {
             self.counts.grows_deferred_headroom.fetch_add(1, Relaxed);
             return Grow::NoRoom;
         }
-        let started = self.start_swap(card, id, to, 0);
+        let started = self.queue_swap(card, id, to, 0, false, batch);
         if matches!(started, Started::Yes | Started::Failed) {
             *spent = spent.saturating_add(bytes);
             *room = room.saturating_sub(bytes);
@@ -351,6 +353,7 @@ impl Textures {
         room: &mut u64,
         budget: StepBudget,
         rep: &mut StepReport,
+        batch: &mut SwapBatch,
     ) {
         // main 12-04 (WPR run 1297: residency ~20% of the process CPU): with
         // no room under the budget, nothing here can start, and walking a
@@ -398,7 +401,7 @@ impl Textures {
                 keep.push(id);
                 continue;
             }
-            match self.try_grow(card, id, target, budget, spent, room) {
+            match self.try_grow(card, id, target, budget, spent, room, batch) {
                 Grow::Started(Started::Yes) => {
                     rep.grows += 1;
                     *done += 1;
@@ -453,13 +456,18 @@ impl Textures {
             return;
         }
         self.backlog_logged_ms.store(now.max(1), Relaxed);
-        let c = self.counters();
+        // vk-residency-opt: the four counters the line names, read directly.
+        // `counters()` also asks the card for its source counters, a walk of
+        // the whole guard table (`GuardTable::tex_counters`): WPR 1763 had it
+        // at 16% of the residency step's CPU, ~6 ms once a second on a title
+        // entry.
+        let c = &self.counts;
         tracing::info!(
             backlog,
-            queued = c.presence_grows_queued,
-            deferred_headroom = c.grows_deferred_headroom,
-            usage = c.usage_bytes,
-            budget = c.budget_bytes,
+            queued = c.presence_grows_queued.load(Relaxed),
+            deferred_headroom = c.grows_deferred_headroom.load(Relaxed),
+            usage = c.usage_bytes.load(Relaxed),
+            budget = c.budget_bytes.load(Relaxed),
             "vk texture residency: presence grows are waiting for the step's caps"
         );
     }
@@ -474,6 +482,7 @@ impl Textures {
         may: &dyn Fn(usize) -> bool,
         done: &mut usize,
         rep: &mut StepReport,
+        batch: &mut SwapBatch,
     ) {
         let frame = card.frame();
         let n = self.shrink_frames_now();
@@ -517,7 +526,7 @@ impl Textures {
                 complete = false;
                 continue;
             }
-            match self.start_swap(card, id, to, 0) {
+            match self.queue_swap(card, id, to, 0, false, batch) {
                 Started::Yes => {
                     gone();
                     rep.shrinks += 1;

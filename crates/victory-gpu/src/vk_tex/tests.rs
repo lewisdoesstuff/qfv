@@ -311,6 +311,15 @@ struct FakeCard {
     /// Run once inside `swap_begin`, with nothing held (a release hook call
     /// that lands while phase 1 is under way).
     during_begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// vk-residency-batch: `swaps_begin` calls (card items) and the jobs in
+    /// each, in order.
+    begin_items: Mutex<Vec<usize>>,
+    /// `swaps_begin` fails every job while set (the item did not go out).
+    fail_item: AtomicBool,
+    /// `swaps_begin` fails the job of this texture only (its recording).
+    fail_job: Mutex<Option<TextureId>>,
+    /// Images `swaps_begin` destroyed at once (an item that did not go out).
+    freed_now: Mutex<Vec<u64>>,
     // ---- WP-M17 (`tests/presence.rs`) ----
     /// The engine: it watches each texture's source range and queues what
     /// `presence_changed` finds, as the real one does for xmem's hooks.
@@ -334,6 +343,9 @@ struct FakeCard {
     feed_reads: Arc<AtomicU64>,
     /// Presence calls and the engine feed's switch, as the textures made them.
     presence_calls: AtomicU64,
+    /// vk-residency-opt: `source_counters` calls (the real one walks the
+    /// whole guard table).
+    source_counter_calls: AtomicU64,
     // ---- WP-M20a ----
     /// The title memory the sources are classified against: a glue that
     /// records reservations (no card), and a heap over a fake address space.
@@ -408,6 +420,7 @@ impl FakeCard {
             feed: feed::BudgetFeed::new(read, victory_mem::Watermarks::DEFAULT),
             feed_reads,
             presence_calls: AtomicU64::new(0),
+            source_counter_calls: AtomicU64::new(0),
             log: Mutex::new(Vec::new()),
             st: Mutex::new(()),
             images: Mutex::new(()),
@@ -438,6 +451,10 @@ impl FakeCard {
             begin_not_done: Mutex::new(Vec::new()),
             track_any_usage: AtomicBool::new(false),
             during_begin: Mutex::new(None),
+            begin_items: Mutex::new(Vec::new()),
+            fail_item: AtomicBool::new(false),
+            fail_job: Mutex::new(None),
+            freed_now: Mutex::new(Vec::new()),
             prelude_queued: AtomicBool::new(false),
             named_slots: Mutex::new(None),
             image_bytes: AtomicU64::new(0),
@@ -831,6 +848,11 @@ impl TexCard for FakeCard {
         })
     }
 
+    fn source_counters(&self) -> victory_mem::guard::TexSourceCounters {
+        self.source_counter_calls.fetch_add(1, Relaxed);
+        victory_mem::guard::TexSourceCounters::default()
+    }
+
     /// WP-M23: the same script as `presence`, for any usage.
     fn levels_present(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
         let src = desc.source.as_ref()?;
@@ -895,27 +917,15 @@ impl TexCard for FakeCard {
         self.pressure.load(Relaxed)
     }
 
-    fn swap_begin(&self, t: &tex::Texture, first: u32) -> Result<Swap, String> {
+    fn swap_prepare(&self, t: &tex::Texture, first: u32, mv: bool) -> Result<Prepared, String> {
         // As the real one: no lock of ours held; the arena's lock for the
-        // image, then the submitter's (`submitted()` for `after`, `run_item`).
+        // image, never the submitter's.
         self.probe(false);
-        {
-            let _images = self.images.lock().unwrap();
-            if self.fail_begin.load(Relaxed) {
-                return Err("no memory".into());
-            }
+        let _images = self.images.lock().unwrap();
+        if self.fail_begin.load(Relaxed) {
+            return Err("no memory".into());
         }
-        {
-            let _st = self.st.lock().unwrap();
-        }
-        let image = self.image();
-        let e_copy = *self.copy_epoch.lock().unwrap();
-        self.push(Op::Begin {
-            id: t.id,
-            from: t.first_level,
-            to: first,
-            image: image.as_raw(),
-        });
+        let first = if mv { t.first_level } else { first };
         // Levels the new image holds that the old one does not come from the
         // title (a grow); the subresources are `layer * mips + level`.
         let mips = t.desc.mips;
@@ -924,26 +934,71 @@ impl TexCard for FakeCard {
             .source
             .as_ref()
             .map_or(0, |s| s.subresources.len() as u32);
-        let uploaded: Vec<u32> = (0..n)
+        let wanted: Vec<u32> = (0..n)
             .filter(|i| (first..t.first_level).contains(&(i % mips)))
             .collect();
-        // A release landing while phase 1 runs (a test's closure).
-        if let Some(f) = self.during_begin.lock().unwrap().take() {
-            f();
-        }
-        Ok(Swap {
+        Ok(Prepared {
             new: tex::Texture {
                 id: t.id,
-                image,
+                image: self.image(),
                 format: t.format,
                 desc: t.desc.clone(),
                 place: t.place,
                 first_level: first,
             },
-            e_copy,
-            uploaded,
-            not_done: self.begin_not_done.lock().unwrap().clone(),
+            wanted,
         })
+    }
+
+    fn swaps_begin(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>> {
+        // As the real one: no lock of ours held; the submitter's lock once
+        // (`submitted()` for `after`, `run_item`) for every job.
+        self.probe(false);
+        self.begin_items.lock().unwrap().push(jobs.len());
+        {
+            let _st = self.st.lock().unwrap();
+        }
+        if self.fail_item.load(Relaxed) {
+            let mut freed = self.freed_now.lock().unwrap();
+            return jobs
+                .into_iter()
+                .map(|(_, p)| {
+                    freed.push(p.new.image.as_raw());
+                    Err("the item did not go out".into())
+                })
+                .collect();
+        }
+        let e_copy = *self.copy_epoch.lock().unwrap();
+        let fail_job = *self.fail_job.lock().unwrap();
+        let mut out = Vec::with_capacity(jobs.len());
+        for (t, p) in jobs {
+            self.push(Op::Begin {
+                id: t.id,
+                from: t.first_level,
+                to: p.new.first_level,
+                image: p.new.image.as_raw(),
+            });
+            if fail_job == Some(t.id) {
+                // Retired at E_copy, as the real one does.
+                self.retired_images
+                    .lock()
+                    .unwrap()
+                    .push((p.new.image.as_raw(), e_copy));
+                out.push(Err("recording failed".into()));
+                continue;
+            }
+            out.push(Ok(Swap {
+                new: p.new,
+                e_copy,
+                uploaded: p.wanted,
+                not_done: self.begin_not_done.lock().unwrap().clone(),
+            }));
+        }
+        // A release landing while phase 1 runs (a test's closure).
+        if let Some(f) = self.during_begin.lock().unwrap().take() {
+            f();
+        }
+        out
     }
 
     fn reached(&self, e: GpuEpoch) -> bool {

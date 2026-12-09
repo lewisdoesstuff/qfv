@@ -99,10 +99,13 @@
 //! never on the watcher; budget [`StepBudget`]) grows and shrinks them with
 //! victory-vk's two-phase swap (`mem/residency.rs`):
 //!
-//! - **Phase 1** (`TexCard::swap_begin`): a new image, one card item that
-//!   copies the levels both hold and uploads the new ones from title memory.
-//!   The step keeps a [`Pending`] with the item's epoch `E_copy`. No lock of
-//!   ours is held across the call.
+//! - **Phase 1** (`TexCard::swap_prepare`, then `TexCard::swaps_begin`): a
+//!   new image, and a card item that copies the levels both hold and uploads
+//!   the new ones from title memory. A step queues its phase 1s into a
+//!   [`SwapBatch`] and begins them all on **one** item at its end
+//!   (vk-residency-batch; `VICTORY_VK_RESID_BATCH=0`: one item each). The
+//!   step keeps a [`Pending`] with the item's epoch `E_copy`. No lock of
+//!   ours is held across the calls.
 //! - **Phase 2**, a later pass, once `TexCard::reached(E_copy)`:
 //!   1. the texture's image is swapped ([`VkTexture::swap_image`]);
 //!   2. `TexCard::repoint(key, &VkTexture)`: every slot that names the
@@ -209,7 +212,7 @@ use std::time::Duration;
 use ash::vk;
 use victory_decode::texture::{Desc, source_layout};
 use victory_mem::{GpuEpoch, Range, TextureId};
-use victory_vk::mem::residency::Swap;
+use victory_vk::mem::residency::{Prepared, Swap};
 use victory_vk::mem::staging::Ticket;
 use victory_vk::tex;
 
@@ -745,11 +748,19 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         feed::now_ms()
     }
 
-    /// Phase 1: a new image of `t`'s texture holding levels `first..`, and the
-    /// copy item (`Residency::grow` when `first < t.first_level`, `shrink`
-    /// when above). Allocates outside the submitter's lock and calls
-    /// `run_item`; returns with the item submitted. `t` is not touched.
-    fn swap_begin(&self, t: &tex::Texture, first: u32) -> Result<Swap, String>;
+    /// Phase 1's first half (vk-residency-batch): a new image of `t`'s
+    /// texture holding levels `first..` (`Residency::prepare_grow` when
+    /// `first < t.first_level`, `prepare_shrink` when above; with `mv`,
+    /// `prepare_relocate`: the same levels in another place). Allocates
+    /// (the arena's lock), never takes the submitter's; no card item. `t`
+    /// is not touched.
+    fn swap_prepare(&self, t: &tex::Texture, first: u32, mv: bool) -> Result<Prepared, String>;
+
+    /// Phase 1's second half for every job (`Residency::begin`): **one**
+    /// copy item (one `st`, one `vkQueueSubmit2`) for all of them, each
+    /// swap's `E_copy` its epoch. One result per job, in order; a job that
+    /// failed had its new image destroyed or retired. Nothing of ours held.
+    fn swaps_begin(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>>;
 
     /// Whether every queue has reached `e` (the copy item's `E_copy`).
     /// Takes no submitter lock (`wait_epoch(e, 0)`).
@@ -774,12 +785,6 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// anew; empty when the arena's slack is small. Main 12-04.
     fn drain_blocks(&self) -> Vec<u32> {
         Vec::new()
-    }
-
-    /// Phase 1 of a move: a new image of `t`'s levels in another place.
-    fn relocate_begin(&self, t: &tex::Texture) -> Result<Swap, String> {
-        let _ = t;
-        Err("no relocation on this card".into())
     }
 
     /// Magenta fix (12-08, `vk_alias_own::readers_on`): an image of `t`'s
@@ -1060,7 +1065,7 @@ impl TexCard for BackendTexCard {
         // the WDDM figure when it is smaller), through the watermarks.
         self.feed.poll(feed::now_ms()).headroom.pressure
     }
-    fn swap_begin(&self, t: &tex::Texture, first: u32) -> Result<Swap, String> {
+    fn swap_prepare(&self, t: &tex::Texture, first: u32, mv: bool) -> Result<Prepared, String> {
         let b = self.backend;
         let handle = b.submit.handle();
         let cx = victory_vk::mem::residency::ResidencyCtx {
@@ -1075,12 +1080,34 @@ impl TexCard for BackendTexCard {
             run: &handle,
         };
         let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
-        if first < t.first_level {
-            r.grow(&cx, t, first)
+        if mv {
+            r.prepare_relocate(&cx, t)
+        } else if first < t.first_level {
+            r.prepare_grow(&cx, t, first)
         } else {
-            r.shrink(&cx, t, first)
+            r.prepare_shrink(&cx, t, first)
         }
         .map_err(|e| e.to_string())
+    }
+    fn swaps_begin(&self, jobs: Vec<(&tex::Texture, Prepared)>) -> Vec<Result<Swap, String>> {
+        let b = self.backend;
+        let handle = b.submit.handle();
+        let cx = victory_vk::mem::residency::ResidencyCtx {
+            dev: &b.dev,
+            arena: &b.images,
+            views: &b.views,
+            heap: &b.heap,
+            retire: b.submit.retire(),
+            ring: &b.staging,
+            engine: &b.engine,
+            policy: &b.policy,
+            run: &handle,
+        };
+        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
+        r.begin(&cx, jobs)
+            .into_iter()
+            .map(|s| s.map_err(|e| e.to_string()))
+            .collect()
     }
     fn reached(&self, e: GpuEpoch) -> bool {
         self.backend.submit.handle().reached(e)
@@ -1115,23 +1142,6 @@ impl TexCard for BackendTexCard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pick_drain(slack_mb << 20, fill, DRAIN_BLOCKS)
-    }
-    fn relocate_begin(&self, t: &tex::Texture) -> Result<Swap, String> {
-        let b = self.backend;
-        let handle = b.submit.handle();
-        let cx = victory_vk::mem::residency::ResidencyCtx {
-            dev: &b.dev,
-            arena: &b.images,
-            views: &b.views,
-            heap: &b.heap,
-            retire: b.submit.retire(),
-            ring: &b.staging,
-            engine: &b.engine,
-            policy: &b.policy,
-            run: &handle,
-        };
-        let r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
-        r.relocate(&cx, t).map_err(|e| e.to_string())
     }
     fn create_private(&self, t: &tex::Texture) -> Result<tex::Texture, String> {
         let b = self.backend;
@@ -2112,6 +2122,8 @@ struct Counts {
     stale_now: AtomicU64,
     super_shrinks: AtomicU64,
     super_named: AtomicU64,
+    /// vk-residency-batch: dirty subresources dropped by [`drop_unheld`].
+    unheld_drops: AtomicU64,
     presence_recomputed: AtomicU64,
     presence_grows_queued: AtomicU64,
     presence_shrinks_started: AtomicU64,
@@ -2249,6 +2261,44 @@ pub(crate) struct StepReport {
     /// Swaps refused for the texture's usage (counted, never started, and
     /// the texture is out of the policy so it is not offered again).
     pub refused: usize,
+}
+
+/// vk-residency-batch: dirty subresources the hook dropped because the
+/// image it took does not hold their level ([`drop_unheld`]), all time.
+pub(crate) static UNHELD_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// The release hook's rule for levels the image does not hold
+/// (`level < first_level`; vk-residency-batch, run 1767: a 512x512 BC
+/// texture holding from level 4 had its level 0 "uploaded" 185 times in
+/// 10 s. `record_upload` records nothing for such a level and calls it
+/// done, so every visit counted an upload of bytes never sent, bumped
+/// `reup_count` and `last_upload_frame`, and the frame coalescing sent the
+/// texture round `pending` on every release of the frame).
+///
+/// Drops them from `subs` (the image `cur` the hook took); false when none
+/// is left (the visit ends: no upload, no counters). Exact, because:
+/// - **no swap pending**: a later grow reads every level it adds from title
+///   memory when its item is recorded, after this hook call (its `seq0` is
+///   read after this call's number, and the title's store came before the
+///   fault that marked it);
+/// - **a swap pending**: the caller noted *all* of `subs` (held or not) in
+///   the swap's window first, so phase 2 queues them for the new image;
+/// - **a swap finished between the window note and `cur`**: `cur` is the
+///   new image and holds what it holds; nothing is dropped wrongly.
+///
+/// The frame coalescing path, which puts `subs` back into `pending` without
+/// a window note, keeps them all; the visit that takes them later drops them.
+fn drop_unheld(counts: &Counts, cur: &tex::Texture, subs: &mut Vec<u32>) -> bool {
+    if cur.first_level > 0 {
+        let before = subs.len();
+        subs.retain(|&s| cur.holds(s));
+        let dropped = before - subs.len();
+        if dropped > 0 {
+            UNHELD_DROPS.fetch_add(dropped as u64, Relaxed);
+            counts.unheld_drops.fetch_add(dropped as u64, Relaxed);
+        }
+    }
+    !subs.is_empty()
 }
 
 /// Dirty re-uploads skipped over card-written bytes (see `visit`), all time.
@@ -2567,6 +2617,64 @@ enum Started {
     /// this step (any batch flushes it); the candidate stays.
     Waits,
 }
+
+/// The phase-1 jobs of one step, begun together by
+/// [`Textures::flush_swaps`] (vk-residency-batch, 12-09): one card item, so
+/// one `st` and one `vkQueueSubmit2`, for every swap the step starts (run
+/// 1767 / WPR 1763: ~700 separate items a second, mostly superseded shrinks;
+/// 54% of the step's CPU and two thirds of its wall, much of it waiting for
+/// `st`). Each job's pending entry was made, and its image allocated, when it
+/// was queued; until the flush the entry has no `new` (as during the old
+/// single-swap card call), so nothing else starts or finishes a swap of it.
+pub(crate) struct SwapBatch {
+    /// Begin each job as soon as it is queued (`VICTORY_VK_RESID_BATCH=0`,
+    /// and [`Textures::start_swap`], the tests' single swap).
+    immediate: bool,
+    jobs: Vec<BatchJob>,
+}
+
+/// One queued phase 1.
+struct BatchJob {
+    id: TextureId,
+    /// The image the swap copies from, held until the item has gone out
+    /// (a release meanwhile stored a `last` from before the item: its
+    /// `used_until` is raised to `E_copy` then, [`Textures::fill_swap`]).
+    cur: Arc<TexImage>,
+    prepared: Prepared,
+    from: u32,
+    to: u32,
+    mv: bool,
+}
+
+impl SwapBatch {
+    pub(crate) fn new(immediate: bool) -> SwapBatch {
+        SwapBatch {
+            immediate,
+            jobs: Vec::new(),
+        }
+    }
+
+    /// The step's batch: deferred unless `VICTORY_VK_RESID_BATCH=0`.
+    fn for_step() -> SwapBatch {
+        SwapBatch::new(!resid_batch_on())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.jobs.len()
+    }
+}
+
+/// `VICTORY_VK_RESID_BATCH` (default on; `=0` begins every swap on its own
+/// item, as before).
+pub(crate) fn resid_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_VK_RESID_BATCH").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// vk-residency-batch: 10 s totals of the batches begun: items (card
+/// calls), swaps in them, the largest, and ns spent beginning them; then the
+/// phase-2 batches (one `submitted()` each) and the swaps they finished.
+static RESID_BATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Frames a use stays "fresh" for a grow: the step asks `to_grow_among` for
 /// textures used within this many frames of the policy's clock.
@@ -3957,7 +4065,7 @@ impl Textures {
             if subs.is_empty() {
                 return false;
             }
-            let subs: Vec<u32> = subs.into_iter().collect();
+            let mut subs: Vec<u32> = subs.into_iter().collect();
             // The dirty-set rule's window, noted BEFORE the image is taken
             // (WP-20b): if a swap is pending it will re-mark these on the new
             // image; if the swap lands between this note and the snapshot
@@ -3966,6 +4074,11 @@ impl Textures {
             // before and the snapshot is the new image.
             self.note_window(item.id, seq, &subs);
             let cur = t.texture();
+            // vk-residency-batch: the levels the snapshot does not hold are
+            // dropped here, after the window has them (all of them).
+            if !drop_unheld(&self.counts, &cur, &mut subs) {
+                return false;
+            }
             // WP-M23b: this call's own ring take refused for room (not another
             // ring user's: the release path's page uploads share the up ring).
             let mut ring_full = false;
@@ -4171,9 +4284,13 @@ impl Textures {
         if subs.is_empty() {
             return None;
         }
-        let subs: Vec<u32> = subs.into_iter().collect();
+        let mut subs: Vec<u32> = subs.into_iter().collect();
         self.note_window(item.id, seq, &subs);
         let cur = t.texture();
+        // vk-residency-batch: levels the image does not hold (`visit`'s rule).
+        if !drop_unheld(&self.counts, &cur, &mut subs) {
+            return None;
+        }
         // Main 12-07: the same content-hash skip as `visit`'s.
         let mode = hash_decide(card, &t, &cur, &subs);
         let prev_hashes = mode.map(|_| lock(&cur.hashes).clone());
@@ -4527,6 +4644,9 @@ impl Textures {
         self.note_budget(card, pressure);
         // Bytes the grows of this call have added (the cap in `budget`).
         let mut spent = 0u64;
+        // vk-residency-batch: every phase 1 this step starts, begun on one
+        // card item at the end ([`Self::flush_swaps`]).
+        let mut batch = SwapBatch::for_step();
 
         // 1. Phase 2 for the swaps whose copy the card has finished.
         let ts0 = std::time::Instant::now();
@@ -4536,6 +4656,9 @@ impl Textures {
             .filter(|p| p.new.is_some())
             .map(|p| (p.id, p.e_copy))
             .collect();
+        // vk-residency-batch: the re-points first, then one `submitted()`
+        // (the submitter's lock) for all of them ([`Self::finish_swaps`]).
+        let mut reached = Vec::new();
         for (id, e_copy) in ready {
             if !may(done) {
                 break;
@@ -4543,11 +4666,14 @@ impl Textures {
             if !card.reached(e_copy) {
                 continue;
             }
-            if self.finish_swap(card, id) {
+            if resid_batch_on() {
+                reached.push(id);
+            } else if self.finish_swap(card, id) {
                 rep.finished += 1;
             }
             done += 1;
         }
+        rep.finished += self.finish_swaps(card, &reached);
         let ts1 = std::time::Instant::now();
 
         // 1b. Presence (WP-M17): what the title mapped and unmapped since the
@@ -4557,7 +4683,7 @@ impl Textures {
             self.presence_recompute(card, &start, budget.max_time);
             let t_mid = std::time::Instant::now();
             self.presence_grows(
-                card, &may, &mut done, &mut spent, &mut room, budget, &mut rep,
+                card, &may, &mut done, &mut spent, &mut room, budget, &mut rep, &mut batch,
             );
             (t_mid, std::time::Instant::now())
         } else {
@@ -4614,16 +4740,23 @@ impl Textures {
                         back.push(id); // still a candidate, flag kept
                         continue;
                     }
-                    let started =
-                        match self.try_grow(card, id, to, budget, &mut spent, &mut active_room) {
-                            Grow::Started(s) => s,
-                            // No room under the low watermark, or the byte cap:
-                            // still a candidate, flag kept.
-                            Grow::Cap | Grow::NoRoom => {
-                                back.push(id);
-                                continue;
-                            }
-                        };
+                    let started = match self.try_grow(
+                        card,
+                        id,
+                        to,
+                        budget,
+                        &mut spent,
+                        &mut active_room,
+                        &mut batch,
+                    ) {
+                        Grow::Started(s) => s,
+                        // No room under the low watermark, or the byte cap:
+                        // still a candidate, flag kept.
+                        Grow::Cap | Grow::NoRoom => {
+                            back.push(id);
+                            continue;
+                        }
+                    };
                     match started {
                         // Not this step: still a candidate, flag kept.
                         Started::Waits => {
@@ -4662,7 +4795,7 @@ impl Textures {
         // 3a. Presence shrinks (WP-M17): the title unmapped the levels and
         // they stayed unmapped for the hysteresis. No pressure needed.
         if self.presence_on.load(Relaxed) && may(done) {
-            self.presence_shrinks(card, &may, &mut done, &mut rep);
+            self.presence_shrinks(card, &may, &mut done, &mut rep, &mut batch);
         }
         let ts5 = std::time::Instant::now();
 
@@ -4689,7 +4822,7 @@ impl Textures {
                     continue;
                 }
                 vk.held_small.store(true, Relaxed);
-                match self.start_swap(card, id, to, 0) {
+                match self.queue_swap(card, id, to, 0, false, &mut batch) {
                     Started::Yes => {
                         rep.shrinks += 1;
                         done += 1;
@@ -4772,7 +4905,7 @@ impl Textures {
                     let Some((id, to, freed)) = q.pop_front() else {
                         break;
                     };
-                    match self.start_swap(card, id, to, freed) {
+                    match self.queue_swap(card, id, to, freed, false, &mut batch) {
                         Started::Yes => {
                             rep.shrinks += 1;
                             done += 1;
@@ -4811,7 +4944,7 @@ impl Textures {
         // the arena's emptiest blocks move to fuller ones, so those blocks
         // empty and go back to the driver (shrinks alone leave holes).
         if pressure > 0 && drain_on() && may(done) {
-            self.drain_step(card, &may, &mut done);
+            self.drain_step(card, &may, &mut done, &mut batch);
         }
         let ts8 = std::time::Instant::now();
         RESID_SUB_NS[0].fetch_add(
@@ -4846,6 +4979,13 @@ impl Textures {
             ts8.saturating_duration_since(ts7).as_nanos() as u64,
             Relaxed,
         );
+        // Every phase 1 this step queued, on one card item. A job that fails
+        // here was counted as started by its phase; it is a failure too.
+        for s in self.flush_swaps(card, &mut batch) {
+            if matches!(s, Started::Failed) {
+                rep.failed += 1;
+            }
+        }
         // The images this step replaced retire now unless a list holds them.
         self.drain_dead();
         rep
@@ -4853,7 +4993,13 @@ impl Textures {
 
     /// Step 4: picks the draining blocks every `DRAIN_PICK_MS` (their
     /// textures found by one walk of the table), then starts moves.
-    fn drain_step(&self, card: &dyn TexCard, may: &dyn Fn(usize) -> bool, done: &mut usize) {
+    fn drain_step(
+        &self,
+        card: &dyn TexCard,
+        may: &dyn Fn(usize) -> bool,
+        done: &mut usize,
+        batch: &mut SwapBatch,
+    ) {
         let now_ms = card.now_ms();
         let repick = {
             let mut r = lock(&self.resid);
@@ -4893,7 +5039,7 @@ impl Textures {
             let Some(v) = self.by_id(id) else { continue };
             let to = v.first_level();
             drop(v);
-            match self.start_swap_as(card, id, to, 0, true) {
+            match self.queue_swap(card, id, to, 0, true, batch) {
                 Started::Yes | Started::Failed => *done += 1,
                 Started::Waits => waits.push(id),
                 Started::Refused | Started::Skipped => {}
@@ -4916,18 +5062,24 @@ impl Textures {
     /// hook calls during the card call are in its window), the card called
     /// with nothing held, the entry filled in. `freed` is what a shrink will
     /// free, for the pressure accounting.
+    /// Begun on its own item at once (the tests' single swap; the step
+    /// queues into its batch with [`Self::queue_swap`]).
     fn start_swap(&self, card: &dyn TexCard, id: TextureId, to: u32, freed: u64) -> Started {
-        self.start_swap_as(card, id, to, freed, false)
+        self.queue_swap(card, id, to, freed, false, &mut SwapBatch::new(true))
     }
 
-    /// `start_swap`, or with `mv` a move: same levels, another place.
-    fn start_swap_as(
+    /// `start_swap` into `batch` (begun at its flush, or at once if it is
+    /// immediate), or with `mv` a move: same levels, another place. Queued
+    /// is `Started::Yes`; a job whose item then fails is counted at the
+    /// flush ([`Self::flush_swaps`]).
+    fn queue_swap(
         &self,
         card: &dyn TexCard,
         id: TextureId,
         to: u32,
         freed: u64,
         mv: bool,
+        batch: &mut SwapBatch,
     ) -> Started {
         let Some(vk) = self.by_id(id) else {
             return Started::Skipped;
@@ -4959,7 +5111,7 @@ impl Textures {
         // The old image must have had its creation transition recorded by a
         // batch (the prelude flushes at any release): that was handed to the
         // card before this returns `false`, and `submitted()` (read inside
-        // `swap_begin`, after this) covers it.
+        // `swaps_begin`, after this) covers it.
         if card.prelude_queued(cur.image) {
             self.counts.swap_waits_prelude.fetch_add(1, Relaxed);
             return Started::Waits;
@@ -4985,11 +5137,79 @@ impl Textures {
                 not_done: Vec::new(),
             });
         }
-        let begun = if mv {
-            card.relocate_begin(&cur)
-        } else {
-            card.swap_begin(&cur, to)
+        let prepared = match card.swap_prepare(&cur, to, mv) {
+            Ok(p) => p,
+            Err(e) => {
+                self.take_pending(id);
+                self.counts.swaps_failed.fetch_add(1, Relaxed);
+                tracing::warn!(texture = id.0, error = %e, "vk texture residency: phase 1 failed");
+                return Started::Failed;
+            }
         };
+        batch.jobs.push(BatchJob {
+            id,
+            cur,
+            prepared,
+            from,
+            to,
+            mv,
+        });
+        if batch.immediate {
+            return self
+                .flush_swaps(card, batch)
+                .pop()
+                .unwrap_or(Started::Failed);
+        }
+        Started::Yes
+    }
+
+    /// Begins every job of `batch` on one card item (phase 1's second
+    /// half) and fills in their pending entries: one result per job, in
+    /// order (`Yes`; `Skipped` when the texture was released meanwhile, its
+    /// new image retired; `Failed`, the entry dropped). Nothing held across
+    /// the card call.
+    fn flush_swaps(&self, card: &dyn TexCard, batch: &mut SwapBatch) -> Vec<Started> {
+        let jobs = std::mem::take(&mut batch.jobs);
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let t0 = std::time::Instant::now();
+        let mut metas = Vec::with_capacity(jobs.len());
+        let mut preps = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            preps.push(j.prepared);
+            metas.push((j.id, j.cur, j.from, j.to, j.mv));
+        }
+        let n = metas.len();
+        let begun = card.swaps_begin(metas.iter().zip(preps).map(|(m, p)| (&**m.1, p)).collect());
+        debug_assert_eq!(begun.len(), n);
+        RESID_BATCH[0].fetch_add(1, Relaxed);
+        RESID_BATCH[1].fetch_add(n as u64, Relaxed);
+        RESID_BATCH[2].fetch_max(n as u64, Relaxed);
+        let mut out = Vec::with_capacity(n);
+        let mut begun = begun.into_iter();
+        for (id, cur, from, to, mv) in metas {
+            let r = begun
+                .next()
+                .unwrap_or_else(|| Err("the card returned no result for the swap".into()));
+            out.push(self.fill_swap(card, id, &cur, from, to, mv, r));
+        }
+        RESID_BATCH[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        out
+    }
+
+    /// One job's result: its pending entry gets the new image and `E_copy`.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_swap(
+        &self,
+        card: &dyn TexCard,
+        id: TextureId,
+        cur: &TexImage,
+        from: u32,
+        to: u32,
+        mv: bool,
+        begun: Result<Swap, String>,
+    ) -> Started {
         match begun {
             Ok(swap) => {
                 let mut r = lock(&self.resid);
@@ -5011,8 +5231,13 @@ impl Textures {
                     Started::Yes
                 } else {
                     // Released while phase 1 ran: nothing ever named the new
-                    // image, so everything submitted so far covers it.
+                    // image, so everything submitted so far covers it. The
+                    // release read its `last` before the item went out, and
+                    // the item reads `cur` until `E_copy` (a release after
+                    // this check reads a later `last`: it takes the entry
+                    // first, then `submitted()`).
                     drop(r);
+                    cur.used_until(swap.e_copy);
                     card.retire_replaced(swap.new, card.submitted());
                     self.counts.retired_replaced.fetch_add(1, Relaxed);
                     Started::Skipped
@@ -5021,6 +5246,15 @@ impl Textures {
             Err(e) => {
                 self.take_pending(id);
                 self.counts.swaps_failed.fetch_add(1, Relaxed);
+                // A shrink that did not happen: the texture is not held
+                // small (the superseded shrink set the flag when it queued).
+                if !mv
+                    && to > from
+                    && let Some(vk) = self.by_id(id)
+                    && vk.first_level() < to
+                {
+                    vk.held_small.store(false, Relaxed);
+                }
                 tracing::warn!(texture = id.0, error = %e, "vk texture residency: phase 1 failed");
                 Started::Failed
             }
@@ -5031,61 +5265,88 @@ impl Textures {
     /// old image's retire, the dirty set, the policy. `false` when the texture
     /// was released meanwhile (the new image is retired instead).
     fn finish_swap(&self, card: &dyn TexCard, id: TextureId) -> bool {
-        // Claim the new image: another thread's step skips an entry without one.
-        let claimed = {
-            let mut r = lock(&self.resid);
-            r.pending
-                .iter_mut()
-                .find(|p| p.id == id)
-                .and_then(|p| p.new.take().map(|n| (n, p.to)))
-        };
-        let Some((new, to)) = claimed else {
-            return false;
-        };
-        let vk = match self.by_id(id) {
-            Some(v) if v.last().is_none() => v,
-            _ => {
-                let last = card.submitted();
-                card.retire_replaced(new, last);
-                self.counts.retired_replaced.fetch_add(1, Relaxed);
-                self.take_pending(id);
-                return false;
-            }
-        };
-        // The swap first, then the entry's window is read (a hook call that
-        // noted itself before the swap is in it; one after sees the new image).
-        let old = vk.swap_image(new);
-        card.repoint(vk.key(), &vk);
-        // After the re-point: a list submitted before it read the old image.
+        self.finish_swaps(card, &[id]) == 1
+    }
+
+    /// Phase 2 for every texture of `ids` (each copy reached), counting the
+    /// ones finished: each swap and re-point in turn, then **one** `last =
+    /// submitted()` read after all the re-points for all the old images
+    /// (vk-residency-batch: `submitted()` takes the submitter's lock, which
+    /// the step waited for once per swap behind `vk-pipe-submit`; a later
+    /// `last` only retires an old image later), then each texture's dirty
+    /// set and policy. A texture released meanwhile has its new image
+    /// retired instead (not counted).
+    fn finish_swaps(&self, card: &dyn TexCard, ids: &[TextureId]) -> usize {
+        let mut swapped = Vec::with_capacity(ids.len());
+        for &id in ids {
+            // Claim the new image: another thread's step skips an entry
+            // without one.
+            let claimed = {
+                let mut r = lock(&self.resid);
+                r.pending
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .and_then(|p| p.new.take().map(|n| (n, p.to)))
+            };
+            let Some((new, to)) = claimed else {
+                continue;
+            };
+            let vk = match self.by_id(id) {
+                Some(v) if v.last().is_none() => v,
+                _ => {
+                    let last = card.submitted();
+                    card.retire_replaced(new, last);
+                    self.counts.retired_replaced.fetch_add(1, Relaxed);
+                    self.take_pending(id);
+                    continue;
+                }
+            };
+            // The swap first, then the entry's window is read (a hook call
+            // that noted itself before the swap is in it; one after sees the
+            // new image).
+            let old = vk.swap_image(new);
+            card.repoint(vk.key(), &vk);
+            swapped.push((id, to, old));
+        }
+        if swapped.is_empty() {
+            return 0;
+        }
+        // After every re-point: a list submitted before one read its old image.
         let last = card.submitted();
-        old.replace_at(last);
-        drop(old);
-        // The new image's outstanding subresources: what the old image had
-        // outstanding stays in `table.pending[id]` (not-done ones count); to
-        // it come what the hook handled after the copy was ordered and what
-        // phase 1 itself left not done.
-        if let Some(p) = self.take_pending(id) {
-            // A pressure shrink's bytes are still in the budget reading for a
-            // moment: the ledger keeps them "covered" ([`RETIRE_LAG_MS`]).
-            self.note_freed(card, p.freed);
-            let mut outstanding = p.window;
-            outstanding.extend(p.not_done);
-            if !outstanding.is_empty() {
-                let mut table = lock(&self.table);
-                if table.by_id.contains_key(&id) {
-                    table.pending.entry(id).or_default().extend(outstanding);
+        let n = swapped.len();
+        for (id, to, old) in swapped {
+            old.replace_at(last);
+            drop(old);
+            // The new image's outstanding subresources: what the old image
+            // had outstanding stays in `table.pending[id]` (not-done ones
+            // count); to it come what the hook handled after the copy was
+            // ordered and what phase 1 itself left not done.
+            if let Some(p) = self.take_pending(id) {
+                // A pressure shrink's bytes are still in the budget reading
+                // for a moment: the ledger keeps them "covered"
+                // ([`RETIRE_LAG_MS`]).
+                self.note_freed(card, p.freed);
+                let mut outstanding = p.window;
+                outstanding.extend(p.not_done);
+                if !outstanding.is_empty() {
+                    let mut table = lock(&self.table);
+                    if table.by_id.contains_key(&id) {
+                        table.pending.entry(id).or_default().extend(outstanding);
+                    }
                 }
             }
+            card.policy().set_resident(id, Some(to));
+            self.counts.swaps_finished.fetch_add(1, Relaxed);
+            // The title may have mapped or unmapped more while the swap ran
+            // (the step compared its presence with the image of that time):
+            // look once more, with the image it has now.
+            if self.presence_on.load(Relaxed) {
+                lock(&self.resid).recompute.insert(id);
+            }
         }
-        card.policy().set_resident(id, Some(to));
-        self.counts.swaps_finished.fetch_add(1, Relaxed);
-        // The title may have mapped or unmapped more while the swap ran (the
-        // step compared its presence with the image of that time): look once
-        // more, with the image it has now.
-        if self.presence_on.load(Relaxed) {
-            lock(&self.resid).recompute.insert(id);
-        }
-        true
+        RESID_BATCH[4].fetch_add(1, Relaxed);
+        RESID_BATCH[5].fetch_add(n as u64, Relaxed);
+        n
     }
 
     /// WP-M20a: the frame (`TexCard::frame`) from which textures are logged
@@ -5331,6 +5592,7 @@ fn entry_steps(light: bool, mutate: bool) {
             let o = SUB_NS[4].swap(0, Relaxed) as f64 / 1e6;
             let rs: [f64; 8] =
                 std::array::from_fn(|i| RESID_SUB_NS[i].swap(0, Relaxed) as f64 / 1e6);
+            let rb: [u64; 6] = std::array::from_fn(|i| RESID_BATCH[i].swap(0, Relaxed));
             // vk-wave4: `vk-dead-drain`'s share of the 10 s (its own thread).
             static DD_LAST: Mutex<dead_drain::DrainerCounts> =
                 Mutex::new(dead_drain::DrainerCounts {
@@ -5360,6 +5622,17 @@ fn entry_steps(light: bool, mutate: bool) {
                     "fin={:.0} rec={:.0} pg={:.0} g={:.0} ps={:.0} ss={:.0} ev={:.0} dr={:.0}",
                     rs[0], rs[1], rs[2], rs[3], rs[4], rs[5], rs[6], rs[7]
                 ),
+                resid_batch = %format_args!(
+                    "on={} items={} swaps={} max={} begin_ms={:.1} fin_batches={} fin_swaps={}",
+                    resid_batch_on(),
+                    rb[0],
+                    rb[1],
+                    rb[2],
+                    rb[3] as f64 / 1e6,
+                    rb[4],
+                    rb[5]
+                ),
+                unheld_drops = UNHELD_DROPS.swap(0, Relaxed),
                 source_tick_ms = %format_args!("{s:.1}"),
                 reap_done_ms = %format_args!("{k:.1}"),
                 other_ms = %format_args!("{o:.1}"),

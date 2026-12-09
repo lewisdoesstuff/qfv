@@ -428,3 +428,245 @@ fn vk_gpu_residency_refuses_a_texture_with_a_render_depth_or_storage_usage() {
     rig.end(dev, kept);
     k.vvl_check().unwrap();
 }
+
+// ---- vk-residency-batch: several swaps on one item ----
+
+/// Every subresource of `s` (title numbering).
+fn all_subs(s: &Subject) -> Vec<u32> {
+    (0..s.desc.source.as_ref().unwrap().subresources.len() as u32).collect()
+}
+
+#[test]
+fn vk_gpu_residency_a_batch_is_one_item_and_its_images_match_single_swaps() {
+    // The same three swaps (a grow from the tail, a shrink, a move) run once
+    // each on their own item and once together on one item: one
+    // `run_item`, one epoch for all, and every image of the batch reads back
+    // byte for byte as its single-swap twin (and as the title's original).
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-batch", 8 << 20, 2);
+    let mut s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let orig = s.mem.bytes().to_vec();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    // Twins: (a, b) hold the tail only, (c, d) and (e, f) every level.
+    let mut replaced = Vec::new();
+    let mut tail_only = |id: u32| {
+        let full = full_texture(&rig, dev, id, &s);
+        let part = res.shrink(&cx, &full, tail).unwrap().new;
+        replaced.push(full);
+        part
+    };
+    let part_a = tail_only(1);
+    let part_b = tail_only(2);
+    let full_c = full_texture(&rig, dev, 3, &s);
+    let full_d = full_texture(&rig, dev, 4, &s);
+    let full_e = full_texture(&rig, dev, 5, &s);
+    let full_f = full_texture(&rig, dev, 6, &s);
+    // The title's tail bytes are poisoned: a grow must copy the tail.
+    for i in levels_from(&s, tail) {
+        let (off, len) = src.subresources[i as usize];
+        s.mem.bytes_mut()[off as usize..(off + len) as usize].fill(0xEE);
+    }
+
+    // One item each.
+    let items0 = run.epoch.get();
+    let single = [
+        res.grow(&cx, &part_a, 0).unwrap(),
+        res.shrink(&cx, &full_c, 2).unwrap(),
+        res.relocate(&cx, &full_e).unwrap(),
+    ];
+    assert_eq!(run.epoch.get(), items0 + 3);
+    // One item for the three.
+    let jobs = vec![
+        (&part_b, res.prepare_grow(&cx, &part_b, 0).unwrap()),
+        (&full_d, res.prepare_shrink(&cx, &full_d, 2).unwrap()),
+        (&full_f, res.prepare_relocate(&cx, &full_f).unwrap()),
+    ];
+    assert_eq!(run.epoch.get(), items0 + 3, "preparing runs no item");
+    let batch: Vec<_> = res
+        .begin(&cx, jobs)
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(run.epoch.get(), items0 + 4, "one item for the batch");
+    let e_batch = e(items0 + 4);
+    assert!(batch.iter().all(|w| w.e_copy == e_batch));
+    for w in single.iter().chain(&batch) {
+        rig.ring.recycle(w.e_copy);
+    }
+    assert_eq!(rig.ring.counts()[0].0, 0, "the ring is back after E_copy");
+
+    // The same shapes, uploads and outstanding sets as the singles.
+    let firsts = |v: &[crate::mem::residency::Swap]| {
+        v.iter()
+            .map(|w| (w.new.first_level, w.uploaded.clone(), w.not_done.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(firsts(&single), firsts(&batch));
+    assert_eq!(batch[0].new.first_level, 0);
+    assert_eq!(batch[1].new.first_level, 2);
+    assert_eq!(batch[2].new.first_level, 0);
+    assert_ne!(batch[2].new.image, full_f.image, "moved: a new image");
+
+    // Pixel for pixel: every subresource each new image holds.
+    for (n, (one, many)) in single.iter().zip(&batch).enumerate() {
+        let held: Vec<u32> = all_subs(&s)
+            .into_iter()
+            .filter(|&i| many.new.holds(i))
+            .collect();
+        let a = read_back_subs(&rig, dev, &one.new, &s, &held, || {});
+        let b = read_back_subs(&rig, dev, &many.new, &s, &held, || {});
+        assert_bytes(&s, &orig, &b, &held, &format!("batched swap {n}"));
+        assert_eq!(a.bytes(), b.bytes(), "swap {n}: batched == single");
+    }
+
+    for old in [part_a, part_b, full_c, full_d, full_e, full_f]
+        .into_iter()
+        .chain(replaced)
+    {
+        res.retire_replaced(&cx, old, e(1_000));
+    }
+    rig.end(
+        dev,
+        single.into_iter().chain(batch).map(|w| w.new).collect(),
+    );
+    k.vvl_check().unwrap();
+}
+
+/// An item that runs the recording on the card and then reports it did
+/// not go out (as `run_item` failing after its callback).
+struct Refusing<'a>(OneShot<'a>);
+
+impl ItemRunner for Refusing<'_> {
+    fn submitted(&self) -> GpuEpoch {
+        self.0.submitted()
+    }
+
+    fn run_item(
+        &self,
+        after: GpuEpoch,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<GpuEpoch> {
+        self.0.run_item(after, record)?;
+        Err(Error::Other("refused".into()))
+    }
+}
+
+#[test]
+fn vk_gpu_residency_a_batch_whose_item_fails_frees_every_image_and_its_ring_tickets() {
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-batch-fail", 8 << 20, 2);
+    let s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+    let full_a = full_texture(&rig, dev, 1, &s);
+    let part = res.shrink(&cx, &full_a, tail).unwrap().new;
+    res.retire_replaced(&cx, full_a, e(1_000));
+    let full_b = full_texture(&rig, dev, 2, &s);
+    rig.ring.recycle(e(run.epoch.get()));
+    let (bytes0, ring0) = (rig.in_use(), rig.ring.counts()[0].0);
+    assert_eq!(ring0, 0);
+
+    let refusing = Refusing(OneShot::new(dev));
+    refusing.0.epoch.set(run.epoch.get());
+    let cx_refusing = ResidencyCtx {
+        run: &refusing,
+        ..ctx(&rig, dev, &run)
+    };
+    let jobs = vec![
+        (&part, res.prepare_grow(&cx_refusing, &part, 0).unwrap()),
+        (
+            &full_b,
+            res.prepare_shrink(&cx_refusing, &full_b, 2).unwrap(),
+        ),
+    ];
+    assert!(rig.in_use() > bytes0, "the new images are allocated");
+    let out = res.begin(&cx_refusing, jobs);
+    assert_eq!(out.len(), 2);
+    for r in &out {
+        let err = r.as_ref().err().expect("every job fails");
+        assert!(err.to_string().contains("refused"), "{err}");
+    }
+    assert_eq!(rig.in_use(), bytes0, "both new images freed at once");
+    assert_eq!(
+        rig.ring.counts()[0].0,
+        0,
+        "the grow's staging was given back (cancelled)"
+    );
+    rig.end(dev, vec![part, full_b]);
+    k.vvl_check().unwrap();
+}
+
+#[test]
+fn vk_gpu_residency_a_job_whose_recording_fails_leaves_the_rest_of_its_batch() {
+    // One grow's upload cannot be staged (its description names a format
+    // with no title layout): that job fails and its new image waits for the
+    // item; the other grow and a shrink on the same item are whole.
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-batch-job", 8 << 20, 2);
+    let s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let orig = s.mem.bytes().to_vec();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+    let mut replaced = Vec::new();
+    let mut tail_only = |id: u32| {
+        let full = full_texture(&rig, dev, id, &s);
+        let part = res.shrink(&cx, &full, tail).unwrap().new;
+        replaced.push(full);
+        part
+    };
+    let part_a = tail_only(1);
+    let part_b = tail_only(2);
+    let full_c = full_texture(&rig, dev, 3, &s);
+
+    let mut bad = res.prepare_grow(&cx, &part_a, 0).unwrap();
+    // D24S8: the title keeps stencil in a plane of its own; no layout.
+    bad.new.desc.dxgi = 45;
+    let items0 = run.epoch.get();
+    let out = res.begin(
+        &cx,
+        vec![
+            (&part_a, bad),
+            (&part_b, res.prepare_grow(&cx, &part_b, 0).unwrap()),
+            (&full_c, res.prepare_shrink(&cx, &full_c, 2).unwrap()),
+        ],
+    );
+    assert_eq!(run.epoch.get(), items0 + 1, "one item");
+    let mut out = out.into_iter();
+    assert!(out.next().unwrap().is_err(), "the bad job fails");
+    let grown = out.next().unwrap().unwrap();
+    let shrunk = out.next().unwrap().unwrap();
+    // The failed job's image is queued to retire at E_copy, not freed
+    // under the item.
+    assert!(rig.retired.pending() > 0);
+    let before = rig.in_use();
+    rig.retired.reached(grown.e_copy);
+    assert!(rig.in_use() < before, "retired once E_copy passed");
+    rig.ring.recycle(grown.e_copy);
+
+    let all = all_subs(&s);
+    let copy = read_back_subs(&rig, dev, &grown.new, &s, &all, || {});
+    assert_bytes(&s, &orig, &copy, &all, "the other grow");
+    let kept = levels_from(&s, 2);
+    let copy = read_back_subs(&rig, dev, &shrunk.new, &s, &kept, || {});
+    assert_bytes(&s, &orig, &copy, &kept, "the shrink");
+
+    for old in [part_a, part_b, full_c].into_iter().chain(replaced) {
+        res.retire_replaced(&cx, old, e(1_000));
+    }
+    rig.end(dev, vec![grown.new, shrunk.new]);
+    k.vvl_check().unwrap();
+}
