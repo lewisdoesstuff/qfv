@@ -318,6 +318,31 @@ fn count(which: C, n: u64) {
     COUNTS[which as usize].fetch_add(n, Relaxed);
 }
 
+/// Counts one in this thread's `here`, added to `sum` once it reaches
+/// `every`: then the shared count before and after the add. A counter of
+/// every draw or bind shared by the render workers bounced its line
+/// between them (vk-render-words-opt).
+fn add_batched(
+    sum: &AtomicU64,
+    here: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+    every: u64,
+) -> Option<(u64, u64)> {
+    let n = here.try_with(|h| {
+        let n = h.get() + 1;
+        if n >= every {
+            h.set(0);
+            Some(n)
+        } else {
+            h.set(n);
+            None
+        }
+    });
+    // A thread being torn down counts at once.
+    let n = n.unwrap_or(Some(1))?;
+    let before = sum.fetch_add(n, Relaxed);
+    Some((before, before + n))
+}
+
 /// The longest wait so far, as a maximum.
 fn count_longest(us: u64) {
     COUNTS[C::WaitLongest as usize].fetch_max(us, Relaxed);
@@ -957,6 +982,9 @@ pub(crate) struct Side {
     vb_gen: u64,
     ib_gen: u64,
     last_gfx_bind: Option<(usize, u64, u64)>,
+    /// Whether the pipeline of `last_gfx_bind` has a decoration-bake shader
+    /// (`draw::BAKE_PIXEL_SHADERS`), tested when the bind changes.
+    last_bake: bool,
     last_vb_bound: Option<(u32, u64)>,
     last_ib_bound: Option<u64>,
     /// `VICTORY_VK_HW_RT=1`: the scratch and the structures this recording's
@@ -969,6 +997,21 @@ pub(crate) struct Side {
     /// close. A plain count a draw, no atomic.
     res_viewport: (u32, u32),
     res_draws: u32,
+    /// Draws and dispatches recorded, and their recording time (ns, for
+    /// [`REC_CPU_NS`]), not yet added to the shared counters: added at Close
+    /// and when the recording is dropped ([`Side::flush_counts`]).
+    /// vk-render-words-opt (WPR 1763, uProf 1761: `Side::draw` #2 on all
+    /// five render workers): two shared adds a draw bounced their lines
+    /// between the render workers.
+    pend: Pending,
+}
+
+/// [`Side::pend`].
+#[derive(Default)]
+struct Pending {
+    draws: u64,
+    dispatches: u64,
+    ns: u64,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -1000,11 +1043,13 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         vb_gen: 0,
         ib_gen: 0,
         last_gfx_bind: None,
+        last_bake: false,
         last_vb_bound: None,
         last_ib_bound: None,
         rt: None,
         res_viewport: (0, 0),
         res_draws: 0,
+        pend: Pending::default(),
     };
     side.begin();
     Some(side)
@@ -1074,6 +1119,7 @@ impl Side {
     /// last holder (this, or the last execution still running) gives the
     /// arena and the textures back.
     fn discard(&mut self) {
+        self.flush_counts();
         self.res_flush();
         drop(std::mem::replace(&mut self.phase, Phase::Submitted));
         // An open recording's: nothing will use the textures it named.
@@ -1136,6 +1182,7 @@ impl Side {
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
         let _t = RecTimer(1, std::time::Instant::now());
+        self.flush_counts();
         self.res_flush();
         if !matches!(self.phase, Phase::Open(_)) {
             // Closed twice, or never begun: what it was stays.
@@ -1235,9 +1282,24 @@ impl Side {
 
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
-        let _t = RecTimer(2, std::time::Instant::now());
-        count(C::Dispatches, 1);
+        let t = std::time::Instant::now();
+        self.pend.dispatches += 1;
         self.dispatch_as(|rec| rec.dispatch(x, y, z));
+        self.pend.ns += t.elapsed().as_nanos() as u64;
+    }
+
+    /// Adds [`Side::pend`] to the shared counters.
+    fn flush_counts(&mut self) {
+        let p = std::mem::take(&mut self.pend);
+        if p.draws != 0 {
+            count(C::Draws, p.draws);
+        }
+        if p.dispatches != 0 {
+            count(C::Dispatches, p.dispatches);
+        }
+        if p.ns != 0 {
+            REC_CPU_NS[2].fetch_add(p.ns, Relaxed);
+        }
     }
 
     /// A dispatch whose last call is `record`, made once the pipeline and the
@@ -1601,8 +1663,14 @@ impl Side {
     /// waited for), each stage's user data and root views, the vertex and
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
-        let _t = RecTimer(2, std::time::Instant::now());
-        count(C::Draws, 1);
+        let t = std::time::Instant::now();
+        self.pend.draws += 1;
+        self.draw_timed(draw);
+        self.pend.ns += t.elapsed().as_nanos() as u64;
+    }
+
+    /// [`Side::draw`] but its counts.
+    fn draw_timed(&mut self, draw: Draw) {
         self.res_draws = self.res_draws.wrapping_add(1);
         let Side {
             b,
@@ -1622,6 +1690,7 @@ impl Side {
             vb_gen,
             ib_gen,
             last_gfx_bind,
+            last_bake,
             last_vb_bound,
             last_ib_bound,
             alias,
@@ -1773,15 +1842,19 @@ impl Side {
             }
         };
         let shaders = crate::pipeline::shaders_of(this);
-        // One test of the draw's shaders against the bake list (it was made
-        // twice a draw, string prefixes each time).
-        let bake = shaders.iter().any(|s| {
-            crate::draw::BAKE_PIXEL_SHADERS
-                .iter()
-                .any(|b| s.hash.as_str().starts_with(b))
-        });
         let bind_key = (*pipeline, roots_gen[0], *heaps_gen);
         let same_bind = *last_gfx_bind == Some(bind_key);
+        // One test of the draw's shaders against the bake list (it was made
+        // twice a draw, string prefixes each time), and only when the
+        // pipeline may have changed: the bind key holds it.
+        if !same_bind {
+            *last_bake = shaders.iter().any(|s| {
+                crate::draw::BAKE_PIXEL_SHADERS
+                    .iter()
+                    .any(|b| s.hash.as_str().starts_with(b))
+            });
+        }
+        let bake = *last_bake;
         if !same_bind {
             *last_gfx_bind = None;
             let args = Args {
@@ -3554,14 +3627,23 @@ impl Args<'_> {
                 // (D3D12's).
                 static N: [std::sync::atomic::AtomicU64; 2] =
                     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-                let n = N[usize::from(known)].fetch_add(1, Relaxed) + 1;
-                if !known && n.is_power_of_two() {
-                    tracing::info!(
-                        count = n,
-                        known = N[1].load(Relaxed),
-                        address = format_args!("{address:#x}"),
-                        "vk: a root UAV in no known title buffer"
-                    );
+                if known {
+                    // Every root UAV bind of the render workers: counted
+                    // from each thread's count (vk-render-words-opt).
+                    std::thread_local! {
+                        static KNOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                    }
+                    add_batched(&N[1], &KNOWN, 64);
+                } else {
+                    let n = N[0].fetch_add(1, Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            count = n,
+                            known = N[1].load(Relaxed),
+                            address = format_args!("{address:#x}"),
+                            "vk: a root UAV in no known title buffer"
+                        );
+                    }
                 }
                 match (known, root_uav_unknown()) {
                     (false, 2) => null(rec),
@@ -3738,15 +3820,28 @@ fn claim_table_uavs(
                     continue;
                 }
                 rec.note_gpu_write_as(Range::new(address, len), "table-uav");
-                let n = CLAIMS.fetch_add(1, Relaxed) + 1;
-                if n.is_power_of_two() && n >= 1024 {
-                    tracing::info!(count = n, "vk: table UAV buffers claimed as GPU writes");
-                } else if n == 1 {
-                    tracing::info!(
-                        address = format_args!("{address:#x}"),
-                        len,
-                        "vk: the first table UAV buffer claimed as a GPU write"
-                    );
+                // Counted from each thread's count (vk-render-words-opt);
+                // the first claim at once, for its line.
+                std::thread_local! {
+                    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                }
+                let first = CLAIMS.load(Relaxed) == 0;
+                if let Some((before, after)) =
+                    add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1)
+                {
+                    // Past a power of two from 1024 (`before` is then over 0).
+                    if after >= 1024 && before.ilog2() != after.ilog2() {
+                        tracing::info!(
+                            count = after,
+                            "vk: table UAV buffers claimed as GPU writes"
+                        );
+                    } else if before == 0 {
+                        tracing::info!(
+                            address = format_args!("{address:#x}"),
+                            len,
+                            "vk: the first table UAV buffer claimed as a GPU write"
+                        );
+                    }
                 }
             }
         }

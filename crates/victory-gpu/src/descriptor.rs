@@ -1749,9 +1749,225 @@ fn inline() -> bool {
 }
 
 /// Views named whole in their records since the start: constant buffer
-/// views, views of placed memory (for the memory line).
+/// views, views of placed memory (for the memory line, which only
+/// diagnostics builds have).
+#[cfg(all(windows, feature = "diagnostics"))]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a view named whole (`kind` 0: a constant buffer view, 1: a
+/// placed view) for [`NAMED_WHOLE`], from each thread's count every 256.
+/// vk-render-words-opt (uProf 1761: `words_for` IPC 0.65, 9.3% L1 misses;
+/// #1 on three of the five render workers in WPR 1763): a shared add on
+/// every view bounced one line between the render workers. Nothing reads
+/// it outside diagnostics builds, which alone count.
+#[inline(always)]
+fn named_whole(kind: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        std::thread_local! {
+            static HERE: std::cell::Cell<([u32; 2], u32)> = const { std::cell::Cell::new(([0; 2], 0)) };
+        }
+        let _ = HERE.try_with(|c| {
+            let (mut counts, mut n) = c.get();
+            counts[kind] += 1;
+            n += 1;
+            if n >= 256 {
+                for (sum, k) in NAMED_WHOLE.iter().zip(&mut counts) {
+                    sum.fetch_add(
+                        u64::from(std::mem::take(k)),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                n = 0;
+            }
+            c.set((counts, n));
+        });
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = kind;
+}
+
+/// Whether [`words_for`] finds a placed view's shape number in
+/// [`SHAPE_FIND`] (`VICTORY_SHAPE_TABLE`, toggled!, on by default; `=0`:
+/// this thread's memo, then the lock, as before).
+///
+/// vk-render-words-opt (run 1762: 14.5% of ~350k placed views a second
+/// missed the per-thread memo and took [`VIEWS`]' read lock, whose reader
+/// count every render worker writes, and a `BTreeMap` walk with 116-byte
+/// key compares; the memo's 256 ways of 128 bytes are all of a core's L1).
+/// One table for every thread, read without a lock: a shape is numbered
+/// once and never removed, and a number found is checked against the shape
+/// itself ([`SHAPES_SHARED`]), so a wrong or missing find only sends the
+/// view down the locked path.
+fn shape_table() -> bool {
+    crate::toggled!("VICTORY_SHAPE_TABLE", on)
+}
+
+/// Slots of [`SHAPE_FIND`] (8 bytes each; untouched pages are never
+/// committed), and how far a find or an insert probes.
+const SHAPE_FIND_SLOTS: usize = 1 << 17;
+const SHAPE_FIND_PROBES: usize = 32;
+
+/// Open addressing by [`crate::front_cache::shape_hash`]: per slot, the
+/// hash's top 32 bits and the shape's number + 1 (0: empty). Written under
+/// [`VIEWS`]' write lock after [`publish_shape`], never cleared.
+static SHAPE_FIND: [std::sync::atomic::AtomicU64; SHAPE_FIND_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SHAPE_FIND_SLOTS];
+
+/// The number of `shape` (of hash `h`) from [`SHAPE_FIND`], if it is there.
+#[inline]
+fn shape_find(shape: &Shape, h: u64) -> Option<u32> {
+    use std::sync::atomic::Ordering::Acquire;
+    let tag = h >> 32;
+    let mut at = h as usize;
+    for _ in 0..SHAPE_FIND_PROBES {
+        at &= SHAPE_FIND_SLOTS - 1;
+        let e = SHAPE_FIND[at].load(Acquire);
+        if e == 0 {
+            return None;
+        }
+        if e >> 32 == tag {
+            let n = (e as u32).wrapping_sub(1);
+            if shape_shared(u64::from(n)) == Some(shape) {
+                return Some(n);
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Shape number `n` is `shape` in [`SHAPE_FIND`] (under [`VIEWS`]' write
+/// lock, after [`publish_shape`]). Left out when its probes are full: its
+/// finds then take the lock.
+fn shape_index_put(shape: &Shape, n: u32) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let h = crate::front_cache::shape_hash(shape);
+    let mut at = h as usize;
+    for _ in 0..SHAPE_FIND_PROBES {
+        at &= SHAPE_FIND_SLOTS - 1;
+        if SHAPE_FIND[at].load(Relaxed) == 0 {
+            SHAPE_FIND[at].store((h >> 32) << 32 | u64::from(n + 1), Release);
+            return;
+        }
+        at += 1;
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            shape = n,
+            "descriptor: the shape table is full where a shape hashes (said once); its views take the lock"
+        );
+    }
+}
+
+/// Whether [`words_for`] finds a table entry's words in this thread's
+/// [`ENTRY_MEMO`] (`VICTORY_ENTRY_MEMO`, toggled!, on by default; `=0`:
+/// under [`VIEWS`]' read lock each time, as before).
+///
+/// Entry `i` holds one view under one generation from [`Views::entry`] until
+/// [`forget`] frees it and moves its generation on (and [`LIVE`] to 0), so
+/// words once found for a view are still its words while [`LIVE`] says
+/// entry `i` holds that generation; the memo keeps the view itself and
+/// compares it whole.
+fn entry_memo() -> bool {
+    crate::toggled!("VICTORY_ENTRY_MEMO", on)
+}
+
+/// Ways of each thread's [`ENTRY_MEMO`] (direct mapped).
+const ENTRY_WAYS: usize = 256;
+
+/// A thread's memo of table entries: per way the view's hash (0: none),
+/// and the view with its entry and generation.
+#[derive(Default)]
+struct EntryMemo {
+    tags: Vec<u64>,
+    ways: Vec<(View, u32, u32)>,
+}
+
+std::thread_local! {
+    static ENTRY_MEMO: std::cell::RefCell<EntryMemo> = std::cell::RefCell::new(EntryMemo::default());
+}
+
+/// A view's hash for [`ENTRY_MEMO`] (never 0).
+fn view_hash(view: &View) -> u64 {
+    use std::hash::{Hash, Hasher};
+    /// Multiply-rotate, a word at a time (FxHash's).
+    struct Fx(u64);
+    impl Hasher for Fx {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.write_u64(u64::from(b));
+            }
+        }
+        fn write_u8(&mut self, i: u8) {
+            self.write_u64(u64::from(i));
+        }
+        fn write_u32(&mut self, i: u32) {
+            self.write_u64(u64::from(i));
+        }
+        fn write_usize(&mut self, i: usize) {
+            self.write_u64(i as u64);
+        }
+        fn write_isize(&mut self, i: isize) {
+            self.write_u64(i as u64);
+        }
+        fn write_u64(&mut self, i: u64) {
+            self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    let mut h = Fx(0);
+    view.hash(&mut h);
+    // Spread the low bits (the way) over the whole product.
+    (h.0 ^ h.0 >> 29) | 1
+}
+
+/// The record words of `view` as a table entry, from this thread's memo
+/// while its entry still holds it.
+fn entry_memo_get(view: &View, h: u64) -> Option<[u32; 2]> {
+    let way = h as usize % ENTRY_WAYS;
+    let found = ENTRY_MEMO
+        .try_with(|m| {
+            let m = m.try_borrow().ok()?;
+            if *m.tags.get(way)? != h {
+                return None;
+            }
+            let (v, i, generation) = &m.ways[way];
+            (v == view).then_some([*i, *generation])
+        })
+        .ok()
+        .flatten();
+    let hit = found.filter(|&[i, generation]| live(i) == Some(generation));
+    crate::front_cache::count(if hit.is_some() {
+        crate::front_cache::ENTRY_HIT
+    } else {
+        crate::front_cache::ENTRY_MISS
+    });
+    hit
+}
+
+/// `view` is entry `words` (kept only where [`LIVE`] can tell it went).
+fn entry_memo_put(view: &View, h: u64, words: [u32; 2]) {
+    let [i, generation] = words;
+    if live(i).is_none() {
+        return;
+    }
+    let way = h as usize % ENTRY_WAYS;
+    let _ = ENTRY_MEMO.try_with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            if m.tags.is_empty() {
+                m.tags = vec![0; ENTRY_WAYS];
+                m.ways = vec![(View::Constant(0, 0), 0, 0); ENTRY_WAYS];
+            }
+            m.tags[way] = h;
+            m.ways[way] = (view.clone(), i, generation);
+        }
+    });
+}
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -1829,6 +2045,9 @@ impl Views {
         self.shape_index.insert(shape, at);
         // Under the write lock, before any record names the number.
         publish_shape(at, shape);
+        // After it: a find in the table checks the published shape. Put
+        // whatever the switch, so the table is whole if it flips on.
+        shape_index_put(&shape, at);
         Some(at)
     }
 
@@ -1879,23 +2098,37 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    named_whole(0);
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
+                    let table = shape_table();
                     // `VICTORY_FRONT_CACHE` (P1): this thread's memo of shape
-                    // numbers (shapes are never removed).
-                    let memo = crate::front_cache::on();
-                    if memo && let Some(number) = crate::front_cache::shape_get(&shape) {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    // numbers (shapes are never removed); with the shared
+                    // table, that instead.
+                    let memo = !table && crate::front_cache::on();
+                    let found = if table {
+                        let found = shape_find(&shape, crate::front_cache::shape_hash(&shape));
+                        crate::front_cache::count(if found.is_some() {
+                            crate::front_cache::SHAPE_HIT
+                        } else {
+                            crate::front_cache::SHAPE_MISS
+                        });
+                        found
+                    } else if memo {
+                        crate::front_cache::shape_get(&shape)
+                    } else {
+                        None
+                    };
+                    if let Some(number) = found {
+                        named_whole(1);
                         return placed_words(number, address);
                     }
                     // Nearly every placed view has a shape seen before.
@@ -1905,7 +2138,7 @@ fn words_for(view: View) -> [u32; 2] {
                         if memo {
                             crate::front_cache::shape_put(&shape, number);
                         }
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        named_whole(1);
                         return placed_words(number, address);
                     }
                 }
@@ -1914,10 +2147,21 @@ fn words_for(view: View) -> [u32; 2] {
         }
     }
     // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(&view) {
+    let memo = entry_memo().then(|| view_hash(&view));
+    if let Some(h) = memo
+        && let Some(words) = entry_memo_get(&view, h)
+    {
         return words;
     }
-    views_write().entry(view)
+    let words = views_read().entry_of(&view);
+    let words = match words {
+        Some(words) => words,
+        None => views_write().entry(view.clone()),
+    };
+    if let Some(h) = memo {
+        entry_memo_put(&view, h, words);
+    }
+    words
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -4532,6 +4776,75 @@ mod tests {
     }
 
     /// A released resource's views go stale; the same view of a new
+    /// vk-render-words-opt: the shape table finds every numbered shape as
+    /// the lock does, from any thread, and a shape never numbered not at all.
+    #[test]
+    fn the_shape_table_finds_what_the_lock_does() {
+        let mut resource = [0x71u32; 14];
+        (resource[1], resource[13]) = (0, 0);
+        for format in [10u32, 11, 12, 13] {
+            let mut desc = [0u32; 16];
+            desc[0] = format;
+            desc[10] = 0xa000 + format * 0x100; // the address
+            let [_, generation] = words_for(View::Placed(false, resource, desc));
+            if generation >> KIND_SHIFT != PLACED {
+                return; // `VICTORY_VIEW_INLINE=0`: entries
+            }
+        }
+        let shapes: Vec<(Shape, u32)> = views_read()
+            .shape_index
+            .iter()
+            .map(|(s, &n)| (*s, n))
+            .collect();
+        assert!(shapes.len() >= 4);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for (shape, n) in &shapes {
+                    let h = crate::front_cache::shape_hash(shape);
+                    assert_eq!(shape_find(shape, h), Some(*n), "shape {n}");
+                }
+            });
+        });
+        let never: Shape = (true, [0x5a5a_5a5a; 14], [0xa5a5_a5a5; 14]);
+        let h = crate::front_cache::shape_hash(&never);
+        assert_eq!(shape_find(&never, h), None);
+        // Placed views named again come back with the same words.
+        let mut desc = [0u32; 16];
+        desc[0] = 12;
+        desc[10] = 0xb000;
+        let view = View::Placed(false, resource, desc);
+        assert_eq!(words_for(view.clone()), words_for(view));
+    }
+
+    /// vk-render-words-opt: a view named again gets its entry's words from
+    /// the thread's memo, the same as under the lock; once its resource is
+    /// released, the memo never gives the old words, here or on another
+    /// thread.
+    #[test]
+    fn memoed_entries_are_the_locked_ones() {
+        let resource = 0x6e6d_0000_usize;
+        let view = View::Shader(resource, Some([7; 10]));
+        let first = words_for(view.clone());
+        assert_eq!(words_for(view.clone()), first);
+        assert_eq!(views_read().entry_of(&view), Some(first));
+        let sampler = View::Sampler([3; 13]);
+        let s = words_for(sampler.clone());
+        assert_eq!(words_for(sampler.clone()), s);
+        forget(resource);
+        let again = words_for(view.clone());
+        assert_ne!(again, first, "a new entry or generation");
+        assert_eq!(views_read().entry_of(&view), Some(again));
+        assert_eq!(words_for(view.clone()), again);
+        std::thread::scope(|t| {
+            t.spawn(|| assert_eq!(words_for(view.clone()), again));
+        });
+        forget(resource);
+        let third = words_for(view.clone());
+        assert_ne!(third, again);
+        assert_eq!(words_for(sampler), s);
+        forget(resource);
+    }
+
     /// resource at the same address is a new record.
     #[test]
     fn views_die_with_their_resource() {
