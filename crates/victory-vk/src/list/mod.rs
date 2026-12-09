@@ -760,6 +760,9 @@ pub struct CmdArena {
     /// reset thread ([`CmdArenaPool::give_back`]): the next recording starts
     /// on it with no driver call ([`Recorder::begin`]).
     begun: Option<vk::CommandBuffer>,
+    /// Device-local trip buffers the recording borrowed from the pool
+    /// ([`Recorder::trip_buffer`]); back to the pool at `give_back`.
+    trips: Vec<crate::device::Buf>,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -837,6 +840,7 @@ impl CmdArena {
             recorded: 0,
             reuses: 0,
             begun: None,
+            trips: Vec::new(),
         }
     }
 
@@ -1137,6 +1141,9 @@ impl CmdPoolMode {
 /// card is done with it and nobody else holds it).
 fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     a.rv_return_chunks();
+    for b in a.trips.drain(..) {
+        dev.free(&b);
+    }
     for r in a.rings {
         r.destroy(dev);
     }
@@ -1342,7 +1349,17 @@ pub struct CmdArenaPool {
     /// `VICTORY_VK_RV_RING=global` (T3.2 A1): the set-2 ring every arena
     /// takes chunks of, made at the first checkout.
     rv_global: rv_ring::GlobalSlot,
+    /// Idle device-local trip buffers ([`Recorder::trip_buffer`]): arenas
+    /// borrow them while recording and give them back with themselves.
+    trips: Mutex<Vec<crate::device::Buf>>,
 }
+
+/// Bytes of idle trip buffers the pool keeps (more are freed).
+const TRIP_IDLE_CAP: u64 = 192 << 20;
+/// Trip buffers are made in steps of this.
+const TRIP_STEP: u64 = 1 << 20;
+/// `[taken, made, bytes made, freed]` trip buffers (the 10 s arenas line).
+static TRIP_COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 impl CmdArenaPool {
     pub fn new(dev: &crate::device::Device) -> CmdArenaPool {
@@ -1378,6 +1395,60 @@ impl CmdArenaPool {
             mesh,
             clamp: OnceLock::new(),
             rv_global: rv_ring::GlobalSlot::default(),
+            trips: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A device-local buffer of at least `len` bytes (`TRANSFER_SRC |
+    /// TRANSFER_DST`) from the idle ones (the smallest that fits), or a new
+    /// one in steps of [`TRIP_STEP`]. Idle ones over [`TRIP_IDLE_CAP`] are
+    /// freed here (nothing uses an idle one).
+    fn trip(&self, dev: &crate::device::Device, len: u64) -> Option<crate::device::Buf> {
+        TRIP_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+        let (got, extra) = {
+            let mut idle = lock(&self.trips);
+            let fit = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.size >= len)
+                .min_by_key(|(_, b)| b.size)
+                .map(|(i, _)| i);
+            let got = fit.map(|i| idle.swap_remove(i));
+            let mut extra = Vec::new();
+            let mut held: u64 = idle.iter().map(|b| b.size).sum();
+            while held > TRIP_IDLE_CAP {
+                let Some(b) = idle.pop() else { break };
+                held -= b.size;
+                extra.push(b);
+            }
+            (got, extra)
+        };
+        for b in extra {
+            dev.free(&b);
+            TRIP_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
+        }
+        if got.is_some() {
+            return got;
+        }
+        let size = len.max(1).next_multiple_of(TRIP_STEP);
+        match dev.buffer(
+            size,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(b) => {
+                TRIP_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+                TRIP_COUNTERS[2].fetch_add(size, Ordering::Relaxed);
+                Some(b)
+            }
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, size, "vk: no device-local trip buffer (said once)");
+                }
+                None
+            }
         }
     }
 
@@ -1522,6 +1593,7 @@ impl CmdArenaPool {
             recorded: 0,
             reuses: 0,
             begun: None,
+            trips: Vec::new(),
         })
     }
 
@@ -1535,6 +1607,10 @@ impl CmdArenaPool {
         // the global ring are free now, not when the arena is next used
         // (arenas waiting in the free list hold none).
         a.rv_return_chunks();
+        // So are its trip buffers.
+        if !a.trips.is_empty() {
+            lock(&self.trips).append(&mut a.trips);
+        }
         a.begun = None;
         self.live.fetch_sub(1, Ordering::Relaxed);
         let rs = &self.resets.resets;
@@ -1582,6 +1658,14 @@ impl CmdArenaPool {
             release_resets = rs.release_resets.swap(0, Ordering::Relaxed),
             resets_thread = rs.by_thread.swap(0, Ordering::Relaxed),
             resets_checkout = rs.by_checkout.swap(0, Ordering::Relaxed),
+            trips = %format_args!(
+                "taken={} made={}/{}MB freed={} idle={}MB",
+                TRIP_COUNTERS[0].swap(0, Ordering::Relaxed),
+                TRIP_COUNTERS[1].load(Ordering::Relaxed),
+                TRIP_COUNTERS[2].load(Ordering::Relaxed) >> 20,
+                TRIP_COUNTERS[3].load(Ordering::Relaxed),
+                lock(&self.trips).iter().map(|b| b.size).sum::<u64>() >> 20
+            ),
             "vk cmd arenas"
         );
     }
@@ -1637,6 +1721,9 @@ impl CmdArenaPool {
         }
         if let Some(c) = self.clamp.into_inner() {
             c.destroy(dev);
+        }
+        for b in std::mem::take(&mut *lock(&self.trips)) {
+            dev.free(&b);
         }
         // Every arena is gone, so this is the last holder of the ring (the
         // report's copy aside, which only reads counters).
@@ -2270,6 +2357,10 @@ pub struct Recorder {
     pending_src: u8,
     /// What `cb` may have run since its last covering barrier (T2.6(1)).
     stages: StageTrack,
+    /// The trip buffer this recording uses now ([`Self::trip_buffer`]) and
+    /// its bytes; whether a copy has used it since it was handed out.
+    trip: Option<(vk::Buffer, u64)>,
+    trip_used: bool,
     /// Draws and in-pass clears since the open pass began (`PASS_COUNTERS`).
     pass_work: u32,
     /// Commands recorded since `cb` began (`PASS_COUNTERS`: empty segments).
@@ -2372,6 +2463,8 @@ impl Recorder {
             pending_barrier: None,
             pending_src: 0,
             stages: StageTrack::START,
+            trip: None,
+            trip_used: false,
             pass_work: 0,
             seg_work: 0,
             deferred_values: Vec::new(),
@@ -3987,6 +4080,42 @@ impl Recorder {
         self.flush_values(FlushWhy::Other);
     }
 
+    /// A device-local buffer of at least `len` bytes (`TRANSFER_SRC |
+    /// TRANSFER_DST`) for a copy that goes through a buffer inside this
+    /// recording (a depth plane between two formats, r1z2), in place of host
+    /// staging: the card's own memory, not the bus both ways. Held until the
+    /// list has run (the arena goes back to the pool). One buffer serves the
+    /// recording's trips in turn: handing it out again queues the barrier
+    /// that orders the earlier trip's reads of it before the next one's
+    /// writes. The caller orders its write and read of it
+    /// ([`Self::own_barrier`]). `None`: none could be made (use staging).
+    pub fn trip_buffer(&mut self, len: u64) -> Option<vk::Buffer> {
+        if self.fail.is_some() {
+            return None;
+        }
+        if let Some((b, size)) = self.trip
+            && size >= len
+        {
+            if self.trip_used {
+                // Write-after-read of the buffer: an execution dependency.
+                use vk::AccessFlags2 as A;
+                use vk::PipelineStageFlags2 as S;
+                self.end_pass(PassEnd::Copy);
+                self.queue_barrier(S::ALL_TRANSFER, A::NONE, S::ALL_TRANSFER, A::NONE);
+            }
+            self.trip_used = true;
+            return Some(b);
+        }
+        let dev = self.dev_ref.get();
+        let arena = self.arena.as_mut()?;
+        let buf = self.pool.trip(dev, len)?;
+        let out = (buf.buffer, buf.size);
+        arena.trips.push(buf);
+        self.trip = Some(out);
+        self.trip_used = true;
+        Some(out.0)
+    }
+
     /// A barrier between two of the frontend's own commands whose stages and
     /// accesses it knows (T2.6(1): the twin copies' staging round trips):
     /// `(ss, sa) -> (ds, da)`; a [`Self::full_barrier`] when
@@ -5202,6 +5331,128 @@ mod tests {
             d.destroy_image_view(view, None);
             d.destroy_image(image, None);
             d.free_memory(mem, None);
+        }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// `Recorder::trip_buffer` (r1z2's device-local round trips): two trips
+    /// through one buffer in one recording, A -> B, then B -> C, each half
+    /// ordered by a transfer barrier and the buffer's reuse by the barrier
+    /// `trip_buffer` queues; C holds A's texels, a larger request gets a new
+    /// buffer, and the pool takes the buffers back with the arena (VVL with
+    /// sync validation sees no hazard).
+    #[test]
+    fn vk_gpu_trips_through_one_device_local_buffer_keep_their_order() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let w = world(dev, "trips");
+        // The heap's own setup reports (the null-descriptor probe's fake
+        // addresses; every list test on t3, before this one existed) are not
+        // this test's: start the validation messages from here.
+        let _ = k.vvl_check();
+        let format = vk::Format::R32_UINT;
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
+        let prelude = crate::sync::Prelude::default();
+        // SAFETY: valid create infos; destroyed at the end.
+        let images: Vec<(vk::Image, vk::DeviceMemory)> = (0..3)
+            .map(|_| unsafe {
+                let image = d.create_image(&ci, None).unwrap();
+                let req = d.get_image_memory_requirements(image);
+                let ty = dev
+                    .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .unwrap();
+                let mem = d
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(ty),
+                        None,
+                    )
+                    .unwrap();
+                d.bind_image_memory(image, mem, 0).unwrap();
+                prelude.add_image(image, vk::ImageAspectFlags::COLOR, true);
+                (image, mem)
+            })
+            .collect();
+        dev.once(|cb| prelude.record(d, cb)).unwrap();
+        let (a, b, c) = (images[0].0, images[1].0, images[2].0);
+        let texels = (W * H) as usize;
+        let len = (texels * 4) as u64;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let src = dev
+            .buffer(len, vk::BufferUsageFlags::TRANSFER_SRC, host)
+            .unwrap();
+        let want: Vec<u32> = (0..texels as u32).map(|i| i * 3 + 1).collect();
+        src.words()[..texels].copy_from_slice(&want);
+        let region = vk::BufferImageCopy2::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            });
+        let mut r = w.recorder(dev);
+        r.copy_buffer_to_image(a, src.buffer, &[region]);
+        r.full_barrier();
+        let t1 = r.trip_buffer(len).expect("a trip buffer");
+        r.copy_image_to_buffer(t1, a, &[region]);
+        r.own_barrier(
+            S::ALL_TRANSFER,
+            A::TRANSFER_WRITE,
+            S::ALL_TRANSFER,
+            A::TRANSFER_READ,
+        );
+        r.copy_buffer_to_image(b, t1, &[region]);
+        r.full_barrier();
+        let t2 = r.trip_buffer(len).expect("a trip buffer");
+        assert_eq!(t1, t2, "the recording's buffer serves its next trip");
+        r.copy_image_to_buffer(t2, b, &[region]);
+        r.own_barrier(
+            S::ALL_TRANSFER,
+            A::TRANSFER_WRITE,
+            S::ALL_TRANSFER,
+            A::TRANSFER_READ,
+        );
+        r.copy_buffer_to_image(c, t2, &[region]);
+        r.full_barrier();
+        r.copy_image_to_buffer(w.back.buffer, c, &[region]);
+        let big = r.trip_buffer(TRIP_STEP * 2).expect("a bigger trip buffer");
+        assert_ne!(big, t1, "a bigger request gets a buffer of its own");
+        w.run(dev, r.finish().unwrap());
+        assert_eq!(&w.back.words()[..texels], &want[..], "C holds A's texels");
+        // The arena went back with its two buffers: both are idle again and
+        // the next recording takes one.
+        assert_eq!(lock(&w.arenas.trips).len(), 2);
+        let mut r = w.recorder(dev);
+        assert!(r.trip_buffer(len).is_some());
+        assert_eq!(lock(&w.arenas.trips).len(), 1);
+        w.run(dev, r.finish().unwrap());
+        dev.free(&src);
+        // SAFETY: idle (run waited); ours.
+        unsafe {
+            for (image, mem) in images {
+                d.destroy_image(image, None);
+                d.free_memory(mem, None);
+            }
         }
         w.end(dev);
         k.vvl_check().unwrap();
