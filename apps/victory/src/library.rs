@@ -38,6 +38,7 @@ pub fn run(what: LibraryCommand) -> Result<()> {
             force,
             promote_only: true,
             vk: false,
+            list: None,
         }),
         LibraryCommand::Retire { out } => {
             let dir = out.unwrap_or_else(|| configured.clone());

@@ -1007,20 +1007,23 @@ mod make;
 pub(crate) mod sampler_order;
 #[cfg(windows)]
 mod slot;
+#[cfg(windows)]
+pub mod vk_list;
 #[cfg(all(windows, feature = "vk"))]
 pub mod vk_warm;
 #[cfg(windows)]
 pub mod warm;
 
-/// `victory warm --vk`: compiles the vk pipelines the last vk runs recorded
-/// into the driver's blob ([`vk_warm::run`]), and says what it did. Needs
-/// `VICTORY_BACKEND=vk` set before anything asks for the backend, and the
-/// shader and pipeline folders set. A build without `vk` refuses.
+/// `victory warm --vk`: compiles the vk pipelines of a list ([`vk_list`]:
+/// the last vk runs' record or a preset) into the driver's blob
+/// ([`vk_warm::run`]), and says what it did. Needs `VICTORY_BACKEND=vk` set
+/// before anything asks for the backend, and the shader and pipeline
+/// folders set. A build without `vk` refuses.
 #[cfg(windows)]
-pub fn warm_vk(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<String> {
+pub fn warm_vk(text: &str, progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<String> {
     #[cfg(feature = "vk")]
     {
-        let r = vk_warm::run(progress)?;
+        let r = vk_warm::run(text, progress)?;
         Ok(format!(
             "records {} (broken {}), asked: compute {} graphics {}, refused {}, failed {}; blob {} MB; {:.1} s",
             r.records,
@@ -1035,7 +1038,7 @@ pub fn warm_vk(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<String
     }
     #[cfg(not(feature = "vk"))]
     {
-        let _ = progress;
+        let _ = (text, progress);
         Err(std::io::Error::other(
             "this build has no vk backend (--features victory-gpu/vk)",
         ))

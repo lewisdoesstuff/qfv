@@ -36,10 +36,7 @@ use victory_decode::pso::PsoState;
 
 use super::Shader;
 
-/// The record file, in the library's `vk` folder.
-pub(crate) const RECORD_FILE: &str = "vk-warm.txt";
-/// The containers' folder, in the library's folder (as `warm`'s).
-const CONTAINERS: &str = "containers";
+use super::vk_list::{self, CONTAINERS, RECORD_FILE};
 
 /// A record to write: its line and the containers it names.
 struct Note {
@@ -163,7 +160,7 @@ pub(crate) fn note_graphics(
     );
 }
 
-/// One record read back.
+/// One record read back, with its containers.
 enum Record {
     Compute(Vec<Arc<Shader>>),
     Graphics {
@@ -176,29 +173,13 @@ enum Record {
     },
 }
 
-fn stage_name(name: &str) -> Option<&'static str> {
-    [
-        "compute",
-        "vertex",
-        "pixel",
-        "geometry",
-        "mesh",
-        "hull",
-        "domain",
-        "amplification",
-    ]
-    .into_iter()
-    .find(|s| *s == name)
-}
-
 fn read_shaders(
     dir: &Path,
-    list: &str,
+    stages: &[(&'static str, &str)],
     containers: &mut HashMap<String, Option<Vec<u8>>>,
 ) -> Option<Vec<Arc<Shader>>> {
     let mut out = Vec::new();
-    for part in list.split(',') {
-        let (name, hash) = part.split_once(':')?;
+    for &(stage, hash) in stages {
         let bytes = containers
             .entry(hash.to_owned())
             .or_insert_with(|| {
@@ -207,7 +188,7 @@ fn read_shaders(
                     .filter(|b| super::warm::container_hash(b) == hash)
             })
             .as_deref()?;
-        out.push(super::shader(stage_name(name)?, bytes));
+        out.push(super::shader(stage, bytes));
     }
     Some(out)
 }
@@ -217,29 +198,25 @@ fn parse(
     line: &str,
     containers: &mut HashMap<String, Option<Vec<u8>>>,
 ) -> Option<Record> {
-    let f: Vec<&str> = line.split('\t').collect();
-    match f.as_slice() {
-        ["c", list] => Some(Record::Compute(read_shaders(dir, list, containers)?)),
-        ["g", list, state, colors, depth, samples, rects] => {
-            let words: Option<Vec<u32>> = (0..state.len())
-                .step_by(8)
-                .map(|i| u32::from_str_radix(state.get(i..i + 8)?, 16).ok())
-                .collect();
-            let colors: Option<Vec<u32>> = if colors.is_empty() {
-                Some(Vec::new())
-            } else {
-                colors.split(',').map(|c| c.parse().ok()).collect()
-            };
-            Some(Record::Graphics {
-                shaders: read_shaders(dir, list, containers)?,
-                state: PsoState::decode(&words?)?,
-                colors: colors?,
-                depth: depth.parse().ok()?,
-                samples: samples.parse().ok()?,
-                ia_rects: *rects == "1",
-            })
+    match vk_list::parse(line)? {
+        vk_list::Line::Compute(stages) => {
+            Some(Record::Compute(read_shaders(dir, &stages, containers)?))
         }
-        _ => None,
+        vk_list::Line::Graphics {
+            stages,
+            state,
+            colors,
+            depth,
+            samples,
+            ia_rects,
+        } => Some(Record::Graphics {
+            shaders: read_shaders(dir, &stages, containers)?,
+            state,
+            colors,
+            depth,
+            samples,
+            ia_rects,
+        }),
     }
 }
 
@@ -256,23 +233,24 @@ pub struct Report {
     pub elapsed: Duration,
 }
 
-/// Asks the vk backend's compile pool for every recorded pipeline, waits
-/// for all of it, and saves the driver's blob. `progress` is called about
-/// every two seconds with (asked, total, pool busy). Needs
-/// `VICTORY_BACKEND=vk` and the library folder set.
-pub fn run(progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
+/// Asks the vk backend's compile pool for every pipeline of `text` (a list,
+/// [`vk_list`]: the runs' record or a preset), waits for all of it, and
+/// saves the driver's blob. The containers come from the library's
+/// `containers/` folder (the caller fills in any the list names that it
+/// lacks). `progress` is called about every two seconds with (asked, total,
+/// pool busy). Needs `VICTORY_BACKEND=vk` and the library folder set.
+pub fn run(text: &str, progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
     let started = Instant::now();
     let dir = super::library::dir()
         .ok_or_else(|| std::io::Error::other("no pipeline folder set (use_pipeline_cache)"))?
         .to_path_buf();
-    let text = std::fs::read_to_string(dir.join("vk").join(RECORD_FILE))?;
     let b = crate::backend::vk().ok_or_else(|| {
         std::io::Error::other("no vk backend (VICTORY_BACKEND=vk, and a card that makes it)")
     })?;
     let containers_dir = dir.join(CONTAINERS);
     let mut containers = HashMap::new();
     let mut rep = Report::default();
-    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = vk_list::records(text).collect();
     rep.records = lines.len();
     // Parse all records up front and group graphics records by PSO key so
     // multiple bound-format variants share one `vkpipe::make` translation,
