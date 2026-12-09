@@ -31,9 +31,9 @@ victory-mem.workspace = true
 tempfile.workspace = true
 
 [features]
-# The Vulkan backend (VICTORY_BACKEND=vk). Off: D3D12-only builds don't
-# rebuild on victory-vk changes (triage Q8). On by default for the app once
-# M2 bring-up starts; the victory crate turns it on.
+default = ["vk"]
+# The Vulkan backend (VICTORY_BACKEND=vk). On by default so plain `cargo`
+# builds and tests include Vulkan; pass `--no-default-features` for D3D12-only.
 vk = ["dep:victory-vk", "dep:ash"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
