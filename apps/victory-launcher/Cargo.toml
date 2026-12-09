@@ -1,0 +1,38 @@
+[package]
+name = "victory-launcher"
+description = "Windows launcher for VIctory: paths, options, Vulkan shader warming and Launch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A crate of its own so `victory.exe` gains no dependency or build time from
+# the GUI. The launcher only starts `victory.exe` (warm, run) as a child.
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+# Reads gzip-packed pipeline presets (the workspace's zlib, pure Rust).
+zlib-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The window (MIT OR Apache-2.0). OpenGL through glow only: no wgpu, no
+# accesskit, no Linux backends. Audited 2026-12-09: eframe/egui/egui-winit/
+# egui_glow/winit/glutin have no network or process APIs; their build
+# scripts generate GL bindings (gl_generator) or set cfgs.
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
+# Native file and folder pickers (MIT; Win32 IFileDialog through
+# windows-sys, no build script work on Windows). No default features: those
+# are the Linux portal and Wayland backends.
+rfd = { version = "0.18.0", default-features = false }
+# The window's HWND, for the dark title bar (already in the tree via winit).
+raw-window-handle = "0.6.2"
+# Dark title bar (DWM) and the user's accent colour (registry).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
