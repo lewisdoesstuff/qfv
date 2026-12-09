@@ -40,6 +40,15 @@
 //!   re-point read the old image, which stays correct for the levels it
 //!   holds until `last`.
 //!
+//! **Batches** (vk-residency-batch, 12-09): phase 1 is split in two so a
+//! step can start many swaps with one item. [`Residency::prepare_grow`] (and
+//! `prepare_shrink`, `prepare_relocate`) does step 1 only; then
+//! [`Residency::begin`] runs step 2 for all the prepared jobs at once (one
+//! `st`, one `vkQueueSubmit2`, one barrier for every new image, each job's
+//! copies, one emit of every grow's uploads, one closing barrier) and step 3
+//! at the one epoch they share. `grow`, `shrink` and `relocate` are a
+//! prepare and a one-job `begin`.
+//!
 //! Shrink is the same scheme with fewer levels in the new image; it
 //! replaces this module's first design ("null the dropped levels' slots
 //! first"), which would show a wrong picture to a list in flight.
@@ -163,6 +172,35 @@ impl Residency {
     /// `first..old.first_level` are uploaded from title memory. `old` is not
     /// touched (lists in flight read it).
     pub fn grow(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
+        let job = self.prepare_grow(cx, old, first)?;
+        one(self.begin(cx, vec![(old, job)]))
+    }
+
+    /// Phase 1 of a shrink: the new image holds `first..` (`first >
+    /// old.first_level`, below the mip tail, as the policy's eviction picks
+    /// it): those levels are copied from `old`. Nothing is uploaded. The
+    /// bytes freed are `old`'s minus the new image's, once `old` retires.
+    pub fn shrink(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
+        let job = self.prepare_shrink(cx, old, first)?;
+        one(self.begin(cx, vec![(old, job)]))
+    }
+
+    /// Phase 1 of a move (main 12-04, the arena's drain): a new image with
+    /// the same levels in another place; every level is copied from `old`.
+    pub fn relocate(&self, cx: &ResidencyCtx<'_>, old: &Texture) -> Result<Swap> {
+        let job = self.prepare_relocate(cx, old)?;
+        one(self.begin(cx, vec![(old, job)]))
+    }
+
+    /// The first half of [`Residency::grow`] (vk-residency-batch): checks
+    /// and allocates the new image (the arena's lock; no `st`, no card
+    /// item). [`Residency::begin`] runs the item, for any number of jobs.
+    pub fn prepare_grow(
+        &self,
+        cx: &ResidencyCtx<'_>,
+        old: &Texture,
+        first: u32,
+    ) -> Result<Prepared> {
         refuse_usage(old)?;
         if first >= old.first_level {
             return Err(Error::Other(format!(
@@ -180,14 +218,16 @@ impl Residency {
         let wanted: Vec<u32> = (0..src.subresources.len() as u32)
             .filter(|i| (first..old.first_level).contains(&(i % old.desc.mips)))
             .collect();
-        swap(cx, old, first, wanted)
+        prepare(cx, old, first, wanted)
     }
 
-    /// Phase 1 of a shrink: the new image holds `first..` (`first >
-    /// old.first_level`, below the mip tail, as the policy's eviction picks
-    /// it): those levels are copied from `old`. Nothing is uploaded. The
-    /// bytes freed are `old`'s minus the new image's, once `old` retires.
-    pub fn shrink(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
+    /// The first half of [`Residency::shrink`]: see [`Residency::prepare_grow`].
+    pub fn prepare_shrink(
+        &self,
+        cx: &ResidencyCtx<'_>,
+        old: &Texture,
+        first: u32,
+    ) -> Result<Prepared> {
         refuse_usage(old)?;
         if first <= old.first_level || first >= old.desc.mips {
             return Err(Error::Other(format!(
@@ -195,14 +235,92 @@ impl Residency {
                 old.id, old.first_level, old.desc.mips
             )));
         }
-        swap(cx, old, first, Vec::new())
+        prepare(cx, old, first, Vec::new())
     }
 
-    /// Phase 1 of a move (main 12-04, the arena's drain): a new image with
-    /// the same levels in another place; every level is copied from `old`.
-    pub fn relocate(&self, cx: &ResidencyCtx<'_>, old: &Texture) -> Result<Swap> {
+    /// The first half of [`Residency::relocate`]: see [`Residency::prepare_grow`].
+    pub fn prepare_relocate(&self, cx: &ResidencyCtx<'_>, old: &Texture) -> Result<Prepared> {
         refuse_usage(old)?;
-        swap(cx, old, old.first_level, Vec::new())
+        prepare(cx, old, old.first_level, Vec::new())
+    }
+
+    /// The second half of phase 1 for any number of prepared swaps
+    /// (vk-residency-batch): **one** item, so one `st` and one
+    /// `vkQueueSubmit2` for all of them (run 1767 / WPR 1763: ~700 items a
+    /// second, one per swap, mostly superseded shrinks). The item records one
+    /// barrier for every new image (`UNDEFINED → GENERAL`, the old images'
+    /// earlier writes made visible), each job's old→new copies, each grow's
+    /// uploads, then one barrier for all of it. Every swap shares the item's
+    /// epoch as its `E_copy`.
+    ///
+    /// One result per job, in order. If the item could not go out, every new
+    /// image is destroyed at once (none reached the card) and every job gets
+    /// the error. A job whose recording failed (an upload's error) gets its
+    /// error and its new image is retired at `E_copy`; the others are not
+    /// affected. Each `old` must be a different image, with its creation
+    /// transition handed to the card (module doc).
+    pub fn begin(
+        &self,
+        cx: &ResidencyCtx<'_>,
+        jobs: Vec<(&Texture, Prepared)>,
+    ) -> Vec<Result<Swap>> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        // Read before `run_item`: everything handed so far is in what the
+        // copies wait for (the item clamps it to what was handed).
+        let after = cx.run.submitted();
+        let mut tickets: Vec<Ticket> = Vec::new();
+        let mut rest: Vec<Vec<u32>> = vec![Vec::new(); jobs.len()];
+        let mut failed: Vec<Option<Error>> = vec![None; jobs.len()];
+        let ran = cx.run.run_item(after, &mut |d, cb| {
+            record_batch(d, cb, cx, &jobs, &mut tickets, &mut rest, &mut failed)
+        });
+        let e_copy = match ran {
+            Ok(e) => e,
+            Err(e) => {
+                // The item did not go out (or the device is lost for good):
+                // no new image was used by the card.
+                cx.ring.cancel(&tickets);
+                return jobs
+                    .into_iter()
+                    .map(|(_, p)| {
+                        free_now(cx, p.new);
+                        Err(e.clone())
+                    })
+                    .collect();
+            }
+        };
+        if !tickets.is_empty() {
+            cx.ring.commit(&tickets, e_copy);
+        }
+        jobs.into_iter()
+            .zip(rest)
+            .zip(failed)
+            .map(|(((_, p), rest), failed)| {
+                if let Some(e) = failed {
+                    // The item went out with whatever was recorded before the
+                    // error: the image waits for it.
+                    crate::tex::retire_image(
+                        p.new, cx.dev, cx.views, cx.heap, cx.arena, cx.retire, e_copy,
+                    );
+                    return Err(e);
+                }
+                let uploaded = p.wanted.into_iter().filter(|i| !rest.contains(i)).collect();
+                Ok(Swap {
+                    new: p.new,
+                    e_copy,
+                    uploaded,
+                    not_done: rest,
+                })
+            })
+            .collect()
+    }
+
+    /// A prepared job that will not be begun: its image never reached the
+    /// card and is destroyed now.
+    pub fn cancel(&self, cx: &ResidencyCtx<'_>, job: Prepared) {
+        free_now(cx, job.new);
     }
 
     /// Phase 2's end: `old` was replaced and re-pointed away from; `last` was
@@ -233,48 +351,26 @@ fn refuse_usage(old: &Texture) -> Result<()> {
     )))
 }
 
-/// Both phase-1s: the new image for `first..`, one item that transitions it,
-/// copies the levels both images hold (everything the old image has at or
-/// below `max(first, old.first_level)`) and uploads `wanted` from the title.
-fn swap(cx: &ResidencyCtx<'_>, old: &Texture, first: u32, wanted: Vec<u32>) -> Result<Swap> {
+/// A swap's first half ([`Residency::prepare_grow`] and the others): the new
+/// image for `first..` exists (no card item names it yet) and `wanted` are
+/// the subresources it gets from the title. Hand it to [`Residency::begin`]
+/// or [`Residency::cancel`]; dropping it leaks the image.
+pub struct Prepared {
+    pub new: Texture,
+    pub wanted: Vec<u32>,
+}
+
+/// The one result of a one-job [`Residency::begin`].
+fn one(mut r: Vec<Result<Swap>>) -> Result<Swap> {
+    debug_assert_eq!(r.len(), 1);
+    r.pop()
+        .unwrap_or_else(|| Err(Error::Other("no result for the swap".into())))
+}
+
+/// Every phase-1's first half: the new image for `first..`.
+fn prepare(cx: &ResidencyCtx<'_>, old: &Texture, first: u32, wanted: Vec<u32>) -> Result<Prepared> {
     let new = crate::tex::create_levels(cx.dev, cx.arena, old.id, &old.desc, first)?;
-    // Read before `run_item`: everything handed so far is in what the copy
-    // waits for (the item clamps it to what was handed).
-    let after = cx.run.submitted();
-    let mut tickets: Vec<Ticket> = Vec::new();
-    let mut rest: Vec<u32> = Vec::new();
-    let mut failed: Option<Error> = None;
-    let ran = cx.run.run_item(after, &mut |d, cb| {
-        if let Err(e) = record_swap(d, cb, cx, old, &new, &wanted, &mut tickets, &mut rest) {
-            failed = Some(e);
-        }
-    });
-    let e_copy = match ran {
-        Ok(e) => e,
-        Err(e) => {
-            // The item did not go out (or the device is lost for good): the
-            // image was never used by the card.
-            cx.ring.cancel(&tickets);
-            free_now(cx, new);
-            return Err(e);
-        }
-    };
-    if !tickets.is_empty() {
-        cx.ring.commit(&tickets, e_copy);
-    }
-    if let Some(e) = failed {
-        // The item went out with whatever was recorded before the error: the
-        // image waits for it.
-        crate::tex::retire_image(new, cx.dev, cx.views, cx.heap, cx.arena, cx.retire, e_copy);
-        return Err(e);
-    }
-    let uploaded = wanted.into_iter().filter(|i| !rest.contains(i)).collect();
-    Ok(Swap {
-        new,
-        e_copy,
-        uploaded,
-        not_done: rest,
-    })
+    Ok(Prepared { new, wanted })
 }
 
 /// Destroys an image and frees its place now: it never reached the card.
@@ -287,36 +383,40 @@ fn free_now(cx: &ResidencyCtx<'_>, t: Texture) {
         .free(&cx.dev.device, t.place);
 }
 
-/// What the item records (under the submitter's lock): see the module doc.
-#[allow(clippy::too_many_arguments)]
-fn record_swap(
+/// What the batch's item records (under the submitter's lock): see the
+/// module doc and [`Residency::begin`]. `rest[i]` and `failed[i]` are job
+/// `i`'s not-done subresources and recording error.
+fn record_batch(
     d: &ash::Device,
     cb: vk::CommandBuffer,
     cx: &ResidencyCtx<'_>,
-    old: &Texture,
-    new: &Texture,
-    wanted: &[u32],
+    jobs: &[(&Texture, Prepared)],
     tickets: &mut Vec<Ticket>,
-    rest: &mut Vec<u32>,
-) -> Result<()> {
-    let aspect = crate::tex::image_aspect(new.format);
-    // The new image: UNDEFINED -> GENERAL, and everything the old image's
-    // earlier writes did, visible to the copies' reads.
-    let range = vk::ImageSubresourceRange::default()
-        .aspect_mask(aspect)
-        .base_mip_level(0)
-        .level_count(vk::REMAINING_MIP_LEVELS)
-        .base_array_layer(0)
-        .layer_count(vk::REMAINING_ARRAY_LAYERS);
-    let image_barriers = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .src_access_mask(vk::AccessFlags2::empty())
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .image(new.image)
-        .subresource_range(range)];
+    rest: &mut [Vec<u32>],
+    failed: &mut [Option<Error>],
+) {
+    // Every new image: UNDEFINED -> GENERAL, and everything the old images'
+    // earlier writes did, visible to the copies' reads. One barrier.
+    let image_barriers: Vec<vk::ImageMemoryBarrier2<'static>> = jobs
+        .iter()
+        .map(|(_, p)| {
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(crate::tex::image_aspect(p.new.format))
+                .base_mip_level(0)
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .base_array_layer(0)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS);
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::empty())
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(p.new.image)
+                .subresource_range(range)
+        })
+        .collect();
     let memory_barriers = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -332,12 +432,16 @@ fn record_swap(
         )
     };
 
-    // The levels both images hold, one region each, all layers.
-    let three_d = old.desc.image_type == vk::ImageType::TYPE_3D;
-    let layers = if three_d { 1 } else { old.desc.layers };
-    let from = old.first_level.max(new.first_level);
-    let regions: Vec<vk::ImageCopy2<'static>> = (from..old.desc.mips)
-        .map(|level| {
+    // Each job's levels both images hold, one region each, all layers.
+    let mut regions: Vec<vk::ImageCopy2<'static>> = Vec::new();
+    for (old, p) in jobs {
+        let new = &p.new;
+        let aspect = crate::tex::image_aspect(new.format);
+        let three_d = old.desc.image_type == vk::ImageType::TYPE_3D;
+        let layers = if three_d { 1 } else { old.desc.layers };
+        let from = old.first_level.max(new.first_level);
+        regions.clear();
+        regions.extend((from..old.desc.mips).map(|level| {
             let at = |v: u32| (v >> level.min(31)).max(1);
             let layers_at = |mip: u32| {
                 vk::ImageSubresourceLayers::default()
@@ -354,24 +458,39 @@ fn record_swap(
                     height: at(old.desc.extent.height),
                     depth: at(old.desc.extent.depth),
                 })
-        })
-        .collect();
-    if !regions.is_empty() {
-        let info = vk::CopyImageInfo2::default()
-            .src_image(old.image)
-            .src_image_layout(vk::ImageLayout::GENERAL)
-            .dst_image(new.image)
-            .dst_image_layout(vk::ImageLayout::GENERAL)
-            .regions(&regions);
-        // SAFETY: both images are ours and alive until the epoch this item
-        // signals (the old one until `last`); `cb` is recording.
-        unsafe { d.cmd_copy_image2(cb, &info) };
+        }));
+        if !regions.is_empty() {
+            let info = vk::CopyImageInfo2::default()
+                .src_image(old.image)
+                .src_image_layout(vk::ImageLayout::GENERAL)
+                .dst_image(new.image)
+                .dst_image_layout(vk::ImageLayout::GENERAL)
+                .regions(&regions);
+            // SAFETY: both images are ours and alive until the epoch this
+            // item signals (each old one until its `last`); `cb` is recording.
+            unsafe { d.cmd_copy_image2(cb, &info) };
+        }
     }
 
-    // The levels only the new image holds, from the title (a grow). The
-    // upload's own barriers order it after the copies.
-    if !wanted.is_empty() {
-        *rest = crate::tex::record_upload(d, cb, cx.ring, cx.engine, new, wanted, tickets)?;
+    // The levels only a new image holds, from the title (the grows): each
+    // job staged on its own (an error is that job's), then one emit for all
+    // of them. The uploads' own barriers order them after the copies.
+    let use_gpu = crate::tex::gpu_detile_ready(d);
+    let mut staged = Vec::new();
+    for (i, (_, p)) in jobs.iter().enumerate() {
+        if p.wanted.is_empty() {
+            continue;
+        }
+        match crate::tex::prepare_upload_ring(cx.ring, cx.engine, use_gpu, &p.new, &p.wanted) {
+            Ok(up) => {
+                rest[i] = up.uploaded().not_done;
+                staged.push(up);
+            }
+            Err(e) => failed[i] = Some(e),
+        }
+    }
+    if !staged.is_empty() {
+        crate::tex::emit_uploads(d, cb, &staged, tickets);
     }
     // Everything this item wrote, visible to all later commands (the
     // timeline signal orders the other queues).
@@ -382,5 +501,4 @@ fn record_swap(
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     // SAFETY: `cb` is recording.
     unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after)) };
-    Ok(())
 }

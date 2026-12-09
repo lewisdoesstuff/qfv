@@ -487,6 +487,13 @@ fn the_backlog_is_logged_at_most_once_a_second() {
     card.clock_ms.fetch_add(5000, Relaxed);
     t.residency_step(BIG);
     assert_eq!(t.backlog_logged_ms.load(Relaxed), first + 1000);
+    // vk-residency-opt: the two lines logged read their counters directly;
+    // neither asked the card for its source counters (a walk of the whole
+    // guard table on the real card, ~6 ms in WPR 1763).
+    assert_eq!(card.source_counter_calls.load(Relaxed), 0);
+    // `counters()` itself still does.
+    t.counters();
+    assert_eq!(card.source_counter_calls.load(Relaxed), 1);
 }
 
 #[test]

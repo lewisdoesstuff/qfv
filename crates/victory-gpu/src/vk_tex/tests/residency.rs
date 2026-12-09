@@ -262,28 +262,31 @@ fn a_dirty_mark_in_the_window_reaches_the_new_image() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
     let id = a.texture_id();
-    let (r1, r2) = (sub_range(&a, 1), sub_range(&a, 3));
+    // vk-residency-batch: subresources the old image holds (it holds 2..;
+    // a level it does not hold is dropped by the hook, see
+    // `a_dirty_mark_of_a_level_the_image_does_not_hold_is_not_uploaded`).
+    let (r1, r2) = (sub_range(&a, 2), sub_range(&a, 3));
     let old = image_of(&a);
     used(&t, &card, &a, 100);
     t.residency_step(BIG); // phase 1
-    // The title writes subresource 1 between phase 1 and the re-point: the
+    // The title writes subresource 2 between phase 1 and the re-point: the
     // release hook uploads it to the image the texture names, the old one.
     t.on_release_with(&rec(), &[(id, r1)], &mut Vec::new());
-    assert_eq!(uploads_to(&card, old), vec![vec![1]]);
+    assert_eq!(uploads_to(&card, old), vec![vec![2]]);
     *card.reached_to.lock().unwrap() = e(10);
     t.residency_step(BIG); // phase 2
     let new = image_of(&a);
     assert_ne!(new, old);
     // The copy may have carried the bytes from before that upload: the next
-    // release uploads subresource 1 to the new image, once.
+    // release uploads subresource 2 to the new image, once.
     t.on_release_with(&rec(), &[], &mut Vec::new());
-    assert_eq!(uploads_to(&card, new), vec![vec![1]], "the mark reached it");
+    assert_eq!(uploads_to(&card, new), vec![vec![2]], "the mark reached it");
     t.on_release_with(&rec(), &[], &mut Vec::new());
     assert_eq!(uploads_to(&card, new).len(), 1, "and only once");
     // A mark after the swap goes to the new image the ordinary way, with
     // nothing else added.
     t.on_release_with(&rec(), &[(id, r2)], &mut Vec::new());
-    assert_eq!(uploads_to(&card, new), vec![vec![1], vec![3]]);
+    assert_eq!(uploads_to(&card, new), vec![vec![2], vec![3]]);
 }
 
 #[test]
@@ -296,18 +299,19 @@ fn a_mark_made_before_phase_one_and_delivered_after_it_reaches_the_new_image() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 1);
     let id = a.texture_id();
-    let made_before = sub_range(&a, 0); // the title wrote it; no release yet
+    // A level the old image holds (1..): the copy carries it.
+    let made_before = sub_range(&a, 1); // the title wrote it; no release yet
     let old = image_of(&a);
     used(&t, &card, &a, 100);
     t.residency_step(BIG); // phase 1, before any release
     t.on_release_with(&rec(), &[(id, made_before)], &mut Vec::new()); // first release
     t.on_release_with(&rec(), &[], &mut Vec::new()); // a second, nothing new
-    assert_eq!(uploads_to(&card, old), vec![vec![0]]);
+    assert_eq!(uploads_to(&card, old), vec![vec![1]]);
     *card.reached_to.lock().unwrap() = e(10);
     t.residency_step(BIG); // phase 2
     let new = image_of(&a);
     t.on_release_with(&rec(), &[], &mut Vec::new());
-    assert_eq!(uploads_to(&card, new), vec![vec![0]]);
+    assert_eq!(uploads_to(&card, new), vec![vec![1]]);
 }
 
 #[test]
@@ -316,22 +320,23 @@ fn not_done_pending_subresources_count_as_outstanding() {
     let a = partial(&t, &card, 1, 2);
     let id = a.texture_id();
     let old = image_of(&a);
-    // Before phase 1: a release dirties subresource 1; its page is the
-    // card's, so `record_upload` returns it not done. It is pending (retried
-    // at the next release) and the old image does not hold its bytes.
-    *card.not_done.lock().unwrap() = vec![1];
-    t.on_release_with(&rec(), &[(id, sub_range(&a, 1))], &mut Vec::new());
+    // Before phase 1: a release dirties subresource 2 (a level the image
+    // holds); its page is the card's, so `record_upload` returns it not
+    // done. It is pending (retried at the next release) and the old image
+    // does not hold its bytes.
+    *card.not_done.lock().unwrap() = vec![2];
+    t.on_release_with(&rec(), &[(id, sub_range(&a, 2))], &mut Vec::new());
     card.not_done.lock().unwrap().clear();
     used(&t, &card, &a, 100);
-    t.residency_step(BIG); // phase 1: the copy carries stale bytes for 1
+    t.residency_step(BIG); // phase 1: the copy carries stale bytes for 2
     *card.reached_to.lock().unwrap() = e(10);
     t.residency_step(BIG); // phase 2, no release in between
     let new = image_of(&a);
     // The still-outstanding subresource goes to the NEW image: retried
     // against it, not lost with the old one.
     t.on_release_with(&rec(), &[], &mut Vec::new());
-    assert_eq!(uploads_to(&card, old), vec![vec![1]], "only the first try");
-    assert_eq!(uploads_to(&card, new), vec![vec![1]]);
+    assert_eq!(uploads_to(&card, old), vec![vec![2]], "only the first try");
+    assert_eq!(uploads_to(&card, new), vec![vec![2]]);
     t.on_release_with(&rec(), &[], &mut Vec::new());
     assert_eq!(uploads_to(&card, new).len(), 1, "done once");
 }
@@ -651,8 +656,9 @@ fn an_upload_ordered_before_the_copy_is_not_repeated() {
     let a = partial(&t, &card, 1, 2);
     let id = a.texture_id();
     let old = image_of(&a);
-    t.on_release_with(&rec(), &[(id, sub_range(&a, 0))], &mut Vec::new());
-    assert_eq!(uploads_to(&card, old), vec![vec![0]]);
+    // A level the old image holds (2..).
+    t.on_release_with(&rec(), &[(id, sub_range(&a, 2))], &mut Vec::new());
+    assert_eq!(uploads_to(&card, old), vec![vec![2]]);
     used(&t, &card, &a, 100);
     t.residency_step(BIG); // phase 1
     *card.reached_to.lock().unwrap() = e(10);
@@ -674,23 +680,25 @@ fn a_release_that_lands_while_phase_one_runs_is_in_the_window() {
     let a = partial(&t, &card, 1, 2);
     let id = a.texture_id();
     let old = image_of(&a);
-    let r1 = sub_range(&a, 1);
+    // One level the old image holds (2) and one it does not (1): the hook
+    // uploads 2 to it and drops 1; the window has both.
+    let (r1, r2) = (sub_range(&a, 1), sub_range(&a, 2));
     let t2 = t.clone();
     *card.during_begin.lock().unwrap() = Some(Box::new(move || {
-        t2.on_release_with(&rec(), &[(id, r1)], &mut Vec::new());
+        t2.on_release_with(&rec(), &[(id, r1), (id, r2)], &mut Vec::new());
     }));
     used(&t, &card, &a, 100);
     t.residency_step(BIG);
     assert_eq!(
         uploads_to(&card, old),
-        vec![vec![1]],
+        vec![vec![2]],
         "it went to the old image"
     );
     *card.reached_to.lock().unwrap() = e(10);
     t.residency_step(BIG);
     let new = image_of(&a);
     t.on_release_with(&rec(), &[], &mut Vec::new());
-    assert_eq!(uploads_to(&card, new), vec![vec![1]]);
+    assert_eq!(uploads_to(&card, new), vec![vec![1, 2]]);
 }
 
 #[test]
@@ -847,7 +855,7 @@ fn a_list_that_recorded_against_the_old_image_keeps_it_alive_until_it_retires() 
 
 #[test]
 fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card() {
-    // The seam's real half: `swap_begin` over a `SubmitHandle` item, `reached`,
+    // The seam's real half: `swap_prepare` and `swaps_begin` over a `SubmitHandle` item, `reached`,
     // the swap, `retire_replaced` through the dead queue and the retire queue,
     // `policy.set_resident`; vkdesc's `repoint` of a key no slot names is a
     // no-op here (its own tests move slots). The mechanism's bytes are
@@ -1112,7 +1120,7 @@ fn a_shrink_of_a_storage_texture_is_refused_counted_and_leaves_its_slots_alone()
 fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
     // The real half: `tex::create` does not track a storage texture, a swap
     // asked for anyway is refused by the step before the prelude check (and
-    // counted), and the card's own `swap_begin` refuses it too.
+    // counted), and the card's own `swap_prepare` refuses it too.
     let backend = real_backend();
     let t = Textures::new();
     let card: Arc<dyn TexCard> = Arc::new(BackendTexCard::new(backend));
@@ -1147,7 +1155,7 @@ fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
     );
     assert_eq!(t.pending_swaps(), 0);
     let err = card
-        .swap_begin(&vt.texture(), 2)
+        .swap_prepare(&vt.texture(), 2, false)
         .err()
         .expect("the card refuses it as well");
     assert!(err.contains("usage"), "{err}");
@@ -1201,4 +1209,319 @@ fn xlat2_texture_entries_drop_on_a_swap_or_a_release_of_their_own_texture() {
     assert!(!kept_b.holds_for(&b2), "the key's next texture");
     assert!(again.holds_for(&a), "another key's release");
     assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+// ---- vk-residency-batch: one card item a step ----
+
+/// The jobs in each `swaps_begin` call (card item) so far.
+fn items_begun(card: &FakeCard) -> Vec<usize> {
+    card.begin_items.lock().unwrap().clone()
+}
+
+#[test]
+fn a_step_begins_all_its_swaps_on_one_card_item() {
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=5).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    let olds: Vec<u64> = all.iter().map(|a| image_of(a)).collect();
+    let r = t.residency_step(BIG);
+    assert_eq!(r.grows, 5, "{r:?}");
+    assert_eq!(items_begun(&card), vec![5], "one item for the five swaps");
+    // Each its own new image, in the order the step queued them, all at the
+    // item's epoch.
+    let b = begins(&card);
+    assert_eq!(b.len(), 5);
+    let mut news: Vec<u64> = b.iter().map(|x| x.3).collect();
+    news.dedup();
+    assert_eq!(news.len(), 5);
+    {
+        let r = lock(&t.resid);
+        assert_eq!(r.pending.len(), 5);
+        assert!(
+            r.pending
+                .iter()
+                .all(|p| p.new.is_some() && p.e_copy == e(10))
+        );
+    }
+    // Not reached: nothing finishes, and no item is run for the waiting ones.
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    assert_eq!(items_begun(&card), vec![5], "an empty batch runs no item");
+    // Reached: all five finish, each on its new image.
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 5);
+    for (a, old) in all.iter().zip(&olds) {
+        assert_ne!(image_of(a), *old);
+        assert_eq!(a.first_level(), 0);
+    }
+    let c = t.counters();
+    assert_eq!((c.swaps_grown, c.swaps_finished, c.swaps_failed), (5, 5, 0));
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+fn the_items_budget_still_caps_the_swaps_a_batched_step_starts() {
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=5).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    assert_eq!(t.residency_step(items(2)).grows, 2);
+    assert_eq!(t.residency_step(items(2)).grows, 2);
+    assert_eq!(t.residency_step(items(2)).grows, 1);
+    assert_eq!(items_begun(&card), vec![2, 2, 1]);
+}
+
+#[test]
+fn a_single_swap_begins_on_its_own_item_as_before() {
+    // `start_swap` (and `VICTORY_VK_RESID_BATCH=0`'s immediate batch) runs
+    // one item a swap, with the result of that item.
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=3).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        assert!(matches!(
+            t.start_swap(&*card, a.texture_id(), 0, 0),
+            Started::Yes
+        ));
+    }
+    assert_eq!(items_begun(&card), vec![1, 1, 1]);
+    // The immediate batch is what the escape hatch makes for a step.
+    let b = partial(&t, &card, 4, 2);
+    let mut batch = SwapBatch::new(true);
+    assert!(matches!(
+        t.queue_swap(&*card, b.texture_id(), 0, 0, false, &mut batch),
+        Started::Yes
+    ));
+    assert_eq!(batch.len(), 0, "begun at once");
+    assert_eq!(items_begun(&card), vec![1, 1, 1, 1]);
+    // A deferred batch holds the job until its flush.
+    let c = partial(&t, &card, 5, 2);
+    let mut batch = SwapBatch::new(false);
+    assert!(matches!(
+        t.queue_swap(&*card, c.texture_id(), 0, 0, false, &mut batch),
+        Started::Yes
+    ));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(t.pending_swaps(), 5);
+    assert!(
+        lock(&t.resid)
+            .pending
+            .iter()
+            .any(|p| p.id == c.texture_id() && p.new.is_none()),
+        "queued: the entry has no image yet"
+    );
+    let out = t.flush_swaps(&*card, &mut batch);
+    assert!(matches!(out.as_slice(), [Started::Yes]));
+    assert_eq!(items_begun(&card), vec![1, 1, 1, 1, 1]);
+    assert!(lock(&t.resid).pending.iter().all(|p| p.new.is_some()));
+}
+
+#[test]
+fn an_item_that_does_not_go_out_fails_every_job_of_the_batch() {
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=3).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    let olds: Vec<u64> = all.iter().map(|a| image_of(a)).collect();
+    card.fail_item.store(true, Relaxed);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.failed), (3, 3), "{r:?}");
+    assert_eq!(items_begun(&card), vec![3]);
+    // Every new image was destroyed at once, no entry is left, nothing is
+    // counted as begun, and the textures keep their images.
+    assert_eq!(card.freed_now.lock().unwrap().len(), 3);
+    assert_eq!(t.pending_swaps(), 0);
+    let c = t.counters();
+    assert_eq!((c.swaps_failed, c.swaps_grown), (3, 0));
+    for (a, old) in all.iter().zip(&olds) {
+        assert_eq!(image_of(a), *old);
+        assert_eq!(a.first_level(), 2);
+    }
+    // The card works again: a later use grows them, on one item.
+    card.fail_item.store(false, Relaxed);
+    for a in &all {
+        used(&t, &card, a, 101);
+    }
+    assert_eq!(t.residency_step(BIG).grows, 3);
+    assert_eq!(items_begun(&card), vec![3, 3]);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+fn a_job_whose_recording_failed_leaves_the_others_of_its_batch() {
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=3).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    let bad = all[1].texture_id();
+    *card.fail_job.lock().unwrap() = Some(bad);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.failed), (3, 1), "{r:?}");
+    assert_eq!(items_begun(&card), vec![3]);
+    // The failed job's image waits for the item (retired at E_copy); its
+    // entry is gone; the two others are pending on the same item.
+    let bad_new = begins(&card)
+        .into_iter()
+        .find(|b| b.0 == bad)
+        .expect("begun")
+        .3;
+    assert!(
+        card.retired_images
+            .lock()
+            .unwrap()
+            .contains(&(bad_new, e(10)))
+    );
+    assert_eq!(t.pending_swaps(), 2);
+    assert!(!t.has_pending(bad));
+    *card.fail_job.lock().unwrap() = None;
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 2);
+    assert_eq!(all[0].first_level(), 0);
+    assert_eq!(all[1].first_level(), 2, "left as it was");
+    assert_eq!(all[2].first_level(), 0);
+    let c = t.counters();
+    assert_eq!((c.swaps_failed, c.swaps_grown, c.swaps_finished), (1, 2, 2));
+}
+
+#[test]
+fn a_release_while_queued_retires_the_new_image_and_keeps_the_old_until_e_copy() {
+    // A texture released between its job's queueing and the batch's item:
+    // its `last` was read before the item went out, so the old image must
+    // still wait for E_copy (the copy reads it), and the new image retires
+    // once the item is in what was submitted.
+    let (t, card) = setup();
+    card.set_epoch(3);
+    let a = partial(&t, &card, 1, 2);
+    let b = partial(&t, &card, 2, 2);
+    used(&t, &card, &a, 100);
+    used(&t, &card, &b, 100);
+    let old_a = image_of(&a);
+    let id_a = a.texture_id();
+    drop(a);
+    // Released while the step's batch holds its job: the fake runs this
+    // inside `swaps_begin`, after the item is recorded and before the
+    // results are filled in (the same window as a release just before it).
+    let t2 = t.clone();
+    *card.during_begin.lock().unwrap() = Some(Box::new(move || {
+        assert!(t2.release(&key(1), || {}, || {}, || {}));
+    }));
+    let r = t.residency_step(BIG);
+    assert_eq!(r.grows, 2, "{r:?}");
+    assert_eq!(items_begun(&card), vec![2]);
+    let new_a = begins(&card)
+        .into_iter()
+        .find(|x| x.0 == id_a)
+        .expect("begun")
+        .3;
+    // The step drained the dead queue: the old image retires at E_copy (not
+    // the release's e(3)), the new one at `submitted()` after the item.
+    let got = card.retired_images.lock().unwrap().clone();
+    assert!(got.contains(&(old_a, e(10))), "{got:?}");
+    assert!(got.contains(&(new_a, e(3))), "{got:?}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(t.pending_swaps(), 1, "b's swap");
+    assert_eq!(t.counters().retired_replaced, 1);
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 1);
+    assert_eq!(b.first_level(), 0);
+    let c = t.counters();
+    assert_eq!((c.live, c.dead_depth), (1, 0));
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+fn the_pressure_shrinks_of_one_step_share_one_item() {
+    let (t, card) = setup();
+    // Five textures holding every level, unused for longer than the
+    // eviction's minimum age, under pressure: their shrinks are one batch.
+    let all: Vec<_> = (1..=5).map(|n| partial(&t, &card, n, 0)).collect();
+    card.policy
+        .stamp(&all.iter().map(|a| a.texture_id()).collect::<Vec<_>>(), 10);
+    // The policy's clock: a warm texture used just now.
+    let warm = partial(&t, &card, 6, 0);
+    card.policy
+        .stamp(&[warm.texture_id()], 10 + EVICT_MIN_AGE + 50);
+    card.pressure.store(1 << 40, Relaxed);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.shrinks, 5, "{r:?}");
+    assert_eq!(items_begun(&card), vec![r.shrinks], "one item");
+    *card.reached_to.lock().unwrap() = e(10);
+    card.pressure.store(0, Relaxed);
+    assert_eq!(t.residency_step(BIG).finished, r.shrinks);
+}
+
+// ---- vk-residency-batch: levels the image does not hold ----
+
+#[test]
+fn a_dirty_mark_of_a_level_the_image_does_not_hold_is_not_uploaded() {
+    // Run 1767: a texture holding from level 4 had level 0 "uploaded" 185
+    // times in 10 s (nothing was sent, but it counted as an upload and the
+    // re-upload heuristics took it for a hot texture). The hook drops such
+    // levels before staging.
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    let old = image_of(&a);
+    let before = t.counters();
+    for _ in 0..3 {
+        t.on_release_with(
+            &rec(),
+            &[(id, sub_range(&a, 0)), (id, sub_range(&a, 1))],
+            &mut Vec::new(),
+        );
+    }
+    assert!(uploads_to(&card, old).is_empty(), "nothing staged");
+    let c = t.counters();
+    assert_eq!(c.hook_uploads, before.hook_uploads, "no upload counted");
+    assert_eq!(c.done_subs, before.done_subs);
+    assert_eq!(t.counts.unheld_drops.load(Relaxed), 6);
+    assert_eq!(a.reup_count.load(Relaxed), 0, "not a hot texture");
+    assert!(
+        !lock(&t.table).pending.contains_key(&id),
+        "nothing is left to retry"
+    );
+    // The source was guarded again all the same (the next store faults).
+    assert!(rearms_of(&card, id) >= 3);
+    // A held level in the same mark is uploaded, the unheld one dropped.
+    t.on_release_with(
+        &rec(),
+        &[(id, sub_range(&a, 0)), (id, sub_range(&a, 3))],
+        &mut Vec::new(),
+    );
+    assert_eq!(uploads_to(&card, old), vec![vec![3]]);
+    assert_eq!(t.counts.unheld_drops.load(Relaxed), 7);
+}
+
+#[test]
+fn a_dropped_level_reaches_a_grow_through_the_title_bytes_or_the_window() {
+    // A level dropped before any grow is read from the title by the grow's
+    // own upload (its job is recorded after the hook call); a level dropped
+    // while a grow is pending is in the window and uploaded to the new
+    // image after the swap.
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    // Before the grow: dropped, and nothing outstanding afterwards.
+    t.on_release_with(&rec(), &[(id, sub_range(&a, 0))], &mut Vec::new());
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG); // phase 1: the grow uploads 0 and 1 itself
+    let grown: Vec<u32> = begins(&card).iter().map(|b| b.2).collect();
+    assert_eq!(grown, vec![0]);
+    // While pending: level 1 dirtied again, dropped from the old image.
+    let old = image_of(&a);
+    t.on_release_with(&rec(), &[(id, sub_range(&a, 1))], &mut Vec::new());
+    assert!(uploads_to(&card, old).is_empty());
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG); // phase 2
+    let new = image_of(&a);
+    assert_ne!(new, old);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(
+        uploads_to(&card, new),
+        vec![vec![1]],
+        "the window carried it; the level dropped before the grow is not repeated"
+    );
 }
