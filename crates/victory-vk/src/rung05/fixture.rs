@@ -791,14 +791,14 @@ impl Fixture {
     // ---- lists ----------------------------------------------------------------------
 
     /// A recorder on the backend's device, arenas, value writer and heaps.
-    pub fn recorder(&self) -> Recorder {
+    pub fn recorder(&self) -> Box<Recorder> {
         let b = self.s.backend;
         Recorder::begin(&b.dev, &b.arenas, &b.writer, b.heap.addrs(&b.samplers))
             .expect("Recorder::begin")
     }
 
     /// Finishes `rec` and submits it as one list on `queue`, in a new frame.
-    pub fn submit(&self, queue: QueueKind, rec: Recorder) -> GpuEpoch {
+    pub fn submit(&self, queue: QueueKind, rec: Box<Recorder>) -> GpuEpoch {
         let list = rec.finish().expect("Recorder::finish");
         let frame = self.s.frame.fetch_add(1, Ordering::Relaxed) + 1;
         let b = self.s.backend;
@@ -813,7 +813,7 @@ impl Fixture {
     /// a compute list, call [`Fixture::submit`] once per queue, or
     /// `backend().submit.submit` directly with this fixture's frame counter
     /// ([`Fixture::next_frame`]).
-    pub fn submit_lists(&self, queue: QueueKind, recs: Vec<Recorder>) -> GpuEpoch {
+    pub fn submit_lists(&self, queue: QueueKind, recs: Vec<Box<Recorder>>) -> GpuEpoch {
         let lists: Vec<_> = recs
             .into_iter()
             .map(|r| r.finish().expect("Recorder::finish"))

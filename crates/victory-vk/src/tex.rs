@@ -2727,7 +2727,7 @@ mod tests {
 
         /// A recorder whose first command is a full barrier, so the writes of
         /// every earlier (waited-for) submission are visible to it.
-        fn recorder(&self, dev: &Device) -> Recorder {
+        fn recorder(&self, dev: &Device) -> Box<Recorder> {
             let mut r = Recorder::begin(
                 dev,
                 &self.arenas,
