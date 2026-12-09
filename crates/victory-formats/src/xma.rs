@@ -102,6 +102,71 @@ impl Cursor<'_> {
     fn bits(&mut self, n: u32) -> Option<u32> {
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
+
+    /// Copies the next `n` bits to `out` (zeroed, MSB first) from bit 0 on:
+    /// what `n` calls of [`Cursor::bit`] give, a packet's run at a time
+    /// instead of a bit at a time. `None` where one of them would be `None`.
+    fn copy(&mut self, out: &mut [u8], n: usize) -> Option<()> {
+        let mut done = 0;
+        while done < n {
+            if self.pos.is_multiple_of(PACKET_BITS) {
+                // [`Cursor::bit`]'s jump, made before the run's first bit.
+                let previous = self.pos / PACKET_BITS;
+                if previous > 0 {
+                    let skip = packet(self.data, previous - 1)?.skip as usize;
+                    self.pos = (previous + skip) * PACKET_BITS;
+                }
+                self.pos += HEADER_BITS;
+            }
+            let run = (PACKET_BITS - self.pos % PACKET_BITS).min(n - done);
+            // Every bit of the run must be in the buffer.
+            if (self.pos + run - 1) / 8 >= self.data.len() {
+                return None;
+            }
+            copy_bits(self.data, self.pos, out, done, run);
+            self.pos += run;
+            done += run;
+        }
+        Some(())
+    }
+}
+
+/// The 32 bits of `data` from bit `pos` on, MSB first; bytes past the end
+/// read as zero.
+fn peek32_at(data: &[u8], pos: usize) -> u32 {
+    let byte = pos / 8;
+    if let Some(b) = data.get(byte..byte + 8) {
+        let v = u64::from_be_bytes(b.try_into().unwrap());
+        return ((v << (pos % 8)) >> 32) as u32;
+    }
+    let mut v = 0u64;
+    for i in 0..5 {
+        v = v << 8 | *data.get(byte + i).unwrap_or(&0) as u64;
+    }
+    (v << (24 + pos % 8) >> 32) as u32
+}
+
+/// ORs `n` bits of `src` from bit `from` into `dst` from bit `to` (MSB
+/// first). The bits of `dst` there must be zero, and every bit read in
+/// `src` and written in `dst` inside its slice.
+fn copy_bits(src: &[u8], mut from: usize, dst: &mut [u8], mut to: usize, mut n: usize) {
+    while n > 0 {
+        let k = n.min(32);
+        let mut v = peek32_at(src, from);
+        if k < 32 {
+            v &= !(u32::MAX >> k);
+        }
+        // The k bits at bit `to % 8` of a 40-bit window from byte `to / 8`.
+        let w = ((v as u64) << 32) >> (to % 8);
+        for (i, byte) in w.to_be_bytes()[..5].iter().enumerate() {
+            if *byte != 0 {
+                dst[to / 8 + i] |= byte;
+            }
+        }
+        from += k;
+        to += k;
+        n -= k;
+    }
 }
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
@@ -114,9 +179,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let mut out = vec![0u8; bits.div_ceil(8)];
     let mut cursor = Cursor { data, pos: start };
-    for i in 0..bits {
-        out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
-    }
+    cursor.copy(&mut out, bits)?;
     let end = cursor.pos;
     let next = next_frame(data, start, end);
     Some(Frame {
@@ -168,13 +231,9 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline(always)]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
-        }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        peek32_at(self.data, self.pos)
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -205,10 +264,24 @@ impl Bits<'_> {
 
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
+///
+/// Reading takes the last code at or below the next 32 bits (a binary
+/// search of `codes`), first through `lut`, by the next [`LUT_BITS`] bits:
+/// where every 32-bit value with that prefix finds the same code, the entry
+/// is that code's length and symbol; else it narrows the search to the codes
+/// the prefix's lowest and highest values find. The same code for every
+/// input, valid or not (a code's search is monotonic in the input).
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// Per prefix: `length | (symbol + SYMBOL_BIAS) << 8`, or length 0 and
+    /// `lo << 8 | hi << 20`, the range of `codes` to search.
+    lut: Box<[u32]>,
 }
+
+const LUT_BITS: u32 = 10;
+/// Symbols are at least -60 (scale factor differences).
+const SYMBOL_BIAS: i32 = 64;
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
@@ -218,13 +291,38 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let find = |v: u32| codes.partition_point(|c| c.0 <= v) - 1;
+        let lut = (0..1u32 << LUT_BITS)
+            .map(|p| {
+                let (lo, hi) = (
+                    find(p << (32 - LUT_BITS)),
+                    find(((p + 1) << (32 - LUT_BITS)).wrapping_sub(1)),
+                );
+                let (_, len, symbol) = codes[lo];
+                let biased = symbol + SYMBOL_BIAS;
+                if lo == hi && len > 0 && (0..1 << 24).contains(&biased) {
+                    len as u32 | (biased as u32) << 8
+                } else {
+                    assert!(hi < 1 << 12, "VLC table too long for its lookup");
+                    (lo as u32) << 8 | (hi as u32) << 20
+                }
+            })
+            .collect();
+        Vlc { codes, lut }
     }
 
+    #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
+        let e = self.lut[(v >> (32 - LUT_BITS)) as usize];
+        let (len, symbol) = if e & 0xff != 0 {
+            (e & 0xff, (e >> 8) as i32 - SYMBOL_BIAS)
+        } else {
+            let (lo, hi) = ((e >> 8 & 0xfff) as usize, (e >> 20) as usize);
+            let i = lo + self.codes[lo..=hi].partition_point(|c| c.0 <= v) - 1;
+            let (_, len, symbol) = self.codes[i];
+            (len as u32, symbol)
+        };
         bits.pos += len as usize;
         symbol
     }
@@ -392,8 +490,122 @@ fn quant_step(exp: i32) -> f32 {
     }
 }
 
-/// In-place radix-2 forward DFT (`exp(-2πi nk/N)`).
+/// In-place radix-2 forward DFT (`exp(-2πi nk/N)`): [`fft_generic`]'s
+/// arithmetic, with its swaps and twiddles from a [`FftPlan`] for the
+/// transform's sizes (64, 128 and 256 points), so the same output bit for
+/// bit.
 fn fft(re: &mut [f64], im: &mut [f64]) {
+    let Some(plan) = fft_plan(re.len()) else {
+        return fft_generic(re, im);
+    };
+    let n = re.len();
+    let im = &mut im[..n];
+    for &(i, j) in &plan.swaps {
+        re.swap(i as usize, j as usize);
+        im.swap(i as usize, j as usize);
+    }
+    // The first stages with their sizes known, so they unroll.
+    fft_stage_fixed::<1>(re, im, plan);
+    fft_stage_fixed::<2>(re, im, plan);
+    fft_stage_fixed::<4>(re, im, plan);
+    let mut half = 8;
+    while half < n {
+        let (wr, wi) = (
+            &plan.tw_re[half - 1..2 * half - 1],
+            &plan.tw_im[half - 1..2 * half - 1],
+        );
+        for (re, im) in re
+            .chunks_exact_mut(2 * half)
+            .zip(im.chunks_exact_mut(2 * half))
+        {
+            let (ra, rb) = re.split_at_mut(half);
+            let (ia, ib) = im.split_at_mut(half);
+            for ((((ra, rb), ia), ib), (&cr, &ci)) in
+                ra.iter_mut().zip(rb).zip(ia).zip(ib).zip(wr.iter().zip(wi))
+            {
+                let (tr, ti) = (*rb * cr - *ib * ci, *rb * ci + *ib * cr);
+                (*rb, *ib) = (*ra - tr, *ia - ti);
+                (*ra, *ia) = (*ra + tr, *ia + ti);
+            }
+        }
+        half <<= 1;
+    }
+}
+
+/// One stage of [`fft`], of blocks of `2H` points (`2H` at most the size).
+#[inline(always)]
+fn fft_stage_fixed<const H: usize>(re: &mut [f64], im: &mut [f64], plan: &FftPlan) {
+    let wr: &[f64; H] = plan.tw_re[H - 1..2 * H - 1].try_into().unwrap();
+    let wi: &[f64; H] = plan.tw_im[H - 1..2 * H - 1].try_into().unwrap();
+    for (re, im) in re.chunks_exact_mut(2 * H).zip(im.chunks_exact_mut(2 * H)) {
+        let (ra, rb) = re.split_at_mut(H);
+        let (ia, ib) = im.split_at_mut(H);
+        for k in 0..H {
+            let (cr, ci) = (wr[k], wi[k]);
+            let (tr, ti) = (rb[k] * cr - ib[k] * ci, rb[k] * ci + ib[k] * cr);
+            (rb[k], ib[k]) = (ra[k] - tr, ia[k] - ti);
+            (ra[k], ia[k]) = (ra[k] + tr, ia[k] + ti);
+        }
+    }
+}
+
+/// [`fft_generic`]'s bit-reversal swaps and its twiddles for one size: the
+/// stage of `2h` points uses entries `h - 1..2h - 1`, each the value its
+/// recurrence (restarted at every block) reaches at that step.
+struct FftPlan {
+    swaps: Vec<(u16, u16)>,
+    tw_re: Vec<f64>,
+    tw_im: Vec<f64>,
+}
+
+impl FftPlan {
+    fn new(n: usize) -> FftPlan {
+        let mut swaps = Vec::new();
+        let mut j = 0;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                swaps.push((i as u16, j as u16));
+            }
+        }
+        let (mut tw_re, mut tw_im) = (Vec::new(), Vec::new());
+        let mut len = 2;
+        while len <= n {
+            let (ws, wc) = (-2.0 * std::f64::consts::PI / len as f64).sin_cos();
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
+            for _ in 0..len / 2 {
+                tw_re.push(cr);
+                tw_im.push(ci);
+                (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
+            }
+            len <<= 1;
+        }
+        FftPlan {
+            swaps,
+            tw_re,
+            tw_im,
+        }
+    }
+}
+
+fn fft_plan(n: usize) -> Option<&'static FftPlan> {
+    static P: OnceLock<[FftPlan; 3]> = OnceLock::new();
+    let p = P.get_or_init(|| [FftPlan::new(64), FftPlan::new(128), FftPlan::new(256)]);
+    match n {
+        64 => Some(&p[0]),
+        128 => Some(&p[1]),
+        256 => Some(&p[2]),
+        _ => None,
+    }
+}
+
+/// In-place radix-2 forward DFT (`exp(-2πi nk/N)`), any power of two.
+fn fft_generic(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     let mut j = 0;
     for i in 1..n {
@@ -1196,6 +1408,206 @@ mod tests {
                 "{exp}"
             );
         }
+    }
+
+    /// A small xorshift for the equivalence tests.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 11) as usize % n.max(1)
+        }
+    }
+
+    /// The bitstream peek as it was, a byte at a time.
+    fn peek32_bytewise(data: &[u8], pos: usize) -> u32 {
+        let mut v = 0u64;
+        let byte = pos / 8;
+        for i in 0..5 {
+            v = v << 8 | *data.get(byte + i).unwrap_or(&0) as u64;
+        }
+        (v << (24 + pos % 8) >> 32) as u32
+    }
+
+    #[test]
+    fn peek32_matches_the_bytewise_peek() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for len in 0..24 {
+            let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            for pos in 0..len * 8 + 72 {
+                assert_eq!(
+                    peek32_at(&data, pos),
+                    peek32_bytewise(&data, pos),
+                    "len {len} pos {pos}"
+                );
+            }
+        }
+    }
+
+    /// The code lookup gives the binary search's code (symbol and length)
+    /// for every prefix's lowest and highest input, at and around every
+    /// code, and for random inputs, in every table.
+    #[test]
+    fn vlc_lookup_matches_the_search() {
+        let c = codes();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for (name, vlc) in [
+            ("scale", &c.scale),
+            ("scale_rl", &c.scale_rl),
+            ("coef0", &c.coef[0]),
+            ("coef1", &c.coef[1]),
+            ("vec4", &c.vec4),
+            ("vec2", &c.vec2),
+            ("vec1", &c.vec1),
+        ] {
+            let search = |v: u32| {
+                let i = vlc.codes.partition_point(|c| c.0 <= v) - 1;
+                (vlc.codes[i].2, vlc.codes[i].1 as usize)
+            };
+            let lookup = |v: u32| {
+                let data = [v.to_be_bytes(), [0; 4]].concat();
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: 64,
+                };
+                (vlc.read(&mut b), b.pos)
+            };
+            let mut inputs = Vec::new();
+            for p in 0..1u32 << LUT_BITS {
+                inputs.push(p << (32 - LUT_BITS));
+                inputs.push(((p + 1) << (32 - LUT_BITS)).wrapping_sub(1));
+            }
+            for &(code, _, _) in &vlc.codes {
+                inputs.extend([code, code.wrapping_sub(1), code.wrapping_add(1)]);
+            }
+            inputs.extend((0..200_000).map(|_| rng.next() as u32));
+            for v in inputs {
+                assert_eq!(lookup(v), search(v), "{name} {v:#010x}");
+            }
+            // At a bit offset inside a longer stream too.
+            let data: Vec<u8> = (0..64).map(|_| rng.next() as u8).collect();
+            for pos in 0..64 * 8 {
+                let mut b = Bits {
+                    data: &data,
+                    pos,
+                    end: 64 * 8,
+                };
+                let symbol = vlc.read(&mut b);
+                let (want, len) = search(peek32_bytewise(&data, pos));
+                assert_eq!((symbol, b.pos), (want, pos + len), "{name} at {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn fft_plans_are_bit_exact() {
+        let mut rng = Rng(0xdead_beef_cafe_f00d);
+        for m in [2usize, 4, 32, 64, 128, 256, 512] {
+            for _ in 0..50 {
+                let re: Vec<f64> = (0..m).map(|_| (rng.next() as i64) as f64 / 1e15).collect();
+                let im: Vec<f64> = (0..m).map(|_| (rng.next() as i64) as f64 / 1e15).collect();
+                let (mut a_re, mut a_im) = (re.clone(), im.clone());
+                let (mut b_re, mut b_im) = (re, im);
+                fft(&mut a_re, &mut a_im);
+                fft_generic(&mut b_re, &mut b_im);
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&a_re), bits(&b_re), "m {m}");
+                assert_eq!(bits(&a_im), bits(&b_im), "m {m}");
+            }
+        }
+    }
+
+    /// `read_frame` as it was: the frame's bits one call of `Cursor::bit`
+    /// at a time.
+    fn read_frame_bitwise(data: &[u8], start: usize) -> Option<Frame> {
+        let mut cursor = Cursor { data, pos: start };
+        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            return None;
+        }
+        let mut out = vec![0u8; bits.div_ceil(8)];
+        let mut cursor = Cursor { data, pos: start };
+        for i in 0..bits {
+            out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
+        }
+        let end = cursor.pos;
+        let next = next_frame(data, start, end);
+        Some(Frame {
+            data: out,
+            bits,
+            start,
+            next,
+        })
+    }
+
+    /// Random buffers of packets (random headers, skips, lengths and
+    /// partial last packets), read from random and edge starts: the run
+    /// copy gives the bitwise reader's frame, or its `None`.
+    #[test]
+    fn read_frame_matches_the_bitwise_reader() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let mut frames = 0;
+        for round in 0..400 {
+            let packets = 1 + rng.below(5);
+            let mut data: Vec<u8> = (0..packets * PACKET_BYTES)
+                .map(|_| rng.next() as u8)
+                .collect();
+            for p in 0..packets {
+                // Mostly small skips, so frames cross into later packets.
+                let skip = if rng.below(4) == 0 {
+                    rng.below(256)
+                } else {
+                    rng.below(2)
+                };
+                let header = (rng.below(64) as u32) << 26
+                    | (rng.below(1 << 15) as u32) << 11
+                    | (rng.below(8) as u32) << 8
+                    | skip as u32;
+                data[p * PACKET_BYTES..p * PACKET_BYTES + 4].copy_from_slice(&header.to_be_bytes());
+            }
+            if round % 3 == 0 {
+                data.truncate(data.len() - rng.below(PACKET_BYTES));
+            }
+            let total = data.len() * 8;
+            let mut starts: Vec<usize> = (0..64).map(|_| rng.below(total + 64)).collect();
+            starts.extend([
+                0,
+                32,
+                PACKET_BITS,
+                PACKET_BITS + 32,
+                total.saturating_sub(16),
+            ]);
+            for start in starts {
+                // A length that reaches far, near or across a packet end.
+                if rng.below(2) == 0 && start + 15 < total {
+                    let len = 16 + rng.below(PACKET_BITS * 2);
+                    for i in 0..15 {
+                        let p = start + i;
+                        if p % PACKET_BITS >= HEADER_BITS {
+                            let bit = (len >> (14 - i)) & 1;
+                            data[p / 8] =
+                                data[p / 8] & !(1 << (7 - p % 8)) | (bit as u8) << (7 - p % 8);
+                        }
+                    }
+                }
+                let (a, b) = (read_frame(&data, start), read_frame_bitwise(&data, start));
+                frames += a.is_some() as u32;
+                assert_eq!(
+                    a.as_ref().map(|f| (&f.data, f.bits, f.start, f.next)),
+                    b.as_ref().map(|f| (&f.data, f.bits, f.start, f.next)),
+                    "round {round} start {start}"
+                );
+            }
+        }
+        assert!(frames > 1000, "only {frames} frames read");
     }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
