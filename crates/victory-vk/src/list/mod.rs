@@ -55,6 +55,53 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 /// op, the barriers whose source is `ALL_COMMANDS` (real drains, alias
 /// discards included) and the queued value writes dropped as overwritten.
 static DRAIN_COUNTERS: [AtomicU64; DC_LEN] = [const { AtomicU64::new(0) }; DC_LEN];
+
+/// Why an open render pass was ended (the `end_pass` drain counter split
+/// by cause, `PASS_COUNTERS[why]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassEnd {
+    /// A dispatch (compute runs outside passes).
+    Compute = 0,
+    /// New colour or depth targets.
+    Targets = 1,
+    /// A title barrier, full or own barrier, or alias discard.
+    Barrier = 2,
+    /// A copy, resolve, image fill, depth conversion or colour snapshot.
+    Copy = 3,
+    /// A clear of an image that is not one of the pass's targets.
+    Clear = 4,
+    /// A value write (or the flush of queued ones).
+    Value = 5,
+    /// An indirect call's inline clamp.
+    Indirect = 6,
+    /// The frontend's own commands (`external`: RT builds).
+    External = 7,
+    /// A timestamp write.
+    Timestamp = 8,
+    /// The end of the command buffer (a value wait or the list's end).
+    Segment = 9,
+}
+const PASS_END_NAMES: [&str; 10] = [
+    "compute",
+    "targets",
+    "barrier",
+    "copy",
+    "clear",
+    "value",
+    "indirect",
+    "external",
+    "timestamp",
+    "segment",
+];
+const PC_PASSES: usize = 10;
+const PC_EMPTY_PASSES: usize = 11;
+const PC_SEGMENTS: usize = 12;
+const PC_EMPTY_SEGMENTS: usize = 13;
+const PC_LEN: usize = 14;
+/// Pass ends by [`PassEnd`], then passes begun, passes ended with no draw
+/// or clear in them, command buffers ended, and those with nothing
+/// recorded (10 s, beside [`DRAIN_COUNTERS`]).
+static PASS_COUNTERS: [AtomicU64; PC_LEN] = [const { AtomicU64::new(0) }; PC_LEN];
 const DC_NARROWED: usize = 5;
 const DC_COALESCED: usize = 6;
 const DC_DROPPED: usize = 7;
@@ -279,6 +326,13 @@ fn report_drain_counters() {
     {
         let c: [u64; DC_LEN] =
             std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let pc: [u64; PC_LEN] =
+            std::array::from_fn(|i| PASS_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let why: Vec<String> = PASS_END_NAMES
+            .iter()
+            .zip(&pc)
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect();
         tracing::info!(
             end_pass = c[0],
             barriers = c[1],
@@ -306,6 +360,11 @@ fn report_drain_counters() {
             opt = barrier_opt_on(),
             value_defer = value_defer_on(),
             narrow = barrier_narrow_on(),
+            end_why = %why.join(","),
+            passes = pc[PC_PASSES],
+            empty_passes = pc[PC_EMPTY_PASSES],
+            segs = pc[PC_SEGMENTS],
+            empty_segs = pc[PC_EMPTY_SEGMENTS],
             "vk Bucket 3 drain counters (10 s)"
         );
     }
@@ -2211,6 +2270,10 @@ pub struct Recorder {
     pending_src: u8,
     /// What `cb` may have run since its last covering barrier (T2.6(1)).
     stages: StageTrack,
+    /// Draws and in-pass clears since the open pass began (`PASS_COUNTERS`).
+    pass_work: u32,
+    /// Commands recorded since `cb` began (`PASS_COUNTERS`: empty segments).
+    seg_work: u32,
     /// T2.6b: value writes queued by [`Self::write_value_buf`] under
     /// [`value_defer_on`], in title order, not yet recorded on `cb`.
     deferred_values: Vec<(vk::Buffer, u64, ValueWrite)>,
@@ -2309,6 +2372,8 @@ impl Recorder {
             pending_barrier: None,
             pending_src: 0,
             stages: StageTrack::START,
+            pass_work: 0,
+            seg_work: 0,
             deferred_values: Vec::new(),
             fail: None,
         });
@@ -2387,8 +2452,8 @@ impl Recorder {
         self.cb
     }
 
-    /// Ends the open render pass, if any.
-    fn end_pass(&mut self) {
+    /// Ends the open render pass, if any, counted under `why`.
+    fn end_pass(&mut self, why: PassEnd) {
         if self.pass_open {
             debug_assert_eq!(
                 self.open_queries, 0,
@@ -2398,6 +2463,10 @@ impl Recorder {
             unsafe { self.dev.cmd_end_rendering(self.cb) };
             self.pass_open = false;
             DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+            PASS_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
+            if self.pass_work == 0 {
+                PASS_COUNTERS[PC_EMPTY_PASSES].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -2471,6 +2540,7 @@ impl Recorder {
             );
         }
         self.tracker.recorded += 1;
+        self.seg_work += 1;
         DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
             DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
@@ -2505,6 +2575,9 @@ impl Recorder {
             self.st.depth.as_ref(),
             self.max_fb,
         );
+        PASS_COUNTERS[PC_PASSES].fetch_add(1, Ordering::Relaxed);
+        self.pass_work = 0;
+        self.seg_work += 1;
         self.pass_open = true;
         self.pass_area = area;
         self.pass_layers = layers;
@@ -2787,6 +2860,7 @@ impl Recorder {
                 st.dirty &= !D_VERTEX;
             }
         }
+        self.pass_work += 1;
         true
     }
 
@@ -2796,7 +2870,7 @@ impl Recorder {
             debug_assert!(false, "a dispatch without a pipeline");
             return false;
         };
-        self.end_pass();
+        self.end_pass(PassEnd::Compute);
         self.emit_barrier();
         self.bind_pipeline(CMP, &p);
         if !self.root_views_ready(CMP, &p) || !self.bind_heaps(CMP, &p) {
@@ -2919,7 +2993,7 @@ impl Recorder {
         if self.st.colors == colors && self.st.depth == depth {
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Targets);
         self.st.colors.clear();
         self.st.colors.extend_from_slice(colors);
         self.st.depth = depth;
@@ -3038,7 +3112,7 @@ impl Recorder {
         if len == 0 || len != dst_len || self.fail.is_some() {
             return false;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         let all = [vk::MemoryBarrier2::default()
             .src_stage_mask(S::ALL_COMMANDS)
             .src_access_mask(A::MEMORY_WRITE)
@@ -3160,10 +3234,19 @@ impl Recorder {
         }
     }
 
+    /// A card-time mark charging the interval after it to the recorder's
+    /// own `op` (`card_time::own_op`).
+    fn card_mark_op(&mut self, op: crate::sync::CrumbOp) {
+        if card_time::on() {
+            self.card_mark(card_time::own_op(op));
+        }
+    }
+
     /// A breadcrumb before one of the recorder's own writing commands, named
     /// by `op` and `detail` (run 1121).
     fn crumb_op(&mut self, op: crate::sync::CrumbOp, detail: u64) {
-        self.card_mark(card_time::OWN);
+        self.seg_work += 1;
+        self.card_mark_op(op);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
             // SAFETY: recording; the marker is an opaque value the driver
@@ -3176,6 +3259,7 @@ impl Recorder {
 
     /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
     fn crumb(&mut self) {
+        self.seg_work += 1;
         self.card_mark(self.call_tag);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
@@ -3468,7 +3552,7 @@ impl Recorder {
             ring,
         };
         if at == indirect::ClampAt::Inline {
-            self.end_pass();
+            self.end_pass(PassEnd::Indirect);
             // The clamp reads what the writers before it wrote (the title's
             // own barrier only reaches the indirect stage).
             use vk::AccessFlags2 as A;
@@ -3577,7 +3661,7 @@ impl Recorder {
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
         live!(self);
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::CopyBuffer, dst.1);
         let region = [vk::BufferCopy2::default()
@@ -3598,7 +3682,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier_images();
         self.crumb_op(crate::sync::CrumbOp::CopyImage, 0);
         let info = vk::CopyImageInfo2::default()
@@ -3621,7 +3705,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::BufferToImage, 0);
         let info = vk::CopyBufferToImageInfo2::default()
@@ -3641,7 +3725,7 @@ impl Recorder {
     ) {
         live!(self);
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::ImageToBuffer, 0);
         let info = vk::CopyImageToBufferInfo2::default()
@@ -3659,7 +3743,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier_images();
         self.crumb_op(crate::sync::CrumbOp::Resolve, 0);
         let info = vk::ResolveImageInfo2::default()
@@ -3695,7 +3779,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         let all = |src: vk::PipelineStageFlags2, dst: vk::PipelineStageFlags2| {
             vk::MemoryBarrier2::default()
                 .src_stage_mask(src)
@@ -3760,9 +3844,10 @@ impl Recorder {
             let r = Self::clear_rects(self.pass_area, self.pass_layers, rects);
             // SAFETY: recording inside the pass; attachment `i` is bound.
             unsafe { self.dev.cmd_clear_attachments(self.cb, &att, &r) };
+            self.pass_work += 1;
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Clear);
         self.flush_barrier_images();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
@@ -3845,9 +3930,10 @@ impl Recorder {
             let r = Self::clear_rects(self.pass_area, self.pass_layers, rects);
             // SAFETY: recording inside the pass, whose depth target this is.
             unsafe { self.dev.cmd_clear_attachments(self.cb, &att, &r) };
+            self.pass_work += 1;
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Clear);
         self.flush_barrier_images();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
@@ -3888,7 +3974,7 @@ impl Recorder {
     pub fn full_barrier(&mut self) {
         live!(self);
         DRAIN_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
-        self.end_pass();
+        self.end_pass(PassEnd::Barrier);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -3917,7 +4003,7 @@ impl Recorder {
             return;
         }
         live!(self);
-        self.end_pass();
+        self.end_pass(PassEnd::Barrier);
         DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
         self.queue_barrier(ss, sa, ds, da);
     }
@@ -3941,7 +4027,7 @@ impl Recorder {
             return false;
         };
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         let groups = pairs.div_ceil(64).max(1);
         let (x, y) = (groups.min(65_535), groups.div_ceil(65_535));
@@ -3979,7 +4065,7 @@ impl Recorder {
         live!(self);
         // A read-to-read barrier records nothing: the pass stays open.
         if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
-            self.end_pass();
+            self.end_pass(PassEnd::Barrier);
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
             if textures_only && barrier_narrow_on() {
@@ -4039,7 +4125,7 @@ impl Recorder {
         if imgs.is_empty() {
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Barrier);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let mut mem: [vk::MemoryBarrier2<'_>; 2] = [vk::MemoryBarrier2::default()
@@ -4100,6 +4186,7 @@ impl Recorder {
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.seg_work += 1;
         DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
         DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
         report_drain_counters();
@@ -4122,7 +4209,7 @@ impl Recorder {
         self.flush_values(FlushWhy::Other);
         DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Value);
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         // The store comes after the work before it, and orders against the
         // next store (two writes to one address stay in order) and the work
@@ -4188,7 +4275,7 @@ impl Recorder {
             }
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Value);
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -4247,7 +4334,7 @@ impl Recorder {
                 DRAIN_COUNTERS[DC_VALUE_DEAD].fetch_add(dead as u64, Ordering::Relaxed);
             }
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Value);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -4317,7 +4404,7 @@ impl Recorder {
         }
         self.may_write = true;
         self.flush_values(FlushWhy::Other);
-        self.end_pass();
+        self.end_pass(PassEnd::External);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -4329,7 +4416,8 @@ impl Recorder {
         self.flush_barrier();
         self.card_mark(card_time::RT);
         let out = f(self.cb);
-        self.card_mark(card_time::OWN);
+        self.seg_work += 1;
+        self.card_mark(card_time::OWN_AFTER_RT);
         // `f`'s stages are not known (structure builds): later barriers wait
         // for everything until one covers it.
         self.stages.unknown = true;
@@ -4350,7 +4438,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Timestamp);
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
@@ -4398,9 +4486,13 @@ impl Recorder {
     fn close_segment(&mut self) -> Result<()> {
         // The segment's `writes` name the deferred stores: record them here.
         self.flush_values(FlushWhy::End);
-        self.end_pass();
+        self.end_pass(PassEnd::Segment);
         self.flush_barrier();
         self.card_mark(card_time::END);
+        PASS_COUNTERS[PC_SEGMENTS].fetch_add(1, Ordering::Relaxed);
+        if self.seg_work == 0 {
+            PASS_COUNTERS[PC_EMPTY_SEGMENTS].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `cb` is recording and no pass is open.
         let ended = unsafe { self.dev.end_command_buffer(self.cb) }
             .map_err(|r| Error::vk("vkEndCommandBuffer", r));
@@ -4424,6 +4516,7 @@ impl Recorder {
         self.wait = wait;
         self.stages = StageTrack::START;
         self.st.reemit_all();
+        self.seg_work = 0;
         self.card_mark(card_time::OWN);
         Ok(())
     }
