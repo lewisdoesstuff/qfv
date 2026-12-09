@@ -1096,6 +1096,11 @@ pub(crate) fn sync_page_fast(
         return (0, 0);
     };
     let samplers = heap.samplers();
+    // vk-desc-fast-wave8: the page's binding 0/1 and strides-table stores go
+    // to the write-combined mapping together when this drops (at the page's
+    // end, before the submission that reads them), not one partial line a
+    // slot drained by the next locked instruction (`Heap::wc_batch`).
+    let _wc = (!samplers).then(|| b.heap.wc_batch_with(Some(&b.strides)));
     let is_claimed = claimed(heap as *const Heap as usize, samplers);
     let t = table(samplers);
     let resid = !samplers && crate::vk_tex::residency_on();

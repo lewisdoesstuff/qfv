@@ -1111,6 +1111,8 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 let flt_w = fs[0] as f64 / 1e6;
                 let flt_f = fs[1] as f64 / 1e6;
                 let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
+                // vk-desc-fast-wave8: the pages' write-combined batches.
+                let wc = victory_vk::desc::heap::wc_batch_counts();
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
@@ -1146,6 +1148,9 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                         bs[2] as f64 / 1e6,
                         bs[3]
                     ),
+                    // Settles, slots stored at them, and stored again by a
+                    // recheck (another thread's write; 0 with the batch off).
+                    wc_batch = %format_args!("{}/{}/{}", wc[0], wc[1], wc[2]),
                     "vk sync_heaps_vk split (10 s totals)"
                 );
                 // XLAT-2's line (`VICTORY_VK_XLAT2=1`; nothing while never on).
