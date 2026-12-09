@@ -219,6 +219,7 @@ pub(crate) mod alias_watch;
 mod audit;
 mod class_c;
 mod feed;
+mod id_map;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
 mod retire;
@@ -1771,8 +1772,9 @@ struct Table {
     /// The frontend's lookups: one strong Arc per key.
     slots: HashMap<TexKey, Slot>,
     /// The release hook's lookup. Weak: a texture whose last Arc dropped is
-    /// simply not found.
-    by_id: victory_mem::fxhash::FxHashMap<TextureId, Weak<VkTexture>>,
+    /// simply not found. Direct-indexed by id (vk-l3-desc-shrink: ids are
+    /// dense and never reused; no hashing).
+    by_id: id_map::IdMap<VkTexture>,
     /// Subresources `record_upload` did not do (card-owned or unmapped pages,
     /// a full ring): the hook adds them to its next call's work. An entry
     /// goes when its texture is released. Ordered by id (WP-M23b): the hook
@@ -4521,7 +4523,7 @@ impl Textures {
                     let weak: Vec<(TextureId, Weak<VkTexture>)> = lock(&self.table)
                         .by_id
                         .iter()
-                        .map(|(k, w)| (*k, w.clone()))
+                        .map(|(k, w)| (k, w.clone()))
                         .collect();
                     for (id, w) in weak {
                         let Some(v) = w.upgrade() else { continue };
