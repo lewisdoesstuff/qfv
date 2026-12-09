@@ -2280,7 +2280,7 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             .map(|()| n)
             .map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }
-        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_to_destination(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     if options & PAGE_DESTINATION == 0 {
         victory_gpu::bcpack_census_note_write(request.destination as usize, size, bc);
@@ -2306,11 +2306,79 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
 /// ends as it did before. One difference stays: on a stream that ends short
 /// of `out`, libdeflate may have written up to 47 bytes of scratch past the
 /// returned length (its fast loop copies whole words), where zlib-rs leaves
-/// them alone. Such streams are counted and logged once.
+/// them alone (not into a destination: [`inflate_to_destination`] copies
+/// only the returned length). Such streams are counted and logged once.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let (phase, bytes) = (prof::decode_phase(false), out.len());
     let started = std::time::Instant::now();
-    let result = if inflate_fast() {
+    let result = inflate_engine(source, out);
+    prof::add(phase, started.elapsed(), bytes);
+    result
+}
+
+/// Destinations up to this size keep their worker's staging buffer
+/// ([`inflate_to_destination`]); larger ones stage through a buffer of
+/// their own.
+const STAGE_KEPT_BYTES: usize = 1 << 20;
+
+/// [`inflate`] for a request's destination, which may be title memory the
+/// card's memory backs (write-combined across the bus, `VICTORY_VK_RING_VRAM`,
+/// class C): every read of it is a trip across the bus, and an inflate reads
+/// its own output for each back-reference (libdeflate also reads it all
+/// once more for the Adler-32). Run 1791: the first ~4,000 requests at boot
+/// spent 11 workers for 20 s in inflate (zlib-rs 6.6 workers, 10 s, already
+/// ~4 MB per core-second). So the stream is inflated into this worker's
+/// cached buffer and copied out in one pass of stores
+/// (`VICTORY_INFLATE_STAGE`, on by default; `=0` inflates in place).
+///
+/// Only the returned length is copied, so bytes past a short stream stay
+/// as they were. A stream that fails is inflated again in place, so a
+/// failure leaves the destination as an in-place inflate does.
+fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if !inflate_stage() {
+        return inflate(source, out);
+    }
+    thread_local! {
+        static STAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (phase, bytes) = (prof::decode_phase(false), out.len());
+    let started = std::time::Instant::now();
+    let mut stage_in = |scratch: &mut [u8]| {
+        inflate_engine(source, scratch).map(|n| {
+            out[..n].copy_from_slice(&scratch[..n]);
+            n
+        })
+    };
+    let staged = if bytes <= STAGE_KEPT_BYTES {
+        STAGE.with_borrow_mut(|scratch| {
+            if scratch.len() < bytes {
+                scratch.resize(bytes, 0);
+            }
+            stage_in(&mut scratch[..bytes])
+        })
+    } else {
+        stage_in(&mut vec![0u8; bytes])
+    };
+    prof::add(phase, started.elapsed(), bytes);
+    staged.or_else(|_| inflate(source, out))
+}
+
+/// `VICTORY_INFLATE_STAGE` ([`inflate_to_destination`]): on unless `0`.
+fn inflate_stage() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_INFLATE_STAGE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "dstorage: inflate through a cached buffer (VICTORY_INFLATE_STAGE)"
+        );
+        on
+    })
+}
+
+/// The engine [`inflate`] runs, untimed.
+fn inflate_engine(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if inflate_fast() {
         match inflate_libdeflate(source, out) {
             Ok(n) => {
                 if n < out.len() {
@@ -2333,9 +2401,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         }
     } else {
         inflate_zlib(source, out)
-    };
-    prof::add(phase, started.elapsed(), bytes);
-    result
+    }
 }
 
 /// Streams libdeflate refused, each then decoded by zlib-rs.
@@ -3780,6 +3846,19 @@ mod tests {
         let zlib = run_engine(inflate_zlib, source, len);
         let fast = run_engine(libdeflate_only, source, len);
         let both = run_engine(inflate, source, len);
+        // Through the staging buffer: the same result, and on success the
+        // whole destination as zlib-rs leaves it (bytes past a short stream
+        // untouched).
+        let mut staged = vec![0xC3u8; len];
+        let staged_result = inflate_to_destination(source, &mut staged);
+        assert_eq!(staged_result, zlib.0, "{what}: staged result vs zlib-rs");
+        if let Ok(n) = staged_result {
+            assert!(staged[..n] == zlib.1[..], "{what}: staged bytes");
+            assert!(
+                staged[n..].iter().all(|&b| b == 0xC3),
+                "{what}: staged tail"
+            );
+        }
         if let Ok(n) = fast.0 {
             // A stream libdeflate takes, zlib-rs takes the same way.
             if zlib.0.is_ok() {
@@ -3880,6 +3959,26 @@ mod tests {
     }
 
     #[test]
+    fn inflate_to_destination_stages_small_and_large_requests() {
+        // Kept buffer, then one past it (its own buffer), then small again.
+        for n in [65_536, STAGE_KEPT_BYTES + 4097, 1000] {
+            let plain = mixed(n, n as u64);
+            let packed = compress_zlib(&plain);
+            let mut out = vec![0x5Au8; n + 100];
+            assert_eq!(inflate_to_destination(&packed, &mut out), Ok(n));
+            assert!(out[..n] == plain[..]);
+            assert!(
+                out[n..].iter().all(|&b| b == 0x5A),
+                "tail past a short stream"
+            );
+            assert_eq!(
+                inflate_to_destination(&packed, &mut out[..n - 1]),
+                Err(INVALID_DATA)
+            );
+        }
+    }
+
+    #[test]
     fn inflate_engines_agree_on_corrupt_streams() {
         let mut rng = Lcg(11);
         let mut lenient = 0;
@@ -3956,8 +4055,9 @@ mod tests {
                     };
                     let zlib = speed(inflate_zlib);
                     let fast = speed(libdeflate_only);
+                    let staged = speed(inflate_to_destination);
                     eprintln!(
-                        "{name:>8} chunk {:>4} KiB level {level}: ratio {:.2}  zlib-rs {zlib:7.0} MB/s  libdeflate {fast:7.0} MB/s  x{:.2}",
+                        "{name:>8} chunk {:>4} KiB level {level}: ratio {:.2}  zlib-rs {zlib:7.0} MB/s  libdeflate {fast:7.0} MB/s  x{:.2}  staged {staged:7.0} MB/s",
                         chunk >> 10,
                         plain.len() as f64 / packed as f64,
                         fast / zlib
