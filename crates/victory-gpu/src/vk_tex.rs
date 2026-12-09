@@ -2557,21 +2557,28 @@ pub(crate) fn settle_stripes(
     fresh: Vec<(u32, Vec<u64>)>,
     skipped: &[u32],
 ) {
+    // Sorted sets: an array texture asks for thousands of subresources at
+    // once (no scan of one list per entry of another).
+    let sorted = |v: &[u32]| {
+        let mut s = v.to_vec();
+        s.sort_unstable();
+        s
+    };
+    let (asked, done, skipped) = (sorted(asked), sorted(done), sorted(skipped));
+    let has = |v: &[u32], s: u32| v.binary_search(&s).is_ok();
+    // The new stripes taken: of subresources done and staged (not skipped).
+    let mut fresh: Vec<(u32, Vec<u64>)> = fresh
+        .into_iter()
+        .filter(|(s, _)| has(&done, *s) && !has(&skipped, *s))
+        .collect();
+    fresh.sort_unstable_by_key(|e| e.0);
+    let renewed = |s: u32| fresh.binary_search_by_key(&s, |e| e.0).is_ok();
+    // Kept as they are: not asked, or asked and skipped (the image has the
+    // bytes they describe). Anything renewed is put back below.
     store.retain(|(s, _)| {
-        !asked.contains(s)
-            || (done.contains(s) && (skipped.contains(s) || fresh.iter().any(|(f, _)| f == s)))
+        !renewed(*s) && (!has(&asked, *s) || (has(&done, *s) && has(&skipped, *s)))
     });
-    for (s, v) in fresh {
-        if !done.contains(&s) || skipped.contains(&s) {
-            continue;
-        }
-        match store.iter_mut().find(|(k, _)| *k == s) {
-            Some(slot) if v.len() > 1 => slot.1 = v,
-            Some(_) => store.retain(|(k, _)| *k != s),
-            None if v.len() > 1 => store.push((s, v)),
-            None => {}
-        }
-    }
+    store.extend(fresh.into_iter().filter(|(_, v)| v.len() > 1));
 }
 
 /// vk-reup-narrow: the [`tex::Narrow`]s of an upload of `subs` of `shape`,
@@ -2586,12 +2593,15 @@ pub(crate) fn narrow_plan(
     ranges: &[Range],
     kept: &[(u32, Vec<u64>)],
 ) -> Vec<tex::Narrow> {
-    let Some(src) = shape.desc.source.as_ref() else {
+    // A first upload (nothing kept) or one asked whole: nothing to narrow,
+    // and no walk of the marks per subresource (a load uploads thousands).
+    let Some(src) = shape.desc.source.as_ref().filter(|_| !kept.is_empty()) else {
         return Vec::new();
     };
     subs.iter()
         .filter(|s| !whole.contains(s))
         .filter_map(|&s| {
+            let (_, stripes) = kept.iter().find(|(k, _)| *k == s)?;
             let (off, len) = *src.subresources.get(s as usize)?;
             let start = src.address.checked_add(off)?;
             let own = Range {
@@ -2606,7 +2616,6 @@ pub(crate) fn narrow_plan(
             if dirty.is_empty() {
                 return None;
             }
-            let (_, stripes) = kept.iter().find(|(k, _)| *k == s)?;
             Some(tex::Narrow {
                 index: s,
                 stripes: stripes.clone(),
