@@ -152,8 +152,30 @@ enum K {
     Resolves,
     ColorClears,
     DepthClears,
+    /// r1z2 depth-plane copies between formats through device-local scratch
+    /// (`VICTORY_VK_TRIP_VRAM`) and through host staging.
+    TripsVram,
+    TripsStaged,
 }
-const KINDS: usize = K::DepthClears as usize + 1;
+const KINDS: usize = K::TripsStaged as usize + 1;
+
+/// `VICTORY_VK_TRIP_VRAM` (default on; `=0` host staging): a depth or
+/// stencil plane copied between two formats (r1z2) goes through the
+/// recording's device-local trip buffer ([`victory_vk::list::Recorder::
+/// trip_buffer`]) with a transfer-to-transfer barrier between its two
+/// halves, instead of host-cached staging (system memory: run 1787's card
+/// time, ~17 such copies a frame, ~63 us a half over the bus) and a coarse
+/// barrier. The same commands and bytes; the title's barriers order the
+/// images as for a direct copy.
+fn trip_vram_on() -> bool {
+    crate::toggled!("VICTORY_VK_TRIP_VRAM", on)
+}
+
+/// The buffer (and offset in it) a copy between formats goes through.
+struct TripThrough {
+    buffer: vk::Buffer,
+    offset: u64,
+}
 
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static SKIPPED: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
@@ -214,6 +236,8 @@ fn log_now() {
         resolves = n.resolves,
         color_clears = n.color_clears,
         depth_clears = n.depth_clears,
+        trips_vram = COUNTS[K::TripsVram as usize].load(Relaxed),
+        trips_staged = COUNTS[K::TripsStaged as usize].load(Relaxed),
         skipped = ?n.skipped,
         "vk copies, clears and barriers (per 600 frames)"
     );
@@ -1549,18 +1573,34 @@ impl Open<'_> {
                 * u64::from(extent.height)
                 * u64::from(extent.depth)
                 * u64::from(texel);
-            let piece = match self.b.staging.take(
-                victory_vk::mem::staging::Direction::Down,
-                len,
-                16,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, len, "vk: no staging for a depth copy between formats");
-                    return Err(Why::Bounds);
+            // Device-local scratch of the recording (`VICTORY_VK_TRIP_VRAM`),
+            // else host staging (system memory: the bus both ways).
+            let vram = trip_vram_on().then(|| self.rec.trip_buffer(len)).flatten();
+            let piece = match vram {
+                Some(buffer) => {
+                    count(K::TripsVram, 1);
+                    TripThrough { buffer, offset: 0 }
+                }
+                None => {
+                    let p = match self.b.staging.take(
+                        victory_vk::mem::staging::Direction::Down,
+                        len,
+                        16,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!(error = %e, len, "vk: no staging for a depth copy between formats");
+                            return Err(Why::Bounds);
+                        }
+                    };
+                    self.rec.hold(p.ticket);
+                    count(K::TripsStaged, 1);
+                    TripThrough {
+                        buffer: p.buffer,
+                        offset: p.offset,
+                    }
                 }
             };
-            self.rec.hold(piece.ticket);
             let layers = |aspect, mip, layer| vk::ImageSubresourceLayers {
                 aspect_mask: aspect,
                 mip_level: mip,
@@ -1578,7 +1618,20 @@ impl Open<'_> {
                 .image_offset(offset(xyz)?)
                 .image_extent(extent);
             self.rec.copy_image_to_buffer(piece.buffer, s.image, &[out]);
-            self.rec.barrier(&[COARSE]);
+            if vram.is_some() {
+                // The copy out before the copy back, nothing else: the
+                // title's own barriers order the images (as a direct copy).
+                use vk::AccessFlags2 as A;
+                use vk::PipelineStageFlags2 as S;
+                self.rec.own_barrier(
+                    S::ALL_TRANSFER,
+                    A::TRANSFER_WRITE,
+                    S::ALL_TRANSFER,
+                    A::TRANSFER_READ,
+                );
+            } else {
+                self.rec.barrier(&[COARSE]);
+            }
             self.rec
                 .copy_buffer_to_image(d.image, piece.buffer, &[back]);
             count(K::TextureCopies, 1);

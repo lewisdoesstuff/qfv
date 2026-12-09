@@ -55,6 +55,58 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 /// op, the barriers whose source is `ALL_COMMANDS` (real drains, alias
 /// discards included) and the queued value writes dropped as overwritten.
 static DRAIN_COUNTERS: [AtomicU64; DC_LEN] = [const { AtomicU64::new(0) }; DC_LEN];
+
+/// Why an open render pass was ended (the `end_pass` drain counter split
+/// by cause, `PASS_COUNTERS[why]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassEnd {
+    /// A dispatch (compute runs outside passes).
+    Compute = 0,
+    /// New colour or depth targets.
+    Targets = 1,
+    /// A title barrier, full or own barrier, or alias discard.
+    Barrier = 2,
+    /// A copy, resolve, image fill, depth conversion or colour snapshot.
+    Copy = 3,
+    /// A clear of an image that is not one of the pass's targets.
+    Clear = 4,
+    /// A value write (or the flush of queued ones).
+    Value = 5,
+    /// An indirect call's inline clamp.
+    Indirect = 6,
+    /// The frontend's own commands (`external`: RT builds).
+    External = 7,
+    /// A timestamp write.
+    Timestamp = 8,
+    /// The end of the command buffer (a value wait or the list's end).
+    Segment = 9,
+}
+const PASS_END_NAMES: [&str; 10] = [
+    "compute",
+    "targets",
+    "barrier",
+    "copy",
+    "clear",
+    "value",
+    "indirect",
+    "external",
+    "timestamp",
+    "segment",
+];
+const PC_PASSES: usize = 10;
+const PC_EMPTY_PASSES: usize = 11;
+const PC_SEGMENTS: usize = 12;
+const PC_EMPTY_SEGMENTS: usize = 13;
+/// Value waits, those met with nothing recorded since the command buffer
+/// began, and those folded into its wait (`VICTORY_VK_WAIT_MERGE`).
+const PC_WAITS: usize = 14;
+const PC_WAIT_ON_EMPTY: usize = 15;
+const PC_WAIT_MERGED: usize = 16;
+const PC_LEN: usize = 17;
+/// Pass ends by [`PassEnd`], then passes begun, passes ended with no draw
+/// or clear in them, command buffers ended, and those with nothing
+/// recorded (10 s, beside [`DRAIN_COUNTERS`]).
+static PASS_COUNTERS: [AtomicU64; PC_LEN] = [const { AtomicU64::new(0) }; PC_LEN];
 const DC_NARROWED: usize = 5;
 const DC_COALESCED: usize = 6;
 const DC_DROPPED: usize = 7;
@@ -151,6 +203,174 @@ pub fn barrier_narrow_on() -> bool {
         );
         on
     })
+}
+
+/// On unless `VICTORY_VK_WAIT_MERGE=0` (run 1786's card timeline: ~63% of
+/// the command buffers ran nothing, each behind a value wait, and the card
+/// sat idle ~8 us before each). A value wait met before anything was
+/// recorded in the command buffer does not end it: the wait goes onto the
+/// buffer's own (the list's first: none) when one of the two implies the
+/// other ([`stronger_wait`]), so the empty buffer and its submission are
+/// never made. Every schedule this allows the original allowed too: the
+/// submitter may check the second wait on the same memory it saw meet the
+/// first, so "the stronger one held" is one of the original's outcomes.
+#[inline]
+pub fn wait_merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_WAIT_MERGE").as_deref() != Ok("0");
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_WAIT_MERGE (waits folded into an empty segment's)"
+        );
+        on
+    })
+}
+
+/// The values a wait accepts (`submit::holds`): an inclusive interval, or
+/// every value but one (`!=`); `None` for "never" and the empty intervals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitSet {
+    Range(u64, u64),
+    AllBut(u64),
+}
+
+fn wait_set(w: &ValueWait) -> Option<WaitSet> {
+    let max = if w.wide {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let r = w.reference & max;
+    Some(match w.comparison {
+        1 => return None,
+        2 => WaitSet::Range(0, r.checked_sub(1)?),
+        3 => WaitSet::Range(r, r),
+        4 => WaitSet::Range(0, r),
+        5 => WaitSet::Range(r.checked_add(1).filter(|&x| x <= max)?, max),
+        6 => WaitSet::AllBut(r),
+        7 => WaitSet::Range(r, max),
+        _ => WaitSet::Range(0, max),
+    })
+}
+
+/// Whether every value `b` accepts `a` accepts too (`max`: the width's top).
+fn wait_subset(b: WaitSet, a: WaitSet, max: u64) -> bool {
+    match (b, a) {
+        (WaitSet::Range(lb, hb), WaitSet::Range(la, ha)) => la <= lb && hb <= ha,
+        (WaitSet::Range(lb, hb), WaitSet::AllBut(x)) => x < lb || hb < x,
+        // Everything but `x` inside `[la, ha]`.
+        (WaitSet::AllBut(x), WaitSet::Range(la, ha)) => {
+            (la == 0 || (la == 1 && x == 0)) && (ha == max || (ha == max - 1 && x == max))
+        }
+        (WaitSet::AllBut(x), WaitSet::AllBut(y)) => x == y,
+    }
+}
+
+/// Of two value waits met back to back with nothing between them, the one
+/// that implies the other (on the same address and width), if any: waiting
+/// for it alone is waiting for both. `None`: they cannot be folded (other
+/// addresses or widths, neither implies the other, or a "never").
+fn stronger_wait(a: &ValueWait, b: &ValueWait) -> Option<ValueWait> {
+    if a.address != b.address || a.wide != b.wide {
+        return None;
+    }
+    let max = if a.wide {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let (sa, sb) = (wait_set(a)?, wait_set(b)?);
+    if wait_subset(sb, sa, max) {
+        Some(*b)
+    } else if wait_subset(sa, sb, max) {
+        Some(*a)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod wait_merge_tests {
+    use super::*;
+
+    fn w(comparison: u32, reference: u64) -> ValueWait {
+        ValueWait {
+            address: 0x1000,
+            comparison,
+            reference,
+            wide: false,
+        }
+    }
+
+    /// Exhaustive over small values: `stronger_wait` picks a wait whose
+    /// accepted values are exactly the intersection of both (so it implies
+    /// both) whenever it folds, and folds whenever one implies the other.
+    #[test]
+    fn vk_cpu_a_folded_wait_accepts_exactly_what_both_accept() {
+        let refs = [0u64, 1, 2, 5, 0xffff_fffe, 0xffff_ffff];
+        let vals = [
+            0u64,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            0xffff_fffd,
+            0xffff_fffe,
+            0xffff_ffff,
+        ];
+        for ca in 0..=9 {
+            for cb in 0..=9 {
+                for &ra in &refs {
+                    for &rb in &refs {
+                        let (a, b) = (w(ca, ra), w(cb, rb));
+                        let hold = |x: &ValueWait, v: u64| crate::submit::holds(x, v);
+                        let a_in_b = vals.iter().all(|&v| !hold(&a, v) || hold(&b, v));
+                        let b_in_a = vals.iter().all(|&v| !hold(&b, v) || hold(&a, v));
+                        match stronger_wait(&a, &b) {
+                            Some(m) => {
+                                for &v in &vals {
+                                    assert_eq!(
+                                        hold(&m, v),
+                                        hold(&a, v) && hold(&b, v),
+                                        "{a:?} {b:?} -> {m:?} at {v:#x}"
+                                    );
+                                }
+                            }
+                            None => {
+                                // A wait that accepts nothing (`never`,
+                                // `< 0`, `> max`) is never folded;
+                                // otherwise neither implies the other.
+                                let never = |x: &ValueWait| vals.iter().all(|&v| !hold(x, v));
+                                if !never(&a) && !never(&b) {
+                                    assert!(!a_in_b && !b_in_a, "{a:?} {b:?} not folded");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_waits_on_other_addresses_or_widths_are_never_folded() {
+        let a = w(7, 3);
+        let mut b = w(7, 5);
+        b.address = 0x2000;
+        assert_eq!(stronger_wait(&a, &b), None);
+        let mut c = w(7, 5);
+        c.wide = true;
+        assert_eq!(stronger_wait(&a, &c), None);
+        assert_eq!(stronger_wait(&a, &w(7, 5)), Some(w(7, 5)));
+        assert_eq!(stronger_wait(&w(7, 5), &a), Some(w(7, 5)));
+        assert_eq!(stronger_wait(&w(3, 4), &w(7, 2)), Some(w(3, 4)));
+        assert_eq!(stronger_wait(&w(2, 4), &w(7, 2)), None);
+        // 32-bit: the reference's high half is not compared.
+        assert_eq!(stronger_wait(&w(7, 0x1_0000_0003), &w(7, 5)), Some(w(7, 5)));
+    }
 }
 
 /// Where queued value writes are flushed from (a `DC_FLUSH_*` counter).
@@ -279,6 +499,13 @@ fn report_drain_counters() {
     {
         let c: [u64; DC_LEN] =
             std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let pc: [u64; PC_LEN] =
+            std::array::from_fn(|i| PASS_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let why: Vec<String> = PASS_END_NAMES
+            .iter()
+            .zip(&pc)
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect();
         tracing::info!(
             end_pass = c[0],
             barriers = c[1],
@@ -306,6 +533,15 @@ fn report_drain_counters() {
             opt = barrier_opt_on(),
             value_defer = value_defer_on(),
             narrow = barrier_narrow_on(),
+            end_why = %why.join(","),
+            passes = pc[PC_PASSES],
+            empty_passes = pc[PC_EMPTY_PASSES],
+            segs = pc[PC_SEGMENTS],
+            empty_segs = pc[PC_EMPTY_SEGMENTS],
+            waits = pc[PC_WAITS],
+            waits_on_empty = pc[PC_WAIT_ON_EMPTY],
+            waits_merged = pc[PC_WAIT_MERGED],
+            wait_merge = wait_merge_on(),
             "vk Bucket 3 drain counters (10 s)"
         );
     }
@@ -701,6 +937,9 @@ pub struct CmdArena {
     /// reset thread ([`CmdArenaPool::give_back`]): the next recording starts
     /// on it with no driver call ([`Recorder::begin`]).
     begun: Option<vk::CommandBuffer>,
+    /// Device-local trip buffers the recording borrowed from the pool
+    /// ([`Recorder::trip_buffer`]); back to the pool at `give_back`.
+    trips: Vec<crate::device::Buf>,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -778,6 +1017,7 @@ impl CmdArena {
             recorded: 0,
             reuses: 0,
             begun: None,
+            trips: Vec::new(),
         }
     }
 
@@ -1078,6 +1318,9 @@ impl CmdPoolMode {
 /// card is done with it and nobody else holds it).
 fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     a.rv_return_chunks();
+    for b in a.trips.drain(..) {
+        dev.free(&b);
+    }
     for r in a.rings {
         r.destroy(dev);
     }
@@ -1283,7 +1526,17 @@ pub struct CmdArenaPool {
     /// `VICTORY_VK_RV_RING=global` (T3.2 A1): the set-2 ring every arena
     /// takes chunks of, made at the first checkout.
     rv_global: rv_ring::GlobalSlot,
+    /// Idle device-local trip buffers ([`Recorder::trip_buffer`]): arenas
+    /// borrow them while recording and give them back with themselves.
+    trips: Mutex<Vec<crate::device::Buf>>,
 }
+
+/// Bytes of idle trip buffers the pool keeps (more are freed).
+const TRIP_IDLE_CAP: u64 = 192 << 20;
+/// Trip buffers are made in steps of this.
+const TRIP_STEP: u64 = 1 << 20;
+/// `[taken, made, bytes made, freed]` trip buffers (the 10 s arenas line).
+static TRIP_COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 impl CmdArenaPool {
     pub fn new(dev: &crate::device::Device) -> CmdArenaPool {
@@ -1319,6 +1572,60 @@ impl CmdArenaPool {
             mesh,
             clamp: OnceLock::new(),
             rv_global: rv_ring::GlobalSlot::default(),
+            trips: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A device-local buffer of at least `len` bytes (`TRANSFER_SRC |
+    /// TRANSFER_DST`) from the idle ones (the smallest that fits), or a new
+    /// one in steps of [`TRIP_STEP`]. Idle ones over [`TRIP_IDLE_CAP`] are
+    /// freed here (nothing uses an idle one).
+    fn trip(&self, dev: &crate::device::Device, len: u64) -> Option<crate::device::Buf> {
+        TRIP_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+        let (got, extra) = {
+            let mut idle = lock(&self.trips);
+            let fit = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.size >= len)
+                .min_by_key(|(_, b)| b.size)
+                .map(|(i, _)| i);
+            let got = fit.map(|i| idle.swap_remove(i));
+            let mut extra = Vec::new();
+            let mut held: u64 = idle.iter().map(|b| b.size).sum();
+            while held > TRIP_IDLE_CAP {
+                let Some(b) = idle.pop() else { break };
+                held -= b.size;
+                extra.push(b);
+            }
+            (got, extra)
+        };
+        for b in extra {
+            dev.free(&b);
+            TRIP_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
+        }
+        if got.is_some() {
+            return got;
+        }
+        let size = len.max(1).next_multiple_of(TRIP_STEP);
+        match dev.buffer(
+            size,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(b) => {
+                TRIP_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+                TRIP_COUNTERS[2].fetch_add(size, Ordering::Relaxed);
+                Some(b)
+            }
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, size, "vk: no device-local trip buffer (said once)");
+                }
+                None
+            }
         }
     }
 
@@ -1463,6 +1770,7 @@ impl CmdArenaPool {
             recorded: 0,
             reuses: 0,
             begun: None,
+            trips: Vec::new(),
         })
     }
 
@@ -1476,6 +1784,10 @@ impl CmdArenaPool {
         // the global ring are free now, not when the arena is next used
         // (arenas waiting in the free list hold none).
         a.rv_return_chunks();
+        // So are its trip buffers.
+        if !a.trips.is_empty() {
+            lock(&self.trips).append(&mut a.trips);
+        }
         a.begun = None;
         self.live.fetch_sub(1, Ordering::Relaxed);
         let rs = &self.resets.resets;
@@ -1523,6 +1835,14 @@ impl CmdArenaPool {
             release_resets = rs.release_resets.swap(0, Ordering::Relaxed),
             resets_thread = rs.by_thread.swap(0, Ordering::Relaxed),
             resets_checkout = rs.by_checkout.swap(0, Ordering::Relaxed),
+            trips = %format_args!(
+                "taken={} made={}/{}MB freed={} idle={}MB",
+                TRIP_COUNTERS[0].swap(0, Ordering::Relaxed),
+                TRIP_COUNTERS[1].load(Ordering::Relaxed),
+                TRIP_COUNTERS[2].load(Ordering::Relaxed) >> 20,
+                TRIP_COUNTERS[3].load(Ordering::Relaxed),
+                lock(&self.trips).iter().map(|b| b.size).sum::<u64>() >> 20
+            ),
             "vk cmd arenas"
         );
     }
@@ -1578,6 +1898,9 @@ impl CmdArenaPool {
         }
         if let Some(c) = self.clamp.into_inner() {
             c.destroy(dev);
+        }
+        for b in std::mem::take(&mut *lock(&self.trips)) {
+            dev.free(&b);
         }
         // Every arena is gone, so this is the last holder of the ring (the
         // report's copy aside, which only reads counters).
@@ -2211,6 +2534,14 @@ pub struct Recorder {
     pending_src: u8,
     /// What `cb` may have run since its last covering barrier (T2.6(1)).
     stages: StageTrack,
+    /// The trip buffer this recording uses now ([`Self::trip_buffer`]) and
+    /// its bytes; whether a copy has used it since it was handed out.
+    trip: Option<(vk::Buffer, u64)>,
+    trip_used: bool,
+    /// Draws and in-pass clears since the open pass began (`PASS_COUNTERS`).
+    pass_work: u32,
+    /// Commands recorded since `cb` began (`PASS_COUNTERS`: empty segments).
+    seg_work: u32,
     /// T2.6b: value writes queued by [`Self::write_value_buf`] under
     /// [`value_defer_on`], in title order, not yet recorded on `cb`.
     deferred_values: Vec<(vk::Buffer, u64, ValueWrite)>,
@@ -2309,6 +2640,10 @@ impl Recorder {
             pending_barrier: None,
             pending_src: 0,
             stages: StageTrack::START,
+            trip: None,
+            trip_used: false,
+            pass_work: 0,
+            seg_work: 0,
             deferred_values: Vec::new(),
             fail: None,
         });
@@ -2387,8 +2722,8 @@ impl Recorder {
         self.cb
     }
 
-    /// Ends the open render pass, if any.
-    fn end_pass(&mut self) {
+    /// Ends the open render pass, if any, counted under `why`.
+    fn end_pass(&mut self, why: PassEnd) {
         if self.pass_open {
             debug_assert_eq!(
                 self.open_queries, 0,
@@ -2398,6 +2733,10 @@ impl Recorder {
             unsafe { self.dev.cmd_end_rendering(self.cb) };
             self.pass_open = false;
             DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+            PASS_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
+            if self.pass_work == 0 {
+                PASS_COUNTERS[PC_EMPTY_PASSES].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -2471,6 +2810,7 @@ impl Recorder {
             );
         }
         self.tracker.recorded += 1;
+        self.seg_work += 1;
         DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
             DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
@@ -2505,6 +2845,9 @@ impl Recorder {
             self.st.depth.as_ref(),
             self.max_fb,
         );
+        PASS_COUNTERS[PC_PASSES].fetch_add(1, Ordering::Relaxed);
+        self.pass_work = 0;
+        self.seg_work += 1;
         self.pass_open = true;
         self.pass_area = area;
         self.pass_layers = layers;
@@ -2787,6 +3130,7 @@ impl Recorder {
                 st.dirty &= !D_VERTEX;
             }
         }
+        self.pass_work += 1;
         true
     }
 
@@ -2796,7 +3140,7 @@ impl Recorder {
             debug_assert!(false, "a dispatch without a pipeline");
             return false;
         };
-        self.end_pass();
+        self.end_pass(PassEnd::Compute);
         self.emit_barrier();
         self.bind_pipeline(CMP, &p);
         if !self.root_views_ready(CMP, &p) || !self.bind_heaps(CMP, &p) {
@@ -2919,7 +3263,7 @@ impl Recorder {
         if self.st.colors == colors && self.st.depth == depth {
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Targets);
         self.st.colors.clear();
         self.st.colors.extend_from_slice(colors);
         self.st.depth = depth;
@@ -3038,7 +3382,7 @@ impl Recorder {
         if len == 0 || len != dst_len || self.fail.is_some() {
             return false;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         let all = [vk::MemoryBarrier2::default()
             .src_stage_mask(S::ALL_COMMANDS)
             .src_access_mask(A::MEMORY_WRITE)
@@ -3160,10 +3504,19 @@ impl Recorder {
         }
     }
 
+    /// A card-time mark charging the interval after it to the recorder's
+    /// own `op` (`card_time::own_op`).
+    fn card_mark_op(&mut self, op: crate::sync::CrumbOp) {
+        if card_time::on() {
+            self.card_mark(card_time::own_op(op));
+        }
+    }
+
     /// A breadcrumb before one of the recorder's own writing commands, named
     /// by `op` and `detail` (run 1121).
     fn crumb_op(&mut self, op: crate::sync::CrumbOp, detail: u64) {
-        self.card_mark(card_time::OWN);
+        self.seg_work += 1;
+        self.card_mark_op(op);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
             // SAFETY: recording; the marker is an opaque value the driver
@@ -3176,6 +3529,7 @@ impl Recorder {
 
     /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
     fn crumb(&mut self) {
+        self.seg_work += 1;
         self.card_mark(self.call_tag);
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
@@ -3322,6 +3676,7 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        self.seg_work += 1;
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
         self.flush_values(FlushWhy::Indirect);
@@ -3428,6 +3783,7 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        self.seg_work += 1;
         // T2.6b: as in `indirect_direct`.
         self.flush_values(FlushWhy::Indirect);
         let mesh = if kind == Indirect::DispatchMesh {
@@ -3468,7 +3824,7 @@ impl Recorder {
             ring,
         };
         if at == indirect::ClampAt::Inline {
-            self.end_pass();
+            self.end_pass(PassEnd::Indirect);
             // The clamp reads what the writers before it wrote (the title's
             // own barrier only reaches the indirect stage).
             use vk::AccessFlags2 as A;
@@ -3577,7 +3933,7 @@ impl Recorder {
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
         live!(self);
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::CopyBuffer, dst.1);
         let region = [vk::BufferCopy2::default()
@@ -3598,7 +3954,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier_images();
         self.crumb_op(crate::sync::CrumbOp::CopyImage, 0);
         let info = vk::CopyImageInfo2::default()
@@ -3621,7 +3977,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::BufferToImage, 0);
         let info = vk::CopyBufferToImageInfo2::default()
@@ -3641,7 +3997,7 @@ impl Recorder {
     ) {
         live!(self);
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::ImageToBuffer, 0);
         let info = vk::CopyImageToBufferInfo2::default()
@@ -3659,7 +4015,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier_images();
         self.crumb_op(crate::sync::CrumbOp::Resolve, 0);
         let info = vk::ResolveImageInfo2::default()
@@ -3695,7 +4051,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         let all = |src: vk::PipelineStageFlags2, dst: vk::PipelineStageFlags2| {
             vk::MemoryBarrier2::default()
                 .src_stage_mask(src)
@@ -3760,9 +4116,10 @@ impl Recorder {
             let r = Self::clear_rects(self.pass_area, self.pass_layers, rects);
             // SAFETY: recording inside the pass; attachment `i` is bound.
             unsafe { self.dev.cmd_clear_attachments(self.cb, &att, &r) };
+            self.pass_work += 1;
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Clear);
         self.flush_barrier_images();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
@@ -3845,9 +4202,10 @@ impl Recorder {
             let r = Self::clear_rects(self.pass_area, self.pass_layers, rects);
             // SAFETY: recording inside the pass, whose depth target this is.
             unsafe { self.dev.cmd_clear_attachments(self.cb, &att, &r) };
+            self.pass_work += 1;
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Clear);
         self.flush_barrier_images();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
@@ -3888,7 +4246,7 @@ impl Recorder {
     pub fn full_barrier(&mut self) {
         live!(self);
         DRAIN_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
-        self.end_pass();
+        self.end_pass(PassEnd::Barrier);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -3899,6 +4257,42 @@ impl Recorder {
         );
         self.pending_src |= SRC_FULL;
         self.flush_values(FlushWhy::Other);
+    }
+
+    /// A device-local buffer of at least `len` bytes (`TRANSFER_SRC |
+    /// TRANSFER_DST`) for a copy that goes through a buffer inside this
+    /// recording (a depth plane between two formats, r1z2), in place of host
+    /// staging: the card's own memory, not the bus both ways. Held until the
+    /// list has run (the arena goes back to the pool). One buffer serves the
+    /// recording's trips in turn: handing it out again queues the barrier
+    /// that orders the earlier trip's reads of it before the next one's
+    /// writes. The caller orders its write and read of it
+    /// ([`Self::own_barrier`]). `None`: none could be made (use staging).
+    pub fn trip_buffer(&mut self, len: u64) -> Option<vk::Buffer> {
+        if self.fail.is_some() {
+            return None;
+        }
+        if let Some((b, size)) = self.trip
+            && size >= len
+        {
+            if self.trip_used {
+                // Write-after-read of the buffer: an execution dependency.
+                use vk::AccessFlags2 as A;
+                use vk::PipelineStageFlags2 as S;
+                self.end_pass(PassEnd::Copy);
+                self.queue_barrier(S::ALL_TRANSFER, A::NONE, S::ALL_TRANSFER, A::NONE);
+            }
+            self.trip_used = true;
+            return Some(b);
+        }
+        let dev = self.dev_ref.get();
+        let arena = self.arena.as_mut()?;
+        let buf = self.pool.trip(dev, len)?;
+        let out = (buf.buffer, buf.size);
+        arena.trips.push(buf);
+        self.trip = Some(out);
+        self.trip_used = true;
+        Some(out.0)
     }
 
     /// A barrier between two of the frontend's own commands whose stages and
@@ -3917,7 +4311,7 @@ impl Recorder {
             return;
         }
         live!(self);
-        self.end_pass();
+        self.end_pass(PassEnd::Barrier);
         DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
         self.queue_barrier(ss, sa, ds, da);
     }
@@ -3941,8 +4335,9 @@ impl Recorder {
             return false;
         };
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Copy);
         self.flush_barrier();
+        self.seg_work += 1;
         let groups = pairs.div_ceil(64).max(1);
         let (x, y) = (groups.min(65_535), groups.div_ceil(65_535));
         let mut push = [0u8; DEPTH24_PUSH as usize];
@@ -3979,7 +4374,7 @@ impl Recorder {
         live!(self);
         // A read-to-read barrier records nothing: the pass stays open.
         if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
-            self.end_pass();
+            self.end_pass(PassEnd::Barrier);
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
             if textures_only && barrier_narrow_on() {
@@ -4039,7 +4434,7 @@ impl Recorder {
         if imgs.is_empty() {
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Barrier);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let mut mem: [vk::MemoryBarrier2<'_>; 2] = [vk::MemoryBarrier2::default()
@@ -4100,6 +4495,7 @@ impl Recorder {
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
+        self.seg_work += 1;
         DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
         DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
         report_drain_counters();
@@ -4122,7 +4518,7 @@ impl Recorder {
         self.flush_values(FlushWhy::Other);
         DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
-        self.end_pass();
+        self.end_pass(PassEnd::Value);
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         // The store comes after the work before it, and orders against the
         // next store (two writes to one address stay in order) and the work
@@ -4188,7 +4584,7 @@ impl Recorder {
             }
             return;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Value);
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -4247,7 +4643,7 @@ impl Recorder {
                 DRAIN_COUNTERS[DC_VALUE_DEAD].fetch_add(dead as u64, Ordering::Relaxed);
             }
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Value);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -4317,7 +4713,7 @@ impl Recorder {
         }
         self.may_write = true;
         self.flush_values(FlushWhy::Other);
-        self.end_pass();
+        self.end_pass(PassEnd::External);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -4329,7 +4725,8 @@ impl Recorder {
         self.flush_barrier();
         self.card_mark(card_time::RT);
         let out = f(self.cb);
-        self.card_mark(card_time::OWN);
+        self.seg_work += 1;
+        self.card_mark(card_time::OWN_AFTER_RT);
         // `f`'s stages are not known (structure builds): later barriers wait
         // for everything until one covers it.
         self.stages.unknown = true;
@@ -4350,7 +4747,7 @@ impl Recorder {
         if !hoist_mesh_on() {
             self.may_write = true;
         }
-        self.end_pass();
+        self.end_pass(PassEnd::Timestamp);
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
@@ -4386,6 +4783,27 @@ impl Recorder {
     pub fn wait_value(&mut self, w: ValueWait) {
         live!(self);
         self.may_write = true;
+        PASS_COUNTERS[PC_WAITS].fetch_add(1, Ordering::Relaxed);
+        // Nothing recorded in this command buffer yet (no command, no queued
+        // value write, no open pass): `VICTORY_VK_WAIT_MERGE`.
+        let empty = self.seg_work == 0
+            && self.deferred_values.is_empty()
+            && self.writes.is_empty()
+            && !self.pass_open;
+        if empty {
+            PASS_COUNTERS[PC_WAIT_ON_EMPTY].fetch_add(1, Ordering::Relaxed);
+            if wait_merge_on() {
+                let merged = match self.wait {
+                    None => Some(w),
+                    Some(cur) => stronger_wait(&cur, &w),
+                };
+                if let Some(m) = merged {
+                    PASS_COUNTERS[PC_WAIT_MERGED].fetch_add(1, Ordering::Relaxed);
+                    self.wait = Some(m);
+                    return;
+                }
+            }
+        }
         if let Err(e) = self
             .close_segment()
             .and_then(|()| self.open_segment(Some(w)))
@@ -4398,9 +4816,13 @@ impl Recorder {
     fn close_segment(&mut self) -> Result<()> {
         // The segment's `writes` name the deferred stores: record them here.
         self.flush_values(FlushWhy::End);
-        self.end_pass();
+        self.end_pass(PassEnd::Segment);
         self.flush_barrier();
         self.card_mark(card_time::END);
+        PASS_COUNTERS[PC_SEGMENTS].fetch_add(1, Ordering::Relaxed);
+        if self.seg_work == 0 {
+            PASS_COUNTERS[PC_EMPTY_SEGMENTS].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `cb` is recording and no pass is open.
         let ended = unsafe { self.dev.end_command_buffer(self.cb) }
             .map_err(|r| Error::vk("vkEndCommandBuffer", r));
@@ -4424,6 +4846,7 @@ impl Recorder {
         self.wait = wait;
         self.stages = StageTrack::START;
         self.st.reemit_all();
+        self.seg_work = 0;
         self.card_mark(card_time::OWN);
         Ok(())
     }
@@ -4434,6 +4857,7 @@ impl Recorder {
     /// vk-lead follow-up, not WP-09 (`debug_assert!` it doesn't happen).
     pub fn query_begin(&mut self, heap: &crate::query::QueryHeap, index: u32, precise: bool) {
         live!(self);
+        self.seg_work += 1;
         // The draws that follow are in the pass: begin the query in it too.
         if !self.st.colors.is_empty() || self.st.depth.is_some() {
             self.ensure_pass();
@@ -4454,6 +4878,7 @@ impl Recorder {
 
     pub fn query_end(&mut self, heap: &crate::query::QueryHeap, index: u32) {
         live!(self);
+        self.seg_work += 1;
         debug_assert!(self.open_queries > 0, "query_end without query_begin");
         // SAFETY: recording; the query was begun on this command buffer.
         unsafe { self.dev.cmd_end_query(self.cb, heap.pool, index) };
@@ -5110,6 +5535,181 @@ mod tests {
             d.destroy_image(image, None);
             d.free_memory(mem, None);
         }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// `Recorder::trip_buffer` (r1z2's device-local round trips): two trips
+    /// through one buffer in one recording, A -> B, then B -> C, each half
+    /// ordered by a transfer barrier and the buffer's reuse by the barrier
+    /// `trip_buffer` queues; C holds A's texels, a larger request gets a new
+    /// buffer, and the pool takes the buffers back with the arena (VVL with
+    /// sync validation sees no hazard).
+    #[test]
+    fn vk_gpu_trips_through_one_device_local_buffer_keep_their_order() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let w = world(dev, "trips");
+        // The heap's own setup reports (the null-descriptor probe's fake
+        // addresses; every list test on t3, before this one existed) are not
+        // this test's: start the validation messages from here.
+        let _ = k.vvl_check();
+        let format = vk::Format::R32_UINT;
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
+        let prelude = crate::sync::Prelude::default();
+        // SAFETY: valid create infos; destroyed at the end.
+        let images: Vec<(vk::Image, vk::DeviceMemory)> = (0..3)
+            .map(|_| unsafe {
+                let image = d.create_image(&ci, None).unwrap();
+                let req = d.get_image_memory_requirements(image);
+                let ty = dev
+                    .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .unwrap();
+                let mem = d
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(ty),
+                        None,
+                    )
+                    .unwrap();
+                d.bind_image_memory(image, mem, 0).unwrap();
+                prelude.add_image(image, vk::ImageAspectFlags::COLOR, true);
+                (image, mem)
+            })
+            .collect();
+        dev.once(|cb| prelude.record(d, cb)).unwrap();
+        let (a, b, c) = (images[0].0, images[1].0, images[2].0);
+        let texels = (W * H) as usize;
+        let len = (texels * 4) as u64;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let src = dev
+            .buffer(len, vk::BufferUsageFlags::TRANSFER_SRC, host)
+            .unwrap();
+        let want: Vec<u32> = (0..texels as u32).map(|i| i * 3 + 1).collect();
+        src.words()[..texels].copy_from_slice(&want);
+        let region = vk::BufferImageCopy2::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            });
+        let mut r = w.recorder(dev);
+        r.copy_buffer_to_image(a, src.buffer, &[region]);
+        r.full_barrier();
+        let t1 = r.trip_buffer(len).expect("a trip buffer");
+        r.copy_image_to_buffer(t1, a, &[region]);
+        r.own_barrier(
+            S::ALL_TRANSFER,
+            A::TRANSFER_WRITE,
+            S::ALL_TRANSFER,
+            A::TRANSFER_READ,
+        );
+        r.copy_buffer_to_image(b, t1, &[region]);
+        r.full_barrier();
+        let t2 = r.trip_buffer(len).expect("a trip buffer");
+        assert_eq!(t1, t2, "the recording's buffer serves its next trip");
+        r.copy_image_to_buffer(t2, b, &[region]);
+        r.own_barrier(
+            S::ALL_TRANSFER,
+            A::TRANSFER_WRITE,
+            S::ALL_TRANSFER,
+            A::TRANSFER_READ,
+        );
+        r.copy_buffer_to_image(c, t2, &[region]);
+        r.full_barrier();
+        r.copy_image_to_buffer(w.back.buffer, c, &[region]);
+        let big = r.trip_buffer(TRIP_STEP * 2).expect("a bigger trip buffer");
+        assert_ne!(big, t1, "a bigger request gets a buffer of its own");
+        w.run(dev, r.finish().unwrap());
+        assert_eq!(&w.back.words()[..texels], &want[..], "C holds A's texels");
+        // The arena went back with its two buffers: both are idle again and
+        // the next recording takes one.
+        assert_eq!(lock(&w.arenas.trips).len(), 2);
+        let mut r = w.recorder(dev);
+        assert!(r.trip_buffer(len).is_some());
+        assert_eq!(lock(&w.arenas.trips).len(), 1);
+        w.run(dev, r.finish().unwrap());
+        dev.free(&src);
+        // SAFETY: idle (run waited); ours.
+        unsafe {
+            for (image, mem) in images {
+                d.destroy_image(image, None);
+                d.free_memory(mem, None);
+            }
+        }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// `VICTORY_VK_WAIT_MERGE`: a wait met before anything was recorded in
+    /// the command buffer folds into its wait when one implies the other
+    /// (the list's first buffer has none), and ends the buffer otherwise.
+    #[test]
+    fn vk_gpu_waits_on_an_empty_segment_fold_only_when_one_implies_the_other() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "wait-merge");
+        let _ = k.vvl_check();
+        let wait = |address: u64, comparison: u32, reference: u64| ValueWait {
+            address,
+            comparison,
+            reference,
+            wide: false,
+        };
+        let mut r = w.recorder(dev);
+        // The list's first buffer: nothing recorded, no wait of its own.
+        r.wait_value(wait(0x100, 7, 1));
+        // `>= 3` implies `>= 1`: one wait, the stronger.
+        r.wait_value(wait(0x100, 7, 3));
+        // A barrier alone records nothing yet; `>= 2` is implied by `>= 3`.
+        r.full_barrier();
+        r.wait_value(wait(0x100, 7, 2));
+        // Another address: a buffer of its own.
+        r.wait_value(wait(0x200, 3, 5));
+        // Work, then a wait the empty-buffer rule does not apply to.
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let src = dev
+            .buffer(64, vk::BufferUsageFlags::TRANSFER_SRC, host)
+            .unwrap();
+        r.copy_buffer((w.back.buffer, 64), (src.buffer, 0), 16);
+        r.wait_value(wait(0x200, 7, 5));
+        let rec = r.finish().unwrap();
+        let waits: Vec<Option<ValueWait>> = rec.segments.iter().map(|s| s.wait).collect();
+        if wait_merge_on() {
+            assert_eq!(
+                waits,
+                [
+                    Some(wait(0x100, 7, 3)),
+                    Some(wait(0x200, 3, 5)),
+                    Some(wait(0x200, 7, 5)),
+                ]
+            );
+        } else {
+            // The first buffer (no wait) and one per wait.
+            assert_eq!(waits.len(), 6);
+        }
+        w.run(dev, rec);
+        dev.free(&src);
         w.end(dev);
         k.vvl_check().unwrap();
     }

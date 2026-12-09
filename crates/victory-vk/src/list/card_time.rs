@@ -22,6 +22,53 @@ pub(crate) const END: u64 = u64::MAX;
 pub(crate) const OWN: u64 = u64::MAX - 1;
 /// External RT structure builds (`Recorder::external`, e.g. `vkrt` BLAS/TLAS).
 pub(crate) const RT: u64 = u64::MAX - 2;
+/// The recorder's own work right after an `external` call (its state and
+/// pass re-emitted, the barriers after it).
+pub(crate) const OWN_AFTER_RT: u64 = u64::MAX - 3;
+/// The recorder's own commands by kind ([`own_op`]): `OWN_OPS - op`.
+const OWN_OPS: u64 = u64::MAX - 16;
+/// Kinds of [`crate::sync::CrumbOp`] (it has 9).
+const OWN_OP_KINDS: u64 = 12;
+
+/// The label of the recorder's own command `op` (a copy, clear, value write
+/// ...): the interval after it is that command and what the recorder
+/// records before the next mark.
+pub(crate) fn own_op(op: crate::sync::CrumbOp) -> u64 {
+    OWN_OPS - (op as u64).min(OWN_OP_KINDS - 1)
+}
+
+/// Whether `label` is one of the recorder's own (any `OWN*` label).
+fn is_own(label: u64) -> bool {
+    label == OWN
+        || label == OWN_AFTER_RT
+        || (OWN_OPS - (OWN_OP_KINDS - 1)..=OWN_OPS).contains(&label)
+}
+
+/// The report's name of an own label.
+fn own_name(label: u64) -> String {
+    use crate::sync::CrumbOp as C;
+    if label == OWN {
+        return "(recorder: list start)".to_string();
+    }
+    if label == OWN_AFTER_RT {
+        return "(recorder: after vkrt)".to_string();
+    }
+    let ops = [
+        C::CopyBuffer,
+        C::CopyImage,
+        C::BufferToImage,
+        C::ImageToBuffer,
+        C::Resolve,
+        C::ClearColor,
+        C::ClearDepth,
+        C::WriteValue,
+        C::Timestamp,
+    ];
+    match ops.iter().find(|&&o| own_op(o) == label) {
+        Some(o) => format!("(recorder: {})", o.name()),
+        None => "(recorder: other)".to_string(),
+    }
+}
 /// Marks per arena between two checkouts; later ones are dropped.
 const PER_ARENA: u32 = 32768;
 
@@ -98,7 +145,7 @@ fn dump_timeline(b: &mut Books) {
             .iter()
             .map(|(l, m)| {
                 let n = match *l {
-                    OWN => "own".to_string(),
+                    l if is_own(l) => own_name(l),
                     l => b
                         .names
                         .get(&l)
@@ -282,6 +329,15 @@ fn report(b: &mut Books, secs: f64) {
     let mut v: Vec<(u64, f64, u64)> = b.by_label.iter().map(|(k, e)| (*k, e.0, e.1)).collect();
     v.sort_by(|x, y| y.1.total_cmp(&x.1));
     let busy = b.busy_ms;
+    let (own_ms, own_calls) = v
+        .iter()
+        .filter(|(l, _, _)| is_own(*l))
+        .fold((0.0, 0u64), |(m, c), (_, ms, n)| (m + ms, c + n));
+    tracing::info!(
+        own_ms_per_s = format!("{:.1}", own_ms / secs),
+        own_calls,
+        "vk card time: the recorder's own work, all kinds"
+    );
     tracing::info!(
         secs = format!("{secs:.1}"),
         busy_ms_per_s = format!("{:.0}", busy / secs),
@@ -292,7 +348,7 @@ fn report(b: &mut Books, secs: f64) {
     );
     for (label, ms, calls) in v.iter().take(40) {
         let name = match *label {
-            OWN => "(recorder: barriers, copies, clears, list start)".to_string(),
+            l if is_own(l) => own_name(l),
             RT => "(vkrt: BLAS/TLAS builds)".to_string(),
             0 => "(untagged)".to_string(),
             l => b.names.get(&l).cloned().unwrap_or_default(),
