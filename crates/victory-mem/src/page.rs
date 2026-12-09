@@ -197,10 +197,177 @@ fn bit_mask(lo: usize, hi: usize) -> u64 {
 }
 
 /// The card backing of a physical page (backend-defined: block + page).
+///
+/// `Backing { block: u32::MAX, page: u32::MAX }` cannot be bound (it has no
+/// encoding in the bound table; `set_backing` with it panics, as a map of
+/// `SectionId(u32::MAX)` does). The sparse pool's blocks are indices into
+/// its block list, far below that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Backing {
     pub block: u32,
     pub page: u32,
+}
+
+/// Refuses the one backing with no [`encode_backing`] (see [`Backing`]).
+/// Every backing enters the table through `set_backing(s_many)`, which call
+/// this before they change anything.
+#[inline]
+fn check_backing(b: Backing) {
+    assert!(
+        b.block != u32::MAX || b.page != u32::MAX,
+        "Backing {{ block: u32::MAX, page: u32::MAX }} cannot be bound"
+    );
+}
+
+/// `Option<Backing>` as one word: `(block << 32 | page) + 1`; 0 = none.
+#[inline]
+fn encode_backing(b: Option<Backing>) -> u64 {
+    match b {
+        None => 0,
+        Some(b) => {
+            let raw = (u64::from(b.block) << 32) | u64::from(b.page);
+            debug_assert!(raw != u64::MAX, "unchecked backing {b:?}");
+            raw + 1
+        }
+    }
+}
+
+#[inline]
+fn decode_backing(v: u64) -> Option<Backing> {
+    (v != 0).then(|| Backing {
+        block: ((v - 1) >> 32) as u32,
+        page: (v - 1) as u32,
+    })
+}
+
+/// What each virtual page is bound to as of the queued binds (vk-page-bind-opt,
+/// uProf 1737: `Inner::bind` 12.2k cycles at a 46.9% L1 miss rate on the
+/// submit thread, three hash-map probes a bind). One word per 64 KiB page of
+/// the window and of the parking pages after it, [`encode_backing`]d: a bind
+/// reads and writes one slot by index. Zero-allocated (`vec![0; n]`), so the
+/// OS maps its pages lazily: the sparse pool's 112 GiB window costs 14 MiB of
+/// address space and only the pages of slots ever bound in memory.
+#[derive(Default)]
+struct BoundTable {
+    /// The window's first address (slot 0).
+    base: u64,
+    slots: Vec<u64>,
+}
+
+impl BoundTable {
+    fn new(window: Range) -> BoundTable {
+        let n = usize::try_from(window.len() / PAGE + PARK_PAGES).expect("window too large");
+        BoundTable {
+            base: window.start,
+            slots: vec![0; n],
+        }
+    }
+
+    /// The slot of virtual page `va` (in the window or a parking page; every
+    /// bind is at one).
+    #[inline]
+    fn slot(&mut self, va: u64) -> &mut u64 {
+        let i = va.wrapping_sub(self.base) / PAGE;
+        match usize::try_from(i).ok().and_then(|i| self.slots.get_mut(i)) {
+            Some(s) => s,
+            None => panic!("bind at {va:#x}: outside the window and the parking pages"),
+        }
+    }
+}
+
+/// What the page table knows about one backing: the inverse of the bound
+/// table and the page it belongs to (the old `bound_rev` and `page_of` maps,
+/// so a bind or a backing change looks a backing up once).
+#[derive(Clone, Default)]
+struct RevSlot {
+    /// The virtual pages bound to the backing (in bind order; `None` = none).
+    vas: Option<VaSet>,
+    /// The physical page the live backing belongs to.
+    page: Option<PhysPage>,
+}
+
+impl RevSlot {
+    fn is_empty(&self) -> bool {
+        self.vas.is_none() && self.page.is_none()
+    }
+}
+
+/// Backings with `block < REV_BLOCKS` and `page < REV_PAGES` sit in the dense
+/// part of [`RevTable`]; any other in its hash fallback. The sparse pool's
+/// blocks are 64 pages (`victory-vk` `BLOCK_PAGES`) and number at most a few
+/// thousand, so every backing it hands out is dense.
+const REV_BLOCKS: u32 = 1 << 16;
+const REV_PAGES: u32 = 1 << 12;
+
+/// Backing → [`RevSlot`]: per block a vector of slots indexed by page
+/// (grown on demand, at least 64 at a time), and a map for the rest.
+#[derive(Default)]
+struct RevTable {
+    dense: Vec<Vec<RevSlot>>,
+    other: HashMap<Backing, RevSlot>,
+}
+
+impl RevTable {
+    #[inline]
+    fn dense_at(b: Backing) -> Option<(usize, usize)> {
+        (b.block < REV_BLOCKS && b.page < REV_PAGES).then_some((b.block as usize, b.page as usize))
+    }
+
+    #[inline]
+    fn get(&self, b: Backing) -> Option<&RevSlot> {
+        match Self::dense_at(b) {
+            Some((k, p)) => self.dense.get(k)?.get(p),
+            None => self.other.get(&b),
+        }
+    }
+
+    /// The virtual pages bound to `b`, if any.
+    #[inline]
+    fn vas(&self, b: Backing) -> Option<&VaSet> {
+        self.get(b)?.vas.as_ref()
+    }
+
+    /// The page live backing `b` belongs to.
+    #[inline]
+    fn page(&self, b: Backing) -> Option<PhysPage> {
+        self.get(b)?.page
+    }
+
+    /// Runs `f` on `b`'s slot (an empty one if it has none); a fallback slot
+    /// left empty is removed.
+    #[inline]
+    fn edit<R>(&mut self, b: Backing, f: impl FnOnce(&mut RevSlot) -> R) -> R {
+        use std::collections::hash_map::Entry;
+        match Self::dense_at(b) {
+            Some((k, p)) => {
+                if self.dense.len() <= k {
+                    self.dense.resize_with(k + 1, Vec::new);
+                }
+                let block = &mut self.dense[k];
+                if block.len() <= p {
+                    block.resize_with((p + 1).max(64), RevSlot::default);
+                }
+                f(&mut block[p])
+            }
+            None => match self.other.entry(b) {
+                Entry::Occupied(mut e) => {
+                    let out = f(e.get_mut());
+                    if e.get().is_empty() {
+                        e.remove();
+                    }
+                    out
+                }
+                Entry::Vacant(e) => {
+                    let mut slot = RevSlot::default();
+                    let out = f(&mut slot);
+                    if !slot.is_empty() {
+                        e.insert(slot);
+                    }
+                    out
+                }
+            },
+        }
+    }
 }
 
 /// One sparse bind for the backend to make, in [`PageTable::take_binds`]
@@ -311,7 +478,7 @@ pub struct PageTable {
     stamp: ZeroedArray<AtomicU32>,
     /// Counts every change of a slot's mapping (map, remap, unmap, section
     /// drop). Only moved under the mutex; read lock-free (WP-M27).
-    map_seq: AtomicU64,
+    map_seq: Padded<AtomicU64>,
     /// `n` bits: named since the last take.
     named: ZeroedArray<AtomicU64>,
     /// One bit per word of `named`: that word may have a bit set.
@@ -329,12 +496,29 @@ pub struct PageTable {
     /// Pin counts per virtual page.
     pins: ZeroedArray<AtomicU32>,
     /// Virtual pages with a pin count above 0.
-    pinned_pages: AtomicU64,
+    pinned_pages: Padded<AtomicU64>,
     /// Names that fell (partly) outside the window.
-    outside: AtomicU64,
+    outside: Padded<AtomicU64>,
     /// `inner.parked.len()`, kept for a lock-free check.
-    parked_now: AtomicU64,
-    inner: Mutex<Inner>,
+    parked_now: Padded<AtomicU64>,
+    inner: Padded<Mutex<Inner>>,
+}
+
+/// Pads its contents to cache lines of their own (128 bytes: the spatial
+/// prefetcher pairs lines). vk-page-bind-opt (uProf 1737: `Engine::pin` at
+/// IPC 0.61): the table's written words (`map_seq`, the counters, the mutex)
+/// shared lines with the array pointers that every lock-free `name`, `pin`
+/// and `phys_at` reads, so each count or lock on one thread made the others
+/// miss on their next lookup.
+#[repr(align(128))]
+struct Padded<T>(T);
+
+impl<T> Deref for Padded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 /// A physical page's card backing and when it was last named.
@@ -347,12 +531,12 @@ struct BackedInfo {
 /// The cold-path state, behind the table's mutex. Invariants:
 /// - `aliases[p]` is the sorted list of virtual pages whose map entry is `p`
 ///   (no empty lists);
-/// - `bound[va]` and `bound_rev[b]` are each other's inverse and hold the
+/// - `bound[va]` and `rev[b].vas` are each other's inverse and hold the
 ///   backing every virtual page is bound to as of the queued binds (absent =
 ///   the zero page);
 /// - `sections[s]` holds the pages of section `s` that have an alias or a
 ///   backing (no empty sets).
-/// Inline single-VA set so 99%+ of `bound_rev` and `aliases` entries avoid
+/// Inline single-VA set so 99%+ of `rev` and `aliases` entries avoid
 /// heap-allocating a `Vec<u64>` (eliminates cross-thread alloc/free and an L3
 /// pointer-chase miss on every `Inner::bind` / `map` / `unmap`).
 #[derive(Clone, Debug)]
@@ -471,12 +655,13 @@ struct Inner {
     mapped: u64,
     aliases: HashMap<PhysPage, VaSet>,
     backed: HashMap<PhysPage, BackedInfo>,
-    bound: HashMap<u64, Backing>,
-    bound_rev: HashMap<Backing, VaSet>,
+    /// The backing each virtual page is bound to (`bound[va]`).
+    bound: BoundTable,
+    /// Per backing: the virtual pages bound to it (`bound_rev[b]`) and the
+    /// page it belongs to while it lives (`page_of[b]`).
+    rev: RevTable,
     sections: HashMap<SectionId, HashSet<u32>>,
     binds: Vec<Bind>,
-    /// The page each live backing belongs to.
-    page_of: HashMap<Backing, PhysPage>,
     /// The first parking address (the window's end).
     park_base: u64,
     /// Parking pages handed out so far (a bump pointer), and returned ones.
@@ -519,6 +704,9 @@ impl Inner {
 
     /// Gives `b`'s parking page back (a zero bind), if it has one.
     fn unpark(&mut self, b: Backing) {
+        if self.parked.is_empty() {
+            return;
+        }
         if let Some(va) = self.parked.get(&b).copied() {
             self.bind(va, None);
         }
@@ -566,37 +754,24 @@ impl Inner {
     /// Queues "bind `va` to `to`" unless it is bound so already.
     /// Returns the previous backing bound at `va`.
     fn bind(&mut self, va: u64, to: Option<Backing>) -> Option<Backing> {
-        use std::collections::hash_map::Entry;
-        let cur = match (self.bound.entry(va), to) {
-            (Entry::Occupied(mut e), Some(b)) => {
-                let old = *e.get();
-                if old == b {
-                    return Some(old);
-                }
-                e.insert(b);
-                Some(old)
-            }
-            (Entry::Occupied(e), None) => Some(e.remove()),
-            (Entry::Vacant(e), Some(b)) => {
-                e.insert(b);
-                None
-            }
-            (Entry::Vacant(_), None) => return None,
-        };
+        let slot = self.bound.slot(va);
+        let cur = decode_backing(*slot);
+        if cur == to {
+            return cur;
+        }
+        *slot = encode_backing(to);
         if let Some(old) = cur {
-            if let Entry::Occupied(mut e) = self.bound_rev.entry(old) {
-                if e.get_mut().swap_remove(va) {
-                    e.remove();
+            self.rev.edit(old, |s| {
+                if s.vas.as_mut().is_some_and(|v| v.swap_remove(va)) {
+                    s.vas = None;
                 }
-            }
+            });
         }
         if let Some(b) = to {
-            match self.bound_rev.entry(b) {
-                Entry::Occupied(mut e) => e.get_mut().push_unsorted(va),
-                Entry::Vacant(e) => {
-                    e.insert(VaSet::One(va));
-                }
-            }
+            self.rev.edit(b, |s| match &mut s.vas {
+                Some(v) => v.push_unsorted(va),
+                None => s.vas = Some(VaSet::One(va)),
+            });
         }
         if va >= self.park_base {
             // A parking page: track who sits there, recycle it when emptied.
@@ -618,14 +793,15 @@ impl Inner {
     /// it, in address order. Returns the backing.
     fn forget_backing(&mut self, phys: PhysPage) -> Option<Backing> {
         let info = self.backed.remove(&phys)?;
-        self.page_of.remove(&info.backing);
-        match self.bound_rev.get(&info.backing) {
+        let vas = self.rev.edit(info.backing, |s| {
+            s.page = None;
+            s.vas.clone()
+        });
+        match vas {
             Some(VaSet::One(va)) => {
-                let va = *va;
                 self.bind(va, None);
             }
-            Some(VaSet::Many(v)) => {
-                let mut vas = v.clone();
+            Some(VaSet::Many(mut vas)) => {
                 vas.sort_unstable();
                 for va in vas {
                     self.bind(va, None);
@@ -671,19 +847,20 @@ impl PageTable {
             window,
             map: ZeroedArray::new(n),
             stamp: ZeroedArray::new(n),
-            map_seq: AtomicU64::new(0),
+            map_seq: Padded(AtomicU64::new(0)),
             named: ZeroedArray::new(words),
             done: ZeroedArray::new(words),
             skipped: ZeroedArray::new(words),
             summary: ZeroedArray::new(words.div_ceil(64)),
             pins: ZeroedArray::new(n),
-            pinned_pages: AtomicU64::new(0),
-            outside: AtomicU64::new(0),
-            parked_now: AtomicU64::new(0),
-            inner: Mutex::new(Inner {
+            pinned_pages: Padded(AtomicU64::new(0)),
+            outside: Padded(AtomicU64::new(0)),
+            parked_now: Padded(AtomicU64::new(0)),
+            inner: Padded(Mutex::new(Inner {
+                bound: BoundTable::new(window),
                 park_base: window.end,
                 ..Inner::default()
-            }),
+            })),
         }
     }
 
@@ -854,8 +1031,10 @@ impl PageTable {
         // a parking page in the same batch, so it keeps a target (WP-M13).
         if let Some(b) = was
             && to != Some(b)
-            && !inner.bound_rev.contains_key(&b)
-            && inner.page_of.contains_key(&b)
+            && inner
+                .rev
+                .get(b)
+                .is_some_and(|s| s.vas.is_none() && s.page.is_some())
         {
             inner.park(b);
         }
@@ -996,11 +1175,16 @@ impl PageTable {
         let Some((i0, i1)) = self.span(range) else {
             return;
         };
-        // Count first, name second (see the implementation notes).
+        // Count first, name second (see the implementation notes). The pages
+        // newly pinned go to the shared counter in one add.
+        let mut first = 0u64;
         for pin in &self.pins[i0..i1] {
             if pin.fetch_add(1, Ordering::AcqRel) == 0 {
-                self.pinned_pages.fetch_add(1, Ordering::Relaxed);
+                first += 1;
             }
+        }
+        if first != 0 {
+            self.pinned_pages.fetch_add(first, Ordering::Relaxed);
         }
         self.set_named(i0, i1, true);
     }
@@ -1011,11 +1195,10 @@ impl PageTable {
         let Some((i0, i1)) = self.span(range) else {
             return;
         };
+        let mut last = 0u64;
         for (k, pin) in self.pins[i0..i1].iter().enumerate() {
             match pin.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)) {
-                Ok(1) => {
-                    self.pinned_pages.fetch_sub(1, Ordering::Relaxed);
-                }
+                Ok(1) => last += 1,
                 Ok(_) => {}
                 Err(_) => {
                     if cfg!(debug_assertions) {
@@ -1023,6 +1206,9 @@ impl PageTable {
                     }
                 }
             }
+        }
+        if last != 0 {
+            self.pinned_pages.fetch_sub(last, Ordering::Relaxed);
         }
     }
 
@@ -1161,6 +1347,7 @@ impl PageTable {
     /// it could be neither filled nor read back. The caller frees `b`
     /// (WP-M13).
     pub fn set_backing(&self, phys: PhysPage, b: Backing) -> bool {
+        check_backing(b);
         let mut inner = self.lock();
         let mut vas = inner
             .aliases
@@ -1172,12 +1359,14 @@ impl PageTable {
         }
         let stamp = inner.frame;
         let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
-        inner.page_of.insert(b, phys);
+        inner.rev.edit(b, |s| s.page = Some(phys));
         if let Some(prev) = prev.filter(|p| p.backing != b) {
-            inner.page_of.remove(&prev.backing);
-            if let Some(stale) = inner.bound_rev.get(&prev.backing) {
-                vas.extend_from_slice(stale.as_slice());
-            }
+            inner.rev.edit(prev.backing, |s| {
+                s.page = None;
+                if let Some(stale) = &s.vas {
+                    vas.extend_from_slice(stale.as_slice());
+                }
+            });
             vas.sort_unstable();
             vas.dedup();
         }
@@ -1185,10 +1374,17 @@ impl PageTable {
             inner.bind(va, Some(b));
         }
         // A replaced parked backing's parking page was just rebound to `b`.
-        if inner.bound_rev.get(&b).is_some_and(|v| v.len() > 1) {
+        if inner.rev.vas(b).is_some_and(|v| v.len() > 1) {
             inner.unpark(b);
         }
-        inner.fix_member(phys);
+        // `phys` had an alias or a backing before, so its section's set
+        // holds it already (the `sections` invariant): no `fix_member`.
+        debug_assert!(
+            inner
+                .sections
+                .get(&phys.section)
+                .is_some_and(|s| s.contains(&phys.page))
+        );
         self.note_parked(&inner);
         true
     }
@@ -1209,6 +1405,7 @@ impl PageTable {
         let stamp = inner.frame;
         let mut vas: Vec<u64> = Vec::new();
         for &(phys, b) in entries {
+            check_backing(b);
             vas.clear();
             if let Some(set) = inner.aliases.get(&phys) {
                 vas.extend_from_slice(set.as_slice());
@@ -1218,22 +1415,30 @@ impl PageTable {
                 continue;
             }
             let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
-            inner.page_of.insert(b, phys);
+            inner.rev.edit(b, |s| s.page = Some(phys));
             if let Some(prev) = prev.filter(|p| p.backing != b) {
-                inner.page_of.remove(&prev.backing);
-                if let Some(stale) = inner.bound_rev.get(&prev.backing) {
-                    vas.extend_from_slice(stale.as_slice());
-                }
+                inner.rev.edit(prev.backing, |s| {
+                    s.page = None;
+                    if let Some(stale) = &s.vas {
+                        vas.extend_from_slice(stale.as_slice());
+                    }
+                });
                 vas.sort_unstable();
                 vas.dedup();
             }
             for &va in &vas {
                 inner.bind(va, Some(b));
             }
-            if inner.bound_rev.get(&b).is_some_and(|v| v.len() > 1) {
+            if inner.rev.vas(b).is_some_and(|v| v.len() > 1) {
                 inner.unpark(b);
             }
-            inner.fix_member(phys);
+            // As in `set_backing`: no `fix_member`.
+            debug_assert!(
+                inner
+                    .sections
+                    .get(&phys.section)
+                    .is_some_and(|s| s.contains(&phys.page))
+            );
             on_result(phys, b, true);
         }
         self.note_parked(&inner);
@@ -1247,7 +1452,7 @@ impl PageTable {
         inner
             .parked
             .keys()
-            .filter_map(|b| inner.page_of.get(b).copied())
+            .filter_map(|b| inner.rev.page(*b))
             .collect()
     }
 
@@ -1260,7 +1465,7 @@ impl PageTable {
         let mut inner = self.lock();
         let b = inner.backed.get(&phys)?.backing;
         let park = inner.parked.get(&b).copied()?;
-        if inner.bound_rev.get(&b).map(VaSet::as_slice) != Some(&[park][..]) {
+        if inner.rev.vas(b).map(VaSet::as_slice) != Some(&[park][..]) {
             return None;
         }
         self.undo_aliases(&inner, phys);
@@ -1413,7 +1618,7 @@ impl PageTable {
         let mut out: Vec<PhysPage> = inner
             .backed
             .iter()
-            .filter(|(_, info)| !inner.bound_rev.contains_key(&info.backing))
+            .filter(|(_, info)| inner.rev.vas(info.backing).is_none())
             .map(|(phys, _)| *phys)
             .collect();
         out.sort_unstable();
@@ -2243,6 +2448,169 @@ mod tests {
                 "step {step} ({what} {va:#x} {ph:?}): backed pages with no bound address"
             );
         }
+    }
+}
+
+/// vk-page-bind-opt: the dense bind tables and the batched pin counter.
+/// (`page_golden_tests` checks the whole table against the hash-map one.)
+#[cfg(all(test, not(loom)))]
+mod dense_tests {
+    use super::*;
+
+    const A: u64 = 1 << 34;
+    const W: Range = Range::new(A, 1 << 30);
+
+    #[test]
+    fn backings_round_trip_through_one_word_and_zero_is_none() {
+        assert_eq!(encode_backing(None), 0);
+        assert_eq!(decode_backing(0), None);
+        for b in [
+            Backing { block: 0, page: 0 },
+            Backing { block: 0, page: 63 },
+            Backing {
+                block: 4095,
+                page: 7,
+            },
+            Backing {
+                block: u32::MAX,
+                page: u32::MAX - 1,
+            },
+            Backing {
+                block: u32::MAX - 1,
+                page: u32::MAX,
+            },
+        ] {
+            let v = encode_backing(Some(b));
+            assert_ne!(v, 0);
+            assert_eq!(decode_backing(v), Some(b));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be bound")]
+    fn the_one_backing_with_no_encoding_is_refused() {
+        let t = PageTable::new(W);
+        t.map(
+            A,
+            PhysPage {
+                section: SectionId(1),
+                page: 0,
+            },
+        );
+        t.set_backing(
+            PhysPage {
+                section: SectionId(1),
+                page: 0,
+            },
+            Backing {
+                block: u32::MAX,
+                page: u32::MAX,
+            },
+        );
+    }
+
+    #[test]
+    fn the_bound_table_covers_the_window_and_the_parking_pages() {
+        let mut t = BoundTable::new(W);
+        *t.slot(A) = 1;
+        *t.slot(W.end - PAGE) = 2;
+        *t.slot(W.end) = 3;
+        *t.slot(W.end + (PARK_PAGES - 1) * PAGE) = 4;
+        assert_eq!(t.slots.len() as u64, W.len() / PAGE + PARK_PAGES);
+        assert_eq!((t.slots[0], t.slots[(W.len() / PAGE) as usize - 1]), (1, 2));
+        assert_eq!(t.slots[(W.len() / PAGE) as usize], 3);
+        assert_eq!(*t.slots.last().unwrap(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the window")]
+    fn a_bind_below_the_window_panics() {
+        BoundTable::new(W).slot(A - PAGE);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the window")]
+    fn a_bind_past_the_parking_pages_panics() {
+        BoundTable::new(W).slot(W.end + PARK_PAGES * PAGE);
+    }
+
+    #[test]
+    fn rev_slots_are_dense_in_reach_and_hashed_beyond_and_empty_ones_go() {
+        let mut r = RevTable::default();
+        let near = Backing { block: 3, page: 5 };
+        let far_block = Backing {
+            block: REV_BLOCKS,
+            page: 0,
+        };
+        let far_page = Backing {
+            block: 0,
+            page: REV_PAGES,
+        };
+        let ph = PhysPage {
+            section: SectionId(2),
+            page: 9,
+        };
+        for b in [near, far_block, far_page] {
+            assert!(r.get(b).is_none());
+            r.edit(b, |s| s.page = Some(ph));
+            r.edit(b, |s| s.vas = Some(VaSet::One(A)));
+            assert_eq!(r.page(b), Some(ph));
+            assert_eq!(r.vas(b).map(VaSet::as_slice), Some(&[A][..]));
+        }
+        assert_eq!((r.dense.len(), r.dense[3].len()), (4, 64));
+        assert_eq!(r.other.len(), 2);
+        // An edit that leaves nothing behind adds no fallback slot.
+        r.edit(
+            Backing {
+                block: REV_BLOCKS + 1,
+                page: 0,
+            },
+            |_| (),
+        );
+        assert_eq!(r.other.len(), 2);
+        for b in [near, far_block, far_page] {
+            r.edit(b, |s| *s = RevSlot::default());
+            assert!(r.vas(b).is_none() && r.page(b).is_none());
+        }
+        assert!(r.other.is_empty());
+    }
+
+    #[test]
+    fn pins_over_many_pages_count_each_newly_pinned_page_once() {
+        let t = PageTable::new(W);
+        t.pin(Range::new(A, 5 * PAGE));
+        t.pin(Range::new(A + 3 * PAGE, 4 * PAGE));
+        assert_eq!(t.counters().pinned, 7);
+        t.unpin(Range::new(A, 5 * PAGE));
+        assert_eq!(t.counters().pinned, 4);
+        assert!(!t.pinned(A + 2 * PAGE) && t.pinned(A + 3 * PAGE));
+        t.unpin(Range::new(A + 3 * PAGE, 4 * PAGE));
+        assert_eq!(t.counters().pinned, 0);
+        // Outside the window: counted as outside, nothing pinned.
+        t.pin(Range::new(A - 2 * PAGE, 3 * PAGE));
+        assert_eq!(t.counters().pinned, 1);
+        assert_eq!(t.counters().outside, 1);
+    }
+
+    #[test]
+    fn many_threads_pinning_and_unpinning_leave_the_counts_exact() {
+        let t = PageTable::new(W);
+        std::thread::scope(|s| {
+            for k in 0..4u64 {
+                let t = &t;
+                s.spawn(move || {
+                    for i in 0..2000u64 {
+                        let r = Range::new(A + ((i * 7 + k) % 16) * PAGE, 1 + (i % 3) * PAGE);
+                        t.pin(r);
+                        if i % 2 == 0 {
+                            t.unpin(r);
+                        }
+                    }
+                });
+            }
+        });
+        let pinned = (0..32).filter(|&i| t.pinned(A + i * PAGE)).count() as u64;
+        assert_eq!(t.counters().pinned, pinned);
     }
 }
 
