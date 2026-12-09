@@ -47,20 +47,26 @@ thread_local! {
     static TEST_KEEP_COPY: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// [shape hit, shape miss, slot hit, slot miss, scratch reused, scratch made].
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// [shape hit, shape miss, slot hit, slot miss, scratch reused, scratch
+/// made, entry hit, entry miss].
+static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
+const KINDS: usize = 8;
 pub(crate) const SHAPE_HIT: usize = 0;
 pub(crate) const SHAPE_MISS: usize = 1;
 pub(crate) const SLOT_HIT: usize = 2;
 pub(crate) const SLOT_MISS: usize = 3;
 pub(crate) const SCRATCH_REUSED: usize = 4;
 pub(crate) const SCRATCH_MADE: usize = 5;
+/// `descriptor::words_for`'s table entries: found in the thread's memo
+/// (`VICTORY_ENTRY_MEMO`), or looked up under the views' lock.
+pub(crate) const ENTRY_HIT: usize = 6;
+pub(crate) const ENTRY_MISS: usize = 7;
 
 thread_local! {
     /// This thread's counts not yet added to [`COUNTS`], and how many.
-    static LOCAL: Cell<([u64; 6], u32)> = const { Cell::new(([0; 6], 0)) };
+    static LOCAL: Cell<([u64; KINDS], u32)> = const { Cell::new(([0; KINDS], 0)) };
 }
 
 /// Counted on the calling thread and added to the shared counts once in
@@ -76,7 +82,7 @@ pub(crate) fn count(what: usize) {
             l.set((c, n + 1));
             None
         } else {
-            l.set(([0; 6], 0));
+            l.set(([0; KINDS], 0));
             Some(c)
         }
     });
@@ -92,13 +98,15 @@ pub(crate) fn count(what: usize) {
     if before >> 20 != (before + u64::from(BATCH)) >> 20 {
         let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
         tracing::info!(
-            "front cache (VICTORY_FRONT_CACHE): since the last line, placed shapes {} found in the memo, {} looked up; heap slots {} found, {} looked up; tables' scratch {} reused, {} made",
+            "front cache (VICTORY_FRONT_CACHE): since the last line, placed shapes {} found in the memo, {} looked up; heap slots {} found, {} looked up; tables' scratch {} reused, {} made; view entries {} found in the memo, {} looked up",
             c[0],
             c[1],
             c[2],
             c[3],
             c[4],
-            c[5]
+            c[5],
+            c[6],
+            c[7]
         );
     }
 }
@@ -112,13 +120,33 @@ thread_local! {
     static SHAPES: RefCell<Vec<(u64, Shape, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(shape.0);
-    for &w in shape.1.iter().chain(shape.2.iter()) {
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
+/// A placed view shape's hash (never 0): its 28 words as 14 64-bit lanes,
+/// folded pairwise by 64 x 64 -> 128-bit multiplies (wyhash's), which run
+/// side by side. vk-render-words-opt: the FNV loop before was 28 multiplies
+/// one after another on every placed view. Also `descriptor`'s shape table.
+#[inline]
+pub(crate) fn shape_hash(shape: &Shape) -> u64 {
+    const K: [u64; 4] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7537_4cc3,
+    ];
+    #[inline(always)]
+    fn mum(a: u64, b: u64) -> u64 {
+        let p = u128::from(a) * u128::from(b);
+        (p as u64) ^ (p >> 64) as u64
+    }
+    let lane = |w: &[u32; 14], i: usize| u64::from(w[2 * i]) | u64::from(w[2 * i + 1]) << 32;
+    let mut h = u64::from(shape.0) ^ K[2];
+    for i in 0..7 {
+        // The lane number in the keys: the same words in another lane hash
+        // apart.
+        let k = (i as u64).wrapping_mul(K[3]);
+        h = h.rotate_left(23) ^ mum(lane(&shape.1, i) ^ K[0] ^ k, lane(&shape.2, i) ^ K[1]);
     }
     // 0 marks an empty way.
-    h | 1
+    mum(h ^ K[3], K[0]) | 1
 }
 
 /// P1: the number of `shape` if this thread found it before.
@@ -299,6 +327,28 @@ mod tests {
         shape_put(&a, 7);
         assert_eq!(shape_get(&a), Some(7));
         assert_eq!(shape_get(&b), None);
+    }
+
+    /// The same words in other places hash apart, and no shape hashes to 0.
+    #[test]
+    fn shapes_hash_by_place() {
+        let a: Shape = (false, [1; 14], [2; 14]);
+        let mut swapped = a;
+        (swapped.1[0], swapped.1[2]) = (5, 1);
+        let mut moved = a;
+        moved.1[2] = 5;
+        let mut sides = a;
+        (sides.1[0], sides.2[0]) = (2, 1);
+        let mut unordered = a;
+        unordered.0 = true;
+        let hashes = [a, swapped, moved, sides, unordered].map(|s| shape_hash(&s));
+        for (i, x) in hashes.iter().enumerate() {
+            assert_ne!(*x, 0);
+            for y in &hashes[i + 1..] {
+                assert_ne!(x, y);
+            }
+        }
+        assert_eq!(shape_hash(&a), shape_hash(&(false, [1; 14], [2; 14])));
     }
 
     /// With `VICTORY_KEEP_COPY`, a kept scratch vector is a copy of the
