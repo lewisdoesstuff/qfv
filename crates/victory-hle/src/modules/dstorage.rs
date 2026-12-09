@@ -637,6 +637,30 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     );
 }
 
+/// `VICTORY_DSTORAGE_PRIORITY` (on by default; `=0` off): the workers run
+/// at `THREAD_PRIORITY_BELOW_NORMAL`. WPR at canal-pan (run 1750): the
+/// workers' BCPack and inflate took ~11.4k samples, about a core, the
+/// largest self function of the process was `bcpack::decode_lanes`, and at
+/// normal priority a streaming burst competes with the title's render
+/// workers and our submit chain on equal terms. Below normal they take the
+/// processors the title leaves idle (Windows' starvation boost still runs a
+/// ready worker that has waited about 4 s). Applied once, at the worker's
+/// start: a boot-time switch.
+fn below_normal() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: a plain call on our own thread's pseudo-handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     // `VICTORY_DISK_CORES=slow`: the workers leave the fast cores to the
@@ -650,6 +674,7 @@ fn work(scheduler: &'static Scheduler) {
             victory_gpu::framelog::keep_on_slow_cores("dstorage worker");
         }
     }
+    below_normal();
     prof::worker();
     let mut lanes = scheduler.lock();
     loop {
