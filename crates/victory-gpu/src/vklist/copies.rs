@@ -886,6 +886,9 @@ impl Side {
             std::slice::from_raw_parts(groups_ptr as *const D3D12_BARRIER_GROUP, groups as usize)
         };
         let mut coarse_n = 0u64;
+        // T2.6c: only `TEXTURE` groups (images): queued value writes, which
+        // land in buffer memory, need not be flushed before it.
+        let mut textures_only = true;
         let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
         // Main 12-07: textures this barrier hands to a write (`alias_barrier_note`).
         let mut alias_writes: Vec<usize> = Vec::new();
@@ -897,6 +900,9 @@ impl Side {
             let num = g.NumBarriers as usize;
             if num == 0 {
                 continue;
+            }
+            if g.Type != D3D12_BARRIER_TYPE_TEXTURE {
+                textures_only = false;
             }
             let (base_ptr, stride): (*const u8, usize) = match g.Type {
                 D3D12_BARRIER_TYPE_GLOBAL => (
@@ -922,6 +928,7 @@ impl Side {
             if base_ptr.is_null() || stride == 0 {
                 push_b(COARSE);
                 coarse_n += 1;
+                textures_only = false;
                 continue;
             }
             let sample = SAMPLE_LOG.load(std::sync::atomic::Ordering::Relaxed) < 8;
@@ -997,9 +1004,9 @@ impl Side {
         };
         if !slice_out.is_empty() {
             if discarded {
-                o.rec.barrier_after_discard(slice_out);
+                o.rec.barrier_after_discard_scoped(slice_out, textures_only);
             } else {
-                o.rec.barrier(slice_out);
+                o.rec.barrier_scoped(slice_out, textures_only);
             }
             count(K::Barriers, slice_out.len() as u64);
         }
@@ -1272,6 +1279,8 @@ impl Open<'_> {
         let mut alias_reads: Vec<usize> = Vec::new();
         let readers = crate::vk_alias_own::readers_on();
         let common = crate::vk_alias_own::readers_common();
+        // T2.6c: every barrier a transition or UAV barrier of a texture.
+        let mut textures_only = true;
         for t in barriers {
             if t.orders_writes_to().is_some()
                 && crate::resource::buffer_bytes(t.first as usize as This).is_some()
@@ -1279,6 +1288,13 @@ impl Open<'_> {
                 buffers = true;
             }
             let d = t.decode();
+            textures_only &= match d {
+                Decoded::Transition { resource, .. } | Decoded::Unordered { resource } => {
+                    resource != 0
+                        && crate::resource::buffer_bytes(resource as usize as This).is_none()
+                }
+                _ => false,
+            };
             if readers
                 && let Decoded::Transition {
                     resource,
@@ -1345,10 +1361,11 @@ impl Open<'_> {
         if list.is_empty() {
             return;
         }
+        let textures_only = textures_only && !buffers;
         if discarded {
-            self.rec.barrier_after_discard(&list);
+            self.rec.barrier_after_discard_scoped(&list, textures_only);
         } else {
-            self.rec.barrier(&list);
+            self.rec.barrier_scoped(&list, textures_only);
         }
         count(K::Barriers, list.len() as u64);
     }

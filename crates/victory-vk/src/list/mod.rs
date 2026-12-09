@@ -48,8 +48,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 /// full_barriers, write_values, narrowed, coalesced, dropped, all_cmd from the
 /// title, from value writes, from full barriers, from other sites, alias
 /// discards, value writes deferred, deferred-value flushes]` (T2.6(1): see
-/// [`barrier_opt_on`]; T2.6b: [`value_defer_on`]).
-static DRAIN_COUNTERS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// [`barrier_opt_on`]; T2.6b: [`value_defer_on`]), then (T2.6c,
+/// [`barrier_narrow_on`]) the deferred-value flushes by cause (a title
+/// barrier, a recorder op, the end of a segment, an indirect call, anything
+/// else), the times queued values were kept past a texture-only barrier or
+/// op, the barriers whose source is `ALL_COMMANDS` (real drains, alias
+/// discards included) and the queued value writes dropped as overwritten.
+static DRAIN_COUNTERS: [AtomicU64; DC_LEN] = [const { AtomicU64::new(0) }; DC_LEN];
 const DC_NARROWED: usize = 5;
 const DC_COALESCED: usize = 6;
 const DC_DROPPED: usize = 7;
@@ -57,6 +62,15 @@ const DC_ALL_TITLE: usize = 8;
 const DC_DISCARDS: usize = 12;
 const DC_VALUE_DEFERRED: usize = 13;
 const DC_VALUE_FLUSHES: usize = 14;
+const DC_FLUSH_TITLE: usize = 15;
+const DC_FLUSH_OP: usize = 16;
+const DC_FLUSH_END: usize = 17;
+const DC_FLUSH_INDIRECT: usize = 18;
+const DC_FLUSH_OTHER: usize = 19;
+const DC_VALUE_KEPT: usize = 20;
+const DC_SRC_ALL: usize = 21;
+const DC_VALUE_DEAD: usize = 22;
+const DC_LEN: usize = 23;
 
 /// Deferred value writes held at most before they are flushed anyway.
 const MAX_DEFERRED_VALUES: usize = 256;
@@ -106,6 +120,69 @@ pub fn value_defer_on() -> bool {
         tracing::info!(on, "vk VICTORY_VK_VALUE_DEFER (deferred value writes)");
         on
     })
+}
+
+/// T2.6c, on unless `VICTORY_VK_BARRIER_NARROW=0` (run 1762: ~80 value
+/// flushes a frame, nearly one per title barrier, each widening that barrier
+/// to an `ALL_COMMANDS` drain and adding a post-barrier). Value writes queued
+/// under [`value_defer_on`] land in title buffer memory, so only what can
+/// touch buffer memory has to see them first:
+/// - a title barrier the frontend says orders textures only
+///   ([`Recorder::barrier_scoped`]: enhanced `TEXTURE` groups, transitions
+///   and UAV barriers of textures) keeps them queued;
+/// - so do the recorder's image-only ops: image copies, resolves, image
+///   fills and clears, alias discards. The discard's barrier also takes the
+///   pending memory barrier and a global memory dependency in the same call.
+///
+/// Buffer, global, aliasing and unknown barriers, buffer copies, indirect
+/// calls, `external`, full barriers and the segment's end still flush them
+/// behind the same `ALL_COMMANDS` pre-barrier, so the host and other queues
+/// still see a value only after all the work before it (class A/C homes are
+/// title memory the CPU reads directly). A store that a later queued store
+/// overwrites whole is dropped: nothing could read it in between.
+#[inline]
+pub fn barrier_narrow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_BARRIER_NARROW").as_deref() != Ok("0");
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_BARRIER_NARROW (values kept past texture barriers)"
+        );
+        on
+    })
+}
+
+/// Where queued value writes are flushed from (a `DC_FLUSH_*` counter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushWhy {
+    Title = DC_FLUSH_TITLE as isize,
+    Op = DC_FLUSH_OP as isize,
+    End = DC_FLUSH_END as isize,
+    Indirect = DC_FLUSH_INDIRECT as isize,
+    Other = DC_FLUSH_OTHER as isize,
+}
+
+/// The queued value writes `vals` (title order) without the ones a later
+/// one overwrites whole: the final bytes are the same, and nothing can read
+/// in between (they are all recorded back to back). Returns how many went.
+fn drop_overwritten(vals: &mut Vec<(vk::Buffer, u64, ValueWrite)>) -> usize {
+    let span = |w: &ValueWrite| (w.gpu, w.gpu + if w.wide { 8 } else { 4 });
+    let n = vals.len();
+    if n < 2 {
+        return 0;
+    }
+    let mut keep = vec![true; n];
+    for i in 0..n {
+        let (s, e) = span(&vals[i].2);
+        keep[i] = !vals[i + 1..].iter().any(|(_, _, l)| {
+            let (ls, le) = span(l);
+            ls <= s && e <= le
+        });
+    }
+    let mut it = keep.iter();
+    vals.retain(|_| *it.next().unwrap_or(&true));
+    n - vals.len()
 }
 
 /// The stages the recorder's own non-pass work runs in: compute (dispatches,
@@ -200,7 +277,8 @@ fn report_drain_counters() {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let c: [u64; 15] = std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let c: [u64; DC_LEN] =
+            std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
         tracing::info!(
             end_pass = c[0],
             barriers = c[1],
@@ -217,8 +295,17 @@ fn report_drain_counters() {
             discards = c[DC_DISCARDS],
             value_deferred = c[DC_VALUE_DEFERRED],
             value_flushes = c[DC_VALUE_FLUSHES],
+            flush_title = c[DC_FLUSH_TITLE],
+            flush_op = c[DC_FLUSH_OP],
+            flush_end = c[DC_FLUSH_END],
+            flush_indirect = c[DC_FLUSH_INDIRECT],
+            flush_other = c[DC_FLUSH_OTHER],
+            value_kept = c[DC_VALUE_KEPT],
+            value_dead = c[DC_VALUE_DEAD],
+            src_all = c[DC_SRC_ALL],
             opt = barrier_opt_on(),
             value_defer = value_defer_on(),
+            narrow = barrier_narrow_on(),
             "vk Bucket 3 drain counters (10 s)"
         );
     }
@@ -2330,8 +2417,23 @@ impl Recorder {
     /// they use [`Self::emit_barrier`]) calls this before recording.
     #[inline]
     fn flush_barrier(&mut self) {
-        self.flush_values();
+        self.flush_values(FlushWhy::Op);
         self.emit_barrier();
+    }
+
+    /// [`Self::flush_barrier`] before an op that touches images only (an
+    /// image copy, resolve, fill or clear): under [`barrier_narrow_on`] the
+    /// queued value writes (buffer memory) stay queued (T2.6c).
+    #[inline]
+    fn flush_barrier_images(&mut self) {
+        if barrier_narrow_on() {
+            if !self.deferred_values.is_empty() {
+                DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
+            }
+            self.emit_barrier();
+        } else {
+            self.flush_barrier();
+        }
     }
 
     /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass),
@@ -2361,6 +2463,9 @@ impl Recorder {
         }
         self.tracker.recorded += 1;
         DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+        if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
+            DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
+        }
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
             || ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
         {
@@ -3210,7 +3315,7 @@ impl Recorder {
         }
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
-        self.flush_values();
+        self.flush_values(FlushWhy::Indirect);
         let mesh = if kind == Indirect::DispatchMesh {
             let Some(mesh) = self.pool.mesh.as_ref() else {
                 debug_assert!(false, "indirect mesh call on a card without mesh shaders");
@@ -3298,7 +3403,7 @@ impl Recorder {
             return;
         }
         // T2.6b: as in `indirect_direct`.
-        self.flush_values();
+        self.flush_values(FlushWhy::Indirect);
         let mesh = if kind == Indirect::DispatchMesh {
             let Some(mesh) = self.pool.mesh.as_ref() else {
                 debug_assert!(false, "indirect mesh call on a card without mesh shaders");
@@ -3468,7 +3573,7 @@ impl Recorder {
             self.may_write = true;
         }
         self.end_pass();
-        self.flush_barrier();
+        self.flush_barrier_images();
         self.crumb_op(crate::sync::CrumbOp::CopyImage, 0);
         let info = vk::CopyImageInfo2::default()
             .src_image(src)
@@ -3529,7 +3634,7 @@ impl Recorder {
             self.may_write = true;
         }
         self.end_pass();
-        self.flush_barrier();
+        self.flush_barrier_images();
         self.crumb_op(crate::sync::CrumbOp::Resolve, 0);
         let info = vk::ResolveImageInfo2::default()
             .src_image(src)
@@ -3588,7 +3693,7 @@ impl Recorder {
             vk::PipelineStageFlags2::CLEAR,
             rw,
         );
-        self.flush_barrier();
+        self.flush_barrier_images();
         // SAFETY: recording outside a pass; the image is live for the list
         // and rests in GENERAL.
         unsafe {
@@ -3632,7 +3737,7 @@ impl Recorder {
             return;
         }
         self.end_pass();
-        self.flush_barrier();
+        self.flush_barrier_images();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -3717,7 +3822,7 @@ impl Recorder {
             return;
         }
         self.end_pass();
-        self.flush_barrier();
+        self.flush_barrier_images();
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
@@ -3767,7 +3872,7 @@ impl Recorder {
             A::MEMORY_READ | A::MEMORY_WRITE,
         );
         self.pending_src |= SRC_FULL;
-        self.flush_values();
+        self.flush_values(FlushWhy::Other);
     }
 
     /// A barrier between two of the frontend's own commands whose stages and
@@ -3835,13 +3940,29 @@ impl Recorder {
     }
 
     pub fn barrier(&mut self, b: &[ConsoleBarrier]) {
+        self.barrier_scoped(b, false);
+    }
+
+    /// A title barrier; `textures_only`: the frontend knows every part of it
+    /// orders texture memory only (enhanced `TEXTURE` groups, transitions and
+    /// UAV barriers of textures; never a buffer, global, aliasing or unknown
+    /// one). Then, under [`barrier_narrow_on`], queued value writes (buffer
+    /// memory, T2.6b) stay queued instead of being flushed behind an
+    /// `ALL_COMMANDS` pre-barrier merged into this one (T2.6c).
+    pub fn barrier_scoped(&mut self, b: &[ConsoleBarrier], textures_only: bool) {
         live!(self);
         // A read-to-read barrier records nothing: the pass stays open.
         if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
             self.end_pass();
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
-            self.flush_values();
+            if textures_only && barrier_narrow_on() {
+                if !self.deferred_values.is_empty() {
+                    DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                self.flush_values(FlushWhy::Title);
+            }
         }
     }
 
@@ -3851,31 +3972,80 @@ impl Recorder {
     /// `ALL_COMMANDS` -> `ALL_COMMANDS` memory barrier already orders and
     /// makes visible everything this one would. True if it was dropped.
     pub fn barrier_after_discard(&mut self, b: &[ConsoleBarrier]) -> bool {
+        self.barrier_after_discard_scoped(b, false)
+    }
+
+    /// [`Self::barrier_after_discard`] with [`Self::barrier_scoped`]'s
+    /// `textures_only`. The discard keeps queued value writes queued under
+    /// [`barrier_narrow_on`], so a barrier that is not texture-only is
+    /// recorded (and flushes them) while any are queued.
+    pub fn barrier_after_discard_scoped(
+        &mut self,
+        b: &[ConsoleBarrier],
+        textures_only: bool,
+    ) -> bool {
         if self.fail.is_some() {
             return false;
         }
-        if barrier_opt_on() && self.pending_barrier.is_none() && !self.pass_open {
+        let values_ok = textures_only || self.deferred_values.is_empty();
+        if barrier_opt_on() && values_ok && self.pending_barrier.is_none() && !self.pass_open {
             if Tracker::dependency(b).is_some() {
                 DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
             }
             return true;
         }
-        self.barrier(b);
+        self.barrier_scoped(b, textures_only);
         false
     }
 
     /// Transitions aliased render/depth/UAV targets from `UNDEFINED -> GENERAL`
     /// so hardware compression (DCC / fast-clear metadata) from a previous
     /// aliased owner of the same physical tiles is cleanly invalidated.
+    ///
+    /// The same `vkCmdPipelineBarrier2` carries a global `ALL_COMMANDS`
+    /// memory dependency (image barriers only make their own image's memory
+    /// visible; [`Self::barrier_after_discard`] drops the title barrier after
+    /// this on the strength of it) and, under [`barrier_narrow_on`], the
+    /// pending memory barrier, in place of a barrier of its own just before;
+    /// queued value writes stay queued then (images only: T2.6c).
     pub fn alias_discard_images(&mut self, imgs: &[(vk::Image, vk::ImageAspectFlags)]) {
         live!(self);
         if imgs.is_empty() {
             return;
         }
         self.end_pass();
-        self.flush_barrier();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
+        let mut mem: [vk::MemoryBarrier2<'_>; 2] = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE);
+            2];
+        let mut n_mem = 1;
+        if barrier_narrow_on() {
+            if !self.deferred_values.is_empty() {
+                DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(want) = self.pending_barrier.take() {
+                self.pending_src = 0;
+                let ((ss, sa, ds, da), narrowed) = self.stages.emit(barrier_opt_on(), want);
+                if narrowed {
+                    DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+                }
+                DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
+                // Kept beside the global one: it may name the host stage
+                // (value writes), which `ALL_COMMANDS` does not cover.
+                mem[1] = vk::MemoryBarrier2::default()
+                    .src_stage_mask(ss)
+                    .src_access_mask(sa)
+                    .dst_stage_mask(ds)
+                    .dst_access_mask(da);
+                n_mem = 2;
+            }
+        } else {
+            self.flush_barrier();
+        }
         let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = imgs
             .iter()
             .map(|&(image, aspect_mask)| {
@@ -3898,11 +4068,15 @@ impl Recorder {
                     })
             })
             .collect();
-        let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+        let dep = vk::DependencyInfo::default()
+            .memory_barriers(&mem[..n_mem])
+            .image_memory_barriers(&barriers);
         // SAFETY: `self.cb` is recording outside a render pass and every image
         // is kept alive by the caller's list holds until submission completes.
         unsafe { self.dev.cmd_pipeline_barrier2(self.cb, &dep) };
         DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
+        DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
+        report_drain_counters();
         // Every stage and write before it is waited for and made visible:
         // later barriers chain from here (T2.6(1)).
         self.stages = StageTrack {
@@ -3919,7 +4093,7 @@ impl Recorder {
     pub fn write_value(&mut self, w: ValueWrite) {
         live!(self);
         // Stores to one address stay in title order.
-        self.flush_values();
+        self.flush_values(FlushWhy::Other);
         DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
         self.end_pass();
@@ -3984,7 +4158,7 @@ impl Recorder {
                 if w.wide { 8 } else { 4 },
             ));
             if self.deferred_values.len() >= MAX_DEFERRED_VALUES {
-                self.flush_values();
+                self.flush_values(FlushWhy::Other);
             }
             return;
         }
@@ -4035,11 +4209,18 @@ impl Recorder {
     /// the `vkCmdUpdateBuffer`s (a transfer-to-transfer barrier between two
     /// that overlap, so stores to one address stay in order), and the same
     /// post-barrier as the undeferred path, left pending. Ends an open pass.
-    fn flush_values(&mut self) {
+    fn flush_values(&mut self, why: FlushWhy) {
         if self.deferred_values.is_empty() || self.fail.is_some() {
             return;
         }
         DRAIN_COUNTERS[DC_VALUE_FLUSHES].fetch_add(1, Ordering::Relaxed);
+        DRAIN_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
+        if barrier_narrow_on() {
+            let dead = drop_overwritten(&mut self.deferred_values);
+            if dead > 0 {
+                DRAIN_COUNTERS[DC_VALUE_DEAD].fetch_add(dead as u64, Ordering::Relaxed);
+            }
+        }
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -4109,7 +4290,7 @@ impl Recorder {
             return None;
         }
         self.may_write = true;
-        self.flush_values();
+        self.flush_values(FlushWhy::Other);
         self.end_pass();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -4190,7 +4371,7 @@ impl Recorder {
     /// Ends the open pass and command buffer; the segment goes to the list.
     fn close_segment(&mut self) -> Result<()> {
         // The segment's `writes` name the deferred stores: record them here.
-        self.flush_values();
+        self.flush_values(FlushWhy::End);
         self.end_pass();
         self.flush_barrier();
         self.card_mark(card_time::END);
@@ -5607,6 +5788,144 @@ mod tests {
         for buf in [&src, &outs[0], &outs[1]] {
             dev.free(buf);
         }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    // ---- T2.6c (`VICTORY_VK_BARRIER_NARROW`): values past texture barriers. ----
+
+    fn vw(address: u64, gpu: u64, value: u64, wide: bool) -> ValueWrite {
+        ValueWrite {
+            address,
+            gpu,
+            value,
+            wide,
+        }
+    }
+
+    #[test]
+    fn vk_cpu_queued_values_overwritten_whole_are_dropped() {
+        let b = vk::Buffer::null();
+        let mut v = vec![
+            (b, 0, vw(0x100, 0x1000, 1, false)),
+            (b, 0, vw(0x104, 0x1004, 2, false)),
+            // Covers both: they go.
+            (b, 0, vw(0x100, 0x1000, 3, true)),
+            // Overlaps the wide one only in part: both stay.
+            (b, 0, vw(0x104, 0x1004, 4, false)),
+            (b, 0, vw(0x200, 0x2000, 5, false)),
+            // Same place and width: the earlier one goes.
+            (b, 0, vw(0x200, 0x2000, 6, false)),
+        ];
+        assert_eq!(drop_overwritten(&mut v), 3);
+        let left: Vec<u64> = v.iter().map(|x| x.2.value).collect();
+        assert_eq!(left, [3, 4, 6], "title order kept");
+        // A narrow store never covers a wide one at the same address.
+        let mut v = vec![
+            (b, 0, vw(0x100, 0x1000, 1, true)),
+            (b, 0, vw(0x100, 0x1000, 2, false)),
+        ];
+        assert_eq!(drop_overwritten(&mut v), 0);
+        let mut one = vec![(b, 0, vw(0x100, 0x1000, 1, true))];
+        assert_eq!(drop_overwritten(&mut one), 0);
+    }
+
+    #[test]
+    fn vk_gpu_values_stay_queued_past_texture_barriers_and_land_before_buffer_readers() {
+        // T2.6c: buffer value writes stay queued past a texture-only title
+        // barrier and an alias discard (images only), are flushed by a
+        // barrier that may order buffer memory, before the dispatch after
+        // it reads them; the rest land at the segment's end, the last of
+        // two stores to one word winning. Sync validation checks the
+        // barriers (`vvl_check`).
+        use crate::sync::{barrier_access as BA, barrier_sync as BS};
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "values-narrow");
+        let cs = bounded_pipeline(&w, 0);
+        let vals = filled(dev, &[]);
+        let out = filled(dev, &[]);
+        out.words()[..8].fill(0xFFFF_FFFF);
+        let queued = value_defer_on() && barrier_narrow_on();
+        let texture_barrier = [ConsoleBarrier::Global {
+            sync_before: BS::RENDER_TARGET,
+            sync_after: BS::PIXEL_SHADING,
+            access_before: BA::RENDER_TARGET,
+            access_after: BA::SHADER_RESOURCE,
+        }];
+        let mut r = w.recorder(dev);
+        r.write_value_buf(vw(0x7000, vals.address, 11, false), vals.buffer, 0);
+        r.write_value_buf(vw(0x7004, vals.address + 4, 22, false), vals.buffer, 4);
+        r.barrier_scoped(&texture_barrier, true);
+        if queued {
+            assert_eq!(r.deferred_values.len(), 2, "kept past a texture barrier");
+        }
+        r.alias_discard_images(&[(w.colors[0].image, vk::ImageAspectFlags::COLOR)]);
+        if queued {
+            assert_eq!(r.deferred_values.len(), 2, "kept past an alias discard");
+        }
+        // Texture-only, right after the discard: dropped.
+        assert!(r.barrier_after_discard_scoped(&texture_barrier, true));
+        // One that may order buffer memory: the values go before it.
+        r.barrier_scoped(
+            &[ConsoleBarrier::Uav {
+                image: None,
+                buffer: None,
+            }],
+            false,
+        );
+        assert!(r.deferred_values.is_empty(), "flushed by a buffer barrier");
+        r.set_pipeline(&cs);
+        r.set_root_view_range(Bind::Compute, Stage::Compute, 0, vals.address, 32);
+        r.set_root_view(Bind::Compute, Stage::Compute, 1, out.address);
+        r.dispatch(1, 1, 1);
+        // After the dispatch: two stores to one word, the later wins.
+        r.write_value_buf(vw(0x7008, vals.address + 8, 33, false), vals.buffer, 8);
+        r.write_value_buf(vw(0x7008, vals.address + 8, 44, false), vals.buffer, 8);
+        r.barrier_scoped(&texture_barrier, true);
+        if queued {
+            assert_eq!(r.deferred_values.len(), 2);
+        }
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.segments.len(), 1);
+        assert_eq!(rec.segments[0].writes.len(), 4, "every store is listed");
+        w.run(dev, rec);
+        assert_eq!(
+            &out.words()[..8],
+            &[11, 22, 0, 0, 0, 0, 0, 0],
+            "the dispatch saw the values written before it, not those after"
+        );
+        assert_eq!(&vals.words()[..3], &[11, 22, 44]);
+        dev.free(&vals);
+        dev.free(&out);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_buffer_barrier_after_a_discard_is_kept_while_values_are_queued() {
+        // T2.6c: the discard keeps values queued, so a title barrier after it
+        // that may order buffer memory is not dropped: it flushes them.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "values-discard");
+        let vals = filled(dev, &[]);
+        let mut r = w.recorder(dev);
+        r.write_value_buf(vw(0x7000, vals.address, 7, false), vals.buffer, 0);
+        r.alias_discard_images(&[(w.colors[1].image, vk::ImageAspectFlags::COLOR)]);
+        let uav = [ConsoleBarrier::Uav {
+            image: None,
+            buffer: None,
+        }];
+        let dropped = r.barrier_after_discard_scoped(&uav, false);
+        if value_defer_on() && barrier_narrow_on() {
+            assert!(!dropped, "recorded: values were queued");
+        }
+        assert!(r.deferred_values.is_empty());
+        let rec = r.finish().unwrap();
+        w.run(dev, rec);
+        assert_eq!(vals.words()[0], 7);
+        dev.free(&vals);
         w.end(dev);
         k.vvl_check().unwrap();
     }
