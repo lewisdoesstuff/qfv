@@ -334,6 +334,20 @@ pub fn class_c_tex_copy() -> bool {
     })
 }
 
+/// Whether a class C texture upload reads its source on the card (a GPU
+/// detile job reads the BAR arena's device address; a CPU job reads only its
+/// own subresource's bytes) instead of copying the whole texture out of the
+/// BAR on the CPU. On (`VICTORY_VK_CLASS_C_CARD_READ=0` off), and always with
+/// [`class_c_tex_copy`]: the per-frame refresh of sampled class C textures
+/// (the UI glyph cache, `victory-gpu`'s `vk_tex/class_c_refresh.rs`) relies on
+/// it.
+pub fn class_c_card_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        class_c_tex_copy() || std::env::var("VICTORY_VK_CLASS_C_CARD_READ").as_deref() != Ok("0")
+    })
+}
+
 /// `VICTORY_VK_CLASS_C_TEX_MB` (default 64): the most class C texture bytes
 /// refreshed in one release.
 pub fn class_c_tex_cap() -> u64 {
@@ -350,15 +364,26 @@ pub static CLASS_C_CARD_SUBS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub static CLASS_C_CPU_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Placed class C arenas (BAR homes): title start → (end, device address).
-static BAR_HOMES: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> =
+static BAR_HOMES: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, u64, ash::vk::Buffer)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// A BAR arena is placed at title `[at, at + len)`, `address` on the card.
-pub fn bar_home_add(at: u64, len: u64, address: u64) {
+/// A BAR arena is placed at title `[at, at + len)`, `address` on the card,
+/// its whole span bound to `buffer` (a title buffer: `TRANSFER_SRC`).
+pub fn bar_home_add(at: u64, len: u64, address: u64, buffer: ash::vk::Buffer) {
     BAR_HOMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(at, (at.saturating_add(len), address));
+        .insert(at, (at.saturating_add(len), address, buffer));
+}
+
+/// The arena buffer holding title bytes `[start, end)` and the offset of
+/// `start` in it, when the range lies whole in one placed BAR arena.
+pub fn bar_home_buffer(start: u64, end: u64) -> Option<(ash::vk::Buffer, u64)> {
+    let homes = BAR_HOMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (&at, &(home_end, _, buffer)) = homes.range(..=start).next_back()?;
+    (end <= home_end && start < end).then_some((buffer, start - at))
 }
 
 /// The arena at `at` is going (call before its retire).
@@ -375,7 +400,7 @@ pub fn bar_home_address(start: u64, end: u64) -> Option<u64> {
     let homes = BAR_HOMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (&at, &(home_end, address)) = homes.range(..=start).next_back()?;
+    let (&at, &(home_end, address, _)) = homes.range(..=start).next_back()?;
     (end <= home_end && start < end).then(|| address + (start - at))
 }
 
@@ -481,8 +506,14 @@ mod sys_tests {
     fn vk_cpu_bar_homes_resolve_whole_ranges_only() {
         // Made-up title addresses no other test uses.
         let at = 0x7f00_0000_0000u64;
-        bar_home_add(at, 64 << 20, 0xdead_0000);
+        let buffer = <ash::vk::Buffer as ash::vk::Handle>::from_raw(0xb0f);
+        bar_home_add(at, 64 << 20, 0xdead_0000, buffer);
         assert_eq!(bar_home_address(at + 0x100, at + 0x200), Some(0xdead_0100));
+        assert_eq!(
+            bar_home_buffer(at + 0x100, at + 0x200),
+            Some((buffer, 0x100))
+        );
+        assert_eq!(bar_home_buffer(at + 0x100, at + (65 << 20)), None);
         assert_eq!(bar_home_address(at, at + (64 << 20)), Some(0xdead_0000));
         assert_eq!(
             bar_home_address(at + 0x100, at + (65 << 20)),
@@ -493,6 +524,7 @@ mod sys_tests {
         assert_eq!(bar_home_address(at + 8, at + 8), None, "empty");
         bar_home_remove(at);
         assert_eq!(bar_home_address(at + 0x100, at + 0x200), None);
+        assert_eq!(bar_home_buffer(at + 0x100, at + 0x200), None);
     }
 
     #[test]

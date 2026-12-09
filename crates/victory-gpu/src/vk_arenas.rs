@@ -248,7 +248,7 @@ impl Card for BackendCard {
             size: len,
         };
         // T3.2: class C texture uploads read the arena on the card.
-        victory_vk::vram::bar_home_add(bar.at, bar.len, bar.address);
+        victory_vk::vram::bar_home_add(bar.at, bar.len, bar.address, bar.buffer);
         Ok(self.keep(vk, Object::Bar(bar)))
     }
     fn import_ring_vram(

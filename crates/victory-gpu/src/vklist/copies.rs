@@ -1428,6 +1428,7 @@ impl Open<'_> {
         }
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
         super::flip::note_copy(u64::from(dt.id.0));
+        crate::vk_tex::global().note_card_copy(dt.id);
         super::alias_use(self.alias, self.rec, &dt);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
@@ -1488,6 +1489,7 @@ impl Open<'_> {
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst.resource)?, self.texture(src.resource)?);
         super::flip::note_copy(u64::from(dt.id.0));
+        crate::vk_tex::global().note_card_copy(dt.id);
         super::alias_use(self.alias, self.rec, &dt);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let same = copy_compatible(s.desc.dxgi, s.format, d.format);
@@ -1723,6 +1725,7 @@ impl Open<'_> {
         let (vt, sub, aspect, layout) =
             self.footprint_side(dst.resource, dst.footprint.offset, &fp)?;
         super::flip::note_copy(u64::from(vt.id.0));
+        crate::vk_tex::global().note_card_copy(vt.id);
         super::alias_use(self.alias, self.rec, &vt);
         let t: &Texture = &vt;
         let subject = Subject {
@@ -1800,6 +1803,7 @@ impl Open<'_> {
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
         super::flip::note_copy(u64::from(dt.id.0));
+        crate::vk_tex::global().note_card_copy(dt.id);
         super::alias_use(self.alias, self.rec, &dt);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);

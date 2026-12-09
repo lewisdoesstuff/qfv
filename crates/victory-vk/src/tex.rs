@@ -1179,6 +1179,68 @@ struct GpuSrc {
     slab: Option<u64>,
 }
 
+/// A job whose LINEAR class C rows are copied on the card (`vkCmdCopyBuffer`
+/// from the BAR arena's buffer into the job's `staged` piece, tight rows),
+/// with no CPU read of the BAR: the UI glyph cache's refresh (`victory-gpu`'s
+/// `vk_tex/class_c_refresh.rs`; the GPU detile has no linear mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarCopy {
+    /// The arena's buffer.
+    buffer: vk::Buffer,
+    /// Row 0's offset in it.
+    first: u64,
+    /// Bytes from one row to the next there.
+    pitch: u64,
+}
+
+/// Subresources and bytes [`BarCopy`] jobs copied on the card.
+pub static BAR_COPY_SUBS: AtomicU64 = AtomicU64::new(0);
+pub static BAR_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The [`BarCopy`] of `job` (a subresource of a LINEAR class C source at
+/// `address`), when its rows lie whole in one placed BAR arena.
+fn bar_copy(layout: &formats::Layout, address: u64, sub: &Sub) -> Option<BarCopy> {
+    if layout.desc.swizzle != formats::Swizzle::LINEAR || sub.depth != 1 || sub.rows == 0 {
+        return None;
+    }
+    let first = layout.offset(sub.mip, 0, 0, sub.layer).ok()?;
+    let pitch = if sub.rows > 1 {
+        layout.offset(sub.mip, 0, 1, sub.layer).ok()? - first
+    } else {
+        sub.row_bytes
+    };
+    if pitch < sub.row_bytes {
+        return None;
+    }
+    let start = address + first;
+    let end = start + pitch * (sub.rows - 1) + sub.row_bytes;
+    let (buffer, at) = crate::vram::bar_home_buffer(start, end)?;
+    Some(BarCopy {
+        buffer,
+        first: at,
+        pitch,
+    })
+}
+
+/// The buffer copy regions of a [`BarCopy`] into a tight piece at `to`: one
+/// when the rows are tight in the arena too, else one a row.
+fn bar_regions(b: &BarCopy, row_bytes: u64, rows: u64, to: u64) -> Vec<vk::BufferCopy> {
+    if b.pitch == row_bytes {
+        return vec![vk::BufferCopy {
+            src_offset: b.first,
+            dst_offset: to,
+            size: row_bytes * rows,
+        }];
+    }
+    (0..rows)
+        .map(|r| vk::BufferCopy {
+            src_offset: b.first + r * b.pitch,
+            dst_offset: to + r * row_bytes,
+            size: row_bytes,
+        })
+        .collect()
+}
+
 impl GpuSrc {
     /// The raw piece as the slice the title's bytes are copied into.
     ///
@@ -1315,6 +1377,9 @@ pub struct PreparedUpload {
     jobs: Vec<Job>,
     staged: Vec<Staged>,
     gpu: Vec<Option<GpuSrc>>,
+    /// Per job: its rows copied on the card from a BAR arena ([`BarCopy`]);
+    /// empty when no job is.
+    bar: Vec<Option<BarCopy>>,
     pub not_done: Vec<u32>,
     pub ring_full: bool,
     /// `(subresource, digest)` content hashes ([`stripe_hash`]) of the
@@ -1360,6 +1425,7 @@ impl PreparedUpload {
             jobs: Vec::new(),
             staged: Vec::new(),
             gpu: Vec::new(),
+            bar: Vec::new(),
             not_done,
             ring_full: false,
             new_hashes,
@@ -1811,6 +1877,8 @@ pub fn prepare_upload_ring_planned(
     }
     jobs.truncate(staged.len());
     let any_cpu = gpu.iter().any(Option::is_none);
+    // Class C jobs whose rows the card copies out of the BAR arena (below).
+    let mut bar: Vec<Option<BarCopy>> = Vec::new();
     // The digest each job's copy (or, `Fused`, its own read) found, and
     // with it whether the job is skipped after all (decided before any
     // CPU detile).
@@ -1878,11 +1946,11 @@ pub fn prepare_upload_ring_planned(
         // heartbeat fired). Copy the bytes out in bulk with streaming loads
         // first, then detile from RAM.
         //
-        // T3.2 (`VICTORY_VK_CLASS_C_TEX=copy`): no CPU read for a GPU job
+        // T3.2 (`vram::class_c_card_read`, on): no CPU read for a GPU job
         // at all: the detile reads the BAR arena on the card (its device
         // address, as a BCPack slab), and a CPU job reads only its own
         // subresource's bytes (as class B's pieces), not the whole texture.
-        let copy = crate::vram::class_c_tex_copy();
+        let copy = crate::vram::class_c_card_read();
         for (job, g) in jobs.iter().zip(gpu.iter_mut()) {
             if let Some(g) = g.as_mut().filter(|g| g.slab.is_none()) {
                 let start = job.sub.range.start;
@@ -1906,9 +1974,33 @@ pub fn prepare_upload_ring_planned(
                 BAR_READ_BYTES.fetch_add(g.bytes as u64, Ordering::Relaxed);
             }
         }
+        // A LINEAR subresource the GPU detile does not take: its rows are
+        // copied on the card from the arena's buffer ([`BarCopy`]), not read
+        // on the CPU (a 4 MiB glyph cache read at ~100 MB/s is ~40 ms).
+        if copy {
+            bar = jobs
+                .iter()
+                .zip(&gpu)
+                .map(|(job, g)| {
+                    g.is_none()
+                        .then(|| bar_copy(&shape.layout, src.address, &job.sub))
+                        .flatten()
+                })
+                .collect();
+        }
+        let on_card = |ji: usize| gpu[ji].is_some() || bar.get(ji).is_some_and(Option::is_some);
+        let any_cpu = (0..jobs.len()).any(|ji| !on_card(ji));
+        let cpu_skip: Vec<bool> = (0..jobs.len())
+            .map(|ji| skip[ji] || bar.get(ji).is_some_and(Option::is_some))
+            .collect();
         with_scratch(if any_cpu { size as usize } else { 0 }, |scratch| {
             if any_cpu && copy {
-                for (job, _) in jobs.iter().zip(&gpu).filter(|(_, g)| g.is_none()) {
+                for (job, _) in jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(ji, _)| !on_card(*ji))
+                    .map(|(ji, job)| (job, ji))
+                {
                     let off = job.sub.range.start.saturating_sub(src.address);
                     let len =
                         (job.sub.range.end - job.sub.range.start).min(size.saturating_sub(off));
@@ -1940,7 +2032,7 @@ pub fn prepare_upload_ring_planned(
                 };
                 BAR_READ_BYTES.fetch_add(size, Ordering::Relaxed);
             }
-            detile_all(&shape, scratch, &jobs, &staged, &gpu, &skip)
+            detile_all(&shape, scratch, &jobs, &staged, &gpu, &cpu_skip)
         })
     } else {
         for (ji, (job, g)) in jobs.iter().zip(&gpu).enumerate() {
@@ -1992,6 +2084,8 @@ pub fn prepare_upload_ring_planned(
         );
         let mut f2 = Vec::with_capacity(jobs.len());
         let mut fs2 = Vec::with_capacity(jobs.len());
+        let keep_bar = !bar.is_empty();
+        let mut bar_in = std::mem::take(&mut bar).into_iter();
         for ((((job, s), g), (f, fs)), sk) in jobs
             .into_iter()
             .zip(staged)
@@ -1999,6 +2093,11 @@ pub fn prepare_upload_ring_planned(
             .zip(fused.into_iter().zip(fused_stripes))
             .zip(skip)
         {
+            let b = if keep_bar {
+                bar_in.next().flatten()
+            } else {
+                None
+            };
             if sk {
                 back.push(s.ticket);
                 if let Some(g) = &g {
@@ -2014,6 +2113,9 @@ pub fn prepare_upload_ring_planned(
             g2.push(g);
             f2.push(f);
             fs2.push(fs);
+            if keep_bar {
+                bar.push(b);
+            }
         }
         ring.cancel(&back);
         jobs = j2;
@@ -2047,6 +2149,7 @@ pub fn prepare_upload_ring_planned(
         jobs,
         staged,
         gpu,
+        bar,
         not_done,
         ring_full,
         new_hashes,
@@ -2136,6 +2239,33 @@ pub fn emit_uploads(
         unsafe {
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before))
         };
+        // LINEAR class C rows out of the BAR arena into their pieces
+        // ([`BarCopy`]), before the image copies read the pieces.
+        let mut bar_subs = 0u64;
+        for p in batch {
+            for ((job, s), b) in p.jobs.iter().zip(&p.staged).zip(&p.bar) {
+                let Some(b) = b else { continue };
+                let regions = bar_regions(b, job.sub.row_bytes, job.sub.rows, s.offset);
+                // SAFETY: recording into `cb` outside a pass; the arena's
+                // buffer lives as long as the process (`vram::bar_home_add`),
+                // the piece until the submission's epoch passes.
+                unsafe { d.cmd_copy_buffer(cb, b.buffer, s.buffer, &regions) };
+                bar_subs += 1;
+                BAR_COPY_BYTES.fetch_add(job.sub.row_bytes * job.sub.rows, Ordering::Relaxed);
+            }
+        }
+        if bar_subs > 0 {
+            BAR_COPY_SUBS.fetch_add(bar_subs, Ordering::Relaxed);
+            let copied = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            // SAFETY: recording into `cb`.
+            unsafe {
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&copied))
+            };
+        }
         for p in batch {
             if p.staged.is_empty() {
                 continue;

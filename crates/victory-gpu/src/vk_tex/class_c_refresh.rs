@@ -1,0 +1,250 @@
+//! Sampled class C textures refreshed from the card once a frame while in use
+//! (`VICTORY_VK_CLASS_C_REFRESH`, on; `=0` off).
+//!
+//! Run 1824 (diag, `uiglyph`): Scaleform's raster glyph cache (FText's SRV,
+//! A8 2048x2048, LINEAR) is a texture in the title's class C memory. The
+//! title's CPU rasterizes glyphs into it as text first appears, but a class C
+//! source is never re-uploaded on vk: it cannot be guarded (`VirtualProtect`
+//! is refused on the BAR mapping) nor write-watched, and the engine's T3.2
+//! marks (`VICTORY_VK_CLASS_C_TEX=copy`) follow the title ranges a
+//! submission names, which do not include textures read through descriptor
+//! heaps. So the image kept the cache as it was at its first upload (frame
+//! 3, empty): every glyph drawn from the cache was missing ("Whil  l  di g"),
+//! while glyphs taller than the cache's slots (Scaleform draws those as
+//! vector shapes) showed. D3D12 reads and hashes a home texture at every
+//! refresh (`vram_home::texture`); vk had no equivalent.
+//!
+//! Here a class C texture that is sampled only (no render, depth or storage
+//! use) is registered when it is made. Once a frame, the release hook marks
+//! the registered textures that a heap slot or a list named in the last
+//! [`WINDOW`] frames (the residency policy's lock-free use stamps; all of
+//! them when residency is off) dirty in full, so the upload re-reads them.
+//! The read is on the card (`victory_vk::tex`'s class C branch: a tiled
+//! subresource's GPU detile reads the BAR arena's device address; a LINEAR
+//! one, the glyph cache, is a `vkCmdCopyBuffer` out of the arena's buffer),
+//! so no CPU read of the BAR. Without the GPU detile a refresh reads the BAR
+//! on the CPU, so it runs at most once every [`CPU_INTERVAL`] frames per
+//! texture.
+//!
+//! Run 1831 (`uiglyph-alias47`): the cache's BAR bytes went from all zero
+//! (loading screen) to 22k non-zero bytes as world text appeared, and the
+//! tooltip drew every glyph.
+//!
+//! A texture the card writes (a copy into it) holds bytes the BAR does not:
+//! it leaves the set for good ([`Refresh::exclude`]).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use victory_mem::{Range, TextureId};
+
+/// A texture named within this many frames is refreshed (the use stamps are
+/// stored once per 8-frame epoch: `vk_tex::USE_EPOCH_SHIFT`).
+pub(crate) const WINDOW: u32 = 24;
+
+/// Frames between refreshes of one texture when they read the BAR on the CPU.
+pub(crate) const CPU_INTERVAL: u32 = 120;
+
+/// `VICTORY_VK_CLASS_C_REFRESH` (on; `=0` off). Read once.
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CLASS_C_REFRESH").as_deref() != Ok("0"))
+}
+
+/// The registered textures and the counters (a field of `Textures`).
+#[derive(Default)]
+pub(crate) struct Refresh {
+    /// Registered: id → (source hull, frame of its last refresh + 1; 0 never).
+    live: Mutex<BTreeMap<TextureId, (Range, u32)>>,
+    /// `live`'s size, read without the lock.
+    n: AtomicUsize,
+    /// The frame [`Refresh::due`] last ran for, + 1 (0: never).
+    ran: AtomicU32,
+    pub(crate) marks: AtomicU64,
+    pub(crate) bytes: AtomicU64,
+    pub(crate) excluded: AtomicU64,
+    pub(crate) registered: AtomicU64,
+}
+
+/// The hull of a source's non-empty subresources, as a title range.
+pub(crate) fn hull(source: &victory_vk::tex::Source) -> Option<Range> {
+    let live = || source.subresources.iter().filter(|&&(_, len)| len > 0);
+    let start = live().map(|&(o, _)| o).min()?;
+    let end = live().map(|&(o, l)| o + l).max()?;
+    Some(Range::new(source.address + start, end - start))
+}
+
+impl Refresh {
+    /// A sampled-only class C texture with its source's hull.
+    pub(crate) fn register(&self, id: TextureId, hull: Range) {
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if g.insert(id, (hull, 0)).is_none() {
+            self.registered.fetch_add(1, Relaxed);
+        }
+        self.n.store(g.len(), Relaxed);
+    }
+
+    /// Out of the set (released, or gone from the table).
+    pub(crate) fn forget(&self, id: TextureId) {
+        if self.n.load(Relaxed) == 0 {
+            return;
+        }
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&id);
+        self.n.store(g.len(), Relaxed);
+    }
+
+    /// The card wrote `id` (a copy into it): its BAR bytes are older than
+    /// its image, so it is never refreshed from them again.
+    pub(crate) fn exclude(&self, id: TextureId) {
+        if self.n.load(Relaxed) == 0 {
+            return;
+        }
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if g.remove(&id).is_some() {
+            self.excluded.fetch_add(1, Relaxed);
+        }
+        self.n.store(g.len(), Relaxed);
+    }
+
+    /// Once per `frame` (the first call in it; later calls return nothing):
+    /// the registered textures to re-upload in full. `last_uses` gives each
+    /// id's last use frame (`None` for the whole answer: residency off, all
+    /// count as used); a texture refreshed less than `interval` frames ago
+    /// waits.
+    pub(crate) fn due(
+        &self,
+        frame: u32,
+        interval: u32,
+        last_uses: impl FnOnce(&[TextureId]) -> Option<Vec<Option<u32>>>,
+    ) -> Vec<(TextureId, Range)> {
+        if self.n.load(Relaxed) == 0 {
+            return Vec::new();
+        }
+        let tag = frame.wrapping_add(1);
+        if self.ran.swap(tag, Relaxed) == tag {
+            return Vec::new();
+        }
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<TextureId> = g.keys().copied().collect();
+        let uses = last_uses(&ids);
+        let mut out = Vec::new();
+        for (k, id) in ids.iter().enumerate() {
+            let used = match &uses {
+                None => true,
+                Some(u) => u
+                    .get(k)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|l| frame.wrapping_sub(l) <= WINDOW),
+            };
+            if !used {
+                continue;
+            }
+            let Some(e) = g.get_mut(id) else { continue };
+            if e.1 != 0 && frame.wrapping_sub(e.1 - 1) < interval.max(1) {
+                continue;
+            }
+            e.1 = tag;
+            self.bytes.fetch_add(e.0.end - e.0.start, Relaxed);
+            out.push((*id, e.0));
+        }
+        self.marks.fetch_add(out.len() as u64, Relaxed);
+        out
+    }
+
+    /// `(registered now, refreshes, bytes, excluded)`.
+    pub(crate) fn counts(&self) -> (usize, u64, u64, u64) {
+        (
+            self.n.load(Relaxed),
+            self.marks.load(Relaxed),
+            self.bytes.load(Relaxed),
+            self.excluded.load(Relaxed),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(start: u64, len: u64) -> Range {
+        Range::new(start, len)
+    }
+
+    #[test]
+    fn class_c_refresh_marks_used_textures_once_a_frame() {
+        let f = Refresh::default();
+        assert!(f.due(10, 1, |_| None).is_empty(), "nothing registered");
+        f.register(TextureId(5), r(0x1000, 0x400));
+        f.register(TextureId(7), r(0x8000, 0x100));
+        // Residency off: all of them, once in frame 10.
+        assert_eq!(
+            f.due(10, 1, |_| None),
+            vec![
+                (TextureId(5), r(0x1000, 0x400)),
+                (TextureId(7), r(0x8000, 0x100))
+            ]
+        );
+        assert!(f.due(10, 1, |_| None).is_empty(), "once a frame");
+        // Frame 11: only the one used within the window.
+        let got = f.due(11, 1, |ids| {
+            assert_eq!(ids, &[TextureId(5), TextureId(7)]);
+            Some(vec![
+                Some(11u32.wrapping_sub(WINDOW + 1)),
+                Some(11u32.wrapping_sub(WINDOW + 2)),
+            ])
+        });
+        assert!(got.is_empty(), "both used too long ago");
+        let got = f.due(12, 1, |_| Some(vec![None, Some(8)]));
+        assert_eq!(got, vec![(TextureId(7), r(0x8000, 0x100))]);
+        let (n, marks, bytes, _) = f.counts();
+        assert_eq!((n, marks, bytes), (2, 3, 0x400 + 0x100 + 0x100));
+    }
+
+    #[test]
+    fn class_c_refresh_waits_its_interval_and_wraps() {
+        let f = Refresh::default();
+        f.register(TextureId(1), r(0, 64));
+        assert_eq!(f.due(u32::MAX - 1, 4, |_| None).len(), 1);
+        assert!(f.due(u32::MAX, 4, |_| None).is_empty());
+        assert!(
+            f.due(1, 4, |_| None).is_empty(),
+            "3 frames on, across the wrap"
+        );
+        assert_eq!(f.due(2, 4, |_| None).len(), 1, "4 frames on");
+        // Used across the wrap, within the window.
+        assert_eq!(f.due(9, 1, |_| Some(vec![Some(u32::MAX - 2)])).len(), 1);
+    }
+
+    #[test]
+    fn class_c_refresh_drops_excluded_and_forgotten_textures() {
+        let f = Refresh::default();
+        f.register(TextureId(1), r(0, 64));
+        f.register(TextureId(2), r(64, 64));
+        f.register(TextureId(3), r(128, 64));
+        f.exclude(TextureId(2));
+        f.exclude(TextureId(9));
+        f.forget(TextureId(3));
+        assert_eq!(f.due(1, 1, |_| None), vec![(TextureId(1), r(0, 64))]);
+        let (n, _, _, excluded) = f.counts();
+        assert_eq!((n, excluded), (1, 1));
+    }
+
+    #[test]
+    fn class_c_refresh_hull_skips_empty_subresources() {
+        let s = victory_vk::tex::Source {
+            address: 0x10_0000,
+            tiling: 0,
+            subresources: vec![(0x100, 0x200), (0, 0), (0x400, 0x40)],
+        };
+        assert_eq!(hull(&s), Some(r(0x10_0100, 0x340)));
+        let empty = victory_vk::tex::Source {
+            address: 0,
+            tiling: 0,
+            subresources: vec![(0, 0)],
+        };
+        assert_eq!(hull(&empty), None);
+    }
+}
