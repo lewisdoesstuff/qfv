@@ -484,7 +484,7 @@ fn log_now() {
 /// set it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Words {
-    pub words: Vec<u32>,
+    pub words: UserWords,
     /// Arguments the shader reads that the title did not set (as 0).
     pub unset: u32,
     /// Tables outside every bound heap (as 0).
@@ -493,6 +493,82 @@ pub(crate) struct Words {
     pub no_address: u32,
     /// Host values this build does not know (as 0).
     pub unknown: u32,
+}
+
+/// The most user-data words [`UserWords`] holds without the heap: the
+/// recorder's push block takes at most 64 a stage (`victory_vk` `MAX_WORDS`).
+const INLINE_USER_WORDS: usize = 64;
+
+/// A stage's user-data words: on the stack up to [`INLINE_USER_WORDS`], in
+/// a `Vec` past that (WPR 1736 / uProf 1737: the `vec![0; len]` per stage
+/// per bind was most of the render workers' `mi_zalloc_aligned`).
+#[derive(Clone)]
+pub(crate) struct UserWords {
+    len: usize,
+    inline: [u32; INLINE_USER_WORDS],
+    heap: Vec<u32>,
+}
+
+impl UserWords {
+    /// `len` words of 0.
+    pub(crate) fn zeroed(len: usize) -> Self {
+        UserWords {
+            len,
+            inline: [0; INLINE_USER_WORDS],
+            heap: if len > INLINE_USER_WORDS {
+                vec![0; len]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+impl Default for UserWords {
+    fn default() -> Self {
+        Self::zeroed(0)
+    }
+}
+
+impl std::ops::Deref for UserWords {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        if self.len > INLINE_USER_WORDS {
+            &self.heap
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+}
+
+impl std::ops::DerefMut for UserWords {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        if self.len > INLINE_USER_WORDS {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+}
+
+impl std::fmt::Debug for UserWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for UserWords {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for UserWords {}
+
+impl<const N: usize> PartialEq<[u32; N]> for UserWords {
+    fn eq(&self, other: &[u32; N]) -> bool {
+        **self == other[..]
+    }
 }
 
 /// The words of `len` dwords of user data a translated stage reads
@@ -512,8 +588,11 @@ pub(crate) fn user_words(
     memory_base: Option<u32>,
 ) -> Result<Words, Skip> {
     let mut out = Words {
-        words: vec![0; len],
-        ..Words::default()
+        words: UserWords::zeroed(len),
+        unset: 0,
+        outside: 0,
+        no_address: 0,
+        unknown: 0,
     };
     for u in user_data {
         let root = roots.get(usize::from(u.slot));
@@ -1694,6 +1773,13 @@ impl Side {
             }
         };
         let shaders = crate::pipeline::shaders_of(this);
+        // One test of the draw's shaders against the bake list (it was made
+        // twice a draw, string prefixes each time).
+        let bake = shaders.iter().any(|s| {
+            crate::draw::BAKE_PIXEL_SHADERS
+                .iter()
+                .any(|b| s.hash.as_str().starts_with(b))
+        });
         let bind_key = (*pipeline, roots_gen[0], *heaps_gen);
         let same_bind = *last_gfx_bind == Some(bind_key);
         if !same_bind {
@@ -1794,11 +1880,7 @@ impl Side {
                     note_uav_targets(&roots[0], s);
                 }
             }
-            if shaders.iter().any(|s| {
-                crate::draw::BAKE_PIXEL_SHADERS
-                    .iter()
-                    .any(|b| s.hash.as_str().starts_with(b))
-            }) {
+            if bake {
                 crate::vk_tex::note_bake_draw();
             }
             *last_gfx_bind = Some(bind_key);
@@ -1834,11 +1916,7 @@ impl Side {
             Draw::Indirect(call) => call.record(rec),
         }
         flip::note_draw(&targets.notes);
-        if shaders.iter().any(|s| {
-            crate::draw::BAKE_PIXEL_SHADERS
-                .iter()
-                .any(|b| s.hash.as_str().starts_with(b))
-        }) {
+        if bake {
             flip::note_bake_targets(&targets.notes);
         }
         // r1p: draws too (run 1133: the faulting d126bcae5d5d8d26 is a pixel
@@ -3227,10 +3305,18 @@ impl Args<'_> {
             Self::buffer_address,
             memory.map(|m| m.base),
         )?;
-        count(C::UnsetArgs, u64::from(words.unset));
-        count(C::OutsideHeaps, u64::from(words.outside));
-        count(C::NoAddress, u64::from(words.no_address));
-        count(C::UnknownHost, u64::from(words.unknown));
+        // Each `count` is an atomic add on counters every recording thread
+        // shares: the usual all-zero stage touches none of them.
+        for (which, n) in [
+            (C::UnsetArgs, words.unset),
+            (C::OutsideHeaps, words.outside),
+            (C::NoAddress, words.no_address),
+            (C::UnknownHost, words.unknown),
+        ] {
+            if n != 0 {
+                count(which, u64::from(n));
+            }
+        }
         rec.set_user_data(self.bind, stage, 0, &words.words);
         for (kind, slots) in view_slots(host) {
             for &slot in slots {
@@ -3388,13 +3474,16 @@ impl Args<'_> {
         // bytes below its address (`address & !15`); it adds the rest.
         let bias = if biased { address & 15 } else { 0 };
         let (at, room) = (r.address - bias, r.room + bias);
+        // The title buffer holding the view, asked once for all three uses
+        // below (they asked the tables up to three times a view).
+        let extent = crate::shadow::extent(address);
         // A root view has no size: D3D12 takes all that is left of the
         // title's buffer (`draw::root_view`); the home's end (r.room) can be
         // GiBs of the title's CPU data, claimed as GPU writes for a UAV and
         // copied back stale (Neon review 12-03, runs 1172-1175).
         // `VICTORY_VK_ROOT_BY_BUFFER=0`: to the home's end, as before.
         let left = if root_by_buffer() {
-            crate::shadow::extent(address).map_or(r.room, |(s, len)| r.room.min(s + len - address))
+            extent.map_or(r.room, |(s, len)| r.room.min(s + len - address))
         } else {
             r.room
         };
@@ -3403,7 +3492,7 @@ impl Args<'_> {
         // every named page on the card, D3D12's copies are system memory). A
         // CBV is at most 64 KiB (D3D12's `draw::root_view` clamps it too);
         // `VICTORY_VK_ROOT_VIEW_MB=n` caps a root SRV or UAV (unset: no cap).
-        let known = crate::shadow::extent(address).is_some();
+        let known = extent.is_some();
         let left = match kind {
             RootViewKind::Cbv => left.min(1 << 16),
             _ => left.min(root_view_cap()),
@@ -3465,7 +3554,6 @@ impl Args<'_> {
                 // (D3D12's).
                 static N: [std::sync::atomic::AtomicU64; 2] =
                     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-                let known = crate::shadow::extent(address).is_some();
                 let n = N[usize::from(known)].fetch_add(1, Relaxed) + 1;
                 if !known && n.is_power_of_two() {
                     tracing::info!(
@@ -4929,6 +5017,28 @@ mod tests {
         )
         .expect("the path is bound");
         assert_eq!(w.words, [0, 0, 1_245_184, 0]);
+    }
+
+    // The words live on the stack up to 64 and in a Vec past that, the same either way.
+    #[test]
+    fn vk_cpu_user_words_past_the_inline_64_read_the_same() {
+        let roots = [Root::Constants((0..80).collect())];
+        let heap = |_: u64| None;
+        let none = |_: u64| None;
+        for len in [0usize, 1, 63, 64, 65, 80] {
+            let data: Vec<UserData> = (0..len as u32)
+                .map(|i| user(i, 0, RootType::Constants, i))
+                .collect();
+            let w = user_words(&data, len, &roots, heap, none, None).expect("no memory path");
+            let want: Vec<u32> = (0..len as u32).collect();
+            assert_eq!(&*w.words, &want[..], "{len} words");
+            let mut copy = w.words.clone();
+            if len > 0 {
+                copy[len - 1] = 7;
+                assert_ne!(copy, w.words, "{len} words: a change is seen");
+            }
+            assert_eq!(format!("{:?}", w.words), format!("{want:?}"));
+        }
     }
 
     // P5, vk-lead 12-02: a root view is named to the recorder by its place among the stage's

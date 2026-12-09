@@ -6700,6 +6700,8 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    // With the lock held: a count read under the lock is of this table.
+    BUFFERS_GEN.fetch_add(1, Ordering::SeqCst);
     // After the insert, with the table's lock still held ([`TABLES_CHANGED`];
     // fork pull request #1245: said before it, a thread that asked between
     // the two kept the old table's answer under the new count for good).
@@ -6713,17 +6715,134 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         Some(entry) => tables_changed_over(Changed::Unregister, start, entry.end),
         None => tables_changed(Changed::Unregister),
     }
-    map.remove(&(start, resource));
+    if map.remove(&(start, resource)).is_some() {
+        BUFFERS_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Moves (under [`BUFFERS`]' write lock) each time a title buffer's (start,
+/// end) enters or leaves it: what [`extent`]'s snapshot is keyed by. Unlike
+/// [`TABLES_CHANGED`], windows and copies let go do not move it.
+static BUFFERS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`extent`]'s shared snapshot of [`BUFFERS`] (`extent_snap::Snap`), the
+/// count it is of ([`BUFFERS_GEN`]; `u64::MAX` before the first), how many
+/// buffers it holds, and the asks answered by the walk since it went stale.
+static EXTENT_SNAP: Mutex<Option<Arc<extent_snap::Snap>>> = Mutex::new(None);
+static EXTENT_SNAP_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static EXTENT_SNAP_LEN: AtomicU64 = AtomicU64::new(0);
+static EXTENT_STALE_ASKS: AtomicU64 = AtomicU64::new(0);
+
+mod extent_snap;
+
+/// `extent` from a snapshot (on unless `VICTORY_EXTENT_SNAP=0`: the walk of
+/// [`BUFFERS`] under its lock on every ask, as before).
+fn extent_snap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXTENT_SNAP").is_none_or(|v| v != "0"))
+}
+
+/// The snapshot of the table at count `count` or later, if there is one or
+/// it is time to make one; `None`: ask the table itself. A stale snapshot is
+/// rebuilt (a pass over every buffer) only once the asks answered by the walk
+/// since it went stale would have paid for it (~64 buffers a walk), so a run
+/// of registrations costs at most about twice the walks it replaces.
+fn extent_snapshot(count: u64) -> Option<Arc<extent_snap::Snap>> {
+    if EXTENT_SNAP_GEN.load(Ordering::Acquire) != count {
+        let len = EXTENT_SNAP_LEN.load(Ordering::Relaxed);
+        let asked = EXTENT_STALE_ASKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if asked < (len / extent_snap::LOOK as u64).max(4) {
+            return None;
+        }
+    }
+    let mut slot = EXTENT_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = slot.as_ref()
+        && s.count >= count
+    {
+        return Some(s.clone());
+    }
+    let snap = {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        // Under the lock, the count is this table's (it moves only under
+        // the write lock): at least `count`.
+        let now = BUFFERS_GEN.load(Ordering::SeqCst);
+        Arc::new(extent_snap::Snap::build(
+            now,
+            map.iter().map(|(key, entry)| (key.0, entry.end)),
+        ))
+    };
+    EXTENT_SNAP_LEN.store(snap.len() as u64, Ordering::Relaxed);
+    EXTENT_STALE_ASKS.store(0, Ordering::Relaxed);
+    EXTENT_SNAP_GEN.store(snap.count, Ordering::Release);
+    *slot = Some(snap.clone());
+    Some(snap)
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names;
 /// vk: a root view's bound, as D3D12's "all that is left of its buffer").
 ///
+/// The answer: among the 64 buffers whose (start, resource) key is highest at
+/// or below `address`, the first going down that holds it.
+///
+/// From a snapshot of the table (`extent_snap`; WPR 1736 / uProf 1737: the
+/// walk below was the top hotspot of the render workers): a thread keeps the
+/// snapshot while [`BUFFERS_GEN`] stays, and its last 8 answers with the
+/// address ranges each holds for (misses too). No lock, no B-tree.
+pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
+    if !extent_snap_on() {
+        return extent_walk(address);
+    }
+    thread_local! {
+        static LOCAL: std::cell::RefCell<extent_snap::Local> =
+            const { std::cell::RefCell::new(extent_snap::Local::new()) };
+    }
+    let count = BUFFERS_GEN.load(Ordering::Acquire);
+    LOCAL.with(|cell| {
+        let mut local = cell.borrow_mut();
+        if local.snap.as_ref().is_none_or(|s| s.count != count) {
+            match extent_snapshot(count) {
+                Some(snap) => local.take(snap),
+                None => {
+                    drop(local);
+                    return extent_tree(address);
+                }
+            }
+        } else if let Some(kept) = local.kept(address) {
+            return kept;
+        }
+        let found = local.snap.as_ref().map(|s| s.find(address));
+        match found {
+            Some(found) => {
+                local.keep(found);
+                found.extent
+            }
+            None => {
+                drop(local);
+                extent_tree(address)
+            }
+        }
+    })
+}
+
+/// [`extent`] by a walk of [`BUFFERS`] under its lock.
+fn extent_tree(address: u64) -> Option<(u64, u64)> {
+    BUFFERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(extent_snap::LOOK)
+        .find(|(_, e)| e.end > address)
+        .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// `VICTORY_EXTENT_SNAP=0`: [`extent`] as before the snapshot.
+///
 /// Wave 48: use shared `BUFFERS.read()` (was exclusive `BUFFERS.write()`!)
 /// behind an 8-entry per-thread `(start, end)` cache keyed by `TABLES_CHANGED`.
 /// Eliminates global write-lock serialization across title recording threads.
-pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
+fn extent_walk(address: u64) -> Option<(u64, u64)> {
     struct TlsExt {
         epoch: u64,
         next: usize,
