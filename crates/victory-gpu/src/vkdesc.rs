@@ -5039,7 +5039,12 @@ fn write_view_out(
             } else {
                 0
             };
-            if let Ok(old) = b.heap.write_accel(&b.dev, index, host_va) {
+            let tag = if has_accel {
+                crate::vkrt::accel_tag(console_va)
+            } else {
+                0
+            };
+            if let Ok(old) = b.heap.write_accel(&b.dev, index, host_va, tag) {
                 if let Some(old) = old {
                     b.engine.unpin(old);
                 }

@@ -960,13 +960,16 @@ fn translate(b: &Backend, slot: u32, view: &View, pre: &Pre<'_>) -> Out {
         }
         Plan::Null(kind) => put_null(b, slot, kind),
         Plan::Accel(console_va) => {
-            let host_va = if crate::vkrt::requested() {
-                crate::vkrt::tlas_for_slot(console_va, slot)
+            let (host_va, tag) = if crate::vkrt::requested() && console_va != 0 {
+                (
+                    crate::vkrt::tlas_for_slot(console_va, slot),
+                    crate::vkrt::accel_tag(console_va),
+                )
             } else {
-                0
+                (0, 0)
             };
             b.views.slot_cleared(slot);
-            match b.heap.write_accel(&b.dev, slot, host_va) {
+            match b.heap.write_accel(&b.dev, slot, host_va, tag) {
                 Ok(old) => {
                     if let Some(o) = old {
                         b.engine.unpin(o);
