@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ash::vk;
@@ -118,34 +118,28 @@ struct Entry {
     stamp: AtomicU32,
 }
 
-/// Reverse index: image → {slot: kind}, and slot → (image, kind).
-/// Wave 35: inline single-slot fast path for `Index::by_image` — 95%+ of images
-/// in a shard have only 1 slot, so this eliminates millions of inner `FxHashMap`
-/// heap alloc/free cycles and pointer-chasing cache misses in `note_slot` and
-/// `slot_cleared`.
+/// The slots of one image in one index shard. Wave 35: inline single-slot
+/// case (95%+ of images in a shard have one slot, so no heap allocation).
+/// The kinds live in [`Index::by_slot`].
 enum SlotSet {
-    One(u32, NullKind),
-    Many(Vec<(u32, NullKind)>),
+    Empty,
+    One(u32),
+    Many(Vec<u32>),
 }
 
 impl SlotSet {
-    fn insert(&mut self, slot: u32, kind: NullKind) {
+    fn insert(&mut self, slot: u32) {
         match self {
-            SlotSet::One(s, k) => {
-                if *s == slot {
-                    *k = kind;
-                } else {
-                    *self = SlotSet::Many(vec![(*s, *k), (slot, kind)]);
+            SlotSet::Empty => *self = SlotSet::One(slot),
+            SlotSet::One(s) => {
+                if *s != slot {
+                    *self = SlotSet::Many(vec![*s, slot]);
                 }
             }
             SlotSet::Many(v) => {
-                for (s, k) in v.iter_mut() {
-                    if *s == slot {
-                        *k = kind;
-                        return;
-                    }
+                if !v.contains(&slot) {
+                    v.push(slot);
                 }
-                v.push((slot, kind));
             }
         }
     }
@@ -153,36 +147,93 @@ impl SlotSet {
     /// Removes `slot`; returns `true` if the set is now empty.
     fn remove(&mut self, slot: u32) -> bool {
         match self {
-            SlotSet::One(s, _) => *s == slot,
+            SlotSet::Empty => true,
+            SlotSet::One(s) => {
+                if *s == slot {
+                    *self = SlotSet::Empty;
+                }
+                matches!(self, SlotSet::Empty)
+            }
             SlotSet::Many(v) => {
-                if let Some(pos) = v.iter().position(|(s, _)| *s == slot) {
+                if let Some(pos) = v.iter().position(|s| *s == slot) {
                     v.swap_remove(pos);
                 }
-                if v.len() == 1 {
-                    let (s, k) = v[0];
-                    *self = SlotSet::One(s, k);
-                    false
-                } else {
-                    v.is_empty()
+                match v.len() {
+                    0 => *self = SlotSet::Empty,
+                    1 => *self = SlotSet::One(v[0]),
+                    _ => {}
                 }
+                matches!(self, SlotSet::Empty)
             }
         }
     }
 
-    fn into_vec(self) -> Vec<(u32, NullKind)> {
+    fn into_vec(self) -> Vec<u32> {
         match self {
-            SlotSet::One(s, k) => vec![(s, k)],
+            SlotSet::Empty => Vec::new(),
+            SlotSet::One(s) => vec![s],
             SlotSet::Many(v) => v,
         }
     }
 }
 
+/// Low bits of a [`Index::by_slot`] entry: the slot's [`NullKind`].
+const KIND_BITS: u32 = 4;
+const KIND_MASK: u32 = (1 << KIND_BITS) - 1;
+/// Image ids are 1..=MAX_IMAGE_ID (28 bits) per shard; ids are recycled, so
+/// a shard never holds more than its live images (bounded by its slots).
+const MAX_IMAGE_ID: u32 = u32::MAX >> KIND_BITS;
+
+#[inline]
+fn kind_code(k: NullKind) -> u32 {
+    match k {
+        NullKind::SampledImage => 0,
+        NullKind::StorageImage => 1,
+        NullKind::UniformTexel => 2,
+        NullKind::StorageTexel => 3,
+        NullKind::Uniform => 4,
+        NullKind::Storage => 5,
+    }
+}
+
+#[inline]
+fn kind_of(code: u32) -> NullKind {
+    match code & KIND_MASK {
+        0 => NullKind::SampledImage,
+        1 => NullKind::StorageImage,
+        2 => NullKind::UniformTexel,
+        3 => NullKind::StorageTexel,
+        4 => NullKind::Uniform,
+        _ => NullKind::Storage,
+    }
+}
+
+/// One image of a shard's index, by its id.
+struct ImageEntry {
+    /// `vk::Image::null()`: the id is free.
+    image: vk::Image,
+    slots: SlotSet,
+}
+
+/// Reverse index of one shard: image → its slots, and slot → (image, kind).
+///
+/// vk-l3-desc-shrink (uProf 1710: `note_slot` IPC 0.52, `slot_cleared` IPC
+/// 0.32, L3-miss bound): `by_slot` was `Option<(vk::Image, NullKind)>`, 16 B a
+/// slot (~20 MiB over the heap's 1.24M slots). Each image of the shard now
+/// has a small id (recycled through `free`), and a slot holds
+/// `(id << 4) | kind` in 4 B (~5 MiB; 16 slots a cache line, not 4); 0 is
+/// "names no image", so a fresh entry is empty.
 #[derive(Default)]
 struct Index {
-    by_image: victory_mem::fxhash::FxHashMap<vk::Image, SlotSet>,
-    /// Wave 48: direct-indexed by `slot / INDEX_SHARDS` instead of `FxHashMap<u32, ...>`
-    /// (eliminates hash + probe cache misses in `slot_cleared` CPI 4.15 and `note_slot`).
-    by_slot: Vec<Option<(vk::Image, NullKind)>>,
+    /// image → its id (1-based index into `entries`).
+    ids: victory_mem::fxhash::FxHashMap<vk::Image, u32>,
+    /// By id - 1.
+    entries: Vec<ImageEntry>,
+    /// Ids of free `entries`.
+    free: Vec<u32>,
+    /// Wave 48: direct-indexed by [`Index::slot_idx`]; `(id << 4) | kind`,
+    /// 0 = the slot names no image.
+    by_slot: Vec<u32>,
 }
 
 impl Index {
@@ -194,33 +245,138 @@ impl Index {
         ((s >> (INDEX_PAGE_SHIFT + 6)) << INDEX_PAGE_SHIFT) | (s & ((1 << INDEX_PAGE_SHIFT) - 1))
     }
 
-    /// Removes `image` from the index, returning its slots and their kinds.
-    fn take_image(&mut self, image: vk::Image) -> Vec<(u32, NullKind)> {
-        let Some(slots) = self.by_image.remove(&image) else {
-            return Vec::new();
+    #[inline]
+    fn entry(&mut self, id: u32) -> &mut ImageEntry {
+        &mut self.entries[(id - 1) as usize]
+    }
+
+    /// The id of `image`, given one if it has none.
+    fn id_of(&mut self, image: vk::Image) -> u32 {
+        if let Some(&id) = self.ids.get(&image) {
+            return id;
+        }
+        let id = match self.free.pop() {
+            Some(id) => {
+                *self.entry(id) = ImageEntry {
+                    image,
+                    slots: SlotSet::Empty,
+                };
+                id
+            }
+            None => {
+                self.entries.push(ImageEntry {
+                    image,
+                    slots: SlotSet::Empty,
+                });
+                let id = self.entries.len() as u32;
+                assert!(id <= MAX_IMAGE_ID, "view cache index: image ids exhausted");
+                id
+            }
         };
-        let out = slots.into_vec();
-        for &(s, _) in &out {
-            let idx = Self::slot_idx(s);
-            if idx < self.by_slot.len() {
-                self.by_slot[idx] = None;
+        self.ids.insert(image, id);
+        id
+    }
+
+    /// `id`'s image has no slot left in this shard: the id is free.
+    fn release_id(&mut self, id: u32) {
+        let e = self.entry(id);
+        let image = std::mem::replace(&mut e.image, vk::Image::null());
+        e.slots = SlotSet::Empty;
+        self.ids.remove(&image);
+        self.free.push(id);
+    }
+
+    /// `slot` names `image` as `kind` (moved off whatever it named before).
+    fn note(&mut self, image: vk::Image, slot: u32, kind: NullKind) {
+        let idx = Self::slot_idx(slot);
+        if idx >= self.by_slot.len() {
+            self.by_slot.resize(idx + 1, 0);
+        }
+        let old = self.by_slot[idx];
+        if old != 0 {
+            let old_id = old >> KIND_BITS;
+            if self.entry(old_id).image == image {
+                // Same image: only the kind can differ.
+                self.by_slot[idx] = (old_id << KIND_BITS) | kind_code(kind);
+                return;
+            }
+            if self.entry(old_id).slots.remove(slot) {
+                self.release_id(old_id);
             }
         }
+        let id = self.id_of(image);
+        self.entry(id).slots.insert(slot);
+        self.by_slot[idx] = (id << KIND_BITS) | kind_code(kind);
+    }
+
+    /// Removes `image` from the index, returning its slots and their kinds.
+    fn take_image(&mut self, image: vk::Image) -> Vec<(u32, NullKind)> {
+        let Some(&id) = self.ids.get(&image) else {
+            return Vec::new();
+        };
+        let slots = std::mem::replace(&mut self.entry(id).slots, SlotSet::Empty).into_vec();
+        let out = slots
+            .into_iter()
+            .map(|s| {
+                let v = std::mem::take(&mut self.by_slot[Self::slot_idx(s)]);
+                debug_assert_eq!(v >> KIND_BITS, id, "slot {s} names its image");
+                (s, kind_of(v))
+            })
+            .collect();
+        self.release_id(id);
         out
     }
 
     /// Removes `slot` from whichever image names it.
     #[inline]
     fn clear_slot(&mut self, slot: u32) {
-        use std::collections::hash_map::Entry;
-        let idx = Self::slot_idx(slot);
-        let Some(entry) = self.by_slot.get_mut(idx).and_then(Option::take) else {
+        let Some(v) = self.by_slot.get_mut(Self::slot_idx(slot)) else {
             return;
         };
-        let (image, _) = entry;
-        if let Entry::Occupied(mut e) = self.by_image.entry(image) {
-            if e.get_mut().remove(slot) {
-                e.remove();
+        let old = std::mem::take(v);
+        if old == 0 {
+            return;
+        }
+        let id = old >> KIND_BITS;
+        if self.entry(id).slots.remove(slot) {
+            self.release_id(id);
+        }
+    }
+}
+
+/// vk-l3-desc-shrink: one bit a host slot, set while the slot is in the
+/// index (written under the slot's shard lock: a 64-slot word lies in one
+/// 128-slot shard page). [`ViewCache::slot_cleared`] reads it without a lock
+/// and returns at once for a slot that names no image (nulls, buffers and
+/// copies over non-image slots), the common case.
+struct Occupied(Box<[AtomicU64]>);
+
+impl Occupied {
+    fn new() -> Occupied {
+        Occupied(
+            (0..crate::desc::HOST_VIEW_SLOTS.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        )
+    }
+
+    /// Whether `slot` may be in the index (`true` past the bits' end).
+    #[inline]
+    fn maybe(&self, slot: u32) -> bool {
+        self.0
+            .get((slot >> 6) as usize)
+            .is_none_or(|w| w.load(Ordering::Relaxed) & (1 << (slot & 63)) != 0)
+    }
+
+    /// Under `slot`'s shard lock.
+    #[inline]
+    fn set(&self, slot: u32, on: bool) {
+        if let Some(w) = self.0.get((slot >> 6) as usize) {
+            let bit = 1u64 << (slot & 63);
+            let v = w.load(Ordering::Relaxed);
+            let n = if on { v | bit } else { v & !bit };
+            if n != v {
+                w.store(n, Ordering::Relaxed);
             }
         }
     }
@@ -240,6 +396,8 @@ pub struct ViewCache {
     shards: Box<[RwLock<ViewShard>]>,
     /// Reverse index (image → slots), page-aligned sharded by `(slot >> 7) & 63`.
     index: Box<[PaddedIndex]>,
+    /// Which slots are in `index` (a lock-free filter for `slot_cleared`).
+    occupied: Occupied,
     /// Samplers by content (made once per distinct description).
     samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
     /// The device's function table, kept for the retire closures (set when
@@ -262,6 +420,7 @@ impl ViewCache {
             index: (0..INDEX_SHARDS)
                 .map(|_| PaddedIndex(Mutex::new(Index::default())))
                 .collect(),
+            occupied: Occupied::new(),
             samplers: Mutex::new(HashMap::new()),
             dev: OnceLock::new(),
         }
@@ -343,41 +502,23 @@ impl ViewCache {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let idx = Index::slot_idx(slot);
-        if let Some(&Some((old_img, old_kind))) = ix.by_slot.get(idx) {
-            if old_img == image && old_kind == kind {
-                return;
-            }
-            if old_img != image {
-                if let std::collections::hash_map::Entry::Occupied(mut e) =
-                    ix.by_image.entry(old_img)
-                {
-                    if e.get_mut().remove(slot) {
-                        e.remove();
-                    }
-                }
-            }
-        }
-        if idx >= ix.by_slot.len() {
-            ix.by_slot.resize(idx + 1, None);
-        }
-        ix.by_slot[idx] = Some((image, kind));
-        match ix.by_image.get_mut(&image) {
-            Some(set) => set.insert(slot, kind),
-            None => {
-                ix.by_image.insert(image, SlotSet::One(slot, kind));
-            }
-        }
+        ix.note(image, slot, kind);
+        self.occupied.set(slot, true);
     }
 
     /// `slot` was overwritten with something that is not a view of an image
-    /// (a buffer record, a null, a copy): it leaves the reverse index.
+    /// (a buffer record, a null, a copy): it leaves the reverse index. A slot
+    /// that names no image returns without taking the shard's lock.
     pub fn slot_cleared(&self, slot: u32) {
+        if !self.occupied.maybe(slot) {
+            return;
+        }
         let mut ix = self.index[index_shard(slot)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ix.clear_slot(slot);
+        self.occupied.set(slot, false);
     }
 
     /// The sampler for `d`, made on first use.
@@ -561,7 +702,11 @@ impl ViewCache {
             for shard in self.index.iter() {
                 let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
                 for &img in &distinct {
-                    slots.extend(ix.take_image(img));
+                    let taken = ix.take_image(img);
+                    for &(slot, _) in &taken {
+                        self.occupied.set(slot, false);
+                    }
+                    slots.extend(taken);
                 }
             }
         }
@@ -706,6 +851,114 @@ mod tests {
     use crate::submit::Retire;
     use crate::testkit::Kit;
     use victory_mem::{GpuEpoch, Range};
+
+    fn img(n: u64) -> vk::Image {
+        use ash::vk::Handle;
+        vk::Image::from_raw(n)
+    }
+
+    fn sorted(mut v: Vec<(u32, NullKind)>) -> Vec<(u32, NullKind)> {
+        v.sort_by_key(|&(s, _)| s);
+        v
+    }
+
+    /// vk-l3-desc-shrink: the 4-byte index (image ids per shard) keeps the
+    /// old contract with no device: a slot names one image, noting it again
+    /// moves it or changes its kind, a cleared slot leaves, `forget_image`
+    /// returns exactly the image's slots with their kinds, and freed ids are
+    /// reused without mixing images up.
+    #[test]
+    fn compact_index_moves_clears_and_recycles_ids() {
+        let cache = ViewCache::new();
+        let retire = Retire::new();
+        let epoch = GpuEpoch([1, 0, 0]);
+        let (a, b, c) = (img(0xA0), img(0xB0), img(0xC0));
+        // Slots in one shard (0..128) and in others (128 *  k) and past the
+        // first 64 shards' pages (128 * 64 + 5).
+        let far = 128 * 64 + 5;
+        cache.note_slot(a, 10, NullKind::SampledImage);
+        cache.note_slot(a, 11, NullKind::StorageImage);
+        cache.note_slot(a, 200, NullKind::SampledImage);
+        cache.note_slot(a, far, NullKind::StorageImage);
+        cache.note_slot(b, 12, NullKind::SampledImage);
+        // Moves 12 from b to a (b has no slot left: its id is freed).
+        cache.note_slot(a, 12, NullKind::SampledImage);
+        // Same image, new kind.
+        cache.note_slot(a, 10, NullKind::StorageImage);
+        // c takes b's freed id in shard 0.
+        cache.note_slot(c, 13, NullKind::SampledImage);
+        cache.note_slot(a, 14, NullKind::SampledImage);
+        cache.slot_cleared(14);
+        // Never noted: filtered without the lock, and harmless.
+        cache.slot_cleared(15);
+        cache.slot_cleared(crate::desc::HOST_VIEW_SLOTS + 7);
+        assert!(cache.occupied.maybe(10) && !cache.occupied.maybe(14));
+        assert!(!cache.occupied.maybe(15));
+        assert_eq!(
+            cache.forget_image(b, &retire, epoch),
+            Vec::new(),
+            "b has no slot left"
+        );
+        assert_eq!(
+            sorted(cache.forget_image(a, &retire, epoch)),
+            vec![
+                (10, NullKind::StorageImage),
+                (11, NullKind::StorageImage),
+                (12, NullKind::SampledImage),
+                (200, NullKind::SampledImage),
+                (far, NullKind::StorageImage),
+            ]
+        );
+        for s in [10, 11, 12, 200, far] {
+            assert!(!cache.occupied.maybe(s), "slot {s} left the filter");
+        }
+        assert!(cache.forget_image(a, &retire, epoch).is_empty());
+        // a's ids are free; new images reuse them and stay distinct.
+        let d = img(0xD0);
+        cache.note_slot(d, 10, NullKind::SampledImage);
+        cache.note_slot(a, 11, NullKind::Uniform);
+        assert_eq!(
+            cache.forget_image(c, &retire, epoch),
+            vec![(13, NullKind::SampledImage)]
+        );
+        assert_eq!(
+            cache.forget_image(d, &retire, epoch),
+            vec![(10, NullKind::SampledImage)]
+        );
+        assert_eq!(
+            cache.forget_image(a, &retire, epoch),
+            vec![(11, NullKind::Uniform)]
+        );
+        for k in [
+            NullKind::SampledImage,
+            NullKind::StorageImage,
+            NullKind::UniformTexel,
+            NullKind::StorageTexel,
+            NullKind::Uniform,
+            NullKind::Storage,
+        ] {
+            assert_eq!(kind_of(kind_code(k)), k);
+        }
+    }
+
+    /// Many images through one shard: the id table stays as small as the
+    /// live images (ids recycled), and a slot moved between images many
+    /// times ends up under the last.
+    #[test]
+    fn compact_index_ids_stay_bounded() {
+        let mut ix = Index::default();
+        for n in 1..=10_000u64 {
+            ix.note(img(n), (n % 100) as u32, NullKind::SampledImage);
+        }
+        assert!(ix.entries.len() <= 101, "{} ids", ix.entries.len());
+        assert_eq!(ix.ids.len(), 100);
+        for s in 0..100u32 {
+            let last = (9_901..=10_000u64).find(|n| (n % 100) as u32 == s).unwrap();
+            assert_eq!(ix.take_image(img(last)), vec![(s, NullKind::SampledImage)]);
+        }
+        assert!(ix.ids.is_empty());
+        assert!(ix.by_slot.iter().all(|&v| v == 0));
+    }
 
     fn image(dev: &Device) -> (vk::Image, vk::DeviceMemory) {
         let d = &dev.device;

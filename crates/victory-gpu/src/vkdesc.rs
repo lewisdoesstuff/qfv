@@ -305,6 +305,28 @@ struct Table {
     slots: Box<[SlotMeta]>,
 }
 
+/// `SlotMeta`s a cache line, and how far ahead of the slot being synced
+/// `sync_page_fast` prefetches them (8 lines: a DRAM miss covers ~30 short
+/// unchanged-slot iterations).
+const META_PER_LINE: u64 = (64 / std::mem::size_of::<SlotMeta>()) as u64;
+const META_AHEAD: u64 = 8 * META_PER_LINE;
+const _: () = assert!(std::mem::size_of::<SlotMeta>() == 16);
+
+/// A read prefetch of `p`'s cache line into L1 (a hint: never faults, any
+/// address).
+#[inline(always)]
+fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `prefetcht0` only hints the cache; it never faults or reads
+    // into the program, whatever the address.
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast::<i8>());
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
 /// Mirrors a reverse-map change of `slot` into the lock-free texture ids.
 fn slot_tex(slot: u32, id: u64) {
     if let Some(c) = table(false).slots.get(slot as usize) {
@@ -1109,7 +1131,22 @@ pub(crate) fn sync_page_fast(
     } else {
         None
     };
+    // vk-l3-desc-shrink (uProf 1710: this loop at IPC 0.60, L3/DRAM-miss
+    // bound): the page's `SlotMeta`s (16 B, 4 a cache line; `seen` and `tex`
+    // are both read on the unchanged path, so they stay together) are
+    // prefetched `META_AHEAD` slots ahead, one line per 4 slots. The page's
+    // bytes need none: `sync_pages` has just copied them into a stack buffer.
+    let meta_end = indices.end.min(t.slots.len() as u64);
+    let mut meta_pf = indices.start;
+    while meta_pf < meta_end && meta_pf < indices.start + META_AHEAD {
+        prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
+        meta_pf += META_PER_LINE;
+    }
     for index in indices {
+        if meta_pf < meta_end && index + META_AHEAD >= meta_pf {
+            prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
+            meta_pf += META_PER_LINE;
+        }
         let handle = start + index * step;
         let Some(off) = (handle as usize).checked_sub(from) else {
             continue;
