@@ -2839,13 +2839,34 @@ struct Named {
 
 /// Wave 36: inline single-slot fast path for `KeySlots` (replaces heap-allocated
 /// `BTreeSet<u32>` which was 1.49% of total CPU cycles at CPI ~2.0 in uProf).
+///
+/// vk-take-pin-batch: a key named by many slots of one shard (a texture
+/// most draw tables use) keeps them in a hash set (`Big`) past
+/// [`KEY_SET_BIG`] slots: `Many`'s `contains` on every insert and
+/// `position` on every remove walked the whole list under the shard's lock
+/// (`Rev::set`, and `leave_image`'s `Rev::remove`, both at IPC 0.2-0.4 in
+/// uProf 1777). `VICTORY_VK_KEY_SET_BIG=0`: lists only, as before.
 #[derive(Default)]
 enum KeySlotSet {
     #[default]
     Empty,
     One(u32),
     Many(Vec<u32>),
+    Big(victory_mem::fxhash::FxHashSet<u32>),
 }
+
+/// Slots a `Many` list holds before it becomes a `Big` set; a `Big` set
+/// that falls to a quarter of it goes back to a list.
+const KEY_SET_BIG: usize = 32;
+
+/// `VICTORY_VK_KEY_SET_BIG` (default on; `0`: off).
+fn key_set_big_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_KEY_SET_BIG").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Lists that became `Big` sets, since the last 10 s line.
+pub(crate) static KEY_SETS_BIG: AtomicU64 = AtomicU64::new(0);
 
 impl KeySlotSet {
     fn is_empty(&self) -> bool {
@@ -2857,6 +2878,7 @@ impl KeySlotSet {
             KeySlotSet::Empty => 0,
             KeySlotSet::One(_) => 1,
             KeySlotSet::Many(v) => v.len(),
+            KeySlotSet::Big(s) => s.len(),
         }
     }
 
@@ -2870,8 +2892,23 @@ impl KeySlotSet {
             }
             KeySlotSet::Many(v) => {
                 if !v.contains(&slot) {
-                    v.push(slot);
+                    if v.len() >= KEY_SET_BIG && key_set_big_on() {
+                        let mut s: victory_mem::fxhash::FxHashSet<u32> =
+                            victory_mem::fxhash::FxHashSet::with_capacity_and_hasher(
+                                v.len() * 2,
+                                Default::default(),
+                            );
+                        s.extend(v.iter().copied());
+                        s.insert(slot);
+                        *self = KeySlotSet::Big(s);
+                        KEY_SETS_BIG.fetch_add(1, Relaxed);
+                    } else {
+                        v.push(slot);
+                    }
                 }
+            }
+            KeySlotSet::Big(s) => {
+                s.insert(slot);
             }
         }
     }
@@ -2894,6 +2931,17 @@ impl KeySlotSet {
                     *self = KeySlotSet::Empty;
                 }
             }
+            KeySlotSet::Big(s) => {
+                s.remove(&slot);
+                if s.len() <= KEY_SET_BIG / 4 {
+                    let v: Vec<u32> = s.iter().copied().collect();
+                    *self = match v.len() {
+                        0 => KeySlotSet::Empty,
+                        1 => KeySlotSet::One(v[0]),
+                        _ => KeySlotSet::Many(v),
+                    };
+                }
+            }
         }
     }
 
@@ -2903,6 +2951,11 @@ impl KeySlotSet {
             KeySlotSet::One(s) => vec![*s],
             KeySlotSet::Many(v) => {
                 let mut out = v.clone();
+                out.sort_unstable();
+                out
+            }
+            KeySlotSet::Big(s) => {
+                let mut out: Vec<u32> = s.iter().copied().collect();
                 out.sort_unstable();
                 out
             }
@@ -2916,6 +2969,11 @@ impl KeySlotSet {
             KeySlotSet::Many(v) => {
                 for &s in v {
                     f(s);
+                }
+            }
+            KeySlotSet::Big(s) => {
+                for &x in s {
+                    f(x);
                 }
             }
         }
@@ -7850,6 +7908,56 @@ mod tests {
         release(a);
         release(c);
         vvl_clean();
+    }
+
+    // vk-take-pin-batch: a key's slot set across the list/hash boundary
+    // behaves as a plain set (inserts twice, removes of absent slots, growth
+    // past `KEY_SET_BIG` and shrinking back), checked against a BTreeSet.
+    #[test]
+    fn vk_cpu_key_slot_set_big_matches_a_plain_set() {
+        use std::collections::BTreeSet;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut saw_big = false;
+        for round in 0..40 {
+            let mut set = KeySlotSet::default();
+            let mut want = BTreeSet::new();
+            // Rounds alternate between a pool that stays small and one that
+            // grows well past the threshold.
+            let pool = if round % 2 == 0 { 20 } else { 400 };
+            for _ in 0..3000 {
+                let s = rnd(pool) as u32;
+                if rnd(3) == 0 {
+                    set.remove(s);
+                    want.remove(&s);
+                } else {
+                    set.insert(s);
+                    want.insert(s);
+                }
+                saw_big |= matches!(set, KeySlotSet::Big(_));
+                assert_eq!(set.len(), want.len());
+                assert_eq!(set.is_empty(), want.is_empty());
+            }
+            assert_eq!(
+                set.to_sorted_vec(),
+                want.iter().copied().collect::<Vec<_>>()
+            );
+            let mut each = Vec::new();
+            set.for_each(|s| each.push(s));
+            each.sort_unstable();
+            assert_eq!(each, want.iter().copied().collect::<Vec<_>>());
+            // Emptied whole, it is `Empty` again.
+            for s in want.clone() {
+                set.remove(s);
+            }
+            assert!(set.is_empty() && matches!(set, KeySlotSet::Empty));
+        }
+        assert!(saw_big, "the large pool never made a Big set");
     }
 
     // WP-M17: a slot filled before a grow reads the new image after it (a

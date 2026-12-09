@@ -640,6 +640,25 @@ fn take_ring_write_watch_pages() -> Vec<SyncPage> {
     work
 }
 
+/// `VICTORY_VK_DESC_TAKE_NARROW` (default on; `0`: off). The submit
+/// thread's own take asks the write watch about the descriptor heap's
+/// overlap with the ring (27 MiB in run 1781) instead of draining the whole
+/// 174 MiB ring for the ring's VRAM copy (`VICTORY_VK_RING_SINGLE_WW`).
+/// `GetWriteWatch` costs by the range asked, not the pages written (offline,
+/// 174 vs 27 MiB: 150-260 µs vs 27-41 µs a call); run 1781's ~1,800 own
+/// takes a 10 s cost 707-846 ms of `take_ms` on the submit thread, while the
+/// copy's drain (`vk-pipe-submit`'s release) did ~1,800 drains of its own
+/// (`ww_ms` 300-480). The ring's other pages keep their write-watch bits for
+/// the copy's own drain; the overlap's go to both bitmaps here, as before.
+/// The 10 s line's `ring_ww` shows which drain the copy took.
+#[cfg(all(windows, feature = "vk"))]
+fn take_narrow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_DESC_TAKE_NARROW").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 #[cfg(all(windows, feature = "vk"))]
 fn query_ring_write_watch(
     o_from: usize,
@@ -1028,7 +1047,9 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
                                 "vk sync_heaps_vk: watching descriptor heap ring overlap via GetWriteWatch"
                             );
                         }
-                        query_ring_write_watch(o_from, o_to, true, |pf, pt, kind| {
+                        // vk-take-pin-batch: only the heap's overlap is
+                        // asked (`take_narrow_on`), not the whole ring.
+                        query_ring_write_watch(o_from, o_to, !take_narrow_on(), |pf, pt, kind| {
                             out.push((pf, pt, kind));
                         });
                     }
@@ -1113,6 +1134,9 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 let bs: [u64; 4] = std::array::from_fn(|i| BG_SPLIT[i].swap(0, Relaxed));
                 // vk-desc-fast-wave8: the pages' write-combined batches.
                 let wc = victory_vk::desc::heap::wc_batch_counts();
+                // vk-take-pin-batch: the ring's drains and key sets made `Big`.
+                let ring_ww = crate::vram_home::ring_ww_line();
+                let kb = crate::vkdesc::KEY_SETS_BIG.swap(0, Relaxed);
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
@@ -1151,6 +1175,8 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                     // Settles, slots stored at them, and stored again by a
                     // recheck (another thread's write; 0 with the batch off).
                     wc_batch = %format_args!("{}/{}/{}", wc[0], wc[1], wc[2]),
+                    ring_ww = %ring_ww,
+                    key_big = kb,
                     "vk sync_heaps_vk split (10 s totals)"
                 );
                 // XLAT-2's line (`VICTORY_VK_XLAT2=1`; nothing while never on).
