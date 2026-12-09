@@ -24,6 +24,9 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        // `VICTORY_VK_FRAME_TRACE=1`: the second's line burst, on this thread.
+        crate::frame_trace::add(crate::frame_trace::G::FrameLines, 1);
+        let _trace = crate::frame_trace::Timer::new(crate::frame_trace::G::FrameLinesNs);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

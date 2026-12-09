@@ -967,6 +967,8 @@ impl Shared {
         let t_khr = std::time::Instant::now();
         let res = unsafe { fns.queue_present(queue, &info) };
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);
+        crate::pace::add(crate::pace::P::PresKhrCalls, 1);
         let after_khr = self.tl[qi].completed(&self.dev).unwrap_or(0);
         PRES_GPU_DIAG[0].fetch_add(1, Ordering::Relaxed);
         if after_khr > sent_last {
@@ -1333,6 +1335,7 @@ impl Shared {
                 prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
             binds_at = p.binds_at;
             prepared = Some(p);
         }
@@ -1521,13 +1524,13 @@ impl Shared {
             // M3: lock wait (a present in the driver holds `gfx_queue`)
             // against the driver call.
             let t_call = std::time::Instant::now();
-            QSUB_LOCK_NS.fetch_add(
-                t_call.duration_since(t_qsub).as_nanos() as u64,
-                Ordering::Relaxed,
-            );
+            let lock_ns = t_call.duration_since(t_qsub).as_nanos() as u64;
+            QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
+            crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
             // SAFETY: as above (the queue's lock is held).
             let r = unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) };
             QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::pace::add_since(crate::pace::P::QsubCallNs, t_call);
             r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);

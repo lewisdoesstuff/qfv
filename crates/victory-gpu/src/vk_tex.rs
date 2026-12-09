@@ -6098,6 +6098,14 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
             audit_tick();
         }
         let t5 = std::time::Instant::now();
+        crate::frame_trace::add(
+            crate::frame_trace::G::EntryStepsNs,
+            t5.saturating_duration_since(t0).as_nanos() as u64,
+        );
+        crate::frame_trace::add(
+            crate::frame_trace::G::ResidencyNs,
+            t2.saturating_duration_since(t1).as_nanos() as u64,
+        );
         SUB_NS[0].fetch_add(t1.saturating_duration_since(t0).as_nanos() as u64, Relaxed);
         SUB_NS[1].fetch_add(t2.saturating_duration_since(t1).as_nanos() as u64, Relaxed);
         SUB_NS[2].fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Relaxed);
@@ -6392,6 +6400,8 @@ fn log_audit(t: &Textures, reason: &str) {
     let started = std::time::Instant::now();
     let (report, pending_textures, pending_subs) = t.audit();
     let audit_ms = started.elapsed().as_millis() as u64;
+    crate::frame_trace::add_since(crate::frame_trace::G::TexAuditNs, started);
+    crate::frame_trace::add(crate::frame_trace::G::TexAudits, 1);
     let c = t.counters();
     let life = audit::Life {
         created: c.created,

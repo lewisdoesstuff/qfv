@@ -526,6 +526,7 @@ fn reclaim_cold(
     if b.device_budget == 0 || b.device_fill() <= cfg.marks.high {
         return Vec::new();
     }
+    crate::pace::add(crate::pace::P::MemReclaims, 1);
     let r = b.reclaim(cfg.marks.low, u64::MAX, 0);
     let want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
     let (freed, card) = engine.reclaim_sections(frame, cfg.frames, want);
@@ -1301,6 +1302,7 @@ impl MemRelease {
         let t_reclaim = std::time::Instant::now();
         let pool_free = lock_pool(&self.sparse).bytes().1;
         let reclaimed = reclaim_cold(engine, dev, frame, pool_free);
+        crate::pace::add_since(crate::pace::P::MemReclaimNs, t_reclaim);
         // Roadmap B3: pushed pages only textures read leave the pool instead
         // (same epoch and binds as the reclaim's), before anything is hashed,
         // armed or copied.

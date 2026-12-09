@@ -611,6 +611,14 @@ impl Backend {
     /// swapchain). Never blocks without a limit: a wait that runs out skips
     /// the flip.
     pub fn present(&self, frame: u32, src: FlipSource) -> Result<Presented> {
+        let t0 = std::time::Instant::now();
+        let r = self.present_inner(frame, src);
+        crate::pace::add_since(crate::pace::P::FlipNs, t0);
+        crate::pace::add(crate::pace::P::Flips, 1);
+        r
+    }
+
+    fn present_inner(&self, frame: u32, src: FlipSource) -> Result<Presented> {
         use crate::device::present::{Acquired, OverlayCopy, PresentOp};
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         let Some(f) = g.as_mut() else {
@@ -630,6 +638,7 @@ impl Backend {
             let tw = std::time::Instant::now();
             let passed = h.wait_epoch(f.frames[0], FLIP_WAIT_NS)?;
             crate::submit::add_present_wait_ns(tw.elapsed().as_nanos() as u64);
+            crate::pace::add_since(crate::pace::P::FlipN2WaitNs, tw);
             if !passed {
                 return Ok(Presented::Skipped("frame N-2 did not pass"));
             }
@@ -638,10 +647,12 @@ impl Backend {
         // T1.4 (`VICTORY_VK_PRESENT_THREAD=1`): the previous flip's present
         // has returned before this acquire (swapchain sync) and before
         // `take_stale` reads its result. A no-op with the thread off.
-        if !self
+        let th = std::time::Instant::now();
+        let issued = self
             .submit
-            .wait_presents_issued(std::time::Duration::from_nanos(FLIP_WAIT_NS))
-        {
+            .wait_presents_issued(std::time::Duration::from_nanos(FLIP_WAIT_NS));
+        crate::pace::add_since(crate::pace::P::FlipHandoffNs, th);
+        if !issued {
             return Ok(Presented::Skipped("the previous present did not return"));
         }
         if self.submit.take_stale() {
@@ -691,7 +702,10 @@ impl Backend {
                 f.frames.clear();
                 f.stale = false;
             }
-            let got = match f.sc.acquire_within(&self.dev, ACQUIRE_NS) {
+            let ta = std::time::Instant::now();
+            let got = f.sc.acquire_within(&self.dev, ACQUIRE_NS);
+            crate::pace::add_since(crate::pace::P::FlipAcquireNs, ta);
+            let got = match got {
                 Err(e) if lost(&e) => {
                     f.lost = true;
                     return Ok(Presented::Skipped("the window's surface is gone"));
@@ -779,6 +793,12 @@ impl Backend {
             None => (keep, None),
         };
         let e = self.submit.present(QueueKind::Graphics, op, keep)?;
+        // `VICTORY_VK_FRAME_TRACE=1`: when the card finished each flip.
+        if crate::pace::flip_times() {
+            self.submit
+                .retire()
+                .after(e, Box::new(crate::pace::flip_done));
+        }
         if let (Some(slot), Some(Ok(w))) = (slot, f.watch.as_mut()) {
             w.queued(slot, e, u64::from(frame));
         }

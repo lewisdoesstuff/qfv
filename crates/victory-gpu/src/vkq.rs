@@ -155,6 +155,8 @@ impl FenceVk {
                 .on_completion(&self.slot, value, event as usize);
             return S_OK;
         }
+        #[cfg(windows)]
+        let _trace = crate::frame_trace::Timer::new(crate::frame_trace::G::TitleFenceBlockNs);
         let (tx, rx) = mpsc::channel();
         self.b.submit.on_completion_fn(
             &self.slot,
@@ -835,6 +837,11 @@ mod coalesce {
     /// T2.3 v2 phase B is on (see `pipe::present_on`).
     pub(super) fn pipe_present_on() -> bool {
         pipe::present_on()
+    }
+
+    /// The pipe's running totals (`None` with it off).
+    pub(super) fn pipe_stats() -> Option<victory_vk::pipe::PipeStats> {
+        pipe::stats()
     }
 
     fn clock() -> u64 {
@@ -1640,6 +1647,11 @@ mod coalesce {
             REFUSED.fetch_add(1, Ordering::Relaxed);
         }
 
+        /// The pipe's running totals (`None` with the pipe off).
+        pub(super) fn stats() -> Option<PipeStats> {
+            q().map(PipeQueue::stats)
+        }
+
         /// Phase B: the last present job's sequence number (0: none yet).
         static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
 
@@ -2065,6 +2077,13 @@ pub(crate) fn coalesce_execute(q: &QueueVk, count: u32, lists: *const This) {
     // SAFETY: the title passes `count` lists.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     coalesce::execute(q.b, q.kind, lists);
+}
+
+/// T2.3: the pipelined submit's running totals (`None` with it off), for
+/// the frame trace.
+#[cfg(windows)]
+pub(crate) fn pipe_stats() -> Option<victory_vk::pipe::PipeStats> {
+    coalesce::pipe_stats()
 }
 
 /// T2.3 v2 phase B: whether a present's flip goes to `vk-pipe-submit` as a

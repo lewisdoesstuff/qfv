@@ -182,6 +182,7 @@ pub(crate) extern "system" fn wait(
         let us = wait.min(limit).as_micros() as u64;
         crate::framelog::add(crate::framelog::T::PaceUs, us);
         crate::framelog::here(crate::framelog::H::PaceUs, us);
+        crate::frame_trace::paced_here(us);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     {

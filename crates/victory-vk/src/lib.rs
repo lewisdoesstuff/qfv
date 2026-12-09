@@ -37,6 +37,8 @@ pub mod lockrank;
 pub mod magenta;
 pub mod mem;
 pub mod mempath;
+/// Running totals for victory-gpu's frame trace (`VICTORY_VK_FRAME_TRACE=1`).
+pub mod pace;
 pub mod pipe;
 pub mod platform;
 pub mod produced;

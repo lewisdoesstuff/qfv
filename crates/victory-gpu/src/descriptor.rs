@@ -423,6 +423,7 @@ pub(crate) fn mirror(handle: u64) {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
+    let _trace = crate::frame_trace::Timer::new(crate::frame_trace::G::SyncHeapsNs);
     #[cfg(feature = "diagnostics")]
     dump_heaps();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
