@@ -42,6 +42,9 @@ const DECIDE_PER_ENTRY: usize = 256;
 /// A texture a slot still named at its first ask is asked once more after
 /// this many frames.
 const RETRY_FRAMES: u32 = 8;
+/// A texture asked already is asked again at a later overlap no sooner than
+/// this many frames after its last ask.
+const REASK_GAP: u32 = 6;
 /// One texture in a page of the index. A page is pruned of retired textures
 /// whenever a new texture touches it, and every page at each audit pass.
 #[derive(Clone)]
@@ -57,6 +60,15 @@ struct Entry {
 /// it acts on textures made from then on).
 pub(super) fn on() -> bool {
     crate::toggled!("VICTORY_VK_TEX_EAGER_SUPER", on)
+}
+
+/// `VICTORY_VK_TEX_EAGER_REASK` (on; `=0` off): a texture superseded already
+/// is queued again at each later overlap (at most once each
+/// [`REASK_GAP`] frames), not only at its first flag. Run 1953 (first flag
+/// only) staled ~9k a 10 s against 1941's ~21k (every overlap, asked on the
+/// title entries).
+pub(super) fn reask_on() -> bool {
+    crate::toggled!("VICTORY_VK_TEX_EAGER_REASK", on)
 }
 
 /// The page index of live textures' source ranges, and the decision queue.
@@ -85,6 +97,8 @@ pub(super) struct Index {
     pub(super) staled: AtomicU64,
     pub(super) named: AtomicU64,
     pub(super) skipped: AtomicU64,
+    /// Queued again at a later overlap (`VICTORY_VK_TEX_EAGER_REASK`).
+    pub(super) reasked: AtomicU64,
     /// Entries in the index now (approximate: pruning counts down).
     pub(super) entries: AtomicU64,
 }
@@ -106,6 +120,7 @@ impl Default for Index {
             staled: AtomicU64::new(0),
             named: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
+            reasked: AtomicU64::new(0),
             entries: AtomicU64::new(0),
         }
     }
@@ -284,17 +299,34 @@ impl Textures {
             // copy source, not stale already, and not flagged unslotted by
             // the audit (the hook's own stale decision takes those at their
             // next mark).
-            // Asked once a flag (run 1941: queued at every overlap, the same
-            // textures were asked ~8 times each, 86% of the asks still named
-            // by a slot, ~100 ms a second of asks); one already superseded
-            // is the audit's.
-            if newly
+            // Asked at its flag, and again at a later overlap (a texture
+            // still named at one ask may have lost its slot by the next: run
+            // 1941 staled ~21k a 10 s so, run 1953 asking at the flag only
+            // ~9k), no sooner than REASK_GAP frames after its last ask (1941
+            // asked the same textures ~8 times each). The asks are made on
+            // `vk-eager-stale`, off the submit path.
+            if (newly || reask_on())
                 && old.sampled_only
                 && !old.copy_src.load(Relaxed)
                 && !old.superseded_unslotted.load(Relaxed)
                 && !old.eager_queued.swap(true, Relaxed)
             {
-                self.eager.queue(Arc::downgrade(&old), 0, false);
+                let last = old.eager_asked.load(Relaxed);
+                let from = if last == 0 {
+                    0
+                } else {
+                    let now = crate::frame::current() as u32;
+                    let next = last.wrapping_add(REASK_GAP).max(1);
+                    if next.wrapping_sub(now) as i32 > 0 {
+                        next
+                    } else {
+                        0
+                    }
+                };
+                if !newly {
+                    self.eager.reasked.fetch_add(1, Relaxed);
+                }
+                self.eager.queue(Arc::downgrade(&old), from, false);
             }
             // `old` may be the last Arc (released meanwhile): dropped here,
             // with no lock held.
@@ -353,6 +385,10 @@ impl Textures {
             .collect();
         let slots = card.slots_naming(&keys);
         self.eager.asked.fetch_add(asked.len() as u64, Relaxed);
+        let asked_frame = frame.max(1);
+        for &k in &asked {
+            live[k].0.eager_asked.store(asked_frame, Relaxed);
+        }
         let mut stale_ids: Vec<TextureId> = Vec::new();
         for (n, (&k, g)) in asked.iter().zip(guards.iter_mut()).enumerate() {
             let (t, retry) = &live[k];

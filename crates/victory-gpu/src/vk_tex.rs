@@ -1474,6 +1474,9 @@ pub(crate) struct VkTexture {
     eager_gen: AtomicU32,
     /// In the eager stale-decision queue (its dedupe).
     eager_queued: AtomicBool,
+    /// Frame of its last eager ask (0: never): a re-ask at a later overlap
+    /// waits [`eager_super`]'s gap from it.
+    eager_asked: AtomicU32,
     /// A newer texture with the same source range and shape superseded it
     /// (diagnostics: the 10 s split's `sup_same_mb`).
     sup_same: AtomicBool,
@@ -2342,9 +2345,10 @@ impl TexHookStats {
             eager.staled.load(Relaxed),
             eager.named.load(Relaxed),
             eager.skipped.load(Relaxed),
+            eager.reasked.load(Relaxed),
         ];
-        static EAGER_LAST: Mutex<[u64; 7]> = Mutex::new([0; 7]);
-        let eager_d: [u64; 7] = {
+        static EAGER_LAST: Mutex<[u64; 8]> = Mutex::new([0; 8]);
+        let eager_d: [u64; 8] = {
             let mut g = lock(&EAGER_LAST);
             let d = std::array::from_fn(|i| eager_now[i].saturating_sub(g[i]));
             *g = eager_now;
@@ -2442,7 +2446,7 @@ impl TexHookStats {
             sup_same_mb,
             sup_eager_mb,
             eager = %format_args!(
-                "on={} marked={} same={} asked={} staled={} staled_retry={} named={} skipped={} queued={} index={} worker={}",
+                "on={} marked={} same={} asked={} staled={} staled_retry={} named={} skipped={} reask={} reasked={} queued={} index={} worker={}",
                 eager_super::on(),
                 eager_d[1],
                 eager_d[2],
@@ -2451,6 +2455,8 @@ impl TexHookStats {
                 eager_d[0],
                 eager_d[5],
                 eager_d[6],
+                eager_super::reask_on(),
+                eager_d[7],
                 eager.queued(),
                 eager.entries.load(Relaxed),
                 eager.worker.load(Relaxed)
@@ -3896,6 +3902,7 @@ impl Textures {
             superseded_unslotted: AtomicBool::new(false),
             eager_gen: AtomicU32::new(0),
             eager_queued: AtomicBool::new(false),
+            eager_asked: AtomicU32::new(0),
             sup_same: AtomicBool::new(false),
             swap_maybe: AtomicBool::new(false),
             held_small: AtomicBool::new(false),

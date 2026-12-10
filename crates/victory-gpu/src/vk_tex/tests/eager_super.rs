@@ -107,6 +107,35 @@ fn eager_a_texture_a_slot_names_is_not_made_stale_and_waits_for_one_more_ask() {
     assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
 }
 
+/// A texture a slot named at its ask is queued again at a later overlap
+/// (`VICTORY_VK_TEX_EAGER_REASK`), but not asked sooner than the gap after
+/// its last ask; while it waits in the queue a further overlap adds nothing.
+#[test]
+fn eager_a_named_texture_is_asked_again_at_a_later_overlap_after_the_gap() {
+    let (t, card, old, _new, _lone) = eager_setup();
+    *card.named_slots.lock().unwrap() =
+        Some([(key(1), 1), (key(101), 1), (key(102), 1), (key(103), 1)].into());
+    t.eager_decide_step();
+    assert_eq!(t.eager.asked.load(Relaxed), 1);
+    assert!(old.eager_asked.load(Relaxed) != 0, "its ask frame kept");
+    // Its retry waits; a further overlap meanwhile does not queue it twice
+    // (key 101, superseded now for the first time, is queued).
+    let _newer = over(&t, 102, 1);
+    assert_eq!(t.eager.queued(), 2);
+    assert_eq!(t.eager.reasked.load(Relaxed), 0);
+    // The retry taken (as the worker would, a few frames on): the next
+    // overlap queues it again (key 101 waits already, key 102 is new).
+    old.eager_queued.store(false, Relaxed);
+    let _newest = over(&t, 103, 1);
+    assert_eq!(t.eager.reasked.load(Relaxed), 1);
+    assert_eq!(t.eager.queued(), 4);
+    // What is due now is asked (keys 101 and 102); the old one waits for
+    // the gap after its last ask.
+    while t.eager_decide_step() {}
+    assert_eq!(t.eager.asked.load(Relaxed), 3);
+    assert!(!old.is_stale());
+}
+
 /// A card that cannot say which slots name it: as named, never stale.
 #[test]
 fn eager_a_card_that_does_not_know_the_slots_never_makes_a_texture_stale() {
