@@ -3484,6 +3484,104 @@ mod tests {
     }
 
     #[test]
+    fn vk_gpu_a_list_executed_again_while_pending_waits_and_merges_infos() {
+        // vk-submit-gpu-bubble (12-10): without SIMULTANEOUS_USE (the rig's
+        // command buffers have no flag, as the recorder's by default) a list
+        // executed twice in one call splits the batch, and executed again
+        // while its last execution is pending waits on the host first; VVL
+        // finds no pending command buffer handed again. Lists with no wait
+        // and no value write share submit infos.
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let big = dev
+            .buffer(
+                256 << 20,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        // Slow, so the last execution is still pending at the next.
+        let fill = |cb: vk::CommandBuffer| {
+            for _ in 0..8 {
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                    (S::CLEAR, A::TRANSFER_WRITE),
+                );
+                // SAFETY: recording; `big` is ours.
+                unsafe { d.cmd_fill_buffer(cb, big.buffer, 0, vk::WHOLE_SIZE, 0x5A5A_5A5A) };
+            }
+        };
+        let (x, x_gpu) = r.at(4);
+        let write = ValueWrite {
+            address: x,
+            gpu: x_gpu,
+            value: 3,
+            wide: false,
+        };
+        let l = r.list(dev, vec![(None, vec![write], &fill)]);
+        let ex = r.s.executable(l, None);
+        let sim = crate::list::simultaneous_use();
+        let split0 = SIM_DIAG[2].load(Ordering::Relaxed);
+        let e1 =
+            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone(), ex.clone()], 0)
+                .unwrap();
+        if !sim {
+            assert!(
+                SIM_DIAG[2].load(Ordering::Relaxed) > split0,
+                "the same command buffer twice in one batch splits it"
+            );
+        }
+        let e2 =
+            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
+                .unwrap();
+        assert!(r.h.wait_epoch(e1, 5 * SECOND).unwrap());
+        assert!(r.h.wait_epoch(e2, 5 * SECOND).unwrap());
+        assert_eq!(r.get(4), 3);
+        wait_until("the executions' holds go", || ex.holders() == 1);
+        drop(ex);
+        // Merging: four one-segment lists with no wait (the second writes a
+        // value, so it keeps its own signal); everything runs, in order.
+        let none = &|_: vk::CommandBuffer| {};
+        let (y, y_gpu) = r.at(6);
+        let wy = ValueWrite {
+            address: y,
+            gpu: y_gpu,
+            value: 11,
+            wide: false,
+        };
+        let q0: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let lists = vec![
+            r.list(dev, vec![(None, vec![], none)]),
+            r.list(dev, vec![(None, vec![wy], none)]),
+            r.list(dev, vec![(None, vec![], none)]),
+            r.list(dev, vec![(None, vec![], none)]),
+            r.list(dev, vec![(None, vec![], none)]),
+        ];
+        let e3 = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
+        assert!(r.h.wait_epoch(e3, 5 * SECOND).unwrap());
+        assert_eq!(r.get(6), 11);
+        let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let (infos, items) = (q1[1] - q0[1], q1[3] - q0[3]);
+        assert!(items >= 5, "five items went out ({items})");
+        if merge_infos() {
+            assert!(infos < items, "items share infos ({infos} for {items})");
+        } else {
+            assert_eq!(infos, items);
+        }
+        dev.free(&big);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
     fn vk_gpu_fence_slab_reuses_a_slot_only_after_its_epoch() {
         let Some(k) = crate::testkit::Kit::for_test() else {
             return;
