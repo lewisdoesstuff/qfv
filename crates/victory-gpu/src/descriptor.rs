@@ -844,6 +844,21 @@ const PS_HELP: usize = 3;
 static TAKE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// `VICTORY_VK_SYNC_EARLY` (default on; in-run A/B-able): with a bg batch in
+/// flight, the own take's pages outside the ring are synced beside the
+/// batch's help (`sync_heaps_vk`), not after the batch is done.
+#[cfg(all(windows, feature = "vk"))]
+fn early_pages_on() -> bool {
+    crate::toggled!("VICTORY_VK_SYNC_EARLY", on)
+}
+
+/// vk-sync-page-fast: the own take's pages by source (10 s line): `[from
+/// the CPU watch (or a kernel watch), from the ring's write watch, synced
+/// early beside a bg batch]`.
+#[cfg(all(windows, feature = "vk"))]
+static OWN_SRC: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// `VICTORY_VK_SYNC_BG_OVERLAP` (default on; `0`: off). With a bg batch in
 /// flight when the submit thread syncs, the submit thread takes its own
 /// pages (the write watch's drain, ~2.4 ms a frame in run 1762's `take_ms`)
@@ -898,20 +913,48 @@ fn sync_heaps_vk() {
                 drain_bg_batch(b, false);
             }
         };
+        // vk-sync-page-fast: the own pages outside the ring (the CPU
+        // watch's) cannot be any of the batch's (the bg take asks the ring
+        // only): they are synced beside the batch's help, not after its tail.
+        let early: Vec<SyncPage> = match own.as_mut() {
+            Some((o, _)) if early_pages_on() => o.take_outside_ring(),
+            _ => Vec::new(),
+        };
         let t_drain = std::time::Instant::now();
         let rem = b
             .pages
             .len()
             .saturating_sub(b.cursor.load(std::sync::atomic::Ordering::Relaxed));
-        if rem >= SYNC_SPLIT_MIN {
-            if crate::sync_join::on() {
-                crate::sync_join::run(threads, || drain(&b));
-            } else {
-                victory_vk::mem::release::run_parallel(threads, |_, _| drain(&b));
-            }
-        } else if rem > 0 {
+        let early_cursor = std::sync::atomic::AtomicUsize::new(0);
+        let help = || {
             drain(&b);
+            if !early.is_empty() {
+                let t = std::time::Instant::now();
+                let c0 = crate::sync_join::thread_cycles();
+                loop {
+                    let lo = early_cursor.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                    if lo >= early.len() {
+                        break;
+                    }
+                    sync_pages(&early[lo..(lo + 4).min(early.len())]);
+                }
+                PAR_SPLIT[PS_OWN].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                PAR_SPLIT[PS_CYC].fetch_add(
+                    crate::sync_join::thread_cycles().saturating_sub(c0),
+                    Relaxed,
+                );
+            }
+        };
+        if rem + early.len() >= SYNC_SPLIT_MIN {
+            if crate::sync_join::on() {
+                crate::sync_join::run(threads, help);
+            } else {
+                victory_vk::mem::release::run_parallel(threads, |_, _| help());
+            }
+        } else if rem + early.len() > 0 {
+            help();
         }
+        OWN_SRC[2].fetch_add(early.len() as u64, Relaxed);
         let t_tail = std::time::Instant::now();
         {
             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -991,6 +1034,19 @@ impl OwnSync {
             heaps,
             work,
         }
+    }
+
+    /// vk-sync-page-fast: the taken pages wholly outside the ring, taken out
+    /// of the work (none without a ring).
+    fn take_outside_ring(&mut self) -> Vec<SyncPage> {
+        let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() else {
+            return Vec::new();
+        };
+        let (out, inside): (Vec<SyncPage>, Vec<SyncPage>) = std::mem::take(&mut self.work)
+            .into_iter()
+            .partition(|p| p.to <= r_start || p.from >= r_end);
+        self.work = inside;
+        out
     }
 
     /// The ranges a sync could not read (B1), kept since the take.
@@ -1123,8 +1179,15 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
             }
         };
         // (B1's retries: `push_retries`, by the caller.)
+        let ring = crate::vram_home::vk_ring_bounds();
         for (range_from, range_end, kind) in ranges {
+            let before = work.len();
             push_sync_pages(&mut work, at, start, end, step, range_from, range_end, kind);
+            let in_ring = ring.is_some_and(|(rs, re)| range_from < re && range_end > rs);
+            OWN_SRC[usize::from(in_ring)].fetch_add(
+                (work.len() - before) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
     work
@@ -1255,7 +1318,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                         cw[5]
                     ),
                     par_split = %format_args!(
-                        "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms",
+                        "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms own_pages=cpu:{}/ring:{}/early:{}",
                         ps[PS_OWN] as f64 / 1e6,
                         ps[PS_CYC] as f64 / 1e6,
                         ps[PS_BG] as f64 / 1e6,
@@ -1266,7 +1329,10 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                         ps[PS_CYC + 2] as f64 / 1e6,
                         jn[0],
                         jn[1],
-                        jn[2] as f64 / 1e6
+                        jn[2] as f64 / 1e6,
+                        OWN_SRC[0].swap(0, Relaxed),
+                        OWN_SRC[1].swap(0, Relaxed),
+                        OWN_SRC[2].swap(0, Relaxed)
                     ),
                     "vk sync_heaps_vk take/threads (10 s totals)"
                 );
