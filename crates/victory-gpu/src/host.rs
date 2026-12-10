@@ -11479,6 +11479,9 @@ impl Host {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            // Alt+Enter is ours (`window_mode`: borderless), not DXGI's
+            // exclusive full screen.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -12010,6 +12013,10 @@ extern "system" fn window_proc(
         f();
         return LRESULT(0);
     }
+    // Alt+Enter (borderless <-> windowed) and mouse look's hidden cursor.
+    if let Some(r) = crate::window_mode::handle(hwnd.0 as isize, message, wparam.0, lparam.0) {
+        return LRESULT(r);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -12048,6 +12055,12 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         let (style, x, y, w, h) = if borderless {
             let (mw, mh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             (WS_POPUP, 0, 0, mw.max(1), mh.max(1))
+        } else if let Some([l, t, r, b]) =
+            crate::window_mode::initial_rect(width as i32, height as i32, WS_OVERLAPPEDWINDOW.0)
+        {
+            // `VICTORY_FIT_MONITOR` (default on): larger than the work area,
+            // shrunk to it and centred (the swapchain takes the client size).
+            (WS_OVERLAPPEDWINDOW, l, t, r - l, b - t)
         } else {
             AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
             (

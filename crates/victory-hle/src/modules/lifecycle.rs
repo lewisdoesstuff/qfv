@@ -183,6 +183,13 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // Alt+Enter toggles borderless full screen (the title never sees it;
+    // D3D12's own exclusive switch is off, `DXGI_MWA_NO_ALT_ENTER`), and
+    // mouse look hides the cursor over the client area
+    // (`victory_gpu::window_mode`, derived from Project Luna, GPL-3.0).
+    if let Some(r) = victory_gpu::window_mode::handle(hwnd as isize, message, wparam, lparam) {
+        return r;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -300,6 +307,8 @@ pub(crate) fn write_pgo_profile() {
 }
 
 fn end() {
+    // Mouse look's cursor clip does not outlive the title.
+    super::gameinput::release_mouse();
     // WP-M21: under vk, the host-memory and texture-source lines once more.
     #[cfg(windows)]
     victory_gpu::log_vk_memory_at_exit();
@@ -456,6 +465,64 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    thread_local! {
+        /// The key messages `keys_seen` received.
+        static KEYS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    extern "system" fn keys_seen(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if (wm::WM_KEYFIRST..=wm::WM_KEYLAST).contains(&message) {
+            KEYS.with(|k| k.borrow_mut().push(message));
+            return 0;
+        }
+        // SAFETY: the system's default procedure, called as the system would.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// The rest of Alt+Enter (a repeat, the key up, the character) never
+    /// reaches the title; other system keys still do. (The first press
+    /// toggles the window, which a test does not do to the screen.)
+    #[test]
+    fn alt_enter_never_reaches_the_title() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("keys"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let alt: LPARAM = 1 << 29;
+        // SAFETY: our window, owned by this thread; `keys_seen` stands in
+        // for the title's procedure and the original is put back before
+        // the window is destroyed.
+        unsafe {
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            wm::SetPropW(hwnd, TITLE_PROC, keys_seen as *const () as *mut c_void);
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, alt | 1 << 30);
+            wm::SendMessageW(hwnd, wm::WM_SYSCHAR, 0x0D, alt);
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYUP, 0x0D, alt);
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x73, alt); // Alt+F4's key
+            wm::SetPropW(hwnd, TITLE_PROC, title);
+            wm::DestroyWindow(hwnd);
+        }
+        let seen = KEYS.with(|k| k.borrow().clone());
+        assert_eq!(seen, [wm::WM_SYSKEYDOWN]);
     }
 }
 

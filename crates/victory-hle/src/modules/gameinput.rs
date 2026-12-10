@@ -3,6 +3,12 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! The poll runs every `VICTORY_INPUT_POLL_MS` (default 1; it was a fixed
+//! 8 ms, up to 8 ms of input age before the title read it; `=8` is the old
+//! pace). The keyboard is swept every 8 ms and at once when a key goes
+//! down or up (raw input wakes the poll, [`mouse`]), so the faster poll
+//! adds no key sweeps. Mouse look (`VICTORY_MNK`) is in [`mouse`].
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -57,9 +63,25 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 256;
-const POLL: Duration = Duration::from_millis(8);
+mod mouse;
+
+/// Readings kept per device for next/previous lookups (about two seconds
+/// of a pad that changes every poll).
+const HISTORY: usize = 2048;
+
+/// How often the host is polled: `VICTORY_INPUT_POLL_MS` (1 to 100; 1 by
+/// default, `=8` the old pace).
+fn poll_interval() -> Duration {
+    let ms = std::env::var("VICTORY_INPUT_POLL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(1, |ms| ms.clamp(1, 100));
+    Duration::from_millis(ms)
+}
+
+/// The longest the keys go unswept while our window has focus (between
+/// sweeps a key change wakes the poll; this catches one missed).
+const KEY_SWEEP: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -113,6 +135,10 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// What mouse look adds to the pad this poll (after `pad` and `keys`).
+    fn mouse(&mut self) -> Option<mouse::Look> {
+        None
+    }
 }
 
 /// The keys polled with `VICTORY_QUIET_SYSCALLS`: the stand-in pad's
@@ -298,6 +324,9 @@ pub struct Reading {
     sequence: u64,
     timestamp: u64,
     value: Value,
+    /// `VICTORY_INPUT_LATENCY_LOG=1`: when the poll made it, on the
+    /// telemetry's clock (`victory_gpu::input_latency`); 0 when off.
+    latency: u64,
 }
 
 impl Reading {
@@ -451,9 +480,15 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
         hub.poll();
+        let every = poll_interval();
         std::thread::spawn(move || {
+            tracing::info!(
+                poll_ms = every.as_millis() as u64,
+                "gameinput: polling the host"
+            );
+            let waiter = Waiter::new(every);
             loop {
-                std::thread::sleep(POLL);
+                waiter.wait(Instant::now() + every);
                 hub.poll();
             }
         });
@@ -466,12 +501,13 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, look) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            (pads, keys, source.mouse())
         };
-        let events = self.state().poll(&self.devices, pads, keys);
+        let events = self.state().poll(&self.devices, pads, keys, look);
         self.deliver(events);
     }
 
@@ -510,12 +546,53 @@ impl Hub {
     }
 }
 
+/// How the poll thread waits between polls: on Windows in its raw input
+/// window (a key wakes it early when it polls faster than the key sweep;
+/// mouse look's counts come in), else a sleep.
+struct Waiter {
+    #[cfg(windows)]
+    raw: Option<mouse::Raw>,
+    #[cfg(windows)]
+    keys: bool,
+}
+
+impl Waiter {
+    /// Made on the poll thread (the raw input window is that thread's).
+    fn new(every: Duration) -> Waiter {
+        #[cfg(windows)]
+        {
+            let keys = every < KEY_SWEEP;
+            let raw = if keys || mouse::wanted() {
+                mouse::Raw::new()
+            } else {
+                None
+            };
+            Waiter { raw, keys }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = every;
+            Waiter {}
+        }
+    }
+
+    fn wait(&self, until: Instant) {
+        #[cfg(windows)]
+        if let Some(raw) = &self.raw {
+            raw.wait(until, self.keys);
+            return;
+        }
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    }
+}
+
 impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        look: Option<mouse::Look>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -523,7 +600,15 @@ impl State {
         // `VICTORY_BENCH`: the route's pad over the first real pad, or
         // over the stand-in pad when there is none (None without it).
         let route = victory_gpu::bench::route_pad();
+        // Mouse look goes on the pad the title reads (the first real one,
+        // else the stand-in), and never while a bench route drives.
+        let look = look.filter(|_| route.is_none());
         let mut pads = pads;
+        if let Some(look) = look
+            && let Some(pad) = pads.iter_mut().flatten().next()
+        {
+            mouse::look_overlay(pad, look);
+        }
         if let Some(pad) = pads[0].as_mut() {
             bench_overlay(pad, route);
         }
@@ -532,6 +617,9 @@ impl State {
         }
         let fallback = (!any_pad).then(|| {
             let mut pad = fallback(&keys);
+            if let Some(look) = look {
+                mouse::look_overlay(&mut pad, look);
+            }
             bench_overlay(&mut pad, route);
             Value::Pad(pad)
         });
@@ -567,6 +655,7 @@ impl State {
                 sequence: slot.sequence,
                 timestamp: now,
                 value,
+                latency: victory_gpu::input_latency::stamp(),
             }));
         }
         if was != slot.connected {
@@ -694,6 +783,12 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
+    // `VICTORY_INPUT_LATENCY_LOG=1`: the title takes a new reading.
+    if let Some(r) = found
+        && r.latency != 0
+    {
+        victory_gpu::input_latency::read(r.latency);
+    }
     hand(out, found)
 }
 
@@ -730,17 +825,13 @@ fn relative(
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
+    // Sequences rise along the history: start next to the reference.
     let found = if forward {
-        history
-            .iter()
-            .filter(|r| r.sequence > reference.sequence)
-            .find(wanted)
+        let from = history.partition_point(|r| r.sequence <= reference.sequence);
+        history.range(from..).find(wanted)
     } else {
-        history
-            .iter()
-            .rev()
-            .filter(|r| r.sequence < reference.sequence)
-            .find(wanted)
+        let to = history.partition_point(|r| r.sequence < reference.sequence);
+        history.range(..to).rev().find(wanted)
     };
     hand(out, found)
 }
@@ -1134,6 +1225,12 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0xc0 UI navigation
 ]);
 
+/// Lets mouse look's cursor go (the title is ending), from any thread.
+pub(crate) fn release_mouse() {
+    #[cfg(windows)]
+    mouse::release_now();
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "gameinput",
@@ -1206,13 +1303,78 @@ mod host {
         }
     }
 
-    #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// Our foreground window at the last `keys` (0: not ours).
+        foreground: usize,
+        /// The keys the last sweep found held, and when it ran.
+        swept: Vec<u8>,
+        swept_at: Option<Instant>,
+        /// Scan codes by virtual key, as looked up (0: not yet).
+        scans: [u32; 256],
+        /// A real pad was used this poll (mouse look hands back to it).
+        pad_used: bool,
+        look: super::mouse::Capture,
+    }
+
+    impl Default for Host {
+        fn default() -> Host {
+            Host {
+                empty_until: Default::default(),
+                foreground: 0,
+                swept: Vec::new(),
+                swept_at: None,
+                scans: [0; 256],
+                pad_used: false,
+                look: Default::default(),
+            }
+        }
+    }
+
+    impl Host {
+        /// The keys held, as of a fresh sweep when one is due (a key went
+        /// down or up, or [`KEY_SWEEP`] passed), else as last swept.
+        fn held(&mut self) -> &[u8] {
+            let due = super::mouse::take_key_event()
+                || self.swept_at.is_none_or(|t| t.elapsed() >= KEY_SWEEP);
+            if due {
+                // Left/right modifier keys only, as devices report them; no
+                // mouse buttons (below 0x08).
+                // `VICTORY_QUIET_SYSCALLS`: only the keys the stand-in pad
+                // maps, the modifiers and space (one syscall each; all 241
+                // were 1.35 ms a frame of kernel time, run 961). The title
+                // then sees no other key held.
+                let all: Vec<u8> = if victory_gpu::quiet_syscalls() {
+                    QUIET_KEYS.to_vec()
+                } else {
+                    (0x08..=0xFE_u8).collect()
+                };
+                self.swept = all
+                    .into_iter()
+                    .filter(|vk| !(0x10..=0x12).contains(vk))
+                    // SAFETY: plain queries.
+                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    .collect();
+                self.swept_at = Some(Instant::now());
+            }
+            &self.swept
+        }
+
+        fn scan(&mut self, vk: u8) -> u32 {
+            let s = &mut self.scans[usize::from(vk)];
+            if *s == 0 {
+                // SAFETY: plain query.
+                *s = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+            }
+            *s
+        }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if slot == 0 {
+                self.pad_used = false;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1225,6 +1387,7 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            self.pad_used |= super::mouse::deliberate(&pad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1243,36 +1406,36 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                // `VICTORY_QUIET_SYSCALLS`: only the keys the stand-in pad
-                // maps, the modifiers and space (one syscall each; all 241
-                // were 1.35 ms a frame of kernel time, run 961). The title
-                // then sees no other key held.
-                let held: Vec<u8> = if victory_gpu::quiet_syscalls() {
-                    QUIET_KEYS.to_vec()
-                } else {
-                    (0x08..=0xFE_u8).collect()
-                };
-                let held: Vec<u8> = held
-                    .into_iter()
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+            self.foreground = foreground();
+            if self.foreground != 0 {
+                let held: Vec<u8> = self
+                    .held()
+                    .iter()
+                    .copied()
+                    .filter(|vk| !down.contains(vk))
                     .collect();
                 down.extend(held);
+            } else {
+                // Swept afresh when focus comes back.
+                self.swept.clear();
+                self.swept_at = None;
             }
             down.into_iter()
                 .map(|vk| KeyState {
-                    // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                    scan_code: self.scan(vk),
                     virtual_key: vk,
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn mouse(&mut self) -> Option<super::mouse::Look> {
+            if !super::mouse::wanted() {
+                return None;
+            }
+            self.look.poll(self.foreground, self.pad_used)
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1365,13 +1528,19 @@ mod host {
         assert!(parse_script("").is_empty());
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// The foreground window if it is one of ours (the title's or our
+    /// flip window), else 0.
+    fn foreground() -> usize {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, &mut process);
+            if process == GetCurrentProcessId() {
+                window as usize
+            } else {
+                0
+            }
         }
     }
 
@@ -1413,6 +1582,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        look: Option<mouse::Look>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1427,6 +1597,33 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
+        fn mouse(&mut self) -> Option<mouse::Look> {
+            self.0.lock().unwrap().look
+        }
+    }
+
+    /// Mouse look turns the stand-in pad's right stick, or the first real
+    /// pad's when one is connected (no bench route runs in tests).
+    #[test]
+    fn mouse_look_drives_the_pad_the_title_reads() {
+        let (hub, host) = fake();
+        let look = mouse::Look::new((0.5, -0.25), mouse::LEFT);
+        host.lock().unwrap().look = Some(look);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        assert_eq!((p.right_x, p.right_y, p.right_trigger), (0.5, -0.25, 1.0));
+        release(r);
+        let real = PadState {
+            left_x: 0.75,
+            ..Default::default()
+        };
+        host.lock().unwrap().pads[1] = Some(real);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 1).unwrap();
+        let p = pad(r);
+        assert_eq!((p.left_x, p.right_x, p.right_trigger), (0.75, 0.5, 1.0));
+        release(r);
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {

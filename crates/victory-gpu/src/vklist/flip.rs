@@ -1047,6 +1047,13 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>, attach: bool) -> Option<Gpu
     match presented {
         Ok(Presented::Queued(epoch)) => {
             QUEUED.fetch_add(1, Relaxed);
+            // `VICTORY_INPUT_LATENCY_LOG=1`: the present and card stamps.
+            if crate::input_latency::on() {
+                let h = b.submit.handle();
+                crate::input_latency::presented(move |timeout_ns| {
+                    matches!(h.wait_epoch(epoch, timeout_ns), Ok(true))
+                });
+            }
             Some(epoch)
         }
         Ok(Presented::Skipped(why)) => {

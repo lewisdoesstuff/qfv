@@ -89,6 +89,10 @@ pub use host::on_window_close;
 /// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;
+/// Input-to-present latency telemetry (`VICTORY_INPUT_LATENCY_LOG=1`).
+pub mod input_latency;
+/// Alt+Enter borderless toggle and `VICTORY_FIT_MONITOR`.
+pub mod window_mode;
 
 /// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
 /// is on now (for crates that poll it instead of `toggled!`). `None` outside
