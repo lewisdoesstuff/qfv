@@ -62,13 +62,15 @@ pub(super) fn on() -> bool {
     crate::toggled!("VICTORY_VK_TEX_EAGER_SUPER", on)
 }
 
-/// `VICTORY_VK_TEX_EAGER_REASK` (on; `=0` off): a texture superseded already
+/// `VICTORY_VK_TEX_EAGER_REASK` (off; `=1` on): a texture superseded already
 /// is queued again at each later overlap (at most once each
-/// [`REASK_GAP`] frames), not only at its first flag. Run 1953 (first flag
-/// only) staled ~9k a 10 s against 1941's ~21k (every overlap, asked on the
-/// title entries).
+/// [`REASK_GAP`] frames), not only at its first flag. Run 1956 (on) staled
+/// 2.2x the textures of run 1953 (off: 291k against 133k a run; walk -5%,
+/// reup_mb -13%) but asked 7x as often (2.1M asks, each locking every shard
+/// of the descriptor reverse map): the fast segments were ~5 ms slower. The
+/// unit tests run it on.
 pub(super) fn reask_on() -> bool {
-    crate::toggled!("VICTORY_VK_TEX_EAGER_REASK", on)
+    cfg!(test) || crate::toggled!("VICTORY_VK_TEX_EAGER_REASK")
 }
 
 /// The page index of live textures' source ranges, and the decision queue.
