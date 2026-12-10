@@ -80,7 +80,11 @@ fn free_buf(device: &ash::Device, b: &crate::device::Buf) {
     }
 }
 
-/// `VICTORY_VK_CARD_BASE_STOCK` (on by default; `=0` off). Frame pacing
+/// `VICTORY_VK_CARD_BASE_STOCK` (off by default; `=1` on). Off since run
+/// 1876: its first lap with the stock on ended in a title crash at a site no
+/// other run has (a null read); a base buffer reused while a dropped,
+/// uncommitted release's copy might still write it would give wrong hashes,
+/// and the stock had no frame-time gain (run 1873). Frame pacing
 /// (WPR of run 1866): each release with claims made its card base with
 /// `vkAllocateMemory` and freed it at the retire, ~36 a second in a still
 /// scene. Each was a paging packet, a page-table update and a commitment
@@ -101,7 +105,7 @@ fn stock_on() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let on = std::env::var("VICTORY_VK_CARD_BASE_STOCK").as_deref() != Ok("0");
+            let on = std::env::var("VICTORY_VK_CARD_BASE_STOCK").is_ok_and(|v| v != "0");
             STOCK_ON.store(u8::from(on), Ordering::Relaxed);
             on
         }
