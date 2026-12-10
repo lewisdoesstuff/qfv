@@ -621,9 +621,20 @@ fn the_batched_walk_coalesces_a_hot_texture_within_a_frame() {
         );
         assert_eq!(uploads_to(&card, image_of(&a)).len(), n, "coalesced");
         assert!(a.needs_rearm.load(Relaxed));
-        assert!(lock(&t.table).pending.contains_key(&a.texture_id()));
+        // vk-tex-sup-reup-opt: held to a later frame (`Table::held`), or in
+        // `pending` with the hold off.
+        {
+            let table = lock(&t.table);
+            if coalesce_hold_on() {
+                assert!(table.held.contains_key(&a.texture_id()));
+                assert!(!table.pending.contains_key(&a.texture_id()));
+            } else {
+                assert!(table.pending.contains_key(&a.texture_id()));
+            }
+        }
         // Another frame: uploaded, and re-armed then.
         a.last_upload_frame.store(u32::MAX, Relaxed);
+        lock(&t.table).held_frame = u32::MAX;
         t.on_release_with(&rec(), &[], &mut Vec::new());
         assert_eq!(uploads_to(&card, image_of(&a)).len(), n + 1);
         assert!(!a.needs_rearm.load(Relaxed));

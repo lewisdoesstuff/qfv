@@ -262,7 +262,12 @@ impl Textures {
                 let id = a.texture_id();
                 table.slots.remove(&key);
                 table.by_id.remove(&id);
-                let backlog = table.pending.remove(&id);
+                let mut backlog = table.pending.remove(&id);
+                // vk-tex-sup-reup-opt: what the frame coalescing holds is
+                // backlog too (a relink puts it back into `pending`).
+                if let Some(h) = table.held.remove(&id) {
+                    backlog.get_or_insert_with(BTreeSet::new).extend(h);
+                }
                 self.fast_shard(&key)
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
