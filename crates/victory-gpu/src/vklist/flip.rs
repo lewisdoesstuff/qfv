@@ -330,6 +330,12 @@ pub(crate) fn writes_detail(id: u64) -> Option<(Option<Target>, [u64; 3], [u64; 
 /// The draws into, clears of and copies into texture `id` recorded so far
 /// (unordered-access writes are not counted).
 pub(crate) fn writes_of(id: u64) -> [u64; 3] {
+    // Only `note` fills the map, and only with the alias watch on: with it
+    // off the answer is always none, with no lock (vk-tex-hook-round2: the
+    // walk asks for every texture it visits, on every pool thread).
+    if !crate::vk_tex::alias_watch::on() {
+        return [0; 3];
+    }
     writes()
         .as_ref()
         .and_then(|m| m.get(&id))

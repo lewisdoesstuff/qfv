@@ -2281,6 +2281,7 @@ impl TexHookStats {
         let prep_cpu = self.prep_cpu_ns.swap(0, Relaxed) / 1_000_000;
         let post_cpu = self.post_cpu_ns.swap(0, Relaxed) / 1_000_000;
         let unstarted = self.unstarted.swap(0, Relaxed);
+        let rearm_fast = victory_mem::engine::take_rearm_fast_skips();
         let mb = self.bytes.swap(0, Relaxed) >> 20;
         let reup_mb = self.reup_bytes.swap(0, Relaxed) >> 20;
         let sup_mb = self.super_bytes.swap(0, Relaxed) >> 20;
@@ -2359,6 +2360,7 @@ impl TexHookStats {
             visits,
             begin_cpu_ms = begin_cpu,
             rearm_cpu_ms = rearm_cpu,
+            rearm_fast,
             plan_cpu_ms = plan_cpu,
             prep_cpu_ms = prep_cpu,
             post_cpu_ms = post_cpu,
