@@ -251,6 +251,38 @@ impl GpuDetileParams {
         })
     }
 
+    /// A dirty rectangle of mip `mip` ([`super::partial::Rect`]) as a
+    /// dispatch of its own (vk-dirty-stripe-upload): its blocks are read
+    /// from a raw piece holding only them (one block row after another,
+    /// `bx1 - bx0` blocks each: [`super::partial::Rect::segments`]), from
+    /// byte 0 of the source address, and its rows land tight from byte 0 of
+    /// the destination, `r.pitch` apart. The rectangle starts on a block
+    /// edge, so an element's place inside its block (the pattern) is the
+    /// same as in the whole mip; only the block numbering is the
+    /// rectangle's own. `None`: the layout cannot be detiled here, or the
+    /// mip is in the tail.
+    pub fn for_rect(layout: &formats::Layout, mip: u32, r: &super::partial::Rect) -> Option<Self> {
+        let m = layout.mips.get(mip as usize)?;
+        if m.tail.is_some() || r.w == 0 || r.h == 0 {
+            return None;
+        }
+        let [bw, bh, _] = layout.block;
+        if r.x0 != r.bx0 * bw || r.y0 != r.by0 * bh || r.pitch % 4 != 0 {
+            return None;
+        }
+        let full = (m.width * layout.desc.element_bytes).next_multiple_of(4);
+        let mut p = Self::for_layout(layout, mip, 0, 0, 0, full)?;
+        let raw = u64::from(r.bx1 - r.bx0) * u64::from(r.by1 - r.by0) * layout.alignment;
+        p.width = r.w;
+        p.height = r.h;
+        p.pitch_bytes = r.pitch;
+        p.array_slice = 0;
+        p.mip_offset = 0;
+        p.slice_size = u32::try_from(raw).ok()?;
+        p.tiled_pitch_blocks = r.bx1 - r.bx0;
+        (p.read_span() <= raw).then_some(p)
+    }
+
     /// Workgroups of the dispatch: one invocation per destination word.
     pub fn groups(&self) -> [u32; 2] {
         let words = (self.width * self.bpp).div_ceil(4);
@@ -1276,6 +1308,94 @@ mod tests {
                 &mut rng,
             );
         }
+    }
+
+    /// vk-dirty-stripe-upload: a dirty rectangle dispatched on its own
+    /// (`for_rect`, over a raw piece of only its blocks) detiles the same
+    /// bytes as the CPU's rectangle copy and as the rectangle of the whole
+    /// mip's detile.
+    #[test]
+    fn vk_cpu_rect_dispatch_matches_the_mip_detile() {
+        use super::super::partial::{Geometry, detile_rect, dirty_rects};
+        use super::super::stripe_hash;
+        let mut rng = Rng(0x0DD5_EED5_1234_5678);
+        let modes = [
+            formats::Swizzle::SW_256B_S,
+            formats::Swizzle::SW_256B_D,
+            formats::Swizzle::SW_4KB_S,
+            formats::Swizzle::SW_4KB_D,
+            formats::Swizzle::SW_64KB_S,
+            formats::Swizzle::SW_64KB_D,
+        ];
+        let mut rects = 0;
+        for swizzle in modes {
+            for bpp in [1, 2, 4, 8, 16] {
+                for (w, h, layers, mips) in [(700, 300, 2, 3), (2048, 456, 1, 1), (333, 1000, 1, 2)]
+                {
+                    let layout = make_layout(swizzle, w, h, layers, mips, bpp);
+                    let tiled = rng.bytes(layout.size as usize);
+                    for mip in 0..mips.min(layout.first_tail_mip) {
+                        let m = layout.mips[mip as usize];
+                        for slice in 0..layers {
+                            let rel = u64::from(slice) * layout.slice_size + m.offset;
+                            let len = layout
+                                .mips
+                                .iter()
+                                .map(|o| o.offset)
+                                .filter(|&o| o > m.offset)
+                                .min()
+                                .unwrap_or(layout.slice_size)
+                                - m.offset;
+                            let g = Geometry::of(&layout, mip, slice, rel, len).unwrap();
+                            let range = victory_mem::Range {
+                                start: (1 << 30) + rel,
+                                end: (1 << 30) + rel + len,
+                            };
+                            let n = stripe_hash::stripe_count(range);
+                            let prev = vec![0u64; n];
+                            // Every third stripe, and the last one.
+                            let new: Vec<u64> = (0..n)
+                                .map(|i| u64::from(i % 3 == 1 || i + 1 == n))
+                                .collect();
+                            let pitch = (m.width * bpp).next_multiple_of(4) as usize;
+                            let mut full = vec![0u8; pitch * m.height as usize];
+                            layout
+                                .detile(&tiled, mip, slice, &mut full, pitch, 0)
+                                .unwrap();
+                            let Some(list) = dirty_rects(&g, range, &prev, &new) else {
+                                continue;
+                            };
+                            for r in list {
+                                let p = GpuDetileParams::for_rect(&layout, mip, &r).unwrap();
+                                let mut raw = Vec::new();
+                                for (o, l) in r.segments(&g) {
+                                    let at = (rel + o) as usize;
+                                    raw.extend_from_slice(&tiled[at..at + l as usize]);
+                                }
+                                assert_eq!(raw.len() as u64, r.raw_bytes(&g));
+                                let gpu = ref_detile(&p, &raw);
+                                let mut cpu = vec![0u8; r.staged_bytes() as usize];
+                                detile_rect(&layout, &tiled, mip, slice, &r, &mut cpu).unwrap();
+                                let n = (r.w * bpp) as usize;
+                                for y in 0..r.h as usize {
+                                    let at = y * r.pitch as usize;
+                                    let whole = (r.y0 as usize + y) * pitch + (r.x0 * bpp) as usize;
+                                    assert_eq!(
+                                        &gpu[at..at + n],
+                                        &cpu[at..at + n],
+                                        "{:?} mip {mip} slice {slice} {r:?} row {y}",
+                                        layout.desc
+                                    );
+                                    assert_eq!(&cpu[at..at + n], &full[whole..whole + n]);
+                                }
+                                rects += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rects > 500, "{rects} rectangles checked");
     }
 
     /// An XOR mode stores each block's 256-byte pieces permuted by

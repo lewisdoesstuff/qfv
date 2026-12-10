@@ -35,6 +35,7 @@
 //!   ([`leaked_readbacks`]) and panics in a debug build (see `mem::staging`).
 
 pub mod gpu_detile;
+pub mod partial;
 pub mod stripe_hash;
 
 use std::cell::RefCell;
@@ -960,6 +961,7 @@ fn shape(t: &Texture, src: &Source) -> Result<Shape> {
 }
 
 /// One subresource: its place in the title's bytes and its Vulkan extent.
+#[derive(Clone, Copy)]
 struct Sub {
     layer: u32,
     /// The title's level (what the layout and the tiling address).
@@ -1161,11 +1163,67 @@ fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     r
 }
 
-/// One subresource on its way into the ring.
+/// One subresource on its way into the ring, or one dirty rectangle of it
+/// (vk-dirty-stripe-upload: a partial subresource is several jobs with the
+/// same `index`, consecutive).
 struct Job {
     index: u32,
     sub: Sub,
     pieces: Vec<Piece>,
+    /// A partial upload's rectangle (and its mip's block grid): only it is
+    /// staged, detiled and copied.
+    rect: Option<(partial::Rect, partial::Geometry)>,
+    /// Hashed before staging: its digest is in `new_hashes` already, the
+    /// copy does not hash it again.
+    prehashed: bool,
+}
+
+impl Job {
+    fn whole(index: u32, sub: Sub, pieces: Vec<Piece>) -> Job {
+        Job {
+            index,
+            sub,
+            pieces,
+            rect: None,
+            prehashed: false,
+        }
+    }
+
+    /// Bytes its staged piece takes.
+    fn bytes(&self) -> u64 {
+        self.rect
+            .as_ref()
+            .map_or_else(|| self.sub.bytes(), |(r, _)| r.staged_bytes())
+    }
+
+    /// Its copy into the image: the whole subresource, or the rectangle at
+    /// its place.
+    fn region(
+        &self,
+        buffer_offset: u64,
+        aspect: vk::ImageAspectFlags,
+    ) -> vk::BufferImageCopy2<'static> {
+        let whole = self.sub.region(buffer_offset, aspect);
+        let Some((r, g)) = &self.rect else {
+            return whole;
+        };
+        let (block, element_bytes) = (g.texel_block, g.element_bytes);
+        let e = self.sub.extent;
+        let (tx, ty) = (r.x0 * block, r.y0 * block);
+        whole
+            .buffer_row_length(r.pitch / element_bytes * block)
+            .buffer_image_height(0)
+            .image_offset(vk::Offset3D {
+                x: tx as i32,
+                y: ty as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: ((r.x0 + r.w) * block).min(e.width) - tx,
+                height: ((r.y0 + r.h) * block).min(e.height) - ty,
+                depth: 1,
+            })
+    }
 }
 
 /// A job the GPU detiles (Stage 4B): the title's raw tiled bytes of the
@@ -1272,6 +1330,23 @@ fn gpu_source(
 ) -> Option<GpuSrc> {
     let sub = &job.sub;
     let layout = &shape.layout;
+    // A dirty rectangle: a raw piece of only its blocks, detiled as a
+    // texture of its own (`GpuDetileParams::for_rect`).
+    if let Some((r, g)) = &job.rect {
+        if sub.depth != 1 || !gpu_detile::can_gpu_detile(layout) {
+            return None;
+        }
+        let params = gpu_detile::GpuDetileParams::for_rect(layout, sub.mip, r)?;
+        let bytes = r.raw_bytes(g);
+        let src = ring.take(Direction::Up, bytes, STAGE_ALIGN).ok()?;
+        return Some(GpuSrc {
+            src,
+            bytes: bytes as usize,
+            params,
+            delta: 0,
+            slab: None,
+        });
+    }
     if sub.bytes() < GPU_DETILE_MIN_BYTES
         || sub.depth != 1
         || sub.row_bytes % 4 != 0
@@ -1409,6 +1484,13 @@ pub struct PreparedUpload {
     /// whole size (what a whole hash would have read).
     pub narrow_bytes: u64,
     pub narrow_full_bytes: u64,
+    /// vk-dirty-stripe-upload ([`partial`]): subresources staged in part
+    /// (only their changed rectangles), and the staged bytes that saved.
+    pub partial_subs: u32,
+    pub partial_saved_bytes: u64,
+    /// Changed subresources that could have gone in part but went whole
+    /// (too much of them changed, or too many rectangles).
+    pub partial_dense: u32,
 }
 
 impl PreparedUpload {
@@ -1446,6 +1528,9 @@ impl PreparedUpload {
             skipped_after_copy: 0,
             narrow_bytes: 0,
             narrow_full_bytes: 0,
+            partial_subs: 0,
+            partial_saved_bytes: 0,
+            partial_dense: 0,
         }
     }
 
@@ -1518,11 +1603,35 @@ pub struct HashPlan<'a> {
     /// [`HashMode::First`] only: subresources hashed only where they may
     /// have changed ([`Narrow`]).
     pub narrow: &'a [Narrow],
+    /// vk-dirty-stripe-upload: `(subresource, stripe hashes)` of the bytes
+    /// the image holds ([`partial`]; `VICTORY_VK_PARTIAL_UPLOAD=0`: ignored).
+    /// A changed subresource listed here is hashed before staging (in any
+    /// mode), and only its changed rectangles are staged. Used only where
+    /// the stripes combine to that subresource's digest in `prev`.
+    pub prev_stripes: &'a [(u32, Vec<u64>)],
 }
 
 impl HashPlan<'_> {
     fn holds(&self, index: u32, digest: u64) -> bool {
         self.prev.iter().any(|&(i, d)| i == index && d == digest)
+    }
+
+    /// The stripe hashes of `index` (over `range`) the image holds: listed,
+    /// the right count, and combining to its digest in `prev`.
+    fn stripes_of(&self, index: u32, range: Range) -> Option<&[u64]> {
+        // BCPack direct (off by default): a subresource's bytes may come
+        // from the decoder's slab; it always goes whole.
+        if self.prev_stripes.is_empty() || !partial::on() || crate::produced::direct_on() {
+            return None;
+        }
+        let len = range.end - range.start;
+        if len < partial::MIN_BYTES {
+            return None;
+        }
+        let (_, s) = self.prev_stripes.iter().find(|(i, _)| *i == index)?;
+        (s.len() == stripe_hash::stripe_count(range)
+            && self.holds(index, stripe_hash::combine(len, s.iter().copied())))
+        .then_some(&s[..])
     }
 
     fn has(&self, index: u32) -> bool {
@@ -1619,6 +1728,7 @@ pub fn prepare_upload_ring_hashed(
             stripes: false,
             keep: false,
             narrow: &[],
+            prev_stripes: &[],
         }),
     )
 }
@@ -1654,16 +1764,7 @@ fn job_pages(jobs: &[Job]) -> (Vec<u64>, Vec<PhysPage>) {
     v.into_iter().unzip()
 }
 
-/// Stripe `i` of `range` ([`stripe_hash::stripes`]) without walking them.
-fn stripe_at(range: Range, i: usize) -> (u64, usize) {
-    let start = if i == 0 {
-        range.start
-    } else {
-        (range.start & !(PAGE - 1)) + i as u64 * PAGE
-    };
-    let end = ((start & !(PAGE - 1)) + PAGE).min(range.end);
-    (start, (end - start) as usize)
-}
+use stripe_hash::stripe_at;
 
 /// Hashes `n` stripes, `at(i)` giving stripe `i`'s `(address, len)`, into
 /// `out` (cleared first): on several threads when there are 16 or more
@@ -1758,6 +1859,44 @@ fn copy_job_pieces(
     whole
 }
 
+/// Title bytes `at..at + len` of a class B source copied out of its section
+/// pages (`ptrs` in the order of `vas`, ascending page addresses) into
+/// `dst` (exactly `len` bytes). False if a page is missing or `dst` is not
+/// there (nothing more is copied).
+fn copy_span_from_pages(
+    ptrs: &[Option<std::ptr::NonNull<u8>>],
+    vas: &[u64],
+    at: u64,
+    len: usize,
+    dst: Option<&mut [u8]>,
+) -> bool {
+    let Some(dst) = dst.filter(|d| d.len() == len) else {
+        return false;
+    };
+    let mut done = 0usize;
+    while done < len {
+        let va = at + done as u64;
+        let page = va & !(PAGE - 1);
+        let from = (va - page) as usize;
+        let n = (PAGE as usize - from).min(len - done);
+        let Some(ptr) = vas
+            .binary_search(&page)
+            .ok()
+            .and_then(|k| ptrs.get(k).copied().flatten())
+        else {
+            return false;
+        };
+        // SAFETY: `PageBytes` keeps `PAGE` bytes from `ptr` readable for the
+        // call this runs in, `from + n <= PAGE`; `done + n <= len` of `dst`;
+        // different allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.as_ptr().add(from), dst.as_mut_ptr().add(done), n)
+        };
+        done += n;
+    }
+    true
+}
+
 /// A class A subresource copied raw into its GPU-detile piece, hashed as it
 /// goes when `hashes` is given (then its digest is returned).
 ///
@@ -1848,7 +1987,7 @@ pub fn prepare_upload_ring_planned(
         } else {
             Vec::new()
         };
-        jobs.push(Job { index, sub, pieces });
+        jobs.push(Job::whole(index, sub, pieces));
     }
 
     let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
@@ -1861,14 +2000,28 @@ pub fn prepare_upload_ring_planned(
     // One buffer of stripe hashes for the whole call.
     let mut buf: Vec<u64> = Vec::new();
 
-    // `First`: skip unchanged subresources before allocating staging ring
-    // space or doing any GPU work.
+    // Hashed before any ring space is taken: every job (`First`), or (any
+    // mode; vk-dirty-stripe-upload) a job whose stripe hashes the image
+    // holds, so that only its changed rectangles are staged. Unchanged ones
+    // are skipped before allocating staging ring space or doing any GPU
+    // work.
+    let pre: Vec<bool> = match plan {
+        Some(p) if p.mode == HashMode::First => vec![true; jobs.len()],
+        Some(p) => jobs
+            .iter()
+            .map(|j| p.stripes_of(j.index, j.sub.range).is_some())
+            .collect(),
+        None => Vec::new(),
+    };
+    let (mut partial_subs, mut partial_saved, mut partial_dense) = (0u32, 0u64, 0u32);
     let mut narrow_bytes = 0u64;
     let mut narrow_full_bytes = 0u64;
-    if let Some(p) = plan.filter(|p| p.mode == HashMode::First) {
+    if let Some(p) = plan.filter(|_| pre.iter().any(|&b| b)) {
         let mut digests: Vec<Option<u64>> = vec![None; jobs.len()];
         let mut keep_stripes: Vec<Option<Vec<u64>>> = vec![None; jobs.len()];
         let want = p.stripes || p.keep;
+        // The stripes are kept for the caller, or to find what changed.
+        let keep = |job: &Job| want || p.stripes_of(job.index, job.sub.range).is_some();
         // vk-reup-narrow: the [`Narrow`] one of a job, when the image has a
         // digest of it to compare with.
         let narrow_of = |job: &Job| {
@@ -1882,7 +2035,7 @@ pub fn prepare_upload_ring_planned(
             // `(address, len)` of one job's pieces (one vector for the call).
             let mut slices: Vec<(usize, usize)> = Vec::new();
             engine.with_page_bytes(&pages, &mut |ptrs| {
-                for (ji, job) in jobs.iter().enumerate() {
+                for (ji, job) in jobs.iter().enumerate().filter(|(ji, _)| pre[*ji]) {
                     slices.clear();
                     let mut whole = true;
                     for p in &job.pieces {
@@ -1932,13 +2085,13 @@ pub fn prepare_upload_ring_planned(
                             stripe_hash::combine(len, buf.iter().copied())
                         }
                     });
-                    if want {
+                    if keep(job) {
                         keep_stripes[ji] = Some(buf.clone());
                     }
                 }
             });
         } else {
-            for (ji, job) in jobs.iter().enumerate() {
+            for (ji, job) in jobs.iter().enumerate().filter(|(ji, _)| pre[*ji]) {
                 let range = job.sub.range;
                 let len = range.end - range.start;
                 let narrowed = narrow_of(job).and_then(|nw| {
@@ -1971,25 +2124,61 @@ pub fn prepare_upload_ring_planned(
                     // SAFETY: class A title memory at its own address.
                     None => unsafe { class_a_digest(range, &mut buf) },
                 });
-                if want {
+                if keep(job) {
                     keep_stripes[ji] = Some(buf.clone());
                 }
             }
         }
         let mut kept = Vec::with_capacity(jobs.len());
-        for ((job, digest), stripes) in jobs.into_iter().zip(digests).zip(keep_stripes) {
-            if let Some(d) = digest {
-                if p.holds(job.index, d) {
-                    hash_skipped.push(job.index);
-                    hash_skipped_bytes += job.sub.bytes();
-                    continue;
-                }
-                new_hashes.push((job.index, d));
-                if let Some(s) = stripes {
-                    stripe_hashes.push((job.index, s));
-                }
+        for ((mut job, digest), stripes) in jobs.into_iter().zip(digests).zip(keep_stripes) {
+            let Some(d) = digest else {
+                kept.push(job);
+                continue;
+            };
+            if p.holds(job.index, d) {
+                hash_skipped.push(job.index);
+                hash_skipped_bytes += job.sub.bytes();
+                continue;
             }
-            kept.push(job);
+            new_hashes.push((job.index, d));
+            job.prehashed = true;
+            // vk-dirty-stripe-upload: in part, the rectangles over the
+            // stripes that changed, when the image holds the old stripes
+            // and the mip is a block grid.
+            let rects = stripes.as_deref().and_then(|now| {
+                let old = p.stripes_of(job.index, job.sub.range)?;
+                let src_rel = job.sub.range.start.checked_sub(src.address)?;
+                let len = job.sub.range.end - job.sub.range.start;
+                let g =
+                    partial::Geometry::of(&shape.layout, job.sub.mip, job.sub.layer, src_rel, len)?;
+                Some(partial::dirty_rects(&g, job.sub.range, old, now).map(|r| (r, g)))
+            });
+            if want && let Some(s) = stripes {
+                stripe_hashes.push((job.index, s));
+            }
+            match rects {
+                // Only padding changed (no texel reads it): whole, as before.
+                Some(Some((rs, _))) if rs.is_empty() => kept.push(job),
+                Some(Some((rs, g))) => {
+                    // One job a rectangle, consecutive; the first keeps the
+                    // pieces (class B: the call's page list is every job's).
+                    let mut pieces = std::mem::take(&mut job.pieces);
+                    for r in rs {
+                        kept.push(Job {
+                            index: job.index,
+                            sub: job.sub,
+                            pieces: std::mem::take(&mut pieces),
+                            rect: Some((r, g)),
+                            prehashed: true,
+                        });
+                    }
+                }
+                Some(None) => {
+                    partial_dense += 1;
+                    kept.push(job);
+                }
+                None => kept.push(job),
+            }
         }
         jobs = kept;
         if jobs.is_empty() {
@@ -2003,6 +2192,7 @@ pub fn prepare_upload_ring_planned(
             out.stripe_hashes = stripe_hashes;
             out.narrow_bytes = narrow_bytes;
             out.narrow_full_bytes = narrow_full_bytes;
+            out.partial_dense = partial_dense;
             return Ok(out);
         }
     }
@@ -2017,7 +2207,7 @@ pub fn prepare_upload_ring_planned(
     let mut gpu: Vec<Option<GpuSrc>> = Vec::with_capacity(jobs.len());
     let mut ring_full = false;
     for job in &jobs {
-        match ring.take(Direction::Up, job.sub.bytes(), STAGE_ALIGN) {
+        match ring.take(Direction::Up, job.bytes(), STAGE_ALIGN) {
             Ok(s) => {
                 staged.push(s);
                 gpu.push(if use_gpu_detile {
@@ -2036,6 +2226,20 @@ pub fn prepare_upload_ring_planned(
                 return Err(e);
             }
         }
+    }
+    // A partial subresource is all its rectangles or none: one the ring cut
+    // through gives back the pieces of those it got (it is not done; the
+    // image keeps its old bytes and digests there).
+    let mut keep = staged.len();
+    if keep < jobs.len() && keep > 0 && jobs[keep].index == jobs[keep - 1].index {
+        let cut = jobs[keep].index;
+        while keep > 0 && jobs[keep - 1].index == cut {
+            keep -= 1;
+        }
+        cancel(ring, &staged[keep..]);
+        cancel_gpu(ring, &gpu[keep..]);
+        staged.truncate(keep);
+        gpu.truncate(keep);
     }
     jobs.truncate(staged.len());
     let any_cpu = gpu.iter().any(Option::is_none);
@@ -2066,7 +2270,42 @@ pub fn prepare_upload_ring_planned(
             let mut whole = true;
             engine.with_page_bytes(&pages, &mut |ptrs| {
                 for (ji, (job, g)) in jobs.iter().zip(&gpu).enumerate() {
-                    let hashes = if fuse.is_some() { Some(&mut buf) } else { None };
+                    // A rectangle: only its blocks, into its raw piece (GPU)
+                    // or the scratch at their texture offsets (CPU). Hashed
+                    // before staging.
+                    if let Some((r, geo)) = &job.rect {
+                        let mip_at = job.sub.range.start;
+                        let mut raw_at = 0usize;
+                        for (o, len) in r.segments(geo) {
+                            let len = len as usize;
+                            whole &= match g {
+                                // SAFETY: the piece is ours (`GpuSrc::raw`),
+                                // `raw_bytes` long: the segments' sum.
+                                Some(g) => {
+                                    copy_span_from_pages(ptrs, &vas, mip_at + o, len, unsafe {
+                                        g.raw().get_mut(raw_at..raw_at + len)
+                                    })
+                                }
+                                None => {
+                                    let at = (mip_at + o - src.address) as usize;
+                                    copy_span_from_pages(
+                                        ptrs,
+                                        &vas,
+                                        mip_at + o,
+                                        len,
+                                        scratch.get_mut(at..at + len),
+                                    )
+                                }
+                            };
+                            raw_at += len;
+                        }
+                        continue;
+                    }
+                    let hashes = if fuse.is_some() && !job.prehashed {
+                        Some(&mut buf)
+                    } else {
+                        None
+                    };
                     let ok = match g {
                         // In the slab already: nothing to move (and no hash).
                         Some(g) if g.slab.is_some() => continue,
@@ -2084,7 +2323,7 @@ pub fn prepare_upload_ring_planned(
                         }
                     };
                     whole &= ok;
-                    if ok && fuse.is_some() {
+                    if ok && fuse.is_some() && !job.prehashed {
                         let len = job.sub.range.end - job.sub.range.start;
                         fused[ji] = Some(stripe_hash::combine(len, buf.iter().copied()));
                         if want_stripes {
@@ -2198,9 +2437,35 @@ pub fn prepare_upload_ring_planned(
         })
     } else {
         for (ji, (job, g)) in jobs.iter().zip(&gpu).enumerate() {
+            // A rectangle: only its blocks into its raw piece (GPU); a CPU
+            // one is detiled from title memory below. Hashed before staging.
+            if let Some((r, geo)) = &job.rect {
+                if let Some(g) = g {
+                    let mut raw_at = 0usize;
+                    for (o, len) in r.segments(geo) {
+                        // SAFETY: class A title memory at its own address,
+                        // inside the subresource (`Geometry::of`); the
+                        // piece is ours, `raw_bytes` long (the segments'
+                        // sum).
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (job.sub.range.start + o) as usize as *const u8,
+                                g.src.ptr.add(raw_at),
+                                len as usize,
+                            )
+                        };
+                        raw_at += len as usize;
+                    }
+                }
+                continue;
+            }
             match g {
                 Some(g) if g.slab.is_none() => {
-                    let hashes = if fuse.is_some() { Some(&mut buf) } else { None };
+                    let hashes = if fuse.is_some() && !job.prehashed {
+                        Some(&mut buf)
+                    } else {
+                        None
+                    };
                     // SAFETY: class A title memory at its own address (the
                     // module's contract), the subresource's `bytes`; the
                     // piece is ours and at least that long.
@@ -2209,7 +2474,7 @@ pub fn prepare_upload_ring_planned(
                 Some(_) => {}
                 // Detiled from title memory on the CPU: no copy to hash in.
                 // `Fused` reads it for the hash first; `CopyOnly` doesn't.
-                None if fuse.is_some_and(|p| p.mode == HashMode::Fused) => {
+                None if !job.prehashed && fuse.is_some_and(|p| p.mode == HashMode::Fused) => {
                     // SAFETY: class A title memory at its own address.
                     fused[ji] = Some(unsafe { class_a_digest(job.sub.range, &mut buf) });
                 }
@@ -2305,6 +2570,19 @@ pub fn prepare_upload_ring_planned(
         .into_iter()
         .filter(|i| done.binary_search(i).is_err() && hash_skipped.binary_search(i).is_err())
         .collect();
+    // What the partial ones that are staged saved.
+    let mut last = None;
+    for job in &jobs {
+        if job.rect.is_none() {
+            continue;
+        }
+        if last != Some(job.index) {
+            last = Some(job.index);
+            partial_subs += 1;
+            partial_saved += job.sub.bytes();
+        }
+        partial_saved = partial_saved.saturating_sub(job.bytes());
+    }
     Ok(PreparedUpload {
         image: t.image,
         format: t.format,
@@ -2321,6 +2599,9 @@ pub fn prepare_upload_ring_planned(
         skipped_after_copy,
         narrow_bytes,
         narrow_full_bytes,
+        partial_subs,
+        partial_saved_bytes: partial_saved,
+        partial_dense,
     })
 }
 
@@ -2369,7 +2650,7 @@ pub fn emit_uploads(
                 // tickets go to the caller); the raw piece holds the span the
                 // shader reads (`gpu_source`), the linear piece the rows it writes.
                 unsafe { det.dispatch_bda(d, cb, &g.params, from, to) };
-                bytes += job.sub.bytes();
+                bytes += job.bytes();
                 subs += 1;
             }
         }
@@ -2443,7 +2724,7 @@ pub fn emit_uploads(
                     j += 1;
                 }
                 let regions: Vec<_> = (k..j)
-                    .map(|x| p.jobs[x].sub.region(p.staged[x].offset, aspect))
+                    .map(|x| p.jobs[x].region(p.staged[x].offset, aspect))
                     .collect();
                 let info = vk::CopyBufferToImageInfo2::default()
                     .src_buffer(buffer)
@@ -2548,6 +2829,19 @@ fn detile_all(
         // SAFETY: `s` is a ring piece of `sub.bytes()` bytes that nothing
         // else touches until its ticket is committed and its epoch passes.
         let linear = unsafe { std::slice::from_raw_parts_mut(s.ptr, s.len as usize) };
+        // A rectangle: only it (its blocks are in `tiled`: the title, or
+        // the scratch they were copied into).
+        if let Some((r, _)) = &job.rect {
+            partial::detile_rect(&shape.layout, tiled, sub.mip, sub.layer, r, linear).map_err(
+                |e| {
+                    Error::Other(format!(
+                        "detile of a rectangle of subresource {}: {e:?}",
+                        job.index
+                    ))
+                },
+            )?;
+            continue;
+        }
         shape
             .layout
             .detile(
@@ -4156,6 +4450,9 @@ mod tests {
         tickets: Vec<Ticket>,
         stripes: Vec<(u32, Vec<u64>)>,
         narrow: (u64, u64),
+        /// vk-dirty-stripe-upload: (partial subresources, bytes saved,
+        /// dense ones).
+        partial: (u32, u64, u32),
     }
 
     impl Rig {
@@ -4189,10 +4486,11 @@ mod tests {
                     p.skipped_after_copy,
                     p.stripe_hashes.clone(),
                     (p.narrow_bytes, p.narrow_full_bytes),
+                    (p.partial_subs, p.partial_saved_bytes, p.partial_dense),
                 ));
             })
             .unwrap();
-            let (up, fresh, skipped, after_copy, stripes, narrow) = out.unwrap();
+            let (up, fresh, skipped, after_copy, stripes, narrow, partial) = out.unwrap();
             Planned {
                 up,
                 fresh,
@@ -4201,6 +4499,7 @@ mod tests {
                 tickets,
                 stripes,
                 narrow,
+                partial,
             }
         }
     }
@@ -4243,6 +4542,7 @@ mod tests {
                     stripes: false,
                     keep: true,
                     narrow: &[],
+                    prev_stripes: &[],
                 }),
             );
             assert_eq!(p.fresh.len(), all.len());
@@ -4295,6 +4595,7 @@ mod tests {
                     stripes: false,
                     keep: true,
                     narrow: &narrow,
+                    prev_stripes: &[],
                 }),
             );
             assert!(
@@ -4318,6 +4619,7 @@ mod tests {
                     stripes: false,
                     keep: true,
                     narrow: &[],
+                    prev_stripes: &[],
                 }),
             );
             rig.release(&w.tickets);
@@ -4358,6 +4660,7 @@ mod tests {
                     stripes: false,
                     keep: true,
                     narrow: &narrow2,
+                    prev_stripes: &[],
                 }),
             );
             let mut sk = q.skipped.clone();
@@ -4407,6 +4710,7 @@ mod tests {
                 stripes: false,
                 keep: false,
                 narrow: &[],
+                prev_stripes: &[],
             };
             let p = rig.upload_planned(dev, t, all, Some(plan));
             assert!(p.up.not_done.is_empty() && p.skipped.is_empty());
@@ -4433,6 +4737,7 @@ mod tests {
                     stripes: true,
                     keep: false,
                     narrow: &[],
+                    prev_stripes: &[],
                 };
                 let p = rig.upload_planned(dev, t, all, Some(plan));
                 assert!(p.up.not_done.is_empty(), "{mode:?}: {:?}", p.up.not_done);
@@ -4495,6 +4800,7 @@ mod tests {
                     stripes: false,
                     keep: false,
                     narrow: &[],
+                    prev_stripes: &[],
                 }),
             );
             for &s in &changed {
@@ -4553,6 +4859,7 @@ mod tests {
                 stripes: false,
                 keep: false,
                 narrow: &[],
+                prev_stripes: &[],
             }),
         );
         let mut staged: Vec<u32> = all
@@ -5637,6 +5944,9 @@ mod tests {
     // WP-20b's card tests (`src/tex/tests/residency.rs`): a child of this
     // module, because they use its rig and its private fields.
     mod residency;
+
+    // vk-dirty-stripe-upload's card tests (`src/tex/tests/partial_upload.rs`).
+    mod partial_upload;
 }
 
 #[cfg(test)]

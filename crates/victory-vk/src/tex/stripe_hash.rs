@@ -303,6 +303,17 @@ pub fn stripes(range: Range) -> impl Iterator<Item = (u64, usize)> {
     })
 }
 
+/// Stripe `i` of `range` ([`stripes`]) without walking them: `(start, len)`.
+pub fn stripe_at(range: Range, i: usize) -> (u64, usize) {
+    let start = if i == 0 {
+        range.start
+    } else {
+        (range.start & !(PAGE - 1)) + i as u64 * PAGE
+    };
+    let end = ((start & !(PAGE - 1)) + PAGE).min(range.end);
+    (start, (end - start) as usize)
+}
+
 /// How many stripes [`stripes`] gives for `range`.
 pub fn stripe_count(range: Range) -> usize {
     if range.end <= range.start {
@@ -436,6 +447,9 @@ mod tests {
             ]
         );
         assert_eq!(stripe_count(r), 4);
+        for (i, s) in v.iter().enumerate() {
+            assert_eq!(stripe_at(r, i), *s);
+        }
         let one = Range {
             start: PAGE,
             end: 2 * PAGE,

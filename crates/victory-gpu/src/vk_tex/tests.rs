@@ -379,6 +379,8 @@ struct FakeCard {
     /// call.
     stripe_count: AtomicU64,
     narrows: Mutex<Vec<Vec<tex::Narrow>>>,
+    /// vk-tex-hook-opt: the uploads each `emit_uploads` call was given.
+    emits: Mutex<Vec<usize>>,
 }
 
 impl FakeCard {
@@ -476,6 +478,7 @@ impl FakeCard {
             hash_modes: Mutex::new(Vec::new()),
             stripe_count: AtomicU64::new(0),
             narrows: Mutex::new(Vec::new()),
+            emits: Mutex::new(Vec::new()),
         }
     }
 
@@ -739,6 +742,21 @@ impl TexCard for FakeCard {
             }
             staged.push(s);
         }
+        // The ring's room, as `record_upload` (WP-M23b): what does not fit
+        // comes back not done (with no hash), and the call says it was
+        // refused.
+        let mut not_done = Vec::new();
+        let mut ring_full = false;
+        if let Some(room) = self.ring_room.lock().unwrap().as_mut() {
+            let take = (*room).min(staged.len());
+            if take < staged.len() {
+                self.ring_refusals.fetch_add(1, Relaxed);
+                ring_full = true;
+                not_done = staged.split_off(take);
+                fresh.retain(|(s, _)| !not_done.contains(s));
+            }
+            *room -= take;
+        }
         if !staged.is_empty() {
             self.uploads_to
                 .lock()
@@ -749,7 +767,8 @@ impl TexCard for FakeCard {
                 subs: staged,
             });
         }
-        let mut out = tex::PreparedUpload::unstaged(t, Vec::new(), fresh, skipped, skipped_b);
+        let mut out = tex::PreparedUpload::unstaged(t, not_done, fresh, skipped, skipped_b);
+        out.ring_full = ring_full;
         if n_stripes > 0 {
             out.stripe_hashes = out
                 .new_hashes
@@ -758,6 +777,10 @@ impl TexCard for FakeCard {
                 .collect();
         }
         Ok(out)
+    }
+
+    fn emit_uploads(&self, _rec: &Rec<'_>, batch: &[tex::PreparedUpload], _tickets: &mut Vec<Ticket>) {
+        self.emits.lock().unwrap().push(batch.len());
     }
 
     fn submitted(&self) -> GpuEpoch {

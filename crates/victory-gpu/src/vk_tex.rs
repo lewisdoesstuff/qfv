@@ -1414,6 +1414,11 @@ pub(crate) struct VkTexture {
     /// Re-upload hash gate ([`hash_gate`]): hashed re-uploads in a row that
     /// skipped nothing (the bytes really changed each time). Reset by a skip.
     hash_misses: AtomicU32,
+    /// vk-dirty-stripe-upload ([`partial_offer`]): hashed changes in a row
+    /// that were offered the image's stripes but changed too much to go in
+    /// part (staged whole after a read of their own). Reset by a partial
+    /// upload.
+    partial_dense: AtomicU32,
     /// WP-M25: a newer live texture's source overlapped this one's at the
     /// last audit pass (`Textures::audit` sets it; the hook counts the marks
     /// and uploads that land on such textures).
@@ -1760,15 +1765,29 @@ struct Work {
     dirty: bool,
 }
 
-/// One re-armed texture ready for parallel CPU/staging prep and batched GPU emit.
+/// One texture of the walk, re-armed and planned ([`Textures::begin_visit`]):
+/// ready for its CPU half (`TexCard::prepare_upload`, on any thread), then
+/// its card half (`emit_uploads`, on the walk's thread) and its bookkeeping
+/// ([`Textures::finish_visit`]). The serial walk and the batched one
+/// (`VICTORY_VK_TEX_PAR`) both go through it, so they keep the same rules.
 struct BatchItem {
     id: TextureId,
     t: Arc<VkTexture>,
     cur: Arc<TexImage>,
     subs: Vec<u32>,
+    /// The plan named it dirty (not only `pending`).
+    dirty: bool,
+    /// The frame of the walk (`VkTexture::last_upload_frame` takes it).
+    cur_frame: u32,
     prev_hashes: Option<Vec<(u32, u64)>>,
     /// How it is hashed (`Some` exactly when `prev_hashes` is).
     mode: Option<tex::HashMode>,
+    /// vk-reup-narrow: the subresources hashed only where they were marked.
+    narrow: Vec<tex::Narrow>,
+    /// vk-dirty-stripe-upload: the image's stripe hashes of the large
+    /// subresources asked, when offered ([`partial_offer`]).
+    prev_stripes: Vec<(u32, Vec<u64>)>,
+    offered: bool,
 }
 
 impl BatchItem {
@@ -1778,9 +1797,166 @@ impl BatchItem {
             mode: self.mode?,
             stripes: false,
             keep: true,
-            narrow: &[],
+            narrow: &self.narrow,
+            prev_stripes: &self.prev_stripes,
         })
     }
+
+    /// The source bytes asked (the batch prepares the biggest first).
+    fn bytes(&self) -> u64 {
+        let Some(src) = self.cur.desc.source.as_ref() else {
+            return 0;
+        };
+        self.subs
+            .iter()
+            .filter_map(|&s| src.subresources.get(s as usize))
+            .map(|sub| sub.1)
+            .sum()
+    }
+}
+
+/// What one texture's upload did, for [`Textures::finish_visit`]: from its
+/// `PreparedUpload`, or a plain `record_upload` (nothing hashed).
+struct VisitOutcome {
+    up: tex::Uploaded,
+    /// The hash mode it ran in (`None`: not hashed).
+    mode: Option<tex::HashMode>,
+    fresh_hashes: Vec<(u32, u64)>,
+    hash_skipped: Vec<u32>,
+    hash_skipped_b: u64,
+    after_copy: u32,
+    fresh_stripes: Vec<(u32, Vec<u64>)>,
+    narrow_bytes: u64,
+    narrow_full_bytes: u64,
+    /// vk-dirty-stripe-upload: subresources staged in part, the staged
+    /// bytes that saved, and changed ones offered but staged whole.
+    part_subs: u32,
+    part_saved: u64,
+    part_dense: u32,
+}
+
+impl VisitOutcome {
+    /// Takes the results out of `p` (which can still be emitted). `mode`:
+    /// the plan's (`None` when it had none).
+    fn of(p: &mut tex::PreparedUpload, mode: Option<tex::HashMode>) -> VisitOutcome {
+        VisitOutcome {
+            up: p.uploaded(),
+            mode,
+            fresh_hashes: std::mem::take(&mut p.new_hashes),
+            hash_skipped: std::mem::take(&mut p.hash_skipped),
+            hash_skipped_b: p.hash_skipped_bytes,
+            after_copy: p.skipped_after_copy,
+            fresh_stripes: std::mem::take(&mut p.stripe_hashes),
+            narrow_bytes: p.narrow_bytes,
+            narrow_full_bytes: p.narrow_full_bytes,
+            part_subs: p.partial_subs,
+            part_saved: p.partial_saved_bytes,
+            part_dense: p.partial_dense,
+        }
+    }
+
+    fn plain(up: tex::Uploaded) -> VisitOutcome {
+        VisitOutcome {
+            up,
+            mode: None,
+            fresh_hashes: Vec::new(),
+            hash_skipped: Vec::new(),
+            hash_skipped_b: 0,
+            after_copy: 0,
+            fresh_stripes: Vec::new(),
+            narrow_bytes: 0,
+            narrow_full_bytes: 0,
+            part_subs: 0,
+            part_saved: 0,
+            part_dense: 0,
+        }
+    }
+}
+
+/// `emit_uploads` of a batch's prepared uploads in batch order: the runs of
+/// plain images with one set of barriers each, an image on the alias pool
+/// (`.0`) alone (its memory is shared: its copies are not left unordered
+/// against another image's in one barrier pair).
+fn emit_grouped(
+    card: &dyn TexCard,
+    rec: &Rec<'_>,
+    ready: Vec<(bool, tex::PreparedUpload)>,
+    uploads: &mut Vec<Ticket>,
+) {
+    let runs = emit_runs(&ready.iter().map(|r| r.0).collect::<Vec<_>>());
+    let mut ready = ready.into_iter().map(|r| r.1);
+    for run in runs {
+        let group: Vec<tex::PreparedUpload> = ready.by_ref().take(run.len()).collect();
+        card.emit_uploads(rec, &group, uploads);
+    }
+}
+
+/// [`emit_grouped`]'s cut of a batch (`aliased[i]`: item `i`'s image is on
+/// the alias pool) into consecutive `emit_uploads` calls: an aliased item
+/// alone, the plain ones between them together.
+fn emit_runs(aliased: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for (i, &a) in aliased.iter().enumerate() {
+        if a {
+            if start < i {
+                runs.push(start..i);
+            }
+            runs.push(i..i + 1);
+            start = i + 1;
+        }
+    }
+    if start < aliased.len() {
+        runs.push(start..aliased.len());
+    }
+    runs
+}
+
+/// `VICTORY_VK_TEX_PAR`: the release hook's walk prepares batches of
+/// textures on the `vk-par` pool (on; `=0`: one texture at a time).
+fn tex_par_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEX_PAR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `VICTORY_VK_TEX_PAR_THREADS` (6): threads preparing a batch.
+fn tex_par_threads() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEX_PAR_THREADS_TEST.with(std::cell::Cell::get) {
+        return n.max(1);
+    }
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_PAR_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(6)
+            .max(1)
+    })
+}
+
+/// `VICTORY_VK_TEX_BATCH` (64): textures a batch takes.
+fn tex_batch_max() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64)
+            .max(1)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of walk (`None`: the env's).
+    static TEX_PAR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEX_PAR_THREADS_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 struct TexHookStats {
@@ -1791,6 +1967,8 @@ struct TexHookStats {
     prep_ns: AtomicU64,
     emit_ns: AtomicU64,
     post_ns: AtomicU64,
+    /// The whole walk (either kind), on the submitting thread.
+    walk_ns: AtomicU64,
     bytes: AtomicU64,
     reup_bytes: AtomicU64,
     super_bytes: AtomicU64,
@@ -1804,6 +1982,11 @@ struct TexHookStats {
     narrow_bytes: AtomicU64,
     narrow_full_bytes: AtomicU64,
     narrow_first: AtomicU64,
+    /// vk-dirty-stripe-upload: subresources staged in part, the staged
+    /// bytes that saved, and changed ones offered but staged whole (dense).
+    part_subs: AtomicU64,
+    part_saved: AtomicU64,
+    part_dense: AtomicU64,
     /// vk-reup-killer: hook uploads by hash mode (`First`, `Fused`,
     /// `CopyOnly`, none).
     mode_n: [AtomicU64; 4],
@@ -1814,6 +1997,8 @@ struct TexHookStats {
     gate_not_so: AtomicU64,
     gate_card_wrote: AtomicU64,
     gate_aliased: AtomicU64,
+    /// Uploads not hashed because the source is class C (read on the card).
+    gate_class_c: AtomicU64,
     last_ms: AtomicU64,
     hot: OnceLock<Mutex<HashMap<u32, HotTex>>>,
 }
@@ -1848,6 +2033,10 @@ struct HotTex {
     /// Stripes changed / compared over its hashed misses.
     chg: u64,
     tot: u64,
+    /// vk-dirty-stripe-upload: subresources staged in part / offered but
+    /// staged whole (dense).
+    part: u32,
+    pdense: u32,
 }
 
 /// What one visit of the hook did, for [`TexHookStats::record_visit`].
@@ -1858,6 +2047,8 @@ struct Visit {
     after_copy: u32,
     dirty: bool,
     chg: (u64, u64),
+    /// Subresources staged in part, and offered but dense.
+    part: (u32, u32),
 }
 
 fn mode_index(m: Option<tex::HashMode>) -> usize {
@@ -1877,6 +2068,7 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     prep_ns: AtomicU64::new(0),
     emit_ns: AtomicU64::new(0),
     post_ns: AtomicU64::new(0),
+    walk_ns: AtomicU64::new(0),
     bytes: AtomicU64::new(0),
     reup_bytes: AtomicU64::new(0),
     super_bytes: AtomicU64::new(0),
@@ -1886,11 +2078,15 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     narrow_bytes: AtomicU64::new(0),
     narrow_full_bytes: AtomicU64::new(0),
     narrow_first: AtomicU64::new(0),
+    part_subs: AtomicU64::new(0),
+    part_saved: AtomicU64::new(0),
+    part_dense: AtomicU64::new(0),
     mode_n: [const { AtomicU64::new(0) }; 4],
     after_copy_subs: AtomicU64::new(0),
     gate_not_so: AtomicU64::new(0),
     gate_card_wrote: AtomicU64::new(0),
     gate_aliased: AtomicU64::new(0),
+    gate_class_c: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
@@ -1907,6 +2103,7 @@ impl TexHookStats {
                 after_copy: 0,
                 dirty: false,
                 chg: (0, 0),
+                part: (0, 0),
             },
             false,
         );
@@ -1946,6 +2143,8 @@ impl TexHookStats {
             }
             e.chg += v.chg.0;
             e.tot += v.chg.1;
+            e.part += v.part.0;
+            e.pdense += v.part.1;
         }
     }
 
@@ -1974,6 +2173,7 @@ impl TexHookStats {
         let prep = self.prep_ns.swap(0, Relaxed) / 1_000_000;
         let emit = self.emit_ns.swap(0, Relaxed) / 1_000_000;
         let post = self.post_ns.swap(0, Relaxed) / 1_000_000;
+        let walk = self.walk_ns.swap(0, Relaxed) / 1_000_000;
         let mb = self.bytes.swap(0, Relaxed) >> 20;
         let reup_mb = self.reup_bytes.swap(0, Relaxed) >> 20;
         let sup_mb = self.super_bytes.swap(0, Relaxed) >> 20;
@@ -1983,6 +2183,9 @@ impl TexHookStats {
         let narrow_mb = self.narrow_bytes.swap(0, Relaxed) >> 20;
         let narrow_full_mb = self.narrow_full_bytes.swap(0, Relaxed) >> 20;
         let narrow_first = self.narrow_first.swap(0, Relaxed);
+        let part_n = self.part_subs.swap(0, Relaxed);
+        let part_saved_mb = self.part_saved.swap(0, Relaxed) >> 20;
+        let part_dense_n = self.part_dense.swap(0, Relaxed);
         let hash_skip_total_n = HASH_SKIP_TOTAL[0].load(Relaxed);
         let hash_skip_total_mb = HASH_SKIP_TOTAL[1].load(Relaxed) >> 20;
         let modes: Vec<u64> = self.mode_n.iter().map(|n| n.swap(0, Relaxed)).collect();
@@ -1990,6 +2193,7 @@ impl TexHookStats {
         let gate_not_so = self.gate_not_so.swap(0, Relaxed);
         let gate_cw = self.gate_card_wrote.swap(0, Relaxed);
         let gate_al = self.gate_aliased.swap(0, Relaxed);
+        let gate_cc = self.gate_class_c.swap(0, Relaxed);
         let mut top: Vec<(u32, HotTex)> = self
             .hot
             .get()
@@ -2005,7 +2209,7 @@ impl TexHookStats {
             .take(8)
             .map(|(id, e)| {
                 format!(
-                    "#{id}:{}MB({}x,{}x{}m{}f{},so={},sup={},unsl={},c={},hm={}/{}/{}/{},sk={}/{},mi={},cw={},al={},dp={}/{},chg={}/{})",
+                    "#{id}:{}MB({}x,{}x{}m{}f{},so={},sup={},unsl={},c={},hm={}/{}/{}/{},sk={}/{},mi={},cw={},al={},dp={}/{},chg={}/{},pt={}/{})",
                     e.bytes >> 20,
                     e.cnt,
                     e.w,
@@ -2029,6 +2233,8 @@ impl TexHookStats {
                     e.pend,
                     e.chg,
                     e.tot,
+                    e.part,
+                    e.pdense,
                 )
             })
             .collect();
@@ -2040,6 +2246,7 @@ impl TexHookStats {
             prep_ms = prep,
             emit_ms = emit,
             post_ms = post,
+            walk_ms = walk,
             mb,
             reup_mb,
             sup_mb,
@@ -2049,6 +2256,9 @@ impl TexHookStats {
             narrow_mb,
             narrow_full_mb,
             narrow_first,
+            part_n,
+            part_saved_mb,
+            part_dense_n,
             hashed_read_mb = (hashed_mb + narrow_mb).saturating_sub(narrow_full_mb),
             hash_skip_total_n,
             hash_skip_total_mb,
@@ -2060,6 +2270,7 @@ impl TexHookStats {
             gate_not_so,
             gate_cw,
             gate_al,
+            gate_cc,
             top = %top_str.join(" "),
             "vk tex_hook 10s split"
         );
@@ -2737,6 +2948,12 @@ pub(crate) fn hash_mode(a: HashAsk, fused: bool) -> Option<tex::HashMode> {
     })
 }
 
+/// Whether a source of `class` can be hashed: its bytes are read on the CPU
+/// (not class C, which the card reads).
+pub(crate) fn hash_class_ok(class: SourceClass) -> bool {
+    class != SourceClass::ClassC
+}
+
 /// How `t`'s upload of `subs` into `cur` is hashed ([`hash_mode`]). With
 /// the 12-07 gate (`VICTORY_VK_REUP_FUSED=0`), an eligible upload let
 /// through unhashed (backing off) moves the streak on, so the probe comes
@@ -2753,6 +2970,16 @@ fn hash_decide(
     }
     if !t.sampled_only {
         TEX_HOOK_STATS.gate_not_so.fetch_add(1, Relaxed);
+        return None;
+    }
+    // vk-tex-hook-opt (run 1882: the UI glyph caches #47/#48, A8 2048x2048
+    // and 1024x1024 in class C, refreshed every frame as `hm=First` with
+    // `sk=0 mi=0`): a class C source is read on the card (`tex`'s class C
+    // branch hashes nothing: a CPU read of the BAR runs at 3-11 MB/s), so a
+    // hash mode only cloned the image's (empty) hashes, planned narrows and
+    // logged a `First` that never ran. Not hashed, and counted as such.
+    if !hash_class_ok(t.class) {
+        TEX_HOOK_STATS.gate_class_c.fetch_add(1, Relaxed);
         return None;
     }
     let fused = reup_fused_on();
@@ -2891,6 +3118,72 @@ fn forget_stripes(cur: &TexImage, subs: &[u32]) {
 pub(crate) fn reup_narrow_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_REUP_NARROW").map_or(true, |v| v.trim() != "0"))
+}
+
+// ---- vk-dirty-stripe-upload (12-09): changed stripes only ------------------
+//
+// Run 1765's `chg=`: the biggest re-uploaded textures change 0.7-14% of
+// their 64 KiB stripes between uploads (run 1882, house-pan: #58034,
+// 2048x2048 R9G9B9E5, 1.1%, 1.3 GB a 10 s), yet a changed subresource was
+// staged, detiled and copied whole. The image keeps the stripe hashes of
+// what it holds (`TexImage::stripes`, settled with its digests:
+// [`settle_stripes`]); the hashed upload offers those of its large
+// subresources (`HashPlan::prev_stripes`), and `tex` stages only the
+// rectangles over the stripes that changed (`tex::partial`;
+// `VICTORY_VK_PARTIAL_UPLOAD=0`: off). `tex` uses a list only while it
+// combines to the image's digest of that subresource (the digest the skip
+// already trusts).
+
+/// A texture whose last offers all changed too much: offered again once
+/// every this many uploads (a probe), past this many in a row.
+const PARTIAL_DENSE_LIMIT: u32 = 2;
+const PARTIAL_PROBE_EVERY: u32 = 8;
+
+/// Whether `t`'s hashed upload offers the image's stripe hashes. Free in
+/// `First` mode (it hashes first anyway); otherwise a changed subresource
+/// offered them is hashed before its copy instead of by it (a read of its
+/// own when it changed too much to go in part), so a texture whose recent
+/// offers all went whole is offered them only on a probe.
+fn partial_offer(t: &VkTexture, mode: tex::HashMode) -> bool {
+    if !tex::partial::on() {
+        return false;
+    }
+    if mode == tex::HashMode::First {
+        return true;
+    }
+    partial_offer_after(t.partial_dense.load(Relaxed))
+}
+
+/// [`partial_offer`] for a non-`First` mode after `dense` dense offers in a
+/// row.
+fn partial_offer_after(dense: u32) -> bool {
+    dense < PARTIAL_DENSE_LIMIT || (dense - PARTIAL_DENSE_LIMIT) % PARTIAL_PROBE_EVERY == 0
+}
+
+/// The kept stripes (`kept`, the image's) of the subresources of `subs`
+/// (ascending) large enough to go in part.
+fn partial_stripes(kept: Vec<(u32, Vec<u64>)>, subs: &[u32]) -> Vec<(u32, Vec<u64>)> {
+    let min = (tex::partial::MIN_BYTES >> 16) as usize;
+    kept.into_iter()
+        .filter(|(s, v)| v.len() >= min && subs.binary_search(s).is_ok())
+        .collect()
+}
+
+/// After a hashed upload: the dense streak ([`partial_offer`]) and the 10 s
+/// split's partial counters. `offered`: the upload had the image's stripes.
+fn note_partial(t: &VkTexture, offered: bool, subs: u32, saved: u64, dense: u32) {
+    if subs > 0 {
+        t.partial_dense.store(0, Relaxed);
+    } else if dense > 0 || (!offered && tex::partial::on()) {
+        t.partial_dense.fetch_add(1, Relaxed);
+    }
+    TEX_HOOK_STATS
+        .part_subs
+        .fetch_add(u64::from(subs), Relaxed);
+    TEX_HOOK_STATS.part_saved.fetch_add(saved, Relaxed);
+    TEX_HOOK_STATS
+        .part_dense
+        .fetch_add(u64::from(dense), Relaxed);
 }
 
 /// Since the start: subresource uploads the re-upload hash skipped, and
@@ -3381,6 +3674,7 @@ impl Textures {
             last_upload_frame: AtomicU32::new(u32::MAX),
             needs_rearm: AtomicBool::new(false),
             hash_misses: AtomicU32::new(0),
+            partial_dense: AtomicU32::new(0),
             superseded: AtomicBool::new(false),
             superseded_unslotted: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
@@ -4030,19 +4324,19 @@ impl Textures {
             }
             used_before + t.elapsed().as_micros() as u64 >= frame_budget_us
         };
-        let tex_par_on = {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR").as_deref() == Ok("1"))
-        };
-        let use_batch = card.supports_batch_upload() && tex_par_on && !budget_active;
+        // vk-tex-hook-opt: the batched walk (`VICTORY_VK_TEX_PAR`, on) has
+        // the serial one's rules (`begin_visit` / `finish_visit`); only the
+        // CPU halves run on the pool, the card halves stay on this thread.
+        let use_batch = card.supports_batch_upload() && tex_par_on() && !budget_active;
+        let t_walk = std::time::Instant::now();
         if use_batch {
-            const BATCH_MAX: usize = 64;
+            let batch_max = tex_batch_max();
             let mut fresh_iter = fresh_order.into_iter().peekable();
             TEX_HOOK_STATS.calls.fetch_add(1, Relaxed);
             while !stopped {
                 let t_col = std::time::Instant::now();
                 let mut batch: Vec<BatchItem> = Vec::new();
-                while batch.len() < BATCH_MAX {
+                while batch.len() < batch_max {
                     let Some((id, subs)) = lock(&self.table).pending.pop_first() else {
                         break;
                     };
@@ -4053,11 +4347,11 @@ impl Textures {
                         dirty: ranges.is_some(),
                         ranges: ranges.unwrap_or_default(),
                     };
-                    if let Some(b) = self.prepare_batch_item(&**card, seq, item) {
+                    if let Some(b) = self.begin_visit(&**card, seq, item, &mut back) {
                         batch.push(b);
                     }
                 }
-                while batch.len() < BATCH_MAX {
+                while batch.len() < batch_max {
                     let Some(id) = fresh_iter.next() else {
                         break;
                     };
@@ -4070,7 +4364,7 @@ impl Textures {
                         ranges,
                         dirty: true,
                     };
-                    if let Some(b) = self.prepare_batch_item(&**card, seq, item) {
+                    if let Some(b) = self.begin_visit(&**card, seq, item, &mut back) {
                         batch.push(b);
                     }
                 }
@@ -4092,6 +4386,9 @@ impl Textures {
                     self.defer(&**card, seq, id, ranges, &mut deferred);
                 }
             }
+            TEX_HOOK_STATS
+                .walk_ns
+                .fetch_add(t_walk.elapsed().as_nanos() as u64, Relaxed);
             TEX_HOOK_STATS.maybe_report();
         } else {
             let t_ser = std::time::Instant::now();
@@ -4142,6 +4439,9 @@ impl Textures {
             TEX_HOOK_STATS
                 .emit_ns
                 .fetch_add(t_ser.elapsed().as_nanos() as u64, Relaxed);
+            TEX_HOOK_STATS
+                .walk_ns
+                .fetch_add(t_walk.elapsed().as_nanos() as u64, Relaxed);
             TEX_HOOK_STATS.maybe_report();
         }
         if let Some(t) = t_sub {
@@ -4387,9 +4687,9 @@ impl Textures {
         deferred.entry(id).or_default().extend(subs);
     }
 
-    /// One texture of the release hook's walk: its re-arm, its subresources,
-    /// one `record_upload`, and what it leaves pending (into `back`). True
-    /// when the up ring refused it for room: the walk stops.
+    /// One texture of the release hook's walk, serially: [`Self::begin_visit`],
+    /// its upload (prepared and emitted at once), [`Self::finish_visit`].
+    /// True when the up ring refused it for room: the walk stops.
     fn visit(
         &self,
         card: &dyn TexCard,
@@ -4399,349 +4699,129 @@ impl Textures {
         item: Work,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
     ) -> bool {
-        {
-            // The table is held only inside `by_id`, not across the upload.
-            let Some(t) = self.by_id(item.id) else {
-                // Released, forgotten, or never ours (the plan may be older
-                // than the Release).
-                if item.dirty {
-                    self.counts.hook_skips.fetch_add(1, Relaxed);
-                }
-                return false;
-            };
-            // WP-M20b: the source's guard goes back on **before any byte of
-            // it is read** (the detile in `record_upload` below). A store
-            // before the re-arm is in what is read; one after faults and
-            // marks the texture for the next plan. Reading first and
-            // re-arming after would lose a store that lands between the two
-            // (the engine's `guard/watch.rs`). Whether or not the range hits
-            // a subresource: the units a fault opened must be guarded again
-            // whatever came of it, or the texture's later writes go unseen.
-            //
-            // WP-M28 (gated): the one place a superseded texture no slot names
-            // is let go of instead. The re-arm is skipped on purpose: the
-            // title's later stores to it are not seen until a slot names it
-            // again (`on_named_with` queues all of it). What this call popped
-            // (`item.subs`) and the dirty ranges are dropped with it.
-            let coalesce_on = {
-                static ON: OnceLock<bool> = OnceLock::new();
-                *ON.get_or_init(|| {
-                    std::env::var("VICTORY_VK_TEX_COALESCE_FRAME").map_or(true, |v| v != "0")
-                })
-            };
-            let cur_frame = crate::frame::current() as u32;
-            if coalesce_on
-                && t.sampled_only
-                && !t.copy_src.load(Relaxed)
-                && t.reup_count.load(Relaxed) >= 4
-                && t.last_upload_frame.load(Relaxed) == cur_frame
-            {
-                let mut subs = item.subs;
-                {
-                    let shape = t.texture();
-                    for r in item.ranges {
-                        subs.extend(tex::dirty_subresources(&shape, r));
-                    }
-                }
-                if !subs.is_empty() {
-                    back.entry(item.id).or_default().extend(subs);
-                }
-                if item.dirty {
-                    t.needs_rearm.store(true, Relaxed);
-                }
-                return false;
-            }
-            let rearm_deferred = t.needs_rearm.swap(false, Relaxed);
-            if item.dirty || rearm_deferred {
-                if item.dirty {
-                    self.count_mark(&t);
-                    if self.stale_on.load(Relaxed)
-                        && self.go_stale(card, &t, &item.subs, &item.ranges, false)
-                    {
-                        return false;
-                    }
-                }
-                card.rearm_source(item.id);
-                self.counts.src_rearms.fetch_add(1, Relaxed);
-                // Main 12-03 (runs 1250/1253: the HUD glyphs drawn early in
-                // the load lost, a different set each run; the sky LUTs once
-                // per run): a texture the card wrote (a copy, draw or clear
-                // into it, or a render, depth or storage image) holds bytes
-                // only the card has. The title's memory under it is older, so
-                // a re-upload from it on a CPU store nearby put stale bytes
-                // over the card's. The card's writes win: no re-upload.
-                // `VICTORY_VK_KEEP_CARD_WRITTEN=0`: as before.
-                // A texback texture whose landings the write watch can't
-                // tell from the title's stores ([`BACK_EXEMPT`]): its marks
-                // are ours; the card holds the newer bytes.
-                if item.dirty && t.back_exempt() {
-                    let n = BACK_EXEMPT_SKIPS.fetch_add(1, Relaxed) + 1;
-                    if n == 1 {
-                        tracing::info!(
-                            id = item.id.0,
-                            class = t.class.name(),
-                            "vk texback: a dirty re-upload over a texture the card writes and texback lands, skipped (first)"
-                        );
-                    }
-                    return false;
-                }
-                if item.dirty && keep_card_written() && card_wrote(&t) {
-                    let n = CARD_WRITTEN_SKIPS.fetch_add(1, Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        tracing::info!(
-                            count = n,
-                            id = item.id.0,
-                            sampled_only = t.sampled_only,
-                            writes = ?crate::vklist::flip::writes_of(t.id),
-                            "vk: a dirty re-upload over bytes the card wrote, skipped"
-                        );
-                    }
-                    return false;
-                }
-            }
-            // The subresources come from the description (the same for every
-            // image of the texture). vk-reup-narrow: those asked whole are
-            // kept apart from those only the marks (`item.ranges`) name.
-            let whole = item.subs;
-            let mut subs = whole.clone();
-            {
-                let shape = t.texture();
-                for &r in &item.ranges {
-                    subs.extend(tex::dirty_subresources(&shape, r));
-                }
-            }
-            if subs.is_empty() {
-                return false;
-            }
-            let mut subs: Vec<u32> = subs.into_iter().collect();
-            // The dirty-set rule's window, noted BEFORE the image is taken
-            // (WP-20b): if a swap is pending it will re-mark these on the new
-            // image; if the swap lands between this note and the snapshot
-            // below, the snapshot is the new image and the re-mark is a
-            // harmless repeat; if the entry is already gone, the swap was made
-            // before and the snapshot is the new image.
-            self.note_window(item.id, seq, &subs);
-            let cur = t.texture();
-            // vk-residency-batch: the levels the snapshot does not hold are
-            // dropped here, after the window has them (all of them).
-            if !drop_unheld(&self.counts, &cur, &mut subs) {
-                return false;
-            }
-            // WP-M23b: this call's own ring take refused for room (not another
-            // ring user's: the release path's page uploads share the up ring).
-            let mut ring_full = false;
-            // Main 12-07: a re-upload of bytes the image already holds is
-            // skipped by content hash (`hash_gate`, the section above it);
-            // vk-reup-killer: every upload of an eligible texture is hashed
-            // (`hash_mode`).
-            let mut mode = hash_decide(card, &t, &cur, &subs);
-            let mut hash_skipped_b = 0u64;
-            let mut fresh_hashes: Vec<(u32, u64)> = Vec::new();
-            let mut hash_skipped: Vec<u32> = Vec::new();
-            let mut after_copy = 0u32;
-            let mut chg = (0u64, 0u64);
-            // The hashes compared with, once a hashed prepare went through.
-            let mut compared: Option<Vec<(u32, u64)>> = None;
-            let mut fresh_stripes: Vec<(u32, Vec<u64>)> = Vec::new();
-            let upload_res = if let Some(m) = mode {
-                let prev = lock(&cur.hashes).clone();
-                // vk-reup-narrow: the subresources only marks name, hashed
-                // only where they were marked ([`tex::Narrow`]). When every
-                // one is, hash first (a skip reads a stripe or two) rather
-                // than while copying (a skip copies it all to find out).
-                let narrow = if reup_narrow_on() {
-                    let kept = lock(&cur.stripes).clone();
-                    narrow_plan(&cur, &subs, &whole, &item.ranges, &kept)
-                } else {
-                    Vec::new()
-                };
-                let m = if m == tex::HashMode::Fused
-                    && !narrow.is_empty()
-                    && narrow.len() == subs.len()
-                {
-                    TEX_HOOK_STATS.narrow_first.fetch_add(1, Relaxed);
-                    tex::HashMode::First
-                } else {
-                    m
-                };
-                mode = Some(m);
-                let plan = tex::HashPlan {
-                    prev: &prev,
-                    mode: m,
-                    stripes: false,
-                    keep: true,
-                    narrow: &narrow,
-                };
-                match card.prepare_upload(&cur, &subs, card.gpu_detile_ready(rec), Some(plan)) {
+        let Some(b) = self.begin_visit(card, seq, item, back) else {
+            return false;
+        };
+        let outcome = match b.plan() {
+            Some(plan) => {
+                match card.prepare_upload(&b.cur, &b.subs, card.gpu_detile_ready(rec), Some(plan)) {
                     Ok(mut prepared) => {
-                        compared = Some(prev);
-                        let up = prepared.uploaded();
-                        fresh_hashes = std::mem::take(&mut prepared.new_hashes);
-                        hash_skipped = std::mem::take(&mut prepared.hash_skipped);
-                        hash_skipped_b = prepared.hash_skipped_bytes;
-                        after_copy = prepared.skipped_after_copy;
-                        fresh_stripes = std::mem::take(&mut prepared.stripe_hashes);
-                        TEX_HOOK_STATS
-                            .narrow_bytes
-                            .fetch_add(prepared.narrow_bytes, Relaxed);
-                        TEX_HOOK_STATS
-                            .narrow_full_bytes
-                            .fetch_add(prepared.narrow_full_bytes, Relaxed);
-                        if !fresh_stripes.is_empty()
-                            && t.reup_count.load(Relaxed) >= STRIPE_DIAG_HOT
-                        {
-                            chg = stripe_changes(item.id.0, fresh_stripes.clone());
-                        }
+                        let o = VisitOutcome::of(&mut prepared, b.mode);
                         card.emit_uploads(rec, &[prepared], uploads);
-                        Ok(up)
+                        Ok(o)
                     }
-                    Err(_) => {
-                        mode = None;
-                        card.record_upload(rec, &cur, &subs, uploads)
-                    }
-                }
-            } else {
-                card.record_upload(rec, &cur, &subs, uploads)
-            };
-            TEX_HOOK_STATS.mode_n[mode_index(mode)].fetch_add(1, Relaxed);
-            TEX_HOOK_STATS
-                .after_copy_subs
-                .fetch_add(u64::from(after_copy), Relaxed);
-            match upload_res {
-                Ok(tex::Uploaded {
-                    not_done: rest,
-                    ring_full: full,
-                }) => {
-                    ring_full = full;
-                    self.counts.hook_uploads.fetch_add(1, Relaxed);
-                    let done: Vec<u32> =
-                        subs.iter().copied().filter(|s| !rest.contains(s)).collect();
-                    after_upload(
-                        &t,
-                        &cur,
-                        &done,
-                        compared.as_deref(),
-                        &fresh_hashes,
-                        &hash_skipped,
-                        hash_skipped_b,
-                    );
-                    keep_stripes(&cur, &subs, &done, fresh_stripes, &hash_skipped);
-                    // WP-M20a: first upload of a subresource, or another.
-                    {
-                        let k = t.class.index();
-                        let mut seen = lock(&t.uploaded);
-                        let (mut done, mut bytes, mut reup_bytes) = (0u64, 0u64, 0u64);
-                        for &s in subs.iter().filter(|s| !rest.contains(s)) {
-                            let sb = cur
-                                .desc
-                                .source
-                                .as_ref()
-                                .and_then(|src| src.subresources.get(s as usize))
-                                .map_or(0, |sub| sub.1);
-                            if seen.insert(s) {
-                                self.counts.class_uploads[k].fetch_add(1, Relaxed);
-                            } else {
-                                self.counts.class_reuploads[k].fetch_add(1, Relaxed);
-                                reup_bytes += sb;
-                            }
-                            done += 1;
-                            bytes += sb;
-                        }
-                        // WP-M25: what was uploaded, and the part that went to
-                        // a texture a newer one has superseded.
-                        self.counts.done_subs.fetch_add(done, Relaxed);
-                        self.counts.done_src_bytes.fetch_add(bytes, Relaxed);
-                        let actual_bytes = bytes.saturating_sub(hash_skipped_b);
-                        let actual_reup = reup_bytes.saturating_sub(hash_skipped_b);
-                        if actual_bytes > 0 {
-                            t.last_upload_frame.store(cur_frame, Relaxed);
-                            if actual_reup > 0 {
-                                t.reup_count.fetch_add(1, Relaxed);
-                                TEX_HOOK_STATS.reup_bytes.fetch_add(actual_reup, Relaxed);
-                            }
-                            TEX_HOOK_STATS.items.fetch_add(1, Relaxed);
-                            TEX_HOOK_STATS.bytes.fetch_add(actual_bytes, Relaxed);
-                            if t.superseded() {
-                                TEX_HOOK_STATS.super_bytes.fetch_add(actual_bytes, Relaxed);
-                            }
-                        }
-                        TEX_HOOK_STATS.record_visit(
-                            &t,
-                            &cur,
-                            &Visit {
-                                bytes: actual_bytes,
-                                mode,
-                                skips: hash_skipped.len() as u32,
-                                after_copy,
-                                dirty: item.dirty,
-                                chg,
-                            },
-                            true,
-                        );
-                        if t.superseded() {
-                            self.counts.done_subs_superseded.fetch_add(done, Relaxed);
-                            self.counts
-                                .done_src_bytes_superseded
-                                .fetch_add(bytes, Relaxed);
-                        }
-                    }
-                    if !rest.is_empty() {
-                        self.counts
-                            .hook_not_done
-                            .fetch_add(rest.len() as u64, Relaxed);
-                        // WP-M20b: a subresource with a page nothing maps
-                        // needs no retry: xmem's map of its pages marks the
-                        // texture again (`Engine::mark_textures`). Kept, it
-                        // would be tried at every release for as long as the
-                        // title leaves it unmapped (a streamed texture's finer
-                        // mips: tens of thousands of textures). One on a page
-                        // the card owns stays: those pages come back to the
-                        // CPU with no map event. So does one the ring had no
-                        // room for.
-                        let unmapped = card.unmapped(&cur, &rest);
-                        let rest: Vec<u32> =
-                            rest.into_iter().filter(|s| !unmapped.contains(s)).collect();
-                        if !unmapped.is_empty() {
-                            self.counts
-                                .dropped_unmapped
-                                .fetch_add(unmapped.len() as u64, Relaxed);
-                        }
-                        // Retried at the next release, unless it is released
-                        // by then (the walk checks when it puts `back` into
-                        // the table).
-                        if !rest.is_empty() {
-                            back.entry(item.id).or_default().extend(rest);
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.counts.hook_errors.fetch_add(1, Relaxed);
-                    forget_stripes(&cur, &subs);
-                    tracing::warn!(texture = item.id.0, error = %e, "vk texture upload failed");
+                    Err(_) => card
+                        .record_upload(rec, &b.cur, &b.subs, uploads)
+                        .map(VisitOutcome::plain),
                 }
             }
-            ring_full
-        }
+            None => card
+                .record_upload(rec, &b.cur, &b.subs, uploads)
+                .map(VisitOutcome::plain),
+        };
+        self.finish_visit(card, b, outcome, back)
     }
 
-    /// Collects and re-arms one texture for parallel batch staging.
-    fn prepare_batch_item(&self, card: &dyn TexCard, seq: u64, item: Work) -> Option<BatchItem> {
+    /// The first half of one texture's turn in the release hook's walk, the
+    /// same for the serial walk ([`Self::visit`]) and the batched one
+    /// ([`Self::run_batch`]): its re-arm (or its stale decision), the
+    /// subresources asked, the swap window, the levels the image holds and
+    /// how it is hashed (with its [`tex::Narrow`]s). `None`: nothing to
+    /// upload (released, stale, coalesced into `back`, a texback or
+    /// card-written texture, no subresource).
+    fn begin_visit(
+        &self,
+        card: &dyn TexCard,
+        seq: u64,
+        item: Work,
+        back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+    ) -> Option<BatchItem> {
+        // The table is held only inside `by_id`, not across the upload.
         let Some(t) = self.by_id(item.id) else {
+            // Released, forgotten, or never ours (the plan may be older
+            // than the Release).
             if item.dirty {
                 self.counts.hook_skips.fetch_add(1, Relaxed);
             }
             return None;
         };
-        if item.dirty {
-            self.count_mark(&t);
-            if self.stale_on.load(Relaxed)
-                && self.go_stale(card, &t, &item.subs, &item.ranges, false)
+        // WP-M20b: the source's guard goes back on **before any byte of
+        // it is read** (the detile in the upload below). A store before the
+        // re-arm is in what is read; one after faults and marks the texture
+        // for the next plan. Reading first and re-arming after would lose a
+        // store that lands between the two (the engine's `guard/watch.rs`).
+        // Whether or not the range hits a subresource: the units a fault
+        // opened must be guarded again whatever came of it, or the
+        // texture's later writes go unseen.
+        //
+        // WP-M28 (gated): the one place a superseded texture no slot names
+        // is let go of instead. The re-arm is skipped on purpose: the
+        // title's later stores to it are not seen until a slot names it
+        // again (`on_named_with` queues all of it). What this call popped
+        // (`item.subs`) and the dirty ranges are dropped with it.
+        let coalesce_on = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("VICTORY_VK_TEX_COALESCE_FRAME").map_or(true, |v| v != "0")
+            })
+        };
+        let cur_frame = crate::frame::current() as u32;
+        if coalesce_on
+            && t.sampled_only
+            && !t.copy_src.load(Relaxed)
+            && t.reup_count.load(Relaxed) >= 4
+            && t.last_upload_frame.load(Relaxed) == cur_frame
+        {
+            let mut subs = item.subs;
             {
-                return None;
+                let shape = t.texture();
+                for r in item.ranges {
+                    subs.extend(tex::dirty_subresources(&shape, r));
+                }
+            }
+            if !subs.is_empty() {
+                back.entry(item.id).or_default().extend(subs);
+            }
+            if item.dirty {
+                t.needs_rearm.store(true, Relaxed);
+            }
+            return None;
+        }
+        let rearm_deferred = t.needs_rearm.swap(false, Relaxed);
+        if item.dirty || rearm_deferred {
+            if item.dirty {
+                self.count_mark(&t);
+                if self.stale_on.load(Relaxed)
+                    && self.go_stale(card, &t, &item.subs, &item.ranges, false)
+                {
+                    return None;
+                }
             }
             card.rearm_source(item.id);
             self.counts.src_rearms.fetch_add(1, Relaxed);
-            if keep_card_written() && card_wrote(&t) {
+            // Main 12-03 (runs 1250/1253: the HUD glyphs drawn early in
+            // the load lost, a different set each run; the sky LUTs once
+            // per run): a texture the card wrote (a copy, draw or clear
+            // into it, or a render, depth or storage image) holds bytes
+            // only the card has. The title's memory under it is older, so
+            // a re-upload from it on a CPU store nearby put stale bytes
+            // over the card's. The card's writes win: no re-upload.
+            // `VICTORY_VK_KEEP_CARD_WRITTEN=0`: as before.
+            // A texback texture whose landings the write watch can't
+            // tell from the title's stores ([`BACK_EXEMPT`]): its marks
+            // are ours; the card holds the newer bytes.
+            if item.dirty && t.back_exempt() {
+                let n = BACK_EXEMPT_SKIPS.fetch_add(1, Relaxed) + 1;
+                if n == 1 {
+                    tracing::info!(
+                        id = item.id.0,
+                        class = t.class.name(),
+                        "vk texback: a dirty re-upload over a texture the card writes and texback lands, skipped (first)"
+                    );
+                }
+                return None;
+            }
+            if item.dirty && keep_card_written() && card_wrote(&t) {
                 let n = CARD_WRITTEN_SKIPS.fetch_add(1, Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::info!(
@@ -4755,10 +4835,14 @@ impl Textures {
                 return None;
             }
         }
-        let mut subs = item.subs;
+        // The subresources come from the description (the same for every
+        // image of the texture). vk-reup-narrow: those asked whole are
+        // kept apart from those only the marks (`item.ranges`) name.
+        let whole = item.subs;
+        let mut subs = whole.clone();
         {
             let shape = t.texture();
-            for r in item.ranges {
+            for &r in &item.ranges {
                 subs.extend(tex::dirty_subresources(&shape, r));
             }
         }
@@ -4766,28 +4850,262 @@ impl Textures {
             return None;
         }
         let mut subs: Vec<u32> = subs.into_iter().collect();
+        // The dirty-set rule's window, noted BEFORE the image is taken
+        // (WP-20b): if a swap is pending it will re-mark these on the new
+        // image; if the swap lands between this note and the snapshot
+        // below, the snapshot is the new image and the re-mark is a
+        // harmless repeat; if the entry is already gone, the swap was made
+        // before and the snapshot is the new image.
         self.note_window(item.id, seq, &subs);
         let cur = t.texture();
-        // vk-residency-batch: levels the image does not hold (`visit`'s rule).
+        // vk-residency-batch: the levels the snapshot does not hold are
+        // dropped here, after the window has them (all of them).
         if !drop_unheld(&self.counts, &cur, &mut subs) {
             return None;
         }
-        // Main 12-07: the same content-hash skip as `visit`'s.
-        let mode = hash_decide(card, &t, &cur, &subs);
-        let prev_hashes = mode.map(|_| lock(&cur.hashes).clone());
+        // Main 12-07: a re-upload of bytes the image already holds is
+        // skipped by content hash (`hash_gate`, the section above it);
+        // vk-reup-killer: every upload of an eligible texture is hashed
+        // (`hash_mode`).
+        let (prev_hashes, mode, narrow, prev_stripes, offered) =
+            match hash_decide(card, &t, &cur, &subs) {
+                Some(m) => {
+                    let prev = lock(&cur.hashes).clone();
+                    let kept = if reup_narrow_on() || tex::partial::on() {
+                        lock(&cur.stripes).clone()
+                    } else {
+                        Vec::new()
+                    };
+                    // vk-reup-narrow: the subresources only marks name,
+                    // hashed only where they were marked ([`tex::Narrow`]).
+                    // When every one is, hash first (a skip reads a stripe
+                    // or two) rather than while copying (a skip copies it
+                    // all to find out).
+                    let narrow = if reup_narrow_on() {
+                        narrow_plan(&cur, &subs, &whole, &item.ranges, &kept)
+                    } else {
+                        Vec::new()
+                    };
+                    let m = if m == tex::HashMode::Fused
+                        && !narrow.is_empty()
+                        && narrow.len() == subs.len()
+                    {
+                        TEX_HOOK_STATS.narrow_first.fetch_add(1, Relaxed);
+                        tex::HashMode::First
+                    } else {
+                        m
+                    };
+                    // vk-dirty-stripe-upload: the kept stripes of the large
+                    // subresources asked, for `tex` to stage only what
+                    // changed.
+                    let offered = partial_offer(&t, m);
+                    let prev_stripes = if offered {
+                        partial_stripes(kept, &subs)
+                    } else {
+                        Vec::new()
+                    };
+                    (Some(prev), Some(m), narrow, prev_stripes, offered)
+                }
+                None => (None, None, Vec::new(), Vec::new(), false),
+            };
         Some(BatchItem {
             id: item.id,
             t,
             cur,
             subs,
+            dirty: item.dirty,
+            cur_frame,
             prev_hashes,
             mode,
+            narrow,
+            prev_stripes,
+            offered,
         })
     }
 
-    /// Stages a batch of distinct textures in parallel via `run_parallel`, then
-    /// emits all GPU detiles and `vkCmdCopyBufferToImage2` calls with one set
-    /// of barriers for the whole batch. Returns true if the staging ring filled.
+    /// The second half of one texture's turn (after its upload was
+    /// prepared and emitted, or failed): the image's hashes and kept
+    /// stripes, the counters, and what it leaves pending (into `back`).
+    /// True when the upload's own ring take was refused for room.
+    fn finish_visit(
+        &self,
+        card: &dyn TexCard,
+        b: BatchItem,
+        outcome: Result<VisitOutcome, String>,
+        back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+    ) -> bool {
+        let BatchItem {
+            id,
+            t,
+            cur,
+            subs,
+            dirty,
+            cur_frame,
+            prev_hashes,
+            offered,
+            ..
+        } = b;
+        let o = match outcome {
+            Ok(o) => o,
+            Err(e) => {
+                TEX_HOOK_STATS.mode_n[mode_index(None)].fetch_add(1, Relaxed);
+                self.counts.hook_errors.fetch_add(1, Relaxed);
+                forget_stripes(&cur, &subs);
+                tracing::warn!(texture = id.0, error = %e, "vk texture upload failed");
+                return false;
+            }
+        };
+        let VisitOutcome {
+            up: tex::Uploaded {
+                not_done: rest,
+                ring_full,
+            },
+            mode,
+            fresh_hashes,
+            hash_skipped,
+            hash_skipped_b,
+            after_copy,
+            fresh_stripes,
+            narrow_bytes,
+            narrow_full_bytes,
+            part_subs,
+            part_saved,
+            part_dense,
+        } = o;
+        TEX_HOOK_STATS.mode_n[mode_index(mode)].fetch_add(1, Relaxed);
+        if mode.is_some() {
+            note_partial(&t, offered, part_subs, part_saved, part_dense);
+        }
+        TEX_HOOK_STATS
+            .after_copy_subs
+            .fetch_add(u64::from(after_copy), Relaxed);
+        TEX_HOOK_STATS
+            .narrow_bytes
+            .fetch_add(narrow_bytes, Relaxed);
+        TEX_HOOK_STATS
+            .narrow_full_bytes
+            .fetch_add(narrow_full_bytes, Relaxed);
+        // The hashes compared with, when a hashed prepare went through.
+        let compared = mode.and(prev_hashes.as_deref());
+        let chg = if !fresh_stripes.is_empty() && t.reup_count.load(Relaxed) >= STRIPE_DIAG_HOT {
+            stripe_changes(id.0, fresh_stripes.clone())
+        } else {
+            (0, 0)
+        };
+        self.counts.hook_uploads.fetch_add(1, Relaxed);
+        let done: Vec<u32> = subs.iter().copied().filter(|s| !rest.contains(s)).collect();
+        after_upload(
+            &t,
+            &cur,
+            &done,
+            compared,
+            &fresh_hashes,
+            &hash_skipped,
+            hash_skipped_b,
+        );
+        keep_stripes(&cur, &subs, &done, fresh_stripes, &hash_skipped);
+        // WP-M20a: first upload of a subresource, or another.
+        {
+            let k = t.class.index();
+            let mut seen = lock(&t.uploaded);
+            let (mut n_done, mut bytes, mut reup_bytes) = (0u64, 0u64, 0u64);
+            for &s in &done {
+                let sb = cur
+                    .desc
+                    .source
+                    .as_ref()
+                    .and_then(|src| src.subresources.get(s as usize))
+                    .map_or(0, |sub| sub.1);
+                if seen.insert(s) {
+                    self.counts.class_uploads[k].fetch_add(1, Relaxed);
+                } else {
+                    self.counts.class_reuploads[k].fetch_add(1, Relaxed);
+                    reup_bytes += sb;
+                }
+                n_done += 1;
+                bytes += sb;
+            }
+            drop(seen);
+            // WP-M25: what was uploaded, and the part that went to a
+            // texture a newer one has superseded.
+            self.counts.done_subs.fetch_add(n_done, Relaxed);
+            self.counts.done_src_bytes.fetch_add(bytes, Relaxed);
+            // Skipped, and (vk-dirty-stripe-upload) left out of a partial
+            // subresource: not staged.
+            let unstaged = hash_skipped_b + part_saved;
+            let actual_bytes = bytes.saturating_sub(unstaged);
+            let actual_reup = reup_bytes.saturating_sub(unstaged);
+            if actual_bytes > 0 {
+                t.last_upload_frame.store(cur_frame, Relaxed);
+                if actual_reup > 0 {
+                    t.reup_count.fetch_add(1, Relaxed);
+                    TEX_HOOK_STATS.reup_bytes.fetch_add(actual_reup, Relaxed);
+                }
+                TEX_HOOK_STATS.items.fetch_add(1, Relaxed);
+                TEX_HOOK_STATS.bytes.fetch_add(actual_bytes, Relaxed);
+                if t.superseded() {
+                    TEX_HOOK_STATS.super_bytes.fetch_add(actual_bytes, Relaxed);
+                }
+            }
+            TEX_HOOK_STATS.record_visit(
+                &t,
+                &cur,
+                &Visit {
+                    bytes: actual_bytes,
+                    mode,
+                    skips: hash_skipped.len() as u32,
+                    after_copy,
+                    dirty,
+                    chg,
+                    part: (part_subs, part_dense),
+                },
+                true,
+            );
+            if t.superseded() {
+                self.counts.done_subs_superseded.fetch_add(n_done, Relaxed);
+                self.counts
+                    .done_src_bytes_superseded
+                    .fetch_add(bytes, Relaxed);
+            }
+        }
+        if !rest.is_empty() {
+            self.counts
+                .hook_not_done
+                .fetch_add(rest.len() as u64, Relaxed);
+            // WP-M20b: a subresource with a page nothing maps needs no
+            // retry: xmem's map of its pages marks the texture again
+            // (`Engine::mark_textures`). Kept, it would be tried at every
+            // release for as long as the title leaves it unmapped (a
+            // streamed texture's finer mips: tens of thousands of
+            // textures). One on a page the card owns stays: those pages
+            // come back to the CPU with no map event. So does one the ring
+            // had no room for.
+            let unmapped = card.unmapped(&cur, &rest);
+            let rest: Vec<u32> = rest.into_iter().filter(|s| !unmapped.contains(s)).collect();
+            if !unmapped.is_empty() {
+                self.counts
+                    .dropped_unmapped
+                    .fetch_add(unmapped.len() as u64, Relaxed);
+            }
+            // Retried at the next release, unless it is released by then
+            // (the walk checks when it puts `back` into the table).
+            if !rest.is_empty() {
+                back.entry(id).or_default().extend(rest);
+            }
+        }
+        ring_full
+    }
+
+    /// The batched walk's step (`VICTORY_VK_TEX_PAR`, on): the CPU halves
+    /// of a batch of distinct textures (read, hash, detile into the ring:
+    /// `TexCard::prepare_upload`) on the `vk-par` pool, the biggest first;
+    /// then, on this thread, every card half in batch order with one set of
+    /// barriers for the batch (`emit_uploads`), and each texture's
+    /// [`Self::finish_visit`]. An image on the alias pool is emitted alone
+    /// (its own barriers): its memory is shared with other images, so its
+    /// copies keep the order the serial walk gives them. True if the
+    /// staging ring refused room (the walk stops; what was not started is
+    /// left pending, whole).
     fn run_batch(
         &self,
         card: &dyn TexCard,
@@ -4798,205 +5116,98 @@ impl Textures {
     ) -> bool {
         let n = batch.len();
         let use_gpu_detile = card.gpu_detile_ready(rec);
-        let max_threads: usize = {
-            static N: OnceLock<usize> = OnceLock::new();
-            *N.get_or_init(|| {
-                std::env::var("VICTORY_VK_TEX_PAR_THREADS")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(6)
-            })
-        };
-        let threads = n.min(max_threads.max(1));
+        let threads = n.min(tex_par_threads());
         let slots: Vec<Mutex<Option<Result<tex::PreparedUpload, String>>>> =
             (0..n).map(|_| Mutex::new(None)).collect();
+        // Largest first: one big texture started last would hold the
+        // whole batch up on one thread.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_cached_key(|&i| std::cmp::Reverse(batch[i].bytes()));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let ring_full = AtomicBool::new(false);
-
-        let t_prep = std::time::Instant::now();
-        if threads > 1 {
-            victory_vk::mem::release::run_parallel(threads, |_, _| {
-                loop {
-                    if ring_full.load(Relaxed) {
-                        break;
-                    }
-                    let i = next.fetch_add(1, Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let res = card.prepare_upload(
-                        &batch[i].cur,
-                        &batch[i].subs,
-                        use_gpu_detile,
-                        batch[i].plan(),
-                    );
-                    if matches!(&res, Ok(p) if p.ring_full) {
-                        ring_full.store(true, Relaxed);
-                    }
-                    *lock(&slots[i]) = Some(res);
-                }
-            });
-        } else {
-            for i in 0..n {
+        let prepare_next = || {
+            loop {
                 if ring_full.load(Relaxed) {
                     break;
                 }
-                let res = card.prepare_upload(
-                    &batch[i].cur,
-                    &batch[i].subs,
-                    use_gpu_detile,
-                    batch[i].plan(),
-                );
+                let k = next.fetch_add(1, Relaxed);
+                let Some(&i) = order.get(k) else {
+                    break;
+                };
+                let b = &batch[i];
+                let res = card.prepare_upload(&b.cur, &b.subs, use_gpu_detile, b.plan());
                 if matches!(&res, Ok(p) if p.ring_full) {
                     ring_full.store(true, Relaxed);
                 }
                 *lock(&slots[i]) = Some(res);
             }
+        };
+        let t_prep = std::time::Instant::now();
+        if threads > 1 {
+            victory_vk::mem::release::run_parallel(threads, |_, _| prepare_next());
+        } else {
+            prepare_next();
         }
         TEX_HOOK_STATS
             .prep_ns
             .fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
         TEX_HOOK_STATS.batches.fetch_add(1, Relaxed);
-        TEX_HOOK_STATS.items.fetch_add(n as u64, Relaxed);
 
-        let mut ready: Vec<tex::PreparedUpload> = Vec::with_capacity(n);
-        // (result, fresh hashes, hash-skipped subresources, their bytes,
-        // fresh stripe hashes)
-        type Outcome = (
-            tex::Uploaded,
-            Vec<(u32, u64)>,
-            Vec<u32>,
-            u64,
-            Vec<(u32, Vec<u64>)>,
-        );
-        let mut outcomes: Vec<Option<Result<Outcome, String>>> = Vec::with_capacity(n);
-        for slot in slots {
+        // Per item: not started (`None`), its outcome, or a hashed prepare
+        // that failed (a plain upload is tried, as `visit` does).
+        enum Got {
+            NotStarted,
+            Prepared(VisitOutcome),
+            Retry,
+            Failed(String),
+        }
+        let mut got: Vec<Got> = Vec::with_capacity(n);
+        let mut ready: Vec<(bool, tex::PreparedUpload)> = Vec::with_capacity(n);
+        for (slot, b) in slots.into_iter().zip(&batch) {
             match slot
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
             {
-                None => outcomes.push(None),
+                None => got.push(Got::NotStarted),
                 Some(Ok(mut p)) => {
-                    let up = p.uploaded();
-                    let new_h = std::mem::take(&mut p.new_hashes);
-                    let skipped = std::mem::take(&mut p.hash_skipped);
-                    let skipped_b = p.hash_skipped_bytes;
-                    let stripes = std::mem::take(&mut p.stripe_hashes);
-                    outcomes.push(Some(Ok((up, new_h, skipped, skipped_b, stripes))));
-                    ready.push(p);
+                    got.push(Got::Prepared(VisitOutcome::of(&mut p, b.mode)));
+                    ready.push((b.cur.alias().is_some(), p));
                 }
-                Some(Err(e)) => outcomes.push(Some(Err(e))),
+                Some(Err(_)) if b.mode.is_some() => got.push(Got::Retry),
+                Some(Err(e)) => got.push(Got::Failed(e)),
             }
         }
 
         let t_emit = std::time::Instant::now();
-        if !ready.is_empty() {
-            card.emit_uploads(rec, &ready, uploads);
-        }
+        emit_grouped(card, rec, ready, uploads);
         TEX_HOOK_STATS
             .emit_ns
             .fetch_add(t_emit.elapsed().as_nanos() as u64, Relaxed);
 
         let t_post = std::time::Instant::now();
-        for (entry, outcome) in batch.into_iter().zip(outcomes) {
-            match outcome {
-                None => {
-                    // Not started because another worker hit `ring_full`.
-                    back.entry(entry.id).or_default().extend(entry.subs);
+        let mut full = ring_full.load(Relaxed);
+        for (b, g) in batch.into_iter().zip(got) {
+            let outcome = match g {
+                Got::NotStarted => {
+                    // Its marks were taken with this ask: it waits whole
+                    // (and so loses its kept stripes, as `settle_stripes`
+                    // does for a subresource asked and not done).
+                    forget_stripes(&b.cur, &b.subs);
+                    back.entry(b.id).or_default().extend(b.subs.iter().copied());
+                    continue;
                 }
-                Some(Ok((
-                    tex::Uploaded { not_done: rest, .. },
-                    new_hashes,
-                    hash_skipped,
-                    hash_skipped_b,
-                    fresh_stripes,
-                ))) => {
-                    let done: Vec<u32> = entry
-                        .subs
-                        .iter()
-                        .copied()
-                        .filter(|s| !rest.contains(s))
-                        .collect();
-                    after_upload(
-                        &entry.t,
-                        &entry.cur,
-                        &done,
-                        entry.prev_hashes.as_deref(),
-                        &new_hashes,
-                        &hash_skipped,
-                        hash_skipped_b,
-                    );
-                    keep_stripes(&entry.cur, &entry.subs, &done, fresh_stripes, &hash_skipped);
-                    self.counts.hook_uploads.fetch_add(1, Relaxed);
-                    let entry_bytes: u64;
-                    let mut entry_reup_bytes = 0u64;
-                    {
-                        let k = entry.t.class.index();
-                        let mut seen = lock(&entry.t.uploaded);
-                        let (mut done, mut bytes) = (0u64, 0u64);
-                        for &s in entry.subs.iter().filter(|s| !rest.contains(s)) {
-                            let sub_b = entry
-                                .cur
-                                .desc
-                                .source
-                                .as_ref()
-                                .and_then(|src| src.subresources.get(s as usize))
-                                .map_or(0, |sub| sub.1);
-                            if seen.insert(s) {
-                                self.counts.class_uploads[k].fetch_add(1, Relaxed);
-                            } else {
-                                self.counts.class_reuploads[k].fetch_add(1, Relaxed);
-                                entry_reup_bytes += sub_b;
-                            }
-                            done += 1;
-                            bytes += sub_b;
-                        }
-                        entry_bytes = bytes.saturating_sub(hash_skipped_b);
-                        self.counts.done_subs.fetch_add(done, Relaxed);
-                        self.counts.done_src_bytes.fetch_add(entry_bytes, Relaxed);
-                        if entry.t.superseded() {
-                            self.counts.done_subs_superseded.fetch_add(done, Relaxed);
-                            self.counts
-                                .done_src_bytes_superseded
-                                .fetch_add(entry_bytes, Relaxed);
-                            TEX_HOOK_STATS.super_bytes.fetch_add(entry_bytes, Relaxed);
-                        }
-                    }
-                    if entry_bytes > 0 {
-                        TEX_HOOK_STATS.bytes.fetch_add(entry_bytes, Relaxed);
-                        TEX_HOOK_STATS
-                            .reup_bytes
-                            .fetch_add(entry_reup_bytes.saturating_sub(hash_skipped_b), Relaxed);
-                        TEX_HOOK_STATS.record_tex(&entry.t, &entry.cur, entry_bytes);
-                    }
-                    if !rest.is_empty() {
-                        self.counts
-                            .hook_not_done
-                            .fetch_add(rest.len() as u64, Relaxed);
-                        let unmapped = card.unmapped(&entry.cur, &rest);
-                        let rest: Vec<u32> =
-                            rest.into_iter().filter(|s| !unmapped.contains(s)).collect();
-                        if !unmapped.is_empty() {
-                            self.counts
-                                .dropped_unmapped
-                                .fetch_add(unmapped.len() as u64, Relaxed);
-                        }
-                        if !rest.is_empty() {
-                            back.entry(entry.id).or_default().extend(rest);
-                        }
-                    }
-                }
-                Some(Err(e)) => {
-                    self.counts.hook_errors.fetch_add(1, Relaxed);
-                    forget_stripes(&entry.cur, &entry.subs);
-                    tracing::warn!(texture = entry.id.0, error = %e, "vk texture upload failed");
-                }
-            }
+                Got::Prepared(o) => Ok(o),
+                Got::Retry => card
+                    .record_upload(rec, &b.cur, &b.subs, uploads)
+                    .map(VisitOutcome::plain),
+                Got::Failed(e) => Err(e),
+            };
+            full |= self.finish_visit(card, b, outcome, back);
         }
         TEX_HOOK_STATS
             .post_ns
             .fetch_add(t_post.elapsed().as_nanos() as u64, Relaxed);
-        ring_full.load(Relaxed)
+        full
     }
 
     /// The `ReleaseHook` (`submit::ReleaseHook`): `Prepared::dirty_textures`

@@ -493,3 +493,232 @@ fn a_marked_re_upload_is_narrowed_to_its_mark_and_hashes_first_even_after_a_miss
     assert!(card.narrows.lock().unwrap().last().unwrap().is_empty());
     assert_eq!(kept(&a), vec![0, 1]);
 }
+
+// ---- vk-tex-hook-opt: the batched walk (`VICTORY_VK_TEX_PAR`) ----
+
+/// Runs `f` with the walk this thread's hook takes: batched (`par`) on
+/// `threads` threads, or serial.
+fn walk<R>(par: bool, threads: usize, f: impl FnOnce() -> R) -> R {
+    TEX_PAR_TEST.with(|c| c.set(Some(par)));
+    TEX_PAR_THREADS_TEST.with(|c| c.set(Some(threads)));
+    let r = f();
+    TEX_PAR_TEST.with(|c| c.set(None));
+    TEX_PAR_THREADS_TEST.with(|c| c.set(None));
+    r
+}
+
+/// `a_re_upload_of_unchanged_bytes_is_skipped_and_a_change_is_not`'s steps:
+/// the modes, the uploads to the image, and the miss streak at the end.
+fn skip_scenario() -> (Vec<tex::HashMode>, Vec<Vec<u32>>, u32) {
+    let (t, card, a) = hashing();
+    for _ in 0..3 {
+        mark(&t, &a, 0);
+    }
+    card.digests.lock().unwrap().insert(0, 42);
+    mark(&t, &a, 0);
+    mark(&t, &a, 0);
+    card.digests.lock().unwrap().insert(0, 43);
+    mark(&t, &a, 0);
+    mark(&t, &a, 0);
+    mark(&t, &a, 1);
+    mark(&t, &a, 1);
+    (
+        modes(&card),
+        uploads_to(&card, image_of(&a)),
+        a.hash_misses.load(Relaxed),
+    )
+}
+
+/// The batched walk hashes, skips and settles each texture exactly as the
+/// serial one: same modes, same uploads, same streak (it shares
+/// `begin_visit` / `finish_visit` with it).
+#[test]
+fn the_batched_walk_hashes_and_skips_as_the_serial_one() {
+    let serial = walk(false, 1, skip_scenario);
+    assert_eq!(serial.1.len(), 4, "{serial:?}");
+    for threads in [1, 4] {
+        assert_eq!(walk(true, threads, skip_scenario), serial, "{threads} threads");
+    }
+}
+
+/// vk-reup-narrow through the batched walk: the plan reaches the card
+/// (`prepare_batch_item` used to pass no `Narrow` and never upgrade a
+/// `Fused` re-upload to `First`), and the narrow counters move.
+#[test]
+fn the_batched_walk_narrows_marked_re_uploads_as_the_serial_one() {
+    use tex::HashMode::*;
+    if !reup_narrow_on() {
+        return;
+    }
+    let run = || {
+        let (t, card, a) = hashing();
+        card.stripe_count.store(4, Relaxed);
+        mark(&t, &a, 0);
+        mark(&t, &a, 0);
+        card.digests.lock().unwrap().insert(0, 42);
+        mark(&t, &a, 0);
+        mark(&t, &a, 0);
+        let narrows: Vec<usize> = card.narrows.lock().unwrap().iter().map(Vec::len).collect();
+        (modes(&card), narrows, uploads_to(&card, image_of(&a)).len())
+    };
+    let serial = walk(false, 1, run);
+    assert_eq!(serial.0, vec![CopyOnly, First, First, First]);
+    assert_eq!(serial.1, vec![0, 1, 1, 1], "every re-upload narrowed");
+    let first0 = TEX_HOOK_STATS.narrow_first.load(Relaxed);
+    assert_eq!(walk(true, 2, run), serial);
+    assert!(
+        TEX_HOOK_STATS.narrow_first.load(Relaxed) > first0,
+        "the batched walk upgrades a narrowed Fused to First"
+    );
+}
+
+/// A texback texture whose marks are ours ([`BACK_EXEMPT`]) is not
+/// re-uploaded by the batched walk either (`prepare_batch_item` used to
+/// upload it: the card's newer bytes overwritten by the landed ones).
+#[test]
+fn the_batched_walk_skips_a_back_exempt_textures_marks() {
+    walk(true, 4, || {
+        let (t, card, a) = hashing();
+        mark(&t, &a, 0);
+        assert_eq!(uploads_to(&card, image_of(&a)).len(), 1);
+        a.set_back_exempt();
+        let before = BACK_EXEMPT_SKIPS.load(Relaxed);
+        card.digests.lock().unwrap().insert(0, 77);
+        mark(&t, &a, 0);
+        assert_eq!(
+            uploads_to(&card, image_of(&a)).len(),
+            1,
+            "an exempt texture's marks upload nothing"
+        );
+        assert!(BACK_EXEMPT_SKIPS.load(Relaxed) > before);
+    });
+}
+
+/// A hot texture already uploaded this frame is coalesced by the batched
+/// walk as by the serial one: its marks wait in `pending` (re-armed later),
+/// nothing is staged twice in a frame.
+#[test]
+fn the_batched_walk_coalesces_a_hot_texture_within_a_frame() {
+    walk(true, 2, || {
+        let (t, card, a) = hashing();
+        for k in 0..6 {
+            card.digests.lock().unwrap().insert(0, 100 + k);
+            mark(&t, &a, 0);
+        }
+        let n = uploads_to(&card, image_of(&a)).len();
+        assert_eq!(n, 6);
+        assert!(a.reup_count.load(Relaxed) >= 4);
+        // The same frame: the next mark waits.
+        card.digests.lock().unwrap().insert(0, 200);
+        t.on_release_with(
+            &rec(),
+            &[(a.texture_id(), sub_range(&a, 0))],
+            &mut Vec::new(),
+        );
+        assert_eq!(uploads_to(&card, image_of(&a)).len(), n, "coalesced");
+        assert!(a.needs_rearm.load(Relaxed));
+        assert!(lock(&t.table).pending.contains_key(&a.texture_id()));
+        // Another frame: uploaded, and re-armed then.
+        a.last_upload_frame.store(u32::MAX, Relaxed);
+        t.on_release_with(&rec(), &[], &mut Vec::new());
+        assert_eq!(uploads_to(&card, image_of(&a)).len(), n + 1);
+        assert!(!a.needs_rearm.load(Relaxed));
+    });
+}
+
+/// Many textures in one release: one batch, prepared on several threads,
+/// emitted in one `emit_uploads` call, each texture settled on its own
+/// (all skipped when unchanged, all uploaded when changed).
+#[test]
+fn a_batch_of_many_textures_is_prepared_in_parallel_and_emitted_once() {
+    walk(true, 4, || {
+        let (t, card) = setup();
+        card.hashing.store(true, Relaxed);
+        let xs: Vec<_> = (1..=24)
+            .map(|n| {
+                t.get_or_create(key(n), &plain(256, 256, RGBA8, MIPS), addr(n))
+                    .expect("create")
+            })
+            .collect();
+        let release = || {
+            for x in &xs {
+                x.last_upload_frame.store(u32::MAX, Relaxed);
+            }
+            let marks: Vec<_> = xs.iter().map(|x| (x.texture_id(), sub_range(x, 0))).collect();
+            card.emits.lock().unwrap().clear();
+            t.on_release_with(&rec(), &marks, &mut Vec::new());
+            card.emits.lock().unwrap().clone()
+        };
+        assert_eq!(release(), vec![24], "one batch, one emit");
+        let staged = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
+        assert_eq!(staged(&card), 24);
+        // Unchanged: every one skipped by its own hash.
+        release();
+        assert_eq!(staged(&card), 24);
+        for x in &xs {
+            assert_eq!(x.hash_misses.load(Relaxed), 0);
+        }
+        // Changed: every one staged again.
+        card.digests.lock().unwrap().insert(0, 9);
+        release();
+        assert_eq!(staged(&card), 48);
+        for x in &xs {
+            assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0], vec![0]]);
+        }
+    });
+}
+
+/// The ring runs out inside a batch: the textures not started (and the
+/// rest of the one cut) wait in `pending`, whole, and the walk stops; the
+/// next release with room uploads them, each exactly once overall.
+#[test]
+fn a_batch_cut_by_a_full_ring_leaves_the_rest_pending() {
+    walk(true, 1, || {
+        let (t, card) = setup();
+        card.hashing.store(true, Relaxed);
+        let xs: Vec<_> = (1..=12)
+            .map(|n| {
+                t.get_or_create(key(n), &plain(256, 256, RGBA8, MIPS), addr(n))
+                    .expect("create")
+            })
+            .collect();
+        *card.ring_room.lock().unwrap() = Some(3);
+        let marks: Vec<_> = xs.iter().map(|x| (x.texture_id(), sub_range(x, 0))).collect();
+        t.on_release_with(&rec(), &marks, &mut Vec::new());
+        let done = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
+        assert_eq!(done(&card), 3, "three fit");
+        assert!(card.ring_refusals.load(Relaxed) >= 1);
+        let waiting = lock(&t.table).pending.len();
+        assert_eq!(waiting, 9, "the rest wait");
+        *card.ring_room.lock().unwrap() = None;
+        t.on_release_with(&rec(), &[], &mut Vec::new());
+        assert_eq!(done(&card), 12);
+        assert!(lock(&t.table).pending.is_empty());
+        for x in &xs {
+            assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0]], "once each");
+        }
+    });
+}
+
+/// The emit's cut: an image on the alias pool alone, the plain ones
+/// between them together, in order.
+#[test]
+fn an_aliased_image_is_emitted_alone_and_the_rest_in_runs() {
+    assert_eq!(emit_runs(&[]), Vec::<std::ops::Range<usize>>::new());
+    assert_eq!(emit_runs(&[false, false, false]), vec![0..3]);
+    assert_eq!(emit_runs(&[true]), vec![0..1]);
+    assert_eq!(
+        emit_runs(&[false, true, false, false, true, true]),
+        vec![0..1, 1..2, 2..4, 4..5, 5..6]
+    );
+}
+
+/// A class C source (read on the card: no CPU hash) gets no hash mode
+/// (run 1882's glyph caches showed `hm=First` with nothing ever hashed).
+#[test]
+fn a_class_c_source_is_never_hashed() {
+    use crate::vk_heap::SourceClass as S;
+    for c in S::ALL {
+        assert_eq!(hash_class_ok(c), c != S::ClassC, "{c:?}");
+    }
+}
