@@ -541,8 +541,9 @@ static QSUB_CALL_NS: AtomicU64 = AtomicU64::new(0);
 static QSUB_COUNT: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `[host waits for a pending command buffer, ns waited, batches split for
-/// a command buffer carried twice]` (no `SIMULTANEOUS_USE`, the 10 s line).
-static SIM_DIAG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// a command buffer carried twice, executions held in the FIFO for their
+/// last one on the queue]` (no `SIMULTANEOUS_USE`, the 10 s line).
+static SIM_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `VICTORY_VK_MERGE_INFOS=0`: one submit info (and one timeline signal)
 /// per item, as before 12-10 (`Shared::release`).
@@ -650,7 +651,7 @@ fn maybe_log_submit_sub() {
                 std::array::from_fn(|k| QSUB_COUNT[q][k].swap(0, Ordering::Relaxed))
             });
             let rn: [u64; 3] = std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
-            let sd: [u64; 3] = std::array::from_fn(|k| SIM_DIAG[k].swap(0, Ordering::Relaxed));
+            let sd: [u64; 4] = std::array::from_fn(|k| SIM_DIAG[k].swap(0, Ordering::Relaxed));
             let cd3: [u64; 3] = std::array::from_fn(|k| {
                 crate::mem::staging::CARD_DIAG[k].swap(0, Ordering::Relaxed)
             });
@@ -691,6 +692,7 @@ fn maybe_log_submit_sub() {
                 sim_wait_n = sd[0],
                 sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
                 sim_split_n = sd[2],
+                sim_hold_n = sd[3],
                 // GPU detile rows on the card: pieces, MB, refusals.
                 detile_vram = %format_args!(
                     "on={} n={} mb={:.0} refused={}",
@@ -790,6 +792,10 @@ struct ExecInner {
     /// ([`crate::list::simultaneous_use`]) a command buffer must not be
     /// handed again before that value completes (`Shared::release`).
     pend: [AtomicU64; 3],
+    /// Per queue: the value reserved for its last segment by its latest
+    /// execution there (`Submitter::execute`): a later execution on the same
+    /// queue is held until it completes ([`Cond::Done`]).
+    resv: [AtomicU64; 3],
 }
 
 impl Executable {
@@ -1230,6 +1236,7 @@ impl Shared {
                 !read || holds(&w, u64::from_le_bytes(raw))
             }
             Cond::Fence { slot, value } => slot.value() >= value,
+            Cond::Done { queue, value } => self.done[queue].load(Ordering::Acquire) >= value,
         }
     }
 
@@ -1904,6 +1911,13 @@ impl Shared {
                     ),
                     Some(crate::submit_core::Key::Fence(slot.id, slot.generation)),
                 ),
+                Some(Cond::Done { queue, value }) => (
+                    format!(
+                        "queue {queue} completed {value} (a pending command buffer): done {}",
+                        self.done[queue].load(Ordering::Acquire)
+                    ),
+                    None,
+                ),
                 None => ("no wait".into(), None),
             };
             let known = key.map(|k| st.core.known(k).to_vec()).unwrap_or_default();
@@ -2275,6 +2289,7 @@ impl Submitter {
             staging: self.sh.staging.get().cloned(),
             last: Mutex::new(None),
             pend: Default::default(),
+            resv: Default::default(),
         }))
     }
 
@@ -2314,8 +2329,23 @@ impl Submitter {
                         .collect(),
                 })
                 .collect();
-            match st.core.submit_list(qi, segs, now) {
-                Some((id, _)) => {
+            // No SIMULTANEOUS_USE: an execution of the same list still
+            // pending on this queue (or held ahead of this one) holds this
+            // one in the FIFO until it completes, off the title's thread
+            // (`sim_hold`); `release` waits on the host only for one on
+            // another queue (`sim_wait`).
+            let after = if crate::list::simultaneous_use() {
+                None
+            } else {
+                let v = exec.0.resv[qi].load(Ordering::Acquire);
+                (v > sh.done[qi].load(Ordering::Acquire)).then_some(v)
+            };
+            match st.core.submit_list_after(qi, segs, now, after) {
+                Some((id, last)) => {
+                    if after.is_some() {
+                        SIM_DIAG[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    exec.0.resv[qi].store(last, Ordering::Release);
                     st.lists.insert(id, ListRec { rec: exec, frame });
                 }
                 // Nothing to run: this execution's hold just goes (an
@@ -3504,9 +3534,10 @@ mod tests {
     fn vk_gpu_a_list_executed_again_while_pending_waits_and_merges_infos() {
         // vk-submit-gpu-bubble (12-10): without SIMULTANEOUS_USE (the rig's
         // command buffers have no flag, as the recorder's by default) a list
-        // executed twice in one call splits the batch, and executed again
-        // while its last execution is pending waits on the host first; VVL
-        // finds no pending command buffer handed again. Lists with no wait
+        // executed again while its last execution on the queue is pending
+        // (twice in one call, or again at once) is held in the FIFO until
+        // that one completes; VVL finds no pending command buffer handed
+        // again. Lists with no wait
         // and no value write share submit infos.
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -3546,19 +3577,19 @@ mod tests {
         let l = r.list(dev, vec![(None, vec![write], &fill)]);
         let ex = r.s.executable(l, None);
         let sim = crate::list::simultaneous_use();
-        let split0 = SIM_DIAG[2].load(Ordering::Relaxed);
+        let hold0 = SIM_DIAG[3].load(Ordering::Relaxed);
         let e1 =
             r.s.execute(dev, QueueKind::Graphics, vec![ex.clone(), ex.clone()], 0)
                 .unwrap();
-        if !sim {
-            assert!(
-                SIM_DIAG[2].load(Ordering::Relaxed) > split0,
-                "the same command buffer twice in one batch splits it"
-            );
-        }
         let e2 =
             r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
                 .unwrap();
+        if !sim {
+            assert!(
+                SIM_DIAG[3].load(Ordering::Relaxed) >= hold0 + 2,
+                "the second and third executions are held for the one before"
+            );
+        }
         assert!(r.h.wait_epoch(e1, 5 * SECOND).unwrap());
         assert!(r.h.wait_epoch(e2, 5 * SECOND).unwrap());
         assert_eq!(r.get(4), 3);
