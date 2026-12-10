@@ -28,6 +28,7 @@ pub mod after_scripts;
 mod console_insn;
 mod crash;
 pub mod heap_feed_hook;
+pub mod mips_tex_hooks;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;

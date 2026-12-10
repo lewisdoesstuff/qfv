@@ -356,7 +356,7 @@ fn extent(src: &victory_vk::tex::Source) -> (u64, u64) {
 fn owner(tex: &VkTexture) -> usize {
     match tex.key() {
         TexKey::Resource(at) => at,
-        TexKey::Placed { .. } => 0,
+        TexKey::Placed { .. } | TexKey::Handle(_) => 0,
     }
 }
 

@@ -4036,6 +4036,13 @@ impl Drop for Resource {
                 },
                 || {},
             );
+            // An object at a loaded handle of the engine hooks names it no
+            // more (`vk_tex::mips::object_gone`; its texture is the
+            // handle's).
+            let data = self.data() as u64;
+            if crate::vk_tex::mips::is_handle(data) {
+                crate::vk_tex::mips::object_gone(data);
+            }
             return;
         }
         // Out of the table of textures first: the sweep looks at the ones
@@ -4207,6 +4214,21 @@ pub(crate) extern "system" fn create_at_address(
     };
     if address == 0 {
         return E_INVALIDARG;
+    }
+    // The engine hooks' handles (`vk_tex::mips`): at a mip handle, success
+    // with no object (its views are the handle's); at a loaded handle, an
+    // object that names the handle until its last Release.
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::vk_tex::mips::is_handle(address) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        if let crate::vk_tex::mips::AtHandle::Mip = crate::vk_tex::mips::object_asked(address, &words) {
+            if !out.is_null() {
+                // SAFETY: the title's out pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return S_OK;
+        }
     }
     tracing::debug!(
         address = format_args!("{address:#x}"),
