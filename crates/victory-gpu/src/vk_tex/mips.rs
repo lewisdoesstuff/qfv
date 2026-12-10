@@ -1676,12 +1676,29 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
             true
         }
     });
-    if known {
-        let _ = texture(handle);
-    }
+    let live = if known { texture(handle) } else { None };
     if slot != 0 {
+        // Wave 11B: the record the slot holds already, still showing the
+        // handle's live texture: nothing to store or translate again.
+        if let Some(t) = live.as_deref()
+            && same_view_on()
+            && crate::descriptor::placed_srv_unchanged(resource, desc, slot, t.id())
+        {
+            SAME_VIEWS.fetch_add(1, Relaxed);
+            return;
+        }
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
     }
+}
+
+/// Wave 11B: views of a handle written over the record their slot held
+/// already ([`view`]), since launch.
+static SAME_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// Wave 11B: `VICTORY_VK_MIPS_SAME_VIEW` (default on; `0`: every view of a
+/// handle is stored and translated, as before). Lap-flippable.
+fn same_view_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_SAME_VIEW", on)
 }
 
 /// The texture of `handle`; none for a handle with no image yet, whose
@@ -2347,6 +2364,50 @@ fn effective_kept_cap() -> u64 {
     }
 }
 
+/// Wave 11B: `VICTORY_VK_KEPT_TRIM_GENTLE` (default on; `0`: the trim of
+/// fd3c13797, [`next_kept_cap`]). Run 2034 (house pan): one tick under
+/// pressure took `pressure.max(256 MiB)` off (~917 MiB at once, the whole gap
+/// between the residency watermarks), kept fell 1536 -> 571 MB, the title
+/// read its levels again (disk 1.9 -> 3.8 GB a segment) and `dstorage` took
+/// 11-26 ms a frame more. Gentle: [`KEPT_TRIM_GENTLE_STEP`] a tick, not
+/// under [`KEPT_TRIM_GENTLE_FLOOR`] unless the pressure has held for
+/// [`KEPT_TRIM_PERSIST_TICKS`] ticks in a row (then [`KEPT_TRIM_FLOOR_BYTES`]).
+/// Lap-flippable.
+fn kept_trim_gentle_on() -> bool {
+    crate::toggled!("VICTORY_VK_KEPT_TRIM_GENTLE", on)
+}
+
+/// The gentle trim's step down a tick under pressure.
+const KEPT_TRIM_GENTLE_STEP: u64 = 128 << 20;
+/// The gentle trim's floor while the pressure is a blip.
+const KEPT_TRIM_GENTLE_FLOOR: u64 = 768 << 20;
+/// Ticks under pressure in a row (500 ms each) before the gentle trim may go
+/// under [`KEPT_TRIM_GENTLE_FLOOR`].
+const KEPT_TRIM_PERSIST_TICKS: u32 = 6;
+/// Ticks under pressure in a row so far (0 after a tick without).
+static KEPT_TRIM_PRESSURED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`next_kept_cap`] with the gentle trim: `pressured` is the number of
+/// ticks in a row under pressure, this one included.
+fn next_kept_cap_gentle(
+    cur_cap: u64,
+    max_cap: u64,
+    kept_bytes: u64,
+    pressure_bytes: u64,
+    pressured: u32,
+) -> u64 {
+    if pressure_bytes == 0 {
+        return next_kept_cap(cur_cap, max_cap, kept_bytes, 0);
+    }
+    let floor = max_cap.min(if pressured >= KEPT_TRIM_PERSIST_TICKS {
+        KEPT_TRIM_FLOOR_BYTES
+    } else {
+        KEPT_TRIM_GENTLE_FLOOR
+    });
+    let base = cur_cap.min(max_cap).min(kept_bytes);
+    base.saturating_sub(KEPT_TRIM_GENTLE_STEP).max(floor)
+}
+
 fn next_kept_cap(cur_cap: u64, max_cap: u64, kept_bytes: u64, pressure_bytes: u64) -> u64 {
     let floor = max_cap.min(KEPT_TRIM_FLOOR_BYTES);
     if pressure_bytes > 0 {
@@ -2381,14 +2442,21 @@ pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64) {
     let max_cap = kept_cap();
     let cur = KEPT_DYNAMIC_CAP.load(Relaxed).min(max_cap);
     if pressure_bytes == 0 {
+        KEPT_TRIM_PRESSURED.store(0, Relaxed);
         if cur < max_cap {
             let next = next_kept_cap(cur, max_cap, 0, 0);
             KEPT_DYNAMIC_CAP.store(next, Relaxed);
         }
         return;
     }
+    let pressured = KEPT_TRIM_PRESSURED.fetch_add(1, Relaxed).saturating_add(1);
+    let gentle = kept_trim_gentle_on();
     with_mips(|m| {
-        let next = next_kept_cap(cur, max_cap, m.store.kept_bytes, pressure_bytes);
+        let next = if gentle {
+            next_kept_cap_gentle(cur, max_cap, m.store.kept_bytes, pressure_bytes, pressured)
+        } else {
+            next_kept_cap(cur, max_cap, m.store.kept_bytes, pressure_bytes)
+        };
         KEPT_DYNAMIC_CAP.store(next, Relaxed);
         m.store.trim(next);
     });
@@ -2864,9 +2932,9 @@ pub(crate) fn line() -> String {
     });
     format!(
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
-         found={} stored={} kept={} kept_mb={} kept_dropped={} items={} shows={} uploaded={} retries={} \
-         views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} pool_misses={} \
-         pooled_mb={} premises={:?}",
+         found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
+         retries={} views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} \
+         pool_misses={} pooled_mb={} same_views={} premises={:?}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -2880,6 +2948,7 @@ pub(crate) fn line() -> String {
         stored,
         kept,
         kept_mb,
+        effective_kept_cap() >> 20,
         KEPT_DROPPED.load(Relaxed),
         ITEMS.load(Relaxed),
         SHOWS.load(Relaxed),
@@ -2894,6 +2963,7 @@ pub(crate) fn line() -> String {
         POOL_HITS.load(Relaxed),
         POOL_MISSES.load(Relaxed),
         pooled_bytes() >> 20,
+        SAME_VIEWS.load(Relaxed),
         p,
     )
 }
@@ -2988,6 +3058,64 @@ mod tests {
         let c3 = next_kept_cap(c2, max, 512 << 20, 0);
         assert_eq!(c3, (512 + 64) << 20);
         assert_eq!(next_kept_cap(max, max, max, 0), max);
+    }
+
+    // Wave 11B: the gentle trim steps 128 MiB a tick whatever the pressure,
+    // holds 768 MiB while the pressure is a blip and goes to 512 MiB only
+    // after it has held for the persist ticks; recovery is as before.
+    #[test]
+    fn kept_cap_gentle_trim_steps_and_holds_its_floor() {
+        let max: u64 = 1536 << 20;
+        // Run 2034's tick: ~917 MiB pressure, 1536 MiB kept: one step only.
+        let c1 = next_kept_cap_gentle(max, max, max, 917 << 20, 1);
+        assert_eq!(c1, (1536 - 128) << 20);
+        // Kept under the cap: the step is from what is kept.
+        assert_eq!(
+            next_kept_cap_gentle(max, max, 1200 << 20, 917 << 20, 2),
+            (1200 - 128) << 20
+        );
+        // A blip never goes under 768 MiB...
+        let mut c = max;
+        for tick in 1..KEPT_TRIM_PERSIST_TICKS {
+            c = next_kept_cap_gentle(c, max, c, 917 << 20, tick);
+        }
+        assert!(c >= 768 << 20);
+        assert_eq!(
+            next_kept_cap_gentle(800 << 20, max, 800 << 20, 917 << 20, 1),
+            768 << 20
+        );
+        // ...held pressure may reach 512 MiB, never less.
+        assert_eq!(
+            next_kept_cap_gentle(
+                768 << 20,
+                max,
+                768 << 20,
+                917 << 20,
+                KEPT_TRIM_PERSIST_TICKS
+            ),
+            640 << 20
+        );
+        assert_eq!(
+            next_kept_cap_gentle(
+                600 << 20,
+                max,
+                600 << 20,
+                917 << 20,
+                KEPT_TRIM_PERSIST_TICKS + 3
+            ),
+            512 << 20
+        );
+        // No pressure: +64 MiB a tick, as before.
+        assert_eq!(
+            next_kept_cap_gentle(768 << 20, max, 0, 0, 0),
+            (768 + 64) << 20
+        );
+        // A cap under the floor (a small VICTORY_VK_KEPT_MIPS_MB) is the floor.
+        let small: u64 = 256 << 20;
+        assert_eq!(
+            next_kept_cap_gentle(small, small, small, 917 << 20, 1),
+            small
+        );
     }
 
     #[test]

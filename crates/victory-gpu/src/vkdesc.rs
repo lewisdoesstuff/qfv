@@ -1133,6 +1133,37 @@ pub(crate) fn mirror(heap: &Heap, index: u32, handle: u64) {
     mirror_words(heap, index, crate::descriptor::record_words(handle));
 }
 
+/// Wave 11B (`descriptor::placed_srv_unchanged`): whether view slot `index`
+/// of `heap` names texture `texture_id` now as a sampled image and nothing
+/// else (no pin, texel descriptor, record or acceleration structure): the
+/// reverse map's lock-free id ([`slot_tex`]: set by `Rev::set` under the
+/// shard lock, cleared by every removal and by the key's drop) is the
+/// texture's, so the slot holds that texture's descriptor for the record it
+/// was written with, and every swap of the texture re-points it. Its use is
+/// stamped as a write of the record would (WP-M17). False for a slot past
+/// the title's, or of a heap vk does not claim.
+pub(crate) fn same_record_holds(heap: &Heap, index: u32, texture_id: u64) -> bool {
+    if heap.samplers() || !claimed(heap as *const Heap as usize, false) {
+        return false;
+    }
+    let Ok(id) = u32::try_from(texture_id) else {
+        return false;
+    };
+    let Some(meta) = table(false).slots.get(index as usize) else {
+        return false;
+    };
+    let raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+    if kind_from(raw) != Some(NullKind::SampledImage)
+        || raw & (HAS_TITLE | HAS_TEXEL | HAS_REC | HAS_ACCEL) != 0
+        || id == 0
+        || meta.tex.load(std::sync::atomic::Ordering::Acquire) != id
+    {
+        return false;
+    }
+    crate::vk_tex::note_use(victory_mem::TextureId(id), crate::frame::current() as u32);
+    true
+}
+
 /// [`mirror`] by handle (`HostHeap::mirror_title`'s way in).
 pub(crate) fn mirror_handle(handle: u64) {
     crate::descriptor::mirror(handle);
@@ -1271,6 +1302,8 @@ pub(crate) fn sync_page_fast(
     let xlat2_tex = xlat2 && xlat2_tex_on();
     // vk-desc-micro-opt: the wide apply (pinned, image and texel slots).
     let xlat_wide = xlat_wide_now();
+    // Wave 11B: kept typed views are applied (off: a miss).
+    let texel_keep = xlat_ok && xlat2_texel_on();
     if xlat2 && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
@@ -1527,6 +1560,11 @@ pub(crate) fn sync_page_fast(
                             ask_tex = false;
                             missed = Some(xlat2::MISS_BY_WHY);
                         }
+                        // Wave 11B: a typed view with its switch off.
+                        Ok(x) if x.texel.is_some() && !texel_keep => {
+                            ask_tex = false;
+                            missed = Some(xlat2::MISS_BY_WHY);
+                        }
                         Ok(x) if crate::descriptor::record_still_names(words) => {
                             ask_tex = false;
                             let t_named = st_now();
@@ -1619,6 +1657,7 @@ pub(crate) fn sync_page_fast(
             if xlat_ok_before(before_raw, xlat_wide)
                 && let Ok(Some(x)) = XLAT.try_with(|c| c.borrow().get(owner, key))
                 && (xlat_wide || x.raw & HAS_TITLE == 0)
+                && (texel_keep || x.texel.is_none())
                 && crate::descriptor::record_still_names(words)
                 && xlat_apply(b, index as u32, &meta.kind, before_raw, &x)
             {
@@ -2111,9 +2150,33 @@ pub(crate) struct Xlat {
     /// The view's title address (its span is `desc`'s length from it):
     /// what XLAT-2 checks the address epochs of.
     title: u64,
+    /// Wave 11B (`VICTORY_VK_XLAT2_TEXEL`): a typed buffer view written with
+    /// the texel array (r1v) is a storage descriptor in binding 0 (`desc`)
+    /// and a texel one of this format in binding 1, over the same range and
+    /// with the same access. `None`: no texel descriptor (the slot's texel
+    /// one, if any, is nulled).
+    texel: Option<vk::Format>,
 }
 
 impl Xlat {
+    /// The binding 1 descriptor of a typed view ([`Xlat::texel`]).
+    fn texel_desc(&self) -> Option<BufferDesc> {
+        let format = self.texel?;
+        match self.desc {
+            BufferDesc::Storage {
+                address,
+                len,
+                writable,
+            } => Some(BufferDesc::Texel {
+                address,
+                len,
+                format,
+                writable,
+            }),
+            _ => None,
+        }
+    }
+
     /// The descriptor's card address and length.
     fn card(&self) -> (u64, u64) {
         match self.desc {
@@ -2134,18 +2197,25 @@ impl Xlat {
     }
 }
 
-/// XLAT-2's packing: `[card address, tag | writable << 2 | raw << 8 |
-/// format << 32, stride]`, the span being `(title, len)`. The strides
-/// entry's address is the title address whenever there is one.
+/// XLAT-2's packing: `[card address, tag | writable << 2 | texel << 3 |
+/// raw << 8 | format << 32, stride]`, the span being `(title, len)`. The
+/// strides entry's address is the title address whenever there is one. A
+/// storage descriptor with a texel one ([`Xlat::texel`], bit 3) keeps the
+/// texel format where a texel descriptor keeps its own.
 impl xlat2::Pack for Xlat {
     fn pack(&self) -> Option<(u64, u64, [u64; xlat2::WORDS])> {
         let (address, len) = self.card();
-        let (tag, writable, format) = match self.desc {
-            BufferDesc::Cbv { .. } => (0u64, false, 0i32),
-            BufferDesc::Storage { writable, .. } => (1, writable, 0),
-            BufferDesc::Texel {
-                writable, format, ..
-            } => (2, writable, format.as_raw()),
+        let (tag, writable, format) = match (self.desc, self.texel) {
+            (BufferDesc::Cbv { .. }, None) => (0u64, false, 0i32),
+            (BufferDesc::Storage { writable, .. }, None) => (1, writable, 0),
+            (BufferDesc::Storage { writable, .. }, Some(f)) => (1 | 8, writable, f.as_raw()),
+            (
+                BufferDesc::Texel {
+                    writable, format, ..
+                },
+                None,
+            ) => (2, writable, format.as_raw()),
+            _ => return None,
         };
         let stride_ok = if self.raw & HAS_STRIDE != 0 {
             self.address == self.title
@@ -2182,6 +2252,14 @@ impl xlat2::Pack for Xlat {
             },
             _ => return None,
         };
+        let texel = if w[1] & 8 != 0 {
+            if w[1] & 3 != 1 {
+                return None;
+            }
+            Some(vk::Format::from_raw((w[1] >> 32) as u32 as i32))
+        } else {
+            None
+        };
         let raw = (w[1] >> 8) as u8;
         Some(Xlat {
             desc,
@@ -2189,6 +2267,7 @@ impl xlat2::Pack for Xlat {
             stride: w[2] as u32,
             address: if raw & HAS_STRIDE != 0 { start } else { 0 },
             title: start,
+            texel,
         })
     }
 }
@@ -2409,6 +2488,18 @@ static XLAT2_TEX: xlat2::DenseXlat = xlat2::DenseXlat::new();
 /// the texture at each hit).
 fn xlat2_tex_on() -> bool {
     crate::toggled!("VICTORY_VK_XLAT2_TEX", on)
+}
+
+/// Wave 11B: `VICTORY_VK_XLAT2_TEXEL` (default on; `0`: off, as before):
+/// typed buffer views written with the texel array (a storage descriptor
+/// and a texel one over the same range, r1v) are kept by the sync's caches
+/// too ([`Xlat::texel`]), pinned ones with the wide apply. Run 2034 (house
+/// pan, 10 s): 2.6M of the slow path's buffer records were these
+/// (`sync_why` `unkept_texel` + `unkept_pinned`), at ~2.7k TSC cycles each
+/// against ~0.9-1.6k for a kept one. Lap-flippable: off, a kept typed view
+/// is a miss (the slow path writes it as before).
+fn xlat2_texel_on() -> bool {
+    crate::toggled!("VICTORY_VK_XLAT2_TEXEL", on)
 }
 
 /// Whether a slot whose kind byte is `before_raw` can take a [`TexXlat`]
@@ -3231,6 +3322,12 @@ fn xlat_ok_before(before_raw: u8, wide: bool) -> bool {
 /// slot is left to the slow path).
 #[inline]
 fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &Xlat) -> bool {
+    // Wave 11B: a typed view's texel descriptor (binding 1); without the
+    // texel array (never kept so) the slow path writes it.
+    let texel = x.texel_desc();
+    if x.texel.is_some() && (texel.is_none() || !b.heap.has_texel_array()) {
+        return false;
+    }
     let before = kind_from(before_raw);
     let was_image = before.is_some_and(is_image_kind);
     let had_title = before_raw & HAS_TITLE != 0;
@@ -3258,7 +3355,16 @@ fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &
         t = st(S_AP_WRITE, t);
     }
     let _side = StEnd(S_AP_SIDE, t);
-    if before_raw & HAS_TEXEL != 0 && b.heap.has_texel_array() {
+    let mut raw = x.raw;
+    if let Some(td) = texel.as_ref() {
+        // As `write_view_out`: a texel descriptor that did not go in leaves
+        // the slot without one.
+        if b.heap.write_texel(&b.dev, slot, Some(td)).is_ok() {
+            count(TEXELS, 1);
+        } else {
+            raw &= !HAS_TEXEL;
+        }
+    } else if before_raw & HAS_TEXEL != 0 && b.heap.has_texel_array() {
         let _ = b.heap.write_texel(&b.dev, slot, None);
     }
     if x.raw & HAS_STRIDE != 0 {
@@ -3266,8 +3372,8 @@ fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &
     } else if before_raw & HAS_STRIDE != 0 {
         b.strides.clear(slot);
     }
-    if before_raw != x.raw {
-        kind_cell.store(x.raw, std::sync::atomic::Ordering::Release);
+    if before_raw != raw {
+        kind_cell.store(raw, std::sync::atomic::Ordering::Release);
     }
     true
 }
@@ -6097,6 +6203,8 @@ fn write_view_out(
     // with the wide apply, when one was).
     let mut plain_desc: Option<BufferDesc> = None;
     let keep_pinned = out.is_some() && xlat_wide_now();
+    // Wave 11B: a typed view's storage and texel descriptors are kept too.
+    let keep_texel = out.is_some() && xlat2_texel_on();
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
@@ -6446,12 +6554,38 @@ fn write_view_out(
     {
         *tex_out = Some(x);
     }
+    let pin_flag = if keep_pinned { HAS_TITLE } else { 0 };
     let kept = match (plain_desc, texel) {
-        (Some(desc), None) if flags & !HAS_STRIDE == 0 => Some(desc),
-        (Some(desc), None) if keep_pinned && flags & !(HAS_STRIDE | HAS_TITLE) == 0 => Some(desc),
+        (Some(desc), None) if flags & !HAS_STRIDE == 0 => Some((desc, None)),
+        (Some(desc), None) if keep_pinned && flags & !(HAS_STRIDE | HAS_TITLE) == 0 => {
+            Some((desc, None))
+        }
+        // Wave 11B: a typed view whose texel descriptor went in, over the
+        // storage one's range with its access ([`Xlat::texel_desc`]).
+        (
+            Some(
+                desc @ BufferDesc::Storage {
+                    address,
+                    len,
+                    writable,
+                },
+            ),
+            Some(BufferDesc::Texel {
+                address: ta,
+                len: tl,
+                format,
+                writable: tw,
+            }),
+        ) if keep_texel
+            && has_texel
+            && (ta, tl, tw) == (address, len, writable)
+            && flags & !(HAS_STRIDE | HAS_TEXEL | pin_flag) == 0 =>
+        {
+            Some((desc, Some(format)))
+        }
         _ => None,
     };
-    if let (Some(out), Some(desc), None) = (out, kept, b.bda.as_ref())
+    if let (Some(out), Some((desc, texel)), None) = (out, kept, b.bda.as_ref())
         && bucket <= 1
     {
         let (stride, address) = match strides {
@@ -6464,6 +6598,7 @@ fn write_view_out(
             stride,
             address,
             title,
+            texel,
         });
     }
     bucket
@@ -7195,6 +7330,7 @@ mod tests {
                 stride: 0,
                 address: 0,
                 title,
+                texel: None,
             },
             Xlat {
                 desc: BufferDesc::Storage {
@@ -7206,6 +7342,7 @@ mod tests {
                 stride: 16,
                 address: title,
                 title,
+                texel: None,
             },
             Xlat {
                 desc: BufferDesc::Texel {
@@ -7218,6 +7355,20 @@ mod tests {
                 stride: 4,
                 address: title,
                 title,
+                texel: None,
+            },
+            // Wave 11B: a typed view's storage descriptor with its texel one.
+            Xlat {
+                desc: BufferDesc::Storage {
+                    address: 0xAF_0000,
+                    len: 512,
+                    writable: true,
+                },
+                raw: code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE,
+                stride: 4,
+                address: title,
+                title,
+                texel: Some(vk::Format::R32_UINT),
             },
         ];
         let c = DenseXlat::new();
@@ -7236,6 +7387,29 @@ mod tests {
             ..all[1]
         };
         assert_eq!(odd.pack(), None, "strides address is the title's");
+        // Wave 11B: the texel descriptor is the storage one's range, access
+        // and the kept format; a texel format kept with any other kind of
+        // descriptor does not pack.
+        assert_eq!(
+            all[3].texel_desc(),
+            Some(BufferDesc::Texel {
+                address: 0xAF_0000,
+                len: 512,
+                format: vk::Format::R32_UINT,
+                writable: true,
+            })
+        );
+        assert_eq!(all[1].texel_desc(), None);
+        let cbv_texel = Xlat {
+            texel: Some(vk::Format::R32_UINT),
+            ..all[0]
+        };
+        assert_eq!(cbv_texel.pack(), None, "texel only with a storage one");
+        let texel_texel = Xlat {
+            texel: Some(vk::Format::R32_UINT),
+            ..all[2]
+        };
+        assert_eq!(texel_texel.pack(), None);
         // The checker: equal is ok; another descriptor, or none from the
         // full path, is bad and counted by the kept one's kind.
         let mut m = SyncMeters::default();
@@ -7275,6 +7449,7 @@ mod tests {
             stride: 4,
             address: title,
             title,
+            texel: None,
         };
         let (s, l, w) = pinned.pack().expect("packs");
         assert_eq!((s, l), (title, 2048), "the pin's range is the span");
@@ -7484,6 +7659,7 @@ mod tests {
             stride: 16,
             address: 0x2000 * n,
             title: 0x2000 * n,
+            texel: None,
         };
         let held = std::rc::Rc::new(());
         let mut c: xlat::Cache<Xlat, std::rc::Rc<()>> = xlat::Cache::default();
