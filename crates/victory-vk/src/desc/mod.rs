@@ -19,9 +19,9 @@ pub mod accel_refresh_spv;
 pub mod cache;
 pub mod gpu;
 pub mod heap;
-pub mod tic_flush;
 #[cfg(test)]
 mod test_shaders;
+pub mod tic_flush;
 pub mod view_table;
 
 pub use cache::{DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};

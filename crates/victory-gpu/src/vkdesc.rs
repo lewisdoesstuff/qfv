@@ -8560,7 +8560,10 @@ mod tests {
     /// The image array's word of `slot` is a null.
     fn image_null_at(b: &Backend, slot: u32) -> bool {
         let (_, nulls) = b.heap.image_array_words().expect("the image array");
-        let w = b.heap.image_slot_shadow_word(slot).expect("a slot of the heap");
+        let w = b
+            .heap
+            .image_slot_shadow_word(slot)
+            .expect("a slot of the heap");
         w == 0 || nulls.contains(&w)
     }
 
@@ -8592,11 +8595,9 @@ mod tests {
             assert!(!image_null_at(b, 10));
             // The image's retire (`tex::retire_image`), between its take and
             // its nulls.
-            let (slots, tomb) = b.views.forget_image_held(
-                image,
-                b.submit.retire(),
-                b.submit.handle().submitted(),
-            );
+            let (slots, tomb) =
+                b.views
+                    .forget_image_held(image, b.submit.retire(), b.submit.handle().submitted());
             assert_eq!(slots, vec![(10, NullKind::SampledImage)]);
             // The title copies slot 10, still holding the descriptor, to 20.
             copy_simple(1, heap.handle(20), heap.handle(10), 0);
@@ -8639,7 +8640,10 @@ mod tests {
         let mut noted = vec![Some(image)];
         copy_retire_check(b, 30, gen0, &mut noted);
         assert_eq!(noted, vec![None]);
-        assert!(image_null_at(b, 30), "the check nulls what the retire missed");
+        assert!(
+            image_null_at(b, 30),
+            "the check nulls what the retire missed"
+        );
         assert_eq!(b.views.slot_image(30), None);
         // An unchanged generation: nothing to check (a copy beside no retire).
         let mut kept = vec![Some(image)];
@@ -8675,8 +8679,14 @@ mod tests {
             UNFIXED[FIX_LEAVE].store(unfixed, Relaxed);
             make_srv(resource, srv_2d(), heap.handle(10));
             let image = image_of(resource);
-            let id = crate::vk_tex::global().lookup(&key).expect("the texture").id();
-            assert_eq!(b.views.slot_image(10), Some((image, NullKind::SampledImage)));
+            let id = crate::vk_tex::global()
+                .lookup(&key)
+                .expect("the texture")
+                .id();
+            assert_eq!(
+                b.views.slot_image(10),
+                Some((image, NullKind::SampledImage))
+            );
             // Another texture of the key names slot 11 (same shard): the map
             // drops slot 10, the index keeps it.
             rev().set(
@@ -8690,7 +8700,10 @@ mod tests {
                 },
             );
             assert!(!rev().by_slot.contains_key(&10));
-            assert_eq!(b.views.slot_image(10), Some((image, NullKind::SampledImage)));
+            assert_eq!(
+                b.views.slot_image(10),
+                Some((image, NullKind::SampledImage))
+            );
             // The title writes a buffer view over slot 10.
             create_cbv(heap.handle(10), data, 256);
             assert_eq!(kind_at(10), Some(NullKind::Uniform));
@@ -8755,7 +8768,10 @@ mod tests {
         let c = |s: Snap| classify(&s, &books);
         // Sound: the current image, a twin, a null.
         assert_eq!(c(snap(Some((key, 7, Some(cur))), w_cur, Some(cur))), vec![]);
-        assert_eq!(c(snap(Some((key, 7, Some(twin))), w_twin, Some(twin))), vec![]);
+        assert_eq!(
+            c(snap(Some((key, 7, Some(twin))), w_twin, Some(twin))),
+            vec![]
+        );
         assert_eq!(c(snap(Some((key, 7, None)), 0xAA, None)), vec![]);
         assert_eq!(c(snap(None, 0, None)), vec![]);
         // An old image of the texture (a repoint missed it): not current.
@@ -8785,7 +8801,10 @@ mod tests {
             vec![Class::Unindexed]
         );
         // A descriptor of no live view.
-        assert_eq!(c(snap(None, 0x99, None)), vec![Class::Untracked, Class::Dangling]);
+        assert_eq!(
+            c(snap(None, 0x99, None)),
+            vec![Class::Untracked, Class::Dangling]
+        );
         // The heap and the shadow differ.
         let mut s = snap(Some((key, 7, Some(cur))), w_cur, Some(cur));
         s.shadow = 0xAA;
