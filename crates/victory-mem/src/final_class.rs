@@ -287,6 +287,10 @@ pub struct Violation {
     /// beside it), and units of the page final now.
     pub page_faults: u16,
     pub page_final: u16,
+    /// Units of the page armed (write-guarded) when the change was found:
+    /// an armed final unit that changed was written by something no guard
+    /// sees (not a title store).
+    pub page_armed: u16,
 }
 
 /// What the verifier found at one comparison.

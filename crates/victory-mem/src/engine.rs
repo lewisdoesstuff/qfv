@@ -1620,6 +1620,7 @@ impl Engine {
             let va = self.pages.aliases(page).first().copied();
             let origin = locked(&self.final_check).take_origin(page, u);
             let (page_faults, page_final) = self.guards.final_page_state(page);
+            let page_armed = self.guards.armed_mask(page);
             found.push(crate::final_class::Violation {
                 page,
                 unit: u,
@@ -1629,6 +1630,7 @@ impl Engine {
                 age: origin.map_or(0, |o| o.1),
                 page_faults,
                 page_final,
+                page_armed,
             });
             let ops = self.guards.unfinal(page, 1 << u);
             if let Some(protector) = self.protector.get() {

@@ -257,6 +257,9 @@ pub struct GuardCounters {
     /// (`finals.rs`): the title wrote where it said it would not (seen: the
     /// unit was still armed).
     pub final_hooked_faults: u64,
+    /// Units armed as they became final at a push
+    /// (`finals::finals_armed`): their one arm of the generation.
+    pub final_armed: u64,
 }
 
 /// What [`GuardTable::mark_final_hooked`] did, in units.
@@ -592,6 +595,8 @@ struct Inner {
     finalized: Vec<(PhysPage, u16)>,
     /// This table's keep-open rule, over [`keep_open_on`] (tests).
     keep_force: Option<bool>,
+    /// This table's [`crate::finals::finals_armed`] rule (tests).
+    armed_final_force: Option<bool>,
     /// How texture guards follow remaps ([`RemapModes`]).
     remap: RemapModes,
     /// Pages with resting units (`PageGuard::rest`; may hold stale ones,
@@ -1088,6 +1093,7 @@ impl GuardTable {
                 watch,
                 finalized: Vec::new(),
                 keep_force: None,
+                armed_final_force: None,
                 remap: remap_modes_env(),
                 rest_pages: HashSet::default(),
                 rest_ticks: card_rest_ticks_env(),
@@ -1106,6 +1112,12 @@ impl GuardTable {
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
     pub fn force_keep_open(&self, on: bool) {
         self.lock().keep_force = Some(on);
+    }
+
+    /// This table's [`crate::finals::finals_armed`] rule, whatever the
+    /// process-wide one is (tests).
+    pub fn force_armed_finals(&self, on: bool) {
+        self.lock().armed_final_force = Some(on);
     }
 
     /// This table's [`RemapModes`] (tests; production reads the
@@ -1374,11 +1386,13 @@ impl GuardTable {
             sub_frame,
             finalized,
             keep_force,
+            armed_final_force,
             rest_pages,
             rest_ticks,
             ..
         } = &mut *inner;
         let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
+        let arm_finals = armed_final_force.unwrap_or_else(crate::finals::finals_armed);
         let rest_ticks = *rest_ticks;
         let now_t = rest_now();
         let (mut rested_n, mut rest_armed_n) = (0u64, 0u64);
@@ -1503,6 +1517,26 @@ impl GuardTable {
                     c.final_made += n;
                     if cfg!(test) || crate::final_class::final_check_on() {
                         finalized.push((r.page, now_final));
+                    }
+                    // Armed once, here (`finals::finals_armed`): a title
+                    // store faults and ends the generation before its
+                    // bytes land. Never re-armed after: final units are
+                    // left out of the re-arm below.
+                    let arm_now = if arm_finals {
+                        now_final & !g.armed
+                    } else {
+                        0
+                    };
+                    if arm_now != 0 {
+                        g.armed |= arm_now;
+                        g.rest &= !arm_now;
+                        for u in 0..N {
+                            if arm_now & (1 << u) != 0 {
+                                g.stamp[u] = now_t;
+                            }
+                        }
+                        c.final_armed += u64::from(arm_now.count_ones());
+                        raw.push((r.page, arm_now));
                     }
                 }
             }

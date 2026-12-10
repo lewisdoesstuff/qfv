@@ -132,6 +132,7 @@ fn report_final_violations(engine: &victory_mem::Engine) {
                 rounds_final = v.age,
                 page_faulted = format_args!("{:#06x}", v.page_faults),
                 page_final = format_args!("{:#06x}", v.page_final),
+                page_armed = format_args!("{:#06x}", v.page_armed),
                 "final class VIOLATION: a final unit changed after its upload; back on the guarded path (VICTORY_VK_FINAL_CHECK)"
             );
         }

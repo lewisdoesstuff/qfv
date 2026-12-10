@@ -656,6 +656,90 @@ mod tests {
         assert_eq!(e.final_sources(), "streamed=1/0");
     }
 
+    /// Run 1992's violations: with the title hooks in, a unit that becomes
+    /// final at a push is armed there once, so the title's next store into
+    /// it faults and ends the generation before its bytes land; nothing is
+    /// re-armed for it after, and its release has nothing to re-arm.
+    #[test]
+    fn with_armed_finals_a_store_into_a_final_unit_faults_first() {
+        let (e, rec) = rig(&[9, 11]);
+        e.guards.force_armed_finals(true);
+        // A placed chunk (page 11 units 0..4) whose units 0 and 1 the title
+        // wrote lately (open: pending), and a kernel write's whole units 4
+        // and 5 of page 9 (pending).
+        for u in 0..2 {
+            e.guards.on_touch(pg(11), u * UNIT, true);
+        }
+        e.streamed_placed(Windows::default(), &[(va(11, 0), u64::from(4 * UNIT))]);
+        assert_eq!(e.guards.final_state(pg(11)).pending, 0b11);
+        let w = Range::new(va(9, 4), u64::from(2 * UNIT));
+        let k = e.kernel_will_write(w);
+        e.kernel_wrote(k);
+        assert_eq!(e.mark_final(w), 2);
+        assert_eq!(e.guards.final_state(pg(9)).pending, 0b11_0000);
+        // Their push: final and armed.
+        let (ops, _) = e
+            .guards
+            .after_push(&[], &[unit_run(11, 0, 2), unit_run(9, 4, 2)]);
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        for (page, units) in [(11, 0b11), (9, 0b11_0000)] {
+            assert!(
+                ops.contains(&GuardOp {
+                    page: pg(page),
+                    units,
+                    to: Protect::WriteGuard
+                }),
+                "{ops:?}"
+            );
+        }
+        assert_eq!(e.guards.final_state(pg(11)).fin, 0b1111);
+        assert_eq!(e.guards.armed_mask(pg(11)) & 0b1111, 0b1111);
+        assert_eq!(e.guards.final_state(pg(9)).fin, 0b11_0000);
+        assert_eq!(e.guards.armed_mask(pg(9)) & 0b11_0000, 0b11_0000);
+        assert_eq!(e.guards.counters().final_armed, 4);
+        // Pushed again: nothing more to arm, nothing hot.
+        let (ops, hot) = e
+            .guards
+            .after_push(&[], &[unit_run(11, 0, 4), unit_run(9, 4, 2)]);
+        assert!(ops.is_empty(), "{ops:?}");
+        assert!(hot.is_empty());
+        // The title stores into the kernel write's unit 5: it faults, and the
+        // unit leaves the class at the fault (no store goes unseen).
+        assert!(matches!(
+            e.guards.on_touch(pg(9), 5 * UNIT, true),
+            crate::guard::Hit::Opened(_)
+        ));
+        assert_eq!(e.guards.final_state(pg(9)).fin, 0b1_0000);
+        assert_eq!(e.guards.counters().final_faults, 1);
+        // The chunk's release: its units end, all armed already: no
+        // VirtualProtect.
+        rec.0.lock().unwrap().clear();
+        let n = e.final_range_ended(
+            Class::Streamed,
+            Ended::Released,
+            va(11, 0),
+            u64::from(4 * UNIT),
+        );
+        assert_eq!(n, 4);
+        assert_eq!(e.guards.final_state(pg(11)), Default::default());
+        assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    /// Without the rule (`VICTORY_VK_FINAL_OPEN=1`, or no title hooks) a
+    /// unit final at its push stays open, as `VICTORY_VK_FINAL_CHUNKS` had it.
+    #[test]
+    fn with_open_finals_a_final_unit_stays_open() {
+        let (e, _rec) = rig(&[10]);
+        e.guards.force_armed_finals(false);
+        e.guards.on_touch(pg(10), 0, true);
+        e.streamed_placed(Windows::default(), &[(va(10, 0), u64::from(UNIT))]);
+        let (ops, _) = e.guards.after_push(&[], &[unit_run(10, 0, 1)]);
+        assert!(ops.is_empty());
+        assert_eq!(e.guards.final_state(pg(10)).fin, 1);
+        assert_eq!(e.guards.armed_mask(pg(10)) & 1, 0);
+        assert_eq!(e.guards.counters().final_armed, 0);
+    }
+
     #[test]
     fn release_listeners_hear_the_title_ends() {
         static HEARD: std::sync::Mutex<Vec<(Class, u64, u64)>> = std::sync::Mutex::new(Vec::new());

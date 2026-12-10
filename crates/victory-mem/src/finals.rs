@@ -126,6 +126,30 @@ pub fn hooked_on() -> bool {
     HOOKED.load(Relaxed)
 }
 
+/// `VICTORY_VK_FINAL_OPEN=1`: a unit that becomes final at a push stays
+/// open (the `VICTORY_VK_FINAL_CHUNKS` class's first rule), even with the
+/// title hooks in.
+pub fn final_open_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_VK_FINAL_OPEN", false))
+}
+
+/// Whether a unit that becomes final at a push is armed (write-guarded)
+/// there, once, instead of left open: with the title hooks in, unless
+/// [`final_open_forced`]. An armed final unit is never hot, resting,
+/// probed, pushed or hashed again, and a release has nothing to re-arm;
+/// a title store into it faults and ends its generation **before** the
+/// bytes land, so no store goes unseen. Run 1992 (house-pan, finals left
+/// open): 4,668 verifier violations, every one a store into an open final
+/// unit (62 of the 64 logged were units a DirectStorage write made final
+/// whose page had no fault in the hot window: open units cannot fault, so
+/// the "faulted lately" refusal never saw the title writing there; 2 were
+/// units of a 21 KiB streamed chunk the title wrote 3 submissions after
+/// placing it, its armed neighbour faulting at the same time).
+pub fn finals_armed() -> bool {
+    hooked_on() && !final_open_forced()
+}
+
 /// Why title-stated final ranges stopped being final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
