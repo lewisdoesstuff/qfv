@@ -1626,6 +1626,25 @@ impl GuardTable {
         })
     }
 
+    /// [`tracked_units`](GuardTable::tracked_units) of each of `pages`, in
+    /// one hold of the table's lock.
+    pub fn tracked_units_many(&self, pages: &[PhysPage]) -> Vec<Option<(Protect, u16)>> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| {
+                inner.pages.get(p).map(|g| {
+                    let units = match g.protect {
+                        Protect::Open => 0,
+                        Protect::WriteGuard => g.armed,
+                        Protect::NoAccess => ALL,
+                    };
+                    (g.protect, units)
+                })
+            })
+            .collect()
+    }
+
     pub fn protection(&self, page: PhysPage) -> Protect {
         self.lock()
             .pages

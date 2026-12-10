@@ -85,8 +85,11 @@ pub struct SparsePool {
     pub address: vk::DeviceAddress,
     /// The memory type of every block and of the zero page.
     memory_type: u32,
-    /// One 64 KiB allocation of zeros: what every unbacked page shows.
+    /// One allocation of zeros, [`zero_span_pages`] pages: what every
+    /// unbacked page shows.
     zero: vk::DeviceMemory,
+    /// Its size in bytes (a multiple of `PAGE`).
+    zero_span: u64,
     /// 64 MiB blocks of device-local memory; `Backing::block` indexes this.
     /// `None` when a completely-empty block was freed back to the driver and
     /// its slot is waiting for reuse.
@@ -189,11 +192,37 @@ pub fn sparse_prune_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_SPARSE_PRUNE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_VK_SPARSE_ZERO_SPAN` (pages, default 32 = 2 MiB; `1` = one page
+/// as before): the zero page is this many pages of zeros, and a zero bind at
+/// pool offset `off` takes the span from `off % span`. Zero binds of pages
+/// next to each other then make one run (one `VkSparseMemoryBind`) instead
+/// of one each: run 1929 sent 84,875 runs for 85,429 pages a 10 s
+/// (`sparse_flush`), ~3 us a bind in `vkQueueBindSparse`.
+pub fn zero_span_pages() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_SPARSE_ZERO_SPAN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(32)
+            .clamp(1, 256)
+    })
+}
+
+/// `VICTORY_VK_SPARSE_CONTIG` (default on): each block's free backings are
+/// kept in order and handed out lowest first, so pages backed together get
+/// backings next to each other and their binds join into runs (as a fresh
+/// block's always did). Off: last freed, first out, as before.
+pub fn sparse_contig_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SPARSE_CONTIG").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Flush counters, since the last [`take_flush_report`]: `[flushes, runs,
 /// pages bound, pages pruned, remap flushes, queue-lock wait ns, bind call
-/// ns]`.
-static FLUSH_STATS: [std::sync::atomic::AtomicU64; 7] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// ns, zero runs, zero pages]`.
+static FLUSH_STATS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 fn flush_stat(i: usize, n: u64) {
     FLUSH_STATS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -202,17 +231,19 @@ fn flush_stat(i: usize, n: u64) {
 /// `n=<flushes> runs=<runs> pages=<pages> pruned=<pages> remaps=<flushes>
 /// lock=<ms> call=<ms>` of the sparse-bind flushes since the last call.
 pub fn take_flush_report() -> String {
-    let s: [u64; 7] =
+    let s: [u64; 9] =
         std::array::from_fn(|i| FLUSH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     format!(
-        "n={} runs={} pages={} pruned={} remaps={} lock={:.0} call={:.0}",
+        "n={} runs={} pages={} pruned={} remaps={} lock={:.0} call={:.0} zero={}/{}",
         s[0],
         s[1],
         s[2],
         s[3],
         s[4],
         s[5] as f64 / 1e6,
-        s[6] as f64 / 1e6
+        s[6] as f64 / 1e6,
+        s[7],
+        s[8]
     )
 }
 
@@ -440,8 +471,9 @@ impl SparsePool {
 
         // The zero page's memory type must suit the temporary buffer that
         // zeroes it as well as the sparse buffer.
+        let zero_span = zero_span_pages() * PAGE;
         let tbci = vk::BufferCreateInfo::default()
-            .size(PAGE)
+            .size(zero_span)
             .usage(vk::BufferUsageFlags::TRANSFER_DST);
         // SAFETY: valid create info; destroyed below.
         let tmp = match unsafe { d.create_buffer(&tbci, None) } {
@@ -462,7 +494,7 @@ impl SparsePool {
         };
 
         // The zero page: one allocation, zeroed on the card.
-        let zero = match allocate(dev, memory_type, PAGE, "vkAllocateMemory (zero page)") {
+        let zero = match allocate(dev, memory_type, zero_span, "vkAllocateMemory (zero page)") {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: our buffer, never bound.
@@ -471,14 +503,15 @@ impl SparsePool {
             }
         };
         let zeroed = (|| -> Result<()> {
-            // SAFETY: fresh buffer and memory (`treq.size <= PAGE` for a
-            // 64 KiB transfer buffer, checked by the bind itself under VVL).
+            // SAFETY: fresh buffer and memory (`treq.size <= zero_span` for
+            // a transfer buffer of that size, checked by the bind itself
+            // under VVL).
             unsafe { d.bind_buffer_memory(tmp, zero, 0) }
                 .map_err(|r| Error::vk("vkBindBufferMemory (zero page)", r))?;
             dev.once(|cb| {
                 // SAFETY: recording into the one-shot buffer; `tmp` covers
-                // the whole page.
-                unsafe { d.cmd_fill_buffer(cb, tmp, 0, PAGE, 0) };
+                // the whole span.
+                unsafe { d.cmd_fill_buffer(cb, tmp, 0, zero_span, 0) };
                 dev.barrier(cb);
             })
             .map_err(|e| Error::Other(format!("sparse pool: zeroing the zero page: {e}")))
@@ -497,6 +530,7 @@ impl SparsePool {
             address: 0,
             memory_type,
             zero,
+            zero_span,
             blocks: Vec::new(),
             free_by_block: Vec::new(),
             live_blocks: 0,
@@ -604,7 +638,14 @@ impl SparsePool {
     }
 
     fn push_free(&mut self, b: Backing) {
-        self.free_by_block[b.block as usize].push(b.page);
+        let free = &mut self.free_by_block[b.block as usize];
+        if sparse_contig_on() {
+            // Kept in descending order, so `pop` hands out the lowest page.
+            let at = free.partition_point(|&p| p > b.page);
+            free.insert(at, b.page);
+        } else {
+            free.push(b.page);
+        }
         self.free_count += 1;
     }
 
@@ -677,7 +718,9 @@ impl SparsePool {
                     self.blocks[to.block as usize].expect("sparse bind to freed block"),
                     u64::from(to.page) * PAGE,
                 ),
-                None => (self.zero, 0),
+                // The span's page that lines up with `off`, so zero binds of
+                // pages next to each other join into one run.
+                None => (self.zero, off % self.zero_span),
             };
             self.queue.set(off, memory, memory_offset);
         }
@@ -802,6 +845,12 @@ impl SparsePool {
         flush_stat(0, 1);
         flush_stat(1, binds.len() as u64);
         flush_stat(2, binds.iter().map(|b| b.size / PAGE).sum());
+        let (zr, zp) = binds
+            .iter()
+            .filter(|b| b.memory == self.zero)
+            .fold((0, 0), |(r, p), b| (r + 1, p + b.size / PAGE));
+        flush_stat(7, zr);
+        flush_stat(8, zp);
         flush_stat(4, u64::from(self.remap));
         let bb = [vk::SparseBufferMemoryBindInfo::default()
             .buffer(self.buffer)
@@ -997,6 +1046,7 @@ mod tests {
             address: 0,
             memory_type: 0,
             zero: vk::DeviceMemory::null(),
+            zero_span: PAGE,
             blocks: vec![Some(vk::DeviceMemory::null()); 3],
             free_by_block: vec![vec![1, 2, 3, 4, 5], Vec::new(), Vec::new()],
             live_blocks: 3,
@@ -1006,6 +1056,44 @@ mod tests {
             remap: false,
         };
         assert_eq!(pool.bytes(), (3 * BLOCK_BYTES, 5 * PAGE));
+        std::mem::forget(pool); // no handles to destroy: nothing was made
+    }
+
+    /// `VICTORY_VK_SPARSE_CONTIG`: backings given back in any order come
+    /// out lowest first, so pages backed together get neighbouring backings
+    /// (their binds join into runs); the busiest block still goes first.
+    #[test]
+    fn vk_cpu_freed_backings_come_out_lowest_first_from_the_busiest_block() {
+        let mut pool = SparsePool {
+            arena: ArenaId(1),
+            buffer: vk::Buffer::null(),
+            address: 0,
+            memory_type: 0,
+            zero: vk::DeviceMemory::null(),
+            zero_span: PAGE,
+            blocks: vec![Some(vk::DeviceMemory::null()); 2],
+            free_by_block: vec![Vec::new(), Vec::new()],
+            live_blocks: 2,
+            free_count: 0,
+            bound: Bound::default(),
+            queue: BindQueue::default(),
+            remap: false,
+        };
+        for page in [9, 3, 7, 4, 5, 8] {
+            pool.push_free(Backing { block: 1, page });
+        }
+        for page in [20, 21, 22, 23, 24, 25, 26] {
+            pool.push_free(Backing { block: 0, page });
+        }
+        let out: Vec<(u32, u32)> = (0..6)
+            .map(|_| pool.pop_free().map(|b| (b.block, b.page)).unwrap())
+            .collect();
+        if sparse_contig_on() {
+            assert_eq!(out, vec![(1, 3), (1, 4), (1, 5), (1, 7), (1, 8), (1, 9)]);
+        } else {
+            assert_eq!(out, vec![(1, 8), (1, 5), (1, 4), (1, 7), (1, 3), (1, 9)]);
+        }
+        assert_eq!(pool.pop_free().map(|b| b.block), Some(0));
         std::mem::forget(pool); // no handles to destroy: nothing was made
     }
 
@@ -1557,6 +1645,19 @@ mod tests {
             set(&mut q, 4, 2, 14);
             set(&mut q, 5, 2, 16);
             assert_eq!(runs(&q), [(0, 4, 1, 10), (4, 1, 2, 14), (5, 1, 2, 16)]);
+        }
+
+        /// `VICTORY_VK_SPARSE_ZERO_SPAN`: zero binds take the span's page that
+        /// lines up with their pool page, so neighbours join into one run
+        /// (cut where the span starts over).
+        #[test]
+        fn vk_cpu_zero_binds_of_neighbouring_pages_join_within_the_span() {
+            let span = 4;
+            let mut q = BindQueue::default();
+            for page in [7, 2, 3, 4, 5, 6, 9] {
+                set(&mut q, page, 1, page % span);
+            }
+            assert_eq!(runs(&q), [(2, 2, 1, 2), (4, 4, 1, 0), (9, 1, 1, 1)]);
         }
 
         #[test]
