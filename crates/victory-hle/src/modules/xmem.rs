@@ -34,6 +34,8 @@ use crate::{HleModule, hle_export};
 
 // The vk backend's memory engine: feed, guards, fault handler (WP-M7).
 mod engine;
+// The title's statements of final ranges (streamed chunks, the write-combined heap).
+pub mod finals;
 mod ring;
 // Capture and replay of title memory's shape (`victory_gpu::trace`).
 pub mod trace;

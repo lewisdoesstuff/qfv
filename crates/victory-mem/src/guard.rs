@@ -253,6 +253,26 @@ pub struct GuardCounters {
     /// Units a kernel write filled whole that were not made final because
     /// another kernel write was still under way on them.
     pub final_skipped_pinned: u64,
+    /// Of `final_faults`, stores on a unit a title hook made final
+    /// (`finals.rs`): the title wrote where it said it would not (seen: the
+    /// unit was still armed).
+    pub final_hooked_faults: u64,
+}
+
+/// What [`GuardTable::mark_final_hooked`] did, in units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HookMark {
+    /// Final at once (armed, nothing of theirs waiting to be pushed).
+    pub now: u64,
+    /// Final once their pending push has run (open: written since).
+    pub pending: u64,
+    /// Left out: in a CPU watch or texture-source guard.
+    pub watched: u64,
+    /// Left out: the page is not tracked, not backed or not write-guarded
+    /// (nothing is re-armed or hashed there now).
+    pub unguarded: u64,
+    /// Left out: a kernel write is under way on them.
+    pub pinned: u64,
 }
 
 const N: usize = UNITS as usize;
@@ -631,17 +651,20 @@ pub(crate) enum EndWhy {
     Kernel = 9,
     /// Its page lost its backing under a watch (`unback`).
     Unback = 10,
+    /// A title end event of its class (`finals.rs`: a chunk released, a
+    /// write lock opened, a buffer released).
+    Hook = 11,
 }
 
 /// Units whose final generation ended, by [`EndWhy`].
-static FINAL_ENDED_BY: [std::sync::atomic::AtomicU64; 11] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+static FINAL_ENDED_BY: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// The [`EndWhy`] counts since the start, as `name=count` pairs.
 pub fn final_ended_split() -> String {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
         "store", "lazy", "fetch", "backed", "claimed", "forgot", "runs", "view", "check", "kernel",
-        "unback",
+        "unback", "hook",
     ];
     NAMES
         .iter()
@@ -659,7 +682,7 @@ fn clear_hot(c: &mut GuardCounters, g: &mut PageGuard) {
 }
 
 /// The units a run of `len` bytes at `offset` touches (any overlap).
-fn unit_mask(offset: u32, len: u32) -> u16 {
+pub(crate) fn unit_mask(offset: u32, len: u32) -> u16 {
     if len == 0 || offset >= crate::PAGE as u32 {
         return 0;
     }
@@ -1183,6 +1206,9 @@ impl GuardTable {
                 // through another view): the write-once bet failed for it;
                 // it goes back to the ordinary path (`final_class.rs`).
                 if g.fin.fin & bit != 0 {
+                    if g.fin.hooked & bit != 0 {
+                        c.final_hooked_faults += 1;
+                    }
                     end_final(c, g, bit, EndWhy::Store);
                     c.final_faults += 1;
                 }
@@ -2061,6 +2087,139 @@ impl GuardTable {
         }
         c.final_view_ended += n;
         n
+    }
+
+    /// A title hook (`finals.rs`) says the whole units `units` are final:
+    /// on a backed, write-guarded page, a unit not watched by a texture or
+    /// CPU guard and not under a kernel write becomes final at once if it is
+    /// armed and nothing of it waits to be pushed (not hot, resting or
+    /// probed), else final-pending (final at its next push, which a hot,
+    /// resting or written unit gets). Unlike
+    /// [`mark_final_pending`](GuardTable::mark_final_pending) a page the
+    /// title stored into lately is no reason to refuse: the title's own
+    /// call says it is done.
+    pub fn mark_final_hooked(&self, units: &[(PhysPage, u16)]) -> HookMark {
+        let mut inner = self.lock();
+        let Inner {
+            pages,
+            c,
+            watch,
+            finalized,
+            ..
+        } = &mut *inner;
+        let check = cfg!(test) || crate::final_class::final_check_on();
+        let mut m_out = HookMark::default();
+        for &(page, mask) in units {
+            if mask == 0 {
+                continue;
+            }
+            let Some(g) = pages.get_mut(&page) else {
+                m_out.unguarded += u64::from(mask.count_ones());
+                continue;
+            };
+            if g.protect != Protect::WriteGuard || !g.card {
+                m_out.unguarded += u64::from(mask.count_ones());
+                continue;
+            }
+            let watched = mask & g.watched;
+            m_out.watched += u64::from(watched.count_ones());
+            let mut m = mask & !g.watched;
+            let pinned = m & watch.pinned_units(page);
+            if pinned != 0 {
+                m_out.pinned += u64::from(pinned.count_ones());
+                m &= !pinned;
+            }
+            // Final already (an earlier statement or a kernel write): the
+            // hook's now.
+            let already = m & g.fin.fin;
+            g.fin.hooked |= already;
+            m &= !g.fin.fin;
+            if m == 0 {
+                continue;
+            }
+            let busy = m & (!g.armed | g.hot | g.probe | g.rest);
+            let now = m & !busy;
+            if now != 0 {
+                g.fin.mark_hooked_now(now);
+                let n = u64::from(now.count_ones());
+                c.final_units += n;
+                c.final_made += n;
+                m_out.now += n;
+                if check {
+                    finalized.push((page, now));
+                }
+            }
+            if busy != 0 {
+                g.fin.mark_hooked_pending(busy);
+                m_out.pending += u64::from(busy.count_ones());
+            }
+        }
+        m_out
+    }
+
+    /// A title end event (`finals.rs`) over `units`: every final or pending
+    /// unit there (any class, `hooked_only` false; else only the units a
+    /// hook marked) leaves the final class, and the final ones that are open
+    /// (no guard while final) are armed again, so the title's next store
+    /// there faults as on any guarded unit. Returns those OS changes (to
+    /// apply under the protect lock before the title's call goes on), the
+    /// units ended and the units re-armed.
+    pub fn end_final_hooked(
+        &self,
+        units: &[(PhysPage, u16)],
+        hooked_only: bool,
+    ) -> (Vec<GuardOp>, u64, u64) {
+        let mut inner = self.lock();
+        let Inner {
+            pages, c, watch, ..
+        } = &mut *inner;
+        let mut raw: Vec<(PhysPage, u16)> = Vec::new();
+        let (mut ended, mut rearmed) = (0u64, 0u64);
+        for &(page, mask) in units {
+            let Some(g) = pages.get_mut(&page) else {
+                continue;
+            };
+            let mut m = mask & (g.fin.fin | g.fin.pending);
+            if hooked_only {
+                m &= g.fin.hooked;
+            }
+            if m == 0 {
+                continue;
+            }
+            let was_fin = g.fin.fin & m;
+            ended += u64::from(m.count_ones());
+            end_final(c, g, m, EndWhy::Hook);
+            let arm = was_fin & !g.armed;
+            if arm != 0 && g.protect == Protect::WriteGuard {
+                g.armed |= arm;
+                g.rest &= !arm;
+                let now_t = rest_now();
+                for u in 0..N {
+                    if arm & (1 << u) != 0 {
+                        g.stamp[u] = now_t;
+                    }
+                }
+                rearmed += u64::from(arm.count_ones());
+                raw.push((page, arm));
+            }
+        }
+        for &(p, m) in &raw {
+            watch.rearmed(p, m);
+        }
+        (merge_ops(raw, Protect::WriteGuard), ended, rearmed)
+    }
+
+    /// The final, pending and hooked units of each page (tests, reports).
+    pub fn final_state(&self, page: PhysPage) -> crate::final_class::FinalUnits {
+        self.lock()
+            .pages
+            .get(&page)
+            .map_or_else(Default::default, |g| g.fin)
+    }
+
+    /// Whether each unit of `page` is armed now (tests).
+    pub fn armed_mask(&self, page: PhysPage) -> u16 {
+        self.lock().pages.get(&page).map_or(0, |g| g.armed)
     }
 
     /// A page's units that faulted in the hot window, and its final units

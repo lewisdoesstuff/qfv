@@ -111,6 +111,11 @@ fn state() -> Option<&'static State> {
     unsafe { STATE.load(Ordering::Acquire).as_ref() }
 }
 
+/// The attached engine (`finals.rs`'s title events), if any.
+pub(super) fn attached_engine() -> Option<&'static Engine> {
+    state().map(|s| &*s.engine)
+}
+
 /// Connects xmem to `engine`: replays every existing view into it,
 /// registers the protector, installs the fault handler. Once per process
 /// (a second call is ignored, except in tests after [`detach`]).
@@ -951,7 +956,8 @@ fn mem_report(s: &State) {
         "vk mem split (10 s): rest[us={} faults={} quick_refaults={} rested_units={} rest_marks={} units_opened={} rearmed_units={}] \
          card_rest[us={} quick_refaults={} rested_pushes={} armed_after_rest={}] \
          new_view_pages[card={} watch={} tex={} lazy={} lazy_left_open={}] final_ended_by[{}] \
-         drain[pushed_wait={:.0} body={:.0}]ms claims[calls={} pages={} hashed_pages={} sort={:.0} hot={:.0} block_hash={:.0} pushed_wait={:.0} protect_wait={:.0} claim={:.0}]ms",
+         drain[pushed_wait={:.0} body={:.0}]ms claims[calls={} pages={} hashed_pages={} sort={:.0} hot={:.0} block_hash={:.0} pushed_wait={:.0} protect_wait={:.0} claim={:.0}]ms \
+         finals[{} hooked_faults={} final_units={}]",
         victory_mem::guard::guard_rest_us(),
         t.faults,
         t.quick_refaults,
@@ -980,6 +986,9 @@ fn mem_report(s: &State) {
         ms(m[5]),
         ms(m[6]),
         ms(m[7]),
+        s.engine.finals.report(),
+        s.engine.guards.counters().final_hooked_faults,
+        s.engine.guards.counters().final_units,
     );
 }
 

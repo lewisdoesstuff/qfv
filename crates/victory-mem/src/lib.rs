@@ -54,6 +54,7 @@ pub mod dense;
 pub mod desc_feed;
 pub mod engine;
 pub mod final_class;
+pub mod finals;
 pub mod fxhash;
 pub mod guard;
 pub mod heap_feed;
