@@ -2899,6 +2899,11 @@ impl HostHeap {
             }
             _ => None,
         };
+        // A streamed texture's handle (`vk_tex::mips`) is no memory: no
+        // span to watch, and none to widen `SPANNED` to 2^62.
+        #[cfg(feature = "vk")]
+        let placed_view =
+            placed_view.filter(|&(_, start, _)| !crate::vk_tex::mips::is_handle(start));
         // (A slot's bit changes only here, for that slot: under its slot
         // lock, or `made`'s lock without slot locks.)
         let word = self.spanned.get(index as usize / 64);

@@ -4378,6 +4378,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Seen::default());
     }
     const SEEN_MOST: usize = 1 << 16;
+    // A handle of the engine hooks (`vk_tex::mips`) is no memory to place a
+    // resource at: its views name the handle's texture (vkdesc), and a
+    // resource kept here for the run would hold a loaded handle for good.
+    #[cfg(feature = "vk")]
+    if crate::vk_tex::mips::is_handle(address) {
+        return None;
+    }
     if !crate::readable_once::quick() {
         return texture_at_asked(address, desc);
     }
@@ -4453,7 +4460,8 @@ fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
         &mut out,
     );
     INTERNAL_MAKE.set(was);
-    if made != S_OK {
+    // (Success with no object: an address that takes none.)
+    if made != S_OK || out.is_null() {
         return None;
     }
     map.insert((address, *desc), out as usize);
