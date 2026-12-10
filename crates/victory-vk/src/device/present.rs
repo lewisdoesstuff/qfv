@@ -563,14 +563,7 @@ fn make(
     if caps.max_image_count != 0 {
         count = count.min(caps.max_image_count);
     }
-    let extent = vk::Extent2D {
-        width: want
-            .width
-            .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-        height: want
-            .height
-            .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
-    };
+    let extent = pick_extent(&caps, want);
     let info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(count)
@@ -612,6 +605,25 @@ fn make(
         format: format.format,
         extent,
     })
+}
+
+/// The swapchain's size: the surface's current extent when it has one (on
+/// Windows always: the window's client size, so a 3840x2160 title on a
+/// 1080p borderless window gets 1920x1080 and the flip's blit scales), else
+/// `want` clamped to the surface's limits. The window's size is what
+/// `VICTORY_FIT_MONITOR` and Alt+Enter set (victory-gpu `window_mode`).
+fn pick_extent(caps: &vk::SurfaceCapabilitiesKHR, want: vk::Extent2D) -> vk::Extent2D {
+    if caps.current_extent.width != u32::MAX {
+        return caps.current_extent;
+    }
+    vk::Extent2D {
+        width: want
+            .width
+            .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+        height: want
+            .height
+            .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+    }
 }
 
 /// B8G8R8A8 UNORM first, then SRGB, both in the sRGB colour space.
@@ -676,6 +688,27 @@ fn free_sems(dev: &Device, sems: &[vk::Semaphore]) {
 mod tests {
     use super::*;
     use crate::testkit::Kit;
+
+    #[test]
+    fn the_extent_follows_the_window() {
+        let e = |width, height| vk::Extent2D { width, height };
+        let caps = vk::SurfaceCapabilitiesKHR {
+            current_extent: e(1920, 1080),
+            min_image_extent: e(1920, 1080),
+            max_image_extent: e(1920, 1080),
+            ..Default::default()
+        };
+        assert_eq!(pick_extent(&caps, e(3840, 2160)), e(1920, 1080));
+        // A surface that leaves the size to the swapchain: clamped.
+        let free = vk::SurfaceCapabilitiesKHR {
+            current_extent: e(u32::MAX, u32::MAX),
+            min_image_extent: e(1, 1),
+            max_image_extent: e(2560, 1440),
+            ..Default::default()
+        };
+        assert_eq!(pick_extent(&free, e(3840, 2160)), e(2560, 1440));
+        assert_eq!(pick_extent(&free, e(1280, 720)), e(1280, 720));
+    }
 
     #[test]
     fn vk_gpu_ten_frames_to_a_hidden_window_with_a_resize() {
