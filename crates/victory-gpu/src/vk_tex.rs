@@ -6611,7 +6611,7 @@ impl Textures {
                 let rd = card.reading();
                 let acute_budget = rd.budget.device_budget > 0
                     && rd.budget.device_usage > (rd.budget.device_budget * 94 / 100);
-                let evict_exhausted = want > 0 && !started && q.is_empty();
+                let evict_exhausted = picked && want > 0 && !started && q.is_empty();
                 if evict_exhausted || acute_budget {
                     kept_trim_pressure = Some(want);
                 }
