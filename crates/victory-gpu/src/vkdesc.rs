@@ -3715,49 +3715,127 @@ fn rev_masked(mask: u64) -> [Option<MutexGuard<'static, Rev>>; REV_SHARDS] {
 /// Copies `count` slots from `from` to `to` across the sharded reverse map
 /// (caller must have locked every shard touched by `from..from+count` and
 /// `to..to+count` via `rev_masked`).
+#[cfg(test)]
 fn copy_sharded(
     shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
     to: u32,
     from: u32,
     count: u32,
 ) -> (Vec<IndexOp>, Vec<(TexKey, u64)>) {
-    let sources: Vec<Option<Named>> = (0..count)
-        .map(|i| {
-            let src = from + i;
-            shards[rev_shard_of(src)]
-                .as_deref()
-                .expect("source shard locked")
-                .by_slot
-                .get(&src)
-                .cloned()
-        })
-        .collect();
-    let mut effects = Vec::new();
-    let mut named = Vec::new();
-    for (i, source) in sources.into_iter().enumerate() {
+    let mut s = CopyScratch::new();
+    copy_sharded_into(shards, to, from, count, &mut s);
+    (s.effects, s.named)
+}
+
+/// [`copy_views`]' working lists, kept by each thread between copies
+/// (vk-desc-sync-fast: six allocations a copy, `mi_malloc_aligned` was #10
+/// of the process in uProf 1884).
+struct CopyScratch {
+    sources: Vec<Option<Named>>,
+    effects: Vec<IndexOp>,
+    named: Vec<(TexKey, u64)>,
+    noted: Vec<Option<vk::Image>>,
+    saved: Vec<(u8, u64)>,
+}
+
+impl CopyScratch {
+    const fn new() -> Self {
+        Self {
+            sources: Vec::new(),
+            effects: Vec::new(),
+            named: Vec::new(),
+            noted: Vec::new(),
+            saved: Vec::new(),
+        }
+    }
+
+    /// Empty lists, at most this many entries' room kept (a huge copy's
+    /// lists are let go).
+    fn reset(&mut self) {
+        const KEEP: usize = 4096;
+        fn clear<T>(v: &mut Vec<T>) {
+            v.clear();
+            if v.capacity() > KEEP {
+                *v = Vec::new();
+            }
+        }
+        clear(&mut self.sources);
+        clear(&mut self.effects);
+        clear(&mut self.named);
+        clear(&mut self.noted);
+        clear(&mut self.saved);
+    }
+}
+
+std::thread_local! {
+    static COPY_SCRATCH: std::cell::Cell<CopyScratch> =
+        const { std::cell::Cell::new(CopyScratch::new()) };
+}
+
+/// This thread's [`CopyScratch`], given back (emptied) when dropped.
+struct ScratchGuard(CopyScratch);
+
+impl ScratchGuard {
+    fn take() -> Self {
+        let mut s = COPY_SCRATCH
+            .try_with(|c| c.replace(CopyScratch::new()))
+            .unwrap_or_else(|_| CopyScratch::new());
+        s.reset();
+        ScratchGuard(s)
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let mut s = std::mem::replace(&mut self.0, CopyScratch::new());
+        s.reset();
+        let _ = COPY_SCRATCH.try_with(|c| c.set(s));
+    }
+}
+
+/// The reverse map follows a copy of `count` slots `from` → `to` (both
+/// runs' shards held): `s.effects` gets the view cache index's ops, in slot
+/// order, and `s.named` the textures named for the first time.
+fn copy_sharded_into(
+    shards: &mut [Option<MutexGuard<'static, Rev>>; REV_SHARDS],
+    to: u32,
+    from: u32,
+    count: u32,
+    s: &mut CopyScratch,
+) {
+    s.sources.clear();
+    s.sources.extend((0..count).map(|i| {
+        let src = from + i;
+        shards[rev_shard_of(src)]
+            .as_deref()
+            .expect("source shard locked")
+            .by_slot
+            .get(&src)
+            .cloned()
+    }));
+    for (i, source) in s.sources.drain(..).enumerate() {
         let dst = to + i as u32;
         let sh = shards[rev_shard_of(dst)]
             .as_deref_mut()
             .expect("dest shard locked");
         match source {
             Some(n) => {
-                effects.push(match n.image {
+                s.effects.push(match n.image {
                     Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
                     None => IndexOp::Clear(dst),
                 });
                 let (key, id) = (n.key, n.texture_id);
                 if sh.set(dst, n) {
-                    named.push((key, id));
+                    s.named.push((key, id));
                 }
             }
             None => {
                 if sh.remove(dst).is_some() {
-                    effects.push(IndexOp::Clear(dst));
+                    s.effects.push(IndexOp::Clear(dst));
                 }
             }
         }
     }
-    (effects, named)
 }
 
 fn image_kind(unordered: bool) -> NullKind {
@@ -5282,14 +5360,15 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // Update the reverse map and ViewCache index BEFORE copying descriptor
     // bytes in `b.heap`, so a concurrent `forget_image` cannot miss `to`
     // while `to` already holds the copied image descriptor.
-    let mut named = Vec::new();
-    let mut noted_image: Vec<Option<vk::Image>> = vec![None; n];
+    let mut scratch = ScratchGuard::take();
+    let sc = &mut scratch.0;
+    sc.noted.resize(n, None);
     // vk-fix-slot-audit: a retire running beside the copy ([`copy_retire_check`]).
     let gen0 = b.views.take_gen();
     if let Some(shards) = texture_map.as_mut() {
-        let (ops, first_named) = copy_sharded(shards, to, from, count_);
-        named = first_named;
-        for op in ops {
+        copy_sharded_into(shards, to, from, count_, sc);
+        let noted_image = &mut sc.noted;
+        for op in sc.effects.drain(..) {
             match op {
                 IndexOp::Note(image, slot, kind) => {
                     // An image a retire has taken out of the index (the
@@ -5317,6 +5396,7 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let Ok(old) = b.heap.copy_slots(to, from, count_) else {
         return false;
     };
+    let noted_image = &mut sc.noted;
     // Ensure no untracked image descriptor is ever propagated in binding 2
     // (`heap.image`): any destination slot that did not copy a live image
     // tracked in `rev` must hold the image null in binding 2.
@@ -5326,12 +5406,12 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         }
     }
     if fixed(FIX_COPY) {
-        copy_retire_check(b, to, gen0, &mut noted_image);
+        copy_retire_check(b, to, gen0, noted_image);
     }
     // The destinations whose image is gone (refused or dying) name none in
     // the reverse map either (it would note the image again on a copy).
     if let Some(shards) = texture_map.as_mut() {
-        drop_dead_images(shards, to, &noted_image);
+        drop_dead_images(shards, to, noted_image);
     }
     // Stage 4A Phase 2: the records the card decodes follow (their flags
     // follow below, with the kinds).
@@ -5341,15 +5421,13 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // Update the slots' kinds and last seen records while still holding the
     // reverse-map shards so a concurrent `write_view` cannot see a stale
     // `was_image == false` after `b.heap.copy_slots` wrote an image into `to`.
-    let saved: Vec<(u8, u64)> = t.slots[first..first + n]
-        .iter()
-        .map(|s| {
-            (
-                s.kind.load(std::sync::atomic::Ordering::Acquire),
-                s.seen.load(Relaxed),
-            )
-        })
-        .collect();
+    let saved = &mut sc.saved;
+    saved.extend(t.slots[first..first + n].iter().map(|s| {
+        (
+            s.kind.load(std::sync::atomic::Ordering::Acquire),
+            s.seen.load(Relaxed),
+        )
+    }));
     let mut touch_accel = false;
     for (i, &(k, s)) in saved.iter().enumerate() {
         let prev = t.slots[second + i]
@@ -5377,7 +5455,7 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     b.strides.copy_slots(to, from, count_);
     // WP-M28: the copy named these textures for the first time (the map's
     // lock is let go).
-    for (key, id) in named {
+    for (key, id) in sc.named.drain(..) {
         crate::vk_tex::on_named(key, id);
     }
     count(COPIED_SLOTS, u64::from(count_));
