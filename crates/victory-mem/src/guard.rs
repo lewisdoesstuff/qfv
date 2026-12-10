@@ -881,10 +881,18 @@ pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
 
 pub struct GuardTable {
     inner: Mutex<Inner>,
+    /// vk-tex-hook-round2: the texture guards' `opened`, counted per
+    /// texture slot for a re-arm's look without the lock (the watch set
+    /// holds the same counts; `tex_maybe_open`).
+    open: std::sync::Arc<watch::OpenSlots>,
+    /// Re-arms let off by that look (`note_rearm_fast`).
+    rearm_fast: std::sync::atomic::AtomicU64,
 }
 
 impl GuardTable {
     pub fn new() -> GuardTable {
+        let open = std::sync::Arc::new(watch::OpenSlots::default());
+        let watch = watch::WatchSet::with_open(std::sync::Arc::clone(&open));
         GuardTable {
             inner: Mutex::new(Inner {
                 pages: HashMap::default(),
@@ -893,11 +901,13 @@ impl GuardTable {
                 frame: None,
                 sub_frame: None,
                 c: GuardCounters::default(),
-                watch: watch::WatchSet::default(),
+                watch,
                 finalized: Vec::new(),
                 keep_force: None,
                 remap: remap_modes_env(),
             }),
+            open,
+            rearm_fast: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

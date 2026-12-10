@@ -477,9 +477,75 @@ struct Watch {
     /// A fault opened units since the last re-arm (a hint: a re-arm that
     /// finds it clear skips the walk of the units).
     opened: bool,
+    /// A texture guard's table's [`OpenSlots`] (`opened` counted there).
+    open: Option<std::sync::Arc<OpenSlots>>,
+}
+
+/// vk-tex-hook-round2: one guard table's count, per texture slot
+/// (`TextureId` modulo the length), of its texture guards with `opened`
+/// set. Every change of a texture guard's `opened` is made under the
+/// table's lock and goes through [`Watch::set_opened`] /
+/// [`Watch::take_opened`] / [`Watch::drop_opened`], so a slot at 0 means
+/// no guard of any texture in it has a unit a fault (remap, kernel write)
+/// opened since its last re-arm: `tex_rearm_held` would change nothing,
+/// and `GuardTable::tex_maybe_open` says so without the lock. Textures
+/// sharing a slot only cost a locked look.
+pub(super) struct OpenSlots(Box<[std::sync::atomic::AtomicU32]>);
+
+const OPEN_SLOTS: usize = 1 << 16;
+
+impl Default for OpenSlots {
+    fn default() -> OpenSlots {
+        OpenSlots(
+            (0..OPEN_SLOTS)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+        )
+    }
+}
+
+impl OpenSlots {
+    fn slot(&self, id: TextureId) -> &std::sync::atomic::AtomicU32 {
+        &self.0[id.0 as usize % OPEN_SLOTS]
+    }
+
+    /// Whether some texture guard in `id`'s slot has `opened` set.
+    pub(super) fn maybe_open(&self, id: TextureId) -> bool {
+        self.slot(id).load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
 }
 
 impl Watch {
+    /// `opened` set (a fault, remap or kernel write opened units of this
+    /// texture guard), counted in its table's [`OpenSlots`] **before** the
+    /// caller lets the store through (the OS change comes after, under the
+    /// protect lock), so a re-arm's lock-free look that finds 0 comes
+    /// before it.
+    fn set_opened(&mut self) {
+        if !self.opened
+            && let (Some(tex), Some(open)) = (self.tex, &self.open)
+        {
+            open.slot(tex)
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.opened = true;
+    }
+
+    /// `opened` cleared (a re-arm walked the units), returning what it was.
+    fn take_opened(&mut self) -> bool {
+        let was = std::mem::take(&mut self.opened);
+        if was && let (Some(tex), Some(open)) = (self.tex, &self.open) {
+            open.slot(tex)
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        was
+    }
+
+    /// The guard is going: its count leaves its table's [`OpenSlots`].
+    fn drop_opened(mut self) {
+        self.take_opened();
+    }
+
     fn span(&self, va: u64) -> Option<Span> {
         let lo = va.max(self.start);
         let hi = (va + PAGE64).min(self.end);
@@ -536,9 +602,21 @@ pub(super) struct WatchSet {
     /// Pages released lazily (`RemapModes::lazy`), for their section's free
     /// to forget (may hold pages that are no longer lazy: checked there).
     lazy: std::collections::HashSet<PhysPage>,
+    /// vk-tex-hook-round2: the texture guards' `opened`, counted for a
+    /// look without the lock (shared with `GuardTable::open`).
+    pub(super) open: std::sync::Arc<OpenSlots>,
 }
 
 impl WatchSet {
+    /// An empty set counting its texture guards' `opened` in `open` (the
+    /// guard table's).
+    pub(super) fn with_open(open: std::sync::Arc<OpenSlots>) -> WatchSet {
+        WatchSet {
+            open,
+            ..WatchSet::default()
+        }
+    }
+
     /// A store opened lazily released `page` (the fault path forgot it).
     pub(super) fn lazy_faulted(&mut self, page: PhysPage) {
         self.lazy.remove(&page);
@@ -649,7 +727,7 @@ impl WatchSet {
             if hit == 0 {
                 continue;
             }
-            w.opened = true;
+            w.set_opened();
             tex_marked = true;
             if covers {
                 covered = true;
@@ -998,7 +1076,7 @@ impl Inner {
         let Some(tex) = w.tex else {
             return;
         };
-        w.opened = true;
+        w.set_opened();
         ws.tc.remap_deferred += 1;
         ws.tc.remap_deferred_units += u64::from(open.count_ones());
         // One mark for each run of the opened units, clipped to the
@@ -1097,6 +1175,7 @@ impl Inner {
                 epoch: 0,
                 tex,
                 opened: false,
+                open: tex.map(|_| std::sync::Arc::clone(&self.watch.open)),
             },
         );
         let mut ops = Vec::new();
@@ -1137,7 +1216,9 @@ impl Inner {
                 }
             }
         }
-        self.watch.watches.remove(&id);
+        if let Some(w) = self.watch.watches.remove(&id) {
+            w.drop_opened();
+        }
         ops
     }
 
@@ -1321,6 +1402,9 @@ impl GuardTable {
         let inner = self.lock();
         let ws = &inner.watch;
         let mut c = ws.tc;
+        // vk-tex-hook-round2: the re-arms the lock-free look let off are
+        // re-arm calls that changed nothing.
+        c.rearm_calls += self.rearm_fast.load(std::sync::atomic::Ordering::Relaxed);
         c.live = ws.tex.len() as u64;
         for w in ws.watches.values().filter(|w| w.tex.is_some()) {
             c.units += w.units.len() as u64;
@@ -1475,6 +1559,24 @@ impl GuardTable {
     /// calls it before it reads the texture's bytes: module doc). A unit on a
     /// page the card owns (no access) is the fetch's to arm. The OS changes
     /// are returned.
+    /// vk-tex-hook-round2: false when no texture guard of `id` (nor of any
+    /// texture sharing its slot) has units opened since its last re-arm, so
+    /// a re-arm would change nothing ([`OpenSlots`]); read with no lock.
+    /// A fault that opens units after this answered false comes after it
+    /// (its count is taken before the store goes through), and marks the
+    /// texture for a later visit, which re-arms it then.
+    pub(crate) fn tex_maybe_open(&self, id: TextureId) -> bool {
+        self.open.maybe_open(id)
+    }
+
+    /// A re-arm that [`tex_maybe_open`](Self::tex_maybe_open) let off
+    /// without the lock: counted in `TexSourceCounters::rearm_calls`
+    /// (as the locked call that would have changed nothing).
+    pub(crate) fn note_rearm_fast(&self) {
+        self.rearm_fast
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn tex_rearm(&self, id: TextureId) -> Vec<GuardOp> {
         self.tex_rearm_held(id, &|_| true).unwrap_or_default()
     }
@@ -1540,7 +1642,7 @@ impl GuardTable {
             let Some(w) = ws.watches.get_mut(wid) else {
                 continue;
             };
-            if !std::mem::take(&mut w.opened) {
+            if !w.take_opened() {
                 continue;
             }
             let mut left = false;
@@ -1570,7 +1672,9 @@ impl GuardTable {
                 }
             }
             // Units left open are the next re-arm's to walk for.
-            w.opened = left;
+            if left {
+                w.set_opened();
+            }
         }
         ws.tc.kernel_rearms_deferred += deferred;
         if arms.is_empty() {
@@ -1644,7 +1748,7 @@ impl GuardTable {
                             }
                         }
                         if m != 0 && w.tex.is_some() {
-                            w.opened = true;
+                            w.set_opened();
                         }
                     }
                 }
@@ -1697,7 +1801,7 @@ impl GuardTable {
                     if w.tex.is_none() {
                         w.mark_dirty(i);
                     } else {
-                        w.opened = true;
+                        w.set_opened();
                     }
                 }
             }

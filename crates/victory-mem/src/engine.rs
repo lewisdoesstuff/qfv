@@ -378,6 +378,22 @@ pub fn take_vp_counts() -> [[u64; 3]; VP_SOURCES] {
     })
 }
 
+/// vk-tex-hook-round2: texture-source re-arms that found nothing opened
+/// and took no lock ([`Engine::rearm_texture_source`]).
+static REARM_FAST_SKIPS: StdAtomicU64 = StdAtomicU64::new(0);
+
+/// [`REARM_FAST_SKIPS`] since the last call, reset.
+pub fn take_rearm_fast_skips() -> u64 {
+    REARM_FAST_SKIPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `VICTORY_TEX_REARM_FAST` (on; `=0`: every re-arm walks the guard table
+/// under its lock).
+pub(crate) fn rearm_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEX_REARM_FAST").map_or(true, |v| v.trim() != "0"))
+}
+
 /// [`Protector::protect`], counted by source.
 pub(crate) trait ProtectAs {
     fn protect_as(&self, src: Vp, ops: &[GuardOp]);
@@ -2325,6 +2341,16 @@ impl Engine {
         let Some(protector) = self.protector.get() else {
             return;
         };
+        // vk-tex-hook-round2 (run 1911: 270k re-arms a 10 s, ~98% with
+        // nothing open, each two takes of the guard table's lock, contended
+        // by the parallel walk): nothing opened since the last re-arm, no
+        // lock (`GuardTable::tex_maybe_open`). `VICTORY_TEX_REARM_FAST=0`:
+        // always the locked walk.
+        if rearm_fast_on() && !self.guards.tex_maybe_open(id) {
+            self.guards.note_rearm_fast();
+            REARM_FAST_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         // The shards of the open units' pages only (T1.8); a unit opened on
         // another shard in between, or more than half the shards, takes them
         // all.

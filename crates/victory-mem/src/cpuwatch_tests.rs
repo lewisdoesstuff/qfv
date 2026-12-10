@@ -812,11 +812,17 @@ fn a_re_arm_guards_the_opened_units_again_and_the_next_write_marks_again() {
     assert!(t.os.all(pg(3), Protect::WriteGuard));
     let c = texsrc(&t);
     assert_eq!((c.rearm_calls, c.rearms, c.rearmed_units), (1, 1, 16));
-    // Nothing is open now: a second re-arm guards nothing.
+    // Nothing is open now: a second re-arm guards nothing. vk-tex-hook-round2:
+    // both are let off without the lock (nothing counted open in their
+    // slots), and counted as calls, the unknown id too.
     t.e.rearm_texture_source(id);
     t.e.rearm_texture_source(TextureId(99));
     let c = texsrc(&t);
-    assert_eq!((c.rearm_calls, c.rearms, c.rearmed_units), (2, 1, 16));
+    let fast = if crate::engine::rearm_fast_on() { 1 } else { 0 };
+    assert_eq!(
+        (c.rearm_calls, c.rearms, c.rearmed_units),
+        (2 + fast, 1, 16)
+    );
 
     t.write(t.va(2, 2), &[3]);
     assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
@@ -890,6 +896,55 @@ fn a_store_around_the_re_arm_is_in_the_read_or_marked_again() {
     t.e.rearm_texture_source(id);
     assert_eq!(read, 11);
     assert!(marks(&t.e).is_empty(), "nothing tells of the store of 12");
+}
+
+/// vk-tex-hook-round2: the guard table's lock-free look (`tex_maybe_open`)
+/// follows the guards' `opened`: clear when guarded, set by the fault that
+/// opens units, clear again after the re-arm, and gone with the guard. A
+/// re-arm it lets off changes nothing, and a store after it faults, marks,
+/// and is re-armed (and read) at the next visit.
+#[test]
+fn the_lock_free_re_arm_look_follows_the_opened_units() {
+    let t = tenv();
+    let g = &t.e.guards;
+    let id = TextureId(11);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), 2 * PAGE)]));
+    assert!(!g.tex_maybe_open(id), "guarded, nothing open");
+    t.write(t.va(3, 1), &[1]);
+    assert!(g.tex_maybe_open(id), "the fault opened units");
+    assert_eq!(marks(&t.e).len(), 1);
+    t.e.rearm_texture_source(id);
+    assert!(!g.tex_maybe_open(id), "re-armed");
+    assert!(t.os.all(pg(3), Protect::WriteGuard));
+    // Let off: nothing changes, and the next store still faults and marks.
+    let before = texsrc(&t);
+    t.e.rearm_texture_source(id);
+    let after = texsrc(&t);
+    assert_eq!(
+        (after.rearms, after.rearmed_units),
+        (before.rearms, before.rearmed_units)
+    );
+    t.write(t.va(2, 0), &[2]);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    assert!(g.tex_maybe_open(id));
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert!(!g.tex_maybe_open(id));
+    // A guard dropped while open takes its count with it.
+    t.write(t.va(2, 0), &[3]);
+    assert!(g.tex_maybe_open(id));
+    t.e.unguard_texture_source(id);
+    assert!(!g.tex_maybe_open(id), "the guard's count left with it");
+    // Another table's opened units are not this one's.
+    let other = tenv();
+    assert!(
+        other
+            .e
+            .guard_texture_source(id, &[Range::new(other.va(2, 0), PAGE)])
+    );
+    other.write(other.va(2, 0), &[1]);
+    assert!(other.e.guards.tex_maybe_open(id));
+    assert!(!g.tex_maybe_open(id));
 }
 
 /// A remap under a guard: the new page is guarded, the old one let go, the

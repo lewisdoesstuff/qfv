@@ -779,7 +779,12 @@ impl TexCard for FakeCard {
         Ok(out)
     }
 
-    fn emit_uploads(&self, _rec: &Rec<'_>, batch: &[tex::PreparedUpload], _tickets: &mut Vec<Ticket>) {
+    fn emit_uploads(
+        &self,
+        _rec: &Rec<'_>,
+        batch: &[tex::PreparedUpload],
+        _tickets: &mut Vec<Ticket>,
+    ) {
         self.emits.lock().unwrap().push(batch.len());
     }
 

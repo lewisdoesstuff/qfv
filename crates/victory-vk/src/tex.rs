@@ -2691,14 +2691,27 @@ pub fn emit_uploads(
             None
         }
     {
-        let address = |b: vk::Buffer| {
-            // SAFETY: a staging slab, made with `SHADER_DEVICE_ADDRESS`.
-            unsafe {
-                d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b))
+        // vk-tex-hook-round2: a slab's device address asked of the driver
+        // once a call (a batch's pieces sit in a handful of slabs), not twice
+        // a subresource.
+        let mut known: Vec<(vk::Buffer, u64)> = Vec::new();
+        let mut address = |b: vk::Buffer| {
+            if let Some(&(_, a)) = known.iter().find(|(k, _)| *k == b) {
+                return a;
             }
+            // SAFETY: a staging slab, made with `SHADER_DEVICE_ADDRESS`.
+            let a = unsafe {
+                d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b))
+            };
+            known.push((b, a));
+            a
         };
         let mut bytes = 0u64;
         let mut subs = 0u64;
+        // One bind for every detile below (nothing else is recorded
+        // between them).
+        // SAFETY: recording into `cb` outside a pass.
+        unsafe { det.bind(d, cb) };
         for p in batch {
             for (job, (s, g)) in p.jobs.iter().zip(p.staged.iter().zip(&p.gpu)) {
                 let Some(g) = g else { continue };
@@ -2717,8 +2730,9 @@ pub fn emit_uploads(
                 // SAFETY: recording into `cb` outside a pass; both pieces are in
                 // slabs that live until the submission's epoch passes (their
                 // tickets go to the caller); the raw piece holds the span the
-                // shader reads (`gpu_source`), the linear piece the rows it writes.
-                unsafe { det.dispatch_bda(d, cb, &g.params, from, to) };
+                // shader reads (`gpu_source`), the linear piece the rows it
+                // writes; the pipeline is bound above.
+                unsafe { det.dispatch_bda_bound(d, cb, &g.params, from, to) };
                 bytes += job.bytes();
                 subs += 1;
             }
