@@ -159,15 +159,104 @@ fn bump(base: u64, cap: u64, off: u64, size: u64, align: u64) -> Option<(u64, u6
 /// Scratch chunk counters since the process began (every [`BuildScratch`],
 /// with or without a [`ScratchStock`]): `[chunks allocated, bytes
 /// allocated, chunks freed, bytes freed, chunks taken from a stock, bytes
-/// taken from a stock]`. An allocation is a `vkAllocateMemory`, a free a
-/// `vkFreeMemory`.
-pub static CHUNK_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// taken from a stock, stock misses with chunks kept but none big enough,
+/// stock misses with none kept]`. An allocation is a `vkAllocateMemory`, a
+/// free a `vkFreeMemory`.
+pub static CHUNK_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const CH_ALLOC: usize = 0;
 const CH_ALLOC_B: usize = 1;
 const CH_FREE: usize = 2;
 const CH_FREE_B: usize = 3;
 const CH_REUSE: usize = 4;
 const CH_REUSE_B: usize = 5;
+const CH_MISS_FIT: usize = 6;
+const CH_MISS_EMPTY: usize = 7;
+
+/// The size of a new chunk for a block of `need` bytes (vk-tic-rt-alloc-opt):
+/// at least `min_chunk`, rounded up to a power of two (past 32 MiB, to a
+/// multiple of 8 MiB). Run 1882 kept ~120 instance chunks of exactly 256 KiB.
+/// A ~300 KiB TLAS stage missed every one of them, so a chunk of its exact
+/// size was made. Back in the stock, that chunk was the largest one over the
+/// cap, so it was freed: ~10 allocations and frees a second. With a few size
+/// classes, a kept chunk fits the next block of the same class. Later builds
+/// in the same recording fill the room left over (the pools bump-allocate).
+fn chunk_bytes(need: u64, min_chunk: u64) -> u64 {
+    const BIG: u64 = 32 << 20;
+    const STEP: u64 = 8 << 20;
+    let n = need.max(min_chunk).max(1);
+    if n <= BIG {
+        n.next_power_of_two()
+    } else {
+        n.checked_next_multiple_of(STEP).unwrap_or(n)
+    }
+}
+
+/// A stock's list of one kind: items of a size, each stamped with when it
+/// was given back. Taking picks the smallest that fits. Over the cap, the
+/// least recently given back goes first, so the size classes the builds use
+/// stay and stale ones leave. (It used to shed the largest first, which was
+/// the chunk that had just missed.) Generic so it is tested without a card.
+struct Kept<T> {
+    items: Vec<(T, u64, u64)>,
+    seq: u64,
+}
+
+impl<T> Kept<T> {
+    const fn new() -> Kept<T> {
+        Kept {
+            items: Vec::new(),
+            seq: 0,
+        }
+    }
+
+    /// The smallest kept item of at least `need` bytes. Counts a miss as
+    /// [`CH_MISS_FIT`] or [`CH_MISS_EMPTY`].
+    fn take(&mut self, need: u64) -> Option<(T, u64)> {
+        let Some(i) = smallest_fit(self.items.iter().map(|c| c.1), need) else {
+            let k = if self.items.is_empty() {
+                CH_MISS_EMPTY
+            } else {
+                CH_MISS_FIT
+            };
+            CHUNK_STATS[k].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let (t, size, _) = self.items.swap_remove(i);
+        Some((t, size))
+    }
+
+    /// Keeps `items` (`(item, size)`), returning those to free while over
+    /// `cap` bytes: the least recently given back first.
+    fn give(&mut self, items: impl IntoIterator<Item = (T, u64)>, cap: u64) -> Vec<T> {
+        for (t, size) in items {
+            self.seq += 1;
+            self.items.push((t, size, self.seq));
+        }
+        let mut held: u64 = self.items.iter().map(|c| c.1).sum();
+        let mut over = Vec::new();
+        while held > cap {
+            let Some(i) = oldest(self.items.iter().map(|c| c.2)) else {
+                break;
+            };
+            let (t, size, _) = self.items.swap_remove(i);
+            held -= size;
+            over.push(t);
+        }
+        over
+    }
+
+    fn bytes(&self) -> u64 {
+        self.items.iter().map(|c| c.1).sum()
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.items.drain(..).map(|c| c.0)
+    }
+}
 
 /// Which pool of a [`BuildScratch`] a chunk belongs to (the index into a
 /// [`ScratchStock`]'s lists).
@@ -186,9 +275,10 @@ fn free_chunk(dev: &Device, c: &Buf) {
 /// back. Without it every recording with structure builds allocated its
 /// scratch (`vkAllocateMemory`, made resident at the next submit) and freed
 /// it at its end (`vkFreeMemory`, on the title thread that reset the list).
-/// Holds at most `cap` bytes of each kind; the largest chunks go first.
+/// Holds at most `cap` bytes of each kind; the least recently given back
+/// chunks go first ([`Kept`]).
 pub struct ScratchStock {
-    inner: Mutex<[Vec<Buf>; 2]>,
+    inner: Mutex<[Kept<Buf>; 2]>,
     cap: [u64; 2],
     /// The card's `minAccelerationStructureScratchOffsetAlignment` (at least
     /// 256), read once.
@@ -200,7 +290,7 @@ impl ScratchStock {
     /// `instances_cap` bytes of host-visible staging.
     pub fn new(dev: &Device, scratch_cap: u64, instances_cap: u64) -> ScratchStock {
         ScratchStock {
-            inner: Mutex::new([Vec::new(), Vec::new()]),
+            inner: Mutex::new([Kept::new(), Kept::new()]),
             cap: [scratch_cap, instances_cap],
             align: scratch_align(dev),
         }
@@ -209,35 +299,27 @@ impl ScratchStock {
     /// The smallest kept chunk of `kind` of at least `need` bytes.
     fn take(&self, kind: usize, need: u64) -> Option<Buf> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let list = &mut g[kind];
-        let i = smallest_fit(list.iter().map(|c| c.size), need)?;
-        let c = list.swap_remove(i);
+        let (c, size) = g[kind].take(need)?;
         CHUNK_STATS[CH_REUSE].fetch_add(1, Ordering::Relaxed);
-        CHUNK_STATS[CH_REUSE_B].fetch_add(c.size, Ordering::Relaxed);
+        CHUNK_STATS[CH_REUSE_B].fetch_add(size, Ordering::Relaxed);
         Some(c)
     }
 
     /// Keeps `chunks` of `kind` (the card is done with them), freeing the
-    /// largest while over the cap.
+    /// least recently given back while over the cap.
     fn give(&self, dev: &Device, kind: usize, chunks: Vec<Buf>) {
         if chunks.is_empty() {
             return;
         }
         let over = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let list = &mut g[kind];
-            list.extend(chunks);
-            let mut held: u64 = list.iter().map(|c| c.size).sum();
-            let mut over = Vec::new();
-            while held > self.cap[kind] {
-                let Some(i) = largest(list.iter().map(|c| c.size)) else {
-                    break;
-                };
-                let c = list.swap_remove(i);
-                held -= c.size;
-                over.push(c);
-            }
-            over
+            g[kind].give(
+                chunks.into_iter().map(|c| {
+                    let s = c.size;
+                    (c, s)
+                }),
+                self.cap[kind],
+            )
         };
         // Freed outside the lock (`vkFreeMemory` can take a while).
         for c in &over {
@@ -249,8 +331,8 @@ impl ScratchStock {
     pub fn held(&self) -> (u64, u64, usize) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
-            g[K_SCRATCH].iter().map(|c| c.size).sum(),
-            g[K_INSTANCES].iter().map(|c| c.size).sum(),
+            g[K_SCRATCH].bytes(),
+            g[K_INSTANCES].bytes(),
             g[K_SCRATCH].len() + g[K_INSTANCES].len(),
         )
     }
@@ -258,8 +340,13 @@ impl ScratchStock {
     /// Frees every kept chunk. Only after the card is done with them (they
     /// are kept only once it is).
     pub fn destroy(&self, dev: &Device) {
-        let all = std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()));
-        for c in all.iter().flatten() {
+        let all: Vec<Buf> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v: Vec<Buf> = g[K_SCRATCH].drain().collect();
+            v.extend(g[K_INSTANCES].drain());
+            v
+        };
+        for c in &all {
             free_chunk(dev, c);
         }
     }
@@ -284,9 +371,9 @@ fn smallest_fit(sizes: impl Iterator<Item = u64>, need: u64) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-/// The index of the largest of `sizes`.
-fn largest(sizes: impl Iterator<Item = u64>) -> Option<usize> {
-    sizes.enumerate().max_by_key(|&(_, s)| s).map(|(i, _)| i)
+/// The index of the smallest of `stamps` (the least recently given back).
+fn oldest(stamps: impl Iterator<Item = u64>) -> Option<usize> {
+    stamps.enumerate().min_by_key(|&(_, s)| s).map(|(i, _)| i)
 }
 
 fn scratch_align(dev: &Device) -> u64 {
@@ -342,7 +429,13 @@ impl Pool {
                 let b = match kept {
                     Some(b) => b,
                     None => {
-                        let cap = (size + align).max(self.min_chunk);
+                        // Size classes only for a stock's chunks (a plain
+                        // scratch keeps what it made, at its exact size).
+                        let cap = if stock.is_some() {
+                            chunk_bytes(size + align, self.min_chunk)
+                        } else {
+                            (size + align).max(self.min_chunk)
+                        };
                         let b = dev
                             .buffer(cap, self.usage, self.want)
                             .map_err(Error::Other)?;
@@ -1749,7 +1842,7 @@ mod tests {
     }
 
     #[test]
-    fn vk_cpu_stock_takes_the_smallest_fit_and_sheds_the_largest() {
+    fn vk_cpu_stock_takes_the_smallest_fit_and_sheds_the_oldest() {
         let sizes = [2u64 << 20, 8 << 20, 4 << 20, 2 << 20];
         // The smallest chunk that holds the block (the first of equals).
         assert_eq!(smallest_fit(sizes.iter().copied(), 1 << 20), Some(0));
@@ -1757,9 +1850,81 @@ mod tests {
         assert_eq!(smallest_fit(sizes.iter().copied(), 8 << 20), Some(1));
         assert_eq!(smallest_fit(sizes.iter().copied(), (8 << 20) + 1), None);
         assert_eq!(smallest_fit(std::iter::empty(), 1), None);
-        // Over the cap, the largest goes first.
-        assert_eq!(largest(sizes.iter().copied()), Some(1));
-        assert_eq!(largest(std::iter::empty()), None);
+        // Over the cap, the least recently given back goes first.
+        assert_eq!(oldest([5u64, 2, 9].into_iter()), Some(1));
+        assert_eq!(oldest(std::iter::empty()), None);
+    }
+
+    /// vk-tic-rt-alloc-opt: a few size classes, so a kept chunk fits the
+    /// next block of its class.
+    #[test]
+    fn vk_cpu_chunk_bytes_rounds_to_size_classes() {
+        const K: u64 = 1 << 10;
+        const M: u64 = 1 << 20;
+        assert_eq!(
+            chunk_bytes(1, 256 * K),
+            256 * K,
+            "at least the pool's minimum"
+        );
+        assert_eq!(chunk_bytes(256 * K, 256 * K), 256 * K);
+        assert_eq!(chunk_bytes(256 * K + 1, 256 * K), 512 * K);
+        assert_eq!(
+            chunk_bytes(300 * K, 256 * K),
+            512 * K,
+            "run 1882's TLAS stages"
+        );
+        assert_eq!(chunk_bytes(3 * M, 2 * M), 4 * M);
+        assert_eq!(chunk_bytes(32 * M, 2 * M), 32 * M);
+        assert_eq!(
+            chunk_bytes(32 * M + 1, 2 * M),
+            40 * M,
+            "past 32 MiB, 8 MiB steps"
+        );
+        assert_eq!(chunk_bytes(0, 0), 1);
+        assert_eq!(chunk_bytes(u64::MAX - 3, 0), u64::MAX - 3, "no overflow");
+        for need in [1, 4095, 300 * K, 5 * M + 7, 77 * M] {
+            assert!(chunk_bytes(need, 256 * K) >= need);
+        }
+    }
+
+    /// vk-tic-rt-alloc-opt (run 1882): a stock full of small chunks keeps a
+    /// larger chunk that is in use, instead of freeing it at once as the
+    /// largest. The chunk that is in use is given back last every time.
+    #[test]
+    fn vk_cpu_stock_keeps_the_size_in_use_and_sheds_stale_chunks() {
+        const K: u64 = 1 << 10;
+        let cap = 32 * 256 * K; // 32 chunks of 256 KiB
+        let mut kept: Kept<u32> = Kept::new();
+        assert!(kept.give((0..32).map(|i| (i, 256 * K)), cap).is_empty());
+        assert_eq!(kept.len(), 32);
+        // A 300 KiB block misses every kept chunk.
+        assert!(kept.take(300 * K).is_none());
+        // Its new 512 KiB chunk comes back; the stock sheds the oldest small
+        // chunks to stay under the cap, not the new one.
+        let shed = kept.give([(100, chunk_bytes(300 * K, 256 * K))], cap);
+        assert_eq!(shed, vec![0, 1], "the two least recently given back");
+        assert!(kept.bytes() <= cap);
+        // From then on the same block reuses it, with no new allocation.
+        for _ in 0..100 {
+            let (id, size) = kept.take(300 * K).expect("the 512 KiB chunk is kept");
+            assert_eq!((id, size), (100, 512 * K));
+            assert!(kept.give([(id, size)], cap).is_empty(), "nothing to shed");
+        }
+        // Small blocks still take the smallest fit.
+        assert_eq!(kept.take(100 * K).map(|c| c.1), Some(256 * K));
+    }
+
+    /// One chunk over the cap alone is freed at once; misses are counted as
+    /// "none big enough" or "none kept".
+    #[test]
+    fn vk_cpu_stock_frees_a_chunk_over_the_cap_alone() {
+        let mut kept: Kept<u32> = Kept::new();
+        assert_eq!(kept.give([(7, 100)], 64), vec![7]);
+        assert_eq!(kept.len(), 0);
+        assert!(kept.take(1).is_none());
+        assert!(kept.give([(1, 32), (2, 32)], 64).is_empty());
+        assert!(kept.take(33).is_none());
+        assert_eq!(kept.take(32).map(|c| c.1), Some(32));
     }
 
     #[test]

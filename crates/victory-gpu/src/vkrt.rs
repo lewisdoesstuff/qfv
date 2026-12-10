@@ -786,15 +786,19 @@ mod host {
         crate::toggled!("VICTORY_VK_RT_STOCK", on)
     }
 
-    /// `VICTORY_VK_RT_STOCK_MB` (default 64): device-local scratch bytes the
-    /// stock keeps (host-visible staging: half of it).
+    /// `VICTORY_VK_RT_STOCK_MB` (default 96; it was 64): device-local scratch
+    /// bytes the stock keeps (host-visible staging: half of it). The stock's
+    /// chunks now come in power-of-two size classes (`rt::chunk_bytes`), up
+    /// to 2x a block, and the least recently used are shed. Run 1882 held 62
+    /// of 64 MB and 29 of 32 MB and still made and freed ~10 chunks a second,
+    /// so the cap gets a third more room for the rounding.
     fn stock_cap() -> u64 {
         static MB: OnceLock<u64> = OnceLock::new();
         *MB.get_or_init(|| {
             std::env::var("VICTORY_VK_RT_STOCK_MB")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(64)
+                .unwrap_or(96)
         }) << 20
     }
 
@@ -1216,7 +1220,7 @@ mod host {
         blas_gen: AtomicU64,
         remap_cache: Mutex<Option<RemapCache>>,
         /// `victory_vk::rt::CHUNK_STATS` at the last 10 s line.
-        chunk_last: Mutex<[u64; 6]>,
+        chunk_last: Mutex<[u64; 8]>,
         /// Frame index of the last periodic VRAM summary log.
         last_log_frame: AtomicU64,
         /// Frame index of the last TLAS liveness harvest (only evict idle
@@ -1313,7 +1317,7 @@ mod host {
                 stock: Arc::new(ScratchStock::new(&b.dev, stock_cap(), stock_cap() / 2)),
                 blas_gen: AtomicU64::new(0),
                 remap_cache: Mutex::new(None),
-                chunk_last: Mutex::new([0; 6]),
+                chunk_last: Mutex::new([0; 8]),
                 last_log_frame: AtomicU64::new(0),
                 last_harvest_frame: AtomicU64::new(0),
                 last_sweep_frame: AtomicU64::new(0),
@@ -1552,8 +1556,8 @@ mod host {
         pub(super) fn log_10s(&self) {
             let c: [u64; R_N] = std::array::from_fn(|i| RT10[i].swap(0, Ordering::Relaxed));
             let tags = victory_vk::desc::heap::accel_tag_counts();
-            let ch: [u64; 6] = {
-                let now: [u64; 6] =
+            let ch: [u64; 8] = {
+                let now: [u64; 8] =
                     std::array::from_fn(|i| rt::CHUNK_STATS[i].load(Ordering::Relaxed));
                 let mut last = self.chunk_last.lock().unwrap_or_else(|e| e.into_inner());
                 let d = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
@@ -1591,8 +1595,8 @@ mod host {
                 as_freed = c[R_AS_FREED],
                 keep_drop = %format_args!("{} {:.1}ms", c[R_KEEP_DROP], ms(c[R_KEEP_DROP_NS])),
                 chunks = %format_args!(
-                    "alloc={}/{:.0}MB free={}/{:.0}MB reuse={}/{:.0}MB",
-                    ch[0], mb(ch[1]), ch[2], mb(ch[3]), ch[4], mb(ch[5])
+                    "alloc={}/{:.0}MB free={}/{:.0}MB reuse={}/{:.0}MB miss=fit:{}/empty:{}",
+                    ch[0], mb(ch[1]), ch[2], mb(ch[3]), ch[4], mb(ch[5]), ch[6], ch[7]
                 ),
                 stock = %format_args!(
                     "{stock_n}/{:.0}MB+{:.0}MB{}",
