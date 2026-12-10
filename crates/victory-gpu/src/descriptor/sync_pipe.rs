@@ -16,7 +16,12 @@
 //! be the batch's and go as soon as they are taken. Each page is read after
 //! its take (the CPU watch's re-arm comes before the read, its contract).
 //!
-//! `VICTORY_VK_SYNC_PIPE` (default on; `0`: the serial sync; in-run A/B-able).
+//! `VICTORY_VK_SYNC_PIPE` (default off; `1`: on; in-run A/B-able). Off since
+//! house-pan runs 1920 (spinning helpers) and 1923 (two phases, no spin):
+//! sync_ms rose to ~9.1-9.2 ms/f from 7.2 (run 1915, serial with early
+//! pages) and fast-r/fast-l went 91-102 ms from 86-88. The CPU-watch take
+//! beside the helpers costs more than the overlap saves (the take's
+//! VirtualProtects and hashes contend with the pages for the same cores).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -40,7 +45,7 @@ pub(super) fn counts() -> [u64; 4] {
 }
 
 pub(super) fn on() -> bool {
-    crate::toggled!("VICTORY_VK_SYNC_PIPE", on)
+    crate::toggled!("VICTORY_VK_SYNC_PIPE")
 }
 
 /// A list of pages and its cursor.
