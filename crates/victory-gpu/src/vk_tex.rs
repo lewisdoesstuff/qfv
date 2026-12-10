@@ -6281,6 +6281,7 @@ impl Textures {
         let pressure = card.pressure();
         let mut room = card.grow_room();
         self.note_budget(card, pressure);
+        mips::note_vram_pressure(pressure, card.now_ms());
         // Bytes the grows of this call have added (the cap in `budget`).
         let mut spent = 0u64;
         // vk-residency-batch: every phase 1 this step starts, begun on one

@@ -2308,16 +2308,90 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
 
 // ---- the kept textures --------------------------------------------------------
 
-/// The kept side's cap (`VICTORY_VK_KEPT_MIPS_MB`, default 512).
+/// The kept side's cap (`VICTORY_VK_KEPT_MIPS_MB`, default 1536).
 fn kept_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("VICTORY_VK_KEPT_MIPS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(1536)
             << 20
     })
+}
+
+/// Auto-trim kept textures when VRAM residency pressure fires
+/// (`VICTORY_VK_KEPT_MIPS_AUTO_TRIM`, default on; `=0` off).
+fn auto_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_VK_KEPT_MIPS_AUTO_TRIM").is_ok_and(|v| v.trim() == "0")
+    })
+}
+
+/// Dynamic effective cap lowered under VRAM pressure (bounded by `kept_cap()`).
+static KEPT_DYNAMIC_CAP: AtomicU64 = AtomicU64::new(u64::MAX);
+static KEPT_TRIM_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+const KEPT_TRIM_FLOOR_BYTES: u64 = 512 << 20;
+const KEPT_TRIM_STEP_DOWN: u64 = 256 << 20;
+const KEPT_TRIM_STEP_UP: u64 = 64 << 20;
+const KEPT_TRIM_INTERVAL_MS: u64 = 500;
+
+fn effective_kept_cap() -> u64 {
+    let max_cap = kept_cap();
+    if auto_trim_on() {
+        max_cap.min(KEPT_DYNAMIC_CAP.load(Relaxed))
+    } else {
+        max_cap
+    }
+}
+
+fn next_kept_cap(cur_cap: u64, max_cap: u64, kept_bytes: u64, pressure_bytes: u64) -> u64 {
+    let floor = max_cap.min(KEPT_TRIM_FLOOR_BYTES);
+    if pressure_bytes > 0 {
+        let base = cur_cap.min(max_cap).min(kept_bytes);
+        base.saturating_sub(pressure_bytes.max(KEPT_TRIM_STEP_DOWN))
+            .max(floor)
+    } else {
+        cur_cap
+            .min(max_cap)
+            .saturating_add(KEPT_TRIM_STEP_UP)
+            .min(max_cap)
+    }
+}
+
+/// Called from `residency_step` with current VRAM pressure: sheds cold LRU kept
+/// textures when VRAM crosses `RES_HIGH` so `canal-fast` teleports don't stall
+/// in panic reclaim, then recovers back toward `kept_cap()` once pressure clears.
+pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64) {
+    if !auto_trim_on() {
+        return;
+    }
+    let last = KEPT_TRIM_LAST_MS.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < KEPT_TRIM_INTERVAL_MS {
+        return;
+    }
+    if KEPT_TRIM_LAST_MS
+        .compare_exchange(last, now_ms.max(1), Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let max_cap = kept_cap();
+    let cur = KEPT_DYNAMIC_CAP.load(Relaxed).min(max_cap);
+    if pressure_bytes == 0 {
+        if cur < max_cap {
+            let next = next_kept_cap(cur, max_cap, 0, 0);
+            KEPT_DYNAMIC_CAP.store(next, Relaxed);
+        }
+        return;
+    }
+    with_mips(|m| {
+        let next = next_kept_cap(cur, max_cap, m.store.kept_bytes, pressure_bytes);
+        KEPT_DYNAMIC_CAP.store(next, Relaxed);
+        m.store.trim(next);
+    });
 }
 
 struct Stored {
@@ -2399,7 +2473,7 @@ impl Store {
         s.since = self.tick;
         self.kept.insert(self.tick, name);
         self.kept_bytes += s.bytes;
-        self.trim(kept_cap());
+        self.trim(effective_kept_cap());
     }
 
     fn trim(&mut self, cap: u64) {
@@ -2898,6 +2972,22 @@ mod tests {
         let mut s = Store::default();
         s.trim(0);
         assert_eq!(s.kept_bytes, 0);
+    }
+
+    #[test]
+    fn kept_cap_sheds_under_vram_pressure_and_recovers() {
+        let max = 1536 << 20;
+        let floor = 512 << 20;
+        // 300 MiB pressure with 1340 MiB kept -> drops by 300 MiB to 1040 MiB.
+        let c1 = next_kept_cap(max, max, 1340 << 20, 300 << 20);
+        assert_eq!(c1, 1040 << 20);
+        // 900 MiB pressure -> clamps at 512 MiB floor.
+        let c2 = next_kept_cap(c1, max, 1040 << 20, 900 << 20);
+        assert_eq!(c2, floor);
+        // Pressure clears -> gently recovers +64 MiB per step up to max.
+        let c3 = next_kept_cap(c2, max, 512 << 20, 0);
+        assert_eq!(c3, (512 + 64) << 20);
+        assert_eq!(next_kept_cap(max, max, max, 0), max);
     }
 
     #[test]
