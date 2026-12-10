@@ -1676,29 +1676,12 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
             true
         }
     });
-    let live = if known { texture(handle) } else { None };
+    if known {
+        let _ = texture(handle);
+    }
     if slot != 0 {
-        // Wave 11B: the record the slot holds already, still showing the
-        // handle's live texture: nothing to store or translate again.
-        if let Some(t) = live.as_deref()
-            && same_view_on()
-            && crate::descriptor::placed_srv_unchanged(resource, desc, slot, t.id())
-        {
-            SAME_VIEWS.fetch_add(1, Relaxed);
-            return;
-        }
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
     }
-}
-
-/// Wave 11B: views of a handle written over the record their slot held
-/// already ([`view`]), since launch.
-static SAME_VIEWS: AtomicU64 = AtomicU64::new(0);
-
-/// Wave 11B: `VICTORY_VK_MIPS_SAME_VIEW` (default on; `0`: every view of a
-/// handle is stored and translated, as before). Lap-flippable.
-fn same_view_on() -> bool {
-    crate::toggled!("VICTORY_VK_MIPS_SAME_VIEW", on)
 }
 
 /// The texture of `handle`; none for a handle with no image yet, whose
@@ -2934,7 +2917,7 @@ pub(crate) fn line() -> String {
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
          found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} \
-         pool_misses={} pooled_mb={} same_views={} premises={:?}",
+         pool_misses={} pooled_mb={} premises={:?}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -2963,7 +2946,6 @@ pub(crate) fn line() -> String {
         POOL_HITS.load(Relaxed),
         POOL_MISSES.load(Relaxed),
         pooled_bytes() >> 20,
-        SAME_VIEWS.load(Relaxed),
         p,
     )
 }

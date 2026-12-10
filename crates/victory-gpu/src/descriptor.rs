@@ -3744,49 +3744,6 @@ pub(crate) extern "system" fn create_placed_srv(
     }
 }
 
-/// Wave 11B (`VICTORY_VK_MIPS_SAME_VIEW`, the mip layer's view of a handle,
-/// `vk_tex::mips::view`): whether a placed shader view of `(resource, desc)`
-/// at `handle` is the record the slot holds already, with vk's slot still
-/// showing texture `texture_id`, the handle's live one
-/// ([`crate::vkdesc::same_record_holds`], which stamps the texture's use).
-/// Then [`create_placed_srv`] would store the same words
-/// and translate them again on the title's thread (run 2034: the title's
-/// `rewrite_view` -> `view` -> here, ~7 us a call, 97k calls / 10 s). False
-/// whenever records are written whole or kept for the view table (those
-/// write more than the three words), or the slot is in no claimed heap.
-#[cfg(all(windows, feature = "vk"))]
-pub(crate) fn placed_srv_unchanged(
-    resource: *const [u32; 14],
-    desc: *const [u32; 16],
-    handle: u64,
-    texture_id: u64,
-) -> bool {
-    if handle == 0
-        || texture_id == 0
-        || !crate::vkdesc::selected()
-        || bindless::on()
-        || victory_shader::emit::record_buffers_on()
-        || victory_shader::emit::record_index_on()
-        || texture_records()
-    {
-        return false;
-    }
-    let (Some(resource), Some(desc)) = (
-        placed_resource_words(resource),
-        placed_view_words(desc, false),
-    ) else {
-        return false;
-    };
-    let [i, generation] = words_for(View::Placed(false, resource, desc));
-    if record_words(handle) != [VIEW_TAG, i, generation] {
-        return false;
-    }
-    let Some((heap, index)) = shader_slot(handle) else {
-        return false;
-    };
-    crate::vkdesc::same_record_holds(heap, index, texture_id)
-}
-
 pub(crate) extern "system" fn create_placed_uav(
     _: This,
     resource: *const [u32; 14],

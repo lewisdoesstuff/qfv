@@ -1133,37 +1133,6 @@ pub(crate) fn mirror(heap: &Heap, index: u32, handle: u64) {
     mirror_words(heap, index, crate::descriptor::record_words(handle));
 }
 
-/// Wave 11B (`descriptor::placed_srv_unchanged`): whether view slot `index`
-/// of `heap` names texture `texture_id` now as a sampled image and nothing
-/// else (no pin, texel descriptor, record or acceleration structure): the
-/// reverse map's lock-free id ([`slot_tex`]: set by `Rev::set` under the
-/// shard lock, cleared by every removal and by the key's drop) is the
-/// texture's, so the slot holds that texture's descriptor for the record it
-/// was written with, and every swap of the texture re-points it. Its use is
-/// stamped as a write of the record would (WP-M17). False for a slot past
-/// the title's, or of a heap vk does not claim.
-pub(crate) fn same_record_holds(heap: &Heap, index: u32, texture_id: u64) -> bool {
-    if heap.samplers() || !claimed(heap as *const Heap as usize, false) {
-        return false;
-    }
-    let Ok(id) = u32::try_from(texture_id) else {
-        return false;
-    };
-    let Some(meta) = table(false).slots.get(index as usize) else {
-        return false;
-    };
-    let raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-    if kind_from(raw) != Some(NullKind::SampledImage)
-        || raw & (HAS_TITLE | HAS_TEXEL | HAS_REC | HAS_ACCEL) != 0
-        || id == 0
-        || meta.tex.load(std::sync::atomic::Ordering::Acquire) != id
-    {
-        return false;
-    }
-    crate::vk_tex::note_use(victory_mem::TextureId(id), crate::frame::current() as u32);
-    true
-}
-
 /// [`mirror`] by handle (`HostHeap::mirror_title`'s way in).
 pub(crate) fn mirror_handle(handle: u64) {
     crate::descriptor::mirror(handle);
