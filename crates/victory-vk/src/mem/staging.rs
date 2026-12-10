@@ -13,6 +13,14 @@
 //! before its ticket is committed and its epoch has passed. A recording
 //! that is dropped unsubmitted gives its space back with
 //! [`StagingRing::cancel`].
+//!
+//! **Card pieces** (vk-submit-gpu-bubble, 12-10): [`Direction::Card`] is
+//! device-local and unmapped, for bytes only the card writes and reads: the
+//! GPU detile's linear rows (`crate::tex`), which before went to an up slab
+//! in system memory and so crossed PCIe twice more (the shader's writes,
+//! then the image copy's reads; run 1890's PCIe TX tracked upload volume).
+//! `VICTORY_VK_DETILE_VRAM=0` turns it off; `VICTORY_VK_DETILE_VRAM_MB`
+//! (default 128) caps its slabs. A refusal there falls back to an up piece.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,7 +45,7 @@ pub struct Staged {
 }
 
 // SAFETY: `ptr` points into a host-mapped slab owned by the `StagingRing` that
-// handed it out. The ring keeps that mapping until `destroy`, and no two live
+// handed it out (null for a `Card` piece, which the CPU never touches). The ring keeps that mapping until `destroy`, and no two live
 // pieces overlap, so the holder may write the piece from another thread.
 unsafe impl Send for Staged {}
 
@@ -47,14 +55,41 @@ pub enum Direction {
     Up,
     /// Card writes, CPU reads (host-cached).
     Down,
+    /// Card writes, card reads (device-local, unmapped: `Staged::ptr` is
+    /// null).
+    Card,
 }
 
 fn dir_index(dir: Direction) -> usize {
     match dir {
         Direction::Up => 0,
         Direction::Down => 1,
+        Direction::Card => 2,
     }
 }
+
+/// Whether the GPU detile writes its linear rows to [`Direction::Card`]
+/// pieces (`VICTORY_VK_DETILE_VRAM`, on by default).
+pub fn detile_vram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DETILE_VRAM").map_or(true, |v| v != "0"))
+}
+
+/// Bytes the `Card` direction may hold (`VICTORY_VK_DETILE_VRAM_MB`, 128).
+fn card_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_DETILE_VRAM_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(128)
+            << 20
+    })
+}
+
+/// `[Card pieces taken, bytes, refusals]` (the submit line's 10 s figures).
+pub(crate) static CARD_DIAG: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// One mapped buffer, filled from the front by a bump pointer. Its space is
 /// reused only once no piece of it is pending (taken, or committed and not
@@ -81,15 +116,17 @@ struct Piece {
 #[derive(Default)]
 struct Inner {
     /// Slabs per direction, indexed by [`dir_index`].
-    slabs: [Vec<Slab>; 2],
+    slabs: [Vec<Slab>; 3],
     /// Pieces taken and not yet freed, by ticket.
     pieces: HashMap<u64, Piece>,
     /// The last ticket handed out.
     last: u64,
     /// Bytes of pieces taken and not yet freed, per direction.
-    in_use: [u64; 2],
+    in_use: [u64; 3],
     /// `Exhausted` refusals, per direction.
-    refused: [u64; 2],
+    refused: [u64; 3],
+    /// A `Card` slab could not be made: that direction refuses from then on.
+    card_failed: bool,
 }
 
 pub struct StagingRing {
@@ -104,7 +141,7 @@ pub struct StagingRing {
 }
 
 /// Frees the space of a piece that is no longer pending.
-fn release(slabs: &mut [Vec<Slab>; 2], in_use: &mut [u64; 2], p: &Piece) {
+fn release(slabs: &mut [Vec<Slab>; 3], in_use: &mut [u64; 3], p: &Piece) {
     slabs[p.dir][p.slab].pending -= 1;
     in_use[p.dir] -= p.len;
 }
@@ -151,7 +188,11 @@ impl StagingRing {
     /// down slabs are host-cached (coherent where the memory has it).
     fn make_slab(&self, dir: Direction) -> Result<Buf> {
         use vk::MemoryPropertyFlags as M;
+        if dir == Direction::Card {
+            return self.make_card_slab();
+        }
         let wants = match dir {
+            Direction::Card => unreachable!(),
             Direction::Up => vec![M::HOST_VISIBLE | M::HOST_COHERENT],
             Direction::Down => vec![
                 M::HOST_VISIBLE | M::HOST_CACHED | M::HOST_COHERENT,
@@ -235,6 +276,72 @@ impl StagingRing {
         })
     }
 
+    /// One device-local, unmapped buffer of `self.slab` bytes (a `Card`
+    /// slab): not host-visible memory, so no ReBAR is spent.
+    fn make_card_slab(&self) -> Result<Buf> {
+        let d = &self.device;
+        let bci = vk::BufferCreateInfo::default().size(self.slab).usage(
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        );
+        // SAFETY: valid create info on the device the ring was made on.
+        let buffer = unsafe { d.create_buffer(&bci, None) }
+            .map_err(|r| Error::vk("create_buffer (staging card)", r))?;
+        // SAFETY: our buffer.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let m = &self.mem;
+        let ty = (0..m.memory_type_count).find(|&i| {
+            let f = m.memory_types[i as usize].property_flags;
+            req.memory_type_bits & (1 << i) != 0
+                && f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        });
+        let Some(ty) = ty else {
+            // SAFETY: the buffer is ours and unused.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(Error::Unsupported("device-local staging memory"));
+        };
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty)
+            .push_next(&mut flags);
+        // SAFETY: valid allocate info.
+        let memory = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(r) => {
+                // SAFETY: the buffer is ours and unused.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(Error::vk("allocate_memory (staging card)", r));
+            }
+        };
+        // SAFETY: fresh buffer and memory of matching requirements.
+        if let Err(r) = unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: the buffer and memory are ours and unused.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            return Err(Error::vk("bind (staging card)", r));
+        }
+        // SAFETY: a buffer with device-address usage.
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        // `Device::free` takes an unmapped buffer off `vram::Site::Buffer`.
+        crate::vram::made(crate::vram::Site::Buffer, self.slab);
+        Ok(Buf {
+            buffer,
+            memory,
+            mapped: std::ptr::null_mut(),
+            address,
+            size: self.slab,
+        })
+    }
+
     /// Bytes the ring may hold in one direction: `slab × max_slabs` (both
     /// directions together are twice this).
     pub fn capacity_per_direction(&self) -> u64 {
@@ -242,8 +349,8 @@ impl StagingRing {
     }
 
     /// Publishes the in-use figures to the host-memory counters.
-    fn publish(in_use: &[u64; 2]) {
-        super::hostmem::staging_in_use(*in_use);
+    fn publish(in_use: &[u64; 3]) {
+        super::hostmem::staging_in_use([in_use[0], in_use[1]]);
     }
 
     /// `len` bytes aligned to `align`. `Exhausted` (counted) when every slab
@@ -259,13 +366,25 @@ impl StagingRing {
         }
         let d = dir_index(dir);
         let align = align.max(1);
+        let card = dir == Direction::Card;
+        // The `Card` direction's own cap, in slabs (at least one).
+        let max_slabs = if card {
+            (card_cap() / self.slab).clamp(1, u64::from(self.max_slabs)) as usize
+        } else {
+            self.max_slabs as usize
+        };
         let mut guard = self.lock();
+        if card && guard.card_failed {
+            CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::Exhausted("staging card slabs"));
+        }
         let Inner {
             slabs,
             pieces,
             last,
             in_use,
             refused,
+            card_failed,
         } = &mut *guard;
         let mut spot = None;
         for (i, s) in slabs[d].iter_mut().enumerate() {
@@ -283,8 +402,17 @@ impl StagingRing {
         }
         let (i, offset) = match spot {
             Some(s) => s,
-            None if slabs[d].len() < self.max_slabs as usize => {
-                let buf = self.make_slab(dir)?;
+            None if slabs[d].len() < max_slabs => {
+                let buf = match self.make_slab(dir) {
+                    Ok(b) => b,
+                    Err(e) if card => {
+                        *card_failed = true;
+                        tracing::warn!(error = %e, "vk staging: no card slab; GPU detile rows stay in system memory");
+                        CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(Error::Exhausted("staging card slabs"));
+                    }
+                    Err(e) => return Err(e),
+                };
                 slabs[d].push(Slab {
                     buf,
                     used: len,
@@ -294,7 +422,11 @@ impl StagingRing {
             }
             None => {
                 refused[d] += 1;
-                super::hostmem::staging_refused(d);
+                if card {
+                    CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    super::hostmem::staging_refused(d);
+                }
                 return Err(Error::Exhausted("staging slabs"));
             }
         };
@@ -311,11 +443,20 @@ impl StagingRing {
         );
         in_use[d] += len;
         Self::publish(in_use);
+        if card {
+            CARD_DIAG[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            CARD_DIAG[1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        }
         let buf = &slabs[d][i].buf;
         Ok(Staged {
             // SAFETY: `offset + len <= self.slab`, and the slab is mapped for
-            // its whole size, so the pointer lies inside that mapping.
-            ptr: unsafe { buf.mapped.add(offset as usize) },
+            // its whole size, so the pointer lies inside that mapping (a
+            // `Card` slab is unmapped: null).
+            ptr: if buf.mapped.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { buf.mapped.add(offset as usize) }
+            },
             buffer: buf.buffer,
             offset,
             len,
@@ -412,7 +553,9 @@ impl StagingRing {
             .unwrap_or_else(PoisonError::into_inner);
         for (d, slabs) in inner.slabs.into_iter().enumerate() {
             for slab in slabs {
-                super::hostmem::staging_slab(d, slab.buf.size, false);
+                if d < 2 {
+                    super::hostmem::staging_slab(d, slab.buf.size, false);
+                }
                 dev.free(&slab.buf);
             }
         }
@@ -430,6 +573,60 @@ mod tests {
 
     fn e(v: u64) -> GpuEpoch {
         GpuEpoch([v, 0, 0])
+    }
+
+    #[test]
+    fn vk_gpu_card_pieces_are_device_local_unmapped_and_round_trip() {
+        // vk-submit-gpu-bubble (12-10): a Card piece has no CPU pointer and
+        // holds what the card copies into it; its cap is its own (here the
+        // ring's 2 slabs, VICTORY_VK_DETILE_VRAM_MB permitting).
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let ring = StagingRing::new(d, 1 << 20, 2).unwrap();
+        let up = ring.take(Direction::Up, 4096, 256).unwrap();
+        let card = ring.take(Direction::Card, 4096, 256).unwrap();
+        let down = ring.take(Direction::Down, 4096, 256).unwrap();
+        assert!(card.ptr.is_null());
+        assert_ne!(card.buffer, up.buffer);
+        // SAFETY: ours, 4096 bytes.
+        let w = unsafe { std::slice::from_raw_parts_mut(up.ptr, 4096) };
+        for (i, b) in w.iter_mut().enumerate() {
+            *b = (i * 7 ^ 0x3C) as u8;
+        }
+        d.once(|cb| {
+            let r = [vk::BufferCopy::default()
+                .src_offset(up.offset)
+                .dst_offset(card.offset)
+                .size(4096)];
+            // SAFETY: recording; ring buffers live.
+            unsafe { d.device.cmd_copy_buffer(cb, up.buffer, card.buffer, &r) };
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            // SAFETY: recording.
+            unsafe {
+                d.device
+                    .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b))
+            };
+            let r = [vk::BufferCopy::default()
+                .src_offset(card.offset)
+                .dst_offset(down.offset)
+                .size(4096)];
+            // SAFETY: as above.
+            unsafe { d.device.cmd_copy_buffer(cb, card.buffer, down.buffer, &r) };
+            d.host_read_barrier(cb);
+        })
+        .unwrap();
+        // SAFETY: ours, 4096 bytes.
+        let r = unsafe { std::slice::from_raw_parts(down.ptr, 4096) };
+        assert_eq!(r, &w[..]);
+        ring.commit(&[up.ticket, card.ticket, down.ticket], e(1));
+        ring.recycle(e(1));
+        assert_eq!(ring.counts()[0].0, 0);
+        ring.destroy(d);
+        k.vvl_check().unwrap();
     }
 
     #[test]

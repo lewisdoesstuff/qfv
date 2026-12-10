@@ -39,6 +39,16 @@ pub(crate) enum Cond {
         slot: FenceSlot,
         value: u64,
     },
+    /// Queue `queue` has *completed* `value` (seen by the host, never a
+    /// timeline wait): a list executed again while an earlier execution is
+    /// pending, its command buffers begun without `SIMULTANEOUS_USE`
+    /// (vk-submit-gpu-bubble, 12-10). That execution is ahead in the same
+    /// FIFO or already given to Vulkan, so the hold never waits on anything
+    /// behind it.
+    Done {
+        queue: usize,
+        value: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -193,11 +203,25 @@ impl Core {
     /// Queues a list's segments on `qi`, one item each (FIFO behind what
     /// `qi` holds). Returns the list id and its last segment's value, or
     /// `None` for a list without segments.
+    #[cfg(test)]
     pub fn submit_list(
         &mut self,
         qi: usize,
         segs: Vec<SegMeta>,
         now_ms: u64,
+    ) -> Option<(u64, u64)> {
+        self.submit_list_after(qi, segs, now_ms, None)
+    }
+
+    /// [`Core::submit_list`], its first segment held until queue `after.0`
+    /// completed `after.1` ([`Cond::Done`]; not when that segment has a wait
+    /// of its own).
+    pub fn submit_list_after(
+        &mut self,
+        qi: usize,
+        segs: Vec<SegMeta>,
+        now_ms: u64,
+        after: Option<(usize, u64)>,
     ) -> Option<(u64, u64)> {
         if segs.is_empty() {
             return None;
@@ -207,8 +231,11 @@ impl Core {
         for (seg, s) in segs.iter().enumerate() {
             self.q[qi].reserved += 1;
             let value = self.q[qi].reserved;
+            let done = after
+                .filter(|_| seg == 0)
+                .map(|(queue, value)| Cond::Done { queue, value });
             self.q[qi].held.push_back(Item {
-                cond: s.wait.map(Cond::Title),
+                cond: s.wait.map(Cond::Title).or(done),
                 work: Work::Segment { list: id, seg },
                 value,
                 queued_ms: now_ms,
@@ -255,6 +282,15 @@ impl Core {
     }
 
     fn resolve(&self, c: &Cond, met: &mut dyn FnMut(&Cond) -> bool) -> Res {
+        // A command buffer still pending: only the completed value decides
+        // (the watcher pumps as the timelines move).
+        if let Cond::Done { queue, value } = *c {
+            return if self.done[queue] >= value || met(c) {
+                Res::Met
+            } else {
+                Res::Blocked
+            };
+        }
         // Neon 12-03 (REVIEW-neon-corruption-1203, bug A): a title word with
         // writes still in flight reads stale in memory (last frame's value),
         // so a wait whose reset is queued but not run was taken as met and
@@ -287,6 +323,7 @@ impl Core {
                 Key::Fence(slot.id, slot.generation),
                 Box::new(move |k: &Known| k.value >= value),
             ),
+            Cond::Done { .. } => unreachable!("decided above"),
         };
         // The earliest in-flight write that satisfies it (a completed one is
         // pruned: memory said no, so it was overwritten since).
@@ -1729,7 +1766,30 @@ mod tests {
         move |c| match *c {
             Cond::Title(w) => holds(&w, m.get(&w.address).copied().unwrap_or(0)),
             Cond::Fence { slot, value } => slot.value() >= value,
+            Cond::Done { .. } => false,
         }
+    }
+
+    #[test]
+    fn vk_cpu_a_done_hold_releases_only_once_the_queue_completed_its_value() {
+        // vk-submit-gpu-bubble (12-10): an execution of a list whose last
+        // execution on the queue is pending is held (title order behind it
+        // too) until the host sees that value completed; never a timeline
+        // wait.
+        let mut c = Core::default();
+        let none = HashMap::new();
+        let (_, l1) = c.submit_list(0, vec![seg(None, &[])], 0).unwrap();
+        assert_eq!(values(&c.pump(&mut mem(&none))), vec![(0, vec![l1])]);
+        let (_, l2) = c
+            .submit_list_after(0, vec![seg(None, &[])], 0, Some((0, l1)))
+            .unwrap();
+        let s = c.push(0, None, Work::Nothing, 0);
+        assert!(c.pump(&mut mem(&none)).is_empty(), "held for {l1}");
+        assert_eq!(c.held(0), 2, "the item behind it waits too");
+        c.completed([l1, 0, 0]);
+        let b = c.pump(&mut mem(&none));
+        assert_eq!(values(&b), vec![(0, vec![l2, s])]);
+        assert!(b[0].items.iter().all(|p| p.wait.is_none()), "no timeline wait");
     }
 
     fn values(b: &[Batch]) -> Vec<(usize, Vec<u64>)> {

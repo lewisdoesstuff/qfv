@@ -2560,13 +2560,32 @@ impl Drop for Recorder {
     }
 }
 
-/// Begins `cb`. Not one-time: D3D12 executes a closed list again until it
-/// is reset, even while an earlier execution is in flight (rung 0, run 1113:
-/// the title re-executes one list every frame), so a list's command buffers
-/// are submitted any number of times, also at once (`submit::Executable`).
+/// Whether title lists' command buffers are begun `SIMULTANEOUS_USE`
+/// (`VICTORY_VK_SIMULTANEOUS_USE=1`; off by default since 12-10).
+///
+/// D3D12 executes a closed list again until it is reset, even while an
+/// earlier execution is in flight (rung 0, run 1113: the title re-executes
+/// one list every frame). Before 12-10 every command buffer was begun
+/// `SIMULTANEOUS_USE` for that, which NVIDIA's driver pays for at every
+/// `vkQueueSubmit2` (vk-submit-gpu-bubble). Off, they are begun with no
+/// flag (re-submittable once an execution completes) and the submitter
+/// waits on the host for an execution still pending before it hands the
+/// same command buffer again (`submit::Shared::release`, `sim_wait`).
+pub fn simultaneous_use() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SIMULTANEOUS_USE").is_ok_and(|v| v != "0"))
+}
+
+/// Begins `cb`, re-submittable (not one-time): a list's command buffers are
+/// submitted any number of times (`submit::Executable`); at once only with
+/// [`simultaneous_use`].
 fn begin_cb(d: &ash::Device, cb: vk::CommandBuffer) -> Result<()> {
-    let info =
-        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+    let flags = if simultaneous_use() {
+        vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
+    } else {
+        vk::CommandBufferUsageFlags::empty()
+    };
+    let info = vk::CommandBufferBeginInfo::default().flags(flags);
     // SAFETY: `cb` is a fresh or reset buffer of a pool this thread owns.
     unsafe { d.begin_command_buffer(cb, &info) }.map_err(|r| Error::vk("vkBeginCommandBuffer", r))
 }

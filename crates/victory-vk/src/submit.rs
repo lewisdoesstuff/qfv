@@ -535,6 +535,30 @@ static PRES_KHR_NS: AtomicU64 = AtomicU64::new(0);
 /// queue locks (`gfx_queue` / `transfer_queue`) and the driver call.
 static QSUB_LOCK_NS: AtomicU64 = AtomicU64::new(0);
 static QSUB_CALL_NS: AtomicU64 = AtomicU64::new(0);
+/// vk-submit-gpu-bubble (12-10), per queue (graphics, compute, transfer),
+/// the 10 s line: `[vkQueueSubmit2 calls, submit infos, command buffers,
+/// items]` of title batches (`Shared::release`), and `run_item`'s calls.
+static QSUB_COUNT: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `[host waits for a pending command buffer, ns waited, batches split for
+/// a command buffer carried twice, executions held in the FIFO for their
+/// last one on the queue]` (no `SIMULTANEOUS_USE`, the 10 s line).
+static SIM_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `sim_wait` by the queue waited on.
+static SIM_WAIT_Q: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_VK_MERGE_INFOS=1`: runs of items share one submit info
+/// (`Shared::release`). Off by default: runs 1902/1904 (12-10) cut the
+/// infos ~4x and `qsub_call_ms` by about half, but frames got slower
+/// (house-fast 99-146 ms against 83-88; pres_khr 2.0-2.6 s / 10 s) and
+/// the picture wrong (magenta tints, 1902; other lighting, 1904): the
+/// per-info signal's drain is what orders lists the title leaves without
+/// a barrier across an ExecuteCommandLists boundary, and a cross-queue
+/// wait on an item's own value then waits for the whole run.
+fn merge_infos() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").is_ok_and(|v| v != "0"))
+}
 /// T1.4: ns `Backend::present` waited, before its acquire, for the previous
 /// present to return on the `vk-present` thread (the title-side hand-off;
 /// 0 with the thread off; `Submitter::wait_presents_issued`).
@@ -631,6 +655,14 @@ fn maybe_log_submit_sub() {
             let pb = PRES_GPU_DIAG[1].swap(0, Ordering::Relaxed);
             let pg = PRES_GPU_DIAG[2].swap(0, Ordering::Relaxed);
             let pgap = PRES_GPU_DIAG[3].swap(0, Ordering::Relaxed);
+            let qn: [[u64; 4]; 3] = std::array::from_fn(|q| {
+                std::array::from_fn(|k| QSUB_COUNT[q][k].swap(0, Ordering::Relaxed))
+            });
+            let rn: [u64; 3] = std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
+            let sd: [u64; 4] = std::array::from_fn(|k| SIM_DIAG[k].swap(0, Ordering::Relaxed));
+            let cd3: [u64; 3] = std::array::from_fn(|k| {
+                crate::mem::staging::CARD_DIAG[k].swap(0, Ordering::Relaxed)
+            });
             let ch = crate::list::CLAMP_DIAG[0].swap(0, Ordering::Relaxed);
             let ci = crate::list::CLAMP_DIAG[1].swap(0, Ordering::Relaxed);
             let cd = crate::list::CLAMP_DIAG[2].swap(0, Ordering::Relaxed);
@@ -656,6 +688,33 @@ fn maybe_log_submit_sub() {
                 clamps = %format_args!("hoisted={ch} inline={ci} direct={cd}"),
                 present_wait_ms = %format_args!("{pw:.0}"),
                 bg_wait_ms = %format_args!("{w:.0}"),
+                // Per queue g/c/t: vkQueueSubmit2 calls, infos, command
+                // buffers and items of title batches; run_item calls.
+                qsub_n = %format_args!("{}/{}/{}", qn[0][0], qn[1][0], qn[2][0]),
+                qsub_infos = %format_args!("{}/{}/{}", qn[0][1], qn[1][1], qn[2][1]),
+                qsub_cbs = %format_args!("{}/{}/{}", qn[0][2], qn[1][2], qn[2][2]),
+                qsub_items = %format_args!("{}/{}/{}", qn[0][3], qn[1][3], qn[2][3]),
+                run_item_n = %format_args!("{}/{}/{}", rn[0], rn[1], rn[2]),
+                merge_infos = merge_infos(),
+                simultaneous_use = crate::list::simultaneous_use(),
+                sim_wait_n = sd[0],
+                sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
+                sim_split_n = sd[2],
+                sim_hold_n = sd[3],
+                sim_wait_q = %format_args!(
+                    "{}/{}/{}",
+                    SIM_WAIT_Q[0].swap(0, Ordering::Relaxed),
+                    SIM_WAIT_Q[1].swap(0, Ordering::Relaxed),
+                    SIM_WAIT_Q[2].swap(0, Ordering::Relaxed)
+                ),
+                // GPU detile rows on the card: pieces, MB, refusals.
+                detile_vram = %format_args!(
+                    "on={} n={} mb={:.0} refused={}",
+                    crate::mem::staging::detile_vram(),
+                    cd3[0],
+                    cd3[1] as f64 / 1048576.0,
+                    cd3[2]
+                ),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -742,6 +801,17 @@ struct ExecInner {
     staging: Option<Arc<crate::mem::staging::StagingRing>>,
     /// The latest epoch an execution of it signalled (`None`: never ran).
     last: Mutex<Option<GpuEpoch>>,
+    /// Per segment (command buffer), per queue: the last timeline value
+    /// whose submission carried it (0: none). Without `SIMULTANEOUS_USE`
+    /// ([`crate::list::simultaneous_use`]) a command buffer must not be
+    /// handed again before that value completes (`Shared::release`). Per
+    /// segment, not per list: run 1910 waited ~2x a frame for an earlier
+    /// segment of the *same* execution (another command buffer).
+    pend: Box<[[AtomicU64; 3]]>,
+    /// Per queue: the value reserved for its last segment by its latest
+    /// execution there (`Submitter::execute`): a later execution on the same
+    /// queue is held until it completes ([`Cond::Done`]).
+    resv: [AtomicU64; 3],
 }
 
 impl Executable {
@@ -1086,6 +1156,54 @@ impl Shared {
         Ok(GpuEpoch(e))
     }
 
+    /// Blocks until every queue `q` completed `need[q]` (0: nothing): a
+    /// command buffer begun without `SIMULTANEOUS_USE` is pending until then
+    /// and must not be handed again (`release`). Each value was given to
+    /// Vulkan already, so it completes without the title or the submitter.
+    fn wait_pending(&self, need: [u64; 3]) -> Result<()> {
+        for (q, &v) in need.iter().enumerate() {
+            if v == 0 || self.done[q].load(Ordering::Acquire) >= v {
+                continue;
+            }
+            let now = self.tl[q].completed(&self.dev)?;
+            self.done[q].fetch_max(now, Ordering::AcqRel);
+            if now >= v {
+                continue;
+            }
+            SIM_DIAG[0].fetch_add(1, Ordering::Relaxed);
+            SIM_WAIT_Q[q].fetch_add(1, Ordering::Relaxed);
+            let t0 = std::time::Instant::now();
+            let sems = [self.tl[q].semaphore];
+            let vals = [v];
+            let info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&sems)
+                .values(&vals);
+            loop {
+                // SAFETY: our semaphore; the arrays outlive the call.
+                match unsafe { self.dev.device.wait_semaphores(&info, 1_000_000_000) } {
+                    Ok(()) => break,
+                    Err(vk::Result::TIMEOUT) if t0.elapsed().as_secs() < 30 => {
+                        tracing::warn!(
+                            queue = q,
+                            value = v,
+                            waited_ms = t0.elapsed().as_millis() as u64,
+                            "vk: still waiting for a pending command buffer (no SIMULTANEOUS_USE)"
+                        );
+                    }
+                    Err(vk::Result::TIMEOUT) => {
+                        return Err(Error::Other(format!(
+                            "a pending command buffer: queue {q} value {v} not reached in 30 s"
+                        )));
+                    }
+                    Err(r) => return Err(Error::vk("vkWaitSemaphores (pending)", r)),
+                }
+            }
+            self.done[q].fetch_max(v, Ordering::AcqRel);
+            SIM_DIAG[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn scratch(&self) -> Result<Scratch> {
         let d = &self.dev.device;
         let free = lock(&self.scratch).pop();
@@ -1135,6 +1253,7 @@ impl Shared {
                 !read || holds(&w, u64::from_le_bytes(raw))
             }
             Cond::Fence { slot, value } => slot.value() >= value,
+            Cond::Done { queue, value } => self.done[queue].load(Ordering::Acquire) >= value,
         }
     }
 
@@ -1568,40 +1687,141 @@ impl Shared {
             cbs.push(c);
             signals.push(s);
         }
-        let infos: Vec<vk::SubmitInfo2> = (0..b.items.len())
-            .map(|i| {
-                vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&waits[i])
-                    .command_buffer_infos(&cbs[i])
-                    .signal_semaphore_infos(&signals[i])
-            })
-            .collect();
-        // SAFETY: the queue is used under the submitter's lock only (with
-        // the sparse binds inside `before`, and `with_queue`); every command
-        // buffer is ended and alive until its value passes (retire); a
-        // semaphore wait in a vkQueueSubmit2 batch also orders every later
-        // command in submission order, so later items stay behind it.
+        // vk-submit-gpu-bubble (12-10): the infos. With `VICTORY_VK_MERGE_INFOS=1`
+        // (off by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
+        // signals only its last item's value: each signal is a driver-side
+        // fence and a drain of the queue before it, and a batch had one per
+        // item (a list segment, a fence store, a flip). A timeline wait for an
+        // item's own value is met by the run's larger signal (its first scope
+        // is every earlier command on the queue), only later. Kept as their
+        // own signal, for the waits that name them: the first item (its
+        // prelude: other queues' prep waits, a merged pump's followers), a
+        // title fence's `Signal` (the title's cross-queue waits), a segment
+        // with value writes (title waits resolved to them, `Res::After`) and a
+        // flip (its binary semaphores). An item with a wait starts a new info
+        // (a wait is never moved ahead of earlier work).
+        //
+        // Without `SIMULTANEOUS_USE` (`crate::list::simultaneous_use`) an
+        // execution of a list still pending on the same queue was held in the
+        // FIFO already (`Cond::Done`, `Submitter::execute`); the safety net
+        // for the rest (another queue): a title list's command buffer still
+        // pending from an earlier execution is
+        // waited for on the host first (`sim_wait`), and a batch that carries
+        // the same command buffer twice is split there into two
+        // `vkQueueSubmit2`, the second after the first's last value
+        // completes (`sim_split`). Every wait is on a value Vulkan has (an
+        // earlier submission, whose waits were on values Vulkan had), so it
+        // ends without the title or the submitter.
+        let sim = crate::list::simultaneous_use();
+        let merge = merge_infos();
+        // (first item, last item) per info; the info index where each
+        // `vkQueueSubmit2` starts.
+        let mut groups: Vec<(usize, usize)> = Vec::with_capacity(b.items.len());
+        let mut chunk_at: Vec<usize> = vec![0];
+        let mut batch_cbs: Vec<vk::CommandBuffer> = Vec::new();
+        let mut need = [0u64; 3];
+        let mut closes_prev = true;
+        for (i, p) in b.items.iter().enumerate() {
+            let mut dup = false;
+            let mut writes = false;
+            if let Work::Segment { list, seg } = p.item.work {
+                let exec = &st.lists[&list].rec;
+                let sg = &exec.rec().segments[seg];
+                writes = !sg.writes.is_empty();
+                if !sim {
+                    for (n, v) in need.iter_mut().zip(&exec.0.pend[seg]) {
+                        *n = (*n).max(v.load(Ordering::Acquire));
+                    }
+                    if batch_cbs.contains(&sg.cb) {
+                        dup = true;
+                        batch_cbs.clear();
+                    }
+                    batch_cbs.push(sg.cb);
+                }
+            }
+            let present = matches!(p.item.work, Work::Present { .. });
+            if dup && !groups.is_empty() {
+                chunk_at.push(groups.len());
+                SIM_DIAG[2].fetch_add(1, Ordering::Relaxed);
+            }
+            let starts =
+                !merge || groups.is_empty() || closes_prev || dup || present || !waits[i].is_empty();
+            match groups.last_mut() {
+                Some(g) if !starts => g.1 = i,
+                _ => groups.push((i, i)),
+            }
+            closes_prev = i == 0 || present || writes || matches!(p.item.work, Work::Signal { .. });
+        }
+        chunk_at.push(groups.len());
+        if !sim {
+            self.wait_pending(need)?;
+        }
         let t_qsub = std::time::Instant::now();
-        crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
-        {
-            let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
-            let _tq = (qi == 2).then(|| lock(&self.dev.transfer_queue));
-            // M3: lock wait (a present in the driver holds `gfx_queue`)
-            // against the driver call.
-            let t_call = std::time::Instant::now();
-            let lock_ns = t_call.duration_since(t_qsub).as_nanos() as u64;
-            QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
-            crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
-            // SAFETY: as above (the queue's lock is held).
-            let r = unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) };
-            QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            crate::pace::add_since(crate::pace::P::QsubCallNs, t_call);
-            r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
+        for c in 0..chunk_at.len() - 1 {
+            let gs = &groups[chunk_at[c]..chunk_at[c + 1]];
+            let gcbs: Vec<Vec<vk::CommandBufferSubmitInfo>> = gs
+                .iter()
+                .map(|&(a, z)| (a..=z).flat_map(|i| cbs[i].iter().copied()).collect())
+                .collect();
+            let infos: Vec<vk::SubmitInfo2> = gs
+                .iter()
+                .zip(&gcbs)
+                .map(|(&(a, z), c)| {
+                    vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits[a])
+                        .command_buffer_infos(c)
+                        .signal_semaphore_infos(&signals[z])
+                })
+                .collect();
+            // SAFETY: the queue is used under the submitter's lock only (with
+            // the sparse binds inside `before`, and `with_queue`); every command
+            // buffer is ended and alive until its value passes (retire), and
+            // not pending unless begun `SIMULTANEOUS_USE` (waited above); a
+            // semaphore wait in a vkQueueSubmit2 batch also orders every later
+            // command in submission order, so later items stay behind it.
+            let t_one = std::time::Instant::now();
+            crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
+            {
+                let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
+                let _tq = (qi == 2).then(|| lock(&self.dev.transfer_queue));
+                // M3: lock wait (a present in the driver holds `gfx_queue`)
+                // against the driver call.
+                let t_call = std::time::Instant::now();
+                let lock_ns = t_call.duration_since(t_one).as_nanos() as u64;
+                QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
+                crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
+                // SAFETY: as above (the queue's lock is held).
+                let r = unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) };
+                QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                crate::pace::add_since(crate::pace::P::QsubCallNs, t_call);
+                r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
+            }
+            let items = gs[gs.len() - 1].1 + 1 - gs[0].0;
+            QSUB_COUNT[qi][0].fetch_add(1, Ordering::Relaxed);
+            QSUB_COUNT[qi][1].fetch_add(infos.len() as u64, Ordering::Relaxed);
+            QSUB_COUNT[qi][2].fetch_add(
+                gcbs.iter().map(|c| c.len() as u64).sum::<u64>(),
+                Ordering::Relaxed,
+            );
+            QSUB_COUNT[qi][3].fetch_add(items as u64, Ordering::Relaxed);
+            let v = b.items[gs[gs.len() - 1].1].item.value;
+            st.sent[qi] = v;
+            if c + 2 < chunk_at.len() {
+                // The next part carries a command buffer this one does.
+                let mut w = [0; 3];
+                w[qi] = v;
+                self.wait_pending(w)?;
+            }
         }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pipe::phase(crate::pipe::Phase::QueueSubmitted);
         let last = b.items[b.items.len() - 1].item.value;
-        st.sent[qi] = last;
+        debug_assert_eq!(st.sent[qi], last);
+        for p in &b.items {
+            if let Work::Segment { list, seg } = p.item.work {
+                st.lists[&list].rec.0.pend[seg][qi].fetch_max(p.item.value, Ordering::AcqRel);
+            }
+        }
         if prep_wrote {
             st.prep_at[qi] = b.items[0].item.value;
         }
@@ -1710,6 +1930,13 @@ impl Shared {
                         slot.value()
                     ),
                     Some(crate::submit_core::Key::Fence(slot.id, slot.generation)),
+                ),
+                Some(Cond::Done { queue, value }) => (
+                    format!(
+                        "queue {queue} completed {value} (a pending command buffer): done {}",
+                        self.done[queue].load(Ordering::Acquire)
+                    ),
+                    None,
                 ),
                 None => ("no wait".into(), None),
             };
@@ -2075,12 +2302,15 @@ impl Submitter {
         rec: Recorded,
         keep: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Executable {
+        let pend = (0..rec.segments.len()).map(|_| Default::default()).collect();
         Executable(Arc::new(ExecInner {
             rec: Some(rec),
             keep,
             arenas: self.sh.arenas.clone(),
             staging: self.sh.staging.get().cloned(),
             last: Mutex::new(None),
+            pend,
+            resv: Default::default(),
         }))
     }
 
@@ -2120,8 +2350,31 @@ impl Submitter {
                         .collect(),
                 })
                 .collect();
-            match st.core.submit_list(qi, segs, now) {
-                Some((id, _)) => {
+            // No SIMULTANEOUS_USE: an execution of the same list still
+            // pending on this queue (or held ahead of this one) holds this
+            // one in the FIFO until it completes, off the title's thread
+            // (`sim_hold`); `release` waits on the host only for one on
+            // another queue (`sim_wait`).
+            // Another queue's execution only once given to Vulkan (it then
+            // completes without anything here; one still held there is
+            // covered by `release`'s wait when it goes out after this one).
+            let after = if crate::list::simultaneous_use() {
+                None
+            } else {
+                let pending = |q: usize| {
+                    let v = exec.0.resv[q].load(Ordering::Acquire);
+                    (v > sh.done[q].load(Ordering::Acquire)
+                        && (q == qi || v <= st.sent[q]))
+                        .then_some((q, v))
+                };
+                pending(qi).or_else(|| (0..3).filter(|&q| q != qi).find_map(pending))
+            };
+            match st.core.submit_list_after(qi, segs, now, after) {
+                Some((id, last)) => {
+                    if after.is_some() {
+                        SIM_DIAG[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    exec.0.resv[qi].store(last, Ordering::Release);
                     st.lists.insert(id, ListRec { rec: exec, frame });
                 }
                 // Nothing to run: this execution's hold just goes (an
@@ -2561,6 +2814,7 @@ impl SubmitHandle {
             return Err(e);
         }
         st.sent[qi] = value;
+        RUN_ITEM_COUNT[qi].fetch_add(1, Ordering::Relaxed);
         let e = epoch_with(&st, qi, value);
         sh.retire_scratch(sc, e);
         st.kick = true;
@@ -2924,9 +3178,15 @@ mod tests {
                     .command_buffer_count(1);
                 // SAFETY: the arena's pool, this thread; freed with the pool.
                 let cb = unsafe { d.allocate_command_buffers(&ci) }.unwrap()[0];
+                // As the recorder begins them (`list::begin_cb`).
+                let flags = if crate::list::simultaneous_use() {
+                    vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
+                } else {
+                    vk::CommandBufferUsageFlags::empty()
+                };
                 // SAFETY: a fresh buffer.
                 unsafe {
-                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(flags))
                         .unwrap()
                 };
                 extra(cb);
@@ -3294,6 +3554,141 @@ mod tests {
             1,
             "the graphics segment waited on compute's timeline (Q7)"
         );
+        dev.free(&big);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_list_executed_again_while_pending_waits_and_merges_infos() {
+        // vk-submit-gpu-bubble (12-10): without SIMULTANEOUS_USE (the rig's
+        // command buffers have no flag, as the recorder's by default) a list
+        // executed again while its last execution on the queue is pending
+        // (twice in one call, or again at once) is held in the FIFO until
+        // that one completes; VVL finds no pending command buffer handed
+        // again. Lists with no wait
+        // and no value write share submit infos.
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let big = dev
+            .buffer(
+                256 << 20,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        // Slow, so the last execution is still pending at the next.
+        let fill = |cb: vk::CommandBuffer| {
+            for _ in 0..8 {
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                    (S::CLEAR, A::TRANSFER_WRITE),
+                );
+                // SAFETY: recording; `big` is ours.
+                unsafe { d.cmd_fill_buffer(cb, big.buffer, 0, vk::WHOLE_SIZE, 0x5A5A_5A5A) };
+            }
+        };
+        let (x, x_gpu) = r.at(4);
+        let write = ValueWrite {
+            address: x,
+            gpu: x_gpu,
+            value: 3,
+            wide: false,
+        };
+        let l = r.list(dev, vec![(None, vec![write], &fill)]);
+        let ex = r.s.executable(l, None);
+        let sim = crate::list::simultaneous_use();
+        let hold0 = SIM_DIAG[3].load(Ordering::Relaxed);
+        let e1 =
+            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone(), ex.clone()], 0)
+                .unwrap();
+        let e2 =
+            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
+                .unwrap();
+        if !sim {
+            assert!(
+                SIM_DIAG[3].load(Ordering::Relaxed) >= hold0 + 2,
+                "the second and third executions are held for the one before"
+            );
+        }
+        assert!(r.h.wait_epoch(e1, 5 * SECOND).unwrap());
+        assert!(r.h.wait_epoch(e2, 5 * SECOND).unwrap());
+        assert_eq!(r.get(4), 3);
+        // On another queue while pending (handed) on compute: held too.
+        let hold1 = SIM_DIAG[3].load(Ordering::Relaxed);
+        let ec =
+            r.s.execute(dev, QueueKind::Compute, vec![ex.clone()], 0)
+                .unwrap();
+        let eg =
+            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
+                .unwrap();
+        if !sim {
+            assert!(
+                SIM_DIAG[3].load(Ordering::Relaxed) > hold1,
+                "held for the execution on compute"
+            );
+        }
+        assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+        assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
+        wait_until("the executions' holds go", || ex.holders() == 1);
+        drop(ex);
+        // A later segment of one execution released while an earlier one
+        // (another command buffer) is still pending: no host wait (run 1910).
+        let (gate, _) = r.at(10);
+        let w = ValueWait {
+            address: gate,
+            comparison: 3,
+            reference: 1,
+            wide: false,
+        };
+        let none = &|_: vk::CommandBuffer| {};
+        let two = r.list(dev, vec![(None, vec![], &fill), (Some(w), vec![], none)]);
+        let waits0 = SIM_DIAG[0].load(Ordering::Relaxed);
+        let et = r.s.submit(dev, QueueKind::Graphics, vec![two], 0).unwrap();
+        r.set(10, 1);
+        assert!(r.h.wait_epoch(et, 5 * SECOND).unwrap());
+        assert_eq!(
+            SIM_DIAG[0].load(Ordering::Relaxed),
+            waits0,
+            "no wait for another segment of the same execution"
+        );
+        // Merging: four one-segment lists with no wait (the second writes a
+        // value, so it keeps its own signal); everything runs, in order.
+        let none = &|_: vk::CommandBuffer| {};
+        let (y, y_gpu) = r.at(6);
+        let wy = ValueWrite {
+            address: y,
+            gpu: y_gpu,
+            value: 11,
+            wide: false,
+        };
+        let q0: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let lists = vec![
+            r.list(dev, vec![(None, vec![], none)]),
+            r.list(dev, vec![(None, vec![wy], none)]),
+            r.list(dev, vec![(None, vec![], none)]),
+            r.list(dev, vec![(None, vec![], none)]),
+            r.list(dev, vec![(None, vec![], none)]),
+        ];
+        let e3 = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
+        assert!(r.h.wait_epoch(e3, 5 * SECOND).unwrap());
+        assert_eq!(r.get(6), 11);
+        let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let (infos, items) = (q1[1] - q0[1], q1[3] - q0[3]);
+        assert!(items >= 5, "five items went out ({items})");
+        if merge_infos() {
+            assert!(infos < items, "items share infos ({infos} for {items})");
+        } else {
+            assert_eq!(infos, items);
+        }
         dev.free(&big);
         r.end(dev);
         k.vvl_check().unwrap();
