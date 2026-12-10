@@ -544,6 +544,8 @@ static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// a command buffer carried twice, executions held in the FIFO for their
 /// last one on the queue]` (no `SIMULTANEOUS_USE`, the 10 s line).
 static SIM_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `sim_wait` by the queue waited on.
+static SIM_WAIT_Q: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `VICTORY_VK_MERGE_INFOS=1`: runs of items share one submit info
 /// (`Shared::release`). Off by default: runs 1902/1904 (12-10) cut the
@@ -699,6 +701,12 @@ fn maybe_log_submit_sub() {
                 sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
                 sim_split_n = sd[2],
                 sim_hold_n = sd[3],
+                sim_wait_q = %format_args!(
+                    "{}/{}/{}",
+                    SIM_WAIT_Q[0].swap(0, Ordering::Relaxed),
+                    SIM_WAIT_Q[1].swap(0, Ordering::Relaxed),
+                    SIM_WAIT_Q[2].swap(0, Ordering::Relaxed)
+                ),
                 // GPU detile rows on the card: pieces, MB, refusals.
                 detile_vram = %format_args!(
                     "on={} n={} mb={:.0} refused={}",
@@ -1161,6 +1169,7 @@ impl Shared {
                 continue;
             }
             SIM_DIAG[0].fetch_add(1, Ordering::Relaxed);
+            SIM_WAIT_Q[q].fetch_add(1, Ordering::Relaxed);
             let t0 = std::time::Instant::now();
             let sems = [self.tl[q].semaphore];
             let vals = [v];
@@ -2343,11 +2352,19 @@ impl Submitter {
             // one in the FIFO until it completes, off the title's thread
             // (`sim_hold`); `release` waits on the host only for one on
             // another queue (`sim_wait`).
+            // Another queue's execution only once given to Vulkan (it then
+            // completes without anything here; one still held there is
+            // covered by `release`'s wait when it goes out after this one).
             let after = if crate::list::simultaneous_use() {
                 None
             } else {
-                let v = exec.0.resv[qi].load(Ordering::Acquire);
-                (v > sh.done[qi].load(Ordering::Acquire)).then_some(v)
+                let pending = |q: usize| {
+                    let v = exec.0.resv[q].load(Ordering::Acquire);
+                    (v > sh.done[q].load(Ordering::Acquire)
+                        && (q == qi || v <= st.sent[q]))
+                        .then_some((q, v))
+                };
+                pending(qi).or_else(|| (0..3).filter(|&q| q != qi).find_map(pending))
             };
             match st.core.submit_list_after(qi, segs, now, after) {
                 Some((id, last)) => {
@@ -3602,6 +3619,22 @@ mod tests {
         assert!(r.h.wait_epoch(e1, 5 * SECOND).unwrap());
         assert!(r.h.wait_epoch(e2, 5 * SECOND).unwrap());
         assert_eq!(r.get(4), 3);
+        // On another queue while pending (handed) on compute: held too.
+        let hold1 = SIM_DIAG[3].load(Ordering::Relaxed);
+        let ec =
+            r.s.execute(dev, QueueKind::Compute, vec![ex.clone()], 0)
+                .unwrap();
+        let eg =
+            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
+                .unwrap();
+        if !sim {
+            assert!(
+                SIM_DIAG[3].load(Ordering::Relaxed) > hold1,
+                "held for the execution on compute"
+            );
+        }
+        assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+        assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
         wait_until("the executions' holds go", || ex.holders() == 1);
         drop(ex);
         // Merging: four one-segment lists with no wait (the second writes a
