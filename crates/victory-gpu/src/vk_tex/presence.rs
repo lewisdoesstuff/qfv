@@ -526,8 +526,18 @@ impl Textures {
                 complete = false;
                 continue;
             }
+            // vk-tex-super-and-res-opt: the retire takes it in a moment.
+            let retirable = res_skip::retirable(&vk);
+            if retirable && res_skip::on() {
+                res_skip::PRESENCE_SKIPPED.fetch_add(1, Relaxed);
+                gone();
+                continue;
+            }
+            let sup = vk.superseded();
             match self.queue_swap(card, id, to, 0, false, batch) {
                 Started::Yes => {
+                    res_skip::PRESENCE_SUPER.fetch_add(u64::from(sup), Relaxed);
+                    res_skip::PRESENCE_RETIRABLE.fetch_add(u64::from(retirable), Relaxed);
                     gone();
                     rep.shrinks += 1;
                     *done += 1;

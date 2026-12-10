@@ -388,6 +388,10 @@ impl Textures {
             s.ready.split_off(at)
         };
         self.retire.dropped.fetch_add(gone.len() as u64, Relaxed);
+        super::res_skip::RETIRED_HELD_SMALL.fetch_add(
+            gone.iter().filter(|t| t.held_small.load(Relaxed)).count() as u64,
+            Relaxed,
+        );
         // vk-wave4: with `vk-dead-drain` running, the drops (and the drain
         // of what they queue) run there, off the title entry.
         if self.drainer.running() {

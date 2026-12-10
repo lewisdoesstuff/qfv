@@ -226,10 +226,12 @@ mod audit;
 mod calm;
 mod class_c;
 pub(crate) mod class_c_refresh;
+mod clobber;
 mod dead_drain;
 mod eager_super;
 mod feed;
 mod id_map;
+mod res_skip;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
 mod retire;
@@ -1305,6 +1307,11 @@ pub(crate) struct TexImage {
     /// for the subresource and did not do it (its marks went with that ask).
     /// A leaf lock, never held with `hashes`.
     stripes: Mutex<Vec<(u32, Vec<u64>)>>,
+    /// vk-tex-super-and-res-opt (`clobber`'s rule 3): the subresources the
+    /// hook has given this image (uploaded, or found already held by hash).
+    /// Per image, as `hashes`: a swap's new image starts with none. A leaf
+    /// lock.
+    filled: Mutex<BTreeSet<u32>>,
 }
 
 impl TexImage {
@@ -1328,6 +1335,7 @@ impl TexImage {
             alias,
             hashes: Mutex::new(Vec::new()),
             stripes: Mutex::new(Vec::new()),
+            filled: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -1468,6 +1476,12 @@ pub(crate) struct VkTexture {
     /// `pause_source` can silence a texture's watch/guard, because `on_named`
     /// only fires when a slot transitions 0 -> 1.
     superseded_unslotted: AtomicBool,
+    /// vk-tex-super-and-res-opt (`res_skip`): newer textures covered its
+    /// whole source at the last audit pass (`audit::Item::covered`).
+    covered_whole: AtomicBool,
+    /// vk-tex-super-and-res-opt: the frame it was made in (`clobber`'s rule
+    /// 4 compares an older texture's last naming with it).
+    born: u32,
     /// vk-tex-sup-reup-opt (`vk_tex/eager_super.rs`): flagged superseded
     /// when a newer texture over its source was made, with the audit pass
     /// counter then (+1; 0: not, or the audit has seen it since).
@@ -2465,6 +2479,7 @@ impl TexHookStats {
             top = %top_str.join(" "),
             "vk tex_hook 10s split"
         );
+        clobber::report();
     }
 }
 
@@ -2748,6 +2763,9 @@ pub(crate) struct Textures {
     /// WP-M28: the stale decision runs ([`stale_on`], copied at `new`; the
     /// tests set it).
     stale_on: AtomicBool,
+    /// vk-tex-super-and-res-opt (`clobber`): the rule on whatever its switch
+    /// says (the tests set it).
+    clobber_force: AtomicBool,
     /// VRAM-neutral credit (bytes, capped at 8 MiB) earned by cold-texture
     /// evictions in phase 3 and spent by actively-drawn foreground grows in
     /// phase 2 when `room == 0`.
@@ -3903,6 +3921,8 @@ impl Textures {
             eager_gen: AtomicU32::new(0),
             eager_queued: AtomicBool::new(false),
             eager_asked: AtomicU32::new(0),
+            covered_whole: AtomicBool::new(false),
+            born: crate::frame::current() as u32,
             sup_same: AtomicBool::new(false),
             swap_maybe: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
@@ -4054,6 +4074,7 @@ impl Textures {
             let g = a.eager_gen.load(Relaxed);
             let after = g != 0 && g.wrapping_sub(pass_gen) as i32 > 0;
             a.superseded.store(it.superseded || after, Relaxed);
+            a.covered_whole.store(it.superseded && it.covered, Relaxed);
             if g != 0 && !after {
                 let _ = a.eager_gen.compare_exchange(g, 0, Relaxed, Relaxed);
             }
@@ -4084,6 +4105,10 @@ impl Textures {
             report.sup = audit::tally(&items, now);
             if super_shrink_on() {
                 let min_age = super_shrink_frames();
+                // vk-tex-super-and-res-opt (`res_skip`): what the retire
+                // takes at this pass or the next is not shrunk first.
+                let skip_retirable = res_skip::on() && retire::on();
+                let mut skipped = 0u64;
                 let ids: Vec<TextureId> = live
                     .iter()
                     .zip(&items)
@@ -4099,8 +4124,17 @@ impl Textures {
                                 age >= min_age && age <= i32::MAX as u32
                             })
                     })
+                    .filter(|(a, it)| {
+                        let retirable = skip_retirable
+                            && it.covered
+                            && a.sampled_only
+                            && matches!(a.key(), TexKey::Resource(_));
+                        skipped += u64::from(retirable);
+                        !retirable
+                    })
                     .map(|(a, _)| a.texture_id())
                     .collect();
+                res_skip::SUPER_SKIPPED.fetch_add(skipped, Relaxed);
                 if !ids.is_empty() {
                     let mut r = lock(&self.resid);
                     r.super_shrink = ids;
@@ -5374,6 +5408,11 @@ impl Textures {
         if !drop_unheld(&self.counts, &cur, &mut subs) {
             return Begun::Skip;
         }
+        // vk-tex-super-and-res-opt: subresources newer textures own
+        // (`clobber`; off by default, classified for its line).
+        if !self.clobber_filter(card, &t, &cur, &mut subs) {
+            return Begun::Skip;
+        }
         // Main 12-07: a re-upload of bytes the image already holds is
         // skipped by content hash (`hash_gate`, the section above it);
         // vk-reup-killer: every upload of an eligible texture is hashed
@@ -5537,6 +5576,9 @@ impl Textures {
         };
         self.counts.hook_uploads.fetch_add(1, Relaxed);
         let done: Vec<u32> = subs.iter().copied().filter(|s| !rest.contains(s)).collect();
+        if clobber::diag_or_skip() && !done.is_empty() {
+            lock(&cur.filled).extend(done.iter().copied());
+        }
         after_upload(
             &t,
             &cur,
@@ -7686,6 +7728,7 @@ fn log_audit(t: &Textures, reason: &str) {
         presence_backlog_max = c.presence_backlog_max,
         super_shrinks = c.super_shrinks,
         super_named = c.super_named,
+        skips = %res_skip::books(),
         "vk texture residency books"
     );
 }

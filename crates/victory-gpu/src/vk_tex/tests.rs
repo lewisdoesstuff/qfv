@@ -110,6 +110,9 @@ mod audit_snapshot;
 // vk-tex-sup-reup-opt: superseded at creation, the coalescing hold, the
 // stale prefilter (`tests/eager_super.rs`).
 mod eager_super;
+// vk-tex-super-and-res-opt: clobbered subresources of superseded textures
+// (`tests/clobber.rs`).
+mod clobber;
 
 // ---- descriptions (the decode tests' helpers) ----
 

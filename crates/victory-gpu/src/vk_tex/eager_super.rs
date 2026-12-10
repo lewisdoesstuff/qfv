@@ -207,6 +207,31 @@ impl Index {
         found.into_iter().map(|(_, w, same)| (w, same)).collect()
     }
 
+    /// vk-tex-super-and-res-opt (`clobber`): the live textures newer than
+    /// `older` (a larger id) whose source ranges overlap `start..end`, each
+    /// once. One shard's lock at a time, for one page's entries; the Arcs
+    /// are taken after (none is dropped under a lock).
+    pub(super) fn newer_over(&self, older: u32, start: u64, end: u64) -> Vec<Arc<VkTexture>> {
+        if end <= start {
+            return Vec::new();
+        }
+        let mut found: Vec<(u32, Weak<VkTexture>)> = Vec::new();
+        for page in (start >> PAGE_SHIFT)..=((end - 1) >> PAGE_SHIFT) {
+            let m = lock(self.shard(page));
+            let Some(v) = m.get(&page) else { continue };
+            for e in v {
+                if e.id > older
+                    && e.start < end
+                    && start < e.end
+                    && !found.iter().any(|f| f.0 == e.id)
+                {
+                    found.push((e.id, e.t.clone()));
+                }
+            }
+        }
+        found.into_iter().filter_map(|(_, w)| w.upgrade()).collect()
+    }
+
     /// Every page pruned of retired textures (the audit's thread, once a
     /// pass; one shard's lock at a time).
     pub(super) fn prune(&self) {
