@@ -651,6 +651,9 @@ fn maybe_log_submit_sub() {
             });
             let rn: [u64; 3] = std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
             let sd: [u64; 3] = std::array::from_fn(|k| SIM_DIAG[k].swap(0, Ordering::Relaxed));
+            let cd3: [u64; 3] = std::array::from_fn(|k| {
+                crate::mem::staging::CARD_DIAG[k].swap(0, Ordering::Relaxed)
+            });
             let ch = crate::list::CLAMP_DIAG[0].swap(0, Ordering::Relaxed);
             let ci = crate::list::CLAMP_DIAG[1].swap(0, Ordering::Relaxed);
             let cd = crate::list::CLAMP_DIAG[2].swap(0, Ordering::Relaxed);
@@ -688,6 +691,14 @@ fn maybe_log_submit_sub() {
                 sim_wait_n = sd[0],
                 sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
                 sim_split_n = sd[2],
+                // GPU detile rows on the card: pieces, MB, refusals.
+                detile_vram = %format_args!(
+                    "on={} n={} mb={:.0} refused={}",
+                    crate::mem::staging::detile_vram(),
+                    cd3[0],
+                    cd3[1] as f64 / 1048576.0,
+                    cd3[2]
+                ),
                 "vk submit split outside release_before (10 s totals)"
             );
         }

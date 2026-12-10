@@ -2202,25 +2202,42 @@ pub fn prepare_upload_ring_planned(
     // Ring space, in order, until it runs out. A job the GPU detiles
     // (`VICTORY_VK_GPU_DETILE`, Stage 4B) also takes a second piece for the
     // raw tiled bytes; `staged[i]` stays the linear piece the image copy
-    // reads, whichever side detiled it.
+    // reads, whichever side detiled it. The GPU's linear piece is on the card
+    // (`Direction::Card`, `staging::detile_vram`): only the shader writes it
+    // and only the image copy reads it, so in system memory it crossed PCIe
+    // twice more (vk-submit-gpu-bubble, 12-10). A card refusal falls back to
+    // an up piece.
     let mut staged: Vec<Staged> = Vec::with_capacity(jobs.len());
     let mut gpu: Vec<Option<GpuSrc>> = Vec::with_capacity(jobs.len());
     let mut ring_full = false;
+    let card = crate::mem::staging::detile_vram();
     for job in &jobs {
-        match ring.take(Direction::Up, job.bytes(), STAGE_ALIGN) {
+        let g = if use_gpu_detile {
+            gpu_source(ring, &shape, src.address, job)
+        } else {
+            None
+        };
+        let on_card = if card && g.is_some() {
+            ring.take(Direction::Card, job.bytes(), STAGE_ALIGN).ok()
+        } else {
+            None
+        };
+        let linear = match on_card {
+            Some(s) => Ok(s),
+            None => ring.take(Direction::Up, job.bytes(), STAGE_ALIGN),
+        };
+        match linear {
             Ok(s) => {
                 staged.push(s);
-                gpu.push(if use_gpu_detile {
-                    gpu_source(ring, &shape, src.address, job)
-                } else {
-                    None
-                });
+                gpu.push(g);
             }
             Err(Error::Exhausted(_)) => {
+                cancel_gpu(ring, std::slice::from_ref(&g));
                 ring_full = true;
                 break;
             }
             Err(e) => {
+                cancel_gpu(ring, std::slice::from_ref(&g));
                 cancel(ring, &staged);
                 cancel_gpu(ring, &gpu);
                 return Err(e);
