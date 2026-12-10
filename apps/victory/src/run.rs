@@ -178,7 +178,10 @@ pub fn run(
             let done = unsafe { hooks::install(image.base(), size, &replaces, &calls) };
             match done {
                 Ok(n) => {
-                    victory_gpu::mips_hooks::installed(hash.as_str(), image.base());
+                    // (Index 0 when the OS gave the title slot 0: its loads
+                    // were left as they are.)
+                    let tls_index = victory_loader::title_tls_index().unwrap_or(0);
+                    victory_gpu::mips_hooks::installed(hash.as_str(), image.base(), tls_index);
                     victory_gpu::mips_hooks::said(&format!("{n} sites patched"));
                 }
                 Err(hooks::Refused::Partial(name, rva)) => panic!(

@@ -337,11 +337,13 @@ pub mod mips_hooks {
     }
 
     /// Every site was patched in the image at `base` (before the title ran).
-    pub fn installed(blake3_hex: &str, base: usize) {
+    /// `tls_index` is the slot of the thread's TLS array that holds the
+    /// title's static block (`victory_loader::title_tls_index`).
+    pub fn installed(blake3_hex: &str, base: usize, tls_index: u32) {
         #[cfg(all(windows, feature = "vk"))]
-        crate::vk_tex::mips::front::installed(blake3_hex, base);
+        crate::vk_tex::mips::front::installed(blake3_hex, base, tls_index);
         #[cfg(not(all(windows, feature = "vk")))]
-        let _ = (blake3_hex, base);
+        let _ = (blake3_hex, base, tls_index);
     }
 
     /// The install's outcome, said once.

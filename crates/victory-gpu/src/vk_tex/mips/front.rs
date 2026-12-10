@@ -80,6 +80,8 @@ use super::{Kind, Range};
 struct At {
     m: &'static game::Mips,
     base: usize,
+    /// The title's slot of the thread's TLS array ([`title_tls_block`]).
+    tls_index: u32,
 }
 
 static AT: OnceLock<At> = OnceLock::new();
@@ -1759,31 +1761,32 @@ static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 /// The calling thread's static TLS block exists: as the title tests it
 /// (byte +8 of the block) before it uses a readback item, and makes it.
 fn tls_ready(t: &At) {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    // SAFETY: the title's block of the calling thread; its init function
+    // of no argument.
     unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-    };
-    // SAFETY: the thread's TLS array and the title's slot in it; the title's
-    // `TlsIndex`.
-    unsafe {
-        let block = get::<usize>(array + 8 * get::<u32>(t.g(t.m.globals.tls_index)) as usize);
+        let block = title_tls_block(t);
         if get::<u8>(block + 8) == 0 {
             t.call0(t.m.calls.tls_init);
         }
     }
 }
 
-/// The calling thread's static TLS block of the title (its `TlsIndex`'s
-/// slot in the thread's TLS array).
+/// The calling thread's static TLS block of the title, as LARP's
+/// `hooks::title_tls_block` takes it: the slot the loader gave the
+/// title's image (`victory_loader::title_tls_index`). The title's code
+/// reads slot 0 of the TLS array (it was built as the process's
+/// executable) and the loader redirects those loads; the title's own
+/// `_tls_index` (`globals.tls_index`) is 0 by then, and slot 0 is our
+/// executable's block: run 1996 read a context pointer of -1 at its
+/// +0x12A8 and wrote byte +0x121A4 through it.
 fn title_tls_block(t: &At) -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
     unsafe {
         std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
     };
-    // SAFETY: the thread's TLS array and the title's slot in it.
-    unsafe { get::<usize>(array + 8 * get::<u32>(t.g(t.m.globals.tls_index)) as usize) }
+    // SAFETY: the array has a slot for every TLS index of the process.
+    unsafe { get::<usize>(array + 8 * t.tls_index as usize) }
 }
 
 /// In place of `tex_hashed_texture_readback_once_q()` 0x140123730: the one
@@ -3313,11 +3316,11 @@ pub fn sites(blake3_hex: &str) -> Option<(Vec<ReplaceSite>, Vec<CallSite>)> {
 /// Every site of [`sites`] was patched in the image at `base`, before any
 /// title code ran: the replacements find their table, and the layer's
 /// worker starts.
-pub fn installed(blake3_hex: &str, base: usize) {
+pub fn installed(blake3_hex: &str, base: usize, tls_index: u32) {
     let Some(m) = game::mips(blake3_hex) else {
         return;
     };
-    let _ = AT.set(At { m, base });
+    let _ = AT.set(At { m, base, tls_index });
     layer::start();
     layer::set_installed();
 }
