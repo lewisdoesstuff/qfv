@@ -1101,6 +1101,8 @@ pub(crate) fn sync_page_fast(
     let Some(b) = active() else {
         return (0, 0);
     };
+    let cyc_on = sync_cyc_on();
+    let page_t0 = if cyc_on { tsc() } else { 0 };
     let samplers = heap.samplers();
     // vk-desc-fast-wave8: the page's binding 0/1 and strides-table stores go
     // to the write-combined mapping together when this drops (at the page's
@@ -1128,6 +1130,8 @@ pub(crate) fn sync_page_fast(
     let xlat2 = xlat_ok && xlat2_on();
     // T2.1b: texture views too (`VICTORY_VK_XLAT2_TEX`, on with XLAT-2).
     let xlat2_tex = xlat2 && xlat2_tex_on();
+    // vk-desc-micro-opt: the wide apply (pinned, image and texel slots).
+    let xlat_wide = xlat_wide_now();
     if xlat2 && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
@@ -1137,7 +1141,11 @@ pub(crate) fn sync_page_fast(
     if !samplers && bindless::on() {
         bindless::pass(snap.as_deref().map(|s| s.seq()));
     }
-    let mut m = SyncMeters::default();
+    let mut m = SyncMeters {
+        cyc_on,
+        variant: usize::from(ab_off() != 0),
+        ..SyncMeters::default()
+    };
     // B4: plain buffer slots go to the card as ops, pushed at the page's
     // end (no lock is held across the CPU path's work).
     let mut card = if !samplers && !timed && is_claimed && b.bda.is_none() {
@@ -1161,15 +1169,47 @@ pub(crate) fn sync_page_fast(
     // first changed slot on, the heap shadow's lines (16 bytes a slot, as
     // the metas) are prefetched with the metas'. A page with no change
     // prefetches none.
+    // vk-desc-micro-opt: the lazy path (CPU path only: B4's card path
+    // writes its nulls as before).
+    let ab = ab_off();
+    let lazy_not_ours =
+        !samplers && is_claimed && card.is_none() && desc_lazy_not_ours_on() && ab & AB_LAZY == 0;
     let heap_pf = !samplers;
     let mut shadow_pf = false;
-    for index in indices {
+    // vk-desc-micro-opt: with the heap's shadow, binding 1's shadow and the
+    // strides table's (the null, buffer and texel writes read them all).
+    let side_pf = heap_pf && sync_side_pf_on() && ab & AB_SIDE == 0;
+    // vk-desc-micro-opt: the record `pf_ahead` slots on, if it changed, has
+    // its XLAT-2 entry and its entry's `LIVE` word prefetched (both random
+    // reads of tables far past L2; the metas above are sequential).
+    let pf_ahead = if xlat2 && ab & AB_PF == 0 { sync_pf_ahead() } else { 0 };
+    let pf_end = indices.end;
+    if cyc_on {
+        m.page[m.variant][2] = tsc().wrapping_sub(page_t0);
+    }
+    'records: for index in indices {
+        if cyc_on {
+            m.t0 = tsc();
+        }
         if meta_pf < meta_end && index + META_AHEAD >= meta_pf {
             prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
             if shadow_pf {
                 b.heap.prefetch_slot(meta_pf as u32);
+                if side_pf {
+                    prefetch_side(b, meta_pf as u32);
+                }
             }
             meta_pf += META_PER_LINE;
+        }
+        if pf_ahead != 0 && index + pf_ahead < pf_end {
+            prefetch_ahead(
+                t,
+                page_bytes,
+                from,
+                start + (index + pf_ahead) * step,
+                index + pf_ahead,
+                xlat2_tex,
+            );
         }
         let handle = start + index * step;
         let Some(off) = (handle as usize).checked_sub(from) else {
@@ -1180,25 +1220,26 @@ pub(crate) fn sync_page_fast(
         };
         let Some(words) = words_of(record) else {
             unch_n += 1;
-            m.paths[P_UNCH] += 1;
+            m.hit(P_UNCH);
             continue;
         };
         let Some(meta) = t.slots.get(index as usize) else {
             refused_n += 1;
             unch_n += 1;
-            m.paths[P_UNCH] += 1;
+            m.hit(P_UNCH);
             continue;
         };
         let fp = fingerprint(words);
         if meta.seen.load(Relaxed) == fp {
-            if resid {
+            // A slot left lazily under words not of ours stamps nothing.
+            if resid && words[0] == crate::descriptor::VIEW_TAG {
                 let id = meta.tex.load(Relaxed);
                 if id != 0 {
                     crate::vk_tex::note_use(victory_mem::TextureId(id), frame);
                 }
             }
             unch_n += 1;
-            m.paths[P_UNCH] += 1;
+            m.hit(P_UNCH);
             continue;
         }
         // Fast path: non-view words written over an already-empty slot (common in
@@ -1207,7 +1248,19 @@ pub(crate) fn sync_page_fast(
         if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0 {
             meta.seen.store(fp, Relaxed);
             unch_n += 1;
-            m.paths[P_EMPTY] += 1;
+            m.hit(P_EMPTY);
+            continue;
+        }
+        // vk-desc-micro-opt: nonzero words not of ours (the title's ring data
+        // over a descriptor it is done with) leave the slot's descriptor and
+        // all that follows it (reverse map, view index, pins, kind) as they
+        // are: no shader reads a slot through such words. Zero words still
+        // write the null (a console title's empty slot). Run 1931: ~5.8M
+        // records / 10 s at ~630 cycles each.
+        if lazy_not_ours && words[0] != crate::descriptor::VIEW_TAG && words != [0; 3] {
+            meta.seen.store(fp, Relaxed);
+            unch_n += 1;
+            m.hit(P_LAZY);
             continue;
         }
         // The page's first slot the heap is written for: its shadow lines
@@ -1217,6 +1270,9 @@ pub(crate) fn sync_page_fast(
             let mut s = index & !(META_PER_LINE - 1);
             while s < meta_pf {
                 b.heap.prefetch_slot(s as u32);
+                if side_pf {
+                    prefetch_side(b, s as u32);
+                }
                 s += META_PER_LINE;
             }
         }
@@ -1239,14 +1295,14 @@ pub(crate) fn sync_page_fast(
             }
             meta.tex.store(tex_id, Relaxed);
             meta.seen.store(fp, Relaxed);
-            m.paths[P_VT] += 1;
+            m.hit(P_VT);
             continue;
         }
         if let Some(p) = card.as_mut()
             && p.take(b, index as u32, words, fp, meta)
         {
             chg_n += 1;
-            m.paths[P_CARD] += 1;
+            m.hit(P_CARD);
             continue;
         }
         // Wave 117: ultra-fast inline CBV overwrite path (handles ~55-60% of all
@@ -1276,14 +1332,14 @@ pub(crate) fn sync_page_fast(
                 }
                 meta.seen.store(fp, Relaxed);
                 chg_n += 1;
-                m.paths[P_INLINE_CBV] += 1;
+                m.hit(P_INLINE_CBV);
                 continue;
             }
         }
         chg_n += 1;
         if !is_claimed {
             extra_n += 1;
-            m.paths[P_UNCLAIMED] += 1;
+            m.hit(P_UNCLAIMED);
             continue;
         }
         let xkey = (xlat_ok && words[0] == crate::descriptor::VIEW_TAG)
@@ -1307,54 +1363,81 @@ pub(crate) fn sync_page_fast(
             // has nothing for the key.
             let mut missed: Option<usize> = None;
             let mut ask_tex = tex_at && tex_xlat_plain_before(before_raw);
-            if xlat_plain_before(before_raw) {
-                match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
-                    Ok(x) if crate::descriptor::record_still_names(words) => {
-                        ask_tex = false;
-                        if xlat2_check_due() {
-                            checking = Some(x);
-                        } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
-                            meta.seen.store(fp, Relaxed);
-                            m.x2[xlat2::HITS] += 1;
-                            m.paths[P_XLAT2] += 1;
-                            continue;
-                        }
-                    }
-                    Ok(_) => {
-                        ask_tex = false;
-                        missed = Some(xlat2::MISS_GONE);
-                    }
-                    Err(why) => {
-                        ask_tex &= why == xlat2::Why::Absent;
-                        missed = Some(why.counter());
-                    }
-                }
+            let mut ask_buf = xlat_ok_before(before_raw, xlat_wide);
+            if !ask_buf {
+                m.why[why_skip(before_raw)] += 1;
             }
-            if ask_tex {
-                match XLAT2_TEX.lookup::<TexXlat>(at, key, |_, _, _| true) {
-                    Ok(x) if crate::descriptor::record_still_names(words) => {
-                        if xlat2_check_due() {
-                            checking_tex = Some(x);
-                        } else {
-                            match tex_xlat_apply(b, index as u32, words, &x) {
-                                Ok(()) => {
-                                    if before_raw & HAS_STRIDE != 0 {
-                                        b.strides.clear(index as u32);
-                                    }
-                                    meta.seen.store(fp, Relaxed);
-                                    m.x2[xlat2::TEX_HITS] += 1;
-                                    m.paths[P_XLAT2] += 1;
-                                    continue;
-                                }
-                                Err(TexMiss::Gone) => m.x2[xlat2::TEX_GONE] += 1,
-                                Err(TexMiss::Stale) => m.x2[xlat2::TEX_STALE] += 1,
-                                Err(TexMiss::Refused) => m.x2[xlat2::TEX_REFUSED] += 1,
+            // vk-desc-micro-opt: with the wide apply a slot holding an image
+            // asks the texture cache first (a texture's record over one is
+            // the common case) and the buffer one only if that has nothing
+            // for the key; any other slot asks the buffer cache first.
+            let tex_first = ask_tex && matches!(before_raw & 0x07, 1 | 2);
+            for turn in 0..2 {
+                if (turn == 0) != tex_first {
+                    if !ask_buf {
+                        continue;
+                    }
+                    match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
+                        // A pinned translation is the wide apply's only.
+                        Ok(x) if !xlat_wide && x.raw & HAS_TITLE != 0 => {
+                            ask_tex = false;
+                            missed = Some(xlat2::MISS_BY_WHY);
+                        }
+                        Ok(x) if crate::descriptor::record_still_names(words) => {
+                            ask_tex = false;
+                            if xlat2_check_due() {
+                                checking = Some(x);
+                            } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
+                                meta.seen.store(fp, Relaxed);
+                                m.x2[xlat2::HITS] += 1;
+                                m.hit(P_XLAT2);
+                                continue 'records;
                             }
                         }
+                        Ok(_) => {
+                            ask_tex = false;
+                            missed = Some(xlat2::MISS_GONE);
+                        }
+                        Err(why) => {
+                            ask_tex &= why == xlat2::Why::Absent;
+                            missed = Some(why.counter());
+                        }
                     }
-                    Ok(_) => m.x2[xlat2::TEX_GONE] += 1,
-                    Err(xlat2::Why::Busy) => m.x2[xlat2::TEX_BUSY] += 1,
-                    Err(_) => {}
+                } else {
+                    if !ask_tex {
+                        continue;
+                    }
+                    // Asked first: the buffer cache only if this has
+                    // nothing kept for the key.
+                    let mut absent = false;
+                    match XLAT2_TEX.lookup::<TexXlat>(at, key, |_, _, _| true) {
+                        Ok(x) if crate::descriptor::record_still_names(words) => {
+                            if xlat2_check_due() {
+                                checking_tex = Some(x);
+                            } else {
+                                match tex_xlat_apply(b, index as u32, words, &x) {
+                                    Ok(()) => {
+                                        if before_raw & HAS_STRIDE != 0 {
+                                            b.strides.clear(index as u32);
+                                        }
+                                        meta.seen.store(fp, Relaxed);
+                                        m.x2[xlat2::TEX_HITS] += 1;
+                                        m.hit(P_XLAT2);
+                                        continue 'records;
+                                    }
+                                    Err(TexMiss::Gone) => m.x2[xlat2::TEX_GONE] += 1,
+                                    Err(TexMiss::Stale) => m.x2[xlat2::TEX_STALE] += 1,
+                                    Err(TexMiss::Refused) => m.x2[xlat2::TEX_REFUSED] += 1,
+                                }
+                            }
+                        }
+                        Ok(_) => m.x2[xlat2::TEX_GONE] += 1,
+                        Err(xlat2::Why::Busy) => m.x2[xlat2::TEX_BUSY] += 1,
+                        Err(_) => absent = true,
+                    }
+                    if tex_first && !absent {
+                        ask_buf = false;
+                    }
                 }
             }
             if let Some(c) = missed {
@@ -1364,14 +1447,15 @@ pub(crate) fn sync_page_fast(
         } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
             let owner = std::sync::Arc::as_ptr(s) as usize;
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-            if xlat_plain_before(before_raw)
+            if xlat_ok_before(before_raw, xlat_wide)
                 && let Ok(Some(x)) = XLAT.try_with(|c| c.borrow().get(owner, key))
+                && (xlat_wide || x.raw & HAS_TITLE == 0)
                 && crate::descriptor::record_still_names(words)
                 && xlat_apply(b, index as u32, &meta.kind, before_raw, &x)
             {
                 meta.seen.store(fp, Relaxed);
                 xlat_hits += 1;
-                m.paths[P_XLAT] += 1;
+                m.hit(P_XLAT);
                 continue;
             }
         }
@@ -1446,6 +1530,8 @@ pub(crate) fn sync_page_fast(
                     m.x2[xlat2::UNKEPT_NONE] += 1;
                     if bucket == 2 {
                         m.x2[xlat2::TEX_UNKEPT] += 1;
+                    } else {
+                        m.why[why_unkept(bucket, meta.kind.load(Relaxed))] += 1;
                     }
                 } else {
                     m.x2[xlat2::UNKEPT_OTHER] += 1;
@@ -1465,7 +1551,7 @@ pub(crate) fn sync_page_fast(
             bucket = write_view(b, index as u32, view, snap.as_deref_mut());
         }
         // M6: the full path's outcome.
-        m.paths[if samplers {
+        m.hit(if samplers {
             P_SAMPLER
         } else if words[0] != crate::descriptor::VIEW_TAG {
             if words != [0; 3] { P_NOT_OURS } else { P_NULL }
@@ -1474,11 +1560,22 @@ pub(crate) fn sync_page_fast(
                 0..=2 => P_SLOW_CBV + bucket,
                 _ => P_NULL,
             }
-        }] += 1;
+        });
         meta.seen.store(fp, Relaxed);
     }
+    let settle_t0 = if cyc_on { tsc() } else { 0 };
     if let Some(p) = card {
         p.close(b, t, snap.as_deref_mut());
+    }
+    // The page's batched stores reach the mapping here (they did at the
+    // function's end before; nothing after this reads the heap).
+    drop(_wc);
+    if cyc_on {
+        let now = tsc();
+        let v = m.variant;
+        m.page[v][0] = 1;
+        m.page[v][1] = now.wrapping_sub(page_t0);
+        m.page[v][3] = now.wrapping_sub(settle_t0);
     }
     if xlat_hits | xlat_fills != 0 {
         XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
@@ -1495,6 +1592,199 @@ pub(crate) fn sync_page_fast(
         count(REFUSED, refused_n);
     }
     (unch_n, chg_n)
+}
+
+// ---- vk-desc-micro-opt: the sync's interleaved A/B -------------------------
+//
+// `VICTORY_VK_SYNC_AB=<mask>` (release builds too; unset or 0: off): each
+// thread's `sync_pages` runs alternate between the switches as set and the
+// mask's switches forced off, and the path meter (`VICTORY_VK_SYNC_PATH_CYC
+// =1`) keeps the two apart: one run, one load, one scene. Every switch here
+// leaves state either variant reads correctly (they are all choices
+// between two correct ways to write a slot).
+
+/// The lazy not-ours path ([`desc_lazy_not_ours_on`]).
+const AB_LAZY: u8 = 1;
+/// The wide XLAT-2 apply ([`xlat2_wide_on`]).
+const AB_WIDE: u8 = 2;
+/// The look-ahead prefetch ([`sync_pf_ahead`]).
+const AB_PF: u8 = 4;
+/// The side shadows' prefetch ([`sync_side_pf_on`]).
+const AB_SIDE: u8 = 8;
+/// The write-combined batch over a run ([`wc_run_on`]).
+const AB_RUN: u8 = 16;
+
+fn sync_ab_mask() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_AB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+std::thread_local! {
+    /// This thread's current run: the switches forced off, and its turn.
+    static SYNC_AB: std::cell::Cell<(u8, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The switches forced off in this thread's current sync run.
+#[inline]
+fn ab_off() -> u8 {
+    SYNC_AB.try_with(|c| c.get().0).unwrap_or(0)
+}
+
+/// A new run's variant: every other run of the thread has the mask's
+/// switches off. Returns them.
+fn ab_pick() -> u8 {
+    let mask = sync_ab_mask();
+    if mask == 0 {
+        return 0;
+    }
+    SYNC_AB
+        .try_with(|c| {
+            let (_, n) = c.get();
+            let off = if n & 1 == 1 { mask } else { 0 };
+            c.set((off, n + 1));
+            off
+        })
+        .unwrap_or(0)
+}
+
+/// `VICTORY_VK_DESC_WC_RUN` (default on; `0`: a batch a page only, as
+/// before): [`wc_run`] opens one write-combined batch over a whole
+/// `sync_pages` run.
+fn wc_run_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_WC_RUN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Since the last split line: TSC cycles of the run batches' settles (the
+/// path meter's switch).
+static RUN_SETTLE_CYC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// vk-desc-micro-opt: a write-combined batch over a run of pages
+/// (`descriptor::sync_pages`): the pages' own batches are inert inside it
+/// (`Heap::wc_batch_with`), and the run's binding 0/1 and strides stores
+/// reach the mapping once, behind one fence pair and recheck, when this
+/// drops at the run's end (before the submission that reads them, as each
+/// page's did). Run 1931: a page's settle was ~8.3k TSC cycles, ~7% of the
+/// sync. Inert with the switch off or no backend.
+/// It also picks the run's A/B variant (`VICTORY_VK_SYNC_AB`).
+pub(crate) struct WcRun(Option<victory_vk::desc::heap::WcBatch<'static>>, usize);
+
+pub(crate) fn wc_run() -> WcRun {
+    let off = ab_pick();
+    WcRun(
+        (wc_run_on() && off & AB_RUN == 0)
+            .then(active)
+            .flatten()
+            .map(|b| b.heap.wc_batch_with(Some(&b.strides))),
+        usize::from(off != 0),
+    )
+}
+
+impl Drop for WcRun {
+    fn drop(&mut self) {
+        if let Some(batch) = self.0.take() {
+            if sync_cyc_on() {
+                let t0 = tsc();
+                drop(batch);
+                RUN_SETTLE_CYC[self.1].fetch_add(tsc().wrapping_sub(t0), Relaxed);
+            }
+        }
+        let _ = SYNC_AB.try_with(|c| c.set((0, c.get().1)));
+    }
+}
+
+/// `VICTORY_VK_DESC_LAZY_NOT_OURS` (default on; `0`: off, every such
+/// record writes the slot's null as before): [`sync_page_fast`] leaves a
+/// slot holding its descriptor under nonzero words not of ours ([`P_LAZY`]).
+fn desc_lazy_not_ours_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_DESC_LAZY_NOT_OURS").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// `VICTORY_VK_SYNC_SIDE_PF` (default on; `0`: off): [`sync_page_fast`]
+/// prefetches the texel array's and the strides table's shadow lines with
+/// the heap's.
+fn sync_side_pf_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_SIDE_PF").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The side shadows' lines of `slot` (binding 1's 16 bytes a slot as the
+/// heap's; the strides table's 4 and 8, so most of these hit a line already
+/// asked for).
+#[inline(always)]
+fn prefetch_side(b: &Backend, slot: u32) {
+    b.heap.prefetch_texel_slot(slot);
+    b.strides.prefetch_slot(slot);
+}
+
+/// `VICTORY_VK_SYNC_PF_AHEAD=n` (default 4; `0`: off): how many records
+/// ahead [`sync_page_fast`] prefetches a changed record's XLAT-2 entry and
+/// `LIVE` word.
+fn sync_pf_ahead() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_PF_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4)
+            .min(64)
+    })
+}
+
+/// [`sync_page_fast`]'s look-ahead for record `index` at `handle`: if it is
+/// a view record that changed (its meta's line is in cache: the metas are
+/// prefetched further ahead), the lines its cache lookup reads are
+/// prefetched. Hints only: nothing is read into the program but the record
+/// and its `seen`.
+#[inline(always)]
+fn prefetch_ahead(
+    t: &Table,
+    page_bytes: &[u8],
+    from: usize,
+    handle: u64,
+    index: u64,
+    tex: bool,
+) {
+    let Some(off) = (handle as usize).checked_sub(from) else {
+        return;
+    };
+    let Some(words) = page_bytes.get(off..off + 12).and_then(words_of) else {
+        return;
+    };
+    if words[0] != crate::descriptor::VIEW_TAG {
+        return;
+    }
+    let Some(meta) = t.slots.get(index as usize) else {
+        return;
+    };
+    if meta.seen.load(Relaxed) == fingerprint(words) {
+        return;
+    }
+    match xlat2_at(words) {
+        Some(at @ xlat2::At::Dense(i)) => {
+            let key = crate::descriptor::record_key(words);
+            // An image slot asks the texture cache first; the others the
+            // buffer one.
+            if tex && matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2) {
+                XLAT2_TEX.prefetch(at, key);
+            } else {
+                XLAT2.prefetch(at, key);
+            }
+            crate::descriptor::prefetch_live(i);
+        }
+        Some(at @ xlat2::At::Hashed) => {
+            XLAT2.prefetch(at, crate::descriptor::record_key(words));
+        }
+        None => {}
+    }
 }
 
 /// The sync (H08) read `record` at title slot `index` of the claimed heap:
@@ -1968,7 +2258,7 @@ fn xlat2_tex_check(
 }
 
 /// M6: changed-record paths of [`sync_page_fast`] (counts only).
-pub(crate) const CHG_PATHS: [&str; 14] = [
+pub(crate) const CHG_PATHS: [&str; N_PATHS] = [
     "unch",
     "empty",
     "card",
@@ -1983,7 +2273,9 @@ pub(crate) const CHG_PATHS: [&str; 14] = [
     "sampler",
     "unclaimed",
     "vt",
+    "lazy",
 ];
+const N_PATHS: usize = 15;
 const P_UNCH: usize = 0;
 const P_EMPTY: usize = 1;
 const P_CARD: usize = 2;
@@ -1998,17 +2290,181 @@ const P_UNCLAIMED: usize = 12;
 /// T3.1: kind-0 records the view table holds (`VICTORY_VK_BINDLESS_VIEWS=1`
 /// with `t251` bound to the records): skipped, a 12-byte header check.
 const P_VT: usize = 13;
+/// vk-desc-micro-opt: a nonzero record not of ours over a slot that holds
+/// a descriptor, left holding it ([`desc_lazy_not_ours_on`]).
+const P_LAZY: usize = 14;
 
 /// Since the last split line: records by [`CHG_PATHS`] (M6).
-pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+pub(crate) static CHG_PATH_COUNTS: [AtomicU64; N_PATHS] = [const { AtomicU64::new(0) }; N_PATHS];
 
 /// A page's meters, summed per thread and added to the shared ones every
 /// ~64K records (no shared line written per page).
 #[derive(Clone, Copy, Default)]
 struct SyncMeters {
-    paths: [u64; 14],
+    paths: [u64; N_PATHS],
     x2: [u64; xlat2::N_COUNTS],
+    /// vk-desc-micro-opt (`VICTORY_VK_SYNC_PATH_CYC=1`): TSC cycles of each
+    /// path's records, from the top of the record's iteration to its path,
+    /// and their count, by A/B variant (`VICTORY_VK_SYNC_AB`; 0 without).
+    cyc: [[u64; N_PATHS]; 2],
+    cyc_n: [[u64; N_PATHS]; 2],
+    /// `[pages, whole call, prologue, write-combined settle + card close]`
+    /// cycles of the pages (the same switch), by variant.
+    page: [[u64; PAGE_CYC_N]; 2],
+    /// The current record's start (TSC), while metering.
+    t0: u64,
+    cyc_on: bool,
+    /// This page's A/B variant (1: the mask's switches off).
+    variant: usize,
+    /// vk-desc-micro-opt: why slow-path records did not use or fill XLAT-2
+    /// ([`WHY_NAMES`]).
+    why: [u64; WHY_N],
 }
+
+const WHY_N: usize = 9;
+/// `[skip: the slot held a texel / pinned title / image / other, unkept: a
+/// constant view / buffer with a texel / pinned / other buffer, a null]`.
+const WHY_NAMES: [&str; WHY_N] = [
+    "skip_texel",
+    "skip_title",
+    "skip_image",
+    "skip_other",
+    "unkept_cbv",
+    "unkept_texel",
+    "unkept_pinned",
+    "unkept_buf",
+    "unkept_null",
+];
+/// Since the last split line: [`SyncMeters::why`] summed.
+static WHY: [AtomicU64; WHY_N] = [const { AtomicU64::new(0) }; WHY_N];
+
+/// Why a slot of kind byte `before_raw` did not ask the buffer cache.
+#[inline]
+fn why_skip(before_raw: u8) -> usize {
+    if before_raw & HAS_TITLE != 0 {
+        1
+    } else if matches!(before_raw & 0x07, 1 | 2) {
+        2
+    } else if before_raw & HAS_TEXEL != 0 {
+        0
+    } else {
+        3
+    }
+}
+
+/// Why the full path's outcome (`bucket`, kind byte `raw` after) was not
+/// kept.
+#[inline]
+fn why_unkept(bucket: usize, raw: u8) -> usize {
+    match bucket {
+        0 if raw & HAS_TITLE == 0 => 4,
+        _ if bucket > 1 => 8,
+        _ if raw & HAS_TITLE != 0 => 6,
+        _ if raw & HAS_TEXEL != 0 => 5,
+        _ => 7,
+    }
+}
+
+/// The why line (nothing while all are 0).
+pub(crate) fn sync_why_line() -> Option<String> {
+    let v: [u64; WHY_N] = std::array::from_fn(|i| WHY[i].swap(0, Relaxed));
+    (v.iter().any(|&x| x != 0)).then(|| {
+        WHY_NAMES
+            .iter()
+            .zip(v)
+            .map(|(n, x)| format!("{n}={x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+impl SyncMeters {
+    /// The record went path `p`: counted, and its cycles while metering.
+    #[inline(always)]
+    fn hit(&mut self, p: usize) {
+        self.paths[p] += 1;
+        if self.cyc_on {
+            self.cyc[self.variant][p] += tsc().wrapping_sub(self.t0);
+            self.cyc_n[self.variant][p] += 1;
+        }
+    }
+}
+
+/// The time stamp counter (0 off x86-64): the path meter's clock.
+#[inline(always)]
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `rdtsc` has no preconditions.
+    unsafe {
+        std::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+/// `VICTORY_VK_SYNC_PATH_CYC=1` (default off): [`sync_page_fast`] meters
+/// each record's TSC cycles by path and its pages' parts (a `sync_cyc` line
+/// after the 10 s split). Two `rdtsc`s a record (~50 cycles) while on.
+fn sync_cyc_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_PATH_CYC").as_deref() == Ok("1"))
+}
+
+const PAGE_CYC_N: usize = 4;
+/// Since the last split line: TSC cycles by [`CHG_PATHS`].
+pub(crate) static CHG_PATH_CYC: [[AtomicU64; N_PATHS]; 2] =
+    [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
+/// Since the last split line: [`SyncMeters::page`] summed.
+pub(crate) static PAGE_CYC: [[AtomicU64; PAGE_CYC_N]; 2] =
+    [const { [const { AtomicU64::new(0) }; PAGE_CYC_N] }; 2];
+
+/// The path meter's line (`VICTORY_VK_SYNC_PATH_CYC=1`; nothing while off):
+/// mean TSC cycles a record of each path (with the counts the meter saw),
+/// and the pages' mean parts.
+pub(crate) fn sync_cyc_line() -> Option<String> {
+    let mut out = Vec::new();
+    for v in 0..2 {
+        let cyc: [u64; N_PATHS] = std::array::from_fn(|i| CHG_PATH_CYC[v][i].swap(0, Relaxed));
+        let page: [u64; PAGE_CYC_N] = std::array::from_fn(|i| PAGE_CYC[v][i].swap(0, Relaxed));
+        let n: [u64; N_PATHS] = std::array::from_fn(|i| CYC_PATH_N[v][i].swap(0, Relaxed));
+        let run = RUN_SETTLE_CYC[v].swap(0, Relaxed);
+        if page[0] == 0 {
+            continue;
+        }
+        let parts: Vec<String> = CHG_PATHS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name}={}/{}", cyc[i] / n[i].max(1), n[i]))
+            .collect();
+        let slots: u64 = n.iter().sum();
+        let loop_cyc: u64 = cyc.iter().sum();
+        out.push(format!(
+            "{}per_record=[{}] pages={} per_page=whole+run:{} whole:{} prologue:{} settle:{} run_settle:{} records:{} slots_per_page={:.1} total_mcyc={}",
+            if sync_ab_mask() == 0 {
+                ""
+            } else if v == 0 {
+                "AB on: "
+            } else {
+                "AB off: "
+            },
+            parts.join(" "),
+            page[0],
+            (page[1] + run) / page[0],
+            page[1] / page[0],
+            page[2] / page[0],
+            page[3] / page[0],
+            run / page[0],
+            loop_cyc / page[0],
+            slots as f64 / page[0] as f64,
+            (page[1] + run) / 1_000_000,
+        ));
+    }
+    (!out.is_empty()).then(|| out.join(" | "))
+}
+
+/// The record counts the cycle meter saw (its own: [`CHG_PATH_COUNTS`]
+/// counts with the meter off too).
+static CYC_PATH_N: [[AtomicU64; N_PATHS]; 2] = [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
 
 std::thread_local! {
     static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
@@ -2025,9 +2481,45 @@ fn flush_meters(m: &SyncMeters) {
         for (a, v) in acc.x2.iter_mut().zip(m.x2) {
             *a += v;
         }
+        for (a, v) in acc.why.iter_mut().zip(m.why) {
+            *a += v;
+        }
+        if m.cyc_on {
+            for v in 0..2 {
+                for (a, x) in acc.cyc[v].iter_mut().zip(m.cyc[v]) {
+                    *a += x;
+                }
+                for (a, x) in acc.cyc_n[v].iter_mut().zip(m.cyc_n[v]) {
+                    *a += x;
+                }
+                for (a, x) in acc.page[v].iter_mut().zip(m.page[v]) {
+                    *a += x;
+                }
+            }
+            acc.cyc_on = true;
+        }
         since += n.max(1);
         if since >= 1 << 16 {
+            if acc.cyc_on {
+                for v in 0..2 {
+                    for (g, a) in CHG_PATH_CYC[v].iter().zip(&mut acc.cyc[v]) {
+                        g.fetch_add(std::mem::take(a), Relaxed);
+                    }
+                    for (g, a) in CYC_PATH_N[v].iter().zip(&mut acc.cyc_n[v]) {
+                        g.fetch_add(std::mem::take(a), Relaxed);
+                    }
+                    for (g, a) in PAGE_CYC[v].iter().zip(&mut acc.page[v]) {
+                        g.fetch_add(std::mem::take(a), Relaxed);
+                    }
+                }
+            }
             for (g, a) in CHG_PATH_COUNTS.iter().zip(&mut acc.paths) {
+                let v = std::mem::take(a);
+                if v != 0 {
+                    g.fetch_add(v, Relaxed);
+                }
+            }
+            for (g, a) in WHY.iter().zip(&mut acc.why) {
                 let v = std::mem::take(a);
                 if v != 0 {
                     g.fetch_add(v, Relaxed);
@@ -2221,17 +2713,69 @@ fn xlat_plain_before(before_raw: u8) -> bool {
         && !matches!(before_raw & 0x07, 1 | 2)
 }
 
-/// Writes `x` into view slot `slot` (kind byte `before_raw`, plain), as
-/// [`write_view`] would for its record. False: the heap refused it (the
+/// vk-desc-micro-opt: `VICTORY_VK_XLAT2_WIDE` (default on; `0`: off, as
+/// before). Run 1932 (`sync_why`): of the slow path's buffer records, ~3M
+/// / 10 s were not kept because they pin their title range (class B), and
+/// ~2.1M + ~1.5M never asked the cache because the slot pinned one or held
+/// an image. With this the cache keeps pinned translations and its apply
+/// takes a slot that pins a range, holds an image or a texel descriptor:
+/// it does what the full path does for those ([`xlat_apply`]).
+fn xlat2_wide_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_XLAT2_WIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`xlat2_wide_on`] for this sync run (off in the A/B's off runs).
+#[inline]
+fn xlat_wide_now() -> bool {
+    xlat2_wide_on() && ab_off() & AB_WIDE == 0
+}
+
+/// [`xlat_plain_before`] for the sync's own caches (XLAT, XLAT-2): with
+/// `wide`, a slot that pins a title range, names an image or holds a texel
+/// descriptor qualifies too ([`xlat_apply`] lets go of them). A BDA record
+/// or an acceleration structure never does. (B4's card path keeps
+/// [`xlat_plain_before`]: it writes binding 0 only.)
+#[inline]
+fn xlat_ok_before(before_raw: u8, wide: bool) -> bool {
+    if wide {
+        before_raw & (HAS_REC | HAS_ACCEL) == 0
+    } else {
+        xlat_plain_before(before_raw)
+    }
+}
+
+/// Writes `x` into view slot `slot` (kind byte `before_raw`, which
+/// [`xlat_ok_before`] took), as [`write_view_out`] would for its record:
+/// a slot that named an image lets go of it first ([`leave_image`], before
+/// the store), a pinned translation pins its title range and a slot that
+/// pinned one lets go of it ([`put_buffer_fast`]), a texel descriptor is
+/// nulled, the strides entry set or cleared. False: the heap refused it (the
 /// slot is left to the slow path).
 #[inline]
 fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &Xlat) -> bool {
-    match b
-        .heap
-        .write_buffer_fast(&b.dev, slot, &x.desc, None, false, false)
-    {
-        Ok(_) => count(WRITTEN, 1),
-        Err(_) => return false,
+    let before = kind_from(before_raw);
+    let was_image = before.is_some_and(is_image_kind);
+    let had_title = before_raw & HAS_TITLE != 0;
+    let pin = (x.raw & HAS_TITLE != 0).then(|| Range::new(x.title, x.card().1));
+    if was_image || had_title || pin.is_some() {
+        if was_image {
+            leave_image(b, slot, before);
+        }
+        if !put_buffer_fast(b, slot, &x.desc, pin, was_image, had_title) {
+            return false;
+        }
+    } else {
+        match b
+            .heap
+            .write_buffer_fast(&b.dev, slot, &x.desc, None, false, false)
+        {
+            Ok(_) => count(WRITTEN, 1),
+            Err(_) => return false,
+        }
+    }
+    if before_raw & HAS_TEXEL != 0 && b.heap.has_texel_array() {
+        let _ = b.heap.write_texel(&b.dev, slot, None);
     }
     if x.raw & HAS_STRIDE != 0 {
         b.strides.set(slot, x.stride, x.address);
@@ -3004,16 +3548,25 @@ struct KeySlots {
     pending: u32,
 }
 
-/// Wave 49: direct-indexed `slot -> Named` map backed by a dense `Vec<Named>`
+/// Wave 49: direct-indexed `slot -> Named` map backed by a `Vec` of entries
 /// and a `slot >> shift -> u32` index table (`u32::MAX` = absent).
 /// Eliminates `FxHashMap<u32, Named>` hashing & 152-byte bucket probing in
 /// `Rev::remove` (2.44% of exe, CPI 2.04) and `Rev::set` (2.07%, CPI 2.15)
 /// while keeping RAM overhead tiny (~4.8 MB across all 64 shards).
+///
+/// vk-desc-micro-opt (uProf 1884: `SlotMap::remove` 5.3k samples at IPC
+/// 0.73): a removed entry leaves a hole on a free list instead of the last
+/// entry moving into it (a second random entry read and write, and its
+/// slot's index rewritten); an insert fills a hole first.
 #[derive(Default)]
 struct SlotMap {
     idx: Vec<u32>,
-    entries: Vec<Named>,
+    /// `None`: a hole (its position is on `free`).
+    entries: Vec<Option<Named>>,
+    /// Each entry's slot (`u32::MAX` for a hole).
     slots: Vec<u32>,
+    /// Holes of `entries`.
+    free: Vec<u32>,
     shift: u8,
     /// Whether this map is one of the process's reverse-map shards, whose
     /// entries [`REV_PRESENT`] mirrors (the tests' own maps are not).
@@ -3066,6 +3619,7 @@ impl SlotMap {
             idx: Vec::new(),
             entries: Vec::new(),
             slots: Vec::new(),
+            free: Vec::new(),
             shift,
             tracked: false,
         }
@@ -3084,7 +3638,9 @@ impl SlotMap {
     fn untrack_all(&self) {
         if self.tracked {
             for &s in &self.slots {
-                rev_mark_present(s, false);
+                if s != Self::EMPTY {
+                    rev_mark_present(s, false);
+                }
             }
         }
     }
@@ -3101,9 +3657,10 @@ impl SlotMap {
         }
     }
 
+    /// The entries held (holes not counted).
     #[inline]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() - self.free.len()
     }
 
     #[inline]
@@ -3113,7 +3670,7 @@ impl SlotMap {
         if i == Self::EMPTY {
             None
         } else {
-            Some(&self.entries[i as usize])
+            self.entries[i as usize].as_ref()
         }
     }
 
@@ -3124,7 +3681,7 @@ impl SlotMap {
         if i == Self::EMPTY {
             None
         } else {
-            Some(&mut self.entries[i as usize])
+            self.entries[i as usize].as_mut()
         }
     }
 
@@ -3136,17 +3693,25 @@ impl SlotMap {
         }
         let i = self.idx[k];
         if i != Self::EMPTY {
-            Some(std::mem::replace(&mut self.entries[i as usize], n))
-        } else {
-            let new_i = self.entries.len() as u32;
-            self.entries.push(n);
-            self.slots.push(slot);
-            self.idx[k] = new_i;
-            if self.tracked {
-                rev_mark_present(slot, true);
-            }
-            None
+            return self.entries[i as usize].replace(n);
         }
+        let new_i = match self.free.pop() {
+            Some(h) => {
+                self.entries[h as usize] = Some(n);
+                self.slots[h as usize] = slot;
+                h
+            }
+            None => {
+                self.entries.push(Some(n));
+                self.slots.push(slot);
+                (self.entries.len() - 1) as u32
+            }
+        };
+        self.idx[k] = new_i;
+        if self.tracked {
+            rev_mark_present(slot, true);
+        }
+        None
     }
 
     #[inline]
@@ -3160,15 +3725,18 @@ impl SlotMap {
         if self.tracked {
             rev_mark_present(*slot, false);
         }
-        let idx = i as usize;
-        let removed = self.entries.swap_remove(idx);
-        self.slots.swap_remove(idx);
-        if idx < self.slots.len() {
-            let moved_slot = self.slots[idx];
-            let moved_k = self.key(moved_slot);
-            self.idx[moved_k] = i;
-        }
-        Some(removed)
+        self.slots[i as usize] = Self::EMPTY;
+        self.free.push(i);
+        self.entries[i as usize].take()
+    }
+
+    /// The entries, with their slots (in no order).
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (u32, &Named)> {
+        self.slots
+            .iter()
+            .zip(&self.entries)
+            .filter_map(|(&s, e)| Some((s, e.as_ref()?)))
     }
 }
 
@@ -3181,9 +3749,15 @@ impl std::ops::Index<&u32> for SlotMap {
 
 impl IntoIterator for SlotMap {
     type Item = (u32, Named);
-    type IntoIter = std::iter::Zip<std::vec::IntoIter<u32>, std::vec::IntoIter<Named>>;
+    type IntoIter = std::iter::FilterMap<
+        std::iter::Zip<std::vec::IntoIter<u32>, std::vec::IntoIter<Option<Named>>>,
+        fn((u32, Option<Named>)) -> Option<(u32, Named)>,
+    >;
     fn into_iter(self) -> Self::IntoIter {
-        self.slots.into_iter().zip(self.entries)
+        self.slots
+            .into_iter()
+            .zip(self.entries)
+            .filter_map(|(s, e)| Some((s, e?)))
     }
 }
 
@@ -3669,7 +4243,7 @@ fn rev() -> RevAll {
                 .or_default()
                 .extend(g.slots_of(k));
         }
-        for (&slot, n) in g.by_slot.slots.iter().zip(&g.by_slot.entries) {
+        for (slot, n) in g.by_slot.iter() {
             all.by_slot.insert(slot, n.clone());
         }
     }
@@ -4950,8 +5524,10 @@ fn write_view_out(
     tex_out: Option<&mut Option<TexXlat>>,
 ) -> usize {
     let mut tex_kept: Option<TexXlat> = None;
-    // The descriptor written, when no title range was pinned for it.
+    // The descriptor written, when no title range was pinned for it (or,
+    // with the wide apply, when one was).
     let mut plain_desc: Option<BufferDesc> = None;
+    let keep_pinned = out.is_some() && xlat_wide_now();
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
@@ -5080,7 +5656,9 @@ fn write_view_out(
                             .then_some(Range::new(address, len));
                         pinned = pin.is_some();
                         let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                        if ok && !pinned {
+                        // vk-desc-micro-opt: a pinned one is kept for the
+                        // wide apply (its kind byte says it pins).
+                        if ok && (!pinned || keep_pinned) {
                             plain_desc = Some(desc);
                         }
                         ok
@@ -5169,7 +5747,9 @@ fn write_view_out(
                             .then_some(Range::new(address, len));
                         pinned = pin.is_some();
                         let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                        if ok && !pinned {
+                        // vk-desc-micro-opt: a pinned one is kept for the
+                        // wide apply (its kind byte says it pins).
+                        if ok && (!pinned || keep_pinned) {
                             plain_desc = Some(desc);
                         }
                         ok
@@ -5289,8 +5869,12 @@ fn write_view_out(
     {
         *tex_out = Some(x);
     }
-    if let (Some(out), Some(desc), None, None) = (out, plain_desc, texel, b.bda.as_ref())
-        && flags & !HAS_STRIDE == 0
+    let kept = match (plain_desc, texel) {
+        (Some(desc), None) if flags & !HAS_STRIDE == 0 => Some(desc),
+        (Some(desc), None) if keep_pinned && flags & !(HAS_STRIDE | HAS_TITLE) == 0 => Some(desc),
+        _ => None,
+    };
+    if let (Some(out), Some(desc), None) = (out, kept, b.bda.as_ref())
         && bucket <= 1
     {
         let (stride, address) = match strides {
@@ -6093,6 +6677,68 @@ mod tests {
         assert_eq!(m.x2[xlat2::CHECK_BAD], 2);
         assert_eq!(m.x2[xlat2::BAD_BY_KIND + 1], 1, "storage");
         assert_eq!(m.x2[xlat2::BAD_BY_KIND + 3], 1, "none from the full path");
+    }
+
+    // vk-desc-micro-opt: a pinned buffer translation (class B: its kind byte
+    // says it pins) packs whole with its pin flag; the wide check takes a
+    // slot that pins a range, names an image or holds a texel descriptor,
+    // never one with a BDA record or an acceleration structure, and the
+    // plain check (B4's card path) is unchanged.
+    #[test]
+    fn vk_cpu_xlat2_wide_keeps_pinned_and_takes_more_slots() {
+        use xlat2::{At, DenseXlat, Pack};
+        let title = 0x3_0000_2000u64;
+        let pinned = Xlat {
+            desc: BufferDesc::Storage {
+                address: 0xAE_0000,
+                len: 2048,
+                writable: false,
+            },
+            raw: code(NullKind::Storage) | HAS_TITLE | HAS_STRIDE,
+            stride: 4,
+            address: title,
+            title,
+        };
+        let (s, l, w) = pinned.pack().expect("packs");
+        assert_eq!((s, l), (title, 2048), "the pin's range is the span");
+        assert_eq!(Xlat::unpack(s, l, w), Some(pinned));
+        let c = DenseXlat::new();
+        assert!(c.put(At::Dense(9), 9, 1, &pinned));
+        assert_eq!(c.get(At::Dense(9), 9, |_, _, _| true), Some(pinned));
+        for before in [
+            0,
+            code(NullKind::Storage) | HAS_TITLE,
+            code(NullKind::Uniform) | HAS_TITLE,
+            code(NullKind::SampledImage),
+            code(NullKind::StorageImage) | HAS_TITLE,
+            code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE,
+        ] {
+            assert!(xlat_ok_before(before, true), "{before:#x}");
+        }
+        for flag in [HAS_REC, HAS_ACCEL] {
+            assert!(!xlat_ok_before(code(NullKind::Storage) | flag, true), "{flag:#x}");
+            assert!(!xlat_ok_before(code(NullKind::SampledImage) | flag, true), "{flag:#x}");
+        }
+        for before in [
+            code(NullKind::Storage) | HAS_TITLE,
+            code(NullKind::SampledImage),
+            code(NullKind::Storage) | HAS_TEXEL,
+        ] {
+            assert!(!xlat_ok_before(before, false), "{before:#x}");
+            assert!(!xlat_plain_before(before), "{before:#x}");
+        }
+        assert!(xlat_ok_before(code(NullKind::Storage) | HAS_STRIDE, false));
+        // Why a slow-path record skipped or did not fill the cache.
+        assert_eq!(why_skip(code(NullKind::Storage) | HAS_TEXEL), 0);
+        assert_eq!(why_skip(code(NullKind::Storage) | HAS_TITLE | HAS_TEXEL), 1);
+        assert_eq!(why_skip(code(NullKind::StorageImage)), 2);
+        assert_eq!(why_skip(code(NullKind::Storage) | HAS_REC), 3);
+        assert_eq!(why_unkept(0, code(NullKind::Uniform)), 4);
+        assert_eq!(why_unkept(1, code(NullKind::Storage) | HAS_TEXEL), 5);
+        assert_eq!(why_unkept(1, code(NullKind::Storage) | HAS_TITLE), 6);
+        assert_eq!(why_unkept(0, code(NullKind::Uniform) | HAS_TITLE), 6);
+        assert_eq!(why_unkept(1, code(NullKind::Storage)), 7);
+        assert_eq!(why_unkept(3, 0), 8);
     }
 
     // T2.1b: a texture view's outcome packs whole (descriptor bytes up to
@@ -7048,6 +7694,55 @@ mod tests {
             unordered,
             texture_id: id,
             image: image.map(vk::Image::from_raw),
+        }
+    }
+
+    // vk-desc-micro-opt: the free-list `SlotMap` holds what a map would
+    // through any mix of inserts, overwrites and removes (holes reused, its
+    // length the live entries, iteration and `into_iter` every live entry
+    // once), with and without the page-aligned key.
+    #[test]
+    fn vk_cpu_slot_map_matches_a_map() {
+        for shift in [0u8, REV_SHARDS.trailing_zeros() as u8] {
+            let mut m = SlotMap::with_shift(shift);
+            let mut model: HashMap<u32, u64> = HashMap::new();
+            let mut x = 0x1234_5678u64;
+            for step in 0..20_000u64 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                // Slots of a few pages of one shard (a shard's map holds its
+                // own pages only: the key drops the shard bits), so holes
+                // are reused.
+                let slot = if shift == 0 {
+                    ((x >> 33) % 512) as u32
+                } else {
+                    ((x >> 33) % 4) as u32 * (REV_SHARDS << REV_PAGE_SHIFT) as u32
+                        + ((x >> 40) % (1 << REV_PAGE_SHIFT)) as u32
+                };
+                if (x >> 20) % 3 == 0 {
+                    let got = m.remove(&slot).map(|n| n.texture_id);
+                    assert_eq!(got, model.remove(&slot), "remove {slot} at {step}");
+                } else {
+                    let got = m
+                        .insert(slot, named(slot as usize, step, None, false))
+                        .map(|n| n.texture_id);
+                    assert_eq!(got, model.insert(slot, step), "insert {slot} at {step}");
+                }
+                assert_eq!(m.len(), model.len());
+            }
+            for (&slot, &id) in &model {
+                assert_eq!(m.get(&slot).map(|n| n.texture_id), Some(id));
+                assert_eq!(m[&slot].texture_id, id);
+            }
+            let mut seen: Vec<(u32, u64)> = m.iter().map(|(s, n)| (s, n.texture_id)).collect();
+            seen.sort_unstable();
+            let mut want: Vec<(u32, u64)> = model.iter().map(|(&s, &i)| (s, i)).collect();
+            want.sort_unstable();
+            assert_eq!(seen, want);
+            let mut owned: Vec<(u32, u64)> = m.into_iter().map(|(s, n)| (s, n.texture_id)).collect();
+            owned.sort_unstable();
+            assert_eq!(owned, want);
         }
     }
 
