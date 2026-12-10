@@ -1032,6 +1032,8 @@ pub(crate) struct Side {
     /// five render workers): two shared adds a draw bounced their lines
     /// between the render workers.
     pend: Pending,
+    /// Draws and dispatches since the last timed one ([`rec_time_every`]).
+    time_tick: u32,
 }
 
 /// [`Side::pend`].
@@ -1226,6 +1228,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         res_viewport: (0, 0),
         res_draws: 0,
         pend: Pending::default(),
+        time_tick: 0,
     };
     side.begin();
     Some(side)
@@ -1333,6 +1336,22 @@ impl Drop for Side {
 /// Wave 13: outside-ECL recording CPU ns totals (10 s, summed across recording
 /// threads): `[reset_ns, close_ns, draw_dispatch_ns]`.
 pub(crate) static REC_CPU_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_VK_REC_TIME_EVERY` (default 8; `1` times every call): one draw
+/// or dispatch in this many is timed for `REC_CPU_NS[2]`, its time counted
+/// that many times. WPR 1958 (house-pan): the two `Instant::now` a call
+/// (QueryPerformanceCounter) were 3.7% of the render workers' time in the
+/// list calls, for a 10 s log line's total.
+fn rec_time_every() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_REC_TIME_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(8)
+    })
+}
 
 struct RecTimer(usize, std::time::Instant);
 
@@ -1572,10 +1591,29 @@ impl Side {
 
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
-        let t = std::time::Instant::now();
         self.pend.dispatches += 1;
+        let every = self.time_this();
+        if every == 0 {
+            self.dispatch_as(|rec| rec.dispatch(x, y, z));
+            return;
+        }
+        let t = std::time::Instant::now();
         self.dispatch_as(|rec| rec.dispatch(x, y, z));
-        self.pend.ns += t.elapsed().as_nanos() as u64;
+        self.pend.ns += t.elapsed().as_nanos() as u64 * u64::from(every);
+    }
+
+    /// Whether this draw or dispatch is timed ([`rec_time_every`]): the
+    /// weight of its time, or 0.
+    #[inline]
+    fn time_this(&mut self) -> u32 {
+        let every = rec_time_every();
+        self.time_tick += 1;
+        if self.time_tick >= every {
+            self.time_tick = 0;
+            every
+        } else {
+            0
+        }
     }
 
     /// Adds [`Side::pend`] to the shared counters.
@@ -2001,10 +2039,15 @@ impl Side {
     /// waited for), each stage's user data and root views, the vertex and
     /// index buffers the draw reads, then the draw.
     pub(crate) fn draw(&mut self, draw: Draw) {
-        let t = std::time::Instant::now();
         self.pend.draws += 1;
+        let every = self.time_this();
+        if every == 0 {
+            self.draw_timed(draw);
+            return;
+        }
+        let t = std::time::Instant::now();
         self.draw_timed(draw);
-        self.pend.ns += t.elapsed().as_nanos() as u64;
+        self.pend.ns += t.elapsed().as_nanos() as u64 * u64::from(every);
     }
 
     /// [`Side::draw`] but its counts.
@@ -3763,10 +3806,7 @@ impl Args<'_> {
             let tag = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);
             rec.tag_calls(tag);
             if victory_vk::list::card_time::on() {
-                victory_vk::list::card_time::name(
-                    tag,
-                    shader.program_name().as_deref().unwrap_or(""),
-                );
+                victory_vk::list::card_time::name_with(tag, || shader.program_name());
             }
         }
         let words = user_words(
