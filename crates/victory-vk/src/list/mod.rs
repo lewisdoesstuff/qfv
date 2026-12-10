@@ -2545,12 +2545,46 @@ pub struct Recorder {
     /// T2.6b: value writes queued by [`Self::write_value_buf`] under
     /// [`value_defer_on`], in title order, not yet recorded on `cb`.
     deferred_values: Vec<(vk::Buffer, u64, ValueWrite)>,
+    /// Wave 12B (`VICTORY_VK_RECORD_OPT`, the frontend's switch, set per
+    /// recording by [`Self::set_record_opt`]; [`record_opt_default`] until
+    /// then): a pipeline-layout change with the descriptor buffers already
+    /// bound on this command buffer sets the heap offsets only
+    /// ([`Self::bind_heaps`]).
+    record_opt: bool,
+    /// Wave 12B: [`HEAP_BIND_COUNTERS`] of this recording, added at drop.
+    heap_binds: [u32; 2],
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
 }
 
+/// Wave 12B: `VICTORY_VK_RECORD_OPT` as read from the environment (on
+/// unless `0`), for recorders whose frontend does not set it
+/// ([`Recorder::set_record_opt`]). `VICTORY_VK_RECORD_OPT_REBIND=0` keeps
+/// the layout-change rebinds of [`Recorder::bind_heaps`] whatever the switch
+/// (an escape hatch for the texture-header flush, `desc::tic_flush`).
+pub fn record_opt_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RECORD_OPT").as_deref() != Ok("0"))
+}
+
+fn record_opt_rebind_ok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RECORD_OPT_REBIND").as_deref() != Ok("0"))
+}
+
+/// Wave 12B: heap binds that set offsets only (the buffers were bound on the
+/// command buffer already), and those that bound the buffers (with the
+/// texture-header flush). A 10 s log line's counts.
+pub static HEAP_BIND_COUNTERS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl Drop for Recorder {
     fn drop(&mut self) {
+        for (c, n) in HEAP_BIND_COUNTERS.iter().zip(self.heap_binds) {
+            if n != 0 {
+                c.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+        }
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
         if let Some(mut a) = self.arena.take() {
@@ -2664,6 +2698,8 @@ impl Recorder {
             pass_work: 0,
             seg_work: 0,
             deferred_values: Vec::new(),
+            record_opt: record_opt_default(),
+            heap_binds: [0; 2],
             fail: None,
         });
         r.card_mark(card_time::OWN);
@@ -2974,7 +3010,37 @@ impl Recorder {
             Ok(a) => a,
             Err(e) => return self.failed(e),
         };
-        if self.st.heap_layout[b] != Some(p.layout) || self.st.rv_buf != Some(ring) {
+        if self.record_opt
+            && self.st.rv_buf == Some(ring)
+            && self.st.heap_layout[b] != Some(p.layout)
+            && record_opt_rebind_ok()
+        {
+            // Wave 12B: the three descriptor buffers are bound on this
+            // command buffer already (`rv_buf` is set only by the `bind_all`
+            // below, and cleared with every other state at a new command
+            // buffer), and a binding of descriptor buffers does not depend on
+            // the pipeline layout: only the set offsets do. So a layout
+            // change sets sets 0 and 1 again for the new layout (set 2 is
+            // set below: `rv_bound` holds the layout it was set for), with no
+            // `vkCmdBindDescriptorBuffersEXT` and no header flush (the
+            // command buffer took its flush at its first bind, before any of
+            // its draws). The other bind point's offsets are not disturbed.
+            // SAFETY: `cb` is recording; buffers 0 and 1 are the heaps
+            // `bind_all` bound on it, both read at offset 0.
+            unsafe {
+                self.dbuf.cmd_set_descriptor_buffer_offsets(
+                    self.cb,
+                    p.bind_point,
+                    p.layout,
+                    0,
+                    &[0, 1],
+                    &[0, 0],
+                );
+            }
+            self.st.heap_layout[b] = Some(p.layout);
+            self.heap_binds[0] += 1;
+        } else if self.st.heap_layout[b] != Some(p.layout) || self.st.rv_buf != Some(ring) {
+            self.heap_binds[1] += 1;
             self.heaps
                 .bind_all(&self.dbuf, self.cb, p.layout, p.bind_point, ring);
             self.st.heap_layout[b] = Some(p.layout);
@@ -3486,6 +3552,12 @@ impl Recorder {
     /// logs which title list it is).
     pub fn seq(&self) -> u32 {
         self.seq
+    }
+
+    /// Wave 12B: the frontend's `VICTORY_VK_RECORD_OPT` for this recording
+    /// (an in-run A/B flips it between recordings, never inside one).
+    pub fn set_record_opt(&mut self, on: bool) {
+        self.record_opt = on;
     }
 
     /// Whether breadcrumbs are on (`Device::crumbs`): only then is
@@ -6433,6 +6505,55 @@ mod tests {
         for buf in [&src, &outs[0], &outs[1]] {
             dev.free(buf);
         }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_w12b_a_layout_change_sets_offsets_without_a_rebind() {
+        // Wave 12B (`VICTORY_VK_RECORD_OPT`): with the switch, a layout
+        // change after the command buffer's first bind sets the heap
+        // offsets only (no `vkCmdBindDescriptorBuffersEXT`, no header
+        // flush); off, every layout change binds the buffers again. Either
+        // way each dispatch reads its bounded view right (and VVL is clean:
+        // the offsets are set for the layout of each dispatch).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "w12b-layout");
+        let (a16, b32) = (bounded_pipeline(&w, 0), bounded_pipeline(&w, 4));
+        assert_ne!(a16.layout, b32.layout);
+        let other: Vec<u32> = SRC.iter().map(|x| x + 10).collect();
+        let (src, src2) = (filled(dev, &SRC), filled(dev, &other));
+        for (opt, want) in [(true, [2, 1]), (false, [0, 3])] {
+            let outs = [filled(dev, &[]), filled(dev, &[]), filled(dev, &[])];
+            let (c, s) = (Bind::Compute, Stage::Compute);
+            let mut r = w.recorder(dev);
+            r.set_record_opt(opt);
+            r.set_root_view_range(c, s, 0, src.address, 32);
+            r.set_pipeline(&a16);
+            r.set_root_view(c, s, 1, outs[0].address);
+            r.dispatch(1, 1, 1);
+            r.set_pipeline(&b32);
+            r.set_root_view(c, s, 1, outs[1].address);
+            r.dispatch(1, 1, 1);
+            // Back to the first layout, with another bounded view (a new
+            // set-2 record at a new offset, set for that layout).
+            r.set_pipeline(&a16);
+            r.set_root_view_range(c, s, 0, src2.address, 32);
+            r.set_root_view(c, s, 1, outs[2].address);
+            r.dispatch(1, 1, 1);
+            assert_eq!(r.heap_binds, want, "opt {opt}: (offsets only, full binds)");
+            let rec = r.finish().unwrap();
+            w.run(dev, rec);
+            assert_eq!(&outs[0].words()[..8], &SRC, "opt {opt}");
+            assert_eq!(&outs[1].words()[..8], &SRC, "opt {opt}");
+            assert_eq!(&outs[2].words()[..8], &other[..], "opt {opt}");
+            for buf in &outs {
+                dev.free(buf);
+            }
+        }
+        dev.free(&src);
+        dev.free(&src2);
         w.end(dev);
         k.vvl_check().unwrap();
     }

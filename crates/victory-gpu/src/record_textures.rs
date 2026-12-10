@@ -247,6 +247,31 @@ fn key_hash(key: &Key) -> u64 {
     h.finish() | 1
 }
 
+/// Counts an [`index_for`] answered from the thread's notes
+/// (`LOCK_WAITS[2]`). Wave 12B (`VICTORY_VK_RECORD_OPT`, on unless `0`):
+/// added 64 at a time from each thread's count (the title's view-making
+/// threads all added to that one line, ~70k times a frame), not one at a
+/// time.
+fn count_noted() {
+    if !crate::toggled!("VICTORY_VK_RECORD_OPT", on) {
+        LOCK_WAITS[2].fetch_add(1, Relaxed);
+        return;
+    }
+    thread_local! {
+        static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let n = HERE
+        .try_with(|h| {
+            let n = h.get() + 1;
+            h.set(if n >= 64 { 0 } else { n });
+            if n >= 64 { n } else { 0 }
+        })
+        .unwrap_or(1);
+    if n != 0 {
+        LOCK_WAITS[2].fetch_add(n, Relaxed);
+    }
+}
+
 /// The live entry of `key` this thread noted, if its entry is still the
 /// key's.
 fn noted(key: &Key) -> Option<u32> {
@@ -473,7 +498,7 @@ pub(crate) fn index_for(view: &View) -> u32 {
     };
     // A view made before by content, its entry still live: no lock.
     if let Some(index) = noted(&key) {
-        LOCK_WAITS[2].fetch_add(1, Relaxed);
+        count_noted();
         return index;
     }
     LOCK_WAITS[3].fetch_add(1, Relaxed);

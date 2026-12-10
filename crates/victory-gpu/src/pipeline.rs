@@ -77,6 +77,12 @@ pub(crate) struct Shader {
     /// Lifted hardware ray-query TLAS root SRVs `(tlas_root_slot, table_root_slot, table_dword)`.
     #[cfg(windows)]
     tlas_srvs: OnceLock<Vec<(u8, u8, u32)>>,
+    /// Wave 12B (`VICTORY_VK_RECORD_OPT`): what the vk recorder reads of
+    /// the translation at every bind, found once ([`Shader::vk_facts`]),
+    /// with the translation it was found for (a diagnostics build can
+    /// translate again).
+    #[cfg(all(windows, feature = "vk"))]
+    vk_facts: OnceLock<(usize, crate::vklist::StageFacts)>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -134,6 +140,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 resolves_light: OnceLock::new(),
                 #[cfg(windows)]
                 tlas_srvs: OnceLock::new(),
+                #[cfg(all(windows, feature = "vk"))]
+                vk_facts: OnceLock::new(),
             })
         })
         .clone()
@@ -186,6 +194,21 @@ impl Shader {
                 .windows(crate::ambient::PROGRAM.len())
                 .any(|w| w == crate::ambient::PROGRAM)
         })
+    }
+
+    /// Wave 12B: the vk recorder's facts of the translation
+    /// ([`crate::vklist::StageFacts`]), found at first asking. `None`
+    /// without a translation, or when the translation is no longer the one
+    /// they were found for (diagnostics' translate-again): the caller then
+    /// reads the translation as before.
+    #[cfg(all(windows, feature = "vk"))]
+    pub(crate) fn vk_facts(&self) -> Option<&crate::vklist::StageFacts> {
+        let t = self.translated()?;
+        let key = Arc::as_ptr(t) as usize;
+        let (k, f) = self
+            .vk_facts
+            .get_or_init(|| (key, crate::vklist::StageFacts::of(t)));
+        (*k == key).then_some(f)
     }
 
     /// The translation, made on first use; a shader that does not

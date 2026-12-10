@@ -479,6 +479,10 @@ fn log_now() {
         rect_lost_other = COUNTS[C::RectLostOther as usize].load(Relaxed),
         stage_binds = COUNTS[C::StageBinds as usize].load(Relaxed),
         stage_binds_kept = COUNTS[C::StageKept as usize].load(Relaxed),
+        // Wave 12B: heap binds that set offsets only, and those that bound
+        // the descriptor buffers (with the header flush).
+        heap_binds_offsets = victory_vk::list::HEAP_BIND_COUNTERS[0].load(Relaxed),
+        heap_binds_full = victory_vk::list::HEAP_BIND_COUNTERS[1].load(Relaxed),
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
@@ -745,6 +749,165 @@ pub(crate) fn uses_memory(host: &HostShader) -> bool {
             .user_data
             .iter()
             .any(|u| u.root == RootType::Other(USER_MEMORY_BASE))
+}
+
+/// Wave 12B (`VICTORY_VK_RECORD_OPT`, on unless `0`; read through
+/// `toggled!` at each recording's begin, so an in-run A/B flips it between
+/// recordings): the recording hot path with what it asked at every bind
+/// found once per shader ([`StageFacts`]), per-list caches of the resolved
+/// pipelines (graphics and compute, [`PipeCache`]), heaps generations that
+/// move only when the heaps change, scratch lists kept across calls, and in
+/// the recorder a layout change that sets the heap offsets without binding
+/// the descriptor buffers again (`Recorder::set_record_opt`). Off: the
+/// recording as at `8e78a4ab7`.
+pub(crate) fn record_opt_on() -> bool {
+    crate::toggled!("VICTORY_VK_RECORD_OPT", on)
+}
+
+/// Wave 12B: what a stage's binding reads of its translation at every
+/// bind, found once per translation (`Shader::vk_facts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageFacts {
+    /// [`uses_memory`].
+    pub(crate) uses_memory: bool,
+    /// [`stage_roots`].
+    pub(crate) roots: Option<u64>,
+    /// The root slots below 64 whose view the shader adds the bias to
+    /// (`USER_VIEW_BIAS` user data), by bit.
+    pub(crate) bias: u64,
+    /// Such a slot from 64 up (then the user data is looked through).
+    pub(crate) bias_high: bool,
+    /// Its descriptor-table UAVs: (root slot, dword offset in the table), in
+    /// the order of `Translated::used`.
+    pub(crate) table_uavs: Box<[(u8, u32)]>,
+    /// [`uav_table_roots`] of this shader alone.
+    pub(crate) uav_roots: u64,
+}
+
+impl StageFacts {
+    pub(crate) fn of(t: &crate::pipeline::Translated) -> StageFacts {
+        let host = &t.host;
+        let mut bias = 0u64;
+        let mut bias_high = false;
+        for u in host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_VIEW_BIAS))
+        {
+            if u.slot < 64 {
+                bias |= 1 << u.slot;
+            } else {
+                bias_high = true;
+            }
+        }
+        let table_uavs: Box<[(u8, u32)]> = t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+            .map(|u| (u.slot, u.table_offset_dwords))
+            .collect();
+        let uav_roots = table_uavs
+            .iter()
+            .fold(0, |m, &(slot, _)| m | root_bit(usize::from(slot)));
+        StageFacts {
+            uses_memory: uses_memory(host),
+            roots: stage_roots(host),
+            bias,
+            bias_high,
+            table_uavs,
+            uav_roots,
+        }
+    }
+
+    /// Whether the view of root slot `slot` is given biased (as `bind_stage`
+    /// looks it up in the user data).
+    fn biased(&self, host: &HostShader, slot: u8) -> bool {
+        if slot < 64 {
+            self.bias & (1 << slot) != 0
+        } else {
+            self.bias_high
+                && host
+                    .user_data
+                    .iter()
+                    .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS))
+        }
+    }
+}
+
+/// Wave 12B: [`uav_table_roots`] from the shaders' facts.
+fn facts_uav_roots(shaders: &[Arc<crate::pipeline::Shader>]) -> Option<u64> {
+    let mut mask = 0;
+    for s in shaders {
+        mask |= match s.vk_facts() {
+            Some(f) => f.uav_roots,
+            None => uav_table_roots(std::slice::from_ref(s))?,
+        };
+    }
+    Some(mask)
+}
+
+/// Wave 12B: a stage's [`stage_roots`], from its facts when `opt`.
+fn shader_stage_roots(shader: &Shader, opt: bool) -> Option<u64> {
+    if opt && let Some(f) = shader.vk_facts() {
+        return f.roots;
+    }
+    shader.translated().and_then(|t| stage_roots(&t.host))
+}
+
+/// Wave 12B: entries of a [`PipeCache`] (direct-mapped).
+const PIPE_CACHE: usize = 16;
+
+/// Wave 12B: a list's resolved pipelines, by key, direct-mapped: the
+/// pipelines its draws and dispatches waited for (a compile-pool lookup and
+/// two clock reads each) while the title alternated between more than the
+/// one `last_gfx_pipe` kept. A pipeline a recording used stays alive until
+/// the list has run (the title keeps its pipeline state objects), so an
+/// entry holds for the recording; emptied at each begin.
+struct PipeCache<K> {
+    slots: [Option<(K, Pipeline)>; PIPE_CACHE],
+}
+
+impl<K: PartialEq + Copy> PipeCache<K> {
+    fn new() -> Self {
+        PipeCache {
+            slots: [None; PIPE_CACHE],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [None; PIPE_CACHE];
+    }
+
+    fn get(&self, at: usize, key: &K) -> Option<Pipeline> {
+        match &self.slots[at % PIPE_CACHE] {
+            Some((k, p)) if k == key => Some(*p),
+            _ => None,
+        }
+    }
+
+    fn put(&mut self, at: usize, key: K, p: Pipeline) {
+        self.slots[at % PIPE_CACHE] = Some((key, p));
+    }
+}
+
+/// A graphics pipeline's key in a [`PipeCache`]: the title's pipeline, the
+/// bound colour formats (up to 8) and their count, the depth format, the
+/// sample count and the rectangle draws (as `last_gfx_pipe`'s).
+type GfxKey = (usize, [u32; 8], u8, u32, u32, bool);
+
+/// The slot of a [`PipeCache`] for `key`.
+fn gfx_slot(key: &GfxKey) -> usize {
+    let mut h = (key.0 >> 4) as u64;
+    for f in key.1 {
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(f);
+    }
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(key.3) ^ (u64::from(key.4) << 8);
+    ((h ^ (h >> 29)) as usize).wrapping_add(usize::from(key.5))
+}
+
+/// The slot of a [`PipeCache`] for a title pipeline at `address`.
+fn pipe_slot(address: usize) -> usize {
+    (address >> 4) ^ (address >> 12)
 }
 
 // ---- the list's side --------------------------------------------------
@@ -1065,6 +1228,26 @@ pub(crate) struct Side {
     pend: Pending,
     /// Draws and dispatches since the last timed one ([`rec_time_every`]).
     time_tick: u32,
+    /// Wave 12B: [`record_opt_on`] for this recording (read at its begin).
+    opt: bool,
+    /// Wave 12B: this recording's graphics and compute pipelines
+    /// ([`PipeCache`]; with `opt`).
+    gfx_pipes: PipeCache<GfxKey>,
+    cmp_pipes: PipeCache<usize>,
+    /// Wave 12B: per stage of pipeline `.0` (its `VkPso::stages` order), the
+    /// index of its shader among `shaders_of` (`u8::MAX`: none), found when
+    /// the pipeline changes and not at every bind (with `opt`).
+    stage_shaders: Option<(usize, [u8; MEMO_STAGES])>,
+    /// Wave 12B: the pipeline `last_bake` was found for (with `opt` the
+    /// bake list is tested when the pipeline changes, not at every bind).
+    bake_pipe: Option<usize>,
+    /// Wave 12B: `twin_uses`' twins and pooled images, their room kept
+    /// across dispatches (with `opt`).
+    scratch_twin: TwinUses,
+    /// Wave 12B: the holds of the last closed recording, so the next one's
+    /// list starts that large (with `opt`; it moves into the `Executable`
+    /// at each Close and grew from empty again).
+    holds_cap: usize,
 }
 
 /// [`Side::pend`].
@@ -1260,6 +1443,13 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         res_draws: 0,
         pend: Pending::default(),
         time_tick: 0,
+        opt: false,
+        gfx_pipes: PipeCache::new(),
+        cmp_pipes: PipeCache::new(),
+        stage_shaders: None,
+        bake_pipe: None,
+        scratch_twin: (Vec::new(), Vec::new()),
+        holds_cap: 0,
     };
     side.begin();
     Some(side)
@@ -1401,9 +1591,26 @@ impl Side {
         self.snap = self.b.addr();
         self.ran = false;
         self.closed = empty_keep();
+        // Wave 12B: one setting for the whole recording; its caches start
+        // empty (the pipelines and shaders of the last one need not be
+        // alive any more).
+        self.opt = record_opt_on();
+        self.gfx_pipes.clear();
+        self.cmp_pipes.clear();
+        self.stage_shaders = None;
+        self.bake_pipe = None;
+        self.scratch_twin.0.clear();
+        self.scratch_twin.1.clear();
+        if self.opt && self.holds.capacity() < self.holds_cap {
+            self.holds.reserve(self.holds_cap);
+        }
         let heaps = self.b.heap.addrs(&self.b.samplers);
+        let opt = self.opt;
         self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
-            Ok(r) => Phase::Open(r),
+            Ok(mut r) => {
+                r.set_record_opt(opt);
+                Phase::Open(r)
+            }
             Err(e) => {
                 count(C::BeginErrors, 1);
                 static SAID: std::sync::atomic::AtomicBool =
@@ -1526,6 +1733,7 @@ impl Side {
         self.phase = match rec.finish() {
             Ok(r) => {
                 count(C::Recorded, 1);
+                self.holds_cap = self.holds.len().min(4096);
                 let holds = Arc::new(ListKeep {
                     held: std::mem::take(&mut self.holds).into(),
                     alias: std::mem::take(&mut self.alias),
@@ -1569,12 +1777,19 @@ impl Side {
     /// binds (the vk heaps are the same two; only the title's heap start is
     /// needed, for a table's offset).
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let before = self.heaps;
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        // Wave 12B: the same heaps set again change nothing a bind reads
+        // (a heap's start is fixed while the list may use it), so the
+        // generation, and with it the bind memos, stay.
+        if self.opt && self.heaps == before {
+            return;
         }
         self.heaps_gen = self.heaps_gen.wrapping_add(1);
     }
@@ -1683,9 +1898,13 @@ impl Side {
             heaps_gen,
             memo,
             pend,
+            opt,
+            cmp_pipes,
+            scratch_twin,
             ..
         } = self;
         let b: &'static Backend = *b;
+        let opt = *opt;
         let Phase::Open(rec) = phase else {
             skip(Skip::Failed, "dispatch on a list that is not recording");
             return;
@@ -1733,27 +1952,48 @@ impl Side {
             skip(Skip::NoPipeline, "a compute pipeline without its shader");
             return;
         };
-        let pipe = match wait_ticket(b, ticket) {
-            Ok(p) => p,
-            Err(Wait::Failed(why)) => {
-                skip(Skip::Refused, &why);
-                return;
-            }
-            Err(Wait::Busy) => {
-                skip(Skip::NotReady, "its pipeline is still being made");
-                return;
-            }
-            Err(Wait::TimedOut(why)) => {
-                tracing::error!(%why, "vk: a recording fails");
-                *failed = Some(why);
-                skip(Skip::Failed, "a pipeline did not come");
-                return;
-            }
+        // Wave 12B: the pipeline this recording resolved for it already.
+        let cached = if opt {
+            cmp_pipes.get(pipe_slot(*pipeline), pipeline)
+        } else {
+            None
+        };
+        let pipe = match cached {
+            Some(p) => p,
+            None => match wait_ticket(b, ticket) {
+                Ok(p) => {
+                    if opt {
+                        cmp_pipes.put(pipe_slot(*pipeline), *pipeline, p);
+                    }
+                    p
+                }
+                Err(Wait::Failed(why)) => {
+                    skip(Skip::Refused, &why);
+                    return;
+                }
+                Err(Wait::Busy) => {
+                    skip(Skip::NotReady, "its pipeline is still being made");
+                    return;
+                }
+                Err(Wait::TimedOut(why)) => {
+                    tracing::error!(%why, "vk: a recording fails");
+                    *failed = Some(why);
+                    skip(Skip::Failed, "a pipeline did not come");
+                    return;
+                }
+            },
         };
         // Main 12-04: depth textures written through UAVs go through their
         // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
         // program) come before the title's state is bound.
-        let (twins, pooled) = twin_uses(&roots[1], std::slice::from_ref(shader), back);
+        let (mut twins, mut pooled) = if opt {
+            // Wave 12B: into the side's lists (no allocation a dispatch).
+            let mut uses = std::mem::take(scratch_twin);
+            twin_uses_into(&roots[1], std::slice::from_ref(shader), back, &mut uses, true);
+            uses
+        } else {
+            twin_uses(&roots[1], std::slice::from_ref(shader), back)
+        };
         // Main 12-07: pooled images it writes take their tiles (a handover
         // inside the list is discarded here, ahead of the dispatch).
         for p in &pooled {
@@ -1776,6 +2016,7 @@ impl Side {
                 heaps,
                 bind: Bind::Compute,
                 missed: Default::default(),
+                opt,
             };
             if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
                 skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
@@ -1785,7 +2026,7 @@ impl Side {
             masks[0] = if args.missed.get() {
                 None
             } else {
-                shader.translated().and_then(|t| stage_roots(&t.host))
+                shader_stage_roots(shader, opt)
             };
         }
         keep_call(
@@ -1798,6 +2039,12 @@ impl Side {
         rec.set_pipeline(&pipe);
         record(rec);
         twins_after(b, rec, &twins);
+        if opt {
+            // Wave 12B: emptied (no texture held past its call), room kept.
+            twins.clear();
+            pooled.clear();
+            *scratch_twin = (twins, pooled);
+        }
         ambient_after(rec, &roots[1], shader);
         // `VICTORY_VK_HOIST_RANGES`: a dispatch no longer makes later indirect
         // clamps inline by itself; only one whose writes were not all
@@ -1809,8 +2056,12 @@ impl Side {
         // find it later).
         let uavs = if memo.keeps_uavs(partial) {
             memo.uavs()
-        } else if claim_table_uavs(rec, &roots[1], std::slice::from_ref(shader)) {
-            uav_table_roots(std::slice::from_ref(shader))
+        } else if claim_table_uavs_opt(rec, &roots[1], std::slice::from_ref(shader), opt) {
+            if opt {
+                facts_uav_roots(std::slice::from_ref(shader))
+            } else {
+                uav_table_roots(std::slice::from_ref(shader))
+            }
         } else {
             rec.note_unknown_writer();
             None
@@ -2113,9 +2364,14 @@ impl Side {
             memo,
             last_used,
             pend,
+            opt,
+            gfx_pipes,
+            stage_shaders,
+            bake_pipe,
             ..
         } = self;
         let b: &'static Backend = *b;
+        let opt = *opt;
         let Phase::Open(rec) = phase else {
             skip(Skip::Failed, "draw on a list that is not recording");
             return;
@@ -2188,7 +2444,22 @@ impl Side {
         let mut fmt_key = [0u32; 8];
         let fmt_n = targets.formats.len().min(8);
         fmt_key[..fmt_n].copy_from_slice(&targets.formats[..fmt_n]);
-        let pipe = if let Some((cp, cf, cn, cd, cs, cr, ref cached)) = *last_gfx_pipe
+        // Wave 12B: the pipelines this recording resolved (not only the last).
+        let gkey: GfxKey = (
+            *pipeline,
+            fmt_key,
+            fmt_n as u8,
+            targets.depth_format,
+            targets.samples,
+            ia_rects,
+        );
+        let hit = if opt {
+            if targets.formats.len() <= 8 {
+                gfx_pipes.get(gfx_slot(&gkey), &gkey)
+            } else {
+                None
+            }
+        } else if let Some((cp, cf, cn, cd, cs, cr, ref cached)) = *last_gfx_pipe
             && cp == *pipeline
             && cn == fmt_n as u8
             && cf == fmt_key
@@ -2196,7 +2467,12 @@ impl Side {
             && cs == targets.samples
             && cr == ia_rects
         {
-            cached.clone()
+            Some(cached.clone())
+        } else {
+            None
+        };
+        let pipe = if let Some(p) = hit {
+            p
         } else {
             let ticket = match crate::vkpipe::graphics(
                 vk,
@@ -2235,15 +2511,19 @@ impl Side {
                 }
             };
             if targets.formats.len() <= 8 {
-                *last_gfx_pipe = Some((
-                    *pipeline,
-                    fmt_key,
-                    fmt_n as u8,
-                    targets.depth_format,
-                    targets.samples,
-                    ia_rects,
-                    p.clone(),
-                ));
+                if opt {
+                    gfx_pipes.put(gfx_slot(&gkey), gkey, p);
+                } else {
+                    *last_gfx_pipe = Some((
+                        *pipeline,
+                        fmt_key,
+                        fmt_n as u8,
+                        targets.depth_format,
+                        targets.samples,
+                        ia_rects,
+                        p.clone(),
+                    ));
+                }
             }
             p
         };
@@ -2264,12 +2544,14 @@ impl Side {
         // One test of the draw's shaders against the bake list (it was made
         // twice a draw, string prefixes each time), and only when the
         // pipeline may have changed: the bind key holds it.
-        if !same_bind {
+        // (Wave 12B: with `opt`, when the pipeline changed.)
+        if !same_bind && (!opt || *bake_pipe != Some(*pipeline)) {
             *last_bake = shaders.iter().any(|s| {
                 crate::draw::BAKE_PIXEL_SHADERS
                     .iter()
                     .any(|b| s.hash.as_str().starts_with(b))
             });
+            *bake_pipe = Some(*pipeline);
         }
         let bake = *last_bake;
         // T2.7: a bind of the pipeline and heaps of the last complete one
@@ -2291,10 +2573,36 @@ impl Side {
                 heaps,
                 bind: Bind::Graphics,
                 missed: Default::default(),
+                opt,
+            };
+            // Wave 12B: each stage's shader, found when the pipeline changes.
+            let found = if opt && stages.len() <= MEMO_STAGES {
+                match *stage_shaders {
+                    Some((sp, ix)) if sp == *pipeline => Some(ix),
+                    _ => {
+                        let mut ix = [u8::MAX; MEMO_STAGES];
+                        for (i, p) in stages.iter().enumerate() {
+                            let name = stage_name(p.stage);
+                            if let Some(at) = shaders.iter().position(|s| s.stage == name) {
+                                ix[i] = at.min(usize::from(u8::MAX - 1)) as u8;
+                            }
+                        }
+                        *stage_shaders = Some((*pipeline, ix));
+                        Some(ix)
+                    }
+                }
+            } else {
+                None
             };
             for (i, p) in stages.iter().enumerate() {
-                let name = stage_name(p.stage);
-                let Some(shader) = shaders.iter().find(|s| s.stage == name) else {
+                let shader = match found {
+                    Some(ix) => shaders.get(usize::from(ix[i])),
+                    None => {
+                        let name = stage_name(p.stage);
+                        shaders.iter().find(|s| s.stage == name)
+                    }
+                };
+                let Some(shader) = shader else {
                     skip(Skip::NoPipeline, "a stage without its shader");
                     return;
                 };
@@ -2313,7 +2621,7 @@ impl Side {
                     masks[i] = if args.missed.get() {
                         None
                     } else {
-                        shader.translated().and_then(|t| stage_roots(&t.host))
+                        shader_stage_roots(shader, opt)
                     };
                 }
             }
@@ -2376,12 +2684,17 @@ impl Side {
             // the draws after it with the same bound state).
             alias_draw_uavs.clear();
             if crate::vk_alias_own::on() {
-                *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
+                if opt {
+                    // Wave 12B: in place (its room kept).
+                    pooled_uavs_into(&roots[0], shaders, alias_draw_uavs, true);
+                } else {
+                    *alias_draw_uavs = pooled_uavs(&roots[0], shaders);
+                }
             }
             // Texback textures its table UAVs write (`crate::vk_texback`;
             // the recording keeps them, so a draw with the same bound state
             // adds nothing).
-            back_uavs(&roots[0], shaders, back);
+            back_uavs_opt(&roots[0], shaders, back, opt);
         }
         // Texback textures bound as colour targets: written from this draw.
         if !back_bound.is_empty() {
@@ -2400,8 +2713,12 @@ impl Side {
             // T2.7: as at a dispatch, after a complete claim only.
             let uavs = if memo.keeps_uavs(partial) {
                 memo.uavs()
-            } else if claim_table_uavs(rec, &roots[0], shaders) {
-                uav_table_roots(shaders)
+            } else if claim_table_uavs_opt(rec, &roots[0], shaders, opt) {
+                if opt {
+                    facts_uav_roots(shaders)
+                } else {
+                    uav_table_roots(shaders)
+                }
             } else {
                 None
             };
@@ -2459,13 +2776,17 @@ impl Side {
             Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
             Draw::Indirect(call) => call.record(rec),
         }
-        flip::note_draw(&targets.notes);
+        // (Wave 12B: with `opt`, the diagnostics below are asked once a
+        // draw whether they are on at all, not per target or shader.)
+        if !opt || crate::vk_tex::alias_watch::on() {
+            flip::note_draw(&targets.notes);
+        }
         if bake {
             flip::note_bake_targets(&targets.notes);
         }
         // r1p: draws too (run 1133: the faulting d126bcae5d5d8d26 is a pixel
         // shader, and r1o watched dispatches only).
-        if shaders.iter().any(|s| watched_shader(&s.hash)) {
+        if (!opt || !watch().is_empty()) && shaders.iter().any(|s| watched_shader(&s.hash)) {
             // r1z2 (run 1153: the composite had good tables and drew black):
             // the draw's targets, dynamic state and pipeline tests, and in a
             // capture frame its colour target 0 right after it.
@@ -2539,7 +2860,10 @@ impl Side {
                 "draw", shaders, &roots[0], heaps, &state, csnap, seq, vsnaps,
             );
         }
-        if flip::draw_log_wanted(&targets.notes) {
+        // (Both of its logs take capture frames only.)
+        if (!opt || crate::capture::wanted(crate::frame::current()))
+            && flip::draw_log_wanted(&targets.notes)
+        {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
             say_tables("draw", &ids, &shaders, &roots[0], heaps);
         }
@@ -3728,6 +4052,9 @@ struct Args<'a> {
     /// with no address): what it gave may differ at the next bind with the
     /// same roots, so that stage is not kept ([`BindMemo`]).
     missed: std::cell::Cell<bool>,
+    /// Wave 12B: the recording's [`record_opt_on`] (the shader's
+    /// [`StageFacts`] are read, not its translation walked).
+    opt: bool,
 }
 
 impl Args<'_> {
@@ -3818,8 +4145,9 @@ impl Args<'_> {
             return Err(Skip::Refused);
         };
         let host = &t.host;
+        let facts = if self.opt { shader.vk_facts() } else { None };
         // vk-lead 12-03: title memory by address (`vk_mempath`).
-        let memory = if uses_memory(host) {
+        let memory = if facts.map_or_else(|| uses_memory(host), |f| f.uses_memory) {
             if !crate::vk_mempath::on() {
                 return Err(Skip::MemoryPath);
             }
@@ -3953,10 +4281,13 @@ impl Args<'_> {
                     rec.set_root_view_range(self.bind, stage, index, address, bytes);
                     continue;
                 }
-                let biased = host
-                    .user_data
-                    .iter()
-                    .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
+                let biased = match facts {
+                    Some(f) => f.biased(host, slot),
+                    None => host
+                        .user_data
+                        .iter()
+                        .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS)),
+                };
                 self.bind_view(snap, rec, stage, index, slot, kind, biased, &shader.hash);
             }
         }
@@ -4061,7 +4392,8 @@ impl Args<'_> {
             (RootViewKind::Uav, true) => "root-uav",
             (RootViewKind::Uav, false) => "root-uav-unknown",
         };
-        if site == "root-srv-unknown" && root_srv_weak() {
+        let srv_unknown = matches!((kind, known), (RootViewKind::Srv, false));
+        if srv_unknown && root_srv_weak() {
             // Past the D3D12 host's 4 MiB window, the pages under live
             // textures are left unbacked (`unknown_srv_split`).
             let (strong, weak) = unknown_srv_split(named);
@@ -4072,7 +4404,7 @@ impl Args<'_> {
         } else {
             rec.note_named_as(named, site);
         }
-        if site == "root-srv-unknown" {
+        if srv_unknown {
             crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash);
         }
         // Main 12-03 (Neon review item 2): root SRV/UAVs below
@@ -4235,6 +4567,34 @@ fn table_uav_claim_max() -> u64 {
     })
 }
 
+/// Wave 12B: each table UAV of `shaders` as (root slot, table dword), each
+/// shader's in its `used` order; with `opt` from its facts (the same list,
+/// found once). A shader with no translation gives none.
+fn each_table_uav(
+    shaders: &[Arc<crate::pipeline::Shader>],
+    opt: bool,
+    mut f: impl FnMut(u8, u32),
+) {
+    for shader in shaders {
+        if opt && let Some(facts) = shader.vk_facts() {
+            for &(slot, offset) in facts.table_uavs.iter() {
+                f(slot, offset);
+            }
+            continue;
+        }
+        let Some(t) = shader.translated() else {
+            continue;
+        };
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        {
+            f(u.slot, u.table_offset_dwords);
+        }
+    }
+}
+
 /// main 12-03 (run 1231: gpu_owned=0, fetched=0; the HUD's glyphs, the
 /// frame-to-frame geometry spikes): a writable buffer a program reaches
 /// through a descriptor table is a GPU write, as D3D12 notes it
@@ -4246,89 +4606,103 @@ fn table_uav_claim_max() -> u64 {
 /// Returns whether every buffer UAV the programs reach through tables was
 /// declared (`false`: some write could not be named, so a dispatch must be
 /// taken as writing anywhere).
-fn claim_table_uavs(
+///
+/// Wave 12B: the table UAVs walked as [`each_table_uav`] does with `opt`.
+fn claim_table_uavs_opt(
     rec: &mut Recorder,
     roots: &[Root],
     shaders: &[Arc<crate::pipeline::Shader>],
+    opt: bool,
 ) -> bool {
     if !table_uav_claim_on() {
         return false;
     }
-    let mut complete = true;
+    let mut complete = shaders.iter().all(|s| s.translated().is_some());
     static CLAIMS: AtomicU64 = AtomicU64::new(0);
-    for shader in shaders {
-        let Some(t) = shader.translated() else {
+    each_table_uav(shaders, opt, |slot, offset| {
+        let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
             complete = false;
-            continue;
+            return;
         };
-        for u in t
-            .used
-            .iter()
-            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
+        let Some(v) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            complete = false;
+            return;
+        };
+        if let crate::vkdesc::Plan::Buffer {
+            address,
+            len,
+            writable: true,
+            ..
+        } = crate::vkdesc::plan(&v, |r| {
+            crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+        }) && len > 0
         {
-            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+            if table_uav_claim_max() != 0 && len > table_uav_claim_max() {
+                // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
+                // pool of title CPU data, claimed whole, was copied back
+                // over live title pointers (the +0x4e9b54a crash).
+                static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        count = n,
+                        address = format_args!("{address:#x}"),
+                        len,
+                        "vk: a table UAV buffer too large to claim as a GPU write (VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB)"
+                    );
+                }
                 complete = false;
-                continue;
-            };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-            else {
-                complete = false;
-                continue;
-            };
-            if let crate::vkdesc::Plan::Buffer {
-                address,
-                len,
-                writable: true,
-                ..
-            } = crate::vkdesc::plan(&v, |r| {
-                crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
-            }) && len > 0
+                return;
+            }
+            rec.note_gpu_write_as(Range::new(address, len), "table-uav");
+            // Counted from each thread's count (vk-render-words-opt);
+            // the first claim at once, for its line.
+            std::thread_local! {
+                static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            }
+            let first = CLAIMS.load(Relaxed) == 0;
+            if let Some((before, after)) =
+                add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1)
             {
-                if table_uav_claim_max() != 0 && len > table_uav_claim_max() {
-                    // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
-                    // pool of title CPU data, claimed whole, was copied back
-                    // over live title pointers (the +0x4e9b54a crash).
-                    static SKIPPED: AtomicU64 = AtomicU64::new(0);
-                    let n = SKIPPED.fetch_add(1, Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        tracing::info!(
-                            count = n,
-                            address = format_args!("{address:#x}"),
-                            len,
-                            "vk: a table UAV buffer too large to claim as a GPU write (VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB)"
-                        );
-                    }
-                    complete = false;
-                    continue;
-                }
-                rec.note_gpu_write_as(Range::new(address, len), "table-uav");
-                // Counted from each thread's count (vk-render-words-opt);
-                // the first claim at once, for its line.
-                std::thread_local! {
-                    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-                }
-                let first = CLAIMS.load(Relaxed) == 0;
-                if let Some((before, after)) =
-                    add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1)
-                {
-                    // Past a power of two from 1024 (`before` is then over 0).
-                    if after >= 1024 && before.ilog2() != after.ilog2() {
-                        tracing::info!(
-                            count = after,
-                            "vk: table UAV buffers claimed as GPU writes"
-                        );
-                    } else if before == 0 {
-                        tracing::info!(
-                            address = format_args!("{address:#x}"),
-                            len,
-                            "vk: the first table UAV buffer claimed as a GPU write"
-                        );
-                    }
+                // Past a power of two from 1024 (`before` is then over 0).
+                if after >= 1024 && before.ilog2() != after.ilog2() {
+                    tracing::info!(
+                        count = after,
+                        "vk: table UAV buffers claimed as GPU writes"
+                    );
+                } else if before == 0 {
+                    tracing::info!(
+                        address = format_args!("{address:#x}"),
+                        len,
+                        "vk: the first table UAV buffer claimed as a GPU write"
+                    );
                 }
             }
         }
-    }
+    });
     complete
+}
+
+/// The view a table UAV at (root slot, table dword) names, if it is an
+/// unordered-access view of a texture (what the twin, alias and texback
+/// walks look at).
+fn table_uav_texture(
+    roots: &[Root],
+    slot: u8,
+    offset: u32,
+) -> Option<(crate::descriptor::View, Arc<VkTexture>)> {
+    let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
+        return None;
+    };
+    let v = crate::descriptor::view(table + u64::from(offset) * 4)?;
+    if !matches!(
+        v,
+        crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
+    ) {
+        return None;
+    }
+    let tex = crate::vkdesc::texture_of(&v)?;
+    Some((v, tex))
 }
 
 /// The texback textures (`crate::vk_texback`) `shaders` name through table
@@ -4338,36 +4712,24 @@ fn back_uavs(
     shaders: &[Arc<crate::pipeline::Shader>],
     back: &mut Vec<Arc<VkTexture>>,
 ) {
+    back_uavs_opt(roots, shaders, back, false);
+}
+
+/// [`back_uavs`], walked as [`each_table_uav`] does with `opt`.
+fn back_uavs_opt(
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+    back: &mut Vec<Arc<VkTexture>>,
+    opt: bool,
+) {
     if !crate::texback::any() {
         return;
     }
-    for shader in shaders {
-        let Some(t) = shader.translated() else {
-            continue;
-        };
-        for u in t
-            .used
-            .iter()
-            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
-        {
-            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                continue;
-            };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-            else {
-                continue;
-            };
-            if !matches!(
-                v,
-                crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
-            ) {
-                continue;
-            }
-            if let Some(tex) = crate::vkdesc::texture_of(&v) {
-                crate::vk_texback::note(back, &tex);
-            }
+    each_table_uav(shaders, opt, |slot, offset| {
+        if let Some((_, tex)) = table_uav_texture(roots, slot, offset) {
+            crate::vk_texback::note(back, &tex);
         }
-    }
+    });
 }
 
 /// Main 12-07: the alias-pool images `shaders` name through table UAVs
@@ -4376,40 +4738,36 @@ fn pooled_uavs(
     roots: &[Root],
     shaders: &[Arc<crate::pipeline::Shader>],
 ) -> Vec<Arc<crate::vk_tex::TexImage>> {
-    let mut out: Vec<Arc<crate::vk_tex::TexImage>> = Vec::new();
-    for shader in shaders {
-        let Some(t) = shader.translated() else {
-            continue;
-        };
-        for u in t
-            .used
-            .iter()
-            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
-        {
-            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                continue;
-            };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-            else {
-                continue;
-            };
-            if !matches!(
-                v,
-                crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
-            ) {
-                continue;
-            }
-            let Some(tex) = crate::vkdesc::texture_of(&v) else {
-                continue;
-            };
-            let img = tex.texture();
-            if img.alias().is_some() && !out.iter().any(|o| Arc::ptr_eq(o, &img)) {
-                out.push(img);
-            }
-        }
-    }
+    let mut out = Vec::new();
+    pooled_uavs_into(roots, shaders, &mut out, false);
     out
 }
+
+/// [`pooled_uavs`] into `out` (cleared first, its room kept), walked as
+/// [`each_table_uav`] does with `opt`.
+fn pooled_uavs_into(
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+    out: &mut Vec<Arc<crate::vk_tex::TexImage>>,
+    opt: bool,
+) {
+    out.clear();
+    each_table_uav(shaders, opt, |slot, offset| {
+        let Some((_, tex)) = table_uav_texture(roots, slot, offset) else {
+            return;
+        };
+        let img = tex.texture();
+        if img.alias().is_some() && !out.iter().any(|o| Arc::ptr_eq(o, &img)) {
+            out.push(img);
+        }
+    });
+}
+
+/// The twins and pooled images [`twin_uses`] finds.
+type TwinUses = (
+    Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)>,
+    Vec<Arc<crate::vk_tex::TexImage>>,
+);
 
 /// Main 12-04: the depth textures with colour twins (`vk_tex::twin`) that
 /// `shaders` name through table UAVs, each once, with the planes named
@@ -4422,69 +4780,58 @@ fn twin_uses(
     roots: &[Root],
     shaders: &[Arc<crate::pipeline::Shader>],
     back: &mut Vec<Arc<VkTexture>>,
-) -> (
-    Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)>,
-    Vec<Arc<crate::vk_tex::TexImage>>,
+) -> TwinUses {
+    let mut uses = (Vec::new(), Vec::new());
+    twin_uses_into(roots, shaders, back, &mut uses, false);
+    uses
+}
+
+/// [`twin_uses`] into `uses` (both cleared first, their room kept), walked
+/// as [`each_table_uav`] does with `opt`.
+fn twin_uses_into(
+    roots: &[Root],
+    shaders: &[Arc<crate::pipeline::Shader>],
+    back: &mut Vec<Arc<VkTexture>>,
+    uses: &mut TwinUses,
+    opt: bool,
 ) {
     use crate::vk_tex::twin::Planes;
+    let (out, pooled) = uses;
+    out.clear();
+    pooled.clear();
     let twins_on = crate::vk_tex::twin::twins_on();
     let alias_on = crate::vk_alias_own::on();
     let back_on = crate::texback::any();
-    let mut out: Vec<(Arc<VkTexture>, Planes)> = Vec::new();
-    let mut pooled: Vec<Arc<crate::vk_tex::TexImage>> = Vec::new();
     if !twins_on && !alias_on && !back_on {
-        return (out, pooled);
+        return;
     }
-    for shader in shaders {
-        let Some(t) = shader.translated() else {
-            continue;
+    each_table_uav(shaders, opt, |slot, offset| {
+        let Some((v, tex)) = table_uav_texture(roots, slot, offset) else {
+            return;
         };
-        for u in t
-            .used
-            .iter()
-            .filter(|u| u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table)
-        {
-            let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                continue;
-            };
-            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-            else {
-                continue;
-            };
-            if !matches!(
-                v,
-                crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
-            ) {
-                continue;
-            }
-            let Some(tex) = crate::vkdesc::texture_of(&v) else {
-                continue;
-            };
-            crate::vk_texback::note(back, &tex);
-            if alias_on {
-                let img = tex.texture();
-                if img.alias().is_some() && !pooled.iter().any(|o| Arc::ptr_eq(o, &img)) {
-                    pooled.push(img);
-                }
-            }
-            if !twins_on {
-                continue;
-            }
-            let Some(tw) = tex.twin() else {
-                continue;
-            };
-            let format = crate::vkdesc::view_format_of(&v);
-            let Some((_, planes)) = tw.for_view(format) else {
-                continue;
-            };
-            match out.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &tex)) {
-                Some((_, p)) if *p != planes => *p = Planes::Both,
-                Some(_) => {}
-                None => out.push((tex, planes)),
+        crate::vk_texback::note(back, &tex);
+        if alias_on {
+            let img = tex.texture();
+            if img.alias().is_some() && !pooled.iter().any(|o| Arc::ptr_eq(o, &img)) {
+                pooled.push(img);
             }
         }
-    }
-    (out, pooled)
+        if !twins_on {
+            return;
+        }
+        let Some(tw) = tex.twin() else {
+            return;
+        };
+        let format = crate::vkdesc::view_format_of(&v);
+        let Some((_, planes)) = tw.for_view(format) else {
+            return;
+        };
+        match out.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &tex)) {
+            Some((_, p)) if *p != planes => *p = Planes::Both,
+            Some(_) => {}
+            None => out.push((tex, planes)),
+        }
+    });
 }
 
 /// Before a call that writes `uses`: each depth texture drawn into since its
@@ -8066,5 +8413,125 @@ mod tests {
             bound * 2 < binds,
             "the memo kept most stages: {bound} of {binds} bound"
         );
+    }
+
+    // ---- Wave 12B (`VICTORY_VK_RECORD_OPT`, CPU) ---------------------------------------------
+
+    fn used(kind: victory_shader::ResourceType, root: RootType, slot: u8, offset: u32) -> victory_shader::UsedResource {
+        victory_shader::UsedResource {
+            kind,
+            root,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        }
+    }
+
+    // A shader's facts are what the bind path asked of its translation at every bind: the
+    // memory path, the stage's root mask, which root views are biased (below and from slot
+    // 64), and its table UAVs in `used` order with their slots' mask.
+    #[test]
+    fn vk_cpu_w12b_stage_facts_match_the_walks() {
+        use victory_shader::ResourceType as R;
+        let hosts = [
+            stage_host(
+                vec![
+                    user(0, 0, RootType::Constants, 0),
+                    user(1, 2, RootType::Table, 0),
+                    user(2, 3, RootType::Other(USER_VIEW_BIAS), 0),
+                    user(3, 70, RootType::Other(USER_VIEW_BIAS), 0),
+                ],
+                vec![1],
+                vec![3, SLOT_STRIDES],
+            ),
+            stage_host(
+                vec![user(0, 0, RootType::Other(USER_MEMORY_BASE), 0)],
+                Vec::new(),
+                Vec::new(),
+            ),
+            stage_host(Vec::new(), Vec::new(), vec![victory_shader::emit::SLOT_MEMORY]),
+            stage_host(Vec::new(), Vec::new(), Vec::new()),
+        ];
+        let used_list = vec![
+            used(R::Srv, RootType::Table, 2, 0),
+            used(R::Uav, RootType::Table, 5, 3),
+            used(R::Uav, RootType::Other(9), 6, 0),
+            used(R::Uav, RootType::Table, 1, 7),
+            used(R::Cbv, RootType::Table, 4, 0),
+        ];
+        for (i, host) in hosts.into_iter().enumerate() {
+            let t = Translated {
+                host,
+                used: used_list.clone(),
+                stores: true,
+                computed: Default::default(),
+            };
+            let f = StageFacts::of(&t);
+            assert_eq!(f.uses_memory, uses_memory(&t.host), "host {i}");
+            assert_eq!(f.roots, stage_roots(&t.host), "host {i}");
+            for slot in 0..=255u8 {
+                let scan = t
+                    .host
+                    .user_data
+                    .iter()
+                    .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
+                assert_eq!(f.biased(&t.host, slot), scan, "host {i} slot {slot}");
+            }
+            assert_eq!(&f.table_uavs[..], &[(5, 3), (1, 7)], "host {i}");
+            assert_eq!(f.uav_roots, (1 << 5) | (1 << 1), "host {i}");
+        }
+        let empty = StageFacts::of(&translated(Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        assert!(empty.table_uavs.is_empty());
+        assert_eq!(empty.uav_roots, 0);
+        assert_eq!(empty.roots, Some(0));
+        assert!(!empty.uses_memory);
+    }
+
+    // A list's pipeline cache answers only for the key it was given, a key that maps to the
+    // same entry replaces it, and a cleared cache (a new recording) answers nothing.
+    #[test]
+    fn vk_cpu_w12b_pipe_cache_answers_its_keys_only() {
+        use ash::vk::Handle;
+        let pipe = |n: u64| Pipeline {
+            pipeline: vk::Pipeline::from_raw(n),
+            layout: vk::PipelineLayout::null(),
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
+            optimised: true,
+            push: [victory_vk::shader::pipeline::StagePush::default(); 6],
+            push_bytes: 0,
+            robust: false,
+            strip_cut: false,
+        };
+        let mut c: PipeCache<GfxKey> = PipeCache::new();
+        let k1: GfxKey = (0x1000, [28, 0, 0, 0, 0, 0, 0, 0], 1, 45, 1, false);
+        let mut k2 = k1;
+        k2.5 = true;
+        let mut k3 = k1;
+        k3.1[0] = 10;
+        assert_eq!(c.get(gfx_slot(&k1), &k1), None);
+        c.put(gfx_slot(&k1), k1, pipe(1));
+        assert_eq!(c.get(gfx_slot(&k1), &k1).map(|p| p.pipeline), Some(pipe(1).pipeline));
+        for other in [k2, k3] {
+            assert_eq!(c.get(gfx_slot(&other), &other), None, "{other:?}");
+        }
+        // The same entry under another key: the newer key holds it.
+        c.put(gfx_slot(&k1), k2, pipe(2));
+        assert_eq!(c.get(gfx_slot(&k1), &k1), None);
+        assert_eq!(c.get(gfx_slot(&k1), &k2).map(|p| p.pipeline), Some(pipe(2).pipeline));
+        c.clear();
+        assert_eq!(c.get(gfx_slot(&k1), &k2), None);
+        let mut m: PipeCache<usize> = PipeCache::new();
+        for a in (0..64usize).map(|i| 0x7000_0000 + i * 0x340) {
+            m.put(pipe_slot(a), a, pipe(a as u64));
+            assert_eq!(m.get(pipe_slot(a), &a).map(|p| p.pipeline), Some(pipe(a as u64).pipeline));
+        }
+        let hits = (0..64usize)
+            .map(|i| 0x7000_0000 + i * 0x340)
+            .filter(|a| m.get(pipe_slot(*a), a).is_some())
+            .count();
+        assert!(hits <= PIPE_CACHE, "a direct-mapped cache of {PIPE_CACHE}");
     }
 }
