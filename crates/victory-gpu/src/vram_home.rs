@@ -1012,7 +1012,9 @@ fn collect_vk_ring_desc_dirty(
     out: &mut Vec<(usize, usize, u8)>,
 ) {
     let mut on_range = |from: usize, to: usize, kind: u8| out.push((from, to, kind));
+    let t_lock = std::time::Instant::now();
     let mut g = VK_RING_DIRTY_HUB.lock();
+    RING_HUB_WAIT_NS.fetch_add(t_lock.elapsed().as_nanos() as u64, Relaxed);
     let Some(hub) = g.as_mut() else {
         return;
     };
@@ -1108,6 +1110,10 @@ const RW_VRAM_FULL: usize = 4;
 static RING_WW: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 #[cfg(all(windows, feature = "vk"))]
 static RING_WW_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// vk-sync-page-fast: ns the descriptor sync's queries waited for the hub
+/// lock (a VRAM copy's whole-ring drain holds it), since the last line.
+#[cfg(all(windows, feature = "vk"))]
+static RING_HUB_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The ring drains since the last call, for the descriptor sync's 10 s line:
 /// `desc=full/range vram=cached/rest/full`, each `count:ms`.
@@ -1115,9 +1121,10 @@ static RING_WW_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn ring_ww_line() -> String {
     let c: [u64; 5] = std::array::from_fn(|i| RING_WW[i].swap(0, Relaxed));
     let ms: [f64; 5] = std::array::from_fn(|i| RING_WW_NS[i].swap(0, Relaxed) as f64 / 1e6);
+    let hub_wait = RING_HUB_WAIT_NS.swap(0, Relaxed) as f64 / 1e6;
     format!(
-        "desc=full {}:{:.0}ms/range {}:{:.0}ms vram=cached {}:{:.0}ms/rest {}:{:.0}ms/full {}:{:.0}ms",
-        c[0], ms[0], c[1], ms[1], c[2], ms[2], c[3], ms[3], c[4], ms[4]
+        "desc=full {}:{:.0}ms/range {}:{:.0}ms vram=cached {}:{:.0}ms/rest {}:{:.0}ms/full {}:{:.0}ms desc_hub_wait={:.0}ms",
+        c[0], ms[0], c[1], ms[1], c[2], ms[2], c[3], ms[3], c[4], ms[4], hub_wait
     )
 }
 

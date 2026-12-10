@@ -491,6 +491,9 @@ enum Spot {
     InPlace,
 }
 
+/// vk-sync-page-fast: `take_cpu_writes`'s parts ([`Engine::take_cpu_split`]).
+static CPU_TAKE_SPLIT: [StdAtomicU64; 6] = [const { StdAtomicU64::new(0) }; 6];
+
 /// Wave 14: `[write_ns, fetch_ns, write_cnt, fetch_cnt]` in `on_touch`.
 static ON_TOUCH_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -2185,22 +2188,27 @@ impl Engine {
         if w.0 == 0 {
             return;
         }
+        let t0 = std::time::Instant::now();
         // 1: hash the open units, with no lock held.
         let Some(hot) = self.guards.watch_hot(w.0) else {
             return;
         };
         let hashes = self.hash_units(&hot.units);
         let hashed = hashes.iter().filter(|h| h.1.is_some()).count() as u64;
+        let t1 = std::time::Instant::now();
         // 2: decide and re-arm, a chunk at a time.
         let Some(mut take) = self.guards.watch_take_begin(w.0, hot.epoch, hashes, hashed) else {
             return;
         };
+        let t2 = std::time::Instant::now();
+        let mut ops_n = 0u64;
         loop {
             let more = {
                 let _p = self.lock_protect_all();
                 let Some((ops, more)) = self.guards.watch_take_chunk(&mut take) else {
                     return;
                 };
+                ops_n += ops.len() as u64;
                 protector.protect_as(Vp::Watch, &ops);
                 more
             };
@@ -2208,6 +2216,7 @@ impl Engine {
                 break;
             }
         }
+        let t3 = std::time::Instant::now();
         // 3: look again at what was kept open or re-guarded, after the
         // re-arms, then report.
         let Some(late_units) = self.guards.watch_resolve(&mut take) else {
@@ -2215,6 +2224,19 @@ impl Engine {
         };
         let late = self.hash_units(&late_units);
         self.guards.watch_take_finish(take, &late, out);
+        let t4 = std::time::Instant::now();
+        for (i, ns) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
+            CPU_TAKE_SPLIT[i].fetch_add(ns.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        CPU_TAKE_SPLIT[4].fetch_add(ops_n, std::sync::atomic::Ordering::Relaxed);
+        CPU_TAKE_SPLIT[5].fetch_add(hot.units.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// vk-sync-page-fast: [`Self::take_cpu_writes`]'s parts since the last
+    /// call, `[hash ns, begin ns, re-arm ns (protect lock + calls), resolve
+    /// and finish ns, protect ops, hot units hashed]`.
+    pub fn take_cpu_split() -> [u64; 6] {
+        std::array::from_fn(|i| CPU_TAKE_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The exact counters of the CPU watches.

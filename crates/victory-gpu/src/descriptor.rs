@@ -585,6 +585,7 @@ fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     batch.active.fetch_add(1, Ordering::AcqRel);
     let len = batch.pages.len();
     let mut done_here = 0u64;
+    let t = std::time::Instant::now();
     loop {
         let lo = batch.cursor.fetch_add(8, Ordering::Relaxed);
         if lo >= len {
@@ -593,6 +594,11 @@ fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
         let hi = (lo + 8).min(len);
         sync_pages(&batch.pages[lo..hi]);
         done_here += (hi - lo) as u64;
+    }
+    if done_here != 0 {
+        let at = if is_bg { PS_BG } else { PS_HELP };
+        PAR_SPLIT[at].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PAR_SPLIT[at + 1].fetch_add(done_here, Ordering::Relaxed);
     }
     if is_bg && done_here != 0 {
         BG_SYNC.bg_pages.fetch_add(done_here, Ordering::Relaxed);
@@ -807,6 +813,27 @@ static BG_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static BG_SPLIT: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// vk-sync-page-fast: thread time inside the sync's pages (10 s line, ns
+/// summed over threads): `[own take's pages, bg workers' ns, their pages,
+/// the submit thread's helpers' ns, their pages]`. Against `pages_ms` and
+/// `bg_split`'s drain (wall), how well the threads share the pages.
+#[cfg(all(windows, feature = "vk"))]
+static PAR_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(all(windows, feature = "vk"))]
+const PS_OWN: usize = 0;
+#[cfg(all(windows, feature = "vk"))]
+const PS_BG: usize = 1;
+#[cfg(all(windows, feature = "vk"))]
+const PS_HELP: usize = 3;
+
+/// vk-sync-page-fast: the own take's parts (10 s line, ns): `[waiting for
+/// SYNCING and the heap list, the CPU watch's take, the ring's write-watch
+/// query, the kernel write watch of other heaps, takes]`.
+#[cfg(all(windows, feature = "vk"))]
+static TAKE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// `VICTORY_VK_SYNC_BG_OVERLAP` (default on; `0`: off). With a bg batch in
 /// flight when the submit thread syncs, the submit thread takes its own
 /// pages (the write watch's drain, ~2.4 ms a frame in run 1762's `take_ms`)
@@ -866,7 +893,11 @@ fn sync_heaps_vk() {
             .len()
             .saturating_sub(b.cursor.load(std::sync::atomic::Ordering::Relaxed));
         if rem >= SYNC_SPLIT_MIN {
-            victory_vk::mem::release::run_parallel(threads, |_, _| drain(&b));
+            if crate::sync_join::on() {
+                crate::sync_join::run(threads, || drain(&b));
+            } else {
+                victory_vk::mem::release::run_parallel(threads, |_, _| drain(&b));
+            }
         } else if rem > 0 {
             drain(&b);
         }
@@ -934,6 +965,11 @@ impl OwnSync {
         let started = std::time::Instant::now();
         let one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        TAKE_SPLIT[0].fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        TAKE_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut work = take_own_pages(&heaps);
         if retries {
             push_retries(&heaps, &mut work);
@@ -1003,30 +1039,42 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
         // The written ranges: the kernel's write watch, or (H08, run 1118:
         // the title's heaps sit in section views it cannot watch) the memory
         // engine's CPU watch (vk-mem WP-M19).
+        let t_part = std::time::Instant::now();
         let ranges: Vec<(usize, usize, u8)> = match &heap.written {
-            Some(written) => written
-                .take(start as usize, end as usize)
-                .into_iter()
-                .map(|(f, t)| (f, t, crate::vram_home::DESC_PAGE))
-                .collect(),
+            Some(written) => {
+                let r = written
+                    .take(start as usize, end as usize)
+                    .into_iter()
+                    .map(|(f, t)| (f, t, crate::vram_home::DESC_PAGE))
+                    .collect();
+                TAKE_SPLIT[3].fetch_add(
+                    t_part.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                r
+            }
             None => {
                 cpu_writes.clear();
-                let mut out: Vec<(usize, usize, u8)> =
-                    if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
-                        Vec::new()
-                    } else {
-                        cpu_writes
-                            .iter()
-                            .filter_map(|r| {
-                                let (from, to) = (r.start.max(start), r.end.min(end));
-                                (from < to).then_some((
-                                    from as usize,
-                                    to as usize,
-                                    crate::vram_home::DESC_PAGE,
-                                ))
-                            })
-                            .collect()
-                    };
+                let took = crate::vkdesc::take_cpu_writes(at, &mut cpu_writes);
+                TAKE_SPLIT[1].fetch_add(
+                    t_part.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let mut out: Vec<(usize, usize, u8)> = if !took {
+                    Vec::new()
+                } else {
+                    cpu_writes
+                        .iter()
+                        .filter_map(|r| {
+                            let (from, to) = (r.start.max(start), r.end.min(end));
+                            (from < to).then_some((
+                                from as usize,
+                                to as usize,
+                                crate::vram_home::DESC_PAGE,
+                            ))
+                        })
+                        .collect()
+                };
                 // Wave 39: if a shader-visible heap straddles into the Vulkan
                 // Class A `MEM_WRITE_WATCH` ring (`VICTORY_VK_RING_HOME=1`),
                 // query hardware PTE dirty pages on the ring overlap via
@@ -1050,9 +1098,14 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
                         }
                         // vk-take-pin-batch: only the heap's overlap is
                         // asked (`take_narrow_on`), not the whole ring.
+                        let t_ring = std::time::Instant::now();
                         query_ring_write_watch(o_from, o_to, !take_narrow_on(), |pf, pt, kind| {
                             out.push((pf, pt, kind));
                         });
+                        TAKE_SPLIT[2].fetch_add(
+                            t_ring.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                     }
                 }
                 out
@@ -1080,7 +1133,8 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
         // A dynamic cursor (chunks of 8 pages, as `drain_bg_batch`): a thread
         // that draws slow pages doesn't hold the rest up.
         let cursor = std::sync::atomic::AtomicUsize::new(0);
-        victory_vk::mem::release::run_parallel(threads, |_tid, _nthreads| {
+        let chunks = || {
+            let t = std::time::Instant::now();
             loop {
                 let lo = cursor.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
                 if lo >= len {
@@ -1088,9 +1142,23 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 }
                 sync_pages(&work[lo..(lo + 8).min(len)]);
             }
-        });
+            PAR_SPLIT[PS_OWN].fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        };
+        if crate::sync_join::on() {
+            crate::sync_join::run(threads, chunks);
+        } else {
+            victory_vk::mem::release::run_parallel(threads, |_tid, _nthreads| chunks());
+        }
     } else {
+        let t = std::time::Instant::now();
         sync_pages(work);
+        PAR_SPLIT[PS_OWN].fetch_add(
+            t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     let pages_ns = t_pages.elapsed().as_nanos() as u64;
     {
@@ -1138,6 +1206,43 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 // vk-take-pin-batch: the ring's drains and key sets made `Big`.
                 let ring_ww = crate::vram_home::ring_ww_line();
                 let kb = crate::vkdesc::KEY_SETS_BIG.swap(0, Relaxed);
+                // vk-sync-page-fast: the take's parts, the pages' thread
+                // time, and the join pool's jobs.
+                let ts: [u64; 5] = std::array::from_fn(|i| TAKE_SPLIT[i].swap(0, Relaxed));
+                let ps: [u64; 5] = std::array::from_fn(|i| PAR_SPLIT[i].swap(0, Relaxed));
+                let jn = crate::sync_join::counts();
+                let cw = victory_mem::Engine::take_cpu_split();
+                tracing::info!(
+                    take_split = %format_args!(
+                        "locks={:.0}ms cpu_watch={:.0}ms ring={:.0}ms written={:.0}ms takes={}",
+                        ts[0] as f64 / 1e6,
+                        ts[1] as f64 / 1e6,
+                        ts[2] as f64 / 1e6,
+                        ts[3] as f64 / 1e6,
+                        ts[4]
+                    ),
+                    cpu_watch_split = %format_args!(
+                        "hash={:.0}ms begin={:.0}ms rearm={:.0}ms finish={:.0}ms protects={} hot_units={}",
+                        cw[0] as f64 / 1e6,
+                        cw[1] as f64 / 1e6,
+                        cw[2] as f64 / 1e6,
+                        cw[3] as f64 / 1e6,
+                        cw[4],
+                        cw[5]
+                    ),
+                    par_split = %format_args!(
+                        "own={:.0}ms bg={:.0}ms/{} help={:.0}ms/{} join={}/{}/{:.0}ms",
+                        ps[PS_OWN] as f64 / 1e6,
+                        ps[PS_BG] as f64 / 1e6,
+                        ps[PS_BG + 1],
+                        ps[PS_HELP] as f64 / 1e6,
+                        ps[PS_HELP + 1],
+                        jn[0],
+                        jn[1],
+                        jn[2] as f64 / 1e6
+                    ),
+                    "vk sync_heaps_vk take/threads (10 s totals)"
+                );
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
