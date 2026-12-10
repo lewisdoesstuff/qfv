@@ -1130,9 +1130,8 @@ pub(crate) fn sync_page_fast(
     let xlat2 = xlat_ok && xlat2_on();
     // T2.1b: texture views too (`VICTORY_VK_XLAT2_TEX`, on with XLAT-2).
     let xlat2_tex = xlat2 && xlat2_tex_on();
-    // vk-desc-micro-opt: a slot holding a texel descriptor takes a kept
-    // buffer translation (the apply rewrites binding 1).
-    let xlat_texel = xlat_texel_on() && b.heap.has_texel_array();
+    // vk-desc-micro-opt: the wide apply (pinned, image and texel slots).
+    let xlat_wide = xlat_wide_now();
     if xlat2 && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
@@ -1144,6 +1143,7 @@ pub(crate) fn sync_page_fast(
     }
     let mut m = SyncMeters {
         cyc_on,
+        variant: usize::from(ab_off() != 0),
         ..SyncMeters::default()
     };
     // B4: plain buffer slots go to the card as ops, pushed at the page's
@@ -1171,21 +1171,23 @@ pub(crate) fn sync_page_fast(
     // prefetches none.
     // vk-desc-micro-opt: the lazy path (CPU path only: B4's card path
     // writes its nulls as before).
-    let lazy_not_ours = !samplers && is_claimed && card.is_none() && desc_lazy_not_ours_on();
+    let ab = ab_off();
+    let lazy_not_ours =
+        !samplers && is_claimed && card.is_none() && desc_lazy_not_ours_on() && ab & AB_LAZY == 0;
     let heap_pf = !samplers;
     let mut shadow_pf = false;
     // vk-desc-micro-opt: with the heap's shadow, binding 1's shadow and the
     // strides table's (the null, buffer and texel writes read them all).
-    let side_pf = heap_pf && sync_side_pf_on();
+    let side_pf = heap_pf && sync_side_pf_on() && ab & AB_SIDE == 0;
     // vk-desc-micro-opt: the record `pf_ahead` slots on, if it changed, has
     // its XLAT-2 entry and its entry's `LIVE` word prefetched (both random
     // reads of tables far past L2; the metas above are sequential).
-    let pf_ahead = if xlat2 { sync_pf_ahead() } else { 0 };
+    let pf_ahead = if xlat2 && ab & AB_PF == 0 { sync_pf_ahead() } else { 0 };
     let pf_end = indices.end;
     if cyc_on {
-        m.page[2] = tsc().wrapping_sub(page_t0);
+        m.page[m.variant][2] = tsc().wrapping_sub(page_t0);
     }
-    for index in indices {
+    'records: for index in indices {
         if cyc_on {
             m.t0 = tsc();
         }
@@ -1361,57 +1363,81 @@ pub(crate) fn sync_page_fast(
             // has nothing for the key.
             let mut missed: Option<usize> = None;
             let mut ask_tex = tex_at && tex_xlat_plain_before(before_raw);
-            if !xlat_ok_before(before_raw, xlat_texel) {
+            let mut ask_buf = xlat_ok_before(before_raw, xlat_wide);
+            if !ask_buf {
                 m.why[why_skip(before_raw)] += 1;
             }
-            if xlat_ok_before(before_raw, xlat_texel) {
-                match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
-                    Ok(x) if crate::descriptor::record_still_names(words) => {
-                        ask_tex = false;
-                        if xlat2_check_due() {
-                            checking = Some(x);
-                        } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
-                            meta.seen.store(fp, Relaxed);
-                            m.x2[xlat2::HITS] += 1;
-                            m.hit(P_XLAT2);
-                            continue;
+            // vk-desc-micro-opt: with the wide apply a slot holding an image
+            // asks the texture cache first (a texture's record over one is
+            // the common case) and the buffer one only if that has nothing
+            // for the key; any other slot asks the buffer cache first.
+            let tex_first = ask_tex && matches!(before_raw & 0x07, 1 | 2);
+            for turn in 0..2 {
+                if (turn == 0) != tex_first {
+                    if !ask_buf {
+                        continue;
+                    }
+                    match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
+                        // A pinned translation is the wide apply's only.
+                        Ok(x) if !xlat_wide && x.raw & HAS_TITLE != 0 => {
+                            ask_tex = false;
+                            missed = Some(xlat2::MISS_BY_WHY);
                         }
-                    }
-                    Ok(_) => {
-                        ask_tex = false;
-                        missed = Some(xlat2::MISS_GONE);
-                    }
-                    Err(why) => {
-                        ask_tex &= why == xlat2::Why::Absent;
-                        missed = Some(why.counter());
-                    }
-                }
-            }
-            if ask_tex {
-                match XLAT2_TEX.lookup::<TexXlat>(at, key, |_, _, _| true) {
-                    Ok(x) if crate::descriptor::record_still_names(words) => {
-                        if xlat2_check_due() {
-                            checking_tex = Some(x);
-                        } else {
-                            match tex_xlat_apply(b, index as u32, words, &x) {
-                                Ok(()) => {
-                                    if before_raw & HAS_STRIDE != 0 {
-                                        b.strides.clear(index as u32);
-                                    }
-                                    meta.seen.store(fp, Relaxed);
-                                    m.x2[xlat2::TEX_HITS] += 1;
-                                    m.hit(P_XLAT2);
-                                    continue;
-                                }
-                                Err(TexMiss::Gone) => m.x2[xlat2::TEX_GONE] += 1,
-                                Err(TexMiss::Stale) => m.x2[xlat2::TEX_STALE] += 1,
-                                Err(TexMiss::Refused) => m.x2[xlat2::TEX_REFUSED] += 1,
+                        Ok(x) if crate::descriptor::record_still_names(words) => {
+                            ask_tex = false;
+                            if xlat2_check_due() {
+                                checking = Some(x);
+                            } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
+                                meta.seen.store(fp, Relaxed);
+                                m.x2[xlat2::HITS] += 1;
+                                m.hit(P_XLAT2);
+                                continue 'records;
                             }
                         }
+                        Ok(_) => {
+                            ask_tex = false;
+                            missed = Some(xlat2::MISS_GONE);
+                        }
+                        Err(why) => {
+                            ask_tex &= why == xlat2::Why::Absent;
+                            missed = Some(why.counter());
+                        }
                     }
-                    Ok(_) => m.x2[xlat2::TEX_GONE] += 1,
-                    Err(xlat2::Why::Busy) => m.x2[xlat2::TEX_BUSY] += 1,
-                    Err(_) => {}
+                } else {
+                    if !ask_tex {
+                        continue;
+                    }
+                    // Asked first: the buffer cache only if this has
+                    // nothing kept for the key.
+                    let mut absent = false;
+                    match XLAT2_TEX.lookup::<TexXlat>(at, key, |_, _, _| true) {
+                        Ok(x) if crate::descriptor::record_still_names(words) => {
+                            if xlat2_check_due() {
+                                checking_tex = Some(x);
+                            } else {
+                                match tex_xlat_apply(b, index as u32, words, &x) {
+                                    Ok(()) => {
+                                        if before_raw & HAS_STRIDE != 0 {
+                                            b.strides.clear(index as u32);
+                                        }
+                                        meta.seen.store(fp, Relaxed);
+                                        m.x2[xlat2::TEX_HITS] += 1;
+                                        m.hit(P_XLAT2);
+                                        continue 'records;
+                                    }
+                                    Err(TexMiss::Gone) => m.x2[xlat2::TEX_GONE] += 1,
+                                    Err(TexMiss::Stale) => m.x2[xlat2::TEX_STALE] += 1,
+                                    Err(TexMiss::Refused) => m.x2[xlat2::TEX_REFUSED] += 1,
+                                }
+                            }
+                        }
+                        Ok(_) => m.x2[xlat2::TEX_GONE] += 1,
+                        Err(xlat2::Why::Busy) => m.x2[xlat2::TEX_BUSY] += 1,
+                        Err(_) => absent = true,
+                    }
+                    if tex_first && !absent {
+                        ask_buf = false;
+                    }
                 }
             }
             if let Some(c) = missed {
@@ -1421,8 +1447,9 @@ pub(crate) fn sync_page_fast(
         } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
             let owner = std::sync::Arc::as_ptr(s) as usize;
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
-            if xlat_ok_before(before_raw, xlat_texel)
+            if xlat_ok_before(before_raw, xlat_wide)
                 && let Ok(Some(x)) = XLAT.try_with(|c| c.borrow().get(owner, key))
+                && (xlat_wide || x.raw & HAS_TITLE == 0)
                 && crate::descriptor::record_still_names(words)
                 && xlat_apply(b, index as u32, &meta.kind, before_raw, &x)
             {
@@ -1545,9 +1572,10 @@ pub(crate) fn sync_page_fast(
     drop(_wc);
     if cyc_on {
         let now = tsc();
-        m.page[0] = 1;
-        m.page[1] = now.wrapping_sub(page_t0);
-        m.page[3] = now.wrapping_sub(settle_t0);
+        let v = m.variant;
+        m.page[v][0] = 1;
+        m.page[v][1] = now.wrapping_sub(page_t0);
+        m.page[v][3] = now.wrapping_sub(settle_t0);
     }
     if xlat_hits | xlat_fills != 0 {
         XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
@@ -1566,6 +1594,64 @@ pub(crate) fn sync_page_fast(
     (unch_n, chg_n)
 }
 
+// ---- vk-desc-micro-opt: the sync's interleaved A/B -------------------------
+//
+// `VICTORY_VK_SYNC_AB=<mask>` (release builds too; unset or 0: off): each
+// thread's `sync_pages` runs alternate between the switches as set and the
+// mask's switches forced off, and the path meter (`VICTORY_VK_SYNC_PATH_CYC
+// =1`) keeps the two apart: one run, one load, one scene. Every switch here
+// leaves state either variant reads correctly (they are all choices
+// between two correct ways to write a slot).
+
+/// The lazy not-ours path ([`desc_lazy_not_ours_on`]).
+const AB_LAZY: u8 = 1;
+/// The wide XLAT-2 apply ([`xlat2_wide_on`]).
+const AB_WIDE: u8 = 2;
+/// The look-ahead prefetch ([`sync_pf_ahead`]).
+const AB_PF: u8 = 4;
+/// The side shadows' prefetch ([`sync_side_pf_on`]).
+const AB_SIDE: u8 = 8;
+/// The write-combined batch over a run ([`wc_run_on`]).
+const AB_RUN: u8 = 16;
+
+fn sync_ab_mask() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_AB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+std::thread_local! {
+    /// This thread's current run: the switches forced off, and its turn.
+    static SYNC_AB: std::cell::Cell<(u8, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The switches forced off in this thread's current sync run.
+#[inline]
+fn ab_off() -> u8 {
+    SYNC_AB.try_with(|c| c.get().0).unwrap_or(0)
+}
+
+/// A new run's variant: every other run of the thread has the mask's
+/// switches off. Returns them.
+fn ab_pick() -> u8 {
+    let mask = sync_ab_mask();
+    if mask == 0 {
+        return 0;
+    }
+    SYNC_AB
+        .try_with(|c| {
+            let (_, n) = c.get();
+            let off = if n & 1 == 1 { mask } else { 0 };
+            c.set((off, n + 1));
+            off
+        })
+        .unwrap_or(0)
+}
+
 /// `VICTORY_VK_DESC_WC_RUN` (default on; `0`: a batch a page only, as
 /// before): [`wc_run`] opens one write-combined batch over a whole
 /// `sync_pages` run.
@@ -1576,7 +1662,7 @@ fn wc_run_on() -> bool {
 
 /// Since the last split line: TSC cycles of the run batches' settles (the
 /// path meter's switch).
-static RUN_SETTLE_CYC: AtomicU64 = AtomicU64::new(0);
+static RUN_SETTLE_CYC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// vk-desc-micro-opt: a write-combined batch over a run of pages
 /// (`descriptor::sync_pages`): the pages' own batches are inert inside it
@@ -1585,25 +1671,30 @@ static RUN_SETTLE_CYC: AtomicU64 = AtomicU64::new(0);
 /// drops at the run's end (before the submission that reads them, as each
 /// page's did). Run 1931: a page's settle was ~8.3k TSC cycles, ~7% of the
 /// sync. Inert with the switch off or no backend.
-pub(crate) struct WcRun(Option<victory_vk::desc::heap::WcBatch<'static>>);
+/// It also picks the run's A/B variant (`VICTORY_VK_SYNC_AB`).
+pub(crate) struct WcRun(Option<victory_vk::desc::heap::WcBatch<'static>>, usize);
 
 pub(crate) fn wc_run() -> WcRun {
+    let off = ab_pick();
     WcRun(
-        wc_run_on()
+        (wc_run_on() && off & AB_RUN == 0)
             .then(active)
             .flatten()
             .map(|b| b.heap.wc_batch_with(Some(&b.strides))),
+        usize::from(off != 0),
     )
 }
 
 impl Drop for WcRun {
     fn drop(&mut self) {
-        let Some(batch) = self.0.take() else { return };
-        if sync_cyc_on() {
-            let t0 = tsc();
-            drop(batch);
-            RUN_SETTLE_CYC.fetch_add(tsc().wrapping_sub(t0), Relaxed);
+        if let Some(batch) = self.0.take() {
+            if sync_cyc_on() {
+                let t0 = tsc();
+                drop(batch);
+                RUN_SETTLE_CYC[self.1].fetch_add(tsc().wrapping_sub(t0), Relaxed);
+            }
         }
+        let _ = SYNC_AB.try_with(|c| c.set((0, c.get().1)));
     }
 }
 
@@ -2213,14 +2304,18 @@ struct SyncMeters {
     paths: [u64; N_PATHS],
     x2: [u64; xlat2::N_COUNTS],
     /// vk-desc-micro-opt (`VICTORY_VK_SYNC_PATH_CYC=1`): TSC cycles of each
-    /// path's records, from the top of the record's iteration to its path.
-    cyc: [u64; N_PATHS],
+    /// path's records, from the top of the record's iteration to its path,
+    /// and their count, by A/B variant (`VICTORY_VK_SYNC_AB`; 0 without).
+    cyc: [[u64; N_PATHS]; 2],
+    cyc_n: [[u64; N_PATHS]; 2],
     /// `[pages, whole call, prologue, write-combined settle + card close]`
-    /// cycles of the pages (the same switch).
-    page: [u64; PAGE_CYC_N],
+    /// cycles of the pages (the same switch), by variant.
+    page: [[u64; PAGE_CYC_N]; 2],
     /// The current record's start (TSC), while metering.
     t0: u64,
     cyc_on: bool,
+    /// This page's A/B variant (1: the mask's switches off).
+    variant: usize,
     /// vk-desc-micro-opt: why slow-path records did not use or fill XLAT-2
     /// ([`WHY_NAMES`]).
     why: [u64; WHY_N],
@@ -2289,7 +2384,8 @@ impl SyncMeters {
     fn hit(&mut self, p: usize) {
         self.paths[p] += 1;
         if self.cyc_on {
-            self.cyc[p] += tsc().wrapping_sub(self.t0);
+            self.cyc[self.variant][p] += tsc().wrapping_sub(self.t0);
+            self.cyc_n[self.variant][p] += 1;
         }
     }
 }
@@ -2316,45 +2412,59 @@ fn sync_cyc_on() -> bool {
 
 const PAGE_CYC_N: usize = 4;
 /// Since the last split line: TSC cycles by [`CHG_PATHS`].
-pub(crate) static CHG_PATH_CYC: [AtomicU64; N_PATHS] = [const { AtomicU64::new(0) }; N_PATHS];
+pub(crate) static CHG_PATH_CYC: [[AtomicU64; N_PATHS]; 2] =
+    [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
 /// Since the last split line: [`SyncMeters::page`] summed.
-pub(crate) static PAGE_CYC: [AtomicU64; PAGE_CYC_N] = [const { AtomicU64::new(0) }; PAGE_CYC_N];
+pub(crate) static PAGE_CYC: [[AtomicU64; PAGE_CYC_N]; 2] =
+    [const { [const { AtomicU64::new(0) }; PAGE_CYC_N] }; 2];
 
 /// The path meter's line (`VICTORY_VK_SYNC_PATH_CYC=1`; nothing while off):
 /// mean TSC cycles a record of each path (with the counts the meter saw),
 /// and the pages' mean parts.
 pub(crate) fn sync_cyc_line() -> Option<String> {
-    let cyc: [u64; N_PATHS] = std::array::from_fn(|i| CHG_PATH_CYC[i].swap(0, Relaxed));
-    let page: [u64; PAGE_CYC_N] = std::array::from_fn(|i| PAGE_CYC[i].swap(0, Relaxed));
-    if page[0] == 0 {
-        return None;
+    let mut out = Vec::new();
+    for v in 0..2 {
+        let cyc: [u64; N_PATHS] = std::array::from_fn(|i| CHG_PATH_CYC[v][i].swap(0, Relaxed));
+        let page: [u64; PAGE_CYC_N] = std::array::from_fn(|i| PAGE_CYC[v][i].swap(0, Relaxed));
+        let n: [u64; N_PATHS] = std::array::from_fn(|i| CYC_PATH_N[v][i].swap(0, Relaxed));
+        let run = RUN_SETTLE_CYC[v].swap(0, Relaxed);
+        if page[0] == 0 {
+            continue;
+        }
+        let parts: Vec<String> = CHG_PATHS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name}={}/{}", cyc[i] / n[i].max(1), n[i]))
+            .collect();
+        let slots: u64 = n.iter().sum();
+        let loop_cyc: u64 = cyc.iter().sum();
+        out.push(format!(
+            "{}per_record=[{}] pages={} per_page=whole+run:{} whole:{} prologue:{} settle:{} run_settle:{} records:{} slots_per_page={:.1} total_mcyc={}",
+            if sync_ab_mask() == 0 {
+                ""
+            } else if v == 0 {
+                "AB on: "
+            } else {
+                "AB off: "
+            },
+            parts.join(" "),
+            page[0],
+            (page[1] + run) / page[0],
+            page[1] / page[0],
+            page[2] / page[0],
+            page[3] / page[0],
+            run / page[0],
+            loop_cyc / page[0],
+            slots as f64 / page[0] as f64,
+            (page[1] + run) / 1_000_000,
+        ));
     }
-    let n: [u64; N_PATHS] = std::array::from_fn(|i| CYC_PATH_N[i].swap(0, Relaxed));
-    let parts: Vec<String> = CHG_PATHS
-        .iter()
-        .enumerate()
-        .map(|(i, name)| format!("{name}={}/{}", cyc[i] / n[i].max(1), n[i]))
-        .collect();
-    let slots: u64 = n.iter().sum();
-    let loop_cyc: u64 = cyc.iter().sum();
-    let run = RUN_SETTLE_CYC.swap(0, Relaxed);
-    Some(format!(
-        "per_record=[{}] pages={} per_page=whole:{} prologue:{} settle:{} run_settle:{} records:{} slots_per_page={:.1} total_mcyc={}",
-        parts.join(" "),
-        page[0],
-        page[1] / page[0],
-        page[2] / page[0],
-        page[3] / page[0],
-        run / page[0],
-        loop_cyc / page[0],
-        slots as f64 / page[0] as f64,
-        (page[1] + run) / 1_000_000,
-    ))
+    (!out.is_empty()).then(|| out.join(" | "))
 }
 
 /// The record counts the cycle meter saw (its own: [`CHG_PATH_COUNTS`]
 /// counts with the meter off too).
-static CYC_PATH_N: [AtomicU64; N_PATHS] = [const { AtomicU64::new(0) }; N_PATHS];
+static CYC_PATH_N: [[AtomicU64; N_PATHS]; 2] = [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
 
 std::thread_local! {
     static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
@@ -2375,27 +2485,32 @@ fn flush_meters(m: &SyncMeters) {
             *a += v;
         }
         if m.cyc_on {
-            for (a, v) in acc.cyc.iter_mut().zip(m.cyc) {
-                *a += v;
-            }
-            for (a, v) in acc.page.iter_mut().zip(m.page) {
-                *a += v;
+            for v in 0..2 {
+                for (a, x) in acc.cyc[v].iter_mut().zip(m.cyc[v]) {
+                    *a += x;
+                }
+                for (a, x) in acc.cyc_n[v].iter_mut().zip(m.cyc_n[v]) {
+                    *a += x;
+                }
+                for (a, x) in acc.page[v].iter_mut().zip(m.page[v]) {
+                    *a += x;
+                }
             }
             acc.cyc_on = true;
         }
         since += n.max(1);
         if since >= 1 << 16 {
             if acc.cyc_on {
-                for ((g, gn), (a, p)) in CHG_PATH_CYC
-                    .iter()
-                    .zip(&CYC_PATH_N)
-                    .zip(acc.cyc.iter_mut().zip(&acc.paths))
-                {
-                    g.fetch_add(std::mem::take(a), Relaxed);
-                    gn.fetch_add(*p, Relaxed);
-                }
-                for (g, a) in PAGE_CYC.iter().zip(&mut acc.page) {
-                    g.fetch_add(std::mem::take(a), Relaxed);
+                for v in 0..2 {
+                    for (g, a) in CHG_PATH_CYC[v].iter().zip(&mut acc.cyc[v]) {
+                        g.fetch_add(std::mem::take(a), Relaxed);
+                    }
+                    for (g, a) in CYC_PATH_N[v].iter().zip(&mut acc.cyc_n[v]) {
+                        g.fetch_add(std::mem::take(a), Relaxed);
+                    }
+                    for (g, a) in PAGE_CYC[v].iter().zip(&mut acc.page[v]) {
+                        g.fetch_add(std::mem::take(a), Relaxed);
+                    }
                 }
             }
             for (g, a) in CHG_PATH_COUNTS.iter().zip(&mut acc.paths) {
@@ -2598,78 +2713,69 @@ fn xlat_plain_before(before_raw: u8) -> bool {
         && !matches!(before_raw & 0x07, 1 | 2)
 }
 
-/// vk-desc-micro-opt: `VICTORY_VK_XLAT2_TEXEL` (default on; `0`: off, as
-/// before). Typed buffer views written as a storage descriptor (binding 0)
-/// plus a texel one (binding 1, the r1v texel array) are kept as an
-/// [`Xlat`] too ([`Xlat::both`]), and a slot whose kind byte says it holds
-/// a texel descriptor takes a kept translation ([`xlat_ok_before`]): the
-/// apply writes binding 1 as the full path would (the new texel descriptor,
-/// or the texel null). Run 1927: of ~15M slow-path records / 10 s, 8M left
-/// nothing to keep, and ~6.5M never asked the cache as their slot held a
-/// texel descriptor before.
-fn xlat_texel_on() -> bool {
+/// vk-desc-micro-opt: `VICTORY_VK_XLAT2_WIDE` (default on; `0`: off, as
+/// before). Run 1932 (`sync_why`): of the slow path's buffer records, ~3M
+/// / 10 s were not kept because they pin their title range (class B), and
+/// ~2.1M + ~1.5M never asked the cache because the slot pinned one or held
+/// an image. With this the cache keeps pinned translations and its apply
+/// takes a slot that pins a range, holds an image or a texel descriptor:
+/// it does what the full path does for those ([`xlat_apply`]).
+fn xlat2_wide_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_XLAT2_TEXEL").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_XLAT2_WIDE").map_or(true, |v| v.trim() != "0"))
 }
 
-/// [`xlat_plain_before`] for the sync's own caches (XLAT, XLAT-2), whose
-/// apply also writes binding 1: with [`xlat_texel_on`] a slot holding a
-/// texel descriptor qualifies. (B4's card path keeps
+/// [`xlat2_wide_on`] for this sync run (off in the A/B's off runs).
+#[inline]
+fn xlat_wide_now() -> bool {
+    xlat2_wide_on() && ab_off() & AB_WIDE == 0
+}
+
+/// [`xlat_plain_before`] for the sync's own caches (XLAT, XLAT-2): with
+/// `wide`, a slot that pins a title range, names an image or holds a texel
+/// descriptor qualifies too ([`xlat_apply`] lets go of them). A BDA record
+/// or an acceleration structure never does. (B4's card path keeps
 /// [`xlat_plain_before`]: it writes binding 0 only.)
 #[inline]
-fn xlat_ok_before(before_raw: u8, texel: bool) -> bool {
-    xlat_plain_before(if texel { before_raw & !HAS_TEXEL } else { before_raw })
-}
-
-impl Xlat {
-    /// Whether this is a typed view written to both bindings: `desc` is its
-    /// texel descriptor (binding 1), and binding 0 takes the storage
-    /// descriptor of the same range ([`Self::binding0`]).
-    #[inline]
-    fn both(&self) -> bool {
-        self.raw & HAS_TEXEL != 0
-    }
-
-    /// The descriptor binding 0 takes.
-    #[inline]
-    fn binding0(&self) -> BufferDesc {
-        match self.desc {
-            BufferDesc::Texel {
-                address,
-                len,
-                writable,
-                ..
-            } if self.both() => BufferDesc::Storage {
-                address,
-                len,
-                writable,
-            },
-            d => d,
-        }
+fn xlat_ok_before(before_raw: u8, wide: bool) -> bool {
+    if wide {
+        before_raw & (HAS_REC | HAS_ACCEL) == 0
+    } else {
+        xlat_plain_before(before_raw)
     }
 }
 
-/// Writes `x` into view slot `slot` (kind byte `before_raw`, plain), as
-/// [`write_view`] would for its record. False: the heap refused it (the
+/// Writes `x` into view slot `slot` (kind byte `before_raw`, which
+/// [`xlat_ok_before`] took), as [`write_view_out`] would for its record:
+/// a slot that named an image lets go of it first ([`leave_image`], before
+/// the store), a pinned translation pins its title range and a slot that
+/// pinned one lets go of it ([`put_buffer_fast`]), a texel descriptor is
+/// nulled, the strides entry set or cleared. False: the heap refused it (the
 /// slot is left to the slow path).
 #[inline]
 fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &Xlat) -> bool {
-    match b
-        .heap
-        .write_buffer_fast(&b.dev, slot, &x.binding0(), None, false, false)
-    {
-        Ok(_) => count(WRITTEN, 1),
-        Err(_) => return false,
-    }
-    // Binding 1, as `write_view_out` leaves it: the typed view's texel
-    // descriptor, or the texel null over one the slot held.
-    if x.both() {
-        if b.heap.write_texel(&b.dev, slot, Some(&x.desc)).is_err() {
+    let before = kind_from(before_raw);
+    let was_image = before.is_some_and(is_image_kind);
+    let had_title = before_raw & HAS_TITLE != 0;
+    let pin = (x.raw & HAS_TITLE != 0).then(|| Range::new(x.title, x.card().1));
+    if was_image || had_title || pin.is_some() {
+        if was_image {
+            leave_image(b, slot, before);
+        }
+        if !put_buffer_fast(b, slot, &x.desc, pin, was_image, had_title) {
             return false;
         }
-        count(TEXELS, 1);
-    } else if before_raw & HAS_TEXEL != 0 && b.heap.write_texel(&b.dev, slot, None).is_err() {
-        return false;
+    } else {
+        match b
+            .heap
+            .write_buffer_fast(&b.dev, slot, &x.desc, None, false, false)
+        {
+            Ok(_) => count(WRITTEN, 1),
+            Err(_) => return false,
+        }
+    }
+    if before_raw & HAS_TEXEL != 0 && b.heap.has_texel_array() {
+        let _ = b.heap.write_texel(&b.dev, slot, None);
     }
     if x.raw & HAS_STRIDE != 0 {
         b.strides.set(slot, x.stride, x.address);
@@ -5418,8 +5524,10 @@ fn write_view_out(
     tex_out: Option<&mut Option<TexXlat>>,
 ) -> usize {
     let mut tex_kept: Option<TexXlat> = None;
-    // The descriptor written, when no title range was pinned for it.
+    // The descriptor written, when no title range was pinned for it (or,
+    // with the wide apply, when one was).
     let mut plain_desc: Option<BufferDesc> = None;
+    let keep_pinned = out.is_some() && xlat_wide_now();
     let t = table(false);
     // `kinds` covers the title's slots only, so the null slot past them
     // (r1u) is never written here.
@@ -5548,7 +5656,9 @@ fn write_view_out(
                             .then_some(Range::new(address, len));
                         pinned = pin.is_some();
                         let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                        if ok && !pinned {
+                        // vk-desc-micro-opt: a pinned one is kept for the
+                        // wide apply (its kind byte says it pins).
+                        if ok && (!pinned || keep_pinned) {
                             plain_desc = Some(desc);
                         }
                         ok
@@ -5637,7 +5747,9 @@ fn write_view_out(
                             .then_some(Range::new(address, len));
                         pinned = pin.is_some();
                         let ok = put_buffer_fast(b, index, &desc, pin, was_image, had_title);
-                        if ok && !pinned {
+                        // vk-desc-micro-opt: a pinned one is kept for the
+                        // wide apply (its kind byte says it pins).
+                        if ok && (!pinned || keep_pinned) {
                             plain_desc = Some(desc);
                         }
                         ok
@@ -5757,32 +5869,9 @@ fn write_view_out(
     {
         *tex_out = Some(x);
     }
-    // vk-desc-micro-opt: a typed view in both bindings is kept too, as its
-    // texel descriptor (`Xlat::both`), when binding 0's storage descriptor
-    // names the same range.
     let kept = match (plain_desc, texel) {
         (Some(desc), None) if flags & !HAS_STRIDE == 0 => Some(desc),
-        (
-            Some(BufferDesc::Storage {
-                address,
-                len,
-                writable,
-            }),
-            Some(
-                t @ BufferDesc::Texel {
-                    address: ta,
-                    len: tl,
-                    writable: tw,
-                    ..
-                },
-            ),
-        ) if xlat_texel_on()
-            && flags & !(HAS_STRIDE | HAS_TEXEL) == 0
-            && has_texel
-            && (ta, tl, tw) == (address, len, writable) =>
-        {
-            Some(t)
-        }
+        (Some(desc), None) if keep_pinned && flags & !(HAS_STRIDE | HAS_TITLE) == 0 => Some(desc),
         _ => None,
     };
     if let (Some(out), Some(desc), None) = (out, kept, b.bda.as_ref())
@@ -6590,64 +6679,62 @@ mod tests {
         assert_eq!(m.x2[xlat2::BAD_BY_KIND + 3], 1, "none from the full path");
     }
 
-    // vk-desc-micro-opt: a typed view in both bindings (r1v) is kept as its
-    // texel descriptor with HAS_TEXEL in its kind byte: it packs whole,
-    // binding 0 takes the storage descriptor of the same range, and a
-    // binding-0-only texel view (no texel array) stays a texel descriptor.
-    // A slot holding a texel descriptor takes a kept translation only with
-    // the texel apply (the card path's check is unchanged).
+    // vk-desc-micro-opt: a pinned buffer translation (class B: its kind byte
+    // says it pins) packs whole with its pin flag; the wide check takes a
+    // slot that pins a range, names an image or holds a texel descriptor,
+    // never one with a BDA record or an acceleration structure, and the
+    // plain check (B4's card path) is unchanged.
     #[test]
-    fn vk_cpu_xlat2_keeps_typed_views_of_both_bindings() {
+    fn vk_cpu_xlat2_wide_keeps_pinned_and_takes_more_slots() {
         use xlat2::{At, DenseXlat, Pack};
         let title = 0x3_0000_2000u64;
-        let texel = BufferDesc::Texel {
-            address: 0xAE_0000,
-            len: 2048,
-            format: vk::Format::R32_UINT,
-            writable: true,
-        };
-        let both = Xlat {
-            desc: texel,
-            raw: code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE,
+        let pinned = Xlat {
+            desc: BufferDesc::Storage {
+                address: 0xAE_0000,
+                len: 2048,
+                writable: false,
+            },
+            raw: code(NullKind::Storage) | HAS_TITLE | HAS_STRIDE,
             stride: 4,
             address: title,
             title,
         };
-        assert!(both.both());
-        assert_eq!(
-            both.binding0(),
-            BufferDesc::Storage {
-                address: 0xAE_0000,
-                len: 2048,
-                writable: true,
-            }
-        );
-        let (s, l, w) = both.pack().expect("packs");
-        assert_eq!(Xlat::unpack(s, l, w), Some(both));
+        let (s, l, w) = pinned.pack().expect("packs");
+        assert_eq!((s, l), (title, 2048), "the pin's range is the span");
+        assert_eq!(Xlat::unpack(s, l, w), Some(pinned));
         let c = DenseXlat::new();
-        assert!(c.put(At::Dense(9), 9, 1, &both));
-        assert_eq!(c.get(At::Dense(9), 9, |_, _, _| true), Some(both));
-        let only = Xlat {
-            raw: code(NullKind::StorageTexel) | HAS_STRIDE,
-            ..both
-        };
-        assert!(!only.both());
-        assert_eq!(only.binding0(), texel);
-        let held = code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE;
-        assert!(xlat_ok_before(held, true));
-        assert!(!xlat_ok_before(held, false));
-        assert!(!xlat_plain_before(held), "the card path's check");
-        for flag in [HAS_TITLE, HAS_REC, HAS_ACCEL] {
-            assert!(!xlat_ok_before(held | flag, true), "{flag:#x}");
+        assert!(c.put(At::Dense(9), 9, 1, &pinned));
+        assert_eq!(c.get(At::Dense(9), 9, |_, _, _| true), Some(pinned));
+        for before in [
+            0,
+            code(NullKind::Storage) | HAS_TITLE,
+            code(NullKind::Uniform) | HAS_TITLE,
+            code(NullKind::SampledImage),
+            code(NullKind::StorageImage) | HAS_TITLE,
+            code(NullKind::Storage) | HAS_TEXEL | HAS_STRIDE,
+        ] {
+            assert!(xlat_ok_before(before, true), "{before:#x}");
         }
-        assert!(!xlat_ok_before(code(NullKind::SampledImage) | HAS_TEXEL, true));
+        for flag in [HAS_REC, HAS_ACCEL] {
+            assert!(!xlat_ok_before(code(NullKind::Storage) | flag, true), "{flag:#x}");
+            assert!(!xlat_ok_before(code(NullKind::SampledImage) | flag, true), "{flag:#x}");
+        }
+        for before in [
+            code(NullKind::Storage) | HAS_TITLE,
+            code(NullKind::SampledImage),
+            code(NullKind::Storage) | HAS_TEXEL,
+        ] {
+            assert!(!xlat_ok_before(before, false), "{before:#x}");
+            assert!(!xlat_plain_before(before), "{before:#x}");
+        }
+        assert!(xlat_ok_before(code(NullKind::Storage) | HAS_STRIDE, false));
         // Why a slow-path record skipped or did not fill the cache.
-        assert_eq!(why_skip(held), 0);
+        assert_eq!(why_skip(code(NullKind::Storage) | HAS_TEXEL), 0);
         assert_eq!(why_skip(code(NullKind::Storage) | HAS_TITLE | HAS_TEXEL), 1);
         assert_eq!(why_skip(code(NullKind::StorageImage)), 2);
         assert_eq!(why_skip(code(NullKind::Storage) | HAS_REC), 3);
         assert_eq!(why_unkept(0, code(NullKind::Uniform)), 4);
-        assert_eq!(why_unkept(1, held), 5);
+        assert_eq!(why_unkept(1, code(NullKind::Storage) | HAS_TEXEL), 5);
         assert_eq!(why_unkept(1, code(NullKind::Storage) | HAS_TITLE), 6);
         assert_eq!(why_unkept(0, code(NullKind::Uniform) | HAS_TITLE), 6);
         assert_eq!(why_unkept(1, code(NullKind::Storage)), 7);
