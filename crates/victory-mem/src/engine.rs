@@ -507,6 +507,25 @@ enum Spot {
     InPlace,
 }
 
+/// vk-sync-page-fast: `take_cpu_writes`'s parts ([`Engine::take_cpu_split`]).
+static CPU_TAKE_SPLIT: [StdAtomicU64; 9] = [const { StdAtomicU64::new(0) }; 9];
+
+/// A parallel runner for the CPU watch's hashing ([`Engine::set_par_runner`]).
+pub type ParRunner = fn(&(dyn Fn() + Sync));
+static PAR_RUNNER: OnceLock<ParRunner> = OnceLock::new();
+/// Fewest units hashed in parallel, and units a thread takes at a time.
+const PAR_HASH_MIN: usize = 64;
+const PAR_HASH_STEP: usize = 16;
+
+/// `VICTORY_VK_WATCH_REARM_SOME` (default on; `0`: a take's re-arm holds
+/// all 64 protect shards, as before).
+fn watch_rearm_some() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_WATCH_REARM_SOME").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 /// Wave 14: `[write_ns, fetch_ns, write_cnt, fetch_cnt]` in `on_touch`.
 static ON_TOUCH_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -2201,36 +2220,92 @@ impl Engine {
         if w.0 == 0 {
             return;
         }
+        let t0 = std::time::Instant::now();
         // 1: hash the open units, with no lock held.
         let Some(hot) = self.guards.watch_hot(w.0) else {
             return;
         };
-        let hashes = self.hash_units(&hot.units);
+        let hashes = self.hash_units_par(&hot.units);
         let hashed = hashes.iter().filter(|h| h.1.is_some()).count() as u64;
+        let t1 = std::time::Instant::now();
         // 2: decide and re-arm, a chunk at a time.
         let Some(mut take) = self.guards.watch_take_begin(w.0, hot.epoch, hashes, hashed) else {
             return;
         };
+        let t2 = std::time::Instant::now();
+        let mut ops_n = 0u64;
+        let (mut lock_ns, mut vp_ns, mut fallbacks) = (0u64, 0u64, 0u64);
+        let some = watch_rearm_some();
         loop {
-            let more = {
+            let more = 'chunk: {
+                // vk-sync-page-fast: only the protect shards of the chunk's
+                // pages (a chunk's 128 units are a few 64 KiB pages), not
+                // all 64: the title's fault handlers hold single shards, and
+                // every take waited for all of them (`rearm` in run 1905:
+                // ~200 µs a take for ~16 protect calls).
+                if some {
+                    let Some(pages) = self.guards.watch_take_chunk_pages(&take) else {
+                        return;
+                    };
+                    let t_lock = std::time::Instant::now();
+                    if let Some((_held, mask)) = self.lock_protect_some(&pages) {
+                        lock_ns += t_lock.elapsed().as_nanos() as u64;
+                        let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
+                        match self.guards.watch_take_chunk_held(&mut take, &held) {
+                            None => return,
+                            Some(Some((ops, more))) => {
+                                ops_n += ops.len() as u64;
+                                let t_vp = std::time::Instant::now();
+                                protector.protect_as(Vp::Watch, &ops);
+                                vp_ns += t_vp.elapsed().as_nanos() as u64;
+                                break 'chunk more;
+                            }
+                            // A unit's page moved since: all the shards.
+                            Some(None) => fallbacks += 1,
+                        }
+                    }
+                }
+                let t_lock = std::time::Instant::now();
                 let _p = self.lock_protect_all();
+                lock_ns += t_lock.elapsed().as_nanos() as u64;
                 let Some((ops, more)) = self.guards.watch_take_chunk(&mut take) else {
                     return;
                 };
+                ops_n += ops.len() as u64;
+                let t_vp = std::time::Instant::now();
                 protector.protect_as(Vp::Watch, &ops);
+                vp_ns += t_vp.elapsed().as_nanos() as u64;
                 more
             };
             if !more {
                 break;
             }
         }
+        let t3 = std::time::Instant::now();
         // 3: look again at what was kept open or re-guarded, after the
         // re-arms, then report.
         let Some(late_units) = self.guards.watch_resolve(&mut take) else {
             return;
         };
-        let late = self.hash_units(&late_units);
+        let late = self.hash_units_par(&late_units);
         self.guards.watch_take_finish(take, &late, out);
+        let t4 = std::time::Instant::now();
+        for (i, ns) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
+            CPU_TAKE_SPLIT[i].fetch_add(ns.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        CPU_TAKE_SPLIT[4].fetch_add(ops_n, std::sync::atomic::Ordering::Relaxed);
+        CPU_TAKE_SPLIT[5].fetch_add(hot.units.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        for (i, v) in [(6, lock_ns), (7, vp_ns), (8, fallbacks)] {
+            CPU_TAKE_SPLIT[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// vk-sync-page-fast: [`Self::take_cpu_writes`]'s parts since the last
+    /// call, `[hash ns, begin ns, re-arm ns (protect lock + calls), resolve
+    /// and finish ns, protect ops, hot units hashed, re-arm's protect-lock
+    /// wait ns, its protect calls' ns, chunks that fell back to all shards]`.
+    pub fn take_cpu_split() -> [u64; 9] {
+        std::array::from_fn(|i| CPU_TAKE_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The exact counters of the CPU watches.
@@ -2533,6 +2608,84 @@ impl Engine {
     /// Hashes 4 KiB units of title memory through the page bytes
     /// (`(unit id, page, offset in page)`, a unit whose page has no bytes
     /// gets `None`). No engine lock may be held ([`PageBytes`]).
+    /// vk-sync-page-fast: [`Self::hash_units`] over the threads of the
+    /// runner registered with [`Engine::set_par_runner`] (the CPU watch's
+    /// take on the submit thread: ~250 hot units, ~1 MB, a take in run
+    /// 1905, 94 ms per 10 s). Few units, or no runner: one thread.
+    fn hash_units_par(&self, units: &[(u32, PhysPage, u32)]) -> Vec<(u32, Option<u64>)> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let Some(run) = PAR_RUNNER.get().copied() else {
+            return self.hash_units(units);
+        };
+        if units.len() < PAR_HASH_MIN {
+            return self.hash_units(units);
+        }
+        let mut pages: Vec<PhysPage> = units.iter().map(|u| u.1).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let n = units.len();
+        let hashes: Vec<StdAtomicU64> = (0..n).map(|_| StdAtomicU64::new(0)).collect();
+        let has: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let mut called = false;
+        /// The pages' pointers, shared with the runner's threads for the
+        /// length of the `with_page_bytes` call that gave them.
+        struct Ptrs<'a>(&'a [Option<std::ptr::NonNull<u8>>]);
+        // SAFETY: the pointers are only read (as addresses of bytes that
+        // stay mapped until `with_page_bytes` returns, which is after the
+        // runner has returned and every thread it lent has left the job).
+        unsafe impl Sync for Ptrs<'_> {}
+        impl Ptrs<'_> {
+            fn get(&self, k: usize) -> Option<std::ptr::NonNull<u8>> {
+                self.0.get(k).copied().flatten()
+            }
+        }
+        self.with_page_bytes(&pages, &mut |ptrs| {
+            called = true;
+            let ptrs = Ptrs(ptrs);
+            let cursor = AtomicUsize::new(0);
+            let job = || {
+                loop {
+                    let lo = cursor.fetch_add(PAR_HASH_STEP, Relaxed);
+                    if lo >= n {
+                        break;
+                    }
+                    for k in lo..(lo + PAR_HASH_STEP).min(n) {
+                        let (_, page, off) = units[k];
+                        let Some(p) = pages.binary_search(&page).ok().and_then(|x| ptrs.get(x))
+                        else {
+                            continue;
+                        };
+                        // SAFETY: as `hash_units`: `PAGE` bytes from `p` are the
+                        // page's, live for the `with_page_bytes` call; the
+                        // unit is inside the page.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(p.as_ptr().add(off as usize), UNIT as usize)
+                        };
+                        hashes[k].store(crate::guard::hash_unit(bytes), Relaxed);
+                        has[k].store(true, Relaxed);
+                    }
+                }
+            };
+            run(&job);
+        });
+        // A source that never called back leaves the units unhashed.
+        units
+            .iter()
+            .enumerate()
+            .map(|(k, u)| {
+                let h = (called && has[k].load(Relaxed)).then(|| hashes[k].load(Relaxed));
+                (u.0, h)
+            })
+            .collect()
+    }
+
+    /// vk-sync-page-fast: the CPU watch's take hashes its hot units through
+    /// `run` (which runs the job it is given on the calling thread and on any
+    /// threads it lends; the job shares the units through its own cursor).
+    pub fn set_par_runner(run: ParRunner) {
+        let _ = PAR_RUNNER.set(run);
+    }
+
     fn hash_units(&self, units: &[(u32, PhysPage, u32)]) -> Vec<(u32, Option<u64>)> {
         if units.is_empty() {
             return Vec::new();

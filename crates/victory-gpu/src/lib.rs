@@ -426,6 +426,7 @@ mod alloc_profile;
 #[cfg(windows)]
 mod desc_cache;
 pub mod descriptor;
+// vk-sync-page-fast: the descriptor sync's fork-join (late workers skip).
 pub mod device;
 #[cfg(windows)]
 mod draw;
@@ -447,6 +448,8 @@ pub mod fence;
 mod fetch_rate;
 #[cfg(windows)]
 mod fill_marks;
+#[cfg(all(windows, feature = "vk"))]
+mod sync_join;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
 #[cfg(windows)]
 mod fpsbox;

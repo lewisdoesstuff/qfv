@@ -2066,6 +2066,46 @@ impl GuardTable {
         self.lock().watch_chunk(t)
     }
 
+    /// vk-sync-page-fast: the pages of the next chunk's units (sorted,
+    /// distinct), for the caller to take only their protect shards. `None`:
+    /// the watch is gone.
+    pub(crate) fn watch_take_chunk_pages(&self, t: &Take) -> Option<Vec<PhysPage>> {
+        let inner = self.lock();
+        let w = inner.watch.watches.get(&t.id)?;
+        let end = (t.next + CHUNK).min(t.items.len());
+        let mut v: Vec<PhysPage> = t.items[t.next..end]
+            .iter()
+            .filter_map(|&i| w.locate(i as usize).map(|l| l.0))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+
+    /// [`Self::watch_take_chunk`] for a caller that holds the protect
+    /// shards of some pages only (`held`): `Some(None)` (nothing decided,
+    /// nothing changed) if a unit of the chunk is on a page outside them now
+    /// (it moved since [`Self::watch_take_chunk_pages`]); the caller then
+    /// takes them all. `None`: the watch is gone.
+    pub(crate) fn watch_take_chunk_held(
+        &self,
+        t: &mut Take,
+        held: &dyn Fn(PhysPage) -> bool,
+    ) -> Option<Option<(Vec<GuardOp>, bool)>> {
+        let mut inner = self.lock();
+        {
+            let w = inner.watch.watches.get(&t.id)?;
+            let end = (t.next + CHUNK).min(t.items.len());
+            if t.items[t.next..end]
+                .iter()
+                .any(|&i| w.locate(i as usize).is_some_and(|l| !held(l.0)))
+            {
+                return Some(None);
+            }
+        }
+        inner.watch_chunk(t).map(Some)
+    }
+
     /// Phase 3a: the units to hash after the re-arms (new hot units, units
     /// re-guarded). `None`: the watch is gone.
     pub(crate) fn watch_resolve(&self, t: &mut Take) -> Option<Vec<(u32, PhysPage, u32)>> {
