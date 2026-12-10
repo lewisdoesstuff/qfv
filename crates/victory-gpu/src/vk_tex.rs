@@ -6281,7 +6281,6 @@ impl Textures {
         let pressure = card.pressure();
         let mut room = card.grow_room();
         self.note_budget(card, pressure);
-        mips::note_vram_pressure(pressure, card.now_ms());
         // Bytes the grows of this call have added (the cap in `budget`).
         let mut spent = 0u64;
         // vk-residency-batch: every phase 1 this step starts, begun on one
@@ -6505,6 +6504,7 @@ impl Textures {
         // 3. Shrink under pressure.
         // Frame pacing (12-10): pressure shrinks that free nothing the
         // budget sees pause (`calm`, `VICTORY_VK_RES_CALM=1`; off by default).
+        let mut kept_trim_pressure: Option<u64> = (pressure == 0).then_some(0);
         let calm_ok = pressure == 0 || !may(done) || calm_allows(card);
         if may(done) {
             if pressure == 0 {
@@ -6602,8 +6602,24 @@ impl Textures {
                 if picked {
                     r.evict_pick_ms = if started { 0 } else { now_ms.max(1) };
                 }
+                // Only trim mip-handle `kept_mb` when normal eviction actually
+                // ran dry (or usage crossed 94% of device budget). Steady-state
+                // touches at HIGH are handled by normal cold-texture shrinks;
+                // note `card.pressure()` is `usage - LOW` (~917 MiB at HIGH),
+                // so trimming on `pressure > 0` ratchets kept down to 512 MB
+                // and causes massive dstorage re-reads (runs 2034/2037).
+                let rd = card.reading();
+                let acute_budget = rd.budget.device_budget > 0
+                    && rd.budget.device_usage > (rd.budget.device_budget * 94 / 100);
+                let evict_exhausted = want > 0 && !started && q.is_empty();
+                if evict_exhausted || acute_budget {
+                    kept_trim_pressure = Some(want);
+                }
                 r.evict_queue = q;
             }
+        }
+        if let Some(p) = kept_trim_pressure {
+            mips::note_vram_pressure(p, card.now_ms());
         }
         let ts7 = std::time::Instant::now();
         // 4. Drain (main 12-04, run 1317): under pressure, the textures in
