@@ -545,11 +545,17 @@ static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// last one on the queue]` (no `SIMULTANEOUS_USE`, the 10 s line).
 static SIM_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `VICTORY_VK_MERGE_INFOS=0`: one submit info (and one timeline signal)
-/// per item, as before 12-10 (`Shared::release`).
+/// `VICTORY_VK_MERGE_INFOS=1`: runs of items share one submit info
+/// (`Shared::release`). Off by default: runs 1902/1904 (12-10) cut the
+/// infos ~4x and `qsub_call_ms` by about half, but frames got slower
+/// (house-fast 99-146 ms against 83-88; pres_khr 2.0-2.6 s / 10 s) and
+/// the picture wrong (magenta tints, 1902; other lighting, 1904): the
+/// per-info signal's drain is what orders lists the title leaves without
+/// a barrier across an ExecuteCommandLists boundary, and a cross-queue
+/// wait on an item's own value then waits for the whole run.
 fn merge_infos() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").is_ok_and(|v| v != "0"))
 }
 /// T1.4: ns `Backend::present` waited, before its acquire, for the previous
 /// present to return on the `vk-present` thread (the title-side hand-off;
@@ -1670,8 +1676,8 @@ impl Shared {
             cbs.push(c);
             signals.push(s);
         }
-        // vk-submit-gpu-bubble (12-10): the infos. With `VICTORY_VK_MERGE_INFOS`
-        // (on by default) a run of items shares one `VkSubmitInfo2` that
+        // vk-submit-gpu-bubble (12-10): the infos. With `VICTORY_VK_MERGE_INFOS=1`
+        // (off by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
         // signals only its last item's value: each signal is a driver-side
         // fence and a drain of the queue before it, and a batch had one per
         // item (a list segment, a fence store, a flip). A timeline wait for an
@@ -1684,8 +1690,11 @@ impl Shared {
         // flip (its binary semaphores). An item with a wait starts a new info
         // (a wait is never moved ahead of earlier work).
         //
-        // Without `SIMULTANEOUS_USE` (`crate::list::simultaneous_use`) a title
-        // list's command buffer still pending from an earlier execution is
+        // Without `SIMULTANEOUS_USE` (`crate::list::simultaneous_use`) an
+        // execution of a list still pending on the same queue was held in the
+        // FIFO already (`Cond::Done`, `Submitter::execute`); the safety net
+        // for the rest (another queue): a title list's command buffer still
+        // pending from an earlier execution is
         // waited for on the host first (`sim_wait`), and a batch that carries
         // the same command buffer twice is split there into two
         // `vkQueueSubmit2`, the second after the first's last value
