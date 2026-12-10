@@ -1357,6 +1357,7 @@ pub(crate) fn sync_page_fast(
         // view's texture is looked up by its memory each time).
         let tex_at = xlat2_tex && matches!(x2at, Some(xlat2::At::Dense(_)));
         if let (Some(key), Some(at)) = (xkey, x2at) {
+            let t_x2 = if cyc_on { tsc() } else { 0 };
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
             // The buffer cache's miss, counted if the texture cache has
             // nothing either; the texture cache is asked when the buffer one
@@ -1377,7 +1378,11 @@ pub(crate) fn sync_page_fast(
                     if !ask_buf {
                         continue;
                     }
-                    match XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged) {
+                    let t_ask = st_now();
+                    let found =
+                        XLAT2.lookup::<Xlat>(at, key, victory_vk::addr::epoch::span_unchanged);
+                    let t_found = st_now();
+                    match found {
                         // A pinned translation is the wide apply's only.
                         Ok(x) if !xlat_wide && x.raw & HAS_TITLE != 0 => {
                             ask_tex = false;
@@ -1385,9 +1390,28 @@ pub(crate) fn sync_page_fast(
                         }
                         Ok(x) if crate::descriptor::record_still_names(words) => {
                             ask_tex = false;
+                            let t_named = st_now();
                             if xlat2_check_due() {
                                 checking = Some(x);
                             } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
+                                if cyc_on {
+                                    let case = if matches!(before_raw & 0x07, 1 | 2) {
+                                        2
+                                    } else if (before_raw | x.raw) & HAS_TITLE != 0 {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    st_add(S_X2B_PRE, t_ask.wrapping_sub(m.t0));
+                                    st_add(S_X2B_LOOKUP, t_found.wrapping_sub(t_ask));
+                                    st_add(S_X2B_NAMES, t_named.wrapping_sub(t_found));
+                                    let t_applied = st(S_X2B_APPLY + case, t_named);
+                                    meta.seen.store(fp, Relaxed);
+                                    m.x2[xlat2::HITS] += 1;
+                                    st(S_X2B_TAIL, t_applied);
+                                    m.hit(P_XLAT2);
+                                    continue 'records;
+                                }
                                 meta.seen.store(fp, Relaxed);
                                 m.x2[xlat2::HITS] += 1;
                                 m.hit(P_XLAT2);
@@ -1415,6 +1439,9 @@ pub(crate) fn sync_page_fast(
                             if xlat2_check_due() {
                                 checking_tex = Some(x);
                             } else {
+                                if cyc_on {
+                                    st(S_X2T_ASK, m.t0);
+                                }
                                 match tex_xlat_apply(b, index as u32, words, &x) {
                                     Ok(()) => {
                                         if before_raw & HAS_STRIDE != 0 {
@@ -1444,6 +1471,9 @@ pub(crate) fn sync_page_fast(
                 m.x2[xlat2::MISSES] += 1;
                 m.x2[c] += 1;
             }
+            if cyc_on {
+                st(S_X2_MISS_ASK, t_x2);
+            }
         } else if let (Some(key), Some(s), false) = (xkey, snap.as_deref(), xlat2) {
             let owner = std::sync::Arc::as_ptr(s) as usize;
             let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
@@ -1459,6 +1489,7 @@ pub(crate) fn sync_page_fast(
                 continue;
             }
         }
+        let t_slow = if cyc_on { st(S_SLOW_PRE, m.t0) } else { 0 };
         let t_look = timed.then(std::time::Instant::now);
         let view = if words[0] != crate::descriptor::VIEW_TAG {
             if words != [0; 3] {
@@ -1476,6 +1507,8 @@ pub(crate) fn sync_page_fast(
             v
         };
         let look_ns = t_look.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
+        let t_viewed = if cyc_on { st(S_SLOW_VIEW, t_slow) } else { 0 };
+        let mut t_written = 0u64;
         let mut bucket = 3;
         if samplers {
             write_sampler(b, index as u32, view);
@@ -1497,6 +1530,9 @@ pub(crate) fn sync_page_fast(
                 Some(&mut out),
                 tex_at.then_some(&mut tex_out),
             );
+            if cyc_on {
+                t_written = st(S_SLOW_W + bucket.min(3), t_viewed);
+            }
             if let Some(kept) = checking {
                 xlat2_check(words, &kept, out.as_ref(), &mut m);
             }
@@ -1549,6 +1585,12 @@ pub(crate) fn sync_page_fast(
             }
         } else {
             bucket = write_view(b, index as u32, view, snap.as_deref_mut());
+            if cyc_on {
+                t_written = st(S_SLOW_W + bucket.min(3), t_viewed);
+            }
+        }
+        if cyc_on && t_written != 0 {
+            st(S_SLOW_KEEP, t_written);
         }
         // M6: the full path's outcome.
         m.hit(if samplers {
@@ -1613,6 +1655,25 @@ const AB_PF: u8 = 4;
 const AB_SIDE: u8 = 8;
 /// The write-combined batch over a run ([`wc_run_on`]).
 const AB_RUN: u8 = 16;
+/// vk-xlat2-1200cyc: binding 2's stores in the batch ([`wc_images_on`]).
+const AB_IMG: u8 = 32;
+
+/// vk-xlat2-1200cyc: `VICTORY_VK_DESC_WC_IMAGES` (default on; `0`: binding
+/// 2's stores at once under the shard lock, as before): a slot's own write
+/// in the sync stores the image array's bytes through the thread's
+/// write-combined batch ([`victory_vk::desc::heap::ImageDefer`]).
+fn wc_images_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_WC_IMAGES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The guard of a slot's own write ([`wc_images_on`]; none off or in the
+/// A/B's off runs). Never around a retire's, a repoint's or a fill's
+/// stores: those store at once.
+#[inline]
+fn image_defer() -> Option<victory_vk::desc::heap::ImageDefer> {
+    (wc_images_on() && ab_off() & AB_IMG == 0).then(victory_vk::desc::heap::image_defer)
+}
 
 fn sync_ab_mask() -> u8 {
     static M: OnceLock<u8> = OnceLock::new();
@@ -1635,12 +1696,77 @@ fn ab_off() -> u8 {
     SYNC_AB.try_with(|c| c.get().0).unwrap_or(0)
 }
 
+/// vk-xlat2-1200cyc: the page chunk of a parallel sync ([`sync_chunk`]).
+/// With this bit in the mask the A/B alternates by parallel sync (a batch
+/// of pages and all its threads' runs: [`ab_call`], [`ab_force`]), not by
+/// thread run.
+pub(crate) const AB_CHUNK: u8 = 64;
+
+std::thread_local! {
+    /// [`ab_force`]'s variant for this thread's runs (none: by run).
+    static AB_FORCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// A parallel sync's variant (with [`AB_CHUNK`] in the mask; none
+/// without): every other one has the mask's switches off.
+pub(crate) fn ab_call() -> Option<u8> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mask = sync_ab_mask();
+    (mask & AB_CHUNK != 0).then(|| {
+        if CALLS.fetch_add(1, Relaxed) & 1 == 1 {
+            mask
+        } else {
+            0
+        }
+    })
+}
+
+/// Until the guard drops, this thread's sync runs take `call`'s variant
+/// ([`ab_call`]; none: as before).
+pub(crate) struct AbForce(Option<u8>);
+
+pub(crate) fn ab_force(call: Option<u8>) -> AbForce {
+    AbForce(AB_FORCE.try_with(|c| c.replace(call)).unwrap_or(None))
+}
+
+impl Drop for AbForce {
+    fn drop(&mut self) {
+        let _ = AB_FORCE.try_with(|c| c.set(self.0));
+    }
+}
+
+/// vk-xlat2-1200cyc: `VICTORY_VK_SYNC_CHUNK=n` (default 4; 8 as before):
+/// the pages a parallel sync's thread takes at once from the shared cursor.
+/// The reverse map's, the view index's and the image shadow's 64 shard
+/// locks go by 128-slot pages (`(slot >> 7) & 63`), two to a 4 KiB page:
+/// pages 32 apart share them. Six threads on consecutive 8-page chunks span
+/// 48 pages, so two of them walk the same shards in step (chunk k and
+/// k + 4); 4-page chunks give 8 phases over the 32 pages, more than the
+/// threads. A call in the A/B's off half ([`AB_CHUNK`]) takes 8.
+pub(crate) fn sync_chunk(call: Option<u8>) -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    if call.is_some_and(|off| off & AB_CHUNK != 0) {
+        return 8;
+    }
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4usize)
+            .clamp(1, 64)
+    })
+}
+
 /// A new run's variant: every other run of the thread has the mask's
-/// switches off. Returns them.
+/// switches off (or the parallel sync's, under [`ab_force`]). Returns them.
 fn ab_pick() -> u8 {
     let mask = sync_ab_mask();
     if mask == 0 {
         return 0;
+    }
+    if let Some(off) = AB_FORCE.try_with(std::cell::Cell::get).ok().flatten() {
+        let _ = SYNC_AB.try_with(|c| c.set((off, c.get().1 + 1)));
+        return off;
     }
     SYNC_AB
         .try_with(|c| {
@@ -1675,6 +1801,7 @@ static RUN_SETTLE_CYC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) struct WcRun(Option<victory_vk::desc::heap::WcBatch<'static>>, usize);
 
 pub(crate) fn wc_run() -> WcRun {
+    let _ = IN_SYNC.try_with(|c| c.set(true));
     let off = ab_pick();
     WcRun(
         (wc_run_on() && off & AB_RUN == 0)
@@ -1695,7 +1822,14 @@ impl Drop for WcRun {
             }
         }
         let _ = SYNC_AB.try_with(|c| c.set((0, c.get().1)));
+        let _ = IN_SYNC.try_with(|c| c.set(false));
     }
+}
+
+std::thread_local! {
+    /// Inside a `sync_pages` run ([`wc_run`]): the reverse map's lock meter
+    /// counts this thread's takes.
+    static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `VICTORY_VK_DESC_LAZY_NOT_OURS` (default on; `0`: off, every such
@@ -2166,6 +2300,7 @@ enum TexMiss {
 /// the view index, the descriptor, the reverse map and the slot's kind; the
 /// rest after the lock. Nothing written on an error.
 fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Result<(), TexMiss> {
+    let mut ts = st_now();
     let view = crate::descriptor::view_of_words(words).ok_or(TexMiss::Gone)?;
     let names = match &view {
         View::Shader(r, _) => !x.unordered && *r == x.resource,
@@ -2175,12 +2310,15 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
     if !names {
         return Err(TexMiss::Gone);
     }
+    ts = st(S_TX_VIEW, ts);
     let key = TexKey::Resource(x.resource);
     let t = crate::vk_tex::global().lookup(&key).ok_or(TexMiss::Stale)?;
     if t.id() != x.texture_id {
         return Err(TexMiss::Stale);
     }
+    ts = st(S_TX_LOOKUP, ts);
     crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
+    ts = st(S_TX_USE, ts);
     let kind = image_kind(x.unordered);
     let (slot_named, old) = {
         let mut rev = rev_slot(slot);
@@ -2191,16 +2329,23 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
             rev.unhold(held);
             return Err(TexMiss::Stale);
         }
+        ts = st(S_TX_LOCK, ts);
         b.views.note_slot(x.image, slot, kind);
+        ts = st(S_TX_NOTE, ts);
         // The index moved on a refusal: the full path that follows writes
         // the slot.
-        let old = match b.heap.write_image_fast(slot, &x.bytes, false) {
+        let written = {
+            let _defer = image_defer();
+            b.heap.write_image_fast(slot, &x.bytes, false)
+        };
+        let old = match written {
             Ok(old) => old,
             Err(_) => {
                 rev.unhold(held);
                 return Err(TexMiss::Refused);
             }
         };
+        ts = st(S_TX_WRITE, ts);
         let named = name_texture_slot(
             &mut rev,
             slot,
@@ -2213,6 +2358,7 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
         rev.unhold(held);
         (named, old)
     };
+    ts = st(S_TX_NAME, ts);
     finish_texture_slot(
         b,
         slot,
@@ -2222,6 +2368,7 @@ fn tex_xlat_apply(b: &Backend, slot: u32, words: [u32; 3], x: &TexXlat) -> Resul
         slot_named,
         old,
     );
+    st(S_TX_FINISH, ts);
     Ok(())
 }
 
@@ -2410,6 +2557,191 @@ fn sync_cyc_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_PATH_CYC").as_deref() == Ok("1"))
 }
 
+// ---- vk-xlat2-1200cyc: the sub-stage meter ---------------------------------
+//
+// With the path meter (`VICTORY_VK_SYNC_PATH_CYC=1`) the changed-record
+// paths' parts are metered too (TSC cycles and counts by [`STAGES`], summed
+// per thread and added to the shared ones with the path meter's), and the
+// `sync_cyc` line gets a `stages=[...]` part. Nothing while the meter is off
+// (one `OnceLock` read a stage).
+
+/// The metered parts: XLAT-2 buffer hits (`x2b_*`, their apply `ap_*`),
+/// texture hits (`x2t_ask`, their apply `tx_*`), the slow paths (`slow_*`),
+/// `write_view_out`'s parts (`wv_*`, `nl_*`) and `texture_view_fast`'s
+/// (`tv_*`).
+pub(crate) const STAGES: [&str; ST_N] = [
+    "x2b_pre",
+    "x2b_lookup",
+    "x2b_names",
+    "x2b_apply_plain",
+    "x2b_apply_pin",
+    "x2b_apply_img",
+    "ap_leave",
+    "ap_write",
+    "ap_pin",
+    "ap_side",
+    "x2b_tail",
+    "x2t_ask",
+    "tx_view",
+    "tx_lookup",
+    "tx_use",
+    "tx_lock",
+    "tx_note",
+    "tx_write",
+    "tx_name",
+    "tx_finish",
+    "slow_pre_ask",
+    "slow_view",
+    "slow_cbv_w",
+    "slow_buf_w",
+    "slow_tex_w",
+    "slow_null_w",
+    "slow_keep",
+    "tv_source",
+    "tv_texture",
+    "tv_pre",
+    "tv_locked",
+    "tv_finish",
+    "nl_leave",
+    "nl_write",
+    "wv_plan",
+    "wv_put",
+    "wv_tail",
+    "x2_miss_ask",
+    "rev_wait",
+    "rev_locks",
+    "lv_lock",
+    "lv_remove",
+    "lv_cleared",
+];
+const ST_N: usize = 43;
+/// A reverse-map shard lock that was held by another thread: the cycles
+/// until it was taken (counts: the contended takes).
+const S_REV_WAIT: usize = 38;
+/// Every reverse-map shard lock taken (counts only).
+const S_REV_LOCKS: usize = 39;
+const S_LV_LOCK: usize = 40;
+const S_LV_REMOVE: usize = 41;
+const S_LV_CLEARED: usize = 42;
+const S_X2B_PRE: usize = 0;
+const S_X2B_LOOKUP: usize = 1;
+const S_X2B_NAMES: usize = 2;
+const S_X2B_APPLY: usize = 3;
+const S_AP_LEAVE: usize = 6;
+const S_AP_WRITE: usize = 7;
+const S_AP_PIN: usize = 8;
+const S_AP_SIDE: usize = 9;
+const S_X2B_TAIL: usize = 10;
+const S_X2T_ASK: usize = 11;
+const S_TX_VIEW: usize = 12;
+const S_TX_LOOKUP: usize = 13;
+const S_TX_USE: usize = 14;
+const S_TX_LOCK: usize = 15;
+const S_TX_NOTE: usize = 16;
+const S_TX_WRITE: usize = 17;
+const S_TX_NAME: usize = 18;
+const S_TX_FINISH: usize = 19;
+const S_SLOW_PRE: usize = 20;
+const S_SLOW_VIEW: usize = 21;
+const S_SLOW_W: usize = 22;
+const S_SLOW_KEEP: usize = 26;
+const S_TV_SOURCE: usize = 27;
+const S_TV_TEXTURE: usize = 28;
+const S_TV_PRE: usize = 29;
+const S_TV_LOCKED: usize = 30;
+const S_TV_FINISH: usize = 31;
+const S_NL_LEAVE: usize = 32;
+const S_NL_WRITE: usize = 33;
+const S_WV_PLAN: usize = 34;
+const S_WV_PUT: usize = 35;
+const S_WV_TAIL: usize = 36;
+const S_X2_MISS_ASK: usize = 37;
+
+std::thread_local! {
+    /// By A/B variant (`VICTORY_VK_SYNC_AB`): cycles, then counts.
+    static ST_TL: std::cell::UnsafeCell<[u64; 4 * ST_N]> =
+        const { std::cell::UnsafeCell::new([0; 4 * ST_N]) };
+}
+/// Since the last split line: [`ST_TL`] summed.
+static ST_G: [AtomicU64; 4 * ST_N] = [const { AtomicU64::new(0) }; 4 * ST_N];
+
+/// The TSC now while the meter is on (0 off).
+#[inline(always)]
+fn st_now() -> u64 {
+    if sync_cyc_on() { tsc() } else { 0 }
+}
+
+/// Adds `d` cycles (one count) to stage `i` (no check of the switch).
+#[inline(always)]
+fn st_add(i: usize, d: u64) {
+    let bank = if ab_off() != 0 { 2 * ST_N } else { 0 };
+    let _ = ST_TL.try_with(|c| {
+        // SAFETY: this thread's own array; no reference to it outlives this
+        // closure and nothing here re-enters it.
+        let a = unsafe { &mut *c.get() };
+        a[bank + i] += d;
+        a[bank + ST_N + i] += 1;
+    });
+}
+
+/// Stage `i` ran from `t0` (an [`st_now`]) until now: metered; the TSC now
+/// (0 with the meter off).
+#[inline(always)]
+fn st(i: usize, t0: u64) -> u64 {
+    if !sync_cyc_on() {
+        return 0;
+    }
+    let now = tsc();
+    st_add(i, now.wrapping_sub(t0));
+    now
+}
+
+/// Meters stage `.0` from `.1` (an [`st_now`]) to its drop.
+struct StEnd(usize, u64);
+
+impl Drop for StEnd {
+    #[inline(always)]
+    fn drop(&mut self) {
+        st(self.0, self.1);
+    }
+}
+
+/// This thread's stages to the shared ones.
+fn st_flush() {
+    let _ = ST_TL.try_with(|c| {
+        // SAFETY: as in `st_add`.
+        let a = unsafe { &mut *c.get() };
+        for bank in [0, 2 * ST_N] {
+            for i in bank..bank + ST_N {
+                if a[ST_N + i] != 0 {
+                    ST_G[i].fetch_add(std::mem::take(&mut a[i]), Relaxed);
+                    ST_G[ST_N + i].fetch_add(std::mem::take(&mut a[ST_N + i]), Relaxed);
+                }
+            }
+        }
+    });
+}
+
+/// The stages' part of the `sync_cyc` line: `name=mean/count` of each
+/// stage that ran (by A/B variant when the A/B is on).
+fn st_line() -> String {
+    let v: [u64; 4 * ST_N] = std::array::from_fn(|i| ST_G[i].swap(0, Relaxed));
+    let mut out = String::new();
+    for (bank, name) in [(0, "stages"), (2 * ST_N, "stages_ab_off")] {
+        let parts: Vec<String> = (0..ST_N)
+            .filter(|&i| v[bank + ST_N + i] != 0)
+            .map(|i| {
+                let n = v[bank + ST_N + i];
+                format!("{}={}/{}", STAGES[i], v[bank + i] / n, n)
+            })
+            .collect();
+        if !parts.is_empty() || bank == 0 {
+            out.push_str(&format!(" {name}=[{}]", parts.join(" ")));
+        }
+    }
+    out
+}
+
 const PAGE_CYC_N: usize = 4;
 /// Since the last split line: TSC cycles by [`CHG_PATHS`].
 pub(crate) static CHG_PATH_CYC: [[AtomicU64; N_PATHS]; 2] =
@@ -2459,7 +2791,12 @@ pub(crate) fn sync_cyc_line() -> Option<String> {
             (page[1] + run) / 1_000_000,
         ));
     }
-    (!out.is_empty()).then(|| out.join(" | "))
+    if out.is_empty() {
+        return None;
+    }
+    let mut line = out.join(" | ");
+    line.push_str(&st_line());
+    Some(line)
 }
 
 /// The record counts the cycle meter saw (its own: [`CHG_PATH_COUNTS`]
@@ -2501,6 +2838,7 @@ fn flush_meters(m: &SyncMeters) {
         since += n.max(1);
         if since >= 1 << 16 {
             if acc.cyc_on {
+                st_flush();
                 for v in 0..2 {
                     for (g, a) in CHG_PATH_CYC[v].iter().zip(&mut acc.cyc[v]) {
                         g.fetch_add(std::mem::take(a), Relaxed);
@@ -2758,13 +3096,18 @@ fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &
     let was_image = before.is_some_and(is_image_kind);
     let had_title = before_raw & HAS_TITLE != 0;
     let pin = (x.raw & HAS_TITLE != 0).then(|| Range::new(x.title, x.card().1));
+    let mut t = st_now();
     if was_image || had_title || pin.is_some() {
         if was_image {
             leave_image(b, slot, before);
+            t = st(S_AP_LEAVE, t);
         }
-        if !put_buffer_fast(b, slot, &x.desc, pin, was_image, had_title) {
+        // The image null (`was_image`) through the batch.
+        let _defer = was_image.then(image_defer).flatten();
+        if !put_buffer_metered(b, slot, &x.desc, pin, was_image, had_title, &mut t) {
             return false;
         }
+        t = st_now();
     } else {
         match b
             .heap
@@ -2773,7 +3116,9 @@ fn xlat_apply(b: &Backend, slot: u32, kind_cell: &AtomicU8, before_raw: u8, x: &
             Ok(_) => count(WRITTEN, 1),
             Err(_) => return false,
         }
+        t = st(S_AP_WRITE, t);
     }
+    let _side = StEnd(S_AP_SIDE, t);
     if before_raw & HAS_TEXEL != 0 && b.heap.has_texel_array() {
         let _ = b.heap.write_texel(&b.dev, slot, None);
     }
@@ -2903,10 +3248,46 @@ fn put_buffer_fast(
     was_image: bool,
     had_title: bool,
 ) -> bool {
-    match b
+    let mut t = 0;
+    put_buffer_core(b, slot, desc, title, was_image, had_title, &mut t, false)
+}
+
+/// [`put_buffer_fast`] for [`xlat_apply`]: the heap's write and the pins'
+/// part metered apart (`ap_write`, `ap_pin`) from `*t` on (an [`st_now`]),
+/// which is left at the end.
+#[inline]
+fn put_buffer_metered(
+    b: &Backend,
+    slot: u32,
+    desc: &BufferDesc,
+    title: Option<Range>,
+    was_image: bool,
+    had_title: bool,
+    t: &mut u64,
+) -> bool {
+    put_buffer_core(b, slot, desc, title, was_image, had_title, t, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_buffer_core(
+    b: &Backend,
+    slot: u32,
+    desc: &BufferDesc,
+    title: Option<Range>,
+    was_image: bool,
+    had_title: bool,
+    t: &mut u64,
+    metered: bool,
+) -> bool {
+    let written = b
         .heap
-        .write_buffer_fast(&b.dev, slot, desc, title, was_image, had_title)
-    {
+        .write_buffer_fast(&b.dev, slot, desc, title, was_image, had_title);
+    if metered {
+        *t = st(S_AP_WRITE, *t);
+    }
+    let _pins = metered.then(|| StEnd(S_AP_PIN, *t));
+    match written {
         Ok(old) => {
             if title.is_some() {
                 crate::vk_tex::sparse_dup::stamp(slot, crate::vk_tex::sparse_dup::kind_of(desc));
@@ -4268,9 +4649,23 @@ fn rev_shards() -> &'static [PaddedRev; REV_SHARDS] {
 
 #[inline]
 fn rev_slot(slot: u32) -> MutexGuard<'static, Rev> {
-    rev_shards()[rev_shard_of(slot)]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let m = &rev_shards()[rev_shard_of(slot)];
+    // vk-xlat2-1200cyc: with the path meter, the takes that waited and how
+    // long (a `try_lock` first: the same one RMW when the lock is free).
+    if sync_cyc_on() && IN_SYNC.try_with(std::cell::Cell::get).unwrap_or(false) {
+        st_add(S_REV_LOCKS, 0);
+        match m.try_lock() {
+            Ok(g) => return g,
+            Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t = tsc();
+                let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                st(S_REV_WAIT, t);
+                return g;
+            }
+        }
+    }
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Wave 26: lock only the shards whose bit is set in `mask`, in ascending
@@ -4532,9 +4927,13 @@ fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     // destroyed image, run playtest-house-20261209). Ours runs whole before
     // or after the writer's; the null our caller stores next clears binding 2
     // (`was_image`) or loses to the writer's store, which is in the index.
+    let mut t = st_now();
     let mut rev = rev_slot(slot);
+    t = st(S_LV_LOCK, t);
     rev.remove(slot);
+    t = st(S_LV_REMOVE, t);
     b.views.slot_cleared(slot);
+    st(S_LV_CLEARED, t);
 }
 
 // ---- texture views -------------------------------------------------------
@@ -4886,7 +5285,9 @@ fn texture_view_fast(
     out: Option<&mut Option<TexXlat>>,
 ) -> bool {
     slot_audit::start();
+    let mut ts = st_now();
     let source = texture_source(view);
+    ts = st(S_TV_SOURCE, ts);
     // The texture, made on first use, with no lock of ours held.
     let texture = source.as_ref().and_then(|s| {
         crate::vk_tex::register();
@@ -4895,6 +5296,7 @@ fn texture_view_fast(
             .lookup(&s.key)
             .or_else(|| table.get_or_create(s.key, &s.desc, s.address).ok())
     });
+    ts = st(S_TV_TEXTURE, ts);
     // T2.1b: the texture's swap count, read before its image (a swap in
     // between keeps an old count with the new image: never a hit).
     let swaps = texture.as_deref().map_or(0, |t| t.swap_gen());
@@ -4937,6 +5339,7 @@ fn texture_view_fast(
         };
         (base_img, res)
     });
+    ts = st(S_TV_PRE, ts);
     let mut old = None;
     // The image and descriptor written on the pre-resolved path.
     let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes)> = None;
@@ -4960,7 +5363,11 @@ fn texture_view_fast(
                 match res {
                     Ok((img, bytes)) => {
                         b.views.note_slot(*img, slot, kind);
-                        match b.heap.write_image_fast(slot, bytes, had_title) {
+                        let written = {
+                            let _defer = image_defer();
+                            b.heap.write_image_fast(slot, bytes, had_title)
+                        };
+                        match written {
                             Ok(o) => {
                                 old = o;
                                 wrote = Some((*img, *bytes));
@@ -4994,6 +5401,7 @@ fn texture_view_fast(
         rev.unhold(held);
         (filled, slot_named)
     };
+    ts = st(S_TV_LOCKED, ts);
     finish_texture_slot(
         b,
         slot,
@@ -5003,6 +5411,7 @@ fn texture_view_fast(
         slot_named,
         old,
     );
+    st(S_TV_FINISH, ts);
     if let (Some(out), Some((image, bytes)), Some(t), Some(s), false) =
         (out, wrote, texture.as_deref(), source.as_ref(), twinned)
         && let TexKey::Resource(resource) = s.key
@@ -5523,6 +5932,13 @@ fn write_view_out(
     out: Option<&mut Option<Xlat>>,
     tex_out: Option<&mut Option<TexXlat>>,
 ) -> usize {
+    let mut ts = st_now();
+    // vk-xlat2-1200cyc: this slot's own image null (a buffer, a constant
+    // or a null over an image) through the batch; dropped before a texture
+    // view's or an acceleration structure's write (`texture_view_fast`
+    // takes its own around the slot's store only: its fill, adopt and
+    // repoint store at once).
+    let mut defer = image_defer();
     let mut tex_kept: Option<TexXlat> = None;
     // The descriptor written, when no title range was pinned for it (or,
     // with the wide apply, when one was).
@@ -5553,6 +5969,7 @@ fn write_view_out(
         // reads a null of the kind it held; one that held nothing is left.
         if let Some(kind) = before {
             leave_image(b, index, before);
+            ts = st(S_NL_LEAVE, ts);
             if had_accel {
                 crate::vkrt::forget_slot(index);
             }
@@ -5562,6 +5979,7 @@ fn write_view_out(
                 }
                 count(NULLS, 1);
             }
+            st(S_NL_WRITE, ts);
             if had_stride {
                 b.strides.clear(index);
             }
@@ -5602,6 +6020,7 @@ fn write_view_out(
     if had_accel && !matches!(planned, Plan::Accel(_)) {
         crate::vkrt::forget_slot(index);
     }
+    ts = st(S_WV_PLAN, ts);
     // The kind the slot holds afterwards, its strides entry if it is a
     // buffer view, and whether it pinned a Class B title range.
     // Stage 4A Phase 2: the unified 16-byte record the card decodes for this slot (zero: none).
@@ -5763,6 +6182,7 @@ fn write_view_out(
             (kind, Some((stride, address)), pinned)
         }
         Plan::Texture { unordered } => {
+            defer = None;
             // The image descriptor, or a null of the kind (counted).
             texture_view_fast(
                 b,
@@ -5789,6 +6209,7 @@ fn write_view_out(
             (kind, None, false)
         }
         Plan::Accel(console_va) => {
+            defer = None;
             // `VICTORY_VK_HW_RT=1`: the host structure built for the console
             // one (the empty one until it is; 0 with the manager off, a null
             // structure as before). The slot is written again at each build.
@@ -5825,6 +6246,9 @@ fn write_view_out(
             (NullKind::SampledImage, None, false)
         }
     };
+    ts = st(S_WV_PUT, ts);
+    drop(defer);
+    let _tail = StEnd(S_WV_TAIL, ts);
     let has_texel = if texel_array && (texel.is_some() || had_texel) {
         let wrote = b.heap.write_texel(&b.dev, index, texel.as_ref()).is_ok();
         if wrote && texel.is_some() {
