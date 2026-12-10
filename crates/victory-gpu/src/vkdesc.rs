@@ -1101,6 +1101,8 @@ pub(crate) fn sync_page_fast(
     let Some(b) = active() else {
         return (0, 0);
     };
+    let cyc_on = sync_cyc_on();
+    let page_t0 = if cyc_on { tsc() } else { 0 };
     let samplers = heap.samplers();
     // vk-desc-fast-wave8: the page's binding 0/1 and strides-table stores go
     // to the write-combined mapping together when this drops (at the page's
@@ -1137,7 +1139,10 @@ pub(crate) fn sync_page_fast(
     if !samplers && bindless::on() {
         bindless::pass(snap.as_deref().map(|s| s.seq()));
     }
-    let mut m = SyncMeters::default();
+    let mut m = SyncMeters {
+        cyc_on,
+        ..SyncMeters::default()
+    };
     // B4: plain buffer slots go to the card as ops, pushed at the page's
     // end (no lock is held across the CPU path's work).
     let mut card = if !samplers && !timed && is_claimed && b.bda.is_none() {
@@ -1163,7 +1168,13 @@ pub(crate) fn sync_page_fast(
     // prefetches none.
     let heap_pf = !samplers;
     let mut shadow_pf = false;
+    if cyc_on {
+        m.page[2] = tsc().wrapping_sub(page_t0);
+    }
     for index in indices {
+        if cyc_on {
+            m.t0 = tsc();
+        }
         if meta_pf < meta_end && index + META_AHEAD >= meta_pf {
             prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
             if shadow_pf {
@@ -1180,13 +1191,13 @@ pub(crate) fn sync_page_fast(
         };
         let Some(words) = words_of(record) else {
             unch_n += 1;
-            m.paths[P_UNCH] += 1;
+            m.hit(P_UNCH);
             continue;
         };
         let Some(meta) = t.slots.get(index as usize) else {
             refused_n += 1;
             unch_n += 1;
-            m.paths[P_UNCH] += 1;
+            m.hit(P_UNCH);
             continue;
         };
         let fp = fingerprint(words);
@@ -1198,7 +1209,7 @@ pub(crate) fn sync_page_fast(
                 }
             }
             unch_n += 1;
-            m.paths[P_UNCH] += 1;
+            m.hit(P_UNCH);
             continue;
         }
         // Fast path: non-view words written over an already-empty slot (common in
@@ -1207,7 +1218,7 @@ pub(crate) fn sync_page_fast(
         if !samplers && words[0] != crate::descriptor::VIEW_TAG && meta.kind.load(Relaxed) == 0 {
             meta.seen.store(fp, Relaxed);
             unch_n += 1;
-            m.paths[P_EMPTY] += 1;
+            m.hit(P_EMPTY);
             continue;
         }
         // The page's first slot the heap is written for: its shadow lines
@@ -1239,14 +1250,14 @@ pub(crate) fn sync_page_fast(
             }
             meta.tex.store(tex_id, Relaxed);
             meta.seen.store(fp, Relaxed);
-            m.paths[P_VT] += 1;
+            m.hit(P_VT);
             continue;
         }
         if let Some(p) = card.as_mut()
             && p.take(b, index as u32, words, fp, meta)
         {
             chg_n += 1;
-            m.paths[P_CARD] += 1;
+            m.hit(P_CARD);
             continue;
         }
         // Wave 117: ultra-fast inline CBV overwrite path (handles ~55-60% of all
@@ -1276,14 +1287,14 @@ pub(crate) fn sync_page_fast(
                 }
                 meta.seen.store(fp, Relaxed);
                 chg_n += 1;
-                m.paths[P_INLINE_CBV] += 1;
+                m.hit(P_INLINE_CBV);
                 continue;
             }
         }
         chg_n += 1;
         if !is_claimed {
             extra_n += 1;
-            m.paths[P_UNCLAIMED] += 1;
+            m.hit(P_UNCLAIMED);
             continue;
         }
         let xkey = (xlat_ok && words[0] == crate::descriptor::VIEW_TAG)
@@ -1316,7 +1327,7 @@ pub(crate) fn sync_page_fast(
                         } else if xlat_apply(b, index as u32, &meta.kind, before_raw, &x) {
                             meta.seen.store(fp, Relaxed);
                             m.x2[xlat2::HITS] += 1;
-                            m.paths[P_XLAT2] += 1;
+                            m.hit(P_XLAT2);
                             continue;
                         }
                     }
@@ -1343,7 +1354,7 @@ pub(crate) fn sync_page_fast(
                                     }
                                     meta.seen.store(fp, Relaxed);
                                     m.x2[xlat2::TEX_HITS] += 1;
-                                    m.paths[P_XLAT2] += 1;
+                                    m.hit(P_XLAT2);
                                     continue;
                                 }
                                 Err(TexMiss::Gone) => m.x2[xlat2::TEX_GONE] += 1,
@@ -1371,7 +1382,7 @@ pub(crate) fn sync_page_fast(
             {
                 meta.seen.store(fp, Relaxed);
                 xlat_hits += 1;
-                m.paths[P_XLAT] += 1;
+                m.hit(P_XLAT);
                 continue;
             }
         }
@@ -1465,7 +1476,7 @@ pub(crate) fn sync_page_fast(
             bucket = write_view(b, index as u32, view, snap.as_deref_mut());
         }
         // M6: the full path's outcome.
-        m.paths[if samplers {
+        m.hit(if samplers {
             P_SAMPLER
         } else if words[0] != crate::descriptor::VIEW_TAG {
             if words != [0; 3] { P_NOT_OURS } else { P_NULL }
@@ -1474,11 +1485,21 @@ pub(crate) fn sync_page_fast(
                 0..=2 => P_SLOW_CBV + bucket,
                 _ => P_NULL,
             }
-        }] += 1;
+        });
         meta.seen.store(fp, Relaxed);
     }
+    let settle_t0 = if cyc_on { tsc() } else { 0 };
     if let Some(p) = card {
         p.close(b, t, snap.as_deref_mut());
+    }
+    // The page's batched stores reach the mapping here (they did at the
+    // function's end before; nothing after this reads the heap).
+    drop(_wc);
+    if cyc_on {
+        let now = tsc();
+        m.page[0] = 1;
+        m.page[1] = now.wrapping_sub(page_t0);
+        m.page[3] = now.wrapping_sub(settle_t0);
     }
     if xlat_hits | xlat_fills != 0 {
         XLAT_COUNTS[0].fetch_add(xlat_hits, Relaxed);
@@ -2008,7 +2029,87 @@ pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) 
 struct SyncMeters {
     paths: [u64; 14],
     x2: [u64; xlat2::N_COUNTS],
+    /// vk-desc-micro-opt (`VICTORY_VK_SYNC_PATH_CYC=1`): TSC cycles of each
+    /// path's records, from the top of the record's iteration to its path.
+    cyc: [u64; 14],
+    /// `[pages, whole call, prologue, write-combined settle + card close]`
+    /// cycles of the pages (the same switch).
+    page: [u64; PAGE_CYC_N],
+    /// The current record's start (TSC), while metering.
+    t0: u64,
+    cyc_on: bool,
 }
+
+impl SyncMeters {
+    /// The record went path `p`: counted, and its cycles while metering.
+    #[inline(always)]
+    fn hit(&mut self, p: usize) {
+        self.paths[p] += 1;
+        if self.cyc_on {
+            self.cyc[p] += tsc().wrapping_sub(self.t0);
+        }
+    }
+}
+
+/// The time stamp counter (0 off x86-64): the path meter's clock.
+#[inline(always)]
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `rdtsc` has no preconditions.
+    unsafe {
+        std::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+/// `VICTORY_VK_SYNC_PATH_CYC=1` (default off): [`sync_page_fast`] meters
+/// each record's TSC cycles by path and its pages' parts (a `sync_cyc` line
+/// after the 10 s split). Two `rdtsc`s a record (~50 cycles) while on.
+fn sync_cyc_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_PATH_CYC").as_deref() == Ok("1"))
+}
+
+const PAGE_CYC_N: usize = 4;
+/// Since the last split line: TSC cycles by [`CHG_PATHS`].
+pub(crate) static CHG_PATH_CYC: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// Since the last split line: [`SyncMeters::page`] summed.
+pub(crate) static PAGE_CYC: [AtomicU64; PAGE_CYC_N] = [const { AtomicU64::new(0) }; PAGE_CYC_N];
+
+/// The path meter's line (`VICTORY_VK_SYNC_PATH_CYC=1`; nothing while off):
+/// mean TSC cycles a record of each path (with the counts the meter saw),
+/// and the pages' mean parts.
+pub(crate) fn sync_cyc_line() -> Option<String> {
+    let cyc: [u64; 14] = std::array::from_fn(|i| CHG_PATH_CYC[i].swap(0, Relaxed));
+    let page: [u64; PAGE_CYC_N] = std::array::from_fn(|i| PAGE_CYC[i].swap(0, Relaxed));
+    if page[0] == 0 {
+        return None;
+    }
+    let n: [u64; 14] = std::array::from_fn(|i| CYC_PATH_N[i].swap(0, Relaxed));
+    let parts: Vec<String> = CHG_PATHS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name}={}/{}", cyc[i] / n[i].max(1), n[i]))
+        .collect();
+    let slots: u64 = n.iter().sum();
+    let loop_cyc: u64 = cyc.iter().sum();
+    Some(format!(
+        "per_record=[{}] pages={} per_page=whole:{} prologue:{} settle:{} records:{} slots_per_page={:.1} total_mcyc={}",
+        parts.join(" "),
+        page[0],
+        page[1] / page[0],
+        page[2] / page[0],
+        page[3] / page[0],
+        loop_cyc / page[0],
+        slots as f64 / page[0] as f64,
+        page[1] / 1_000_000,
+    ))
+}
+
+/// The record counts the cycle meter saw (its own: [`CHG_PATH_COUNTS`]
+/// counts with the meter off too).
+static CYC_PATH_N: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 std::thread_local! {
     static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
@@ -2025,8 +2126,30 @@ fn flush_meters(m: &SyncMeters) {
         for (a, v) in acc.x2.iter_mut().zip(m.x2) {
             *a += v;
         }
+        if m.cyc_on {
+            for (a, v) in acc.cyc.iter_mut().zip(m.cyc) {
+                *a += v;
+            }
+            for (a, v) in acc.page.iter_mut().zip(m.page) {
+                *a += v;
+            }
+            acc.cyc_on = true;
+        }
         since += n.max(1);
         if since >= 1 << 16 {
+            if acc.cyc_on {
+                for ((g, gn), (a, p)) in CHG_PATH_CYC
+                    .iter()
+                    .zip(&CYC_PATH_N)
+                    .zip(acc.cyc.iter_mut().zip(&acc.paths))
+                {
+                    g.fetch_add(std::mem::take(a), Relaxed);
+                    gn.fetch_add(*p, Relaxed);
+                }
+                for (g, a) in PAGE_CYC.iter().zip(&mut acc.page) {
+                    g.fetch_add(std::mem::take(a), Relaxed);
+                }
+            }
             for (g, a) in CHG_PATH_COUNTS.iter().zip(&mut acc.paths) {
                 let v = std::mem::take(a);
                 if v != 0 {

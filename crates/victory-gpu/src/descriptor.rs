@@ -1423,6 +1423,10 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 if let Some(x2) = crate::vkdesc::xlat2_line() {
                     tracing::info!("xlat2: {x2} (10 s totals)");
                 }
+                // vk-desc-micro-opt's path meter (`VICTORY_VK_SYNC_PATH_CYC=1`).
+                if let Some(c) = crate::vkdesc::sync_cyc_line() {
+                    tracing::info!("vk sync_cyc (TSC cycles, 10 s): {c}");
+                }
                 // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
                 crate::vkdesc::gpu_log_10s();
                 // A6's line (`VICTORY_VK_HW_RT=1`; nothing with it off).
