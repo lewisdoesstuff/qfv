@@ -70,6 +70,8 @@ mod vkp {
         PipeRecreated,
         MemReclaimNs,
         MemReclaims,
+        SubmitPaceNs,
+        SubmitPaces,
         Count,
     }
 

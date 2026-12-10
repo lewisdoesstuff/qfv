@@ -46,6 +46,10 @@ pub enum P {
     /// `vk memory path: budget reclaim of cold pages`: its time and runs.
     MemReclaimNs,
     MemReclaims,
+    /// vk-submit-pace (`VICTORY_VK_SUBMIT_MAX_AHEAD`): the submitting
+    /// thread's sleeps for its queue's depth, and how many.
+    SubmitPaceNs,
+    SubmitPaces,
     Count,
 }
 

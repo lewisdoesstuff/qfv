@@ -546,6 +546,71 @@ static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SIM_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `sim_wait` by the queue waited on.
 static SIM_WAIT_Q: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// vk-submit-pace (12-10), the 10 s line: `[paced waits, ns waited, waits
+/// that ran out]` (`Shared::pace`).
+static PACE_DIAG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Per queue: `[peak, sum, samples]` of the items handed to Vulkan and not
+/// yet completed, sampled after each title batch's `vkQueueSubmit2`.
+static AHEAD_DIAG: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+/// `[peak, sum, samples]` of the graphics items in flight when
+/// `vkQueuePresentKHR` is called.
+static PRES_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn note_ahead(d: &[AtomicU64; 3], ahead: u64) {
+    d[0].fetch_max(ahead, Ordering::Relaxed);
+    d[1].fetch_add(ahead, Ordering::Relaxed);
+    d[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `[peak, mean]` of a `[peak, sum, samples]` triple, zeroed.
+fn take_ahead(d: &[AtomicU64; 3]) -> (u64, f64) {
+    let peak = d[0].swap(0, Ordering::Relaxed);
+    let sum = d[1].swap(0, Ordering::Relaxed);
+    let n = d[2].swap(0, Ordering::Relaxed);
+    (peak, if n == 0 { 0.0 } else { sum as f64 / n as f64 })
+}
+
+/// vk-submit-pace (12-10), `VICTORY_VK_SUBMIT_MAX_AHEAD` (items; `0` off):
+/// before `Submitter::execute` takes the lock, the calling thread (the
+/// title's, or `vk-pipe-submit`) sleeps in `vkWaitSemaphores` while more
+/// than this many items (submit infos: list segments, fence stores, flips;
+/// one timeline value each) of its queue are handed to Vulkan and not yet
+/// completed, until half of them have.
+///
+/// **Why** (runs 1906/1908 against 1916, house-pan): with nothing holding
+/// it back the submitter keeps WDDM's queues full, and `vkQueueSubmit2`
+/// (1.1-1.4 s / 10 s) and `vkQueuePresentKHR` (1.8-2.2 s / 10 s) spin in
+/// the kernel's scheduler lock (WPR 1866). A host wait that held the
+/// submitter back by accident (1906) cut them to 0.76 s and 0.2 s and
+/// house-fast by 8-10 ms. Every value waited on was handed to Vulkan
+/// already, so the wait ends without the title or the submitter; it is
+/// bounded anyway (`VICTORY_VK_SUBMIT_PACE_MS`).
+fn submit_max_ahead() -> u64 {
+    static K: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("VICTORY_VK_SUBMIT_MAX_AHEAD")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(SUBMIT_MAX_AHEAD)
+    })
+}
+
+/// The default of [`submit_max_ahead`]: about a fifth of a house frame's
+/// graphics items (~270-290, runs 1916/1906).
+const SUBMIT_MAX_AHEAD: u64 = 64;
+
+/// The longest one paced wait may take, ns (`VICTORY_VK_SUBMIT_PACE_MS`, 50).
+fn pace_limit_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        std::env::var("VICTORY_VK_SUBMIT_PACE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(50)
+            .clamp(1, 1000)
+            * 1_000_000
+    })
+}
 
 /// `VICTORY_VK_MERGE_INFOS=1`: runs of items share one submit info
 /// (`Shared::release`). Off by default: runs 1902/1904 (12-10) cut the
@@ -663,6 +728,9 @@ fn maybe_log_submit_sub() {
             let cd3: [u64; 3] = std::array::from_fn(|k| {
                 crate::mem::staging::CARD_DIAG[k].swap(0, Ordering::Relaxed)
             });
+            let pace: [u64; 3] = std::array::from_fn(|k| PACE_DIAG[k].swap(0, Ordering::Relaxed));
+            let ah: [(u64, f64); 3] = std::array::from_fn(|q| take_ahead(&AHEAD_DIAG[q]));
+            let pa = take_ahead(&PRES_AHEAD);
             let ch = crate::list::CLAMP_DIAG[0].swap(0, Ordering::Relaxed);
             let ci = crate::list::CLAMP_DIAG[1].swap(0, Ordering::Relaxed);
             let cd = crate::list::CLAMP_DIAG[2].swap(0, Ordering::Relaxed);
@@ -707,14 +775,31 @@ fn maybe_log_submit_sub() {
                     SIM_WAIT_Q[1].swap(0, Ordering::Relaxed),
                     SIM_WAIT_Q[2].swap(0, Ordering::Relaxed)
                 ),
-                // GPU detile rows on the card: pieces, MB, refusals.
+                // GPU detile rows on the card: pieces, MB, refusals (the
+                // ring full, and pieces bigger than a card slab).
                 detile_vram = %format_args!(
-                    "on={} n={} mb={:.0} refused={}",
+                    "on={} n={} mb={:.0} refused={} big={} cap_mb={} slab_mb={}",
                     crate::mem::staging::detile_vram(),
                     cd3[0],
                     cd3[1] as f64 / 1048576.0,
-                    cd3[2]
+                    cd3[2],
+                    crate::mem::staging::CARD_BIG.swap(0, Ordering::Relaxed),
+                    crate::mem::staging::card_cap() >> 20,
+                    crate::mem::staging::card_slab() >> 20
                 ),
+                // vk-submit-pace: the cap (items, 0 off), the waits, and per
+                // queue g/c/t the items in flight after a title batch's
+                // submit (peak/mean), and graphics' at each present.
+                pace = %format_args!(
+                    "max_ahead={} wait_n={} wait_ms={:.1} timeouts={}",
+                    submit_max_ahead(),
+                    pace[0],
+                    pace[1] as f64 / 1e6,
+                    pace[2]
+                ),
+                in_flight_peak = %format_args!("{}/{}/{}", ah[0].0, ah[1].0, ah[2].0),
+                in_flight_mean = %format_args!("{:.0}/{:.0}/{:.0}", ah[0].1, ah[1].1, ah[2].1),
+                pres_ahead = %format_args!("peak={} mean={:.0}", pa.0, pa.1),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -1098,6 +1183,12 @@ impl Shared {
             crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
         }
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
+        note_ahead(
+            &PRES_AHEAD,
+            self.sent_now[qi]
+                .load(Ordering::Acquire)
+                .saturating_sub(sent_last),
+        );
         let t_khr = std::time::Instant::now();
         let res = unsafe { fns.queue_present(queue, &info) };
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1202,6 +1293,56 @@ impl Shared {
             SIM_DIAG[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// vk-submit-pace ([`submit_max_ahead`]): sleeps while more than `k`
+    /// items of queue `qi` are handed to Vulkan and not yet completed, until
+    /// at most `k / 2` are (or [`pace_limit_ns`] runs out). Called without
+    /// `st`: the watcher, the present thread and other queues go on. Only
+    /// values Vulkan has are waited for, so the wait ends by itself; a
+    /// failure is left for the caller's next look at the device.
+    fn pace(&self, qi: usize) {
+        self.pace_to(qi, submit_max_ahead());
+    }
+
+    /// [`pace`](Self::pace) with the cap `k` (`0`: none). Whether it slept.
+    fn pace_to(&self, qi: usize, k: u64) -> bool {
+        if k == 0 {
+            return false;
+        }
+        let sent = self.sent_now[qi].load(Ordering::Acquire);
+        if sent.saturating_sub(self.done[qi].load(Ordering::Acquire)) <= k {
+            return false;
+        }
+        let Ok(now) = self.tl[qi].completed(&self.dev) else {
+            return false;
+        };
+        self.done[qi].fetch_max(now, Ordering::AcqRel);
+        if sent.saturating_sub(now) <= k {
+            return false;
+        }
+        let target = sent - k / 2;
+        let t0 = std::time::Instant::now();
+        let sems = [self.tl[qi].semaphore];
+        let vals = [target];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        // SAFETY: our semaphore; the arrays outlive the call.
+        match unsafe { self.dev.device.wait_semaphores(&info, pace_limit_ns()) } {
+            Ok(()) => {
+                self.done[qi].fetch_max(target, Ordering::AcqRel);
+            }
+            Err(vk::Result::TIMEOUT) => {
+                PACE_DIAG[2].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {}
+        }
+        PACE_DIAG[0].fetch_add(1, Ordering::Relaxed);
+        PACE_DIAG[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        crate::pace::add_since(crate::pace::P::SubmitPaceNs, t0);
+        crate::pace::add(crate::pace::P::SubmitPaces, 1);
+        true
     }
 
     fn scratch(&self) -> Result<Scratch> {
@@ -1806,6 +1947,10 @@ impl Shared {
             QSUB_COUNT[qi][3].fetch_add(items as u64, Ordering::Relaxed);
             let v = b.items[gs[gs.len() - 1].1].item.value;
             st.sent[qi] = v;
+            note_ahead(
+                &AHEAD_DIAG[qi],
+                v.saturating_sub(self.done[qi].load(Ordering::Acquire)),
+            );
             if c + 2 < chunk_at.len() {
                 // The next part carries a command buffer this one does.
                 let mut w = [0; 3];
@@ -2325,6 +2470,8 @@ impl Submitter {
     ) -> Result<GpuEpoch> {
         let sh = &*self.sh;
         let qi = queue as usize;
+        // vk-submit-pace: off the lock, before this execution's work goes out.
+        sh.pace(qi);
         let mut st = lock(&sh.st);
         crate::pipe::phase(crate::pipe::Phase::ExecLocked);
         sh.check(&st)?;
@@ -3689,6 +3836,67 @@ mod tests {
         } else {
             assert_eq!(infos, items);
         }
+        dev.free(&big);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_the_submit_pace_sleeps_until_half_the_cap_is_left() {
+        // vk-submit-pace (12-10): with more than `k` items of a queue handed
+        // and not completed, `pace_to` sleeps until at most `k / 2` are;
+        // with fewer it returns at once. The waits are on handed values, so
+        // the queue's work runs on and every epoch passes.
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let big = dev
+            .buffer(
+                256 << 20,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        // Slow, so most of them are still in flight when the pace looks.
+        let fill = |cb: vk::CommandBuffer| {
+            for _ in 0..4 {
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                    (S::CLEAR, A::TRANSFER_WRITE),
+                );
+                // SAFETY: recording; `big` is ours.
+                unsafe { d.cmd_fill_buffer(cb, big.buffer, 0, vk::WHOLE_SIZE, 0x0F0F_0F0F) };
+            }
+        };
+        let lists = (0..16)
+            .map(|_| r.list(dev, vec![(None, vec![], &fill)]))
+            .collect();
+        let e = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
+        let sh = &r.s.sh;
+        let sent = sh.sent_now[0].load(Ordering::Acquire);
+        assert_eq!(sent, e.0[0], "every item was handed");
+        let cap = 6;
+        let waits0 = PACE_DIAG[0].load(Ordering::Relaxed);
+        let ahead0 = sent.saturating_sub(sh.tl[0].completed(dev).unwrap());
+        let slept = sh.pace_to(0, cap);
+        let ahead1 = sent.saturating_sub(sh.tl[0].completed(dev).unwrap());
+        if slept {
+            assert!(PACE_DIAG[0].load(Ordering::Relaxed) > waits0);
+            assert!(ahead1 <= cap / 2, "{ahead1} items left in flight, cap {cap}");
+        } else {
+            assert!(ahead0 <= cap, "{ahead0} items in flight and no sleep");
+        }
+        // Under the cap: no sleep.
+        assert!(!sh.pace_to(0, sent + 1));
+        assert!(!sh.pace_to(0, 0), "0 is off");
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
         dev.free(&big);
         r.end(dev);
         k.vvl_check().unwrap();

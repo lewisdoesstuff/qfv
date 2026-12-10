@@ -113,10 +113,28 @@ impl ItemRunner for SubmitHandle {
         after: GpuEpoch,
         record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
     ) -> Result<GpuEpoch> {
-        // The transfer queue: the copies need nothing of the others, and
-        // `run_item` moves an item there anyway when its queue holds title work.
-        SubmitHandle::run_item(self, QueueKind::Transfer, after, record)
+        SubmitHandle::run_item(self, res_queue(), after, record)
     }
+}
+
+/// The queue phase 1's card item asks for (`VICTORY_VK_RES_QUEUE`:
+/// `graphics`, the default, or `transfer`); `run_item` moves it to transfer
+/// anyway while graphics holds title work.
+///
+/// **Why graphics** (vk-submit-pace-and-detile, 12-10; Nsight 1890, house):
+/// every queue is a channel of the one family on the GR engine, which
+/// time-slices them. The item waits for everything handed so far
+/// (`submitted()`), and on transfer that channel was switched in while
+/// graphics had not got there: resident 15% of the time in house-still
+/// (27% panning) with GR 2-3% and SM 0.2% busy, 30-88 stints a second of
+/// 0.3-16 ms, the largest share of the card's idle time. On graphics the
+/// copies run in order behind the work they wait for, with no switch.
+fn res_queue() -> QueueKind {
+    static Q: std::sync::OnceLock<QueueKind> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| match std::env::var("VICTORY_VK_RES_QUEUE").as_deref() {
+        Ok("transfer") => QueueKind::Transfer,
+        _ => QueueKind::Graphics,
+    })
 }
 
 /// Everything grow and shrink touch, borrowed for one call (re-review 2:
