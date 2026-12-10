@@ -1641,13 +1641,20 @@ impl PageTable {
         let inner = self.lock();
         // Count total live pages and cold unpinned pages per `Backing::block`
         // so we prioritize 100%-drainable blocks (where evicting all cold pages
-        // empties the entire Vulkan memory block for `vkFreeMemory`).
-        let mut block_total: HashMap<u32, u32> = HashMap::default();
-        let mut block_cold: HashMap<u32, u32> = HashMap::default();
+        // empties the entire Vulkan memory block for `vkFreeMemory`). Blocks
+        // are small dense indices: counted in vectors, not maps (this walks
+        // every backed page under the table's lock, every 250 ms while over
+        // the budget's high mark: `rel[reclaim]` ~1 ms a frame, run 1929).
+        let mut block_total: Vec<u32> = Vec::new();
+        let mut block_cold: Vec<u32> = Vec::new();
         let mut cold: Vec<(u32, u32, PhysPage)> = Vec::new();
         for (phys, info) in &inner.backed {
-            let blk = info.backing.block;
-            *block_total.entry(blk).or_insert(0) += 1;
+            let blk = info.backing.block as usize;
+            if blk >= block_total.len() {
+                block_total.resize(blk + 1, 0);
+                block_cold.resize(blk + 1, 0);
+            }
+            block_total[blk] += 1;
             let age = now.wrapping_sub(info.stamp);
             if age <= frames || age >= 0x8000_0000 {
                 continue;
@@ -1657,35 +1664,33 @@ impl PageTable {
                 .get(phys)
                 .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
             if !pinned {
-                *block_cold.entry(blk).or_insert(0) += 1;
-                cold.push((blk, age, *phys));
+                block_cold[blk] += 1;
+                cold.push((blk as u32, age, *phys));
             }
         }
         // Order:
         // 1. 100%-drainable blocks first (`total == cold`), smallest live count
         //    first so one reclaim pass frees the maximum number of whole blocks.
         // 2. Non-drainable blocks by oldest page age first (classic LRU).
-        cold.sort_unstable_by(|a, b| {
-            let rem_a = block_total[&a.0].saturating_sub(block_cold[&a.0]);
-            let rem_b = block_total[&b.0].saturating_sub(block_cold[&b.0]);
-            let drain_a = rem_a == 0;
-            let drain_b = rem_b == 0;
-            drain_b
-                .cmp(&drain_a)
-                .then_with(|| {
-                    if drain_a {
-                        block_total[&a.0]
-                            .cmp(&block_total[&b.0])
-                            .then(a.0.cmp(&b.0))
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then(b.1.cmp(&a.1))
-                .then(a.2.cmp(&b.2))
-        });
-        cold.truncate(limit);
-        cold.into_iter().map(|(_, _, phys)| phys).collect()
+        // The key is computed once per page (the comparator used to look the
+        // blocks up in two maps for each comparison).
+        let mut keyed: Vec<((bool, u32, u32, u32), PhysPage)> = cold
+            .into_iter()
+            .map(|(blk, age, phys)| {
+                let b = blk as usize;
+                let drain = block_total[b].saturating_sub(block_cold[b]) == 0;
+                // Drainable first (false sorts first), then by live count and
+                // block; others tie there and go oldest first.
+                let (total, block) = if drain { (block_total[b], blk) } else { (0, 0) };
+                ((!drain, total, block, u32::MAX - age), phys)
+            })
+            .collect();
+        if keyed.len() > limit {
+            keyed.select_nth_unstable(limit);
+            keyed.truncate(limit);
+        }
+        keyed.sort_unstable();
+        keyed.into_iter().map(|(_, phys)| phys).collect()
     }
 
     /// Of `pages`, the backed ones not named for more than `frames` frames
