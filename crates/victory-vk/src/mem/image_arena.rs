@@ -10,6 +10,26 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::mem::grace;
+
+/// What the quarantine holds: a block's memory (with its bytes), or a
+/// retired alias-pool image. An alias-pool image is sparse: its card
+/// address is its own and goes back with `vkDestroyImage` (run 1887), while
+/// its tiles are the pool's and go back to the pool at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Memory(vk::DeviceMemory, u64),
+    Image(vk::Image),
+}
+
+/// One quarantine entry: what is held, since when, and whether the frame
+/// gate has held it past its time (counted once).
+#[derive(Clone, Copy, Debug)]
+struct Quarantined {
+    held: Held,
+    stamp: grace::Stamp,
+    gated: bool,
+}
 
 /// Sentinel `ImagePlace::block` for images backed by [`AliasPool`] via
 /// `vkQueueBindSparse` (Wave 10: render-target physical-page aliasing).
@@ -123,8 +143,13 @@ pub struct ImageArena {
     said: Option<std::time::Instant>,
     /// Blocks being drained (`pick_drain`): no new place goes into them.
     draining: Vec<u32>,
-    /// Emptied blocks held before they go back to the driver (`quarantine_ms`).
-    quarantine: Vec<(vk::DeviceMemory, u64, std::time::Instant)>,
+    /// Emptied blocks (and dedicated images' memory), and retired alias-pool
+    /// images, held before they go back to the driver: `quarantine_ms` and
+    /// [`grace::quarantine_frames`] frames the card finished.
+    quarantine: Vec<Quarantined>,
+    /// Entries the frame gate held past their time, since the start
+    /// (`say_shape`).
+    frame_gated: u64,
     /// Wave 10: physical-page aliasing pool for transient render targets.
     alias: AliasPool,
     /// main 12-09 (WPR 1750: `alloc` was the process's top self-time
@@ -198,6 +223,7 @@ impl ImageArena {
             said: None,
             draining: Vec::new(),
             quarantine: Vec::new(),
+            frame_gated: 0,
             alias: AliasPool::new(),
             by_class: HashMap::new(),
             empty: BTreeSet::new(),
@@ -212,26 +238,90 @@ impl ImageArena {
             release(dev, memory, bytes);
             return;
         }
-        self.quarantine
-            .push((memory, bytes, std::time::Instant::now()));
+        self.hold(Held::Memory(memory, bytes));
     }
 
-    /// Releases the quarantined blocks whose time is up.
+    /// Releases the quarantined blocks and images whose time is up and
+    /// whose frames the card has finished ([`grace`]).
     fn sweep(&mut self, dev: &ash::Device) {
         if self.quarantine.is_empty() {
             return;
         }
-        let q = std::time::Duration::from_millis(quarantine_ms());
+        self.sweep_at(dev, std::time::Instant::now(), grace::frames_done());
+    }
+
+    /// `sweep` at `now` with `frames_now` frames finished.
+    fn sweep_at(&mut self, dev: &ash::Device, now: std::time::Instant, frames_now: u64) {
+        let ready = self.take_ready(
+            now,
+            frames_now,
+            std::time::Duration::from_millis(quarantine_ms()),
+            grace::quarantine_frames(),
+        );
+        for h in ready {
+            match h {
+                Held::Memory(m, bytes) => release(dev, m, bytes),
+                // SAFETY: retired at its last epoch (`retire_image`) and held
+                // since; no work of ours names it, and the handle is ours.
+                Held::Image(image) => unsafe { dev.destroy_image(image, None) },
+            }
+        }
+    }
+
+    /// `sweep` without the driver: takes out what may go back at `now` with
+    /// `frames_now` frames finished (the bytes of memory taken leave
+    /// `driver_bytes`), and counts what only the frame gate still holds.
+    fn take_ready(
+        &mut self,
+        now: std::time::Instant,
+        frames_now: u64,
+        wait: std::time::Duration,
+        frames: u64,
+    ) -> Vec<Held> {
+        let mut ready = Vec::new();
         let mut i = 0;
         while i < self.quarantine.len() {
-            if self.quarantine[i].2.elapsed() >= q {
-                let (m, bytes, _) = self.quarantine.swap_remove(i);
-                self.driver_bytes -= bytes;
-                release(dev, m, bytes);
+            let q = &mut self.quarantine[i];
+            if q.stamp.passed(now, frames_now, wait, frames) {
+                let q = self.quarantine.swap_remove(i);
+                if let Held::Memory(_, bytes) = q.held {
+                    self.driver_bytes -= bytes;
+                }
+                ready.push(q.held);
             } else {
+                if !q.gated && q.stamp.held_by_frames(now, frames_now, wait, frames) {
+                    q.gated = true;
+                    self.frame_gated += 1;
+                }
                 i += 1;
             }
         }
+        ready
+    }
+
+    /// Puts `held` in the quarantine from now.
+    fn hold(&mut self, held: Held) {
+        self.quarantine.push(Quarantined {
+            held,
+            stamp: grace::Stamp::now(),
+            gated: false,
+        });
+    }
+
+    /// Retires a texture's image and its place once no work of ours uses
+    /// them (the retire queue, after the image's last epoch): the image is
+    /// destroyed and the place freed. An alias-pool image's tiles go back to
+    /// the pool now, but the image (and with it its card address) is held
+    /// as a block's memory is (run 1887: a header of its view read the
+    /// address after a load stall, once a buffer that took it was freed).
+    pub fn retire_image(&mut self, dev: &ash::Device, image: vk::Image, place: ImagePlace) {
+        if place.block == ALIAS_BLOCK && quarantine_ms() > 0 && grace::quarantine_frames() > 0 {
+            self.hold(Held::Image(image));
+        } else {
+            // SAFETY: the caller's contract: no work of ours uses the image.
+            unsafe { dev.destroy_image(image, None) };
+        }
+        self.free(dev, place);
     }
 
     /// Main 12-04 (run 1317): shrinks free places all over the blocks, and a
@@ -652,7 +742,20 @@ impl ImageArena {
             }
         }
         let dedicated = self.blocks.iter().flatten().filter(|b| b.dedicated).count();
+        let (mut held_mb, mut held_images) = (0u64, 0usize);
+        for q in &self.quarantine {
+            match q.held {
+                Held::Memory(_, bytes) => held_mb += bytes,
+                Held::Image(_) => held_images += 1,
+            }
+        }
         tracing::info!(
+            quarantined = self.quarantine.len(),
+            quarantined_mb = held_mb >> 20,
+            quarantined_alias_images = held_images,
+            frame_gated = self.frame_gated,
+            frames_done = grace::frames_done(),
+            quarantine_frames = grace::quarantine_frames(),
             driver_mb = self.driver_bytes >> 20,
             in_use_mb = self.in_use >> 20,
             free_in_blocks_mb = free >> 20,
@@ -1252,6 +1355,167 @@ mod tests {
             d.device.destroy_image(img, None);
             r.memory_type_bits
         }
+    }
+
+    /// vk-fix-early-world-lost (runs 1919/1947): a dedicated image's memory
+    /// let go is held through a load stall (its time up, no frame finished)
+    /// and goes back once the card has finished the gate's frames; counted
+    /// once by the gate, its bytes in `driver_bytes` until then.
+    #[test]
+    fn a_let_go_memory_waits_for_the_frames_as_well_as_the_time() {
+        let mut arena = ImageArena::new(16 << 20);
+        let mut n = 0;
+        let size = dedicated_min().max(4 << 20);
+        let p = arena
+            .alloc_with(0, size, 4096, |_, _| fake_memory(&mut n))
+            .unwrap();
+        let (m, bytes) = arena
+            .give_place(p)
+            .expect("a dedicated place gives its memory");
+        assert_eq!((m, bytes), (p.memory, size));
+        let t0 = std::time::Instant::now();
+        arena.quarantine.push(super::Quarantined {
+            held: super::Held::Memory(m, bytes),
+            stamp: super::grace::Stamp::at(t0, 1000),
+            gated: false,
+        });
+        let wait = std::time::Duration::from_secs(5);
+        let s = |secs| t0 + std::time::Duration::from_secs(secs);
+        // Before its time: held, not by the gate.
+        assert!(arena.take_ready(s(1), 1200, wait, 30).is_empty());
+        assert_eq!(arena.frame_gated, 0);
+        // A 6 s stall with no frame: still held, by the gate, counted once.
+        assert!(arena.take_ready(s(6), 1000, wait, 30).is_empty());
+        assert!(arena.take_ready(s(7), 1029, wait, 30).is_empty());
+        assert_eq!(arena.frame_gated, 1);
+        assert_eq!(arena.counters().0, size, "held bytes stay the driver's");
+        // The card is back: the 30th frame lets it go.
+        assert_eq!(
+            arena.take_ready(s(7), 1030, wait, 30),
+            vec![super::Held::Memory(m, bytes)]
+        );
+        assert_eq!(arena.counters(), (0, 0));
+        assert!(arena.quarantine.is_empty());
+        // Gate off (0 frames): the time alone, as before.
+        arena.quarantine.push(super::Quarantined {
+            held: super::Held::Image(vk::Image::from_raw(7)),
+            stamp: super::grace::Stamp::at(t0, 1000),
+            gated: false,
+        });
+        assert_eq!(
+            arena.take_ready(s(5), 1000, wait, 0),
+            vec![super::Held::Image(vk::Image::from_raw(7))]
+        );
+    }
+
+    /// vk-fix-early-world-lost on the card: a dedicated block's memory and a
+    /// retired alias-pool image (run 1887: its sparse address goes with the
+    /// image) stay alive through a stall and are released once the frames
+    /// are finished; the held image is still a valid handle meanwhile.
+    #[test]
+    fn vk_gpu_a_stall_keeps_freed_memory_and_alias_images_until_frames_pass() {
+        let Some(k) = Kit::for_test() else { return };
+        if super::quarantine_ms() == 0 || super::grace::quarantine_frames() == 0 {
+            return;
+        }
+        let d = &k.dev;
+        let dv = &d.device;
+        let bits = image_bits(k);
+        let mut arena = ImageArena::new(16 << 20);
+        let ded = arena
+            .alloc(
+                d,
+                vk::MemoryRequirements {
+                    size: dedicated_min().max(4 << 20),
+                    alignment: 65536,
+                    memory_type_bits: bits,
+                },
+            )
+            .unwrap();
+        let held_bytes = ded.size;
+        arena.free(dv, ded);
+        assert_eq!(arena.quarantine.len(), 1, "the dedicated memory is held");
+        let mut want_held = 1;
+        let sparse = d.feats.core.features.sparse_binding == vk::TRUE
+            && d.feats.core.features.sparse_residency_aliased == vk::TRUE;
+        let mut alias_img = None;
+        if sparse {
+            let ci = vk::ImageCreateInfo::default()
+                .flags(
+                    vk::ImageCreateFlags::SPARSE_BINDING
+                        | vk::ImageCreateFlags::SPARSE_ALIASED
+                        | vk::ImageCreateFlags::ALIAS,
+                )
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width: 512,
+                    height: 512,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            // SAFETY: valid create info; destroyed by the arena's sweep below.
+            let img = unsafe { dv.create_image(&ci, None) }.unwrap();
+            // SAFETY: our image.
+            let req = unsafe { dv.get_image_memory_requirements(img) };
+            let pages = req.size.div_ceil(super::ALIAS_TILE) as usize;
+            let keys: Vec<(usize, usize)> = (0..pages).map(|i| (11, i)).collect();
+            let (place, binds) = arena
+                .alloc_aliased(d, req, &keys)
+                .unwrap()
+                .expect("the pool takes a 1 MiB image");
+            let opaque = [vk::SparseImageOpaqueMemoryBindInfo::default()
+                .image(img)
+                .binds(&binds)];
+            let bind = [vk::BindSparseInfo::default().image_opaque_binds(&opaque)];
+            // SAFETY: plain fence; the transfer queue is serialised by its lock.
+            unsafe {
+                let fence = dv
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .unwrap();
+                let _q = d.transfer_queue.lock().unwrap();
+                dv.queue_bind_sparse(d.queues.transfer, &bind, fence)
+                    .unwrap();
+                dv.wait_for_fences(&[fence], true, 10_000_000_000).unwrap();
+                dv.destroy_fence(fence, None);
+            }
+            arena.retire_image(dv, img, place);
+            want_held += 1;
+            assert_eq!(arena.alias.live.len(), 0, "the tiles went back to the pool");
+            alias_img = Some(img);
+        }
+        assert_eq!(arena.quarantine.len(), want_held);
+        assert_eq!(arena.counters().1, 0, "nothing placed");
+        let t0 = std::time::Instant::now();
+        let f0 = super::grace::frames_done();
+        // A load stall: the time is up, the card has finished no frame.
+        arena.sweep_at(dv, t0 + std::time::Duration::from_secs(60), f0);
+        assert_eq!(arena.quarantine.len(), want_held, "held through the stall");
+        assert_eq!(arena.frame_gated, want_held as u64);
+        let before = arena.counters().0;
+        if let Some(img) = alias_img {
+            // SAFETY: still alive (held): a query on it is valid.
+            let r = unsafe { dv.get_image_memory_requirements(img) };
+            assert!(r.size > 0);
+        }
+        // The card is back: the gate's frames are finished.
+        arena.sweep_at(
+            dv,
+            t0 + std::time::Duration::from_secs(61),
+            f0 + super::grace::quarantine_frames(),
+        );
+        assert!(arena.quarantine.is_empty(), "released after the frames");
+        assert_eq!(
+            before - arena.counters().0,
+            held_bytes,
+            "the memory went back"
+        );
+        k.vvl_check().unwrap();
     }
 
     #[test]

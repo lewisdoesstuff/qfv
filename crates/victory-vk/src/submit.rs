@@ -2600,8 +2600,16 @@ impl Submitter {
             Err(e) => Err(e),
         };
         SUBMIT_SUB_NS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if let (Ok(e), Some(k)) = (&r, keep) {
-            sh.retire.after(*e, Box::new(move || drop(k)));
+        if let Ok(e) = &r {
+            // A frame the card finished: what the image arena's quarantine
+            // waits for besides its time (`mem::grace`).
+            sh.retire.after(
+                *e,
+                Box::new(move || {
+                    crate::mem::grace::frame_done();
+                    drop(keep);
+                }),
+            );
         }
         r
     }

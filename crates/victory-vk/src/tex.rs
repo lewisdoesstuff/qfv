@@ -942,15 +942,17 @@ fn retire_image_after(
             if depth {
                 say_depth_image("destroyed", image, id, last.0);
             }
-            // SAFETY: the retire queue runs this once `last` has passed on
-            // every queue, so no work of ours uses the image; the views are
-            // gone (queued before this), the device outlives the queue.
-            unsafe { d.destroy_image(image, None) };
+            // The retire queue runs this once `last` has passed on every
+            // queue, so no work of ours uses the image; the views are gone
+            // (queued before this), the device outlives the queue. The arena
+            // destroys it now, or holds an alias-pool image's address until
+            // the card has moved on (`mem::grace`, vk-fix-early-world-lost).
             arena
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .free(&d, place);
-            // Destroyed: a new image may take the handle now.
+                .retire_image(&d, image, place);
+            // Destroyed or held for good: no new image takes the handle while
+            // it lives.
             tomb.lift();
         }),
     );
