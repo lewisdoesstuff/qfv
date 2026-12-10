@@ -212,11 +212,94 @@ pub struct CpuImage {
 pub(crate) struct Memory {
     at: usize,
     len: usize,
+    /// The allocation's size: `len`'s size class ([`class_size`]).
+    cap: usize,
+}
+
+/// Regions let go, kept for the next of their size class: a change's region
+/// is made and let go about a thousand times a second while the camera
+/// moves (run 1999: 380k changes, 20 GB read). A fresh commit per change
+/// faulted in every page, each free shot down the process's TLBs, and
+/// `read_into` made it under the handles' lock, which the title's hooks
+/// and every storage completion take. LARP lands reads in its heap's
+/// buffers, which its allocator reuses; ours must be above the page window
+/// ([`Memory::new`]), so they are reused here. The bytes are not zeroed
+/// again: a level is uploaded or read only once landed whole.
+struct Pool {
+    free: HashMap<usize, Vec<usize>>,
+    bytes: u64,
+}
+
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+/// Allocations taken from the pool, and made new.
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// The most the pool keeps (`VICTORY_VK_MIPS_POOL_MB`, default 1024).
+fn pool_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_MIPS_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 20
+    })
+}
+
+/// `len`'s size class: 64 KiB at least, then quarter steps between powers
+/// of two (at most a quarter more than asked).
+fn class_size(len: usize) -> usize {
+    const MIN: usize = 64 << 10;
+    if len <= MIN {
+        return MIN;
+    }
+    let k = usize::BITS - 1 - (len - 1).leading_zeros();
+    let base = 1usize << k;
+    let quarter = base / 4;
+    base + (len - base).div_ceil(quarter) * quarter
+}
+
+fn pool_take(cap: usize) -> Option<usize> {
+    let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = g.as_mut()?;
+    let at = p.free.get_mut(&cap)?.pop()?;
+    p.bytes -= cap as u64;
+    Some(at)
+}
+
+/// Keeps `[at, at + cap)` for reuse; false: the pool is full.
+fn pool_give(at: usize, cap: usize) -> bool {
+    let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = g.get_or_insert_with(|| Pool {
+        free: HashMap::new(),
+        bytes: 0,
+    });
+    if p.bytes + cap as u64 > pool_cap() {
+        return false;
+    }
+    p.bytes += cap as u64;
+    p.free.entry(cap).or_default().push(at);
+    true
+}
+
+fn pooled_bytes() -> u64 {
+    POOL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |p| p.bytes)
 }
 
 impl Memory {
     fn new(len: usize) -> Option<Arc<Memory>> {
         let len = len.max(1).next_multiple_of(4096);
+        let cap = class_size(len);
+        if let Some(at) = pool_take(cap) {
+            POOL_HITS.fetch_add(1, Relaxed);
+            REGION_BYTES.fetch_add(cap as u64, Relaxed);
+            return Some(Arc::new(Memory { at, len, cap }));
+        }
+        POOL_MISSES.fetch_add(1, Relaxed);
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Memory as mem;
@@ -242,7 +325,7 @@ impl Memory {
                 mem::VirtualAlloc2(
                     GetCurrentProcess(),
                     std::ptr::null(),
-                    len,
+                    cap,
                     mem::MEM_COMMIT | mem::MEM_RESERVE,
                     mem::PAGE_READWRITE,
                     &mut parameter,
@@ -252,24 +335,26 @@ impl Memory {
             if p.is_null() {
                 return None;
             }
-            REGION_BYTES.fetch_add(len as u64, Relaxed);
+            REGION_BYTES.fetch_add(cap as u64, Relaxed);
             Some(Arc::new(Memory {
                 at: p as usize,
                 len,
+                cap,
             }))
         }
         #[cfg(not(windows))]
         {
-            let layout = std::alloc::Layout::from_size_align(len, 4096).ok()?;
+            let layout = std::alloc::Layout::from_size_align(cap, 4096).ok()?;
             // SAFETY: a non-zero size.
             let p = unsafe { std::alloc::alloc_zeroed(layout) };
             if p.is_null() {
                 return None;
             }
-            REGION_BYTES.fetch_add(len as u64, Relaxed);
+            REGION_BYTES.fetch_add(cap as u64, Relaxed);
             Some(Arc::new(Memory {
                 at: p as usize,
                 len,
+                cap,
             }))
         }
     }
@@ -296,7 +381,10 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        REGION_BYTES.fetch_sub(self.len as u64, Relaxed);
+        REGION_BYTES.fetch_sub(self.cap as u64, Relaxed);
+        if pool_give(self.at, self.cap) {
+            return;
+        }
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -305,7 +393,7 @@ impl Drop for Memory {
         }
         #[cfg(not(windows))]
         {
-            if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, 4096) {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, 4096) {
                 // SAFETY: `new`'s allocation, freed only here.
                 unsafe { std::alloc::dealloc(self.at as *mut u8, layout) };
             }
@@ -538,6 +626,96 @@ static UPLOADED_SUBS: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
 /// Uses of a handle with no image yet ([`texture`]).
 static NULLS: AtomicU64 = AtomicU64::new(0);
+
+// ---- where the time goes ------------------------------------------------------
+
+macro_rules! spots {
+    ($($s:ident),* $(,)?) => {
+        /// A place whose calls are timed ([`timed`]): the title's replaced
+        /// functions (on its threads), the layer's entries from other
+        /// threads, and the worker's phases.
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy)]
+        pub(crate) enum Spot { $($s),* }
+        const SPOT_NAMES: &[&str] = &[$(stringify!($s)),*];
+    };
+}
+spots!(
+    residency_update,
+    release_levels,
+    release_ready,
+    drop_ready,
+    swap_in,
+    slot_free_memory,
+    gpu_address,
+    write_view,
+    rewrite_view,
+    readback_once,
+    init_loaded,
+    release,
+    ramp_address,
+    ramp_layout,
+    rows_from_memory,
+    fill,
+    bc_level0,
+    wind_levels,
+    hand_out,
+    hand_out_loaded,
+    read_into,
+    landed,
+    texture,
+    view,
+    let_go,
+    worker_images,
+    worker_begin,
+    worker_wait,
+    worker_finish,
+    worker_repoint,
+);
+const SPOTS: usize = SPOT_NAMES.len();
+/// Per spot: calls, ns, the longest call's ns (since the last line).
+static SPOT_TIME: [[AtomicU64; 3]; SPOTS] = [const { [const { AtomicU64::new(0) }; 3] }; SPOTS];
+
+/// Times the call it lives through.
+pub(crate) struct Timed(Spot, Instant);
+
+pub(crate) fn timed(spot: Spot) -> Timed {
+    Timed(spot, Instant::now())
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        let c = &SPOT_TIME[self.0 as usize];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(ns, Relaxed);
+        c[2].fetch_max(ns, Relaxed);
+    }
+}
+
+/// The spots of the last 10 s, most time first: `name=calls/ms/max_ms`.
+fn times_line() -> String {
+    let mut all: Vec<(u64, String)> = SPOT_TIME
+        .iter()
+        .zip(SPOT_NAMES)
+        .filter_map(|(c, name)| {
+            let (n, ns, max) = (
+                c[0].swap(0, Relaxed),
+                c[1].swap(0, Relaxed),
+                c[2].swap(0, Relaxed),
+            );
+            (n > 0).then(|| {
+                (
+                    ns,
+                    format!("{name}={n}/{:.1}/{:.2}", ns as f64 / 1e6, max as f64 / 1e6),
+                )
+            })
+        })
+        .collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
+    format!("mips times (10 s; calls/ms/max ms): {}", parts.join(" "))
+}
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 static LEVEL_IMAGES: AtomicU64 = AtomicU64::new(0);
 static REGION_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -634,6 +812,7 @@ fn unlist(handle: u64, r: &Record) {
 /// After [`unlist`], outside the handles' lock: the slots naming the handle
 /// are nulled, then its texture and images let go.
 fn let_go(handle: u64, r: Record) {
+    let _t = timed(Spot::let_go);
     if r.vk.is_some() {
         crate::vkdesc::forget_key(TexKey::Handle(handle));
     }
@@ -759,6 +938,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
 
 /// A handle for `range`, its first change open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
+    let _t = timed(Spot::hand_out);
     HANDED.fetch_add(1, Relaxed);
     let key = desc_key(&range.desc);
     let shape = shape_of(
@@ -860,6 +1040,7 @@ fn region_len(r: &Record) -> usize {
 /// the memory field) on. Never null: for a handle not known, or with no
 /// change open, the bytes land in memory of their own and are dropped.
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    let _t = timed(Spot::read_into);
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
@@ -1159,6 +1340,7 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
     if len == 0 || REGIONS.load(Relaxed) == 0 {
         return;
     }
+    let _t = timed(Spot::landed);
     let mut wake = false;
     with_mips(|m| {
         let Some((&start, l)) = m.regions.range_mut(..=at).next_back() else {
@@ -1252,6 +1434,7 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
 /// `resource` and `desc` are readable for the call; `slot` is a descriptor
 /// slot the title owns, or 0.
 pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
+    let _t = timed(Spot::view);
     if resource.is_null() || desc.is_null() {
         premise(Premise::Unknown, || {
             "a view of a handle with no description".into()
@@ -1295,6 +1478,7 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
 /// the worker had not shown yet and drew at 0 fps (118 s of waits in 3
 /// minutes).
 pub(crate) fn texture(handle: u64) -> Option<Arc<VkTexture>> {
+    let _t = timed(Spot::texture);
     if let Some(t) = super::global().lookup(&TexKey::Handle(handle)) {
         return Some(t);
     }
@@ -1454,6 +1638,7 @@ fn run_worker() {
         if last_line.elapsed() >= Duration::from_secs(10) {
             last_line = Instant::now();
             tracing::info!("{}", line());
+            tracing::info!("{}", times_line());
         }
         if jobs.is_empty() {
             continue;
@@ -1482,6 +1667,7 @@ fn round(jobs: Vec<Job>) {
     let mut begun: Vec<Job> = Vec::new();
     let mut fakes: Vec<tex::Texture> = Vec::new();
     let mut preps: Vec<Prepared> = Vec::new();
+    let images_t = timed(Spot::worker_images);
     for mut j in jobs {
         if let Some(found) = j.done.found.clone() {
             direct.push((j, Some(found)));
@@ -1533,12 +1719,15 @@ fn round(jobs: Vec<Job>) {
         preps.push(Prepared { new, wanted });
         begun.push(j);
     }
+    drop(images_t);
     // The images found in the store: shown at once (they are whole and
     // their items ran before they were stored).
+    let finish_t = timed(Spot::worker_finish);
     for (j, image) in direct {
         let image = image.map(|i| (i, true));
         finish(j.handle, image, j.done, None);
     }
+    drop(finish_t);
     if begun.is_empty() {
         return;
     }
@@ -1564,8 +1753,10 @@ fn round(jobs: Vec<Job>) {
             })
             .collect();
         ITEMS.fetch_add(1, Relaxed);
+        let _t = timed(Spot::worker_begin);
         card.swaps_begin(items)
     };
+    let wait_t = timed(Spot::worker_wait);
     // The latest epoch of the round: every image of it is written once the
     // card has reached it.
     let until: Option<GpuEpoch> = results
@@ -1585,7 +1776,9 @@ fn round(jobs: Vec<Job>) {
             }
         }
     }
+    drop(wait_t);
     drop(fakes);
+    let _finish_t = timed(Spot::worker_finish);
     for (j, result) in begun.into_iter().zip(results) {
         match result {
             Ok(swap) => {
@@ -1873,6 +2066,7 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
     if let Some(vk) = repoint
         && let Some(card) = super::global().card.get()
     {
+        let _t = timed(Spot::worker_repoint);
         card.repoint(TexKey::Handle(handle), &vk);
     }
     drop(old);
@@ -1991,6 +2185,7 @@ impl Store {
 /// placement memory, every subresource pending for the next release hook.
 /// Never 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    let _t = timed(Spot::hand_out_loaded);
     HANDED_LOADED.fetch_add(1, Relaxed);
     let key = desc_key(&l.desc);
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
@@ -2343,7 +2538,8 @@ pub(crate) fn line() -> String {
     format!(
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
          found={} stored={} kept={} kept_mb={} kept_dropped={} items={} shows={} uploaded={} retries={} \
-         views={} objects={} nulls={} level_images={} regions={} region_mb={} premises={:?}",
+         views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} pool_misses={} \
+         pooled_mb={} premises={:?}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -2368,6 +2564,9 @@ pub(crate) fn line() -> String {
         LEVEL_IMAGES.load(Relaxed),
         REGIONS.load(Relaxed),
         REGION_BYTES.load(Relaxed) >> 20,
+        POOL_HITS.load(Relaxed),
+        POOL_MISSES.load(Relaxed),
+        pooled_bytes() >> 20,
         p,
     )
 }
@@ -2388,6 +2587,32 @@ mod tests {
         assert_eq!(parts(h), Some((5, 3)));
         assert_eq!(parts(h | 1 << 50), None);
         assert!(!is_handle(0x1_4000_0000));
+    }
+
+    #[test]
+    fn size_classes_waste_at_most_a_quarter() {
+        assert_eq!(class_size(1), 64 << 10);
+        assert_eq!(class_size(64 << 10), 64 << 10);
+        assert_eq!(class_size((64 << 10) + 1), 80 << 10);
+        assert_eq!(class_size(1 << 20), 1 << 20);
+        assert_eq!(class_size((1 << 20) + 4096), 1280 << 10);
+        assert_eq!(class_size(3 << 20), 3 << 20);
+        for len in [70_000usize, 300_000, 5 << 20, (7 << 20) + 1, 100 << 20] {
+            let c = class_size(len);
+            assert!(c >= len && c - len <= len / 4 + 1, "{len} -> {c}");
+        }
+    }
+
+    #[test]
+    fn regions_are_above_the_page_window_and_reused() {
+        let window_end = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+        let a = Memory::new(200_000).unwrap();
+        assert!(cfg!(not(windows)) || a.at as u64 >= window_end);
+        assert_eq!((a.len, a.cap), (200_704, class_size(200_704)));
+        let at = a.at;
+        drop(a);
+        let b = Memory::new(class_size(200_704)).unwrap();
+        assert_eq!(b.at, at, "a region of the same class is reused");
     }
 
     #[test]

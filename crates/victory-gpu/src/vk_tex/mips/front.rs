@@ -728,6 +728,7 @@ fn set_levels(handle: u64, first: u32) {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::residency_update);
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -1122,6 +1123,7 @@ fn free_texture_va(texture: u64) {
 /// job whose memory changed gives the old memory back (entry +8) after its
 /// swap-in; the slot's counters and view as the title's.
 extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::release_levels);
     let t = at();
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     let cur = entry.cur();
@@ -1180,6 +1182,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
 /// 0x144FD2620: whether the old memory of a releasing job has no read
 /// still to land (the title asked whether its pages were I/O-pinned).
 extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::release_ready);
     let t = at();
     let cur = (levels & 7) as u32;
     if cur == 0 {
@@ -1204,6 +1207,7 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
 /// whether the slot texture's handle has no read still to land (the title
 /// asked whether the dropped levels' pages were I/O-pinned).
 extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::drop_ready);
     let t = at();
     let texinfo = texinfo as usize;
     let (cur, w) = ((levels & 7) as u32, (levels >> 61) as u32);
@@ -1237,6 +1241,7 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
 /// old one for its release (the title rounded an old in-place address down
 /// to 64 KiB; a handle is kept as it is). The view as the title's.
 extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::swap_in);
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     swap_levels(at(), texinfo, entry);
     0
@@ -1295,6 +1300,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
 /// texture's handle released and the count given back (a small range at
 /// its size), the slot returned to the free list.
 extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::slot_free_memory);
     let t = at();
     let texinfo = texinfo as usize;
     // SAFETY: the title's slot field.
@@ -1369,6 +1375,7 @@ fn texture_address(texture: usize) -> u64 {
 /// (`tex_ensure_d3d_resource_at_address`, which makes a resource object at
 /// it) and is given as it is.
 extern "system" fn gpu_address(texture: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::gpu_address);
     let address = texture_address(texture as usize);
     if layer::is_handle(address) && !layer::is_loaded(address) {
         warn(Warn::AddressOfHandle, || {
@@ -1429,6 +1436,7 @@ fn view_words(t: &At, texture: usize, srv: &Block<40>) -> Block<64> {
 /// 0x14501F530: the title's choice of view kind, format and range; the
 /// placed view at a handle is the layer's.
 extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::write_view);
     let t = at();
     let (view, tex, p) = (view as usize, texture as usize, params as usize);
     let mut slot = 0u64;
@@ -1656,6 +1664,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 /// other kind, where the title shifted the description to start at the
 /// level (a range laid out coarsest first, cut at its address).
 extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::rewrite_view);
     let t = at();
     let view = view as usize;
     // SAFETY: the title's view and its texture.
@@ -1799,6 +1808,7 @@ fn title_tls_block(t: &At) -> usize {
 /// reads in rows. While the layer has no image the reader returns and the
 /// title calls it again (counted).
 extern "system" fn readback_once() -> u64 {
+    let _t = layer::timed(layer::Spot::readback_once);
     let t = at();
     let g = &t.m.globals;
     // SAFETY: the title's globals, dictionary, texture and readback item;
@@ -1982,6 +1992,7 @@ fn finish_readback(t: &At, item: usize) {
 /// once it has returned the layer is told whether the memory field names
 /// the handle (a handle nothing names is released there by the layer).
 extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::init_loaded);
     let t = at();
     let c = &t.m.calls;
     let tex = texture as usize;
@@ -2147,6 +2158,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// the layer told that the memory field no longer names a loaded handle
 /// (+0x18 is left as the title leaves it).
 extern "system" fn release(texture: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::release);
     let t = at();
     let c = &t.m.calls;
     let tex = texture as usize;
@@ -2520,6 +2532,7 @@ static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 /// object of the layer's for it; another (the title's fallback textures)
 /// the title's layout and its memory's address.
 fn fill(index: usize) {
+    let _t = layer::timed(layer::Spot::fill);
     use game::{ViewLayout, ViewTexture};
     let t = at();
     let f = &t.m.fills[index];
@@ -2687,6 +2700,7 @@ const RAMP_FORMAT: u64 = 0x1C;
 /// [`ramp_layout`]'s, kept by the texture's size, so a texture with no
 /// handle, read at its memory through one of them, is said.
 extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::ramp_address);
     let t = at();
     let handle = if resource != 0 {
         // SAFETY: the title's resource object; its address method (vt+0x58).
@@ -2750,6 +2764,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
 /// `tex_colour_ramp_sample_cpu_q` (0x14077A876), once per texture size: a
 /// layout object for a plain image.
 extern "system" fn ramp_layout(block: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::ramp_layout);
     // SAFETY: the ramp's description block (0x14077A7FE to 0x14077A873).
     unsafe { plain_layout(block as usize) as u64 }
 }
@@ -2782,6 +2797,7 @@ fn row_dimensions(width: u16) -> (u32, u32) {
 /// read where its memory is, as the title does. (A tracked texture's field
 /// is 0 on the console too, and the title passes over it.)
 extern "system" fn rows_from_memory(object: u64) {
+    let _t = layer::timed(layer::Spot::rows_from_memory);
     let t = at();
     let c = &t.m.calls;
     let o = object as usize;
@@ -3086,6 +3102,7 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
 /// layer's image of level 0 ([`give_image`]); another's as the title makes
 /// it, copied out.
 extern "system" fn bc_level0(texture: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::bc_level0);
     let t = at();
     let tex = texture as usize;
     // SAFETY: the title's texture and its allocation of the cache.
@@ -3122,6 +3139,7 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
 /// ([`give_image`]), where the title's read the texture's memory in place;
 /// another's as the title makes them.
 extern "system" fn wind_levels(entry: u64) -> u64 {
+    let _t = layer::timed(layer::Spot::wind_levels);
     let t = at();
     let c = &t.m.calls;
     let e = entry as usize;
