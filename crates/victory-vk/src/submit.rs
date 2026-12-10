@@ -633,21 +633,24 @@ fn pace_limit_ns() -> u64 {
     })
 }
 
-/// `VICTORY_VK_MERGE_INFOS=1`: runs of items share one submit info
-/// (`Shared::release`). Off by default: runs 1902/1904 (12-10) cut the
-/// infos ~4x and `qsub_call_ms` by about half, but frames got slower
-/// (house-fast 99-146 ms against 83-88; pres_khr 2.0-2.6 s / 10 s) and
-/// the picture wrong (magenta tints, 1902; other lighting, 1904): the
-/// per-info signal's drain is what orders lists the title leaves without
-/// a barrier across an ExecuteCommandLists boundary, and a cross-queue
-/// wait on an item's own value then waits for the whole run.
+/// `VICTORY_VK_MERGE_INFOS` (on by default, `=0` off): runs of items share
+/// one submit info (`Shared::release`). Runs 1902/1904 (12-10, no barrier)
+/// cut the infos ~4x but the picture went wrong (magenta tints, 1902; other
+/// lighting, 1904): the per-info signal's drain is what orders lists the
+/// title leaves without a barrier across an ExecuteCommandLists boundary.
+/// With the reused barrier between merged items (`merge_barrier`, run 1977,
+/// same exe as 1987): infos 47.2k -> 15.5k / 10 s, `qsub_call_ms` 1676 ->
+/// 1111 (with the borderless window 669, run 1983), house-fast 70.6/68.0
+/// against 72.8/71.6, house-still 37.1 against 37.0, picture as 1987, no
+/// device loss. Only the waits that name an item's own value keep its
+/// signal (`closes_prev`), so no cross-queue wait waits for a whole run.
 fn merge_infos() -> bool {
     #[cfg(test)]
     if tests::FORCE_MERGE.load(Ordering::Relaxed) {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").map_or(true, |v| v != "0"))
 }
 
 /// Where a merged run (`merge_infos`) puts a full barrier between its items
@@ -1947,7 +1950,7 @@ impl Shared {
             signals.push(s);
         }
         // vk-submit-gpu-bubble (12-10): the infos. With `VICTORY_VK_MERGE_INFOS=1`
-        // (off by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
+        // (on by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
         // signals only its last item's value: each signal is a driver-side
         // fence and a drain of the queue before it, and a batch had one per
         // item (a list segment, a fence store, a flip). A timeline wait for an
