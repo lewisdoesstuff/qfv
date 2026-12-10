@@ -321,6 +321,14 @@ pub(super) fn guard_rest_remap_env() -> bool {
     false
 }
 
+/// `VICTORY_VK_KERNEL_OPEN_ALL` (default on; `0`: the armed units only, as
+/// before): a kernel write opens every unit it writes at every view
+/// ([`GuardTable::kernel_open`]).
+fn kernel_open_all_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VICTORY_VK_KERNEL_OPEN_ALL").map_or(true, |s| s.trim() != "0"))
+}
+
 /// The window [`TexSourceCounters::quick_refaults`] is counted over when the
 /// rest is off (Luna's 3 ms).
 const QUICK_NS: u64 = 3_000_000;
@@ -1885,12 +1893,22 @@ impl GuardTable {
             }
             let open = mask & g.armed;
             g.armed &= !open;
-            if open != 0 {
+            // Every unit of the write opens at every view, not only the armed
+            // ones: under xmem's `VICTORY_VK_VP_SHADOW` a fault opens its unit
+            // at the faulting view only, so a unit the table holds open (a
+            // fault's, a hot one, a resting one) may still be read-only at
+            // another view, where the kernel's write would fail (and the
+            // title retry it forever). The shadow skips the views that are
+            // open already.
+            let units = if kernel_open_all_on() { mask } else { open };
+            if units != 0 {
                 ops.push(GuardOp {
                     page: r.page,
-                    units: open,
+                    units,
                     to: Protect::Open,
                 });
+            }
+            if open != 0 {
                 ws.tc.kernel_units_opened += u64::from(open.count_ones());
                 if let Some(links) = ws.links.get(&r.page) {
                     for l in links {
