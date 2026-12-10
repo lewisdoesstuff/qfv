@@ -354,6 +354,66 @@ pub fn keep_open_max() -> u64 {
     })
 }
 
+fn env_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
+/// A new title view of a guarded page is protected over the page's **armed**
+/// units only, before the map's own watch changes (xmem `guard_new_view`;
+/// `VICTORY_VK_NEW_VIEW_EXACT`, default on). Off: the whole page, after
+/// them, as before (a store to an open unit at the new view then faults
+/// and opens again, and a texture over it is marked for nothing). On, a
+/// write-guarded page's `armed` is the OS truth at **every** view, so a
+/// page with nothing armed needs no protection change to be let go
+/// ([`Inner::watch_release`]). Read once per process (not in tests: each
+/// table sets its own, [`GuardTable::set_remap_modes`]).
+pub fn new_view_exact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !cfg!(test) && env_on("VICTORY_VK_NEW_VIEW_EXACT"))
+}
+
+/// The remap modes of a table (`watch.rs`, "Remaps without protection
+/// changes"): read from the environment once, in production.
+fn remap_modes_env() -> RemapModes {
+    static M: std::sync::OnceLock<RemapModes> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        if cfg!(test) {
+            // `VICTORY_VK_TEST_REMAP_MODES=1`: every table of a test run in
+            // the remap modes (the whole suite against them).
+            let all = std::env::var("VICTORY_VK_TEST_REMAP_MODES").is_ok_and(|v| v == "1");
+            return RemapModes {
+                defer: all,
+                lazy: all,
+                exact: all,
+            };
+        }
+        let exact = new_view_exact_on();
+        RemapModes {
+            // Both rest on `armed` being exact at every view.
+            defer: exact && env_on("VICTORY_VK_REMAP_DEFER"),
+            lazy: exact && env_on("VICTORY_VK_REMAP_LAZY"),
+            exact,
+        }
+    })
+}
+
+/// How a texture guard follows the title's remaps (`watch.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemapModes {
+    /// `VICTORY_VK_REMAP_DEFER`: a page newly shown under a texture guard is
+    /// not armed; its units are left open as if a store had faulted on them
+    /// (the texture marked, the units open in the guard) and the texture's
+    /// re-arm before its upload arms them.
+    pub defer: bool,
+    /// `VICTORY_VK_REMAP_LAZY`: a page a remap takes out of its last
+    /// texture guard stays as armed as it was, nobody's; a later guard over
+    /// it finds it armed already, and a store to it opens it and forgets it.
+    pub lazy: bool,
+    /// [`new_view_exact_on`]: `armed` is the OS truth at every view, so a
+    /// page let go with nothing armed needs no `Open`.
+    pub exact: bool,
+}
+
 /// The hot policy in force for one `after_push` (read once per call).
 #[derive(Clone, Copy)]
 struct HotRule {
@@ -502,6 +562,8 @@ struct Inner {
     finalized: Vec<(PhysPage, u16)>,
     /// This table's keep-open rule, over [`keep_open_on`] (tests).
     keep_force: Option<bool>,
+    /// How texture guards follow remaps ([`RemapModes`]).
+    remap: RemapModes,
 }
 
 /// Changes a page's protection, keeping `guarded_pages` exact.
@@ -781,10 +843,11 @@ pub fn prefetch_unit(bytes: &[u8]) {
     let _ = bytes;
 }
 
-/// [`prefetch_unit`]'s switch (`VICTORY_VK_HASH_PREFETCH`, default on).
+/// [`prefetch_unit`]'s switch (`VICTORY_VK_HASH_PREFETCH=1`, default off:
+/// unproven; run 1891 had a 1.0 GB/s hash window with it on).
 pub fn hash_prefetch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_HASH_PREFETCH").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_HASH_PREFETCH").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
@@ -833,6 +896,7 @@ impl GuardTable {
                 watch: watch::WatchSet::default(),
                 finalized: Vec::new(),
                 keep_force: None,
+                remap: remap_modes_env(),
             }),
         }
     }
@@ -840,6 +904,18 @@ impl GuardTable {
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
     pub fn force_keep_open(&self, on: bool) {
         self.lock().keep_force = Some(on);
+    }
+
+    /// This table's [`RemapModes`] (tests; production reads the
+    /// environment once). `defer` and `lazy` need `exact` (the xmem side's
+    /// [`new_view_exact_on`]).
+    pub fn set_remap_modes(&self, modes: RemapModes) {
+        self.lock().remap = modes;
+    }
+
+    /// This table's [`RemapModes`].
+    pub fn remap_modes(&self) -> RemapModes {
+        self.lock().remap
     }
 
     /// The frame of the submissions to come: from now on the hot history
@@ -878,6 +954,7 @@ impl GuardTable {
         let mut inner = self.lock();
         let Inner {
             pages,
+            hot_pages,
             sub,
             c,
             watch,
@@ -899,6 +976,29 @@ impl GuardTable {
                     return Hit::NotOurs;
                 }
                 let bit = 1u16 << (offset / UNIT);
+                if g.watched == 0 && !g.card {
+                    // Kept armed by a remap that took it out of its last
+                    // texture guard (`RemapModes::lazy`, `watch.rs`): nobody
+                    // records its stores. It opens whole at every view (one
+                    // run a view, and nothing of it is left protected once
+                    // the table forgets it) and is forgotten, as the eager
+                    // release would have done.
+                    let units = ALL;
+                    clear_hot(c, g);
+                    end_final(c, g, ALL);
+                    set_protect(c, g, Protect::Open);
+                    pages.remove(&page);
+                    hot_pages.remove(&page);
+                    watch.lazy_faulted(page);
+                    return Hit::Watched {
+                        op: GuardOp {
+                            page,
+                            units,
+                            to: Protect::Open,
+                        },
+                        push: false,
+                    };
+                }
                 // A store into a final unit that is still armed (streamed
                 // through another view): the write-once bet failed for it;
                 // it goes back to the ordinary path (`final_class.rs`).
@@ -1055,6 +1155,7 @@ impl GuardTable {
             sub_frame,
             finalized,
             keep_force,
+            ..
         } = &mut *inner;
         let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
         // Per frame: `sub` moves at the first submission of a new frame, and
@@ -1500,6 +1601,19 @@ impl GuardTable {
     /// did: a protection on a view of such a page is not ours.
     pub fn tracked(&self, page: PhysPage) -> Option<Protect> {
         self.lock().pages.get(&page).map(|g| g.protect)
+    }
+
+    /// [`tracked`](GuardTable::tracked) with the page's armed units (the OS
+    /// truth of a write-guarded page's units; all of a no-access page's).
+    pub fn tracked_units(&self, page: PhysPage) -> Option<(Protect, u16)> {
+        self.lock().pages.get(&page).map(|g| {
+            let units = match g.protect {
+                Protect::Open => 0,
+                Protect::WriteGuard => g.armed,
+                Protect::NoAccess => ALL,
+            };
+            (g.protect, units)
+        })
     }
 
     pub fn protection(&self, page: PhysPage) -> Protect {

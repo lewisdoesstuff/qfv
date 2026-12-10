@@ -166,6 +166,48 @@
 //! writes. A remap looks the page up in `by_page` (the virtual pages the
 //! guards cover), not through every guard: thousands of guards cost a map no
 //! more than one.
+//!
+//! # Remaps without protection changes (`RemapModes`)
+//!
+//! **Why.** A protection change is one `VirtualProtect` (and one TLB
+//! shootdown on every core) at **every** title view of the page: ~5 views a
+//! page for the tiled heaps' pages (run 1891: 28k–62k remaps per 10 s,
+//! 142k–346k `VirtualProtect`s, 881k shootdown IPIs). The title moves its
+//! pages through its tiled heaps all the time; each move armed the new page
+//! (all its views), opened the old one (all its views), and a store into the
+//! freshly shown page faulted it open again before the upload re-armed it.
+//!
+//! **Deferred arm** (`defer`). A page a remap newly shows under a texture
+//! guard, on a page the card has not touched and no CPU watch covers, is
+//! **not** armed: its units the page has not armed already are left open,
+//! marked `OPEN` in the guard, and the texture is marked for them, exactly
+//! as if the title had stored to each of them right after an arm (the fault
+//! path's state: `fault` opens the page's guard units and marks). Every rule
+//! for a fault-opened unit then holds as it is: the consumer re-arms before
+//! it reads (the next plan has the mark); a texture that goes stale or is
+//! skipped keeps the unit open, as after a fault; another guard or a CPU
+//! watch that arms the unit later clears `OPEN` (`rearmed`) with the mark
+//! already queued. The table keeps the page `WriteGuard` with those units
+//! clear in `armed`, which is the OS truth (they were never protected).
+//!
+//! **Lazy release** (`lazy`). A page a remap takes out of its last guard,
+//! that the card has not touched, stays as armed as it is, in the table
+//! with `watched == 0` and `card == false` (no other page is ever left
+//! so). Nobody records its stores: the first one faults, and the fault path
+//! opens its armed units at every view and forgets it (`Hit::Watched`, no
+//! push), which is what the eager release did, later. A guard that shows the
+//! page again finds its units armed and changes nothing. With nothing armed
+//! it is forgotten at once, with no protection change (`exact`: `armed` is
+//! the OS truth at every view, xmem's new views included). Its section's
+//! free forgets it (`lazy`, scanned only at a free). Only remaps release
+//! lazily: an unguard (Release, retire, stale) opens as before.
+//!
+//! **No lost write.** Deferred: a store to an open unit before the consumer's
+//! re-arm is in its read (the mark is queued under `protect` in the remap's
+//! hold, before the units are visible as anything but open); one after the
+//! re-arm faults. Lazy: the page has no texture guard or watch, so no store
+//! to it is anyone's to record; its protection only costs a fault. A guard
+//! that takes it again arms what is not armed, as for any page.
 
 use std::collections::HashMap;
 
@@ -321,6 +363,17 @@ pub struct TexSourceCounters {
     pub kernel_writes: u64,
     pub kernel_units_opened: u64,
     pub kernel_rearms_deferred: u64,
+    /// Remaps without protection changes ("Remaps without protection
+    /// changes" in the module doc): pages newly shown under a texture guard
+    /// left open instead of armed (`RemapModes::defer`), and their units.
+    pub remap_deferred: u64,
+    pub remap_deferred_units: u64,
+    /// Pages a remap took out of their last texture guard: kept as armed as
+    /// they were (`RemapModes::lazy`), let go with nothing armed (no
+    /// protection change), and, of the kept ones, opened later by a store.
+    pub lazy_kept: u64,
+    pub lazy_empty: u64,
+    pub lazy_faults: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -480,9 +533,25 @@ pub(super) struct WatchSet {
     /// Units a kernel write is under way on (WP-M20e), each with the number
     /// of writes: the consumers' re-arms leave them open.
     pins: HashMap<(PhysPage, u8), u32>,
+    /// Pages released lazily (`RemapModes::lazy`), for their section's free
+    /// to forget (may hold pages that are no longer lazy: checked there).
+    lazy: std::collections::HashSet<PhysPage>,
 }
 
 impl WatchSet {
+    /// A store opened lazily released `page` (the fault path forgot it).
+    pub(super) fn lazy_faulted(&mut self, page: PhysPage) {
+        self.lazy.remove(&page);
+        self.tc.lazy_faults += 1;
+    }
+
+    /// Whether a CPU watch (not a texture guard) shows in `page`.
+    fn cpu_linked(&self, page: PhysPage) -> bool {
+        self.links.get(&page).is_some_and(|ls| {
+            ls.iter()
+                .any(|l| self.watches.get(&l.watch).is_some_and(|w| w.tex.is_none()))
+        })
+    }
     /// The units of `page` a kernel write is under way on now (their bytes
     /// may still change: never final, `final_class.rs`).
     pub(super) fn pinned_units(&self, page: PhysPage) -> u16 {
@@ -762,11 +831,41 @@ impl Inner {
     /// removed): the page is guarded for the watches that remain, or, if
     /// none is left, as the card path has it (armed), or not at all.
     fn watch_release(&mut self, page: PhysPage, released: u16, ops: &mut Vec<GuardOp>) {
+        self.watch_release_as(page, released, ops, false);
+    }
+
+    /// [`watch_release`](Inner::watch_release); `remap`: a remap let go of
+    /// the page (`RemapModes::lazy` keeps it armed if no watch is left).
+    fn watch_release_as(
+        &mut self,
+        page: PhysPage,
+        released: u16,
+        ops: &mut Vec<GuardOp>,
+        remap: bool,
+    ) {
         let watched = self.watch.watched_mask(page);
+        let modes = self.remap;
         let Some(g) = self.pages.get_mut(&page) else {
             return;
         };
         g.watched = watched;
+        if watched == 0 && !g.card && g.protect == Protect::WriteGuard && modes.exact {
+            if g.armed == 0 {
+                // Nothing of it is protected at any view (`exact`): forget
+                // it, no protection change.
+                self.c.guarded_pages -= 1;
+                self.pages.remove(&page);
+                self.watch.tc.lazy_empty += 1;
+                return;
+            }
+            if remap && modes.lazy {
+                // Kept as armed as it is, nobody's (module doc): the fault
+                // path opens and forgets it at its first store.
+                self.watch.lazy.insert(page);
+                self.watch.tc.lazy_kept += 1;
+                return;
+            }
+        }
         if watched != 0 {
             // Units only the released watch had: nothing guards them for
             // another watch, and nothing else guards a page the card does not
@@ -830,6 +929,97 @@ impl Inner {
             ls.push(Link { watch: id, va });
         }
         self.watch_guard(phys, s.mask(), ops);
+    }
+
+    /// [`watch_link`](Inner::watch_link) for a remap: a texture guard's new
+    /// page is left open instead of armed (`RemapModes::defer`, module doc)
+    /// when the card has not touched it and no CPU watch covers it: the
+    /// units it has not armed already are `OPEN` in the guard and the
+    /// texture is marked for them in `marks`, as the fault path would after
+    /// a store to each. Anything else is linked as by `watch_link`.
+    fn watch_link_remap(
+        &mut self,
+        id: u32,
+        va: u64,
+        phys: PhysPage,
+        ops: &mut Vec<GuardOp>,
+        marks: &mut Vec<(TextureId, Range)>,
+    ) {
+        let deferrable = self.remap.defer
+            && self.watch.watches.get(&id).is_some_and(|w| w.tex.is_some())
+            && self
+                .pages
+                .get(&phys)
+                .is_none_or(|g| !g.card && g.protect != Protect::NoAccess)
+            && !self.watch.cpu_linked(phys);
+        if !deferrable {
+            self.watch_link(id, va, phys, ops);
+            return;
+        }
+        let ws = &mut self.watch;
+        let Some(w) = ws.watches.get_mut(&id) else {
+            return;
+        };
+        let Some(s) = w.span(va) else {
+            return;
+        };
+        let j = ((va - w.first_page) / PAGE64) as usize;
+        w.pages[j] = Some(phys);
+        w.epoch = w.epoch.wrapping_add(1);
+        for k in 0..s.n as usize {
+            reset(&mut w.units[s.first + k]);
+        }
+        let ls = ws.links.entry(phys).or_default();
+        if !ls.iter().any(|l| l.watch == id && l.va == va) {
+            ls.push(Link { watch: id, va });
+        }
+        let sub = self.sub;
+        let g = self
+            .pages
+            .entry(phys)
+            .or_insert_with(|| PageGuard::new(sub));
+        let mask = s.mask();
+        g.watched |= mask;
+        if g.protect == Protect::Open {
+            // Tracked from now on, with nothing armed: the OS truth.
+            set_protect(&mut self.c, g, Protect::WriteGuard);
+            g.armed = 0;
+        }
+        // Units the page has armed already (another guard's) stay armed and
+        // are not open in this guard (reset above); the rest open, marked.
+        let open = mask & !g.armed;
+        if open == 0 {
+            return;
+        }
+        let ws = &mut self.watch;
+        let Some(w) = ws.watches.get_mut(&id) else {
+            return;
+        };
+        let Some(tex) = w.tex else {
+            return;
+        };
+        w.opened = true;
+        ws.tc.remap_deferred += 1;
+        ws.tc.remap_deferred_units += u64::from(open.count_ones());
+        // One mark for each run of the opened units, clipped to the
+        // texture's own range (as `WatchSet::fault`).
+        let mut run: Option<(u32, u32)> = None; // (first unit of the guard, count)
+        for k in 0..=s.n {
+            let on = k < s.n && open & (1 << (s.bit + k)) != 0;
+            if on {
+                w.units[s.first + k as usize].flags |= OPEN;
+                match &mut run {
+                    Some((_, n)) => *n += 1,
+                    None => run = Some((s.first as u32 + k, 1)),
+                }
+            } else if let Some((first, n)) = run.take() {
+                let lo = (w.start + u64::from(first) * U64).max(w.range.start);
+                let hi = (w.start + u64::from(first + n) * U64).min(w.range.end);
+                if lo < hi {
+                    marks.push((tex, Range { start: lo, end: hi }));
+                }
+            }
+        }
     }
 
     /// Watch `id` no longer shows `phys` at `va`: the link goes. The mask of
@@ -1532,8 +1722,15 @@ impl GuardTable {
     /// xmem mapped `new` at (or unmapped, `None`) the 64 KiB page at `va`:
     /// every watch over it follows. The new page is guarded and the old one
     /// let go; the units are dirty once (the bytes there are new). The OS
-    /// changes are returned.
-    pub(crate) fn watch_remap(&self, va: u64, new: Option<PhysPage>) -> Vec<GuardOp> {
+    /// changes are returned. With [`RemapModes`] a texture guard's new page
+    /// may be left open, its texture marked in `marks` (for the caller to
+    /// queue under `protect`), and its old page kept armed (module doc).
+    pub(crate) fn watch_remap(
+        &self,
+        va: u64,
+        new: Option<PhysPage>,
+        marks: &mut Vec<(TextureId, Range)>,
+    ) -> Vec<GuardOp> {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let va = va & !(PAGE64 - 1);
@@ -1566,7 +1763,7 @@ impl GuardTable {
                 released = inner.watch_unlink(id, va, p);
             }
             if let Some(n) = new {
-                inner.watch_link(id, va, n, &mut ops);
+                inner.watch_link_remap(id, va, n, &mut ops, marks);
                 // A CPU watch reports the units once (their bytes are new). A
                 // texture guard has nothing to report: xmem's map marks the
                 // textures over the address (`Engine::mark_textures`).
@@ -1579,7 +1776,9 @@ impl GuardTable {
             if let Some(p) = prev
                 && Some(p) != new
             {
-                inner.watch_release(p, released, &mut ops);
+                // Lazily only out of a texture guard (the remap storm's);
+                // a CPU watch's page opens as before.
+                inner.watch_release_as(p, released, &mut ops, tex);
             }
         }
         ops
@@ -1596,6 +1795,28 @@ impl GuardTable {
             watch,
             ..
         } = &mut *inner;
+        // Pages released lazily (`RemapModes::lazy`): nobody's, so no link
+        // finds them below.
+        if !watch.lazy.is_empty() {
+            let lazy: Vec<PhysPage> = watch
+                .lazy
+                .iter()
+                .filter(|p| p.section == s)
+                .copied()
+                .collect();
+            for p in lazy {
+                watch.lazy.remove(&p);
+                if pages.get(&p).is_some_and(|g| g.watched == 0 && !g.card)
+                    && let Some(mut g) = pages.remove(&p)
+                {
+                    clear_hot(c, &mut g);
+                    hot_pages.remove(&p);
+                    if g.protect != Protect::Open {
+                        c.guarded_pages -= 1;
+                    }
+                }
+            }
+        }
         if watch.links.is_empty() {
             return;
         }

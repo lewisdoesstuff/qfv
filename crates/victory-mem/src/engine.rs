@@ -331,16 +331,39 @@ pub const VP_NAMES: [&str; VP_SOURCES] = [
 /// counted by the protector itself ([`note_os_protects`]).
 static OS_PROTECTS: StdAtomicU64 = StdAtomicU64::new(0);
 
+/// The OS protection calls by the source that asked for them ([`Vp`] in
+/// [`VP_NAMES`] order, then [`OS_NEW_VIEW`]).
+static OS_BY_SOURCE: [StdAtomicU64; VP_SOURCES + 1] =
+    [const { StdAtomicU64::new(0) }; VP_SOURCES + 1];
+
+/// The [`OS_BY_SOURCE`] slot of calls made outside any protector call: xmem's
+/// own (a new view's protection, a settled fault).
+pub const OS_NEW_VIEW: usize = VP_SOURCES;
+
+thread_local! {
+    /// The [`Vp`] whose protector call is under way on this thread
+    /// ([`OS_NEW_VIEW`] outside one).
+    static OS_SOURCE: std::cell::Cell<u8> = const { std::cell::Cell::new(OS_NEW_VIEW as u8) };
+}
+
 /// The protector made `n` OS protection calls (xmem: one per
-/// `VirtualProtect`).
+/// `VirtualProtect`), counted for the source whose call is under way.
 #[inline]
 pub fn note_os_protects(n: u64) {
     OS_PROTECTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    let s = OS_SOURCE.with(|c| c.get()) as usize;
+    OS_BY_SOURCE[s.min(VP_SOURCES)].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The OS protection calls since the last call, reset.
 pub fn take_os_protects() -> u64 {
     OS_PROTECTS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The OS protection calls by source since the last call, reset
+/// ([`VP_NAMES`] order, then [`OS_NEW_VIEW`]).
+pub fn take_os_by_source() -> [u64; VP_SOURCES + 1] {
+    std::array::from_fn(|i| OS_BY_SOURCE[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Per source: protect calls with ops, ops (page runs), units.
@@ -371,7 +394,10 @@ impl<P: Protector + ?Sized> ProtectAs for P {
             c[1].fetch_add(ops.len() as u64, Relaxed);
             c[2].fetch_add(units, Relaxed);
         }
+        // The OS calls this makes are counted for `src` (`note_os_protects`).
+        let was = OS_SOURCE.with(|c| c.replace(src as u8));
         self.protect(ops);
+        OS_SOURCE.with(|c| c.set(was));
     }
 }
 
@@ -925,6 +951,19 @@ impl Engine {
     ) {
         let _p = self.lock_protect_page(page);
         apply(self.guards.tracked(page));
+    }
+
+    /// [`with_protection`](Engine::with_protection) with the units the page
+    /// has protected (`armed` of a write-guarded page, the OS truth at every
+    /// view; all of a no-access page): xmem's new view gets those units'
+    /// protection only (`guard::new_view_exact_on`).
+    pub fn with_protection_units(
+        &self,
+        page: PhysPage,
+        apply: impl FnOnce(Option<(crate::guard::Protect, u16)>),
+    ) {
+        let _p = self.lock_protect_page(page);
+        apply(self.guards.tracked_units(page));
     }
 
     // ---- names --------------------------------------------------------------
@@ -2541,17 +2580,24 @@ impl Engine {
             return;
         };
         let _p = self.lock_protect_all();
+        // Texture marks of the pages a remap left open instead of arming
+        // (`guard::RemapModes::defer`): queued in this hold of `protect`, as
+        // the fault path queues its own, so a re-arm comes after them.
+        let mut marks = Vec::new();
         let ops = match moves {
-            [(va, new)] => self.guards.watch_remap(*va, *new),
+            [(va, new)] => self.guards.watch_remap(*va, *new, &mut marks),
             _ => {
                 let mut ops = Vec::new();
                 for &(va, new) in moves {
-                    ops.extend(self.guards.watch_remap(va, new));
+                    ops.extend(self.guards.watch_remap(va, new, &mut marks));
                 }
                 ops
             }
         };
         protector.protect_as(Vp::Remap, &ops);
+        if !marks.is_empty() {
+            locked(&self.carry).marked.extend(marks);
+        }
     }
 
     // ---- budget -------------------------------------------------------------

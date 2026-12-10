@@ -597,12 +597,28 @@ fn take_vp_report() -> String {
     // contiguous run, after the protector merged them).
     let _ = write!(
         s,
-        "all={}/{}/{} os={}]",
+        "all={}/{}/{} os={}(",
         tot[0],
         tot[1],
         tot[2],
         victory_mem::engine::take_os_protects()
     );
+    // The `VirtualProtect`s by the source that asked (`new_view`: xmem's
+    // own, a new view's protection and a settled fault).
+    let by = victory_mem::engine::take_os_by_source();
+    let mut first = true;
+    for (i, &n) in by.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let name = victory_mem::engine::VP_NAMES
+            .get(i)
+            .copied()
+            .unwrap_or("new_view");
+        let _ = write!(s, "{}{name}={n}", if first { "" } else { " " });
+        first = false;
+    }
+    s.push_str(")]");
     s
 }
 
@@ -649,6 +665,9 @@ fn take_rel_sub_report() -> String {
         a[3] as f64 / 1e6,
     ) + " "
         + &vp
+        + " sparse_flush["
+        + &super::sparse::take_flush_report()
+        + "]"
 }
 
 fn push_threads() -> usize {
@@ -1263,6 +1282,9 @@ impl MemRelease {
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Option<u64>> {
         let mut pool = lock_pool(&self.sparse);
+        // Binds that leave their page as the batch found it go first
+        // (`VICTORY_VK_SPARSE_PRUNE`): a batch left empty is not sent.
+        pool.prune();
         if !pool.pending() {
             return Ok(None);
         }

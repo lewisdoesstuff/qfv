@@ -550,10 +550,21 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
         section,
         page: first + k as u32,
     };
+    // `VICTORY_VK_NEW_VIEW_EXACT` (default on): each page's new view first
+    // gets the units the page has protected now (its other views' truth),
+    // then the map's own watch changes follow over every view, this one
+    // included (it is in the resolver already). Nothing is protected twice,
+    // and an open unit is not closed at the new view only.
+    let exact = victory_mem::guard::new_view_exact_on();
+    if exact {
+        for k in 0..n_pages {
+            guard_new_view_exact(&s.engine, page_at(k), base + k * PAGE);
+        }
+    }
     // The view's pages in one engine call: the watches and texture guards
     // over them follow in one protector call (`Engine::map_many`), not one
-    // a page. Then each page's view gets the card path's protection, as
-    // before (after its watches, as before).
+    // a page. Then (exact off) each page's view gets the card path's
+    // protection, as before (after its watches, as before).
     if fresh {
         let maps: Vec<(u64, PhysPage)> = (0..n_pages)
             .map(|k| ((base + k * PAGE) as u64, page_at(k)))
@@ -567,8 +578,10 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
             }
         }
     }
-    for k in 0..n_pages {
-        guard_new_view(&s.engine, page_at(k), base + k * PAGE);
+    if !exact {
+        for k in 0..n_pages {
+            guard_new_view(&s.engine, page_at(k), base + k * PAGE);
+        }
     }
     // One mark a call, by address: the textures over these addresses
     // re-upload. No write is recorded: the card's bytes are what they were,
@@ -602,6 +615,29 @@ fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
                 prot: os_protection(now),
             });
         }
+    });
+}
+
+/// [`guard_new_view`] with `VICTORY_VK_NEW_VIEW_EXACT`: the new view gets the
+/// protection of the units the page has protected (`armed` of a
+/// write-guarded page, the OS truth at its other views; a no-access page
+/// whole), one `VirtualProtect` per run; nothing if none is. Called before
+/// the map's own watch changes, which then reach this view with the others.
+/// Under the engine's protect lock, as `guard_new_view`.
+fn guard_new_view_exact(engine: &Engine, page: PhysPage, at: usize) {
+    engine.with_protection_units(page, |now| {
+        let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = now else {
+            return;
+        };
+        let prot = os_protection(to);
+        each_run(units, |first, n| {
+            set_protection(&Seg {
+                at: at + first * UNIT as usize,
+                len: n * UNIT as usize,
+                view: at,
+                prot,
+            })
+        });
     });
 }
 
@@ -968,13 +1004,19 @@ impl State {
             return true;
         }
         let mut ours = false;
-        self.engine.with_protection(page, |now| {
-            let Some(now) = now else {
+        let exact = victory_mem::guard::new_view_exact_on();
+        let unit = 1u16 << ((addr % PAGE) / UNIT as usize);
+        self.engine.with_protection_units(page, |now| {
+            let Some((now, armed)) = now else {
                 return;
             };
             ours = true;
             let want = match (now, write) {
                 (Protect::Open, _) => Protect::Open,
+                // `VICTORY_VK_NEW_VIEW_EXACT`: the unit as the page has it
+                // (an open unit opens here too), so `armed` stays the OS
+                // truth at every view.
+                (Protect::WriteGuard, false) if exact && armed & unit == 0 => Protect::Open,
                 (Protect::WriteGuard, false) => Protect::WriteGuard,
                 // Moved since `on_touch`: the retry faults into the engine.
                 _ => return,
@@ -1941,27 +1983,69 @@ mod tests {
         );
         engine.rearm_texture_source(id);
 
-        // A remap: page 3 now shows where page 1 did. The new page is
-        // guarded at every view, the old one let go (still shown at `b`).
+        // A remap: page 3 now shows where page 1 did.
         let mid = a + PAGE;
         assert_eq!(
             XMemMapPhysicalPages(mid as *mut c_void, 1, pages[3..].as_ptr()),
             mid as *mut c_void
         );
-        for v in [a, b] {
-            assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READONLY);
+        let modes = engine.guards.remap_modes();
+        if modes.defer {
+            // `VICTORY_VK_REMAP_DEFER` (victory-mem `guard/watch.rs`): the
+            // new page is left open at every view and the texture marked
+            // for it, as after a store; the re-arm guards it at every view,
+            // and the next store faults and marks.
+            for v in [a, b] {
+                assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READWRITE, "left open");
+            }
+            let f = faults();
+            store(unit(b, 3, 4), 1);
+            assert_eq!(faults(), f, "an open page takes no fault");
+            let got = marks(5);
+            assert!(
+                got.contains(&(id, page(1))),
+                "the remap marks the address the texture is at: {got:?}"
+            );
+            engine.rearm_texture_source(id);
+            for v in [a, b] {
+                assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READONLY, "armed by the re-arm");
+                assert_eq!(os_prot(unit(v, 3, 15)), PAGE_READONLY);
+            }
+            store(unit(b, 3, 4), 2);
+            assert_eq!(faults(), f + 1);
+            assert!(marks(6).contains(&(id, page(1))));
+            // `VICTORY_VK_REMAP_LAZY`: the old page, still shown at `b`,
+            // stays armed, nobody's; a store opens it whole with no mark.
+            let lazy = if modes.lazy {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            };
+            assert_eq!(os_prot(unit(b, 1, 0)), lazy);
+            store(unit(b, 1, 3), 1);
+            assert_eq!(faults(), f + 1, "the old page is nobody's now");
+            assert_eq!(os_prot(unit(b, 1, 0)), PAGE_READWRITE);
+            assert_eq!(os_prot(unit(b, 1, 15)), PAGE_READWRITE);
+            assert_eq!(engine.guards.tracked(phys_of(b + PAGE).unwrap().0), None);
+            assert!(marks(7).iter().all(|m| m.0 != id));
+        } else {
+            // The new page is guarded at every view, the old one let go
+            // (still shown at `b`).
+            for v in [a, b] {
+                assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READONLY);
+            }
+            assert_eq!(os_prot(unit(b, 1, 0)), PAGE_READWRITE);
+            let f = faults();
+            store(unit(b, 1, 3), 1);
+            assert_eq!(faults(), f, "the old page is nobody's now");
+            store(unit(b, 3, 4), 1);
+            assert_eq!(faults(), f + 1);
+            let got = marks(5);
+            assert!(
+                got.contains(&(id, page(1))),
+                "the store to the new page marks the address the texture is at: {got:?}"
+            );
         }
-        assert_eq!(os_prot(unit(b, 1, 0)), PAGE_READWRITE);
-        let f = faults();
-        store(unit(b, 1, 3), 1);
-        assert_eq!(faults(), f, "the old page is nobody's now");
-        store(unit(b, 3, 4), 1);
-        assert_eq!(faults(), f + 1);
-        let got = marks(5);
-        assert!(
-            got.contains(&(id, page(1))),
-            "the store to the new page marks the address the texture is at: {got:?}"
-        );
 
         // Released: everything opens, and a store marks nothing.
         engine.unguard_texture_source(id);
@@ -1972,9 +2056,92 @@ mod tests {
             }
         }
         store(unit(a, 2, 1), 1);
-        assert!(marks(6).iter().all(|m| m.0 != id));
+        assert!(marks(20).iter().all(|m| m.0 != id));
         assert_eq!(engine.texture_source_counters().live, 0);
         release_views(&pages, &[a, b]);
+    }
+
+    /// `VICTORY_VK_NEW_VIEW_EXACT` on real views: a new view of a page whose
+    /// units are partly open gets the protection of its armed units only, so
+    /// a store to an open unit through it takes no fault (and marks nothing
+    /// again), and a store to an armed unit faults and marks the texture
+    /// that has it. Two textures share the page, half each.
+    #[test]
+    fn serial_a_new_view_is_protected_over_the_armed_units_only() {
+        use victory_mem::{ArenaId, Class, Home, Kind};
+        let (pages, at) = pages_and_views(2, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (2 * PAGE) as u64)));
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(a as u64, (2 * PAGE) as u64),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        attach(engine.clone());
+        let half = 8 * UNIT as u64;
+        let (ta, tb) = (TextureId(11), TextureId(12));
+        assert!(engine.guard_texture_source(ta, &[Range::new(a as u64, half)]));
+        assert!(engine.guard_texture_source(tb, &[Range::new(a as u64 + half, half)]));
+        let marks = |frame: u32| engine.begin_submission(frame, &[]).dirty_textures;
+        let faults = || engine.texture_source_counters().faults;
+        // A store opens the first texture's half only.
+        store(a + UNIT as usize, 1);
+        assert_eq!(faults(), 1);
+        assert_eq!(marks(1), vec![(ta, Range::new(a as u64, half))]);
+        assert_eq!(os_prot(a + UNIT as usize), PAGE_READWRITE);
+        assert_eq!(os_prot(a + 9 * UNIT as usize), PAGE_READONLY);
+
+        // A third view of page 0, outside the window.
+        let c = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(c, 0);
+        assert_eq!(
+            XMemMapPhysicalPages(c as *mut c_void, 1, pages.as_ptr()),
+            c as *mut c_void
+        );
+        if victory_mem::guard::new_view_exact_on() {
+            for u in 0..8 {
+                assert_eq!(
+                    os_prot(c + u * UNIT as usize),
+                    PAGE_READWRITE,
+                    "open unit {u}"
+                );
+                assert_eq!(
+                    os_prot(c + (u + 8) * UNIT as usize),
+                    PAGE_READONLY,
+                    "armed unit {u}"
+                );
+            }
+            store(c + 2 * UNIT as usize, 2);
+            assert_eq!(faults(), 1, "an open unit takes no fault at the new view");
+            assert!(marks(2).is_empty());
+        }
+        store(c + 9 * UNIT as usize, 3);
+        assert_eq!(faults(), 2);
+        assert!(marks(3).contains(&(tb, Range::new(a as u64 + half, half))));
+
+        engine.unguard_texture_source(ta);
+        engine.unguard_texture_source(tb);
+        let mut old = 0;
+        // SAFETY: our view; opened before it goes.
+        unsafe { VirtualProtect(c as *const c_void, PAGE, PAGE_READWRITE, &mut old) };
+        assert_eq!(
+            XMemMapPhysicalPages(c as *mut c_void, 1, std::ptr::null()),
+            c as *mut c_void
+        );
+        release_views(&pages, &[a]);
     }
 
     /// A file of `n` bytes of `v`, and the file opened for reading (a real

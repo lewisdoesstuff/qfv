@@ -1603,6 +1603,221 @@ fn map_many_outside_the_window_is_not_taken() {
     assert_eq!(protects(&t), before);
 }
 
+// ---- remaps without protection changes (guard::RemapModes) -------------------
+
+/// `tenv` with the remap modes on (deferred arm, lazy release, exact).
+fn renv() -> Env {
+    let t = tenv();
+    t.e.guards.set_remap_modes(crate::guard::RemapModes {
+        defer: true,
+        lazy: true,
+        exact: true,
+    });
+    t
+}
+
+/// A remap under a texture guard changes no protection: the new page is
+/// left open with the texture marked for it (as after a store), the old one
+/// stays armed. A store to the new page is in the read after the re-arm; the
+/// re-arm guards it, and the next store marks again. A store to the old page
+/// opens it whole and it is forgotten.
+#[test]
+fn a_deferred_remap_marks_the_texture_and_its_re_arm_guards_the_new_page() {
+    let t = renv();
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), 2 * PAGE)]));
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert!(marks(&t.e).is_empty());
+
+    let before = protects(&t);
+    assert_eq!(t.e.map(t.va(2, 0), pg(5)), Some(pg(2)));
+    assert_eq!(protects(&t), before, "no protection change");
+    assert!(t.os.all(pg(5), Protect::Open), "the new page is left open");
+    assert_eq!(t.e.guards.tracked(pg(5)), Some(Protect::WriteGuard));
+    assert!(
+        t.os.all(pg(2), Protect::WriteGuard),
+        "the old page stays armed"
+    );
+    let c = texsrc(&t);
+    assert_eq!(
+        (c.remaps, c.remap_deferred, c.remap_deferred_units),
+        (1, 1, 16)
+    );
+    assert_eq!((c.lazy_kept, c.lazy_faults), (1, 0));
+
+    // A store before the consumer's re-arm takes no fault and is in its read.
+    let faults = texsrc(&t).faults;
+    t.write(t.va(2, 3), &[0xab]);
+    assert_eq!(texsrc(&t).faults, faults);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(5), Protect::WriteGuard), "the re-arm guards it");
+    assert_eq!(t.mem.read(pg(5), 3 * UNIT, 1), vec![0xab]);
+    // The next store faults and marks again.
+    t.write(t.va(2, 7), &[1]);
+    assert_eq!(texsrc(&t).faults, faults + 1);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    t.e.rearm_texture_source(id);
+
+    // The old page is nobody's: its first store opens it whole, forgotten.
+    assert!(is_watched(&t.e.on_touch(pg(2), 0x1000, true)));
+    assert!(t.os.all(pg(2), Protect::Open));
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+    assert_eq!(texsrc(&t).lazy_faults, 1);
+    assert!(marks(&t.e).is_empty(), "nobody's store marks nothing");
+    assert_eq!(t.e.on_touch(pg(2), 0x1000, true), Touch::NotOurs);
+    assert_nothing_for_the_card(&t.e, 1);
+}
+
+/// A page kept armed by a lazy release is taken again by a remap with no
+/// protection change and no mark of its own: it is armed, so a store faults
+/// and marks the texture there.
+#[test]
+fn a_lazily_released_page_is_taken_again_with_no_protection_change() {
+    let t = renv();
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.e.map(t.va(2, 0), pg(5)); // pg 2 kept armed, pg 5 left open
+    marks(&t.e);
+    t.e.rearm_texture_source(id); // pg 5 armed
+    let before = protects(&t);
+    assert_eq!(t.e.map(t.va(2, 0), pg(2)), Some(pg(5)));
+    assert_eq!(protects(&t), before, "both pages are armed already");
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert!(t.os.all(pg(5), Protect::WriteGuard));
+    assert!(marks(&t.e).is_empty(), "an armed page needs no mark");
+    let f = texsrc(&t).faults;
+    t.write(t.va(2, 1), &[1]);
+    assert_eq!(texsrc(&t).faults, f + 1, "the store faults into the guard");
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    assert_eq!(texsrc(&t).lazy_kept, 2);
+}
+
+/// A remap onto a page a CPU watch covers, or one the card has, is armed as
+/// before (never deferred): the watch and the card path see every store.
+#[test]
+fn a_page_a_cpu_watch_or_the_card_has_is_never_deferred() {
+    let t = renv();
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), 2 * PAGE)]));
+    // A CPU watch shows page 6 at an address of its own.
+    t.e.map(A + 20 * PAGE, pg(6));
+    let w = t.e.watch_cpu(Range::new(A + 20 * PAGE, PAGE));
+    assert_eq!(t.take(w), vec![]);
+    t.e.map(t.va(2, 0), pg(6));
+    assert!(t.os.all(pg(6), Protect::WriteGuard));
+    // The card backed page 7.
+    let (ops, _) = t.e.guards.after_push(&[pg(7)], &[]);
+    assert_eq!(ops.len(), 1);
+    P(t.os.clone()).protect(&ops);
+    t.e.map(t.va(3, 0), pg(7));
+    assert_eq!(texsrc(&t).remap_deferred, 0);
+    assert!(t.os.all(pg(7), Protect::WriteGuard));
+    assert!(marks(&t.e).is_empty());
+    // Each store faults: the texture is marked (the unit: a CPU watch's
+    // units and a card page's open one at a time), the watch hears its own.
+    t.write(A + 20 * PAGE + 5 * U, &[1]);
+    assert_eq!(marks(&t.e), vec![(id, unit(t.va(2, 5)))]);
+    assert_eq!(t.take(w), vec![unit(A + 20 * PAGE + 5 * U)]);
+    assert!(is_watched(&t.e.on_touch(pg(7), 0x3000, true)));
+    assert_eq!(marks(&t.e), vec![(id, unit(t.va(3, 3)))]);
+}
+
+/// Two textures at two addresses of one page: each remap defers and marks;
+/// one texture's re-arm arms the page, which closes the other's open units
+/// (its mark is in already), and the next store marks both again.
+#[test]
+fn a_page_deferred_under_two_textures_is_guarded_by_the_first_re_arm() {
+    let t = renv();
+    let (a, b) = (TextureId(1), TextureId(2));
+    assert!(t.e.guard_texture_source(a, &[Range::new(t.va(2, 0), PAGE)]));
+    assert!(t.e.guard_texture_source(b, &[Range::new(A + 20 * PAGE, PAGE)]));
+    t.e.map(A + 20 * PAGE, pg(5));
+    t.e.map(t.va(2, 0), pg(5));
+    assert!(t.os.all(pg(5), Protect::Open));
+    assert_eq!(texsrc(&t).remap_deferred, 2);
+    assert_eq!(
+        marks(&t.e),
+        vec![
+            (a, Range::new(t.va(2, 0), PAGE)),
+            (b, Range::new(A + 20 * PAGE, PAGE))
+        ]
+    );
+    t.e.rearm_texture_source(a);
+    assert!(t.os.all(pg(5), Protect::WriteGuard));
+    let before = protects(&t);
+    t.e.rearm_texture_source(b);
+    assert_eq!(protects(&t), before, "a's re-arm closed b's units");
+    t.write(t.va(2, 4), &[1]);
+    assert_eq!(
+        marks(&t.e),
+        vec![
+            (a, Range::new(t.va(2, 0), PAGE)),
+            (b, Range::new(A + 20 * PAGE, PAGE))
+        ]
+    );
+}
+
+/// With `exact`, a page let go with nothing armed (a deferred page whose
+/// texture is unguarded before its re-arm) is forgotten with no protection
+/// change; without `lazy`, an armed page a remap lets go opens as before.
+#[test]
+fn a_page_let_go_with_nothing_armed_is_forgotten_with_no_protection_change() {
+    let t = tenv();
+    t.e.guards.set_remap_modes(crate::guard::RemapModes {
+        defer: true,
+        lazy: false,
+        exact: true,
+    });
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.e.map(t.va(2, 0), pg(5));
+    assert!(t.os.all(pg(2), Protect::Open), "not lazy: opened");
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+    let before = protects(&t);
+    t.e.unguard_texture_source(id);
+    assert_eq!(protects(&t), before);
+    assert_eq!(t.e.guards.tracked(pg(5)), None);
+    assert!(t.os.all(pg(5), Protect::Open));
+    assert_eq!(texsrc(&t).lazy_empty, 1);
+    assert_eq!(t.e.guards.counters().guarded_pages, 0);
+}
+
+/// A section's free forgets its lazily released pages.
+#[test]
+fn a_section_free_forgets_its_lazily_released_pages() {
+    let t = renv();
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.e.unmap(t.va(2, 0));
+    assert_eq!(t.e.guards.tracked(pg(2)), Some(Protect::WriteGuard));
+    assert_eq!(texsrc(&t).lazy_kept, 1);
+    t.e.drop_section(SectionId(1));
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+    assert_eq!(t.e.guards.counters().guarded_pages, 0);
+}
+
+/// A kernel write into a lazily released page opens it (it is write-guarded)
+/// and succeeds; with nothing armed left, the page is nobody's to fault.
+#[test]
+fn a_kernel_write_into_a_lazily_released_page_succeeds() {
+    let t = renv();
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.e.map(A + 20 * PAGE, pg(2)); // a second address of page 2
+    t.e.unmap(t.va(2, 0)); // page 2 kept armed, nobody's
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    let r = Range::new(A + 20 * PAGE + 2 * U, 2 * U);
+    let w = t.e.kernel_will_write(r);
+    kernel_store(&t, r.start, r.end - r.start);
+    t.e.kernel_wrote(w);
+    // The rest of it is still armed and nobody's: a store opens it whole.
+    assert_eq!(t.os.unit(pg(2), 8), Protect::WriteGuard);
+    t.write(A + 20 * PAGE + 8 * U, &[1]);
+    assert!(t.os.all(pg(2), Protect::Open));
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+}
+
 #[cfg(loom)]
 mod loom_tests {
     use super::*;
