@@ -26,7 +26,7 @@
 //! - Descriptor bytes are `vkGetDescriptorEXT` of the view in `GENERAL`
 //!   (sampled or storage image, by [`ViewDesc::storage`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -167,14 +167,6 @@ impl SlotSet {
             }
         }
     }
-
-    fn into_vec(self) -> Vec<u32> {
-        match self {
-            SlotSet::Empty => Vec::new(),
-            SlotSet::One(s) => vec![s],
-            SlotSet::Many(v) => v,
-        }
-    }
 }
 
 /// Low bits of a [`Index::by_slot`] entry: the slot's [`NullKind`].
@@ -234,12 +226,102 @@ struct Index {
     /// Wave 48: direct-indexed by [`Index::slot_idx`]; `(id << 4) | kind`,
     /// 0 = the slot names no image.
     by_slot: Vec<u32>,
-    /// vk-fix-slot-audit: images being retired ([`ViewCache::forget_image`]
-    /// took their slots in this shard), with how many retires hold each:
-    /// [`ViewCache::note_slot_checked`] refuses them until the retire's
-    /// [`Tombstone`] is lifted (at the image's `last`, after it is
-    /// destroyed). Almost always empty.
-    dying: victory_mem::fxhash::FxHashMap<vk::Image, u32>,
+}
+
+/// vk-fix-slot-audit's images being retired, held process-wide
+/// (vk-desc-sync-fast; this was a map in each of the 64 index shards).
+/// A retire holds each of its images here *before* it takes their slots
+/// from the shards; [`ViewCache::note_slot_checked`] reads it under the
+/// slot's shard lock, so a checked note either comes before the retire's
+/// take in that shard (and its slot is among those taken) or sees the image
+/// dying and is refused. A [`Tombstone`]'s lift lets go of it after the
+/// image is destroyed.
+///
+/// uProf 1884 (house-pan): `forget_image_held` was 6.6k samples at 33.9%
+/// L1D misses: each retire inserted into, and each lift removed from, all
+/// 64 shards' maps under their locks (~1350 retires/s, nearly all of
+/// textures no slot names).
+struct Dying {
+    shards: Box<[PaddedDyingShard]>,
+    /// How many held images hash to each bucket: a checked note of an image
+    /// whose bucket is 0 is not dying, read without a lock. Raised under the
+    /// image's map shard lock before its retire takes any slot.
+    hint: Box<[AtomicU32]>,
+}
+
+#[repr(align(64))]
+struct PaddedDyingShard(Mutex<victory_mem::fxhash::FxHashMap<vk::Image, u32>>);
+
+const DYING_SHARDS: usize = 16;
+const DYING_HINTS: usize = 4096;
+
+impl Dying {
+    fn new() -> Dying {
+        Dying {
+            shards: (0..DYING_SHARDS)
+                .map(|_| PaddedDyingShard(Mutex::new(Default::default())))
+                .collect(),
+            hint: (0..DYING_HINTS).map(|_| AtomicU32::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn hash(image: vk::Image) -> usize {
+        let mut h = victory_mem::fxhash::FxHasher::default();
+        image.hash(&mut h);
+        h.finish() as usize
+    }
+
+    #[inline]
+    fn shard(
+        &self,
+        h: usize,
+    ) -> std::sync::MutexGuard<'_, victory_mem::fxhash::FxHashMap<vk::Image, u32>> {
+        self.shards[(h >> 12) % DYING_SHARDS]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One more retire holds `image` (before it takes any of its slots).
+    fn hold(&self, image: vk::Image) {
+        let h = Self::hash(image);
+        let mut m = self.shard(h);
+        *m.entry(image).or_insert(0) += 1;
+        self.hint[h % DYING_HINTS].fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// One retire of `image` lets go of it.
+    fn lift(&self, image: vk::Image) {
+        let h = Self::hash(image);
+        let mut m = self.shard(h);
+        if let Some(n) = m.get_mut(&image) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&image);
+            }
+            self.hint[h % DYING_HINTS].fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a retire holds `image`. The callers read it under an index
+    /// shard lock a retire takes after its [`Self::hold`] (see the type).
+    #[inline]
+    fn is_dying(&self, image: vk::Image) -> bool {
+        let h = Self::hash(image);
+        if self.hint[h % DYING_HINTS].load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.shard(h).contains_key(&image)
+    }
+
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
 }
 
 impl Index {
@@ -316,46 +398,34 @@ impl Index {
     }
 
     /// Removes `image` from the index, returning its slots and their kinds.
+    #[cfg(test)]
     fn take_image(&mut self, image: vk::Image) -> Vec<(u32, NullKind)> {
-        let Some(&id) = self.ids.get(&image) else {
-            return Vec::new();
-        };
-        let slots = std::mem::replace(&mut self.entry(id).slots, SlotSet::Empty).into_vec();
-        let out = slots
-            .into_iter()
-            .map(|s| {
-                let v = std::mem::take(&mut self.by_slot[Self::slot_idx(s)]);
-                debug_assert_eq!(v >> KIND_BITS, id, "slot {s} names its image");
-                (s, kind_of(v))
-            })
-            .collect();
-        self.release_id(id);
+        let mut out = Vec::new();
+        self.take_image_into(image, &mut out);
         out
     }
 
-    /// [`Self::take_image`], and `image` is dying in this shard from here
-    /// on (in the same critical section: a checked note of `image` either
-    /// came before, and its slot is among those returned, or comes after
-    /// and is refused).
-    fn take_image_tomb(&mut self, image: vk::Image) -> Vec<(u32, NullKind)> {
-        let out = self.take_image(image);
-        *self.dying.entry(image).or_insert(0) += 1;
-        out
-    }
-
-    /// One retire of `image` lets go of its tombstone here.
-    fn lift(&mut self, image: vk::Image) {
-        if let Some(n) = self.dying.get_mut(&image) {
-            *n -= 1;
-            if *n == 0 {
-                self.dying.remove(&image);
-            }
-        }
-    }
-
+    /// [`Self::take_image`] into `out` (no allocation for an image this
+    /// shard has no id for, the common case of a retire).
     #[inline]
-    fn is_dying(&self, image: vk::Image) -> bool {
-        !self.dying.is_empty() && self.dying.contains_key(&image)
+    fn take_image_into(&mut self, image: vk::Image, out: &mut Vec<(u32, NullKind)>) -> usize {
+        let Some(&id) = self.ids.get(&image) else {
+            return 0;
+        };
+        let before = out.len();
+        let slots = std::mem::replace(&mut self.entry(id).slots, SlotSet::Empty);
+        let mut take = |s: u32| {
+            let v = std::mem::take(&mut self.by_slot[Self::slot_idx(s)]);
+            debug_assert_eq!(v >> KIND_BITS, id, "slot {s} names its image");
+            out.push((s, kind_of(v)));
+        };
+        match slots {
+            SlotSet::Empty => {}
+            SlotSet::One(s) => take(s),
+            SlotSet::Many(v) => v.into_iter().for_each(take),
+        }
+        self.release_id(id);
+        out.len() - before
     }
 
     /// The image and kind `slot` is noted under, if any.
@@ -436,8 +506,10 @@ pub struct ViewCache {
     /// Views, sharded by `key.image` hash.
     shards: Box<[RwLock<ViewShard>]>,
     /// Reverse index (image → slots), page-aligned sharded by `(slot >> 7) & 63`.
-    /// Shared with the retire closures that lift [`Tombstone`]s.
-    index: Arc<[PaddedIndex]>,
+    index: Box<[PaddedIndex]>,
+    /// The images being retired. Shared with the retire closures that lift
+    /// [`Tombstone`]s.
+    dying: Arc<Dying>,
     /// Which slots are in `index` (a lock-free filter for `slot_cleared`).
     occupied: Occupied,
     /// vk-fix-slot-audit: retires whose takes are done ([`Self::take_gen`]),
@@ -465,6 +537,7 @@ impl ViewCache {
             index: (0..INDEX_SHARDS)
                 .map(|_| PaddedIndex(Mutex::new(Index::default())))
                 .collect(),
+            dying: Arc::new(Dying::new()),
             occupied: Occupied::new(),
             taken: AtomicU64::new(0),
             samplers: Mutex::new(HashMap::new()),
@@ -585,7 +658,9 @@ impl ViewCache {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if ix.is_dying(image) {
+        // Under the shard lock: a retire holds the image (`Dying`) before it
+        // takes this shard's slots.
+        if self.dying.is_dying(image) {
             ix.clear_slot(slot);
             self.occupied.set(slot, false);
             return false;
@@ -611,14 +686,14 @@ impl ViewCache {
         self.occupied.maybe(slot)
     }
 
-    /// Whether `image` is dying as seen from `slot`'s shard (a retire took
-    /// its slots there and its [`Tombstone`] is not lifted yet).
+    /// Whether `image` is dying as seen from `slot`'s shard: a retire holds
+    /// it (it takes, or has taken, its slots in every shard) and its
+    /// [`Tombstone`] is not lifted yet. `slot` no longer matters: the hold is
+    /// process-wide, made before the retire's takes and its [`Self::take_gen`]
+    /// bump, so a copier that saw the bump sees the hold.
     pub fn slot_dying(&self, slot: u32, image: vk::Image) -> bool {
-        self.index[index_shard(slot)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_dying(image)
+        let _ = slot;
+        self.dying.is_dying(image)
     }
 
     /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`) and tests: the image and kind
@@ -696,40 +771,64 @@ impl ViewCache {
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
     ) -> (Vec<(u32, NullKind)>, Tombstone) {
-        // Wave 35: O(1) lookup in the single shard owning `image` (no 16-shard
-        // linear scan across thousands of `ViewDesc`s).
+        let (slots, mut tombs) = self.forget_images_held(&[(image, last)], retire);
+        (slots, tombs.pop().expect("one tombstone an image"))
+    }
+
+    /// [`Self::forget_image_held`] of several images at once, each with the
+    /// epoch its views retire after (vk-desc-sync-fast: one pass over the
+    /// index shards for the whole batch, not one an image). Returns every
+    /// slot that named one of them, and a [`Tombstone`] for each image, in
+    /// `images`' order (a repeated image gets one of each).
+    pub fn forget_images_held(
+        &self,
+        images: &[(vk::Image, victory_mem::GpuEpoch)],
+        retire: &crate::submit::Retire,
+    ) -> (Vec<(u32, NullKind)>, Vec<Tombstone>) {
+        let views: Vec<Vec<vk::ImageView>> = images
+            .iter()
+            .map(|&(image, _)| self.take_views(image))
+            .collect();
+        let mut list: Vec<vk::Image> = images.iter().map(|&(i, _)| i).collect();
+        let slots = self.take_slots(&mut list);
+        // After the takes (as before the batch), before the caller's nulls.
+        for (v, &(_, last)) in views.into_iter().zip(images) {
+            self.retire_views(v, retire, last);
+        }
+        let tombs = images
+            .iter()
+            .map(|&(image, _)| Tombstone {
+                dying: Arc::clone(&self.dying),
+                images: TombImages::One(image),
+            })
+            .collect();
+        (slots, tombs)
+    }
+
+    /// Wave 35: `image`'s cached views out of the map, in O(1) in the single
+    /// shard owning `image` (no 16-shard linear scan).
+    fn take_views(&self, image: vk::Image) -> Vec<vk::ImageView> {
         let shard = self.shard_for_image(image);
-        let views = {
-            let has = shard
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .by_image
-                .contains_key(&image);
-            if !has {
-                Vec::new()
-            } else {
-                let mut s = shard.write().unwrap_or_else(|e| e.into_inner());
-                let keys = s.by_image.remove(&image).unwrap_or_default();
-                let mut out = Vec::with_capacity(keys.len());
-                for k in keys {
-                    if let Some(e) = s.views.remove(&k) {
-                        if slot_audit_on() {
-                            graveyard_note(&e.bytes, image);
-                        }
-                        out.push(e.view);
-                    }
+        let has = shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_image
+            .contains_key(&image);
+        if !has {
+            return Vec::new();
+        }
+        let mut s = shard.write().unwrap_or_else(|e| e.into_inner());
+        let keys = s.by_image.remove(&image).unwrap_or_default();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(e) = s.views.remove(&k) {
+                if slot_audit_on() {
+                    graveyard_note(&e.bytes, image);
                 }
-                out
+                out.push(e.view);
             }
-        };
-        let slots = self.retire_gone(vec![image], views, retire, last);
-        (
-            slots,
-            Tombstone {
-                index: Arc::clone(&self.index),
-                images: vec![image],
-            },
-        )
+        }
+        out
     }
 
     /// A new view over `r` was made: every older ring view overlapping `r`
@@ -759,7 +858,7 @@ impl ViewCache {
         self.retire_gone_lifted(gone, retire, last)
     }
 
-    /// The ring views' retire: [`Self::retire_gone`], the images' tombstones
+    /// The ring views' retire: [`Self::take_slots`], the images' tombstones
     /// lifted at `last` (the images are not ours to destroy).
     fn retire_gone_lifted(
         &self,
@@ -767,18 +866,21 @@ impl ViewCache {
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
     ) -> Vec<(u32, NullKind)> {
-        let mut images: Vec<vk::Image> = gone.iter().map(|(i, _)| *i).collect();
-        let views = gone.into_iter().map(|(_, v)| v).collect();
-        let slots = self.retire_gone(images.clone(), views, retire, last);
-        if !images.is_empty() {
-            images.sort_unstable();
-            images.dedup();
-            let tomb = Tombstone {
-                index: Arc::clone(&self.index),
-                images,
-            };
-            retire.after(last, Box::new(move || tomb.lift()));
+        if gone.is_empty() {
+            // A ring pass that found nothing: no shard to lock, no take.
+            return Vec::new();
         }
+        let mut images: Vec<vk::Image> = gone.iter().map(|(i, _)| *i).collect();
+        self.retire_views(gone.into_iter().map(|(_, v)| v).collect(), retire, last);
+        // One hold (and one lift) a distinct image.
+        images.sort_unstable();
+        images.dedup();
+        let slots = self.take_slots(&mut images.clone());
+        let tomb = Tombstone {
+            dying: Arc::clone(&self.dying),
+            images: TombImages::Many(images),
+        };
+        retire.after(last, Box::new(move || tomb.lift()));
         slots
     }
 
@@ -858,76 +960,99 @@ impl ViewCache {
         out
     }
 
-    /// Returns the slots of `images` (removing them from the index; each
-    /// image is dying in every shard from its take there: the caller owes a
-    /// [`Tombstone::lift`] for each) and hands `views` to the retire queue
-    /// after `last`, each destroyed then.
-    fn retire_gone(
+    /// Holds every image of `images` dying (one hold each entry: the caller
+    /// owes a [`Tombstone::lift`] for each), then returns their slots,
+    /// removing them from the index (`images` is sorted and deduplicated
+    /// here). One lock of each index shard for the whole list (a shard that
+    /// notes no image is let go at once).
+    fn take_slots(&self, images: &mut Vec<vk::Image>) -> Vec<(u32, NullKind)> {
+        if images.is_empty() {
+            return Vec::new();
+        }
+        // Before any take: a checked note in a shard not taken yet sees
+        // the hold (`Dying`).
+        for &img in images.iter() {
+            self.dying.hold(img);
+        }
+        images.sort_unstable();
+        images.dedup();
+        let mut slots = Vec::new();
+        for shard in self.index.iter() {
+            let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+            if ix.ids.is_empty() {
+                continue;
+            }
+            let from = slots.len();
+            for &img in images.iter() {
+                ix.take_image_into(img, &mut slots);
+            }
+            for &(slot, _) in &slots[from..] {
+                self.occupied.set(slot, false);
+            }
+        }
+        // After every shard's take, before the caller's nulls.
+        self.taken.fetch_add(1, Ordering::SeqCst);
+        slots
+    }
+
+    /// Hands `views` to the retire queue after `last`, each destroyed then.
+    fn retire_views(
         &self,
-        images: Vec<vk::Image>,
         views: Vec<vk::ImageView>,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
-    ) -> Vec<(u32, NullKind)> {
-        if images.is_empty() && views.is_empty() {
-            // A ring pass that found nothing: no shard to lock, no take.
-            return Vec::new();
+    ) {
+        if views.is_empty() {
+            return;
         }
-        let mut slots = Vec::new();
-        {
-            let distinct: HashSet<vk::Image> = images.into_iter().collect();
-            for shard in self.index.iter() {
-                let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &img in &distinct {
-                    let taken = ix.take_image_tomb(img);
-                    for &(slot, _) in &taken {
-                        self.occupied.set(slot, false);
-                    }
-                    slots.extend(taken);
-                }
-            }
+        // Views exist only after `get` set the device.
+        let dev = self.dev.get().expect("views exist, so the device is set");
+        for v in views {
+            let d = Arc::clone(dev);
+            retire.after(
+                last,
+                Box::new(move || {
+                    // SAFETY: the retire queue runs this after `last` has
+                    // passed on every queue, so the card no longer uses
+                    // the view; the device outlives the cache.
+                    unsafe { d.destroy_image_view(v, None) };
+                }),
+            );
         }
-        // After every shard's take (and tombstone), before the caller's nulls.
-        self.taken.fetch_add(1, Ordering::SeqCst);
-        if !views.is_empty() {
-            // Views exist only after `get` set the device.
-            let dev = self.dev.get().expect("views exist, so the device is set");
-            for v in views {
-                let d = Arc::clone(dev);
-                retire.after(
-                    last,
-                    Box::new(move || {
-                        // SAFETY: the retire queue runs this after `last` has
-                        // passed on every queue, so the card no longer uses
-                        // the view; the device outlives the cache.
-                        unsafe { d.destroy_image_view(v, None) };
-                    }),
-                );
-            }
-        }
-        slots
+    }
+
+    /// Tests: images held dying now.
+    #[cfg(test)]
+    fn dying_held(&self) -> usize {
+        self.dying.held()
     }
 }
 
-/// vk-fix-slot-audit: images a retire took out of the index, dying in every
-/// shard ([`ViewCache::note_slot_checked`] refuses them) until [`Self::lift`].
-/// Dropping one without lifting leaves the images refused for copies
-/// (harmless for a destroyed image, but a later image with the same handle
-/// would have its copies nulled), so callers lift it once the image is gone.
+/// A [`Tombstone`]'s images (one, the common case, needs no allocation).
+enum TombImages {
+    One(vk::Image),
+    Many(Vec<vk::Image>),
+}
+
+/// vk-fix-slot-audit: images a retire took out of the index, dying for
+/// every shard ([`ViewCache::note_slot_checked`] refuses them) until
+/// [`Self::lift`]. Dropping one without lifting leaves the images refused for
+/// copies (harmless for a destroyed image, but a later image with the same
+/// handle would have its copies nulled), so callers lift it once the image
+/// is gone.
 #[must_use = "lift the tombstone once the image is destroyed"]
 pub struct Tombstone {
-    index: Arc<[PaddedIndex]>,
-    images: Vec<vk::Image>,
+    dying: Arc<Dying>,
+    images: TombImages,
 }
 
 impl Tombstone {
     /// The images are no longer dying (their handles may name new images).
+    /// One map shard lock an image (it was every index shard's).
     pub fn lift(self) {
-        for shard in self.index.iter() {
-            let mut ix = shard.0.lock().unwrap_or_else(|e| e.into_inner());
-            for &img in &self.images {
-                ix.lift(img);
-            }
+        match &self.images {
+            TombImages::One(img) => self.dying.lift(*img),
+            TombImages::Many(v) => v.iter().for_each(|&img| self.dying.lift(img)),
         }
     }
 }
@@ -1168,6 +1293,127 @@ mod tests {
         );
         retire.run_all();
         assert!(cache.note_slot_checked(a, 23, NullKind::SampledImage));
+    }
+
+    /// vk-desc-sync-fast: a batch retire takes every image's slots in one
+    /// pass (any shard, a repeated image once), holds each entry dying (one
+    /// tombstone each, in order), and the lifts leave nothing held.
+    #[test]
+    fn a_batch_retire_takes_every_image_and_each_tombstone_lifts_its_own() {
+        let cache = ViewCache::new();
+        let retire = Retire::new();
+        let (e1, e2) = (GpuEpoch([1, 0, 0]), GpuEpoch([2, 0, 0]));
+        let (a, b, c, d) = (img(0xA0), img(0xB0), img(0xC0), img(0xD0));
+        let far = 128 * 40 + 9;
+        cache.note_slot(a, 10, NullKind::SampledImage);
+        cache.note_slot(a, far, NullKind::StorageImage);
+        cache.note_slot(b, 300, NullKind::SampledImage);
+        cache.note_slot(d, 301, NullKind::SampledImage);
+        let gen0 = cache.take_gen();
+        // `c` names no slot (a retired texture's usual case); `a` twice.
+        let (slots, tombs) =
+            cache.forget_images_held(&[(a, e1), (b, e2), (c, e1), (a, e2)], &retire);
+        assert_eq!(
+            sorted(slots),
+            vec![
+                (10, NullKind::SampledImage),
+                (300, NullKind::SampledImage),
+                (far, NullKind::StorageImage),
+            ]
+        );
+        assert_eq!(cache.take_gen(), gen0 + 1, "one take for the batch");
+        assert_eq!(tombs.len(), 4);
+        for s in [10, 300, far] {
+            assert!(!cache.occupied.maybe(s));
+        }
+        assert_eq!(cache.slot_image(301), Some((d, NullKind::SampledImage)));
+        for (i, x) in [a, b, c].into_iter().enumerate() {
+            assert!(!cache.note_slot_checked(x, 400 + i as u32, NullKind::SampledImage));
+            assert!(cache.slot_dying(7, x));
+        }
+        assert!(cache.note_slot_checked(d, 410, NullKind::SampledImage));
+        let mut tombs = tombs.into_iter();
+        // `a`'s first tombstone: its second still holds it.
+        tombs.next().unwrap().lift();
+        assert!(!cache.note_slot_checked(a, 420, NullKind::SampledImage));
+        for t in tombs {
+            t.lift();
+        }
+        assert_eq!(cache.dying_held(), 0, "every hold lifted");
+        for x in [a, b, c] {
+            assert!(!cache.slot_dying(7, x));
+        }
+        assert!(cache.note_slot_checked(a, 420, NullKind::SampledImage));
+        assert_eq!(cache.slot_image(420), Some((a, NullKind::SampledImage)));
+    }
+
+    /// vk-desc-sync-fast: the process-wide dying set keeps vk-fix-slot-audit's
+    /// contract under a race: while one thread retires images, others make
+    /// checked notes of them in every shard. Each note is either among the
+    /// slots its image's retire took, or refused; nothing is left in the
+    /// index under a retired image, and every hold is lifted at the end.
+    #[test]
+    fn checked_notes_racing_retires_are_taken_or_refused() {
+        use std::sync::atomic::AtomicBool;
+        const IMAGES: u64 = 400;
+        let cache = Arc::new(ViewCache::new());
+        let retire = Retire::new();
+        let epoch = GpuEpoch([1, 0, 0]);
+        let done = Arc::new(AtomicBool::new(false));
+        let noters: Vec<_> = (0..4u32)
+            .map(|t| {
+                let (cache, done) = (Arc::clone(&cache), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    // (image, slot) of each accepted note.
+                    let mut noted = Vec::new();
+                    let mut n = t.wrapping_mul(0x9E37_79B9);
+                    while !done.load(Ordering::Relaxed) {
+                        let image = 1 + u64::from(n.wrapping_mul(2_654_435_761) >> 8) % IMAGES;
+                        // Spread over every shard (and its pages).
+                        let slot = n.wrapping_mul(40_503) % (128 * 64 * 4);
+                        if cache.note_slot_checked(img(image), slot, NullKind::SampledImage) {
+                            noted.push((image, slot));
+                        }
+                        n = n.wrapping_add(1);
+                    }
+                    noted
+                })
+            })
+            .collect();
+        let mut tombs = Vec::new();
+        let mut took = 0usize;
+        for chunk in (1..=IMAGES).collect::<Vec<_>>().chunks(16) {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            let batch: Vec<_> = chunk.iter().map(|&i| (img(i), epoch)).collect();
+            let (slots, t) = cache.forget_images_held(&batch, &retire);
+            took += slots.len();
+            tombs.extend(t);
+        }
+        // Notes keep coming after the last retire: all refused.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        done.store(true, Ordering::Relaxed);
+        let noted: Vec<(u64, u32)> = noters.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        assert!(
+            !noted.is_empty() && took > 0,
+            "the race ran ({} notes, {took} taken)",
+            noted.len()
+        );
+        // Every image is retired (dying): a note accepted after its take
+        // would be left in the index.
+        for (image, slot) in &noted {
+            if let Some((i, _)) = cache.slot_image(*slot) {
+                panic!(
+                    "slot {slot} still names image {:#x} after every retire (noted {image:#x})",
+                    ash::vk::Handle::as_raw(i)
+                );
+            }
+        }
+        assert_eq!(cache.dying_held(), IMAGES as usize);
+        for t in tombs {
+            t.lift();
+        }
+        assert_eq!(cache.dying_held(), 0);
+        assert!(cache.note_slot_checked(img(1), 5, NullKind::SampledImage));
     }
 
     /// The ring views' retire (`retire_overlapping`, `age_out`) leaves their

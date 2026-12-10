@@ -548,6 +548,14 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// `tex::retire`: views and heap slots first, the image and its place
     /// after `last`.
     fn retire(&self, t: tex::Texture, last: GpuEpoch);
+    /// [`Self::retire`] of several textures, each after its own `last`
+    /// (vk-desc-sync-fast: the real card takes their heap slots out of the
+    /// view cache's index in one pass, `tex::retire_many`).
+    fn retire_batch(&self, ts: Vec<(tex::Texture, GpuEpoch)>) {
+        for (t, last) in ts {
+            self.retire(t, last);
+        }
+    }
     /// `tex::record_upload_ring` into the hook's command buffer. Returns the
     /// subresources not done (card-owned or unmapped pages, ring full) and
     /// whether this call's own ring take was refused for room (WP-M23b: the
@@ -932,6 +940,37 @@ impl TexCard for BackendTexCard {
             &b.policy,
             b.submit.retire(),
             last,
+        );
+    }
+    fn retire_batch(&self, ts: Vec<(tex::Texture, GpuEpoch)>) {
+        if !retire_batch_on() {
+            for (t, last) in ts {
+                self.retire(t, last);
+            }
+            return;
+        }
+        let b = self.backend;
+        // As `retire`, each texture's `last` first (its prelude transition).
+        let ts = ts
+            .into_iter()
+            .map(|(t, last)| {
+                let last = if b.prelude.forget_image(t.image) {
+                    last
+                } else {
+                    last.max(&b.submit.handle().submitted())
+                };
+                (t, last)
+            })
+            .collect();
+        tex::retire_many(
+            ts,
+            &b.dev,
+            &b.views,
+            &b.heap,
+            &b.images,
+            &b.engine,
+            &b.policy,
+            b.submit.retire(),
         );
     }
     fn record_upload(
@@ -3735,6 +3774,7 @@ impl Textures {
         };
         let taken = items.len();
         let mut gone = Vec::with_capacity(items.len());
+        let mut retiring = Vec::with_capacity(items.len());
         // vk-wave4: `submitted()` (the submitter's `st`) once a batch, not
         // once a never-released image: every image here was dead when it
         // was taken out of the queue above, so one read after that covers
@@ -3770,9 +3810,15 @@ impl Textures {
             // WP-M20b: a texture dropped without a Release still has its
             // guard (idempotent for one that was released).
             card.unguard_source(tex.id);
-            card.retire(tex, last);
-            self.counts.retired.fetch_add(1, Relaxed);
-            self.dead.depth.fetch_sub(1, Relaxed);
+            retiring.push((tex, last));
+        }
+        // vk-desc-sync-fast: the batch's textures retire together (one pass
+        // of the view cache's index for all their slots).
+        let n = retiring.len();
+        if n != 0 {
+            card.retire_batch(retiring);
+            self.counts.retired.fetch_add(n as u64, Relaxed);
+            self.dead.depth.fetch_sub(n as u64, Relaxed);
         }
         // A texture that dropped without a Release left its id lookup behind.
         // (Only replaced images: the table is not taken.)
@@ -6078,6 +6124,14 @@ pub fn note_allocate_upload(bytes: u64) {
 
 /// The dead textures one [`Textures::drain_dead`] call retires at least
 /// (`VICTORY_VK_DEAD_BATCH`, 64; 0: all of them, the old drain).
+/// `VICTORY_VK_RETIRE_BATCH` (default on; `0`: each dead texture's image
+/// retires on its own, a pass of the view cache's 64 index shards each, as
+/// before vk-desc-sync-fast).
+fn retire_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RETIRE_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
 fn dead_batch() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
