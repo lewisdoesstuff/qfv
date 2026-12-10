@@ -946,13 +946,19 @@ pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
 /// The card path's guard rest (Luna's `VICTORY_GUARD_REST` on the card's
 /// pages): a unit a fault opened less than this many microseconds before
 /// its push stays open, pushed again at each submission, and a push after
-/// its rest arms it (`VICTORY_VK_GUARD_REST_CARD_US`, 3,000 unless given;
-/// `0`: off, every push arms as before). The hot rules count frames, so a
-/// unit the title writes in a burst across a frame's submissions faulted
-/// once a submission and never turned hot. Nothing is missed: a resting
-/// unit is open and pushed like a hot one, and it is armed only by
-/// `after_push` of a submission that pushes it (the push's bytes are read
-/// after that arm: a store after it faults).
+/// its rest arms it (`VICTORY_VK_GUARD_REST_CARD_US`, microseconds; off
+/// unless given). The hot rules count frames, so a unit the title writes in
+/// a burst across a frame's submissions would fault once a submission and
+/// never turn hot. Nothing is missed: a resting unit is open and pushed like
+/// a hot one, and it is armed only by `after_push` of a submission that
+/// pushes it (the push's bytes are read after that arm: a store after it
+/// faults).
+///
+/// **Off by default** (house-pan runs 1973/1976): with it off only ~1.5k
+/// card faults in a whole bench run came within 3 ms of the push that armed
+/// the unit (`card_rest` `quick_refaults`, of ~40k card faults a 10 s); with
+/// it on, 186k unit pushes rested (each pushed and hashed again) to save at
+/// most those.
 #[cfg(not(test))]
 fn card_rest_ticks_env() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -960,7 +966,7 @@ fn card_rest_ticks_env() -> u32 {
         let us = std::env::var("VICTORY_VK_GUARD_REST_CARD_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(3000)
+            .unwrap_or(0)
             .min(1_000_000);
         // Ticks of 1,024 ns.
         (us * 1000 / 1024) as u32

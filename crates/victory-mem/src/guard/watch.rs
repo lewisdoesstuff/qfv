@@ -282,7 +282,7 @@ const CHUNK: usize = 128;
 /// guards): a texture guard's unit a write fault opened less than this many
 /// nanoseconds ago is left open by the consumer's re-arm, and the texture is
 /// marked again for the next plan instead (`VICTORY_VK_GUARD_REST_US`,
-/// microseconds, 3,000 unless given; `0`: off, every re-arm arms).
+/// microseconds; off unless given: Luna's setting is 3,000).
 ///
 /// Luna measured 220 of a frame's 586 faults within 3 ms of the re-arm that
 /// closed the block, while the title was still writing it: armed, written,
@@ -291,6 +291,13 @@ const CHUNK: usize = 128;
 /// that leaves it open), so no store is missed: the first re-arm after its
 /// rest arms it, and the read after that re-arm has every store before it.
 /// 50 ms regressed in Luna; 3 ms is its measured setting.
+///
+/// **Off by default here** (house-pan runs 1973/1976, `vk mem split`):
+/// with the rest off only 10.2k of 487k texture-guard faults (2.1%) came
+/// within 3 ms of the re-arm that closed the unit (`quick_refaults`): our
+/// re-arms come once a plan and most re-armed units are remap-deferred ones,
+/// not a title still writing. With it on, 175k units rested and 32k extra
+/// marks (re-uploads) were queued to save at most those faults.
 #[cfg(not(test))]
 pub(super) fn guard_rest_ns_env() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -298,7 +305,7 @@ pub(super) fn guard_rest_ns_env() -> u64 {
         std::env::var("VICTORY_VK_GUARD_REST_US")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(3000)
+            .unwrap_or(0)
             .min(1_000_000)
             * 1000
     })
