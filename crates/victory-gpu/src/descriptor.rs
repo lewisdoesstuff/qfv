@@ -537,6 +537,8 @@ struct BgBatch {
     pages: Vec<SyncPage>,
     cursor: std::sync::atomic::AtomicUsize,
     active: std::sync::atomic::AtomicUsize,
+    /// vk-xlat2-1200cyc: the batch's A/B variant (`vkdesc::ab_call`).
+    call: Option<u8>,
 }
 
 #[cfg(all(windows, feature = "vk"))]
@@ -590,12 +592,16 @@ fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     let mut done_here = 0u64;
     let t = std::time::Instant::now();
     let c0 = crate::sync_join::thread_cycles();
+    // vk-xlat2-1200cyc: the chunk (`vkdesc::sync_chunk`) and the batch's
+    // A/B variant for this thread's runs.
+    let chunk = crate::vkdesc::sync_chunk(batch.call);
+    let _ab = crate::vkdesc::ab_force(batch.call);
     loop {
-        let lo = batch.cursor.fetch_add(8, Ordering::Relaxed);
+        let lo = batch.cursor.fetch_add(chunk, Ordering::Relaxed);
         if lo >= len {
             break;
         }
-        let hi = (lo + 8).min(len);
+        let hi = (lo + chunk).min(len);
         sync_pages(&batch.pages[lo..hi]);
         done_here += (hi - lo) as u64;
     }
@@ -768,6 +774,7 @@ fn ensure_vk_sync_thread() {
                                             pages,
                                             cursor: std::sync::atomic::AtomicUsize::new(0),
                                             active: std::sync::atomic::AtomicUsize::new(0),
+                                            call: crate::vkdesc::ab_call(),
                                         });
                                         st.batch = Some(b.clone());
                                         BG_SYNC.wake_bg.notify_all();
@@ -1233,18 +1240,22 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
     let t_pages = std::time::Instant::now();
     if threads > 1 && work.len() >= SYNC_SPLIT_MIN {
         let len = work.len();
-        // A dynamic cursor (chunks of 8 pages, as `drain_bg_batch`): a thread
-        // that draws slow pages doesn't hold the rest up.
+        // A dynamic cursor (chunks of `vkdesc::sync_chunk` pages, as
+        // `drain_bg_batch`): a thread that draws slow pages doesn't hold the
+        // rest up.
         let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let call = crate::vkdesc::ab_call();
+        let chunk = crate::vkdesc::sync_chunk(call);
         let chunks = || {
+            let _ab = crate::vkdesc::ab_force(call);
             let t = std::time::Instant::now();
             let c0 = crate::sync_join::thread_cycles();
             loop {
-                let lo = cursor.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                let lo = cursor.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
                 if lo >= len {
                     break;
                 }
-                sync_pages(&work[lo..(lo + 8).min(len)]);
+                sync_pages(&work[lo..(lo + chunk).min(len)]);
             }
             PAR_SPLIT[PS_OWN].fetch_add(
                 t.elapsed().as_nanos() as u64,

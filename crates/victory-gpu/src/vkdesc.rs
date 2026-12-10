@@ -1696,12 +1696,77 @@ fn ab_off() -> u8 {
     SYNC_AB.try_with(|c| c.get().0).unwrap_or(0)
 }
 
+/// vk-xlat2-1200cyc: the page chunk of a parallel sync ([`sync_chunk`]).
+/// With this bit in the mask the A/B alternates by parallel sync (a batch
+/// of pages and all its threads' runs: [`ab_call`], [`ab_force`]), not by
+/// thread run.
+pub(crate) const AB_CHUNK: u8 = 64;
+
+std::thread_local! {
+    /// [`ab_force`]'s variant for this thread's runs (none: by run).
+    static AB_FORCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// A parallel sync's variant (with [`AB_CHUNK`] in the mask; none
+/// without): every other one has the mask's switches off.
+pub(crate) fn ab_call() -> Option<u8> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mask = sync_ab_mask();
+    (mask & AB_CHUNK != 0).then(|| {
+        if CALLS.fetch_add(1, Relaxed) & 1 == 1 {
+            mask
+        } else {
+            0
+        }
+    })
+}
+
+/// Until the guard drops, this thread's sync runs take `call`'s variant
+/// ([`ab_call`]; none: as before).
+pub(crate) struct AbForce(Option<u8>);
+
+pub(crate) fn ab_force(call: Option<u8>) -> AbForce {
+    AbForce(AB_FORCE.try_with(|c| c.replace(call)).unwrap_or(None))
+}
+
+impl Drop for AbForce {
+    fn drop(&mut self) {
+        let _ = AB_FORCE.try_with(|c| c.set(self.0));
+    }
+}
+
+/// vk-xlat2-1200cyc: `VICTORY_VK_SYNC_CHUNK=n` (default 4; 8 as before):
+/// the pages a parallel sync's thread takes at once from the shared cursor.
+/// The reverse map's, the view index's and the image shadow's 64 shard
+/// locks go by 128-slot pages (`(slot >> 7) & 63`), two to a 4 KiB page:
+/// pages 32 apart share them. Six threads on consecutive 8-page chunks span
+/// 48 pages, so two of them walk the same shards in step (chunk k and
+/// k + 4); 4-page chunks give 8 phases over the 32 pages, more than the
+/// threads. A call in the A/B's off half ([`AB_CHUNK`]) takes 8.
+pub(crate) fn sync_chunk(call: Option<u8>) -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    if call.is_some_and(|off| off & AB_CHUNK != 0) {
+        return 8;
+    }
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_SYNC_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4usize)
+            .clamp(1, 64)
+    })
+}
+
 /// A new run's variant: every other run of the thread has the mask's
-/// switches off. Returns them.
+/// switches off (or the parallel sync's, under [`ab_force`]). Returns them.
 fn ab_pick() -> u8 {
     let mask = sync_ab_mask();
     if mask == 0 {
         return 0;
+    }
+    if let Some(off) = AB_FORCE.try_with(std::cell::Cell::get).ok().flatten() {
+        let _ = SYNC_AB.try_with(|c| c.set((off, c.get().1 + 1)));
+        return off;
     }
     SYNC_AB
         .try_with(|c| {
@@ -1736,6 +1801,7 @@ static RUN_SETTLE_CYC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) struct WcRun(Option<victory_vk::desc::heap::WcBatch<'static>>, usize);
 
 pub(crate) fn wc_run() -> WcRun {
+    let _ = IN_SYNC.try_with(|c| c.set(true));
     let off = ab_pick();
     WcRun(
         (wc_run_on() && off & AB_RUN == 0)
@@ -1756,7 +1822,14 @@ impl Drop for WcRun {
             }
         }
         let _ = SYNC_AB.try_with(|c| c.set((0, c.get().1)));
+        let _ = IN_SYNC.try_with(|c| c.set(false));
     }
+}
+
+std::thread_local! {
+    /// Inside a `sync_pages` run ([`wc_run`]): the reverse map's lock meter
+    /// counts this thread's takes.
+    static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `VICTORY_VK_DESC_LAZY_NOT_OURS` (default on; `0`: off, every such
@@ -2535,8 +2608,21 @@ pub(crate) const STAGES: [&str; ST_N] = [
     "wv_put",
     "wv_tail",
     "x2_miss_ask",
+    "rev_wait",
+    "rev_locks",
+    "lv_lock",
+    "lv_remove",
+    "lv_cleared",
 ];
-const ST_N: usize = 38;
+const ST_N: usize = 43;
+/// A reverse-map shard lock that was held by another thread: the cycles
+/// until it was taken (counts: the contended takes).
+const S_REV_WAIT: usize = 38;
+/// Every reverse-map shard lock taken (counts only).
+const S_REV_LOCKS: usize = 39;
+const S_LV_LOCK: usize = 40;
+const S_LV_REMOVE: usize = 41;
+const S_LV_CLEARED: usize = 42;
 const S_X2B_PRE: usize = 0;
 const S_X2B_LOOKUP: usize = 1;
 const S_X2B_NAMES: usize = 2;
@@ -4563,9 +4649,23 @@ fn rev_shards() -> &'static [PaddedRev; REV_SHARDS] {
 
 #[inline]
 fn rev_slot(slot: u32) -> MutexGuard<'static, Rev> {
-    rev_shards()[rev_shard_of(slot)]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let m = &rev_shards()[rev_shard_of(slot)];
+    // vk-xlat2-1200cyc: with the path meter, the takes that waited and how
+    // long (a `try_lock` first: the same one RMW when the lock is free).
+    if sync_cyc_on() && IN_SYNC.try_with(std::cell::Cell::get).unwrap_or(false) {
+        st_add(S_REV_LOCKS, 0);
+        match m.try_lock() {
+            Ok(g) => return g,
+            Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t = tsc();
+                let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                st(S_REV_WAIT, t);
+                return g;
+            }
+        }
+    }
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Wave 26: lock only the shards whose bit is set in `mask`, in ascending
@@ -4827,9 +4927,13 @@ fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
     // destroyed image, run playtest-house-20261209). Ours runs whole before
     // or after the writer's; the null our caller stores next clears binding 2
     // (`was_image`) or loses to the writer's store, which is in the index.
+    let mut t = st_now();
     let mut rev = rev_slot(slot);
+    t = st(S_LV_LOCK, t);
     rev.remove(slot);
+    t = st(S_LV_REMOVE, t);
     b.views.slot_cleared(slot);
+    st(S_LV_CLEARED, t);
 }
 
 // ---- texture views -------------------------------------------------------
