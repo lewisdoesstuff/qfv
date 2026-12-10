@@ -82,6 +82,23 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").is_ok_and(|v| v == "1"))
 }
 
+/// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`
+/// off, flippable in an in-run A/B; run 1985's A/B by lap with
+/// `VICTORY_VK_RES_SKIP_RETIRABLE`: house-fast-l -2.9 ms mean, -12.7 p99,
+/// house-fast-r even; run 1982: residency_ms ~1.2 s / 10 s from ~2.4,
+/// swaps begun ~1.6k / 10 s from ~5.2k, picture clean): a superseded texture newer ones
+/// cover only in part is a candidate too (every other condition the same).
+/// Run 1978 (house-pan): the ~4,300 superseded shrinks a 10 s that the
+/// residency step began on the title entries (an image made, the kept levels
+/// copied, the old one retired) were nearly all of such textures (no slot,
+/// covered in part: not this retire's). Retired, a later naming makes a fresh
+/// texture from title memory as for any retired key: the part no newer
+/// texture covers still holds the old bytes, the rest is the newer ones'
+/// (D3D12's rule for an overlapped placed resource).
+pub(super) fn partial_on() -> bool {
+    crate::toggled!("VICTORY_VK_TEX_RETIRE_PARTIAL", on)
+}
+
 /// `VICTORY_VK_TEX_RETIRE_FRAMES` (default 12, was 600): the least age of
 /// the last naming of a candidate. A candidate has no heap slot, so nothing
 /// samples it until a new descriptor write names its key, which then makes a
@@ -147,7 +164,7 @@ pub(super) fn candidates(
     items: &[audit::Item],
     now: u32,
 ) -> Vec<Arc<VkTexture>> {
-    candidates_with(live, items, now, min_frames(), max_per_pass())
+    candidates_partial(live, items, now, min_frames(), max_per_pass(), partial_on())
 }
 
 pub(super) fn candidates_with(
@@ -157,11 +174,24 @@ pub(super) fn candidates_with(
     min_age: u32,
     max: usize,
 ) -> Vec<Arc<VkTexture>> {
+    candidates_partial(live, items, now, min_age, max, false)
+}
+
+/// [`candidates_with`], with `partial`: covered in part is enough
+/// ([`partial_on`]).
+pub(super) fn candidates_partial(
+    live: &[Arc<VkTexture>],
+    items: &[audit::Item],
+    now: u32,
+    min_age: u32,
+    max: usize,
+    partial: bool,
+) -> Vec<Arc<VkTexture>> {
     live.iter()
         .zip(items)
         .filter(|(a, it)| {
             it.superseded
-                && it.covered
+                && (it.covered || partial)
                 && it.eligible
                 && it.slots == Some(0)
                 && a.sampled_only
@@ -388,6 +418,10 @@ impl Textures {
             s.ready.split_off(at)
         };
         self.retire.dropped.fetch_add(gone.len() as u64, Relaxed);
+        super::res_skip::RETIRED_HELD_SMALL.fetch_add(
+            gone.iter().filter(|t| t.held_small.load(Relaxed)).count() as u64,
+            Relaxed,
+        );
         // vk-wave4: with `vk-dead-drain` running, the drops (and the drain
         // of what they queue) run there, off the title entry.
         if self.drainer.running() {
