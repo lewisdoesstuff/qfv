@@ -135,6 +135,12 @@ fn fuse(batches: Vec<Batch>) -> (Vec<Batch>, u64) {
     (out, fused)
 }
 
+/// [`fuse`]'s batches (the FIFO deadlock test, `submit_core`).
+#[cfg(test)]
+pub(crate) fn fuse_for_test(batches: Vec<Batch>) -> Vec<Batch> {
+    fuse(batches).0
+}
+
 /// Plans the pump's memory half: the batches (fused when on) and, when more
 /// than one batch would run a memory half or batches were fused, the merge.
 /// `list_last` is the core's last reserved value of a list.

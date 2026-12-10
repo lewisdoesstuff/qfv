@@ -451,6 +451,10 @@ impl Core {
     pub fn run_item(&mut self, wanted: usize, after: [u64; 3]) -> Placement {
         let mut qi = wanted;
         let moved = !self.q[qi].held.is_empty();
+        debug_assert_eq!(
+            self.run_item_queue(wanted),
+            if moved { TRANSFER } else { wanted }
+        );
         if moved {
             qi = TRANSFER;
             self.stats.moved_items += 1;
@@ -482,6 +486,17 @@ impl Core {
             value,
             waits,
             moved,
+        }
+    }
+
+    /// The timeline [`Core::run_item`] would place an item for `wanted` on
+    /// now (Wave 10D: the submitter picks the Vulkan queue, and so the
+    /// command pool's family, before recording it).
+    pub fn run_item_queue(&self, wanted: usize) -> usize {
+        if self.q[wanted].held.is_empty() {
+            wanted
+        } else {
+            TRANSFER
         }
     }
 
@@ -2178,6 +2193,219 @@ mod tests {
             }
         }
         panic!("seed {seed}: did not drain (deadlock)");
+    }
+
+    /// Wave 10D (`single_gr`: graphics and compute timelines on one Vulkan
+    /// queue, the copy lane on another): every timeline wait the core hands
+    /// out is on a value submitted *earlier in submission order* (an earlier
+    /// batch, an earlier item of the same batch, an earlier run_item or
+    /// sparse flush). Then the waits never point forward, so any mapping of
+    /// timelines onto FIFO queues drains: here two FIFOs (graphics +
+    /// compute + moved items; copy lane: flushes and transfer items) whose
+    /// card runs each strictly in order and must never stall at a head whose
+    /// wait is unmet once the title stops.
+    #[test]
+    fn vk_cpu_core_batches_never_wait_ahead_on_one_fifo() {
+        let mut waits = 0u64;
+        for seed in 1..=300u64 {
+            waits += run_fifo_schedule(seed);
+        }
+        assert!(waits > 200, "not vacuous: {waits} timeline waits");
+    }
+
+    /// One FIFO entry: its timeline and value, and its timeline waits.
+    type Entry = (usize, u64, Vec<(usize, u64)>);
+
+    fn run_fifo_schedule(seed: u64) -> u64 {
+        let mut rng = seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let mut c = Core::default();
+        let mut memory: HashMap<u64, u64> = HashMap::new();
+        // Values given to Vulkan so far, in submission order.
+        let mut submitted = [0u64; 3];
+        let mut waits = 0u64;
+        // fifo[0]: the graphics queue; fifo[1]: the copy lane.
+        let mut fifo: [VecDeque<Entry>; 2] = Default::default();
+        let mut done = [0u64; 3];
+        let mut writes: Vec<(usize, u64, u64, u64)> = Vec::new();
+        let words = [0x10u64, 0x20, 0x30];
+        // Submits one entry: its waits must already be submitted.
+        let give = |lane: usize,
+                    qi: usize,
+                    v: u64,
+                    w: Vec<(usize, u64)>,
+                    submitted: &mut [u64; 3],
+                    fifo: &mut [VecDeque<Entry>; 2],
+                    waits: &mut u64| {
+            for &(q, at) in &w {
+                assert!(
+                    at <= submitted[q],
+                    "seed {seed}: a wait on {q}@{at} ahead of what was submitted ({})",
+                    submitted[q]
+                );
+                *waits += 1;
+            }
+            assert!(v > submitted[qi], "seed {seed}: values grow");
+            submitted[qi] = v;
+            fifo[lane].push_back((qi, v, w));
+        };
+        // The card: each FIFO runs its head once its waits are done.
+        let run = |fifo: &mut [VecDeque<Entry>; 2],
+                   done: &mut [u64; 3],
+                   memory: &mut HashMap<u64, u64>,
+                   writes: &[(usize, u64, u64, u64)],
+                   lane: usize|
+         -> bool {
+            let Some((qi, v, w)) = fifo[lane].front() else {
+                return false;
+            };
+            if !w.iter().all(|&(q, at)| done[q] >= at) {
+                return false;
+            }
+            let (qi, v) = (*qi, *v);
+            fifo[lane].pop_front();
+            done[qi] = done[qi].max(v);
+            for &(q, at, a, val) in writes {
+                if q == qi && at == v {
+                    memory.insert(a, val);
+                }
+            }
+            true
+        };
+        for step in 0..400 {
+            let title = step < 300;
+            match next(7) {
+                0 | 1 if title => {
+                    let qi = next(2) as usize;
+                    let w = words[next(3) as usize];
+                    let v = next(4) + 1;
+                    let wait =
+                        (next(2) == 0).then(|| wait_eq(words[next(3) as usize], next(4) + 1));
+                    c.submit_list(qi, vec![seg(wait, &[(w, v)])], step);
+                }
+                2 if title => {
+                    memory.insert(words[next(3) as usize], next(5));
+                }
+                3 => {
+                    let lane = next(2) as usize;
+                    if run(&mut fifo, &mut done, &mut memory, &writes, lane) {
+                        c.completed(done);
+                    }
+                }
+                4 if title => {
+                    // A run_item: graphics, compute, or the transfer timeline
+                    // (a copy-back on the copy lane); `after` what completed.
+                    let wanted = next(3) as usize;
+                    let p = c.run_item(wanted, done);
+                    let lane = usize::from(p.qi == TRANSFER && wanted == TRANSFER);
+                    give(
+                        lane,
+                        p.qi,
+                        p.value,
+                        p.waits,
+                        &mut submitted,
+                        &mut fifo,
+                        &mut waits,
+                    );
+                }
+                5 if title => {
+                    // A sparse flush on the copy lane, chained (L2).
+                    let t = c.transfer_value();
+                    let w = if t.prev > 0 {
+                        vec![(TRANSFER, t.prev)]
+                    } else {
+                        vec![]
+                    };
+                    give(
+                        1,
+                        TRANSFER,
+                        t.value,
+                        w,
+                        &mut submitted,
+                        &mut fifo,
+                        &mut waits,
+                    );
+                }
+                _ => {}
+            }
+            let snapshot = memory.clone();
+            for b in crate::submit_pump::fuse_for_test(c.pump(&mut mem(&snapshot))) {
+                for p in &b.items {
+                    give(
+                        0,
+                        b.qi,
+                        p.item.value,
+                        p.wait.into_iter().collect(),
+                        &mut submitted,
+                        &mut fifo,
+                        &mut waits,
+                    );
+                    if let Work::Segment { list, seg } = p.item.work {
+                        for &(a, val, _) in &c.lists[&list].segs[seg].writes.clone() {
+                            writes.push((b.qi, p.item.value, a, val));
+                        }
+                        if c.lists[&list].last == p.item.value {
+                            c.forget_list(list);
+                        }
+                    }
+                }
+            }
+        }
+        // The title stops; held waits are answered in memory; both FIFOs
+        // must drain.
+        for _ in 0..5000 {
+            if !c.any_held() && fifo.iter().all(VecDeque::is_empty) {
+                return waits;
+            }
+            let mut moved = false;
+            for lane in 0..2 {
+                while run(&mut fifo, &mut done, &mut memory, &writes, lane) {
+                    moved = true;
+                }
+            }
+            if moved {
+                c.completed(done);
+            }
+            for qi in 0..3 {
+                if let Some(h) = c.q[qi].held.front()
+                    && let Some(Cond::Title(w)) = h.cond
+                {
+                    memory.insert(w.address, w.reference);
+                }
+            }
+            let snapshot = memory.clone();
+            for b in c.pump(&mut mem(&snapshot)) {
+                for p in &b.items {
+                    give(
+                        0,
+                        b.qi,
+                        p.item.value,
+                        p.wait.into_iter().collect(),
+                        &mut submitted,
+                        &mut fifo,
+                        &mut waits,
+                    );
+                    if let Work::Segment { list, seg } = p.item.work {
+                        for &(a, val, _) in &c.lists[&list].segs[seg].writes.clone() {
+                            writes.push((b.qi, p.item.value, a, val));
+                        }
+                        if c.lists[&list].last == p.item.value {
+                            c.forget_list(list);
+                        }
+                    }
+                }
+            }
+        }
+        panic!(
+            "seed {seed}: a FIFO stalled (deadlock): heads {:?} {:?}, done {done:?}",
+            fifo[0].front(),
+            fifo[1].front()
+        );
     }
 }
 

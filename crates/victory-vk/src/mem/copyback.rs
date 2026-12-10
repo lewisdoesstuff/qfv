@@ -501,7 +501,11 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             CB_SPLIT[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let t_run = std::time::Instant::now();
-        let (ran_q, ran_val, epoch) = match submit.run_item_ex(queue, plan.after, &mut record) {
+        // Wave 10D: buffer copies only (the pool and the staging slabs, both
+        // shared with the copy lane) and TRANSFER / HOST / ALL_COMMANDS
+        // barriers: on the transfer timeline it runs on the copy engines.
+        let (ran_q, ran_val, epoch) = match submit.run_copy_item_ex(queue, plan.after, &mut record)
+        {
             Ok(v) => v,
             Err(_) => {
                 // Never submitted: the pieces are free.

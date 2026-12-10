@@ -169,6 +169,23 @@ pub struct StagingRing {
     slab: u64,
     max_slabs: u32,
     inner: Mutex<Inner>,
+    /// Wave 10D: the families slabs are shared over (`CONCURRENT`) when the
+    /// copy lane (copy-backs read and write the up and down slabs) is on
+    /// another family than graphics (`Queues::share`).
+    share: Option<[u32; 2]>,
+}
+
+/// `bci` `CONCURRENT` over `share` when given (Wave 10D).
+fn shared<'a>(
+    bci: vk::BufferCreateInfo<'a>,
+    share: &'a Option<[u32; 2]>,
+) -> vk::BufferCreateInfo<'a> {
+    match share {
+        Some(f) => bci
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(&f[..]),
+        None => bci,
+    }
 }
 
 /// Frees the space of a piece that is no longer pending.
@@ -208,6 +225,7 @@ impl StagingRing {
             slab,
             max_slabs,
             inner: Mutex::new(Inner::default()),
+            share: dev.queues.share(),
         })
     }
 
@@ -231,10 +249,13 @@ impl StagingRing {
             ],
         };
         let d = &self.device;
-        let bci = vk::BufferCreateInfo::default().size(self.slab).usage(
-            vk::BufferUsageFlags::TRANSFER_SRC
-                | vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        let bci = shared(
+            vk::BufferCreateInfo::default().size(self.slab).usage(
+                vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            ),
+            &self.share,
         );
         // SAFETY: valid create info on the device the ring was made on.
         let buffer = unsafe { d.create_buffer(&bci, None) }
@@ -321,11 +342,14 @@ impl StagingRing {
     fn make_card_slab(&self) -> Result<Buf> {
         let d = &self.device;
         let size = card_slab();
-        let bci = vk::BufferCreateInfo::default().size(size).usage(
-            vk::BufferUsageFlags::TRANSFER_SRC
-                | vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        let bci = shared(
+            vk::BufferCreateInfo::default().size(size).usage(
+                vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            ),
+            &self.share,
         );
         // SAFETY: valid create info on the device the ring was made on.
         let buffer = unsafe { d.create_buffer(&bci, None) }
