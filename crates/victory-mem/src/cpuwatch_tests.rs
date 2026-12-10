@@ -2256,3 +2256,52 @@ fn a_fault_soon_after_the_re_arm_is_a_quick_re_fault() {
     t.write(t.va(2, 0), &[2]);
     assert_eq!(texsrc(&t).quick_refaults, 1);
 }
+
+// ---- a lazy page's new view (`VICTORY_VK_NEW_VIEW_LAZY_OPEN`) ---------------
+
+/// A page a remap took out of its last texture guard stays armed (lazy). A
+/// new view of it at an address no watch covers gets nothing, and the table
+/// holds the page open from then on (its old views stay stricter); at an
+/// address a watch covers its armed units count as before. A store through
+/// an old view opens it everywhere and forgets it.
+#[test]
+fn a_lazy_pages_new_view_is_left_open_and_the_page_opens_in_the_table() {
+    let t = renv();
+    let g = &t.e.guards;
+    for (id, k) in [(TextureId(31), 2u64), (TextureId(32), 3)] {
+        assert!(t.e.guard_texture_source(id, &[Range::new(t.va(k, 0), PAGE)]));
+    }
+    // The title shows other pages there: pages 2 and 3 leave their guards
+    // and are kept armed.
+    assert_eq!(t.e.map(t.va(2, 0), pg(5)), Some(pg(2)));
+    assert_eq!(t.e.map(t.va(3, 0), pg(6)), Some(pg(3)));
+    assert_eq!(texsrc(&t).lazy_kept, 2);
+    assert!(t.os.all(pg(2), Protect::WriteGuard) && t.os.all(pg(3), Protect::WriteGuard));
+
+    // Page 2 shown where no watch is: nothing to set, open in the table.
+    let nowhere = A + (POOL_PAGES + 4) * PAGE;
+    assert_eq!(
+        g.new_view_units_many(&[pg(2)], &[nowhere]),
+        vec![Some((Protect::WriteGuard, 0))]
+    );
+    assert_eq!(g.tracked_units(pg(2)), Some((Protect::WriteGuard, 0)));
+    assert!(
+        t.os.all(pg(2), Protect::WriteGuard),
+        "old views keep theirs"
+    );
+    // Page 3 shown where texture 31's guard is: its armed units count.
+    assert_eq!(
+        g.new_view_units_many(&[pg(3)], &[t.va(2, 0)]),
+        vec![Some((Protect::WriteGuard, 0xFFFF))]
+    );
+    assert_eq!(g.tracked_units(pg(3)), Some((Protect::WriteGuard, 0xFFFF)));
+    // (Process-wide counters: other tests may add to them meanwhile.)
+    let split = crate::guard::take_new_view_split();
+    assert!(split[3] >= 1 && split[4] >= 1, "{split:?}");
+
+    // A store through page 2's old view (read-only there): opened at every
+    // view, forgotten.
+    assert!(matches!(t.e.on_touch(pg(2), 0x10, true), Touch::Watched(_)));
+    assert!(t.os.all(pg(2), Protect::Open));
+    assert_eq!(g.tracked(pg(2)), None);
+}

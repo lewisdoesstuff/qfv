@@ -1065,6 +1065,21 @@ impl Engine {
         apply(&self.guards.tracked_units_many(pages));
     }
 
+    /// [`with_protection_units_many`](Engine::with_protection_units_many)
+    /// for new views of `pages` at the 64 KiB virtual pages `vas`, with the
+    /// lazy-page rule (`GuardTable::new_view_units_many`): a lazily kept page
+    /// no watch covers there gets nothing at the new view and is open in the
+    /// table from now on. Same locks.
+    pub fn with_new_view_units_many(
+        &self,
+        pages: &[PhysPage],
+        vas: &[u64],
+        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>]),
+    ) {
+        let _p = self.lock_protect_pages(pages);
+        apply(&self.guards.new_view_units_many(pages, vas));
+    }
+
     // ---- names --------------------------------------------------------------
 
     /// A per-use name (record time hint; the submission names again).

@@ -945,10 +945,12 @@ fn mem_report(s: &State) {
     let t = s.engine.texture_source_running();
     let nv = victory_mem::guard::take_new_view_split();
     let m = victory_mem::engine::take_mem_split();
+    let (card, card_us) = victory_mem::guard::card_rest_counters();
     let ms = |ns: u64| ns as f64 / 1e6;
     tracing::info!(
         "vk mem split (10 s): rest[us={} faults={} quick_refaults={} rested_units={} rest_marks={} units_opened={} rearmed_units={}] \
-         new_view_pages[card={} watch={} tex={} lazy={}] final_ended_by[{}] \
+         card_rest[us={} quick_refaults={} rested_pushes={} armed_after_rest={}] \
+         new_view_pages[card={} watch={} tex={} lazy={} lazy_left_open={}] final_ended_by[{}] \
          drain[pushed_wait={:.0} body={:.0}]ms claims[calls={} pages={} hashed_pages={} sort={:.0} hot={:.0} block_hash={:.0} pushed_wait={:.0} protect_wait={:.0} claim={:.0}]ms",
         victory_mem::guard::guard_rest_us(),
         t.faults,
@@ -957,10 +959,15 @@ fn mem_report(s: &State) {
         t.rest_marks,
         t.units_opened,
         t.rearmed_units,
+        card_us,
+        card[0],
+        card[1],
+        card[2],
         nv[0],
         nv[1],
         nv[2],
         nv[3],
+        nv[4],
         victory_mem::guard::final_ended_split(),
         ms(m[0]),
         ms(m[1]),
@@ -1020,7 +1027,8 @@ fn new_view_batch_on() -> bool {
 /// all of them at once, and runs that continue from one page into the next
 /// at this view are one `VirtualProtect`.
 fn guard_new_view_exact_many(s: &State, pages: &[PhysPage], base: usize) {
-    s.engine.with_protection_units_many(pages, |now| {
+    let vas: Vec<u64> = (0..pages.len()).map(|k| (base + k * PAGE) as u64).collect();
+    s.engine.with_new_view_units_many(pages, &vas, |now| {
         let r = s.views.read();
         let _l = stripe::lock_many(pages.iter().copied());
         let mut segs: Vec<Seg> = Vec::new();
@@ -2744,6 +2752,89 @@ mod tests {
         store(unit(a, 2, 1), 1);
         assert!(marks(20).iter().all(|m| m.0 != id));
         assert_eq!(engine.texture_source_counters().live, 0);
+        release_views(&pages, &[a, b]);
+    }
+
+    /// `VICTORY_VK_NEW_VIEW_LAZY_OPEN` on real views: a page a remap took out
+    /// of its texture guard (kept armed, lazy) and then shown at an address
+    /// no watch covers gets no protection there, and the table holds it open;
+    /// its old view keeps its read-only units, and a store through that view
+    /// opens it everywhere and forgets it, with no mark (it is nobody's).
+    #[test]
+    fn serial_a_lazy_pages_new_view_is_left_open() {
+        use victory_mem::{ArenaId, Class, Home, Kind};
+        let (pages, at) = pages_and_views(4, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        engine
+            .guards
+            .set_remap_modes(victory_mem::guard::RemapModes {
+                defer: true,
+                lazy: true,
+                exact: true,
+            });
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(a as u64, (4 * PAGE) as u64),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        attach(engine.clone());
+        let id = TextureId(7);
+        assert!(engine.guard_texture_source(id, &[Range::new((a + PAGE) as u64, PAGE as u64)]));
+        let p1 = phys_of(b + PAGE).unwrap().0;
+        for v in [a, b] {
+            assert_eq!(os_prot(v + PAGE), PAGE_READONLY);
+        }
+        // Page 3 now shows where page 1 did: page 1 leaves the guard, kept
+        // armed (still shown at `b`).
+        assert_eq!(
+            XMemMapPhysicalPages((a + PAGE) as *mut c_void, 1, pages[3..].as_ptr()),
+            (a + PAGE) as *mut c_void
+        );
+        assert_eq!(os_prot(b + PAGE), PAGE_READONLY, "kept armed (lazy)");
+        // Page 1 shown again where no watch is: nothing set there.
+        let c = a + 2 * PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(c as *mut c_void, 1, pages[1..2].as_ptr()),
+            c as *mut c_void
+        );
+        let left_open = victory_mem::guard::new_view_lazy_open_on();
+        let want = if left_open {
+            PAGE_READWRITE
+        } else {
+            PAGE_READONLY
+        };
+        assert_eq!(os_prot(c), want, "the lazy page's new view");
+        assert_eq!(os_prot(c + PAGE - 1), want);
+        assert_eq!(
+            os_prot(b + PAGE),
+            PAGE_READONLY,
+            "its old view keeps its units"
+        );
+        let armed = if left_open { 0 } else { 0xFFFF };
+        assert_eq!(
+            engine.guards.tracked_units(p1),
+            Some((Protect::WriteGuard, armed))
+        );
+        let f = engine.texture_source_counters().faults;
+        store(c + 0x10, 1);
+        // Through the old view: opened everywhere and forgotten, no mark.
+        store(b + PAGE + 0x20, 2);
+        assert_eq!(os_prot(b + PAGE), PAGE_READWRITE);
+        assert_eq!(os_prot(c), PAGE_READWRITE);
+        assert_eq!(engine.guards.tracked(p1), None);
+        assert_eq!(engine.texture_source_counters().faults, f, "nobody's");
+        assert!(engine.begin_submission(1, &[]).dirty_textures.iter().all(
+            |m| m.0 != id || m.1.start >= (a + PAGE) as u64 && m.1.end <= (a + 2 * PAGE) as u64
+        ));
+        engine.unguard_texture_source(id);
         release_views(&pages, &[a, b]);
     }
 

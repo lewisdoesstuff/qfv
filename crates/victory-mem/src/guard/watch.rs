@@ -714,6 +714,12 @@ impl WatchSet {
         }
     }
 
+    /// Whether a watch (a CPU watch or a texture guard) covers the 64 KiB
+    /// virtual page at `va`.
+    pub(super) fn covers_va(&self, va: u64) -> bool {
+        self.by_page.get(&va).is_some_and(|ids| !ids.is_empty())
+    }
+
     /// A store opened lazily released `page` (the fault path forgot it).
     pub(super) fn lazy_faulted(&mut self, page: PhysPage) {
         self.lazy.remove(&page);

@@ -1006,9 +1006,9 @@ pub fn guard_rest_us() -> u64 {
 /// What the pages xmem's new views were protected for
 /// ([`GuardTable::tracked_units_many`], `VICTORY_VK_NEW_VIEW_EXACT`): pages
 /// with units to protect, by [`new_view_kind`] (`[card, cpu watch, texture
-/// guard, lazy]`), since the last [`take_new_view_split`].
-static NEW_VIEW_SPLIT: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// guard, lazy, lazy left open]`), since the last [`take_new_view_split`].
+static NEW_VIEW_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// [`NEW_VIEW_SPLIT`]'s slot for a page with protected units: the card
 /// backs it (0), a CPU watch covers it (1), only texture guards do (2), or
@@ -1026,8 +1026,17 @@ fn new_view_kind(g: &PageGuard) -> usize {
     }
 }
 
+/// `VICTORY_VK_NEW_VIEW_LAZY_OPEN` (default on; `0`: a lazy page's new view
+/// is protected as its other views are): [`GuardTable::new_view_units_many`].
+pub fn new_view_lazy_open_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_NEW_VIEW_LAZY_OPEN").map_or(true, |v| v.trim() != "0")
+    })
+}
+
 /// Takes the [`NEW_VIEW_SPLIT`] counts (pages; diagnostics).
-pub fn take_new_view_split() -> [u64; 4] {
+pub fn take_new_view_split() -> [u64; 5] {
     std::array::from_fn(|k| NEW_VIEW_SPLIT[k].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -1878,6 +1887,74 @@ impl GuardTable {
                     }
                     (g.protect, units)
                 })
+            })
+            .collect();
+        for (k, n) in split.into_iter().enumerate() {
+            if n != 0 {
+                NEW_VIEW_SPLIT[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        out
+    }
+
+    /// [`tracked_units_many`](GuardTable::tracked_units_many) for new views
+    /// of `pages` at the 64 KiB virtual pages `vas` (xmem's batched new
+    /// view), with the lazy-page rule (`VICTORY_VK_NEW_VIEW_LAZY_OPEN`,
+    /// default on): a page a remap took out of its last texture guard and
+    /// kept armed (`RemapModes::lazy`: no guard, no CPU watch, not the
+    /// card's) protects nobody's bytes, so its new view is not protected,
+    /// and the table drops its armed units (they are open in the table; its
+    /// old views keep their read-only units, stricter than the table, as a
+    /// fault's view-only open leaves them under xmem's shadow). Only when no
+    /// watch covers `va`: a guard there links the page right after (the
+    /// map's own watch changes), and its armed units count for it.
+    ///
+    /// Safe as the shadow's stricter views are: a store through an old view
+    /// faults and opens the page everywhere (the lazy path of
+    /// [`on_touch_marks`](GuardTable::on_touch_marks)), a guard or the card
+    /// that takes the page later arms it at every view, and a kernel write
+    /// opens every unit it writes at every view (`kernel_open`). Run 1967:
+    /// all of xmem's ~37k new-view `VirtualProtect`s a 10 s were for lazy
+    /// pages.
+    pub fn new_view_units_many(
+        &self,
+        pages: &[PhysPage],
+        vas: &[u64],
+    ) -> Vec<Option<(Protect, u16)>> {
+        let lazy_open = new_view_lazy_open_on();
+        let mut inner = self.lock();
+        let Inner {
+            pages: table,
+            watch,
+            ..
+        } = &mut *inner;
+        let mut split = [0u64; 5];
+        let out = pages
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let g = table.get_mut(p)?;
+                let mut units = match g.protect {
+                    Protect::Open => 0,
+                    Protect::WriteGuard => g.armed,
+                    Protect::NoAccess => ALL,
+                };
+                if units != 0 {
+                    let kind = new_view_kind(g);
+                    if lazy_open
+                        && kind == 3
+                        && g.protect == Protect::WriteGuard
+                        && vas.get(k).is_some_and(|va| !watch.covers_va(*va))
+                    {
+                        // Lazy: open in the table, nothing set at this view.
+                        g.armed = 0;
+                        units = 0;
+                        split[4] += 1;
+                    } else {
+                        split[kind] += 1;
+                    }
+                }
+                Some((g.protect, units))
             })
             .collect();
         for (k, n) in split.into_iter().enumerate() {
