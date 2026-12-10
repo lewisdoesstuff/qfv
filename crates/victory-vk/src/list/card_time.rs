@@ -240,6 +240,42 @@ pub fn name(label: u64, name: &str) {
     b.names.entry(label).or_insert_with(|| name.to_string());
 }
 
+/// [`name`], with the name made only for a label not named yet. A thread
+/// that has named `label` (or found it named) before returns without the
+/// shared lock. WPR run 1958 (`VICTORY_VK_CARD_TIME=lists`): the frontend
+/// made each bound stage's name (a scan of the shader's whole container and
+/// a `String`) at every bind, 15.7% of the process's samples on the five
+/// render workers, to have `name` drop it.
+pub fn name_with(label: u64, make: impl FnOnce() -> Option<String>) {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    thread_local! {
+        static NAMED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    }
+    if NAMED
+        .try_with(|n| n.borrow().contains(&label))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let known = books()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .names
+        .contains_key(&label);
+    if !known {
+        // Made outside the lock: the other recording threads name too.
+        let made = make().unwrap_or_default();
+        books()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .names
+            .entry(label)
+            .or_insert(made);
+    }
+    let _ = NAMED.try_with(|n| n.borrow_mut().insert(label));
+}
+
 /// One arena's timestamp marks.
 pub(crate) struct Marks {
     pool: vk::QueryPool,

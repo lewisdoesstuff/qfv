@@ -358,6 +358,8 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// One frame's samples, kept between frames (was a `Vec` a frame).
+    frame: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -457,6 +459,7 @@ impl Xma {
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -558,11 +561,8 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
-        }
+        let peak = fill_block(&mut voice.pcm, out);
+        voice.trace.peak = voice.trace.peak.max(peak);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -571,6 +571,25 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+}
+
+/// Moves the next samples of `pcm` into `out` (little-endian, zeros once
+/// `pcm` runs out); the largest magnitude moved. AMD uProf 1960: a
+/// `pop_front` a sample was a third of the XMA decoder thread's own time.
+fn fill_block(pcm: &mut VecDeque<i16>, out: &mut [u8]) -> i16 {
+    let out = out.as_chunks_mut::<2>().0;
+    let n = out.len().min(pcm.len());
+    let (a, b) = pcm.as_slices();
+    let mut peak = 0i16;
+    for (pair, &sample) in out.iter_mut().zip(a.iter().chain(b)) {
+        peak = peak.max(sample.saturating_abs());
+        *pair = sample.to_le_bytes();
+    }
+    for pair in &mut out[n..] {
+        *pair = [0, 0];
+    }
+    pcm.drain(..n);
+    peak
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -621,7 +640,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let mut pcm = std::mem::take(&mut voice.frame);
+    pcm.clear();
+    pcm.reserve(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     decoder.set_tables(victory_gpu::xma_tables());
     let decoding = std::time::Instant::now();
@@ -657,6 +678,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    voice.frame = pcm;
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
@@ -962,6 +984,53 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fill_block` against the sample-at-a-time loop it replaced: the same
+    /// bytes, peak and samples left, for queues shorter and longer than a
+    /// block, wrapped or not.
+    #[test]
+    fn fill_block_matches_the_sample_loop() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..2000 {
+            let len = (next() % 400) as usize;
+            let mut a: VecDeque<i16> = VecDeque::with_capacity(8);
+            // Wrap the ring sometimes: push, pop some, push the rest.
+            let pre = (next() % 8) as usize;
+            for _ in 0..pre {
+                a.push_back(1);
+            }
+            for _ in 0..len {
+                let v = match next() % 10 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => next() as i16,
+                };
+                a.push_back(v);
+            }
+            for _ in 0..pre {
+                a.pop_front();
+            }
+            let mut b = a.clone();
+            let mut old = [0xaau8; BLOCK_BYTES];
+            let mut old_peak = 0i16;
+            for pair in old.as_chunks_mut::<2>().0 {
+                let sample = a.pop_front().unwrap_or(0);
+                old_peak = old_peak.max(sample.saturating_abs());
+                pair.copy_from_slice(&sample.to_le_bytes());
+            }
+            let mut new = [0x55u8; BLOCK_BYTES];
+            let new_peak = fill_block(&mut b, &mut new);
+            assert_eq!(old, new, "round {round}");
+            assert_eq!(old_peak, new_peak, "round {round}");
+            assert_eq!(a, b, "round {round}");
+        }
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
