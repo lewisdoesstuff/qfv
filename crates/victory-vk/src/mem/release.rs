@@ -618,7 +618,8 @@ fn take_vp_report() -> String {
         let _ = write!(s, "{}{name}={n}", if first { "" } else { " " });
         first = false;
     }
-    s.push_str(")]");
+    // `skip`: the calls xmem's shadow left out (`VICTORY_VK_VP_SHADOW`).
+    let _ = write!(s, ") skip={}]", victory_mem::engine::take_os_skips());
     s
 }
 

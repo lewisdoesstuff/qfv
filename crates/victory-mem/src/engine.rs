@@ -355,6 +355,38 @@ pub fn note_os_protects(n: u64) {
     OS_BY_SOURCE[s.min(VP_SOURCES)].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    /// Set while `on_touch` has the protector open a page the guard table
+    /// forgot in the same step ([`fault_forgot_page`]).
+    static FAULT_FORGOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the fault protection under way on this thread opens a page the
+/// guard table no longer tracks: a protector that opens only the faulting
+/// view (xmem's `VICTORY_VK_VP_SHADOW`) opens every view of it then, since
+/// nothing re-arms or releases the page later.
+pub fn fault_forgot_page() -> bool {
+    FAULT_FORGOT.with(|c| c.get())
+}
+
+/// OS protection calls the protector left out because the address had that
+/// protection already, or a fault opened its own view only (xmem's
+/// `VICTORY_VK_VP_SHADOW`), counted by the protector ([`note_os_skips`]).
+static OS_SKIPS: StdAtomicU64 = StdAtomicU64::new(0);
+
+/// The protector left out `n` OS protection calls (see [`OS_SKIPS`]).
+#[inline]
+pub fn note_os_skips(n: u64) {
+    if n != 0 {
+        OS_SKIPS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The OS protection calls left out since the last call, reset.
+pub fn take_os_skips() -> u64 {
+    OS_SKIPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The OS protection calls since the last call, reset.
 pub fn take_os_protects() -> u64 {
     OS_PROTECTS.swap(0, std::sync::atomic::Ordering::Relaxed)
@@ -999,6 +1031,19 @@ impl Engine {
     ) {
         let _p = self.lock_protect_page(page);
         apply(self.guards.tracked_units(page));
+    }
+
+    /// [`with_protection_units`](Engine::with_protection_units) for several
+    /// pages at once (a new view of many pages: xmem merges the runs that go
+    /// on from one page into the next), under the protect locks of all of
+    /// them. Same lock order.
+    pub fn with_protection_units_many(
+        &self,
+        pages: &[PhysPage],
+        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>]),
+    ) {
+        let _p = self.lock_protect_pages(pages);
+        apply(&self.guards.tracked_units_many(pages));
     }
 
     // ---- names --------------------------------------------------------------
@@ -1984,6 +2029,11 @@ impl Engine {
                 Touch::Opened(op)
             }
             Hit::Watched { op, push } => {
+                // A page the table forgot as it opened it (a lazy remap's
+                // leftover, `guard.rs`): the protector opens every view of
+                // it, not only the faulting one (`fault_forgot_page`).
+                let forgot = op.units == u16::MAX && self.guards.tracked(page).is_none();
+                FAULT_FORGOT.with(|c| c.set(forgot));
                 if push {
                     let unit = PhysRange {
                         page,
@@ -1993,6 +2043,7 @@ impl Engine {
                     self.log.record_phys(&[unit], Producer::Guard);
                 }
                 protector.protect_as(Vp::Fault, &[op]);
+                FAULT_FORGOT.with(|c| c.set(false));
                 if !marks.is_empty() {
                     // Still under `protect`, before the store retries: a
                     // re-arm (which takes `protect`) comes after the mark.

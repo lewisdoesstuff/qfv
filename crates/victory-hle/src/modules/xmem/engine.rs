@@ -208,10 +208,15 @@ struct ViewInfo {
 
 /// Where a page shows: the address of its first byte in a view, and that
 /// view's base (a protection spans only one view).
-#[derive(Clone, Copy)]
 struct Shown {
     at: usize,
     view: usize,
+    /// What we set at this address, per 4 KiB unit (`VICTORY_VK_VP_SHADOW`,
+    /// [`shadow`]): bits 0-15 read-only, 16-31 no-access, neither = the
+    /// read-write a fresh view starts with. Changed only under the page's
+    /// [`stripe`] lock together with the `VirtualProtect` it mirrors, so it
+    /// is the OS truth of this address for every unit we ever set.
+    prot: AtomicU32,
 }
 
 #[derive(Default)]
@@ -223,11 +228,15 @@ struct Resolver {
 }
 
 /// A range of one view to give one protection.
-struct Seg {
+#[derive(Clone, Copy)]
+struct Seg<'a> {
     at: usize,
     len: usize,
     view: usize,
     prot: u32,
+    /// The shadow of the page this range lies in, and the units of it the
+    /// range covers (merged ranges keep their pieces' shadows apart).
+    shadow: Option<(&'a AtomicU32, u16)>,
 }
 
 /// The title's views, kept by the feed: what the handler resolves a fault
@@ -265,9 +274,11 @@ impl Views {
                 section,
                 page: first + k as u32,
             };
+            // A view starts read-write (xmem maps it so): nothing of ours.
             r.shown.entry(page).or_default().push(Shown {
                 at: base + k * PAGE,
                 view: base,
+                prot: AtomicU32::new(0),
             });
         }
     }
@@ -297,24 +308,74 @@ impl Views {
     /// Sets each op's protection on its units at every view that shows the
     /// page: one `VirtualProtect` per contiguous run of units per view (runs
     /// of consecutive pages of one view are one, with several ops).
+    ///
+    /// `VICTORY_VK_VP_SHADOW` (default on, [`shadow::on`]): a run whose
+    /// units all have that protection at a view already is not set again
+    /// there (each view's shadow says what we set), and a fault's open
+    /// ([`shadow::fault_page`]) opens the faulting view only.
     fn protect(&self, ops: &[GuardOp]) {
         let r = self.read();
+        let shadow = shadow::on();
         match ops {
             [] => {}
             // The fault path's one op: nothing allocated.
-            [op] => r.segments(op, |seg| set_protection(&seg)),
+            [op] => {
+                let _s = shadow.then(|| stripe::lock_one(op.page));
+                if shadow
+                    && let Some(at) = shadow::fault_view(op)
+                    && let Some(s) = r.shown_at(op.page, at)
+                {
+                    // The faulting view only, whatever its shadow says (the
+                    // thread retries there). The other views keep what they
+                    // have: stricter than the table, never looser, and a
+                    // store through one of them faults and opens it in turn.
+                    // Each run is widened over the units next to it that are
+                    // open already, here or at another view (never armed:
+                    // an armed unit is read-only at every view), so a page a
+                    // texture guard opened whole at one view opens whole here
+                    // at the first fault too, not one fault a unit.
+                    let views = r.shown.get(&op.page).map_or(&[][..], |v| v.as_slice());
+                    let open_any = views.iter().fold(0u16, |m, v| {
+                        m | shadow::units_at(v.prot.load(Ordering::Relaxed), Protect::Open)
+                    });
+                    let units = shadow::widen(op.units, op.units | open_any);
+                    let prot = os_protection(op.to);
+                    each_run(units, |first, n| {
+                        apply(&Seg {
+                            at: s.at + first * UNIT as usize,
+                            len: n * UNIT as usize,
+                            view: s.view,
+                            prot,
+                            shadow: Some((&s.prot, ((((1u32 << n) - 1) << first) & 0xffff) as u16)),
+                        })
+                    });
+                    let others = r
+                        .shown
+                        .get(&op.page)
+                        .map_or(0, |v| v.len().saturating_sub(1));
+                    victory_mem::engine::note_os_skips(others as u64);
+                } else {
+                    let mut skipped = 0;
+                    r.segments(op, |seg| apply(&seg), shadow, &mut skipped);
+                    victory_mem::engine::note_os_skips(skipped);
+                }
+            }
             _ => {
                 // Sorting by address reorders the ops: first leave each unit
                 // only its last op (a call may open a unit and guard it
                 // again; `fold_ops`), so the order no longer matters.
                 let ops = victory_mem::guard::fold_ops(ops);
+                let _s = shadow.then(|| stripe::lock_many(ops.iter().map(|o| o.page)));
                 let mut segs: Vec<Seg> = Vec::new();
+                let mut skipped = 0;
                 for op in ops.iter() {
-                    r.segments(op, |seg| segs.push(seg));
+                    r.segments(op, |seg| segs.push(seg), shadow, &mut skipped);
                 }
+                victory_mem::engine::note_os_skips(skipped);
                 segs.sort_unstable_by_key(|s| s.at);
                 let mut run: Option<Seg> = None;
-                for seg in segs {
+                let mut start = 0;
+                for (i, seg) in segs.iter().enumerate() {
                     run = match run {
                         Some(mut last)
                             if last.view == seg.view
@@ -325,14 +386,21 @@ impl Views {
                             Some(last)
                         }
                         Some(last) => {
-                            set_protection(&last);
-                            Some(seg)
+                            apply_run(&last, &segs[start..i]);
+                            start = i;
+                            Some(Seg {
+                                shadow: None,
+                                ..*seg
+                            })
                         }
-                        None => Some(seg),
+                        None => Some(Seg {
+                            shadow: None,
+                            ..*seg
+                        }),
                     };
                 }
                 if let Some(last) = run {
-                    set_protection(&last);
+                    apply_run(&last, &segs[start..]);
                 }
             }
         }
@@ -356,22 +424,258 @@ impl Resolver {
         ))
     }
 
-    /// The ranges `op` covers, one per run of its units at each view.
-    fn segments(&self, op: &GuardOp, mut f: impl FnMut(Seg)) {
+    /// The ranges `op` covers, one per run of its units at each view. With
+    /// `skip` (the shadow on): at each view, only runs that change a unit;
+    /// a run may take in units outside `op` that have its protection there
+    /// already, so it is never cut in more pieces than `op`'s own runs.
+    /// `skipped` counts the runs left out.
+    fn segments<'a>(
+        &'a self,
+        op: &GuardOp,
+        mut f: impl FnMut(Seg<'a>),
+        skip: bool,
+        skipped: &mut u64,
+    ) {
         let Some(shown) = self.shown.get(&op.page) else {
             return;
         };
         let prot = os_protection(op.to);
         for s in shown {
-            each_run(op.units, |first, n| {
+            let (mut units, mut need) = (op.units, op.units);
+            if skip {
+                let have = shadow::units_at(s.prot.load(Ordering::Relaxed), op.to);
+                need = op.units & !have;
+                if need == 0 {
+                    each_run(op.units, |_, _| *skipped += 1);
+                    continue;
+                }
+                // Runs of what may be set (the op's units and those that
+                // have its protection already), each cut to the span of
+                // units it changes.
+                let ok = op.units | have;
+                units = 0;
+                each_run(ok, |first, n| {
+                    let run = ((1u32 << n) - 1) << first;
+                    let inside = need as u32 & run;
+                    if inside != 0 {
+                        let lo = inside.trailing_zeros();
+                        let hi = 31 - inside.leading_zeros();
+                        units |= ((((1u32 << (hi - lo + 1)) - 1) << lo) & 0xffff) as u16;
+                    }
+                });
+                let (mut before, mut after) = (0u64, 0u64);
+                each_run(op.units, |_, _| before += 1);
+                each_run(units, |_, _| after += 1);
+                *skipped += before.saturating_sub(after);
+            }
+            each_run(units, |first, n| {
+                let mask = ((((1u32 << n) - 1) << first) & 0xffff) as u16;
                 f(Seg {
                     at: s.at + first * UNIT as usize,
                     len: n * UNIT as usize,
                     view: s.view,
                     prot,
+                    shadow: Some((&s.prot, mask)),
                 })
             });
         }
+    }
+
+    /// The shown entry of `page` at address `at`, if `page` shows there.
+    fn shown_at(&self, page: PhysPage, at: usize) -> Option<&Shown> {
+        self.shown.get(&page)?.iter().find(|s| s.at == at)
+    }
+
+    /// Sets `units` of `page` at its address `at` only (a new view, a
+    /// settled fault) to `prot`, one `VirtualProtect` per run, noted in the
+    /// address's shadow. An address the view list doesn't have is set all
+    /// the same (it never had a shadow).
+    fn set_units(&self, page: PhysPage, at: usize, units: u16, prot: u32) {
+        let shown = self.shown_at(page, at);
+        let _l = shown.is_some().then(|| stripe::lock_one(page));
+        each_run(units, |first, n| {
+            apply(&Seg {
+                at: at + first * UNIT as usize,
+                len: n * UNIT as usize,
+                view: shown.map_or(at, |s| s.view),
+                prot,
+                shadow: shown.map(|s| (&s.prot, ((((1u32 << n) - 1) << first) & 0xffff) as u16)),
+            })
+        });
+    }
+}
+
+/// Faults `settled` opened by their address's shadow alone (the table no
+/// longer tracked the page).
+static SETTLED_SHADOW: AtomicU64 = AtomicU64::new(0);
+
+/// [`SETTLED_SHADOW`] so far (tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn settled_by_shadow() -> u64 {
+    SETTLED_SHADOW.load(Ordering::Relaxed)
+}
+
+/// Sets `seg` and notes it in its shadow (the caller holds the page's
+/// stripe while the shadow is on).
+fn apply(seg: &Seg) {
+    set_protection(seg);
+    if let Some((sh, units)) = seg.shadow {
+        shadow::note(sh, units, seg.prot);
+    }
+}
+
+/// Sets the merged range `run` and notes each of its `pieces` in its
+/// page's shadow.
+fn apply_run(run: &Seg, pieces: &[Seg]) {
+    set_protection(run);
+    for p in pieces {
+        if let Some((sh, units)) = p.shadow {
+            shadow::note(sh, units, p.prot);
+        }
+    }
+}
+
+/// `VICTORY_VK_VP_SHADOW` (default on): what each title address of a page
+/// was set to by us, so a protection it has already is not set again (each
+/// `VirtualProtect` is a TLB-shootdown IPI on every core), and a fault opens
+/// the view it happened at only (`fault_view`).
+mod shadow {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use victory_mem::guard::{GuardOp, Protect};
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY};
+
+    /// Set once a `VirtualProtect` failed: a shadow may then be wrong, so
+    /// none is trusted any more (every run is set, as before).
+    static BROKEN: AtomicBool = AtomicBool::new(false);
+
+    /// Shadows are trusted: the switch is on and no `VirtualProtect` failed.
+    pub(super) fn on() -> bool {
+        env_on() && !BROKEN.load(Ordering::Relaxed)
+    }
+
+    /// The switch (shadows are kept, and `settled` reads them, even after a
+    /// failure: a view a fault left stricter must still open).
+    pub(super) fn env_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_VP_SHADOW").map_or(true, |v| v.trim() != "0"))
+    }
+
+    pub(super) fn broken() {
+        BROKEN.store(true, Ordering::Relaxed);
+    }
+
+    /// The units of a shadow that have protection `to` now.
+    pub(super) fn units_at(v: u32, to: Protect) -> u16 {
+        let (ro, na) = (v as u16, (v >> 16) as u16);
+        match to {
+            Protect::Open => !(ro | na),
+            Protect::WriteGuard => ro,
+            Protect::NoAccess => na,
+        }
+    }
+
+    /// The runs of `ok` that hold a unit of `want` (`want` within `ok`):
+    /// `want` widened over the units next to it in `ok`, in as many runs as
+    /// `want` has at most.
+    pub(super) fn widen(want: u16, ok: u16) -> u16 {
+        let mut out = 0u32;
+        let mut m = u32::from(ok);
+        while m != 0 {
+            let first = m.trailing_zeros();
+            let n = (m >> first).trailing_ones();
+            let run = ((1u32 << n) - 1) << first;
+            if run & u32::from(want) != 0 {
+                out |= run;
+            }
+            m &= !run;
+        }
+        out as u16
+    }
+
+    /// `units` of a shadow were set to the OS protection `prot`.
+    pub(super) fn note(sh: &AtomicU32, units: u16, prot: u32) {
+        let u = u32::from(units);
+        let (set_ro, set_na) = match prot {
+            PAGE_READONLY => (u, 0),
+            PAGE_NOACCESS => (0, u),
+            _ => (0, 0),
+        };
+        let keep = !(u | (u << 16));
+        let _ = sh.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some((v & keep) | set_ro | (set_na << 16))
+        });
+    }
+
+    thread_local! {
+        /// The 64 KiB title address this thread faulted at, while its fault
+        /// is in the engine (0: none).
+        static FAULT_AT: Cell<usize> = const { Cell::new(0) };
+        /// That address's page.
+        static FAULT_PAGE: Cell<Option<victory_mem::PhysPage>> = const { Cell::new(None) };
+    }
+
+    /// The handler is in the engine for a fault at `at` (64 KiB aligned) on
+    /// `page`, until the guard drops.
+    pub(super) fn fault_page(at: usize, page: victory_mem::PhysPage) -> impl Drop {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                FAULT_AT.with(|c| c.set(0));
+                FAULT_PAGE.with(|c| c.set(None));
+            }
+        }
+        FAULT_AT.with(|c| c.set(at));
+        FAULT_PAGE.with(|c| c.set(Some(page)));
+        Clear
+    }
+
+    /// The faulting view's address of `op`'s page, if `op` is this thread's
+    /// fault opening units of it (not of a page the guard table forgot as
+    /// it opened it: every view of that one opens, nothing re-arms it).
+    pub(super) fn fault_view(op: &GuardOp) -> Option<usize> {
+        if op.to != Protect::Open || victory_mem::engine::fault_forgot_page() {
+            return None;
+        }
+        let at = FAULT_AT.with(|c| c.get());
+        (at != 0 && FAULT_PAGE.with(|c| c.get()) == Some(op.page)).then_some(at)
+    }
+}
+
+/// The shadow's locks: a page's shadows and the `VirtualProtect`s they
+/// mirror change together under its stripe, so a shadow is never left
+/// saying one thing while a racing call set the other (the engine's own
+/// locks don't cover every caller: `arm` holds the backed pages' only).
+/// Taken after the view list, in stripe order; nothing is called with one.
+mod stripe {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use victory_mem::PhysPage;
+
+    const N: usize = 64;
+    static LOCKS: [Mutex<()>; N] = [const { Mutex::new(()) }; N];
+
+    fn index(p: PhysPage) -> usize {
+        ((p.page as usize) ^ (p.section.0 as usize).wrapping_mul(31)) % N
+    }
+
+    pub(super) fn lock_one(p: PhysPage) -> MutexGuard<'static, ()> {
+        LOCKS[index(p)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn lock_many(pages: impl Iterator<Item = PhysPage>) -> Vec<MutexGuard<'static, ()>> {
+        let mut mask = 0u64;
+        for p in pages {
+            mask |= 1 << index(p);
+        }
+        (0..N)
+            .filter(|i| mask >> i & 1 != 0)
+            .map(|i| LOCKS[i].lock().unwrap_or_else(PoisonError::into_inner))
+            .collect()
     }
 }
 
@@ -404,6 +708,10 @@ fn set_protection(seg: &Seg) {
     // this call) before it is unmapped.
     let done = unsafe { VirtualProtect(seg.at as *const c_void, seg.len, seg.prot, &mut old) };
     victory_mem::engine::note_os_protects(1);
+    if done == 0 {
+        // A shadow may be wrong now: trust none from here on.
+        shadow::broken();
+    }
     if done == 0 && PROTECT_FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::warn!(
             at = format_args!("{:#x}", seg.at),
@@ -557,8 +865,13 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     // and an open unit is not closed at the new view only.
     let exact = victory_mem::guard::new_view_exact_on();
     if exact {
-        for k in 0..n_pages {
-            guard_new_view_exact(&s.engine, page_at(k), base + k * PAGE);
+        if new_view_batch_on() {
+            let pages: Vec<PhysPage> = (0..n_pages).map(page_at).collect();
+            guard_new_view_exact_many(s, &pages, base);
+        } else {
+            for k in 0..n_pages {
+                guard_new_view_exact(s, page_at(k), base + k * PAGE);
+            }
         }
     }
     // The view's pages in one engine call: the watches and texture guards
@@ -580,7 +893,7 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     }
     if !exact {
         for k in 0..n_pages {
-            guard_new_view(&s.engine, page_at(k), base + k * PAGE);
+            guard_new_view(s, page_at(k), base + k * PAGE);
         }
     }
     // One mark a call, by address: the textures over these addresses
@@ -605,15 +918,12 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
 /// which units are armed, and a store to an open unit that faults is opened
 /// again, harmless). The engine reads the page's protection and hands it to
 /// us under its protect lock, so a claim made meanwhile cannot slip past.
-fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
-    engine.with_protection(page, |now| {
+fn guard_new_view(s: &State, page: PhysPage, at: usize) {
+    s.engine.with_protection(page, |now| {
         if let Some(now @ (Protect::WriteGuard | Protect::NoAccess)) = now {
-            set_protection(&Seg {
-                at,
-                len: PAGE,
-                view: at,
-                prot: os_protection(now),
-            });
+            s.views
+                .read()
+                .set_units(page, at, u16::MAX, os_protection(now));
         }
     });
 }
@@ -624,20 +934,73 @@ fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
 /// whole), one `VirtualProtect` per run; nothing if none is. Called before
 /// the map's own watch changes, which then reach this view with the others.
 /// Under the engine's protect lock, as `guard_new_view`.
-fn guard_new_view_exact(engine: &Engine, page: PhysPage, at: usize) {
-    engine.with_protection_units(page, |now| {
+fn guard_new_view_exact(s: &State, page: PhysPage, at: usize) {
+    s.engine.with_protection_units(page, |now| {
         let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = now else {
             return;
         };
-        let prot = os_protection(to);
-        each_run(units, |first, n| {
-            set_protection(&Seg {
-                at: at + first * UNIT as usize,
-                len: n * UNIT as usize,
-                view: at,
-                prot,
-            })
-        });
+        s.views.read().set_units(page, at, units, os_protection(to));
+    });
+}
+
+/// `VICTORY_VK_NEW_VIEW_BATCH` (default on): a new view's pages get their
+/// protection together ([`guard_new_view_exact_many`]), one `VirtualProtect`
+/// per run of the view, not per run of each page (`new_view` was ~33k
+/// calls / 10 s in house-pan, run 1929).
+fn new_view_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_NEW_VIEW_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`guard_new_view_exact`] for `pages` shown from `base` on, one page after
+/// another: their protections are read under the engine's protect locks of
+/// all of them at once, and runs that continue from one page into the next
+/// at this view are one `VirtualProtect`.
+fn guard_new_view_exact_many(s: &State, pages: &[PhysPage], base: usize) {
+    s.engine.with_protection_units_many(pages, |now| {
+        let r = s.views.read();
+        let _l = stripe::lock_many(pages.iter().copied());
+        let mut segs: Vec<Seg> = Vec::new();
+        for (k, (&page, now)) in pages.iter().zip(now).enumerate() {
+            let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = *now else {
+                continue;
+            };
+            let at = base + k * PAGE;
+            let Some(shown) = r.shown_at(page, at) else {
+                continue;
+            };
+            let prot = os_protection(to);
+            each_run(units, |first, n| {
+                segs.push(Seg {
+                    at: at + first * UNIT as usize,
+                    len: n * UNIT as usize,
+                    view: shown.view,
+                    prot,
+                    shadow: Some((&shown.prot, ((((1u32 << n) - 1) << first) & 0xffff) as u16)),
+                })
+            });
+        }
+        let mut start = 0;
+        while start < segs.len() {
+            let mut end = start + 1;
+            let mut run = segs[start];
+            while end < segs.len()
+                && segs[end].prot == run.prot
+                && segs[end].view == run.view
+                && run.at + run.len == segs[end].at
+            {
+                run.len += segs[end].len;
+                end += 1;
+            }
+            apply_run(
+                &Seg {
+                    shadow: None,
+                    ..run
+                },
+                &segs[start..end],
+            );
+            start = end;
+        }
     });
 }
 
@@ -846,8 +1209,13 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     };
     // The resolver is let go: `on_touch` may wait on a fetch, and its
-    // protections come back through it.
-    match s.engine.on_touch(page, offset, write) {
+    // protections come back through it. A unit it opens opens at this view
+    // only (`shadow::fault_view`).
+    let touch = {
+        let _at = shadow::fault_page(addr - offset as usize, page);
+        s.engine.on_touch(page, offset, write)
+    };
+    match touch {
         Touch::NotOurs => {
             if s.settled(addr, page, write) {
                 EXCEPTION_CONTINUE_EXECUTION
@@ -1022,16 +1390,51 @@ impl State {
                 _ => return,
             };
             let views = self.views.read();
-            if views.resolve(addr).map(|(p, _)| p) != Some(page) {
+            let Some((p, offset)) = views.resolve(addr) else {
+                return;
+            };
+            if p != page {
                 return;
             }
-            set_protection(&Seg {
-                at: addr & !(UNIT as usize - 1),
-                len: UNIT as usize,
-                view: 0,
-                prot: os_protection(want),
-            });
+            let unit = 1u16 << (offset / UNIT);
+            views.set_units(page, addr - offset as usize, unit, os_protection(want));
         });
+        if !ours && shadow::env_on() {
+            // Not tracked by the table (any more), but this address has a
+            // protection we set (its shadow): a fault opened another view
+            // only (`shadow::fault_view`), or the page was let go with
+            // nothing armed in the table. Ours to open; a protection the
+            // title set itself is in no shadow and goes on as before.
+            self.engine.with_protection_units(page, |now| {
+                if now.is_some() {
+                    return; // tracked again meanwhile: the retry faults into it
+                }
+                let views = self.views.read();
+                let Some((p, offset)) = views.resolve(addr) else {
+                    return;
+                };
+                if p != page {
+                    return;
+                }
+                let unit = 1u16 << (offset / UNIT);
+                let Some(shown) = views.shown_at(page, addr - offset as usize) else {
+                    return;
+                };
+                let _l = stripe::lock_one(page);
+                if shadow::units_at(shown.prot.load(Ordering::Relaxed), Protect::Open) & unit != 0 {
+                    return; // not ours
+                }
+                ours = true;
+                apply(&Seg {
+                    at: addr & !(UNIT as usize - 1),
+                    len: UNIT as usize,
+                    view: shown.view,
+                    prot: PAGE_READWRITE,
+                    shadow: Some((&shown.prot, unit)),
+                });
+                SETTLED_SHADOW.fetch_add(1, Ordering::Relaxed);
+            });
+        }
         ours
     }
 }
@@ -1139,25 +1542,52 @@ mod tests {
         engine.arm(&plan);
         engine.take_binds();
 
-        // A store through the alias faults once, opens unit 0 everywhere.
+        // A store through the alias faults once and opens unit 0 there (at
+        // every view with `VICTORY_VK_VP_SHADOW=0`; with it, at the faulting
+        // view only: the other view stays read-only and a store through it
+        // faults once more and opens it in turn).
+        let view_only = shadow::on();
         // SAFETY: a mapped view of ours; the handler opens it.
         unsafe { (b as *mut u8).add(8).write_volatile(1) };
         assert_eq!(engine.guards.counters().write_faults, 1);
-        // SAFETY: as above; unit 0 is open now at both views.
-        unsafe {
-            (b as *mut u8).add(9).write_volatile(2);
-            (a as *mut u8).add(10).write_volatile(3);
-        }
+        // SAFETY: as above; unit 0 is open now at `b`.
+        unsafe { (b as *mut u8).add(9).write_volatile(2) };
         assert_eq!(engine.guards.counters().write_faults, 1);
-        // Unit 1 is still guarded: a second fault.
+        let at_a = |u: usize| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe {
+                VirtualQuery(
+                    a.cast::<u8>().add(u * UNIT as usize).cast(),
+                    &mut info,
+                    size_of_val(&info),
+                )
+            };
+            info.Protect
+        };
+        assert_eq!(
+            at_a(0),
+            if view_only {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            }
+        );
+        // SAFETY: as above (a fault opens it at `a` if it is still guarded there).
+        unsafe { (a as *mut u8).add(10).write_volatile(3) };
+        let extra = u64::from(view_only);
+        assert_eq!(engine.guards.counters().write_faults, 1 + extra);
+        assert_eq!(at_a(0), PAGE_READWRITE);
+        // Unit 1 is still guarded: another fault.
         // SAFETY: as above.
         unsafe { (a as *mut u8).add(0x1000).write_volatile(4) };
-        assert_eq!(engine.guards.counters().write_faults, 2);
+        assert_eq!(engine.guards.counters().write_faults, 2 + extra);
 
         // Our own write through the section view: no fault, recorded.
         assert!(write_physical(&pages, 0x3000, &[5; 8]));
         pages_written(&pages, 0x3000, 8);
-        assert_eq!(engine.guards.counters().write_faults, 2);
+        assert_eq!(engine.guards.counters().write_faults, 2 + extra);
 
         // Submission 2 pushes units 0 and 1 (guard) and the DirectStorage run.
         let plan = engine.begin_submission(2, &[]);
@@ -1791,6 +2221,139 @@ mod tests {
         unsafe { (at as *mut u8).add(8).write_volatile(v) };
     }
 
+    /// `VICTORY_VK_VP_SHADOW`: a fault opens its own view only; a page the
+    /// guard table then lets go without opening it (as an exact release
+    /// does when nothing is armed) still has the other view read-only, and
+    /// a store there is settled by that view's shadow (opened, the thread
+    /// retries) instead of passed on as the title's own fault.
+    #[test]
+    fn serial_a_view_a_fault_left_guarded_opens_by_its_shadow_once_the_page_is_let_go() {
+        if !shadow::on() {
+            return;
+        }
+        let (pages, at) = pages_and_views(1, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = Arc::new(Engine::new(Range::new(a as u64, PAGE as u64)));
+        attach(engine.clone());
+        let p = page_id(pages[0]);
+        let plan = engine.begin_submission(1, &[Range::new(a as u64, 4)]);
+        assert_eq!(plan.back, vec![p]);
+        engine.backed(p, Backing { block: 0, page: 0 });
+        engine.arm(&plan);
+        engine.take_binds();
+        assert_eq!(os_prot(a), PAGE_READONLY);
+        assert_eq!(os_prot(b), PAGE_READONLY);
+        store(b, 1);
+        assert_eq!(engine.guards.counters().write_faults, 1);
+        assert_eq!(os_prot(b), PAGE_READWRITE);
+        assert_eq!(os_prot(a), PAGE_READONLY, "the other view keeps its guard");
+        // The table forgets the page; its ops are not applied.
+        let _ = engine.guards.forget(&[p]);
+        assert_eq!(engine.guards.tracked(p), None);
+        let before = settled_by_shadow();
+        store(a, 2);
+        assert_eq!(settled_by_shadow(), before + 1, "settled by the shadow");
+        assert_eq!(os_prot(a), PAGE_READWRITE);
+        assert_eq!(
+            engine.guards.counters().write_faults,
+            1,
+            "not a guard fault"
+        );
+        // A unit we never set, made no-access behind our back (the title's
+        // own protection), is still passed on.
+        let s = state().unwrap();
+        s.views.read().set_units(p, a, 0b100, PAGE_READWRITE);
+        set_os_prot(a + 2 * UNIT as usize, PAGE_NOACCESS);
+        assert!(!s.settled(a + 2 * UNIT as usize, p, false));
+        set_os_prot(a + 2 * UNIT as usize, PAGE_READWRITE);
+        release_views(&pages, &[a, b]);
+    }
+
+    /// `VICTORY_VK_VP_SHADOW`: a protection an address has already is not
+    /// set again, and (`VICTORY_VK_NEW_VIEW_BATCH`) a new view of pages that
+    /// are guarded whole gets one `VirtualProtect` for all of them.
+    #[test]
+    fn serial_the_shadow_skips_what_is_set_and_a_new_view_is_guarded_in_one_run() {
+        if !shadow::on() {
+            return;
+        }
+        let (pages, at) = pages_and_views(3, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (3 * PAGE) as u64)));
+        attach(engine.clone());
+        let ps: Vec<PhysPage> = pages.iter().map(|&p| page_id(p)).collect();
+        let plan = engine.begin_submission(1, &[Range::new(a as u64, (3 * PAGE) as u64)]);
+        assert_eq!(plan.back.len(), 3);
+        for (i, &p) in ps.iter().enumerate() {
+            engine.backed(
+                p,
+                Backing {
+                    block: 0,
+                    page: i as u32,
+                },
+            );
+        }
+        let _ = victory_mem::engine::take_os_protects();
+        engine.arm(&plan);
+        engine.take_binds();
+        assert_eq!(
+            victory_mem::engine::take_os_protects(),
+            1,
+            "three pages, one run"
+        );
+        // Guarding them again: nothing to set.
+        let s = state().unwrap();
+        let _ = victory_mem::engine::take_os_skips();
+        s.views.protect(
+            &ps.iter()
+                .map(|&page| GuardOp {
+                    page,
+                    units: u16::MAX,
+                    to: Protect::WriteGuard,
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(victory_mem::engine::take_os_protects(), 0);
+        assert!(victory_mem::engine::take_os_skips() >= 3);
+        // A second view of the three pages: one call if the batch is on.
+        let c = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(c, 0);
+        let _ = victory_mem::engine::take_os_protects();
+        assert_eq!(
+            XMemMapPhysicalPages(c as *mut c_void, 3, pages.as_ptr()),
+            c as *mut c_void
+        );
+        let calls = victory_mem::engine::take_os_protects();
+        if victory_mem::guard::new_view_exact_on() && new_view_batch_on() {
+            assert_eq!(calls, 1);
+        }
+        // The batch itself (tests map with the whole-page rule): one call
+        // over the view's three pages.
+        let mut old = 0;
+        // SAFETY: our view.
+        unsafe { VirtualProtect(c as *const c_void, 3 * PAGE, PAGE_READWRITE, &mut old) };
+        guard_new_view_exact_many(s, &ps, c);
+        assert_eq!(victory_mem::engine::take_os_protects(), 1);
+        for k in 0..3 {
+            assert_eq!(os_prot(c + k * PAGE), PAGE_READONLY);
+            assert_eq!(os_prot(c + k * PAGE + 15 * UNIT as usize), PAGE_READONLY);
+        }
+        let mut old = 0;
+        // SAFETY: our view; opened again before it goes.
+        unsafe { VirtualProtect(c as *const c_void, 3 * PAGE, PAGE_READWRITE, &mut old) };
+        assert_eq!(
+            XMemMapPhysicalPages(c as *mut c_void, 3, std::ptr::null()),
+            c as *mut c_void
+        );
+        release_views(&pages, &[a]);
+    }
+
     /// `Engine::watch_cpu` on real views, real faults and real protections:
     /// - the watched pages are read-only at every view (an alias too), the
     ///   others are untouched;
@@ -1826,16 +2389,25 @@ mod tests {
             assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READWRITE);
         }
 
-        // Stores through both views; stores outside the watch are free.
+        // Stores through both views; stores outside the watch are free. A
+        // fault opens its unit at the faulting view (every view with
+        // `VICTORY_VK_VP_SHADOW=0`).
         store(unit(a, 1, 3), 1);
         assert_eq!(faults(), 1);
-        for v in [a, b] {
-            assert_eq!(
-                os_prot(unit(v, 1, 3)),
-                PAGE_READWRITE,
-                "opened at both views"
-            );
-        }
+        assert_eq!(
+            os_prot(unit(a, 1, 3)),
+            PAGE_READWRITE,
+            "opened where it faulted"
+        );
+        assert_eq!(
+            os_prot(unit(b, 1, 3)),
+            if shadow::on() {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            },
+            "the other view"
+        );
         store(unit(b, 2, 5), 2);
         store(unit(a, 0, 1), 3);
         store(unit(b, 3, 1), 4);
@@ -1857,7 +2429,13 @@ mod tests {
             store(unit(if i % 2 == 0 { a } else { b }, 1, 3), 10 + i);
             assert_eq!(take(), vec![range(1, 3)], "store {i}");
         }
-        assert_eq!(faults(), before, "a hot unit takes no fault");
+        // With `VICTORY_VK_VP_SHADOW` the hot unit was open at `b` only (its
+        // last fault): the first store through `a` faults once and opens it.
+        assert_eq!(
+            faults(),
+            before + u64::from(shadow::on()),
+            "a hot unit takes no fault"
+        );
         assert_eq!(os_prot(unit(a, 1, 3)), PAGE_READWRITE);
         // The same bytes again: not reported.
         store(unit(a, 1, 3), 10 + 199);
@@ -1953,19 +2531,40 @@ mod tests {
         assert!(marks(1).is_empty(), "nothing before a store");
 
         // A store through the alias: one fault, the whole page open at both
-        // views, the texture marked at its own address.
+        // views (`VICTORY_VK_VP_SHADOW`: at the alias only), the texture
+        // marked at its own address.
+        let view_only = shadow::on();
         store(unit(b, 1, 3), 1);
         assert_eq!(faults(), 1);
         for v in [a, b] {
-            assert_eq!(os_prot(unit(v, 1, 0)), PAGE_READWRITE, "opened");
-            assert_eq!(os_prot(unit(v, 1, 15)), PAGE_READWRITE, "the whole page");
+            let want = if view_only && v == a {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            };
+            assert_eq!(os_prot(unit(v, 1, 0)), want, "opened");
+            assert_eq!(os_prot(unit(v, 1, 15)), want, "the whole page");
             assert_eq!(os_prot(unit(v, 2, 0)), PAGE_READONLY, "the next page");
         }
         assert_eq!(marks(2), vec![(id, page(1))]);
-        // Stores to the open page take no fault and mark nothing.
+        // Stores to the open page take no fault and mark nothing; with the
+        // shadow, the first store through the other view faults once more,
+        // opens the page there and marks it again (a store after the mark).
         store(unit(a, 1, 9), 2);
         store(unit(b, 1, 0), 3);
-        assert_eq!(faults(), 1);
+        assert_eq!(faults(), 1 + u64::from(view_only));
+        if view_only {
+            let m = marks(3);
+            assert!(!m.is_empty(), "marked again");
+            assert!(
+                m.iter()
+                    .all(|(t, r)| *t == id && r.start >= page(1).start && r.end <= page(1).end),
+                "{m:?}"
+            );
+            store(unit(a, 1, 10), 4);
+            store(unit(b, 1, 1), 5);
+            assert_eq!(faults(), 2);
+        }
         assert!(marks(3).is_empty());
 
         // The re-arm (the consumer's, before it reads): guarded again at
@@ -1976,7 +2575,7 @@ mod tests {
         }
         store(unit(a, 1, 5), 4);
         store(unit(a, 2, 5), 5);
-        assert_eq!(faults(), 3);
+        assert_eq!(faults(), 3 + u64::from(view_only));
         assert_eq!(
             marks(4),
             vec![(id, Range::new(page(1).start, 2 * PAGE as u64))]
@@ -2047,14 +2646,28 @@ mod tests {
             );
         }
 
-        // Released: everything opens, and a store marks nothing.
+        // Released: everything opens, and a store marks nothing. With
+        // `VICTORY_VK_VP_SHADOW` a view a fault never opened may still be
+        // read-only (the table had nothing armed there to open): the first
+        // store through it is settled and opens it, no mark, no guard fault.
         engine.unguard_texture_source(id);
+        let f = faults();
         for v in [a, b] {
             for p in 0..4 {
-                assert_eq!(os_prot(unit(v, p, 0)), PAGE_READWRITE);
-                assert_eq!(os_prot(unit(v, p, 15)), PAGE_READWRITE);
+                for u in [0, 15] {
+                    if shadow::on() {
+                        store(unit(v, p, u), 9);
+                    }
+                    assert_eq!(
+                        os_prot(unit(v, p, u)),
+                        PAGE_READWRITE,
+                        "view {}, page {p}, unit {u}",
+                        if v == a { "a" } else { "b" }
+                    );
+                }
             }
         }
+        assert_eq!(faults(), f);
         store(unit(a, 2, 1), 1);
         assert!(marks(20).iter().all(|m| m.0 != id));
         assert_eq!(engine.texture_source_counters().live, 0);
