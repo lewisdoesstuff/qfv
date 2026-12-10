@@ -7763,53 +7763,135 @@ fn on_audit_thread() -> bool {
 /// vk-audit-spike-killer: one persistent thread (`vk-tex-audit`, made at the
 /// first tick, below normal priority: [`audit_prio`]) that a tick wakes,
 /// in place of a new OS thread every period.
+///
+/// vk-vram-fast-retire-and-reback: a pass every [`audit_period_ms`] (2 s;
+/// was 5 s), its budget line about every 5 s (`VICTORY_VK_AUDIT_SECS`), and
+/// between passes the retire's limbo check every [`limbo_tick`] (the
+/// superseded textures' images go back seconds sooner: `vk_tex/retire.rs`).
 fn audit_tick() {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
     static BUSY: AtomicBool = AtomicBool::new(false);
-    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<bool>>> = OnceLock::new();
     let now = START
         .get_or_init(std::time::Instant::now)
         .elapsed()
-        .as_secs();
-    let audit_secs: u64 = {
-        static S: OnceLock<u64> = OnceLock::new();
-        *S.get_or_init(|| {
-            std::env::var("VICTORY_VK_AUDIT_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(5)
-        })
-    };
+        .as_millis() as u64;
+    let period = audit_period_ms();
     let last = LAST.load(Relaxed);
-    if !crate::vk_hostmem::due(now, last, audit_secs)
+    if !crate::vk_hostmem::due(now, last, period)
         || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
         || BUSY.swap(true, Relaxed)
     {
         return;
     }
+    // The line once a log period: the first pass at least that long after
+    // the last logged one, less half a pass period (so a 5 s line over 2 s
+    // passes comes every 4 s, not 6).
+    let log_every = audit_log_ms().saturating_sub(period / 2).max(period);
+    let last_log = LAST_LOG.load(Relaxed);
+    let log = crate::vk_hostmem::due(now, last_log, log_every);
     let worker = WORKER.get_or_init(|| {
         // One tick waiting at most: a tick while a pass runs is dropped
         // (BUSY), as before.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
         let t = global().clone();
         std::thread::Builder::new()
             .name("vk-tex-audit".into())
             .spawn(move || {
                 AUDIT_THREAD.with(|c| c.set(true));
                 audit_prio::lower_this_thread();
-                while rx.recv().is_ok() {
-                    log_audit(&t, "periodic");
-                    sparse_dup::log("periodic");
-                    BUSY.store(false, Relaxed);
+                let tick = limbo_tick();
+                loop {
+                    match rx.recv_timeout(tick) {
+                        Ok(log) => {
+                            if log {
+                                log_audit(&t, "periodic");
+                                sparse_dup::log("periodic");
+                            } else {
+                                quiet_audit(&t);
+                            }
+                            BUSY.store(false, Relaxed);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => t.retire_tick(),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             })
             .ok()
             .map(|_| tx)
     });
     match worker {
-        Some(tx) if tx.try_send(()).is_ok() => {}
+        Some(tx) if tx.try_send(log).is_ok() => {
+            if log {
+                LAST_LOG.store(now, Relaxed);
+            }
+        }
         _ => BUSY.store(false, Relaxed),
+    }
+}
+
+/// The audit pass's period: `VICTORY_VK_AUDIT_MS`, else
+/// `VICTORY_VK_AUDIT_SECS` (the old knob, whole seconds), else 2000 ms (was
+/// 5 s; a pass is ~50-80 ms on the below-normal audit thread).
+fn audit_period_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let num = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        num("VICTORY_VK_AUDIT_MS")
+            .or_else(|| num("VICTORY_VK_AUDIT_SECS").map(|s| s.saturating_mul(1000)))
+            .unwrap_or(2000)
+            .max(100)
+    })
+}
+
+/// How often the audit line is logged: `VICTORY_VK_AUDIT_SECS` (default 5 s).
+fn audit_log_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_VK_AUDIT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5)
+            .saturating_mul(1000)
+    })
+}
+
+/// The audit thread's wait between passes, at whose end it runs the retire's
+/// limbo check: half the limbo time, 50..250 ms (an hour while the retire or
+/// its limbo check is off).
+fn limbo_tick() -> std::time::Duration {
+    let ms = retire::limbo_ms();
+    if !retire::on() || ms == 0 {
+        return std::time::Duration::from_secs(3600);
+    }
+    std::time::Duration::from_millis((ms / 2).clamp(50, 250))
+}
+
+/// An audit pass without its line (the passes between two logged ones).
+fn quiet_audit(t: &Textures) {
+    let started = std::time::Instant::now();
+    let _ = t.audit();
+    crate::frame_trace::add_since(crate::frame_trace::G::TexAuditNs, started);
+    crate::frame_trace::add(crate::frame_trace::G::TexAudits, 1);
+}
+
+impl Textures {
+    /// The audit thread between passes: the retire's limbo check.
+    fn retire_tick(&self) {
+        if !retire::on() {
+            return;
+        }
+        let Some(card) = self.card.get() else {
+            return;
+        };
+        let _normal = audit_prio::Normal::raise();
+        self.retire_limbo_tick(&**card);
     }
 }
 

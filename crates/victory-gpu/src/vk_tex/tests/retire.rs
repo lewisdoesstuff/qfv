@@ -133,6 +133,28 @@ fn a_texture_named_while_unlinked_with_a_fresh_one_is_repointed() {
     assert!(Arc::ptr_eq(&t.lookup(&key(1)).unwrap(), &fresh));
 }
 
+/// vk-vram-fast-retire-and-reback: the limbo check between passes takes
+/// only what has sat in limbo for the limbo time; a pass takes it all.
+#[test]
+fn the_limbo_check_waits_out_the_limbo_time() {
+    let (t, card, old, _new) = superseded_pair();
+    t.retire_pass(&*card, vec![old.clone()]);
+    let hour = std::time::Duration::from_secs(3600);
+    assert!(!t.retire_check(&*card, Some(hour)), "too young to check");
+    let c = t.retire_counts();
+    assert_eq!((c[5], c[6]), (1, 0), "limbo, ready: {c:?}");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(t.retire_check(&*card, Some(std::time::Duration::from_millis(10))));
+    let c = t.retire_counts();
+    assert_eq!((c[5], c[6]), (0, 1), "limbo, ready: {c:?}");
+    // A pass (no wait) checks it at once, whatever its time there.
+    let (t, card, old2, _new2) = superseded_pair();
+    t.retire_pass(&*card, vec![old2.clone()]);
+    assert!(t.retire_check(&*card, None));
+    assert_eq!(t.retire_counts()[6], 1);
+    drop((old, old2));
+}
+
 /// A candidate the title released, or no longer superseded, is not unlinked.
 #[test]
 fn a_released_texture_is_not_unlinked() {

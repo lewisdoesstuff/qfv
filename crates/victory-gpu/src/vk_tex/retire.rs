@@ -10,17 +10,19 @@
 //! A candidate (the audit's figures, re-checked under the table lock):
 //! superseded and covered whole by newer textures, sampled-only, a resource
 //! key, not released, not a copy source, no swap in flight, named by no heap
-//! slot, and last named at least `VICTORY_VK_TEX_RETIRE_FRAMES` (600) frames
-//! back, or never.
+//! slot, and last named at least `VICTORY_VK_TEX_RETIRE_FRAMES` (12; was 600)
+//! frames back, or never.
 //!
-//! **Two phases, one audit period apart** (5 s by default):
+//! **Two phases**, `VICTORY_VK_TEX_RETIRE_LIMBO_MS` apart (below; was one
+//! audit period, 5 s):
 //!
 //! 1. *Unlink* (audit worker): out of the key table, its fast mirror and the
 //!    id lookup, so nothing finds it any more. A later lookup of the key
 //!    (the title names the resource again) makes a fresh texture from the
 //!    title's memory, as for any first use. The Arc is kept (`limbo`), with
 //!    its upload backlog.
-//! 2. *Check* (the next audit pass): the heap slots that name it are read
+//! 2. *Check* (the limbo tick or the next audit pass, once it has sat in
+//!    limbo for the limbo time): the heap slots that name it are read
 //!    again. A descriptor write that found the texture before step 1 (its
 //!    Arc held across the write) may have named it meanwhile:
 //!    - a fresh texture of the key exists: every slot of the key is
@@ -29,8 +31,20 @@
 //!      (`relinked`), unchanged;
 //!    - no slot: it goes.
 //!
+//! **vk-vram-fast-retire-and-reback** (run 1957, house-pan: ~19.6k dead
+//! textures, ~1.5 GB, waited 15-20 s between going unslotted and the image
+//! going back: 60 frames of age, up to one audit period for the pass that
+//! finds them, a whole period in `limbo` and then the drop). Phase 2 only has
+//! to outlast a descriptor write that looked the texture up before phase 1
+//! (microseconds, a descheduled writer milliseconds), not a 5 s period: the
+//! audit thread now checks `limbo` between passes
+//! ([`Textures::retire_limbo_tick`]), each texture once it has sat there
+//! `VICTORY_VK_TEX_RETIRE_LIMBO_MS` (default 500; `=0`: at the next pass, as
+//! before). The least age is 12 frames, and the audit runs every
+//! `VICTORY_VK_AUDIT_MS` (`vk_tex.rs`, default 2000).
+//!
 //! "Goes" = into `ready`; each title entry drops a few
-//! (`VICTORY_VK_TEX_RETIRE_DROPS`, 8), and the dead-queue drain right after
+//! (`VICTORY_VK_TEX_RETIRE_DROPS`, 64), and the dead-queue drain right after
 //! retires them as any texture dropped without a Release: the engine and
 //! policy forget it, its source guard and harvest range go, and the image
 //! retires after everything submitted so far (a list that still holds the Arc
@@ -51,10 +65,13 @@ pub(super) struct Retire {
     deferred: AtomicU64,
 }
 
+/// One unlinked texture: its upload backlog and when it went into limbo.
+type Limbo = (Arc<VkTexture>, Option<BTreeSet<u32>>, std::time::Instant);
+
 #[derive(Default)]
 struct State {
-    /// Unlinked at the last pass: the texture and its upload backlog.
-    limbo: Vec<(Arc<VkTexture>, Option<BTreeSet<u32>>)>,
+    /// Unlinked, not checked yet: the texture, its upload backlog, when.
+    limbo: Vec<Limbo>,
     /// Checked: to drop at the title entries.
     ready: Vec<Arc<VkTexture>>,
 }
@@ -65,16 +82,39 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").is_ok_and(|v| v == "1"))
 }
 
-/// `VICTORY_VK_TEX_RETIRE_FRAMES` (default 600): the least age of the last
-/// naming of a candidate.
+/// `VICTORY_VK_TEX_RETIRE_FRAMES` (default 12, was 600): the least age of
+/// the last naming of a candidate. A candidate has no heap slot, so nothing
+/// samples it until a new descriptor write names its key, which then makes a
+/// fresh texture from the title's memory; the age only spares the re-create
+/// of a key the title names again at once. The image retires after every
+/// list submitted so far (the GPU timeline), whatever the age.
 fn min_frames() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_VK_TEX_RETIRE_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(600)
+            .unwrap_or(12)
     })
+}
+
+/// `VICTORY_VK_TEX_RETIRE_LIMBO_MS` (default 500; 0: the old rule, checked
+/// at the next audit pass whatever its time there): how long an unlinked
+/// texture sits in limbo before phase 2 checks it.
+pub(super) fn limbo_ms() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_TEX_RETIRE_LIMBO_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(500)
+    })
+}
+
+/// [`limbo_ms`] as a wait (`None`: the old rule).
+fn limbo_wait() -> Option<std::time::Duration> {
+    let ms = limbo_ms();
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
 }
 
 /// `VICTORY_VK_TEX_RETIRE_MAX` (default 32768): textures unlinked per pass.
@@ -88,14 +128,15 @@ fn max_per_pass() -> usize {
     })
 }
 
-/// `VICTORY_VK_TEX_RETIRE_DROPS` (default 8): textures dropped per title entry.
+/// `VICTORY_VK_TEX_RETIRE_DROPS` (default 64, was 8): textures dropped per
+/// title entry (run 1957 retired ~1.8k a second with 128).
 pub(super) fn drops_per_entry() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_VK_TEX_RETIRE_DROPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(8)
+            .unwrap_or(64)
     })
 }
 
@@ -140,22 +181,59 @@ pub(super) fn candidates_with(
 impl Textures {
     /// One pass (the audit worker, after the audit's reads): checks what the
     /// last pass unlinked, then unlinks `cands`.
+    ///
+    /// The pass checks all of `limbo`: what is there went in at the last pass
+    /// (a period back) or was put back by a check (a fresh texture of its key
+    /// being made); the newer unlinks come after the check.
     pub(super) fn retire_pass(&self, card: &dyn TexCard, cands: Vec<Arc<VkTexture>>) {
-        self.retire_check(card);
+        self.retire_check(card, None);
         self.retire_unlink(cands);
     }
 
-    /// Phase 2 for everything in `limbo`.
-    fn retire_check(&self, card: &dyn TexCard) {
-        let limbo = std::mem::take(&mut lock(&self.retire.state).limbo);
-        if limbo.is_empty() {
-            return;
+    /// Between audit passes (the audit thread, every few hundred ms): phase 2
+    /// for what has sat in limbo for [`limbo_ms`]. Off with
+    /// `VICTORY_VK_TEX_RETIRE_LIMBO_MS=0`. True when something was checked.
+    pub(super) fn retire_limbo_tick(&self, card: &dyn TexCard) -> bool {
+        match limbo_wait() {
+            Some(wait) => self.retire_check(card, Some(wait)),
+            None => false,
         }
-        let keys: Vec<(TexKey, u64)> = limbo.iter().map(|(a, _)| (a.key(), a.id())).collect();
+    }
+
+    /// Phase 2 for what is in `limbo`: all of it (`wait` `None`), or what has
+    /// sat there at least `wait`. True when something was checked.
+    pub(super) fn retire_check(
+        &self,
+        card: &dyn TexCard,
+        wait: Option<std::time::Duration>,
+    ) -> bool {
+        let limbo: Vec<Limbo> = {
+            let mut s = lock(&self.retire.state);
+            if s.limbo.is_empty() {
+                return false;
+            }
+            let all = std::mem::take(&mut s.limbo);
+            match wait {
+                None => all,
+                Some(wait) => {
+                    let now = std::time::Instant::now();
+                    let (due, keep): (Vec<Limbo>, Vec<Limbo>) = all
+                        .into_iter()
+                        .partition(|e| now.saturating_duration_since(e.2) >= wait);
+                    s.limbo = keep;
+                    due
+                }
+            }
+        };
+        if limbo.is_empty() {
+            return false;
+        }
+        let keys: Vec<(TexKey, u64)> = limbo.iter().map(|(a, ..)| (a.key(), a.id())).collect();
         let slots = card.slots_naming(&keys);
         let mut ready = Vec::with_capacity(limbo.len());
-        let mut back = Vec::new();
-        for (n, (a, backlog)) in limbo.into_iter().enumerate() {
+        let mut back: Vec<Limbo> = Vec::new();
+        let again = std::time::Instant::now();
+        for (n, (a, backlog, _)) in limbo.into_iter().enumerate() {
             // Not known (a card that cannot say): as named.
             let named = slots.get(n).is_none_or(|&s| s > 0);
             let key = a.key();
@@ -179,17 +257,17 @@ impl Textures {
                     }
                     ready.push(a);
                 }
-                // A fresh texture is being made: look again next pass.
+                // A fresh texture is being made: look again a limbo time on.
                 Some(None) => {
                     self.retire.deferred.fetch_add(1, Relaxed);
-                    back.push((a, backlog));
+                    back.push((a, backlog, again));
                 }
                 None if named => {
                     if self.retire_relink(&a, backlog) {
                         self.retire.relinked.fetch_add(1, Relaxed);
                     } else {
                         self.retire.deferred.fetch_add(1, Relaxed);
-                        back.push((a, None));
+                        back.push((a, None, again));
                     }
                 }
                 None => ready.push(a),
@@ -206,6 +284,7 @@ impl Textures {
         let mut s = lock(&self.retire.state);
         s.ready.extend(ready);
         s.limbo.extend(back);
+        true
     }
 
     /// Puts `a` back into the tables if its key is free. False: the key is
@@ -249,7 +328,8 @@ impl Textures {
             .into_iter()
             .filter(|a| !in_flight.contains(&a.texture_id()))
             .collect();
-        let mut out = Vec::with_capacity(cands.len());
+        let mut out: Vec<Limbo> = Vec::with_capacity(cands.len());
+        let at = std::time::Instant::now();
         for chunk in cands.chunks(CHUNK) {
             let mut table = lock(&self.table);
             for a in chunk {
@@ -272,13 +352,13 @@ impl Textures {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&key);
-                out.push((a.clone(), backlog));
+                out.push((a.clone(), backlog, at));
             }
         }
         // Their presence work goes (`forget_presence` for each, under one
         // `resid` lock and one pass over the presence grows).
         if !out.is_empty() {
-            let gone: HashSet<TextureId> = out.iter().map(|(a, _)| a.texture_id()).collect();
+            let gone: HashSet<TextureId> = out.iter().map(|(a, ..)| a.texture_id()).collect();
             let mut r = lock(&self.resid);
             let mut grows = false;
             for id in &gone {

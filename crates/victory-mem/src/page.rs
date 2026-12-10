@@ -672,6 +672,15 @@ struct Inner {
     parked: HashMap<Backing, u64>,
     park_peak: u64,
     park_full: u64,
+    /// vk-vram-fast-retire-and-reback: pages the budget's reclaim took and
+    /// that were named and backed again soon after, with the frame they came
+    /// back in ([`PageTable::note_recalled`]). [`PageTable::cold`] hands them
+    /// out only after every other cold page, for `recall_frames` frames.
+    recall: HashMap<PhysPage, u32>,
+    /// How long a recalled page keeps that place (0: never; the default).
+    recall_frames: u32,
+    /// The frame `recall` was last pruned of expired entries.
+    recall_pruned: u32,
 }
 
 impl Inner {
@@ -1634,11 +1643,32 @@ impl PageTable {
     /// Cost: a scan of every backed page (and its aliases) under the mutex,
     /// O(backed). Called under memory pressure, not per frame. A stamp ahead
     /// of `now` (half the clock or more) is not cold.
+    ///
+    /// Pages recalled within `recall_frames` ([`Self::note_recalled`]) come
+    /// after every other cold page: the reclaim takes them only when the
+    /// others do not make `limit`.
     pub fn cold(&self, now: u32, frames: u32, limit: usize) -> Vec<PhysPage> {
         if limit == 0 {
             return Vec::new();
         }
-        let inner = self.lock();
+        let mut inner = self.lock();
+        let recall_frames = inner.recall_frames;
+        if recall_frames == 0 {
+            inner.recall.clear();
+        } else if !inner.recall.is_empty() && now.wrapping_sub(inner.recall_pruned) >= 64 {
+            inner
+                .recall
+                .retain(|_, at| now.wrapping_sub(*at) < recall_frames);
+            inner.recall_pruned = now;
+        }
+        let inner = &*inner;
+        let recalled = |phys: &PhysPage| {
+            recall_frames != 0
+                && inner
+                    .recall
+                    .get(phys)
+                    .is_some_and(|&at| now.wrapping_sub(at) < recall_frames)
+        };
         // Count total live pages and cold unpinned pages per `Backing::block`
         // so we prioritize 100%-drainable blocks (where evicting all cold pages
         // empties the entire Vulkan memory block for `vkFreeMemory`). Blocks
@@ -1674,7 +1704,8 @@ impl PageTable {
         // 2. Non-drainable blocks by oldest page age first (classic LRU).
         // The key is computed once per page (the comparator used to look the
         // blocks up in two maps for each comparison).
-        let mut keyed: Vec<((bool, u32, u32, u32), PhysPage)> = cold
+        // Recalled pages last of all (`false` sorts first).
+        let mut keyed: Vec<((bool, bool, u32, u32, u32), PhysPage)> = cold
             .into_iter()
             .map(|(blk, age, phys)| {
                 let b = blk as usize;
@@ -1682,7 +1713,10 @@ impl PageTable {
                 // Drainable first (false sorts first), then by live count and
                 // block; others tie there and go oldest first.
                 let (total, block) = if drain { (block_total[b], blk) } else { (0, 0) };
-                ((!drain, total, block, u32::MAX - age), phys)
+                (
+                    (recalled(&phys), !drain, total, block, u32::MAX - age),
+                    phys,
+                )
             })
             .collect();
         if keyed.len() > limit {
@@ -1691,6 +1725,41 @@ impl PageTable {
         }
         keyed.sort_unstable();
         keyed.into_iter().map(|(_, phys)| phys).collect()
+    }
+
+    /// vk-vram-fast-retire-and-reback: `pages` came back in `frame` soon
+    /// after the budget's reclaim took their backing (run 1957: 70% of the
+    /// reclaimed pages were named and backed again within 600 frames, ~1 GB
+    /// of zero binds, refills and binds every 10 s for no memory saved).
+    /// [`Self::cold`] hands them out after every other cold page for the
+    /// next [`Self::set_recall_frames`] frames. A no-op while that is 0.
+    pub fn note_recalled(&self, pages: &[PhysPage], frame: u32) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        if inner.recall_frames == 0 {
+            return;
+        }
+        for &p in pages {
+            inner.recall.insert(p, frame);
+        }
+    }
+
+    /// How many frames a recalled page stays at the back of
+    /// [`Self::cold`]'s order (0, the default: no such order).
+    pub fn set_recall_frames(&self, frames: u32) {
+        let mut inner = self.lock();
+        inner.recall_frames = frames;
+        if frames == 0 {
+            inner.recall.clear();
+        }
+    }
+
+    /// Recalled pages on record now (expired ones included until the next
+    /// prune): the reclaim's report.
+    pub fn recalled_now(&self) -> usize {
+        self.lock().recall.len()
     }
 
     /// Of `pages`, the backed ones not named for more than `frames` frames
@@ -2068,6 +2137,39 @@ mod tests {
         assert_eq!(t.cold(40, 15, 10), vec![p(1, 0), p(1, 2)]);
         t.unpin(Range::new(A + PAGE, 4));
         assert_eq!(t.cold(40, 15, 1), vec![p(1, 0)]); // limit, oldest first
+    }
+
+    #[test]
+    fn recalled_pages_go_last_until_their_window_ends() {
+        let t = PageTable::new(W);
+        for i in 0..3u32 {
+            t.map(A + u64::from(i) * PAGE, p(1, i));
+            t.name(Range::new(A + u64::from(i) * PAGE, 4));
+        }
+        let n = t.take_newly_named(10);
+        for (i, ph) in n.back.iter().enumerate() {
+            t.set_backing(*ph, b(i as u32));
+        }
+        // Off (the default): a note changes nothing.
+        t.note_recalled(&[p(1, 0)], 30);
+        assert_eq!(t.recalled_now(), 0);
+        assert_eq!(t.cold(40, 15, 10), vec![p(1, 0), p(1, 1), p(1, 2)]);
+        t.set_recall_frames(100);
+        t.note_recalled(&[p(1, 0)], 30);
+        assert_eq!(t.recalled_now(), 1);
+        // Last, and left out while the others make the limit.
+        assert_eq!(t.cold(40, 15, 10), vec![p(1, 1), p(1, 2), p(1, 0)]);
+        assert_eq!(t.cold(40, 15, 2), vec![p(1, 1), p(1, 2)]);
+        // Still cold enough on its own: taken when nothing else is.
+        assert_eq!(t.cold(40, 15, 3).len(), 3);
+        // 100 frames after its recall it is an ordinary cold page again,
+        // and the record goes at the prune.
+        assert_eq!(t.cold(130, 15, 10), vec![p(1, 0), p(1, 1), p(1, 2)]);
+        assert_eq!(t.recalled_now(), 0);
+        t.note_recalled(&[p(1, 2)], 130);
+        t.set_recall_frames(0);
+        assert_eq!(t.recalled_now(), 0);
+        assert_eq!(t.cold(140, 15, 10), vec![p(1, 0), p(1, 1), p(1, 2)]);
     }
 
     #[test]
