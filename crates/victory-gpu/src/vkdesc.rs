@@ -394,6 +394,127 @@ pub(crate) fn take_cpu_writes(at: usize, out: &mut Vec<Range>) -> bool {
     true
 }
 
+/// vk-eliminate-11mb-cpu-watch: the CPU watches' own-store maps (views, then
+/// samplers; null: none), leaked `Arc`s ([`heap_made`]).
+static OWN_WRITES: [std::sync::atomic::AtomicPtr<victory_mem::guard::OwnWrites>; 2] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 2];
+
+/// Own copies whose destination record was not the one its slot last saw
+/// (a source the title wrote that no sync had read yet), mirrored by
+/// [`own_copied`].
+pub(crate) static OWN_COPY_CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_VK_DESC_CPU_WATCH_OPT` (on unless `=0`; flips with
+/// `VICTORY_BENCH_AB`): the runtime's own stores into a CPU-watched title
+/// heap (`CopyDescriptorsSimple`, `Create*View`) go through the section's own
+/// view, so they neither fault nor send the page to the next take's walk.
+/// Off: they store at the title address, as before.
+pub(crate) fn own_writes_on() -> bool {
+    crate::toggled!("VICTORY_VK_DESC_CPU_WATCH_OPT", on)
+}
+
+/// Our own store of `bytes` at title address `at`, which the caller mirrors
+/// into victory-vk's heaps itself (a record it made, a copy it mirrors or
+/// checks with [`own_copied`]). True: written, past the CPU watch (no fault,
+/// nothing for the take or the walk). False: the caller stores all of
+/// `bytes` at `at` itself (no watched heap there, a page the card or a
+/// texture guard has, or the switch off; pages before such a page may hold
+/// their part already, the same bytes).
+pub(crate) fn own_write(at: u64, bytes: &[u8]) -> bool {
+    if !own_writes_on() {
+        return false;
+    }
+    let end = at.saturating_add(bytes.len() as u64);
+    for p in &OWN_WRITES {
+        let o = p.load(std::sync::atomic::Ordering::Acquire);
+        if o.is_null() {
+            continue;
+        }
+        // SAFETY: a leaked `Arc` ([`heap_made`]): never freed.
+        let o = std::mem::ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(o.cast_const()) });
+        let r = o.range();
+        if at >= r.start && end <= r.end {
+            return active().is_some_and(|b| b.engine.write_own(&o, at, bytes));
+        }
+    }
+    false
+}
+
+/// Our own `CopyDescriptorsSimple` of `len` bytes from `src` to `dst`
+/// through [`own_write`]: the source is read first (into a buffer of this
+/// thread's), then stored. `Some(true)`: copied past the watch; `Some(false)`:
+/// copied at the title address from that buffer (a page [`own_write`] left
+/// to it; the source may overlap what it stored); `None`: nothing done, the
+/// caller copies.
+pub(crate) fn own_copy(dst: u64, src: u64, len: usize) -> Option<bool> {
+    if len == 0 || !own_writes_on() || !own_covers(dst, len) {
+        return None;
+    }
+    std::thread_local! {
+        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BUF.try_with(|b| {
+        let mut b = b.try_borrow_mut().ok()?;
+        b.clear();
+        b.reserve(len);
+        // SAFETY: the title's source slots, `len` bytes (as the plain copy
+        // reads them); the buffer has room for them.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src as *const u8, b.as_mut_ptr(), len);
+            b.set_len(len);
+        }
+        if own_write(dst, &b) {
+            return Some(true);
+        }
+        // SAFETY: the title's destination slots, `len` bytes (as the plain
+        // copy writes them); the buffer is ours.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst as *mut u8, len) };
+        Some(false)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Whether `[at, at + len)` lies in a heap with an own-store map.
+fn own_covers(at: u64, len: usize) -> bool {
+    let end = at.saturating_add(len as u64);
+    OWN_WRITES.iter().any(|p| {
+        let o = p.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: a leaked `Arc` ([`heap_made`]): never freed.
+        !o.is_null() && {
+            let r = unsafe { &*o }.range();
+            at >= r.start && end <= r.end
+        }
+    })
+}
+
+/// After an own copy ([`own_copy`]) that [`copy_views`] took: what the page
+/// walk would have done for its `count` destination slots at `dst` (`step`
+/// bytes each), which no fault sends it to now. A slot whose record is the
+/// one it last saw re-stamps its texture's use (residency); one whose record
+/// is not (the copy carried a source's last-seen record, but the title wrote
+/// that source since and no sync has read it yet) is mirrored from its bytes
+/// now ([`sync_record_with_snap`]).
+pub(crate) fn own_copied(dst: u64, count_: u32, step: u64) {
+    let Some((heap, to)) = crate::descriptor::shader_slot(dst) else {
+        return;
+    };
+    let mut changed = 0u64;
+    for i in 0..count_ {
+        let words = crate::descriptor::record_words(dst + u64::from(i) * step);
+        let mut record = [0u8; 12];
+        for (k, w) in words.iter().enumerate() {
+            record[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if sync_record_with_snap(heap, to + i, &record, None) {
+            changed += 1;
+        }
+    }
+    if changed != 0 {
+        OWN_COPY_CHANGED.fetch_add(changed, Relaxed);
+    }
+}
+
 /// A shader-visible heap was made at `at` (`count` descriptors; `tracked`:
 /// its memory is write-watched, so raw record writes are seen; `placed`: the
 /// title memory of a placed heap, its records). The first of each kind is
@@ -436,6 +557,15 @@ pub(crate) fn heap_made(
         (false, Some(range), Some(b)) => {
             let w = b.engine.watch_cpu(range);
             cpu_watches()[usize::from(samplers)] = Some((at, w));
+            // vk-eliminate-11mb-cpu-watch: our own stores into it skip the
+            // watch ([`own_write`]); the map is leaked (a heap is made a
+            // few times a run).
+            if let Some(own) = b.engine.own_writes(w) {
+                OWN_WRITES[usize::from(samplers)].store(
+                    std::sync::Arc::into_raw(own).cast_mut(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             true
         }
         _ => false,
@@ -465,11 +595,20 @@ pub(crate) fn heap_made(
 
 /// The title heap at `at` is gone.
 pub(crate) fn heap_gone(at: usize) {
-    let gone: Vec<victory_mem::engine::CpuWatch> = cpu_watches()
-        .iter_mut()
-        .filter(|e| e.is_some_and(|(h, _)| h == at))
-        .filter_map(|e| e.take().map(|(_, w)| w))
-        .collect();
+    let gone: Vec<victory_mem::engine::CpuWatch> = {
+        let mut w = cpu_watches();
+        for (i, e) in w.iter().enumerate() {
+            if e.is_some_and(|(h, _)| h == at) {
+                // Its own stores are no longer the map's (a store already
+                // past this look is ended by the unwatch's reset).
+                OWN_WRITES[i].store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+            }
+        }
+        w.iter_mut()
+            .filter(|e| e.is_some_and(|(h, _)| h == at))
+            .filter_map(|e| e.take().map(|(_, w)| w))
+            .collect()
+    };
     if let Some(b) = active() {
         for w in gone {
             b.engine.unwatch_cpu(w);
