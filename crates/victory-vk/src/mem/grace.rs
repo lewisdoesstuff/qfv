@@ -42,20 +42,23 @@ pub fn frames_done() -> u64 {
     FRAMES_DONE.load(Ordering::Relaxed)
 }
 
-/// `VICTORY_VK_ARENA_QUARANTINE_FRAMES` (default 60; 0: wall time only, and
+/// `VICTORY_VK_ARENA_QUARANTINE_FRAMES` (default 30; 0: wall time only, and
 /// alias-pool images destroyed at their retire, as before): frames the card
 /// must finish after a block, a dedicated image's memory or an alias-pool
-/// image is let go, besides the quarantine's time. 60 is what the 5 s gives
-/// at house-pan's ~12.5 fps, where 5 s has held in vk-main; stale reads came
-/// 4.5-6 s after a free at ~25 fps where the guard was weaker (1888, 1892,
-/// 1901), so the frames are not cut below what the time already gave.
+/// image is let go, besides the quarantine's time. The three early-world
+/// losses read the freed range at the first card work after the stall (no
+/// frame presented), which any gate covers. 30 (run 1961) measured as the
+/// base (p50 72 / p99 164 vs 1957's 73 / 163; the gate held 2 entries). 60
+/// (what 5 s gives at house-pan's ~12.5 fps; 1962, 1965) held 60-97 entries
+/// and measured p50 80-81, within this PC's spread (1958, same exe as 1957:
+/// 89) but not shown equal, so it is not the default; =60 for more margin.
 pub fn quarantine_frames() -> u64 {
     static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
         std::env::var("VICTORY_VK_ARENA_QUARANTINE_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(60)
+            .unwrap_or(30)
     })
 }
 
