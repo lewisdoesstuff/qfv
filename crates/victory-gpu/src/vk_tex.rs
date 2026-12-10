@@ -231,6 +231,7 @@ mod dead_drain;
 mod eager_super;
 mod feed;
 mod id_map;
+pub(crate) mod mips;
 mod res_skip;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
@@ -502,6 +503,9 @@ pub(crate) enum TexKey {
     /// R04: a texture the title placed at an address, by address and
     /// description words ([`placed_key`]).
     Placed { address: u64, desc: [u32; 14] },
+    /// A streamed texture under a handle of the engine hooks
+    /// ([`mips`]: a mip handle, or a loaded texture's).
+    Handle(u64),
 }
 
 /// The R04 key. Words 1 and 13 of the description are the filler of its
@@ -807,6 +811,28 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     fn create_private(&self, t: &tex::Texture) -> Result<tex::Texture, String> {
         let _ = t;
         Err("no private images on this card".into())
+    }
+
+    /// The engine hooks' images ([`mips`]): an image of `desc` holding
+    /// levels `first..` off the arena (`tex::create_levels`: no watch, no
+    /// policy). With `prelude`, its creation transition is queued for the
+    /// next release (an image its first upload fills: a loaded texture's);
+    /// without, the residency item that fills it makes it.
+    fn handle_image(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        first: u32,
+        prelude: bool,
+    ) -> Result<tex::Texture, String> {
+        let _ = (id, desc, first, prelude);
+        Err("no handle images on this card".into())
+    }
+
+    /// Waits up to `timeout_ns` for every queue to reach `e`; whether it has.
+    fn wait_reached(&self, e: GpuEpoch, timeout_ns: u64) -> bool {
+        let _ = timeout_ns;
+        self.reached(e)
     }
 }
 
@@ -1195,6 +1221,30 @@ impl TexCard for BackendTexCard {
             .add_image(new.image, alias_aspect(new.desc.dxgi), true);
         Ok(new)
     }
+    fn handle_image(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        first: u32,
+        prelude: bool,
+    ) -> Result<tex::Texture, String> {
+        let b = self.backend;
+        let new =
+            tex::create_levels(&b.dev, &b.images, id, desc, first).map_err(|e| e.to_string())?;
+        if prelude {
+            // Every level is uploaded: no zero fill (a block format has none).
+            b.prelude
+                .add_image(new.image, alias_aspect(new.desc.dxgi), false);
+        }
+        Ok(new)
+    }
+    fn wait_reached(&self, e: GpuEpoch, timeout_ns: u64) -> bool {
+        self.backend
+            .submit
+            .handle()
+            .wait_epoch(e, timeout_ns)
+            .unwrap_or(true)
+    }
 }
 
 /// Blocks drained at once.
@@ -1528,6 +1578,9 @@ pub(crate) struct VkTexture {
     /// queued or done: a landing of an earlier one is skipped, as the later
     /// one brings newer bytes).
     back_seq: AtomicU64,
+    /// A streamed texture under a handle ([`mips`]): never superseded or
+    /// stale, its uploads never hashed (no guard or watch to re-upload it).
+    handle: bool,
 }
 
 /// [`VkTexture::back`]: a texback landing wrote the texture's source where
@@ -1617,7 +1670,7 @@ impl VkTexture {
 
     /// WP-M25: see the field.
     pub(crate) fn superseded(&self) -> bool {
-        self.superseded.load(Relaxed)
+        !self.handle && self.superseded.load(Relaxed)
     }
 
     /// WP-M20a: the kind of memory the source bytes lay in at creation.
@@ -1816,6 +1869,9 @@ pub(crate) enum CreateError {
     IdsExhausted,
     /// No card attached yet.
     NotAttached,
+    /// A handle of the engine hooks with no image yet ([`mips::texture`]):
+    /// its slots are re-pointed when it has one.
+    Handle,
 }
 
 /// One entry of the key table: the texture, or its creation under way (the
@@ -3203,7 +3259,7 @@ fn hash_decide(
     subs: &[u32],
 ) -> Option<tex::HashMode> {
     let on = reup_hash_on() && card.supports_batch_upload();
-    if !on {
+    if !on || t.handle {
         return None;
     }
     if !t.sampled_only {
@@ -3621,6 +3677,19 @@ impl Textures {
         address: u64,
     ) -> Result<Arc<VkTexture>, CreateError> {
         let card = self.card.get().ok_or(CreateError::NotAttached)?;
+        // The engine hooks' handles: the handle's texture, made by `mips`
+        // (whatever key the caller had for it: a resource object at a loaded
+        // handle names the handle's texture).
+        if mips::installed() {
+            let handle = match key {
+                TexKey::Handle(h) => Some(h),
+                _ if mips::is_handle(address) => Some(address),
+                _ => None,
+            };
+            if let Some(h) = handle {
+                return mips::texture(h).ok_or(CreateError::Handle);
+            }
+        }
         self.drain_dead();
         // Under the table lock: the slot only. The creation itself runs in
         // the cell's initialiser with no lock held; threads that asked for
@@ -3933,6 +4002,7 @@ impl Textures {
             back_kind,
             back: std::sync::atomic::AtomicU8::new(0),
             back_seq: AtomicU64::new(0),
+            handle: false,
         }))
     }
 

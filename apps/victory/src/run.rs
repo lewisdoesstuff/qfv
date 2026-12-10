@@ -147,6 +147,50 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // Streamed textures' engine hooks (VICTORY_VK_MIPS_HOOKS, default on
+        // for the 1.0.2.1 build under vk; ported from larp, GPL-3.0): the
+        // title's mip streaming and loaded textures served under handles.
+        // All sites or none; with none the generic guarded path stays.
+        if victory_gpu::mips_hooks::wanted(hash.as_str())
+            && let Some((replaces, calls)) = victory_gpu::mips_hooks::sites(hash.as_str())
+        {
+            use victory_loader::mips_tex_hooks as hooks;
+            let replaces: Vec<hooks::Replace> = replaces
+                .into_iter()
+                .map(|r| hooks::Replace {
+                    name: r.name,
+                    rva: r.rva,
+                    entry: r.entry,
+                    hook: r.hook,
+                })
+                .collect();
+            let calls: Vec<hooks::Retarget> = calls
+                .into_iter()
+                .map(|c| hooks::Retarget {
+                    name: c.name,
+                    rva: c.rva,
+                    bytes: c.bytes,
+                    hook: c.hook,
+                })
+                .collect();
+            // SAFETY: the image is mapped, its hash is the table's, and
+            // nothing of it has run yet.
+            let done = unsafe { hooks::install(image.base(), size, &replaces, &calls) };
+            match done {
+                Ok(n) => {
+                    // (Index 0 when the OS gave the title slot 0: its loads
+                    // were left as they are.)
+                    let tls_index = victory_loader::title_tls_index().unwrap_or(0);
+                    victory_gpu::mips_hooks::installed(hash.as_str(), image.base(), tls_index);
+                    victory_gpu::mips_hooks::said(&format!("{n} sites patched"));
+                }
+                Err(hooks::Refused::Partial(name, rva)) => panic!(
+                    "mips hooks: {name} at title+{rva:#x} not patched after others were: streamed textures \
+                     would be half replaced"
+                ),
+                Err(e) => victory_gpu::mips_hooks::said(&format!("not installed: {e:?}")),
+            }
+        }
         // The graphics-heap feed's hook (VICTORY_VK_HEAP_FEED=1 or
         // VICTORY_VK_HEAP_CHECK=1): the title's GPU page-pool bump allocator
         // announces each range it hands out.

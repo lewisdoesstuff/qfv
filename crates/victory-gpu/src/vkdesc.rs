@@ -4967,6 +4967,15 @@ fn texture_source(view: &View) -> Option<Source> {
         View::Shader(r, _) | View::Unordered(r, _, _) if *r != 0 => *r,
         View::Placed(unordered, resource, desc) if resource[0] != 1 => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            // A view at a handle of the engine hooks names the handle's
+            // texture (`vk_tex::mips`), never memory at the handle.
+            if crate::vk_tex::mips::is_handle(address) {
+                return Some(Source {
+                    key: TexKey::Handle(address),
+                    desc: crate::vk_tex::mips::plain_of(resource),
+                    address,
+                });
+            }
             let placed = crate::resource::texture_at(address, resource)?;
             // Run 1227: a shader view placed as R9G9B9E5 over a texture the
             // title writes (the packed sky and probe light) reads that
@@ -4986,8 +4995,13 @@ fn texture_source(view: &View) -> Option<Source> {
         _ => return None,
     };
     let (data, description) = crate::resource::texture_memory(resource as This)?;
+    let at = data as u64;
     Some(Source {
-        key: TexKey::Resource(resource),
+        key: if crate::vk_tex::mips::is_handle(at) {
+            TexKey::Handle(at)
+        } else {
+            TexKey::Resource(resource)
+        },
         desc: description.plain(),
         address: data as u64,
     })

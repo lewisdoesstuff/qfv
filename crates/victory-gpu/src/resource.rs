@@ -4036,6 +4036,13 @@ impl Drop for Resource {
                 },
                 || {},
             );
+            // An object at a loaded handle of the engine hooks names it no
+            // more (`vk_tex::mips::object_gone`; its texture is the
+            // handle's).
+            let data = self.data() as u64;
+            if crate::vk_tex::mips::is_handle(data) {
+                crate::vk_tex::mips::object_gone(data);
+            }
             return;
         }
         // Out of the table of textures first: the sweep looks at the ones
@@ -4208,6 +4215,27 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    // The engine hooks' handles (`vk_tex::mips`): at a mip handle, success
+    // with no object (its views are the handle's); at a loaded handle, an
+    // object that names the handle until its last Release.
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::vk_tex::mips::is_handle(address) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe {
+            std::ptr::from_ref(&desc)
+                .cast::<[u32; 14]>()
+                .read_unaligned()
+        };
+        if let crate::vk_tex::mips::AtHandle::Mip =
+            crate::vk_tex::mips::object_asked(address, &words)
+        {
+            if !out.is_null() {
+                // SAFETY: the title's out pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return S_OK;
+        }
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,
@@ -4350,6 +4378,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Seen::default());
     }
     const SEEN_MOST: usize = 1 << 16;
+    // A handle of the engine hooks (`vk_tex::mips`) is no memory to place a
+    // resource at: its views name the handle's texture (vkdesc), and a
+    // resource kept here for the run would hold a loaded handle for good.
+    #[cfg(feature = "vk")]
+    if crate::vk_tex::mips::is_handle(address) {
+        return None;
+    }
     if !crate::readable_once::quick() {
         return texture_at_asked(address, desc);
     }
@@ -4425,7 +4460,8 @@ fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
         &mut out,
     );
     INTERNAL_MAKE.set(was);
-    if made != S_OK {
+    // (Success with no object: an address that takes none.)
+    if made != S_OK || out.is_null() {
         return None;
     }
     map.insert((address, *desc), out as usize);

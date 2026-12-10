@@ -1,0 +1,2681 @@
+//! Streamed textures under handles (engine hooks): the title's mip
+//! streaming and its loaded textures, through whole-function replacements
+//! ([`front`]) for the build in [`table`] (`VICTORY_VK_MIPS_HOOKS`, default
+//! on for `b99f876b74d4a77f…` under vk; `=0`, or `VICTORY_VK_TEX_EVENTS=0`:
+//! the generic guarded path, as before).
+//!
+//! Ported from larpcity/larp (GPL-3.0): `crates/larp-gpu/src/mips.rs` (this
+//! layer), `apps/larp/src/mips.rs` ([`front`]) and
+//! `crates/larp-game/src/mips.rs` ([`table`]). The title-facing half is
+//! LARP's; the card half is vk_tex's.
+//!
+//! **Handles.** As LARP's: bit 62, a generation of 16 bits at bit 24, an
+//! index of 24 bits. The title keeps a handle where it kept a texture's
+//! memory address; its views of the texture are views at the handle
+//! (vkdesc's key [`TexKey::Handle`]), which name the handle's `VkTexture`
+//! once it has one.
+//!
+//! **Changes.** As LARP's: a handle's level set changes only through a
+//! change (the hand-out's, or one [`set_levels`] opens), complete once it
+//! was [`issued`] and every read of it landed, in the order opened. A
+//! change's reads land in a region of ours ([`Memory`]: the range's image,
+//! offsets from the value of the memory field; the system commits pages as
+//! they are written), told by DirectStorage at each request's end
+//! ([`landed`]). A complete change goes to the `vk-mips` worker: a new image
+//! of its levels (`tex::create_levels`: no guard, watch or policy), one
+//! residency item for a batch of them (the levels it keeps copied on the
+//! card from the image the handle shows, the new ones uploaded from the
+//! region), then, once the card has reached the item's epoch, the image is
+//! the handle's: its `VkTexture` is made or swapped and the slots naming the
+//! handle are re-pointed. No slot names an image before its item has run,
+//! so no list in flight reads texels not yet written. An image a swap
+//! replaces retires by the dead queue (as replaced; the drain reads
+//! `submitted()`).
+//!
+//! **Kept textures.** As LARP's store: complete images by name (the mip
+//! file's path hash, the texinfo's index in it, the first level); a change
+//! whose name is found reads nothing and shows that image. The kept side
+//! (images no handle shows) is capped (`VICTORY_VK_KEPT_MIPS_MB`, 512).
+//!
+//! **Loaded handles.** A loaded texture's (`tex_init_loaded_q`): its image
+//! is made at once, its source the placement memory (title memory, alive
+//! while the texture is), every subresource pending for the next release
+//! hook (any new texture's upload, ahead of that submission's lists). No
+//! guard, watch, policy, staleness or re-upload hashing. The CPU readers'
+//! images of its levels are detiled from the placement memory.
+
+pub(crate) mod front;
+pub(crate) mod table;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use victory_mem::{GpuEpoch, TextureId};
+use victory_vk::mem::residency::Prepared;
+use victory_vk::tex;
+
+use super::{TexImage, TexKey, Textures, VkTexture};
+
+// ---- the switch -------------------------------------------------------------
+
+/// The build the table is for (its BLAKE3, first 16 hex digits).
+pub(crate) const BUILD: &str = "b99f876b74d4a77f";
+
+/// Whether the hooks are wanted for the image of hash `blake3_hex`: under
+/// vk, for the table's build, unless `VICTORY_VK_MIPS_HOOKS=0` or
+/// `VICTORY_VK_TEX_EVENTS=0`.
+pub(crate) fn wanted(blake3_hex: &str) -> bool {
+    let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
+    crate::backend::selected() == crate::backend::Backend::Vk
+        && blake3_hex.starts_with(BUILD)
+        && table::mips(blake3_hex).is_some()
+        && !off("VICTORY_VK_MIPS_HOOKS")
+        && !off("VICTORY_VK_TEX_EVENTS")
+}
+
+/// Set once the replacements are in: from then on the title's streamed
+/// textures are handles.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn installed() -> bool {
+    INSTALLED.load(Relaxed)
+}
+
+/// The replacements went in (`front::installed`).
+pub(crate) fn set_installed() {
+    INSTALLED.store(true, Relaxed);
+    tracing::info!(
+        kept_mb = kept_cap() >> 20,
+        "mips: the title's mip streaming and loaded textures are served under handles \
+         (VICTORY_VK_MIPS_HOOKS; ported from larp, GPL-3.0)"
+    );
+}
+
+// ---- handles ---------------------------------------------------------------
+
+/// The bit every handle has set and no address has.
+pub const HANDLE: u64 = 1 << 62;
+
+/// Whether `value`, read where the title keeps a texture's memory, is a
+/// handle.
+pub const fn is_handle(value: u64) -> bool {
+    value & HANDLE != 0
+}
+
+const INDEX_BITS: u32 = 24;
+const RECORD_MASK: u64 = (1 << (INDEX_BITS + 16)) - 1;
+
+fn handle_of(index: u32, generation: u16) -> u64 {
+    HANDLE | u64::from(generation) << INDEX_BITS | u64::from(index)
+}
+
+/// The index and generation of `value`, if it has a handle's shape.
+fn parts(value: u64) -> Option<(u32, u16)> {
+    if !is_handle(value) || value & !(HANDLE | RECORD_MASK) != 0 {
+        return None;
+    }
+    Some((
+        (value & ((1 << INDEX_BITS) - 1)) as u32,
+        (value >> INDEX_BITS) as u16,
+    ))
+}
+
+/// What a handle stands for (LARP's kinds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A level set read whole into a range of its own.
+    Whole,
+    /// A texture's in-place memory: every level at its place in the full
+    /// layout, of which the levels from `first` on are resident.
+    InPlace,
+}
+
+/// A range the title asks for (LARP's `Range`).
+#[derive(Clone, Copy, Debug)]
+pub struct Range {
+    pub kind: Kind,
+    /// The title's texinfo (its address: a name for the diagnostics).
+    pub texinfo: usize,
+    /// The class's key.
+    pub class: u64,
+    /// The console description of the class's full texture, as the title's
+    /// views carry it (device 0x230's resource words).
+    pub desc: [u32; 14],
+    /// The first title level the range holds once its reads have landed.
+    pub first: u32,
+    /// The bytes the title asked its allocator for.
+    pub size: u64,
+    /// The title's CPU reads this texture's finest level ([`cpu_image`]).
+    pub cpu_read: bool,
+    /// A whole range whose bytes are the image of the description shifted to
+    /// start at `first` (the title's cube view of a whole range).
+    pub shifted: bool,
+    /// What names its content but the first level ([`Name`]).
+    pub content: Option<Content>,
+}
+
+/// A mip texture's content but its first level: the hash of its mip file's
+/// path and the texinfo's index in that file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Content {
+    pub path: u32,
+    pub index: u32,
+}
+
+/// What names a mip handle's image: its content and its first level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Name {
+    path: u32,
+    index: u32,
+    first: u32,
+}
+
+/// A loaded texture at its place (LARP's `Loaded`).
+#[derive(Clone, Copy, Debug)]
+pub struct Loaded {
+    /// The title's texture object (a name for the diagnostics).
+    pub texture: usize,
+    /// The console description as it stands when the title creates the
+    /// texture's resource (the level count cut to what its bytes hold).
+    pub desc: [u32; 14],
+    /// The texture's bytes in title memory, and their size.
+    pub memory: usize,
+    pub size: u64,
+    /// The prefix the title's CPU row reader can address.
+    pub row_prefix_len: usize,
+}
+
+/// A plain image of a texture's level: tight rows (of blocks for a block
+/// compressed format), slices in order (LARP's `CpuImage`).
+#[derive(Clone, Debug)]
+pub struct CpuImage {
+    pub bytes: Arc<[u8]>,
+    /// The level's width and height in texels, and its depth (a volume's) or
+    /// slices.
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// The bytes of one row (of blocks), and the rows of a slice.
+    pub row_bytes: u32,
+    pub rows: u32,
+}
+
+// ---- the regions reads land in ------------------------------------------------
+
+/// A change's region: zeroed memory of ours, committed by the system page by
+/// page as it is written. Freed with its last reference: the change's (until
+/// its image has its bytes) and the region index's (until every read into
+/// it has landed or failed).
+pub(crate) struct Memory {
+    at: usize,
+    len: usize,
+    /// The allocation's size: `len`'s size class ([`class_size`]).
+    cap: usize,
+}
+
+/// Regions let go, kept for the next of their size class: a change's region
+/// is made and let go about a thousand times a second while the camera
+/// moves (run 1999: 380k changes, 20 GB read). A fresh commit per change
+/// faulted in every page, each free shot down the process's TLBs, and
+/// `read_into` made it under the handles' lock, which the title's hooks
+/// and every storage completion take. LARP lands reads in its heap's
+/// buffers, which its allocator reuses; ours must be above the page window
+/// ([`Memory::new`]), so they are reused here. The bytes are not zeroed
+/// again: a level is uploaded or read only once landed whole.
+struct Pool {
+    free: HashMap<usize, Vec<usize>>,
+    bytes: u64,
+}
+
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+/// Allocations taken from the pool, and made new.
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// The most the pool keeps (`VICTORY_VK_MIPS_POOL_MB`, default 1024).
+fn pool_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_MIPS_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 20
+    })
+}
+
+/// `len`'s size class: 64 KiB at least, then quarter steps between powers
+/// of two (at most a quarter more than asked).
+fn class_size(len: usize) -> usize {
+    const MIN: usize = 64 << 10;
+    if len <= MIN {
+        return MIN;
+    }
+    let k = usize::BITS - 1 - (len - 1).leading_zeros();
+    let base = 1usize << k;
+    let quarter = base / 4;
+    base + (len - base).div_ceil(quarter) * quarter
+}
+
+fn pool_take(cap: usize) -> Option<usize> {
+    let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = g.as_mut()?;
+    let at = p.free.get_mut(&cap)?.pop()?;
+    p.bytes -= cap as u64;
+    Some(at)
+}
+
+/// Keeps `[at, at + cap)` for reuse; false: the pool is full.
+fn pool_give(at: usize, cap: usize) -> bool {
+    let mut g = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = g.get_or_insert_with(|| Pool {
+        free: HashMap::new(),
+        bytes: 0,
+    });
+    if p.bytes + cap as u64 > pool_cap() {
+        return false;
+    }
+    p.bytes += cap as u64;
+    p.free.entry(cap).or_default().push(at);
+    true
+}
+
+fn pooled_bytes() -> u64 {
+    POOL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |p| p.bytes)
+}
+
+impl Memory {
+    fn new(len: usize) -> Option<Arc<Memory>> {
+        let len = len.max(1).next_multiple_of(4096);
+        let cap = class_size(len);
+        if let Some(at) = pool_take(cap) {
+            POOL_HITS.fetch_add(1, Relaxed);
+            REGION_BYTES.fetch_add(cap as u64, Relaxed);
+            return Some(Arc::new(Memory { at, len, cap }));
+        }
+        POOL_MISSES.fetch_add(1, Relaxed);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory as mem;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // Above the memory engine's page window: an address inside it
+            // that no home names is "homeless" to the upload path, which
+            // leaves every subresource not done (run 1997: 316903 homeless
+            // uploads, no level of any handle ever uploaded). Outside it a
+            // source is read in place.
+            let lowest = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: lowest as *mut std::ffi::c_void,
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: 0,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: a fresh allocation of ours at an address of the OS's
+            // choice; the parameter points at `requirements`, which outlives
+            // the call.
+            let p = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    cap,
+                    mem::MEM_COMMIT | mem::MEM_RESERVE,
+                    mem::PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+            };
+            if p.is_null() {
+                return None;
+            }
+            REGION_BYTES.fetch_add(cap as u64, Relaxed);
+            Some(Arc::new(Memory {
+                at: p as usize,
+                len,
+                cap,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            let layout = std::alloc::Layout::from_size_align(cap, 4096).ok()?;
+            // SAFETY: a non-zero size.
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            if p.is_null() {
+                return None;
+            }
+            REGION_BYTES.fetch_add(cap as u64, Relaxed);
+            Some(Arc::new(Memory {
+                at: p as usize,
+                len,
+                cap,
+            }))
+        }
+    }
+
+    /// The bytes.
+    ///
+    /// # Safety
+    /// No request writes the bytes read meanwhile.
+    unsafe fn bytes(&self) -> &[u8] {
+        // SAFETY: ours, `len` bytes, live while `self` is.
+        unsafe { std::slice::from_raw_parts(self.at as *const u8, self.len) }
+    }
+
+    /// The bytes, to write.
+    ///
+    /// # Safety
+    /// Nothing else reads or writes them meanwhile.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn bytes_mut(&self) -> &mut [u8] {
+        // SAFETY: the caller's.
+        unsafe { std::slice::from_raw_parts_mut(self.at as *mut u8, self.len) }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        REGION_BYTES.fetch_sub(self.cap as u64, Relaxed);
+        if pool_give(self.at, self.cap) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: `new`'s allocation, freed only here.
+            unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, 4096) {
+                // SAFETY: `new`'s allocation, freed only here.
+                unsafe { std::alloc::dealloc(self.at as *mut u8, layout) };
+            }
+        }
+    }
+}
+
+/// A region in the index: its reads and what of it has landed.
+struct Landing {
+    memory: Arc<Memory>,
+    handle: u64,
+    change: u64,
+    /// Its reads, `[offset, end)` from its start, and whether each has
+    /// landed whole.
+    reads: Vec<(usize, usize, bool)>,
+    /// What has landed: disjoint ranges, start to end, those that touch
+    /// joined.
+    landed: BTreeMap<usize, usize>,
+    failed: bool,
+}
+
+/// Adds `[from, to)` to `landed` (disjoint, start to end), joined with those
+/// it meets or touches; whether it met bytes landed already.
+fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> bool {
+    let joined: Vec<(usize, usize)> = landed
+        .range(..=to)
+        .rev()
+        .take_while(|&(_, &end)| end >= from)
+        .map(|(&s, &e)| (s, e))
+        .collect();
+    let (mut start, mut end, mut twice) = (from, to, false);
+    for (s, e) in joined {
+        landed.remove(&s);
+        twice |= s < to && e > from;
+        start = start.min(s);
+        end = end.max(e);
+    }
+    landed.insert(start, end);
+    twice
+}
+
+/// Whether `landed` covers `[from, to)` whole.
+fn covers(landed: &BTreeMap<usize, usize>, from: usize, to: usize) -> bool {
+    from >= to
+        || landed
+            .range(..=from)
+            .next_back()
+            .is_some_and(|(_, &end)| end >= to)
+}
+
+// ---- the records -----------------------------------------------------------
+
+/// A change of a handle's level set.
+struct Change {
+    id: u64,
+    /// The first title level the handle holds once it is complete.
+    first: u32,
+    /// The title levels it brings, `[from, to)`.
+    new: (u32, u32),
+    /// Its region, made at its first read.
+    region: Option<Arc<Memory>>,
+    /// Reads not landed yet; whether one failed.
+    open: u32,
+    failed: bool,
+    issued: bool,
+    name: Option<Name>,
+    /// Its image was found in the store: it reads nothing.
+    found: Option<Arc<TexImage>>,
+    /// What of its region has landed, when its last read did.
+    landed: BTreeMap<usize, usize>,
+}
+
+/// A complete change, for the worker, in order.
+struct Done {
+    id: u64,
+    first: u32,
+    new: (u32, u32),
+    region: Option<Arc<Memory>>,
+    /// Subresources (title numbering) whose bytes landed whole in the region.
+    upload: Vec<u32>,
+    /// Pieces of the new levels that no read brought whole.
+    missing: u32,
+    found: Option<Arc<TexImage>>,
+    name: Option<Name>,
+    /// Retries of its item (the staging ring was full).
+    tries: u32,
+}
+
+/// The image a handle shows.
+struct Shown {
+    first: u32,
+    image: Arc<TexImage>,
+    /// The store's name for it, if the handle is one of its users.
+    name: Option<Name>,
+    /// It holds every piece of its levels.
+    whole: bool,
+}
+
+/// What the description of a handle gives, once.
+struct Shape {
+    /// The full texture: its host description (the source's offsets from 0).
+    td: tex::TextureDesc,
+    /// Its console layout (the CPU images).
+    layout: Option<victory_formats::texture::Layout>,
+    /// A shifted whole range: the description from `first` on, its layout
+    /// and its source's subresources (offsets from 0).
+    shifted: Option<(victory_formats::texture::Layout, Vec<(u64, u64)>)>,
+}
+
+/// A loaded handle's own part.
+struct Loading {
+    /// The texture's memory field names the handle, and whether the front
+    /// end said so once.
+    field: bool,
+    told: bool,
+    /// Resource objects at the handle that live.
+    objects: u32,
+    /// The placement memory and its bytes.
+    memory: usize,
+    size: u64,
+    /// The original bytes the CPU row reader can address.
+    row_prefix: Option<Arc<[u8]>>,
+}
+
+struct Record {
+    range: Range,
+    key: [u32; 14],
+    shape: Option<Arc<Shape>>,
+    shown: Option<Shown>,
+    /// The handle's `VkTexture`, made with its first image.
+    vk: Option<Arc<VkTexture>>,
+    /// The first level of the last change opened.
+    target: u32,
+    /// Changes not complete, oldest first.
+    changes: VecDeque<Change>,
+    next_change: u64,
+    /// Complete changes the worker has not shown, oldest first; whether it
+    /// holds the front one, and since when it began on it (its item out).
+    ready: VecDeque<Done>,
+    busy: bool,
+    begun: bool,
+    cpu_image: Option<CpuImage>,
+    loaded: Option<Box<Loading>>,
+}
+
+struct Entry {
+    generation: u16,
+    record: Option<Record>,
+}
+
+#[derive(Default)]
+struct Mips {
+    entries: Vec<Entry>,
+    free: VecDeque<u32>,
+    /// Regions with reads to land, by their start.
+    regions: BTreeMap<usize, Landing>,
+    store: Store,
+    /// Handles with a complete change for the worker.
+    work: VecDeque<u64>,
+}
+
+static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+
+/// The worker's wake-up.
+static WORK: Condvar = Condvar::new();
+
+/// Regions with reads to land: with none, [`landed`] takes no lock.
+static REGIONS: AtomicU64 = AtomicU64::new(0);
+
+fn lock_mips() -> MutexGuard<'static, Option<Mips>> {
+    MIPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let mut g = lock_mips();
+    f(g.get_or_insert_with(Mips::default))
+}
+
+/// Why a handle's use was refused (counted, said once a kind).
+#[derive(Clone, Copy)]
+enum Premise {
+    /// Not of a handle's shape, or never handed out.
+    Unknown,
+    /// Released.
+    Stale,
+    /// A mip call of a loaded handle, or the other way.
+    OtherKind,
+    /// A read or issue with no change open.
+    NoChange,
+    /// A level's bytes in no read whole, or a read past its range.
+    Place,
+    /// A read that failed, or a handle released with reads to land.
+    Unlanded,
+    /// A landing past its region, or of bytes landed already.
+    Outside,
+    /// An image the card did not make, or an item that failed.
+    Card,
+    /// A view or object of another description than the handle's.
+    OtherDesc,
+    /// A CPU reader's level not to be had.
+    NotRead,
+}
+
+const PREMISES: usize = 10;
+static PREMISE_COUNT: [AtomicU64; PREMISES] = [const { AtomicU64::new(0) }; PREMISES];
+static PREMISE_SAID: [AtomicBool; PREMISES] = [const { AtomicBool::new(false) }; PREMISES];
+
+fn premise(kind: Premise, what: impl FnOnce() -> String) {
+    let i = kind as usize;
+    PREMISE_COUNT[i].fetch_add(1, Relaxed);
+    if !PREMISE_SAID[i].swap(true, Relaxed) {
+        tracing::warn!("mips: {}", what());
+    }
+}
+
+// The counters of the periodic line.
+static HANDED: AtomicU64 = AtomicU64::new(0);
+static HANDED_LOADED: AtomicU64 = AtomicU64::new(0);
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static READS_SAVED: AtomicU64 = AtomicU64::new(0);
+static READ_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+static FOUND: AtomicU64 = AtomicU64::new(0);
+static KEPT_DROPPED: AtomicU64 = AtomicU64::new(0);
+static SHOWS: AtomicU64 = AtomicU64::new(0);
+static ITEMS: AtomicU64 = AtomicU64::new(0);
+static UPLOADED_SUBS: AtomicU64 = AtomicU64::new(0);
+static RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Uses of a handle with no image yet ([`texture`]).
+static NULLS: AtomicU64 = AtomicU64::new(0);
+
+// ---- where the time goes ------------------------------------------------------
+
+macro_rules! spots {
+    ($($s:ident),* $(,)?) => {
+        /// A place whose calls are timed ([`timed`]): the title's replaced
+        /// functions (on its threads), the layer's entries from other
+        /// threads, and the worker's phases.
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy)]
+        pub(crate) enum Spot { $($s),* }
+        const SPOT_NAMES: &[&str] = &[$(stringify!($s)),*];
+    };
+}
+spots!(
+    residency_update,
+    release_levels,
+    release_ready,
+    drop_ready,
+    swap_in,
+    slot_free_memory,
+    gpu_address,
+    write_view,
+    rewrite_view,
+    readback_once,
+    init_loaded,
+    release,
+    ramp_address,
+    ramp_layout,
+    rows_from_memory,
+    fill,
+    bc_level0,
+    wind_levels,
+    hand_out,
+    hand_out_loaded,
+    read_into,
+    landed,
+    texture,
+    view,
+    let_go,
+    worker_images,
+    worker_begin,
+    worker_wait,
+    worker_finish,
+    worker_repoint,
+);
+const SPOTS: usize = SPOT_NAMES.len();
+/// Per spot: calls, ns, the longest call's ns (since the last line).
+static SPOT_TIME: [[AtomicU64; 3]; SPOTS] = [const { [const { AtomicU64::new(0) }; 3] }; SPOTS];
+
+/// Times the call it lives through.
+pub(crate) struct Timed(Spot, Instant);
+
+pub(crate) fn timed(spot: Spot) -> Timed {
+    Timed(spot, Instant::now())
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        let c = &SPOT_TIME[self.0 as usize];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(ns, Relaxed);
+        c[2].fetch_max(ns, Relaxed);
+    }
+}
+
+/// The spots of the last 10 s, most time first: `name=calls/ms/max_ms`.
+fn times_line() -> String {
+    let mut all: Vec<(u64, String)> = SPOT_TIME
+        .iter()
+        .zip(SPOT_NAMES)
+        .filter_map(|(c, name)| {
+            let (n, ns, max) = (
+                c[0].swap(0, Relaxed),
+                c[1].swap(0, Relaxed),
+                c[2].swap(0, Relaxed),
+            );
+            (n > 0).then(|| {
+                (
+                    ns,
+                    format!("{name}={n}/{:.1}/{:.2}", ns as f64 / 1e6, max as f64 / 1e6),
+                )
+            })
+        })
+        .collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
+    format!("mips times (10 s; calls/ms/max ms): {}", parts.join(" "))
+}
+static VIEWS: AtomicU64 = AtomicU64::new(0);
+static LEVEL_IMAGES: AtomicU64 = AtomicU64::new(0);
+static REGION_BYTES: AtomicU64 = AtomicU64::new(0);
+static OBJECTS: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU32 = AtomicU32::new(0);
+
+fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, Premise> {
+    record_in(&mut m.entries, handle)
+}
+
+fn record_in(entries: &mut [Entry], handle: u64) -> Result<&mut Record, Premise> {
+    let (index, generation) = parts(handle).ok_or(Premise::Unknown)?;
+    let e = entries.get_mut(index as usize).ok_or(Premise::Unknown)?;
+    if generation == 0 {
+        return Err(Premise::Unknown);
+    }
+    if e.generation != generation {
+        return Err(Premise::Stale);
+    }
+    e.record.as_mut().ok_or(Premise::Stale)
+}
+
+fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, Premise> {
+    record(m, handle).and_then(|r| {
+        if r.loaded.is_some() {
+            Err(Premise::OtherKind)
+        } else {
+            Ok(r)
+        }
+    })
+}
+
+/// `record` under a handle of its own: [`HANDLE`] (no record's) when every
+/// index is in use.
+fn insert(m: &mut Mips, record: Record) -> u64 {
+    let index = match m.free.pop_front() {
+        Some(i) => i,
+        None if m.entries.len() < 1 << INDEX_BITS => {
+            m.entries.push(Entry {
+                generation: 1,
+                record: None,
+            });
+            m.entries.len() as u32 - 1
+        }
+        None => {
+            premise(Premise::Unknown, || {
+                "every handle index is in use: a handle of no record is handed out".into()
+            });
+            return HANDLE;
+        }
+    };
+    let e = &mut m.entries[index as usize];
+    e.record = Some(record);
+    LIVE.fetch_add(1, Relaxed);
+    handle_of(index, e.generation)
+}
+
+/// The handle's record goes and its index is free; what it held is
+/// returned, to be let go outside the lock ([`let_go`]).
+fn free(m: &mut Mips, handle: u64) -> Option<Record> {
+    let (index, _) = parts(handle)?;
+    let e = m.entries.get_mut(index as usize)?;
+    let r = e.record.take()?;
+    e.generation = e.generation.wrapping_add(1).max(1);
+    m.free.push_back(index);
+    LIVE.fetch_sub(1, Relaxed);
+    // The store's images it used.
+    for c in r.changes.iter() {
+        if let (Some(name), Some(image)) = (c.name, &c.found) {
+            m.store.release(name, image);
+        }
+    }
+    for d in r.ready.iter() {
+        if let (Some(name), Some(image)) = (d.name, &d.found) {
+            m.store.release(name, image);
+        }
+    }
+    if let Some(s) = &r.shown
+        && let Some(name) = s.name
+    {
+        m.store.release(name, &s.image);
+    }
+    Some(r)
+}
+
+/// A freed record's texture leaves the table (under the handles' lock: no
+/// worker shows anything at the handle after this) and the rest is returned.
+fn unlist(handle: u64, r: &Record) {
+    if r.vk.is_some() {
+        super::global().handle_remove(TexKey::Handle(handle));
+    }
+}
+
+/// After [`unlist`], outside the handles' lock: the slots naming the handle
+/// are nulled, then its texture and images let go.
+fn let_go(handle: u64, r: Record) {
+    let _t = timed(Spot::let_go);
+    if r.vk.is_some() {
+        crate::vkdesc::forget_key(TexKey::Handle(handle));
+    }
+    drop(r);
+    super::global().drain_dead();
+}
+
+/// The description's shape: the host description, the console layout and,
+/// for a shifted whole range from `first`, the shifted one.
+fn shape_of(key: &[u32; 14], shifted_from: Option<u32>) -> Option<Shape> {
+    let plain = plain_of(key);
+    let (td, _) = super::texture_desc(&plain, 0).ok()?;
+    td.source.as_ref()?;
+    let layout = console_layout(key);
+    let shifted = shifted_from.filter(|&f| f > 0).and_then(|first| {
+        let k = shifted_key(key, first);
+        let (std, _) = super::texture_desc(&plain_of(&k), 0).ok()?;
+        Some((console_layout(&k)?, std.source?.subresources))
+    });
+    if shifted_from.is_some_and(|f| f > 0) && shifted.is_none() {
+        premise(Premise::Place, || {
+            format!(
+                "no console layout of {key:x?} shifted to level {shifted_from:?}: its levels are not uploaded"
+            )
+        });
+    }
+    Some(Shape {
+        td,
+        layout,
+        shifted,
+    })
+}
+
+/// The plain fields of a console description's words.
+pub(crate) fn plain_of(w: &[u32; 14]) -> victory_decode::texture::Desc {
+    victory_decode::texture::Desc {
+        dimension: w[0],
+        alignment: u64::from(w[2]) | u64::from(w[3]) << 32,
+        width: u64::from(w[4]) | u64::from(w[5]) << 32,
+        height: w[6],
+        depth_or_array_size: w[7] as u16,
+        mip_levels: (w[7] >> 16) as u16,
+        format: w[8],
+        sample_count: w[9],
+        layout: w[11],
+        flags: w[12],
+    }
+}
+
+/// The console layout of a description (one plane).
+fn console_layout(w: &[u32; 14]) -> Option<victory_formats::texture::Layout> {
+    let t = victory_decode::texture::layout(&plain_of(w))?;
+    let [plane] = &t.planes[..] else { return None };
+    Some(plane.layout.clone())
+}
+
+/// The description shifted to start at level `first`, as the title shifts
+/// it (width and height right by `first`, `first` levels fewer).
+fn shifted_key(key: &[u32; 14], first: u32) -> [u32; 14] {
+    let mut k = *key;
+    let width = ((u64::from(k[5]) << 32) | u64::from(k[4])) >> (first & 0x3F);
+    k[4] = width as u32;
+    k[5] = (width >> 32) as u32;
+    k[6] >>= first & 0x1F;
+    let levels = ((k[7] >> 16) as u16).wrapping_sub(first as u16);
+    k[7] = (k[7] & 0xFFFF) | (u32::from(levels) << 16);
+    k
+}
+
+/// The description as views and objects are compared: the filler words 1
+/// and 13 zeroed.
+fn desc_key(w: &[u32; 14]) -> [u32; 14] {
+    let mut k = *w;
+    k[1] = 0;
+    k[13] = 0;
+    k
+}
+
+/// The levels of a shape's description and its slices (one for a volume).
+fn levels_slices(s: &Shape) -> (u32, u32) {
+    let slices = if s.td.image_type == vk::ImageType::TYPE_3D {
+        1
+    } else {
+        s.td.layers.max(1)
+    };
+    (s.td.mips.max(1), slices)
+}
+
+// ---- the title's mip calls ---------------------------------------------------
+
+/// Opens a change of `r` to the levels from `first` on, bringing `new`.
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+    CHANGES.fetch_add(1, Relaxed);
+    let name = r
+        .range
+        .content
+        .filter(|_| !r.range.cpu_read && r.shape.is_some())
+        .map(|c| Name {
+            path: c.path,
+            index: c.index,
+            first,
+        });
+    let found = name.and_then(|n| store.find(n, &r.key, r.range.texinfo));
+    if found.is_some() {
+        FOUND.fetch_add(1, Relaxed);
+    }
+    let id = r.next_change;
+    r.next_change += 1;
+    r.target = first;
+    r.changes.push_back(Change {
+        id,
+        first,
+        new,
+        region: None,
+        open: 0,
+        failed: false,
+        issued: false,
+        name,
+        found,
+        landed: BTreeMap::new(),
+    });
+}
+
+/// A handle for `range`, its first change open until [`issued`]. Never 0.
+pub fn hand_out(range: &Range) -> u64 {
+    let _t = timed(Spot::hand_out);
+    HANDED.fetch_add(1, Relaxed);
+    let key = desc_key(&range.desc);
+    let shape = shape_of(
+        &key,
+        (range.kind == Kind::Whole && range.shifted).then_some(range.first),
+    )
+    .map(Arc::new);
+    if shape.is_none() {
+        let (texinfo, class) = (range.texinfo, range.class);
+        premise(Premise::Place, || {
+            format!(
+                "no host description of texinfo {texinfo:#x}'s (class {class:#x}) {key:x?}: its levels are not uploaded"
+            )
+        });
+    }
+    let mips = shape.as_ref().map_or(0, |s| s.td.mips);
+    let mut record = Record {
+        range: *range,
+        key,
+        shape,
+        shown: None,
+        vk: None,
+        target: range.first,
+        changes: VecDeque::new(),
+        next_change: 0,
+        ready: VecDeque::new(),
+        busy: false,
+        begun: false,
+        cpu_image: None,
+        loaded: None,
+    };
+    with_mips(|m| {
+        open_change(
+            &mut m.store,
+            &mut record,
+            range.first,
+            (range.first, mips.max(range.first)),
+        );
+        insert(m, record)
+    })
+}
+
+/// The in-place handle's level set becomes the levels from `first` on.
+pub fn set_levels(handle: u64, first: u32) {
+    with_mips(|m| {
+        let Mips { entries, store, .. } = m;
+        let r = match record_in(entries, handle) {
+            Ok(r) if r.loaded.is_none() => r,
+            Ok(_) => {
+                return premise(Premise::OtherKind, || {
+                    format!("set_levels({handle:#x}, {first}) of a loaded handle")
+                });
+            }
+            Err(kind) => return premise(kind, || format!("set_levels({handle:#x}, {first})")),
+        };
+        let before = r.target;
+        open_change(store, r, first, (first, before.max(first)));
+    });
+}
+
+/// Whether the front end makes the storage reads of the handle's open
+/// change: not for one whose image was found in the store.
+pub fn wants_reads(handle: u64) -> bool {
+    with_mips(|m| match mip_record(m, handle) {
+        Ok(r) => !r
+            .changes
+            .back()
+            .is_some_and(|c| !c.issued && c.found.is_some()),
+        Err(_) => true,
+    })
+}
+
+/// The front end made no read of `len` bytes for a change answered from
+/// the store.
+pub fn not_read(len: u64) {
+    READS_SAVED.fetch_add(1, Relaxed);
+    READ_BYTES_SAVED.fetch_add(len, Relaxed);
+}
+
+/// Bytes of a handle's region: the range's image, at least the layouts'.
+fn region_len(r: &Record) -> usize {
+    let layout = r.shape.as_ref().map_or(0, |s| {
+        let full = s.layout.as_ref().map_or(0, |l| l.size);
+        let shifted = s.shifted.as_ref().map_or(0, |(l, _)| l.size);
+        let source = s.td.source.as_ref().map_or(0, |src| {
+            src.subresources
+                .iter()
+                .map(|&(o, l)| o + l)
+                .max()
+                .unwrap_or(0)
+        });
+        full.max(shifted).max(source)
+    });
+    r.range.size.max(layout) as usize
+}
+
+/// The destination of one read of the handle's open change: memory of ours
+/// for the bytes the title's memory held from `offset` (from the value of
+/// the memory field) on. Never null: for a handle not known, or with no
+/// change open, the bytes land in memory of their own and are dropped.
+pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    let _t = timed(Spot::read_into);
+    if len == 0 {
+        return std::ptr::NonNull::<u8>::dangling().as_ptr();
+    }
+    READS.fetch_add(1, Relaxed);
+    READ_BYTES.fetch_add(len, Relaxed);
+    with_mips(|m| {
+        let Mips {
+            entries, regions, ..
+        } = m;
+        let target = match record_in(entries, handle) {
+            Err(kind) => {
+                premise(kind, || {
+                    format!("read_into({handle:#x}, {offset:#x}, {len:#x})")
+                });
+                None
+            }
+            Ok(r) if r.loaded.is_some() => {
+                premise(Premise::OtherKind, || {
+                    format!("read_into({handle:#x}) of a loaded handle")
+                });
+                None
+            }
+            Ok(r) => {
+                let size = region_len(r);
+                if offset.saturating_add(len) > size as u64 {
+                    premise(Premise::Place, || {
+                        format!(
+                            "a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes"
+                        )
+                    });
+                }
+                match r.changes.back_mut().filter(|c| !c.issued) {
+                    Some(c) if c.found.is_some() => {
+                        premise(Premise::NoChange, || {
+                            format!("read_into({handle:#x}) of a change answered from the store")
+                        });
+                        None
+                    }
+                    Some(c) => {
+                        if c.region.is_none() {
+                            c.region = Memory::new(size.max((offset + len) as usize));
+                        }
+                        match c.region.clone() {
+                            Some(mem) if (offset + len) as usize <= mem.len => {
+                                c.open += 1;
+                                Some((mem, c.id))
+                            }
+                            _ => {
+                                premise(Premise::Place, || {
+                                    format!(
+                                        "read_into({handle:#x}, {offset:#x}, {len:#x}): no region for it"
+                                    )
+                                });
+                                None
+                            }
+                        }
+                    }
+                    None => {
+                        premise(Premise::NoChange, || {
+                            format!(
+                                "read_into({handle:#x}, {offset:#x}, {len:#x}) with no change open"
+                            )
+                        });
+                        None
+                    }
+                }
+            }
+        };
+        let (mem, change, from) = match target {
+            Some((mem, change)) => (mem, change, offset as usize),
+            // A region of its own whose bytes nothing takes.
+            None => match Memory::new(len as usize) {
+                Some(mem) => (mem, u64::MAX, 0),
+                None => return std::ptr::NonNull::<u8>::dangling().as_ptr(),
+            },
+        };
+        let at = mem.at + from;
+        let l = regions.entry(mem.at).or_insert_with(|| {
+            REGIONS.fetch_add(1, Relaxed);
+            Landing {
+                memory: mem.clone(),
+                handle,
+                change,
+                reads: Vec::new(),
+                landed: BTreeMap::new(),
+                failed: false,
+            }
+        });
+        l.reads.push((from, from + len as usize, false));
+        at as *mut u8
+    })
+}
+
+/// Every read of the handle's open change has been asked for: the change is
+/// complete when they have all landed, at once if there is none.
+pub fn issued(handle: u64) {
+    with_mips(|m| {
+        let Mips {
+            entries,
+            store,
+            work,
+            ..
+        } = m;
+        let r = match record_in(entries, handle) {
+            Ok(r) if r.loaded.is_none() => r,
+            Ok(_) => {
+                return premise(Premise::OtherKind, || {
+                    format!("issued({handle:#x}) of a loaded handle")
+                });
+            }
+            Err(kind) => return premise(kind, || format!("issued({handle:#x})")),
+        };
+        match r.changes.iter_mut().rev().find(|c| !c.issued) {
+            Some(c) => c.issued = true,
+            None => {
+                return premise(Premise::NoChange, || {
+                    format!("issued({handle:#x}) with no change open")
+                });
+            }
+        }
+        advance(store, work, handle, r);
+    });
+    WORK.notify_one();
+}
+
+/// Whether a read into the handle is still to land.
+pub fn reads_pending(handle: u64) -> bool {
+    with_mips(|m| match mip_record(m, handle) {
+        Ok(r) => r.changes.iter().any(|c| c.open > 0),
+        Err(kind) => {
+            premise(kind, || format!("reads_pending({handle:#x})"));
+            false
+        }
+    })
+}
+
+/// The handle is the title's no longer: its record goes, its texture leaves
+/// the table and its slots are nulled; its images retire once no list or
+/// store holds them. Regions with reads to land stay until they land.
+pub fn release(handle: u64) {
+    let freed = with_mips(|m| {
+        match mip_record(m, handle) {
+            Ok(r) => {
+                if r.changes.iter().any(|c| c.open > 0) {
+                    premise(Premise::Unlanded, || {
+                        format!(
+                            "handle {handle:#x} released with reads still to land (dropped as they land)"
+                        )
+                    });
+                }
+            }
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
+        }
+        RELEASED.fetch_add(1, Relaxed);
+        let r = free(m, handle)?;
+        unlist(handle, &r);
+        Some(r)
+    });
+    if let Some(r) = freed {
+        let_go(handle, r);
+    }
+}
+
+/// Completes `r`'s changes that are complete, oldest first, each only once
+/// the one before it is: each becomes a [`Done`] for the worker.
+fn advance(store: &mut Store, work: &mut VecDeque<u64>, handle: u64, r: &mut Record) {
+    let mut any = false;
+    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+        let Some(c) = r.changes.pop_front() else {
+            break;
+        };
+        if let Some(d) = complete(store, handle, r, c) {
+            r.ready.push_back(d);
+            any = true;
+        }
+    }
+    if any && !r.busy {
+        work.push_back(handle);
+    }
+}
+
+/// What the worker does for a complete change: the subresources of its new
+/// levels whose bytes landed whole.
+fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option<Done> {
+    let Some(shape) = r.shape.clone() else {
+        if let (Some(name), Some(image)) = (c.name, &c.found) {
+            store.release(name, image);
+        }
+        return None;
+    };
+    if c.found.is_some() {
+        return Some(Done {
+            id: c.id,
+            first: c.first,
+            new: c.new,
+            region: None,
+            upload: Vec::new(),
+            missing: 0,
+            found: c.found,
+            name: c.name,
+            tries: 0,
+        });
+    }
+    let (mips, slices) = levels_slices(&shape);
+    // Where each title subresource's bytes are in the region.
+    let at = |sub: u32| -> Option<(u64, u64)> {
+        match (&shape.shifted, r.range.shifted) {
+            (Some((_, subs)), true) => {
+                let (slice, level) = (sub / mips, sub % mips);
+                let first = r.range.first;
+                let shifted_mips = mips.checked_sub(first)?;
+                subs.get((slice * shifted_mips + level.checked_sub(first)?) as usize)
+                    .copied()
+            }
+            (None, true) if r.range.first > 0 => None,
+            _ => shape
+                .td
+                .source
+                .as_ref()?
+                .subresources
+                .get(sub as usize)
+                .copied(),
+        }
+    };
+    let mut upload = Vec::new();
+    let mut missing = 0;
+    for level in c.new.0..c.new.1.min(mips) {
+        for slice in 0..slices {
+            let sub = slice * mips + level;
+            let ok = !c.failed
+                && c.region.as_ref().is_some_and(|mem| {
+                    at(sub).is_some_and(|(o, l)| {
+                        l > 0
+                            && (o + l) as usize <= mem.len
+                            && covers(&c.landed, o as usize, (o + l) as usize)
+                    })
+                });
+            if ok {
+                upload.push(sub);
+            } else {
+                missing += 1;
+            }
+        }
+    }
+    if missing > 0 {
+        let (new, failed) = (c.new, c.failed);
+        premise(
+            if failed {
+                Premise::Unlanded
+            } else {
+                Premise::Place
+            },
+            || {
+                format!(
+                    "handle {handle:#x}: {missing} pieces of levels {}..{} it brings landed in no read whole{}: not uploaded",
+                    new.0,
+                    new.1,
+                    if failed { " (a read failed)" } else { "" }
+                )
+            },
+        );
+    }
+    // The levels it holds already, with nothing brought: no change.
+    if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|s| s.first == c.first) {
+        return None;
+    }
+    Some(Done {
+        id: c.id,
+        first: c.first,
+        new: c.new,
+        region: c.region,
+        upload,
+        missing,
+        found: None,
+        name: c.name,
+        tries: 0,
+    })
+}
+
+// ---- landing ------------------------------------------------------------------
+
+/// Whether any region waits for bytes (DirectStorage asks before [`landed`]).
+pub(crate) fn regions_live() -> bool {
+    REGIONS.load(Relaxed) != 0
+}
+
+/// A storage request into `[at, at + len)` ended, `ok` or failed
+/// (DirectStorage, on its worker, before the request's status entry is
+/// written; also for a request dropped unrun). If it lies in a region, its
+/// bytes have landed: a read whose bytes all have is done, and the changes
+/// that completes go to the worker, so a change is complete before the
+/// title's poll can see its reads done.
+pub(crate) fn landed(at: usize, len: usize, ok: bool) {
+    if len == 0 || REGIONS.load(Relaxed) == 0 {
+        return;
+    }
+    let _t = timed(Spot::landed);
+    let mut wake = false;
+    with_mips(|m| {
+        let Some((&start, l)) = m.regions.range_mut(..=at).next_back() else {
+            return;
+        };
+        if at >= start + l.memory.len {
+            return;
+        }
+        let from = at - start;
+        let to = (from + len).min(l.memory.len);
+        if from + len > l.memory.len {
+            let handle = l.handle;
+            premise(Premise::Outside, || {
+                format!(
+                    "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s region runs past it"
+                )
+            });
+        }
+        if cover(&mut l.landed, from, to) {
+            let handle = l.handle;
+            premise(Premise::Outside, || {
+                format!(
+                    "a request into handle {handle:#x}'s region brings bytes that had landed (counted once)"
+                )
+            });
+        }
+        l.failed |= !ok;
+        let mut done = 0u32;
+        for read in l.reads.iter_mut().filter(|r| !r.2) {
+            if covers(&l.landed, read.0, read.1) {
+                read.2 = true;
+                done += 1;
+            }
+        }
+        if done == 0 {
+            return;
+        }
+        let (handle, change, failed) = (l.handle, l.change, l.failed);
+        let landed_now = l.landed.clone();
+        if l.reads.iter().all(|r| r.2) {
+            m.regions.remove(&start);
+            REGIONS.fetch_sub(1, Relaxed);
+        }
+        if change == u64::MAX {
+            return;
+        }
+        let Mips {
+            entries,
+            store,
+            work,
+            ..
+        } = m;
+        let Ok(r) = record_in(entries, handle) else {
+            return;
+        };
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == change) else {
+            return;
+        };
+        c.open = c.open.saturating_sub(done);
+        c.failed |= failed;
+        // (A change's region may have had an index entry before this one,
+        // for reads that landed before the next was asked: what each
+        // brought adds up.)
+        for (s, e) in landed_now {
+            cover(&mut c.landed, s, e);
+        }
+        if failed {
+            premise(Premise::Unlanded, || {
+                format!(
+                    "a read into handle {handle:#x}'s region failed: its levels are not uploaded"
+                )
+            });
+        }
+        advance(store, work, handle, r);
+        wake = true;
+    });
+    if wake {
+        WORK.notify_one();
+    }
+}
+
+// ---- views and objects --------------------------------------------------------
+
+/// The title's view write for a texture whose memory field is a handle: the
+/// arguments of device method 0x230 as the title's view writer built them
+/// (the handle where the address was: words 10 and 11), and the slot. Waits
+/// a little for the handle's image if a complete change of it is with the
+/// worker, then records the view as the device would.
+///
+/// # Safety
+/// `resource` and `desc` are readable for the call; `slot` is a descriptor
+/// slot the title owns, or 0.
+pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
+    let _t = timed(Spot::view);
+    if resource.is_null() || desc.is_null() {
+        premise(Premise::Unknown, || {
+            "a view of a handle with no description".into()
+        });
+        return;
+    }
+    VIEWS.fetch_add(1, Relaxed);
+    // SAFETY: the caller's descriptions.
+    let (words, view_words) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
+    let handle = u64::from(view_words[10]) | u64::from(view_words[11]) << 32;
+    let known = with_mips(|m| match record(m, handle) {
+        Err(kind) => {
+            premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}"));
+            false
+        }
+        Ok(r) => {
+            if desc_key(&words) != r.key {
+                let (texinfo, key) = (r.range.texinfo, r.key);
+                premise(Premise::OtherDesc, || {
+                    format!(
+                        "a view of handle {handle:#x} (texinfo {texinfo:#x}) with description {words:x?}, not the \
+                         handle's {key:x?}"
+                    )
+                });
+            }
+            true
+        }
+    });
+    if known {
+        let _ = texture(handle);
+    }
+    if slot != 0 {
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
+    }
+}
+
+/// The texture of `handle`; none for a handle with no image yet, whose
+/// slots are null until it gets one (the worker's `finish` re-points the
+/// handle's key, which fills the slots that waited). Never waits, as LARP's
+/// layer never does at a use: run 1997 waited 4-50 ms per use of a handle
+/// the worker had not shown yet and drew at 0 fps (118 s of waits in 3
+/// minutes).
+pub(crate) fn texture(handle: u64) -> Option<Arc<VkTexture>> {
+    let _t = timed(Spot::texture);
+    if let Some(t) = super::global().lookup(&TexKey::Handle(handle)) {
+        return Some(t);
+    }
+    let vk = with_mips(|m| record(m, handle).ok().and_then(|r| r.vk.clone()));
+    if vk.is_none() {
+        NULLS.fetch_add(1, Relaxed);
+    }
+    vk
+}
+
+/// The answer to a resource object asked for at a handle (device 0x428).
+pub(crate) enum AtHandle {
+    /// A mip handle, or one not known: success with no object.
+    Mip,
+    /// A loaded handle: an object that names it until its last Release
+    /// ([`object_gone`]).
+    Loaded,
+}
+
+/// An object of description `words` asked for at `handle`.
+pub(crate) fn object_asked(handle: u64, words: &[u32; 14]) -> AtHandle {
+    with_mips(|m| {
+        let r = match record(m, handle) {
+            Ok(r) => r,
+            Err(kind) => {
+                premise(kind, || {
+                    format!("a resource object asked for at {handle:#x}")
+                });
+                return AtHandle::Mip;
+            }
+        };
+        let key = r.key;
+        let texinfo = r.range.texinfo;
+        let Some(l) = r.loaded.as_mut() else {
+            return AtHandle::Mip;
+        };
+        let mut asked = desc_key(words);
+        if asked[11] == 0 {
+            asked[11] = key[11];
+        }
+        if asked != key {
+            premise(Premise::OtherDesc, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x} (texture {texinfo:#x}) with description \
+                     {words:x?}, not the handle's {key:x?}"
+                )
+            });
+        }
+        l.objects += 1;
+        OBJECTS.fetch_add(1, Relaxed);
+        AtHandle::Loaded
+    })
+}
+
+/// The object at loaded handle `handle` is gone: it names the handle no
+/// more.
+pub(crate) fn object_gone(handle: u64) {
+    let freed = with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let l = r.loaded.as_mut()?;
+        l.objects = l.objects.saturating_sub(1);
+        if !l.told || l.field || l.objects > 0 {
+            return None;
+        }
+        RELEASED.fetch_add(1, Relaxed);
+        let r = free(m, handle)?;
+        unlist(handle, &r);
+        Some(r)
+    });
+    if let Some(r) = freed {
+        let_go(handle, r);
+    }
+}
+
+// ---- the worker -------------------------------------------------------------
+
+/// Starts the worker once.
+fn worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("vk-mips".into())
+            .spawn(run_worker);
+    });
+}
+
+/// A job of a round: one handle's front `Done`, and what its item needs.
+struct Job {
+    handle: u64,
+    done: Done,
+    shape: Arc<Shape>,
+    old: Option<Arc<TexImage>>,
+    id: TextureId,
+    cpu_read: bool,
+    shifted: bool,
+    range_first: u32,
+}
+
+fn run_worker() {
+    let mut last_line = Instant::now();
+    loop {
+        // The round: every handle's front complete change, at most 128.
+        let jobs: Vec<Job> = {
+            let mut g = lock_mips();
+            loop {
+                let m = g.get_or_insert_with(Mips::default);
+                if !m.work.is_empty() {
+                    break;
+                }
+                g = WORK
+                    .wait_timeout(g, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                if last_line.elapsed() >= Duration::from_secs(10) {
+                    break;
+                }
+            }
+            let m = g.get_or_insert_with(Mips::default);
+            let mut jobs = Vec::new();
+            let mut later = VecDeque::new();
+            while let Some(handle) = m.work.pop_front() {
+                if jobs.len() >= 128 {
+                    later.push_back(handle);
+                    continue;
+                }
+                let Ok(r) = record(m, handle) else { continue };
+                if r.busy || r.ready.is_empty() {
+                    continue;
+                }
+                let Some(shape) = r.shape.clone() else {
+                    r.ready.clear();
+                    continue;
+                };
+                let Some(done) = r.ready.pop_front() else {
+                    continue;
+                };
+                r.busy = true;
+                r.begun = false;
+                let id =
+                    r.vk.as_ref()
+                        .map(|v| v.texture_id())
+                        .unwrap_or_else(|| TextureId(next_id()));
+                jobs.push(Job {
+                    handle,
+                    done,
+                    old: r.shown.as_ref().map(|s| s.image.clone()),
+                    shape,
+                    id,
+                    cpu_read: r.range.cpu_read,
+                    shifted: r.range.shifted,
+                    range_first: r.range.first,
+                });
+            }
+            m.work = later;
+            jobs
+        };
+        if last_line.elapsed() >= Duration::from_secs(10) {
+            last_line = Instant::now();
+            tracing::info!("{}", line());
+            tracing::info!("{}", times_line());
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+        round(jobs);
+    }
+}
+
+/// A fresh texture id (vk_tex's counter, never reused).
+fn next_id() -> u32 {
+    (super::global().next_id.fetch_add(1, Relaxed) + 1) as u32
+}
+
+/// One round: the images made, one item for all, its epoch waited for, then
+/// each shown.
+fn round(jobs: Vec<Job>) {
+    // No card yet (the backend attaches it at its start): the jobs wait.
+    let Some(card) = super::global().card.get().cloned() else {
+        for j in jobs {
+            requeue(j, false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        return;
+    };
+    let mut direct: Vec<(Job, Option<Arc<TexImage>>)> = Vec::new();
+    let mut begun: Vec<Job> = Vec::new();
+    let mut fakes: Vec<tex::Texture> = Vec::new();
+    let mut preps: Vec<Prepared> = Vec::new();
+    let images_t = timed(Spot::worker_images);
+    for mut j in jobs {
+        if let Some(found) = j.done.found.clone() {
+            direct.push((j, Some(found)));
+            continue;
+        }
+        // A growth none of whose new levels landed whole: the handle keeps
+        // showing what it shows (its view clamps to the levels held).
+        if j.old.is_some() && j.done.new.0 < j.done.new.1 && j.done.upload.is_empty() {
+            direct.push((j, None));
+            continue;
+        }
+        // The source: the region, or for a shifted range its levels put
+        // where the full layout has them.
+        let source = match (&j.done.region, j.shifted && j.range_first > 0) {
+            (Some(mem), true) => retile(&j, mem),
+            (Some(mem), false) => Some(mem.clone()),
+            (None, _) => None,
+        };
+        let mut td = j.shape.td.clone();
+        if let (Some(src), Some(mem)) = (td.source.as_mut(), &source) {
+            src.address = mem.at as u64;
+        }
+        if source.is_none() {
+            j.done.upload.clear();
+        }
+        let first = j.done.first.min(td.mips.saturating_sub(1));
+        let new = match card.handle_image(j.id, &td, first, false) {
+            Ok(t) => t,
+            Err(e) => {
+                let handle = j.handle;
+                premise(Premise::Card, || {
+                    format!("no image for handle {handle:#x}: {e}")
+                });
+                direct.push((j, None));
+                continue;
+            }
+        };
+        // What the job's item reads from its old image: the levels the new
+        // one keeps. With no old image, this one, which holds none (its
+        // first level is past the last: no copy names it).
+        let mut fake = placeholder();
+        fake.id = j.id;
+        fake.format = new.format;
+        fake.desc = td.clone();
+        fake.first_level = td.mips;
+        let wanted = j.done.upload.clone();
+        j.done.region = source;
+        fakes.push(fake);
+        preps.push(Prepared { new, wanted });
+        begun.push(j);
+    }
+    drop(images_t);
+    // The images found in the store: shown at once (they are whole and
+    // their items ran before they were stored).
+    let finish_t = timed(Spot::worker_finish);
+    for (j, image) in direct {
+        let image = image.map(|i| (i, true));
+        finish(j.handle, image, j.done, None);
+    }
+    drop(finish_t);
+    if begun.is_empty() {
+        return;
+    }
+    with_mips(|m| {
+        for j in &begun {
+            if let Ok(r) = record(m, j.handle) {
+                r.begun = true;
+            }
+        }
+    });
+    let results = {
+        let olds: Vec<Option<Arc<TexImage>>> = begun.iter().map(|j| j.old.clone()).collect();
+        let items: Vec<(&tex::Texture, Prepared)> = olds
+            .iter()
+            .zip(fakes.iter())
+            .zip(preps)
+            .map(|((old, fake), p)| {
+                let old: &tex::Texture = match old {
+                    Some(o) => o,
+                    None => fake,
+                };
+                (old, p)
+            })
+            .collect();
+        ITEMS.fetch_add(1, Relaxed);
+        let _t = timed(Spot::worker_begin);
+        card.swaps_begin(items)
+    };
+    let wait_t = timed(Spot::worker_wait);
+    // The latest epoch of the round: every image of it is written once the
+    // card has reached it.
+    let until: Option<GpuEpoch> = results
+        .iter()
+        .flatten()
+        .map(|s| s.e_copy)
+        .reduce(|a, b| a.max(&b));
+    if let Some(e) = until {
+        let start = Instant::now();
+        while !card.wait_reached(e, 100_000_000) {
+            if start.elapsed() > Duration::from_secs(10) {
+                premise(Premise::Card, || {
+                    "the card did not reach a mip item's epoch in 10 s: its images are shown anyway"
+                        .into()
+                });
+                break;
+            }
+        }
+    }
+    drop(wait_t);
+    drop(fakes);
+    let _finish_t = timed(Spot::worker_finish);
+    for (j, result) in begun.into_iter().zip(results) {
+        match result {
+            Ok(swap) => {
+                UPLOADED_SUBS.fetch_add(swap.uploaded.len() as u64, Relaxed);
+                if !swap.not_done.is_empty() && j.done.tries < 8 {
+                    // The ring was full: the item again, later.
+                    RETRIES.fetch_add(1, Relaxed);
+                    retire_now(swap.new);
+                    requeue(j, true);
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                let whole = swap.not_done.is_empty() && j.done.missing == 0;
+                let cpu = (j.cpu_read && j.done.new.0 == 0)
+                    .then(|| {
+                        j.done
+                            .region
+                            .as_ref()
+                            .and_then(|mem| level0_image(&j.shape, mem))
+                    })
+                    .flatten();
+                let mut image = swap.new;
+                image.desc.source = None;
+                let image = TexImage::new(image, super::global().dead.clone());
+                image.replace_later();
+                finish(j.handle, Some((image, whole)), j.done, cpu);
+            }
+            Err(e) => {
+                let (handle, change) = (j.handle, j.done.id);
+                premise(Premise::Card, || {
+                    format!("the item of handle {handle:#x}'s change {change} failed: {e}")
+                });
+                finish(j.handle, None, j.done, None);
+            }
+        }
+    }
+}
+
+/// A texture to stand in a moved-out job (never used).
+fn placeholder() -> tex::Texture {
+    tex::Texture {
+        id: TextureId(0),
+        image: vk::Image::null(),
+        format: vk::Format::UNDEFINED,
+        desc: tex::TextureDesc {
+            dxgi: 0,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D::default(),
+            mips: 1,
+            layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: vk::ImageUsageFlags::empty(),
+            source: None,
+        },
+        place: victory_vk::mem::image_arena::ImagePlace {
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            size: 0,
+            block: 0,
+        },
+        first_level: 0,
+    }
+}
+
+/// An image of ours no item names: to the dead queue as a replaced one.
+fn retire_now(t: tex::Texture) {
+    let image = TexImage::new(t, super::global().dead.clone());
+    image.replace_later();
+    drop(image);
+}
+
+/// The job's change goes back to the front of its handle's queue (`tried`:
+/// its item ran and is to run again). Released meanwhile: a found image's
+/// hold goes.
+fn requeue(mut j: Job, tried: bool) {
+    if tried {
+        j.done.tries += 1;
+    }
+    with_mips(|m| {
+        let Mips {
+            entries,
+            store,
+            work,
+            ..
+        } = m;
+        match record_in(entries, j.handle) {
+            Ok(r) => {
+                r.busy = false;
+                r.begun = false;
+                r.ready.push_front(j.done);
+                work.push_back(j.handle);
+            }
+            Err(_) => {
+                if let (Some(name), Some(found)) = (j.done.name, &j.done.found) {
+                    store.release(name, found);
+                }
+            }
+        }
+    });
+    WORK.notify_one();
+}
+
+/// A shifted range's levels detiled by the shifted layout and put back by
+/// the full one into a region of their own.
+fn retile(j: &Job, mem: &Arc<Memory>) -> Option<Arc<Memory>> {
+    let (Some((shifted, _)), Some(full)) = (&j.shape.shifted, &j.shape.layout) else {
+        return None;
+    };
+    let out = Memory::new(full.size as usize)?;
+    let (mips, _) = levels_slices(&j.shape);
+    let first = j.range_first;
+    let eb = full.desc.element_bytes as usize;
+    // SAFETY: every read into `mem` has landed (the change is complete) and
+    // `out` is ours alone.
+    let (src, dst) = unsafe { (mem.bytes(), out.bytes_mut()) };
+    if src.len() < shifted.size as usize {
+        return None;
+    }
+    for &sub in &j.done.upload {
+        let (slice, level) = (sub / mips, sub % mips);
+        let Some(m) = full.mips.get(level as usize) else {
+            continue;
+        };
+        let row = m.width as usize * eb;
+        let depth_pitch = row * m.height as usize;
+        let mut linear = vec![0u8; depth_pitch * m.depth.max(1) as usize];
+        let from = shifted.detile(src, level - first, slice, &mut linear, row, depth_pitch);
+        let to = from.and_then(|()| full.tile(dst, level, slice, &linear, row, depth_pitch));
+        if let Err(e) = to {
+            let handle = j.handle;
+            premise(Premise::Place, || {
+                format!(
+                    "handle {handle:#x}: level {level} of slice {slice} not put back from its shifted range: {e:?}"
+                )
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Level 0 of the range's image as a plain image, slices in order.
+fn level0_image(shape: &Shape, mem: &Memory) -> Option<CpuImage> {
+    let layout = shape.layout.as_ref()?;
+    // SAFETY: every read into `mem` has landed.
+    let bytes = unsafe { mem.bytes() };
+    image_of(layout, bytes, 0)
+}
+
+/// Level `level` of a console image `bytes` (laid out by `layout`) as a
+/// plain image: tight rows of elements, slices (or a volume's depth) in
+/// order.
+fn image_of(
+    layout: &victory_formats::texture::Layout,
+    bytes: &[u8],
+    level: u32,
+) -> Option<CpuImage> {
+    let m = layout.mips.get(level as usize)?;
+    let eb = layout.desc.element_bytes as usize;
+    let row = m.width as usize * eb;
+    let three_d = layout.desc.dimension == victory_formats::texture::Dimension::Tex3d;
+    let depth = if three_d {
+        m.depth.max(1)
+    } else {
+        layout.slices.max(1)
+    };
+    let slice_bytes = row * m.height as usize;
+    let mut out = vec![0u8; slice_bytes * depth as usize];
+    if three_d {
+        layout
+            .detile(bytes, level, 0, &mut out, row, slice_bytes)
+            .ok()?;
+    } else {
+        for slice in 0..depth {
+            let at = slice as usize * slice_bytes;
+            layout
+                .detile(
+                    bytes,
+                    level,
+                    slice,
+                    &mut out[at..at + slice_bytes],
+                    row,
+                    slice_bytes,
+                )
+                .ok()?;
+        }
+    }
+    Some(CpuImage {
+        bytes: out.into(),
+        width: (layout.desc.width >> level).max(1),
+        height: (layout.desc.height >> level).max(1),
+        depth,
+        row_bytes: row as u32,
+        rows: m.height,
+    })
+}
+
+/// The worker's end of a job: `image` (and whether it is whole) is the
+/// handle's from now on, its `VkTexture` made or swapped under the handles'
+/// lock, its slots re-pointed after. With no image the change is dropped
+/// (the handle shows what it showed).
+fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Option<CpuImage>) {
+    let mut repoint: Option<Arc<VkTexture>> = None;
+    let mut old: Option<Arc<TexImage>> = None;
+    with_mips(|m| {
+        let Mips {
+            entries,
+            store,
+            work,
+            ..
+        } = m;
+        let Ok(r) = record_in(entries, handle) else {
+            // Released meanwhile: a found image's hold goes.
+            if let (Some(name), Some(found)) = (done.name, &done.found) {
+                store.release(name, found);
+            }
+            return;
+        };
+        r.busy = false;
+        r.begun = false;
+        if !r.ready.is_empty() {
+            work.push_back(handle);
+        }
+        if let Some(cpu) = cpu {
+            r.cpu_image = Some(cpu);
+        }
+        let Some((image, whole)) = image else {
+            if let (Some(name), Some(found)) = (done.name, &done.found) {
+                store.release(name, found);
+            }
+            return;
+        };
+        let found = done.found.is_some();
+        // A found image the handle shows already: the change's hold goes.
+        if found
+            && let Some(s) = &r.shown
+            && Arc::ptr_eq(&s.image, &image)
+        {
+            if let Some(name) = done.name {
+                store.release(name, &image);
+            }
+            return;
+        }
+        let whole = whole
+            && (found
+                || done.new.0 <= done.first
+                    && (done.new.1 >= r.shape.as_ref().map_or(0, |s| s.td.mips)
+                        || r.shown.as_ref().is_some_and(|s| s.whole)));
+        let name = if found {
+            done.name
+        } else {
+            match done.name {
+                Some(n) if whole => {
+                    let bytes = image.place.size;
+                    store.enter(n, r.key, &image, bytes).then_some(n)
+                }
+                _ => None,
+            }
+        };
+        let before = r.shown.replace(Shown {
+            first: done.first,
+            image: image.clone(),
+            name,
+            whole,
+        });
+        if let Some(b) = before {
+            if let Some(n) = b.name {
+                store.release(n, &b.image);
+            }
+            old = Some(b.image);
+        }
+        SHOWS.fetch_add(1, Relaxed);
+        match &r.vk {
+            Some(vk) => {
+                old = Some(vk.show(image));
+                repoint = Some(vk.clone());
+            }
+            None => {
+                let vk = handle_texture(TexKey::Handle(handle), image);
+                super::global().handle_insert(TexKey::Handle(handle), &vk);
+                r.vk = Some(vk.clone());
+                repoint = Some(vk);
+            }
+        }
+    });
+    if let Some(vk) = repoint
+        && let Some(card) = super::global().card.get()
+    {
+        let _t = timed(Spot::worker_repoint);
+        card.repoint(TexKey::Handle(handle), &vk);
+    }
+    drop(old);
+    drop(done);
+}
+
+// ---- the kept textures --------------------------------------------------------
+
+/// The kept side's cap (`VICTORY_VK_KEPT_MIPS_MB`, default 512).
+fn kept_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_KEPT_MIPS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+            << 20
+    })
+}
+
+struct Stored {
+    image: Arc<TexImage>,
+    key: [u32; 14],
+    /// The handles that show it and the open changes that took it; none:
+    /// kept, at `since`.
+    users: u32,
+    since: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct Store {
+    by_name: HashMap<Name, Stored>,
+    /// The kept side, least recently kept first.
+    kept: BTreeMap<u64, Name>,
+    tick: u64,
+    kept_bytes: u64,
+}
+
+impl Store {
+    /// The image of `name` for a change of description `key`, now one of its
+    /// users.
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<Arc<TexImage>> {
+        let s = self.by_name.get_mut(&name)?;
+        if s.key != *key {
+            premise(Premise::OtherDesc, || {
+                format!(
+                    "texinfo {texinfo:#x}'s name {name:?} found with another description: not taken"
+                )
+            });
+            return None;
+        }
+        if s.users == 0 {
+            self.kept.remove(&s.since);
+            self.kept_bytes -= s.bytes;
+        }
+        s.users += 1;
+        Some(s.image.clone())
+    }
+
+    /// `image` enters under `name` with one user; false when the name has
+    /// an image already.
+    fn enter(&mut self, name: Name, key: [u32; 14], image: &Arc<TexImage>, bytes: u64) -> bool {
+        if self.by_name.contains_key(&name) {
+            return false;
+        }
+        self.by_name.insert(
+            name,
+            Stored {
+                image: image.clone(),
+                key,
+                users: 1,
+                since: 0,
+                bytes,
+            },
+        );
+        true
+    }
+
+    /// A user of `name`'s image lets it go: with none left it is kept, and
+    /// the kept side trimmed to its cap.
+    fn release(&mut self, name: Name, image: &Arc<TexImage>) {
+        let Some(s) = self.by_name.get_mut(&name) else {
+            return;
+        };
+        if !Arc::ptr_eq(&s.image, image) || s.users == 0 {
+            return;
+        }
+        s.users -= 1;
+        if s.users > 0 {
+            return;
+        }
+        self.tick += 1;
+        s.since = self.tick;
+        self.kept.insert(self.tick, name);
+        self.kept_bytes += s.bytes;
+        self.trim(kept_cap());
+    }
+
+    fn trim(&mut self, cap: u64) {
+        while self.kept_bytes > cap {
+            let Some((_, name)) = self.kept.pop_first() else {
+                break;
+            };
+            if let Some(s) = self.by_name.remove(&name) {
+                self.kept_bytes -= s.bytes;
+                KEPT_DROPPED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+// ---- loaded handles ------------------------------------------------------------
+
+/// A handle for loaded texture `l`: its image made now, its source the
+/// placement memory, every subresource pending for the next release hook.
+/// Never 0.
+pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    let _t = timed(Spot::hand_out_loaded);
+    HANDED_LOADED.fetch_add(1, Relaxed);
+    let key = desc_key(&l.desc);
+    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
+        &[]
+    } else {
+        // SAFETY: the title's storage read filled the range before the place.
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+    };
+    let prefix = l.row_prefix_len.min(bytes.len());
+    let row_prefix = (prefix != 0).then(|| Arc::from(&bytes[..prefix]));
+    let range = Range {
+        kind: Kind::Whole,
+        texinfo: l.texture,
+        class: 0,
+        desc: l.desc,
+        first: 0,
+        size: l.size,
+        cpu_read: false,
+        shifted: false,
+        content: None,
+    };
+    let shape = shape_of(&key, None).map(Arc::new);
+    // The image, made outside the handles' lock.
+    let made = shape.as_ref().and_then(|s| {
+        let card = super::global().card.get()?;
+        let mut td = s.td.clone();
+        let src = td.source.as_mut()?;
+        let extent = src.subresources.iter().map(|&(o, n)| o + n).max().unwrap_or(0);
+        if bytes.is_empty() || extent > l.size {
+            let texture = l.texture;
+            premise(Premise::Place, || {
+                format!(
+                    "loaded texture {texture:#x}: its {:#x} bytes do not hold its levels ({extent:#x}): not uploaded",
+                    l.size
+                )
+            });
+            return None;
+        }
+        src.address = l.memory as u64;
+        let id = TextureId(next_id());
+        match card.handle_image(id, &td, 0, true) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                premise(Premise::Card, || format!("no image for a loaded texture: {e}"));
+                None
+            }
+        }
+    });
+    if shape.is_none() {
+        let texture = l.texture;
+        premise(Premise::Place, || {
+            format!(
+                "no host description of loaded texture {texture:#x}'s {key:x?}: it is not uploaded"
+            )
+        });
+    }
+    let image = made.map(|t| {
+        let image = TexImage::new(t, super::global().dead.clone());
+        image.replace_later();
+        image
+    });
+    let rec = Record {
+        range,
+        key,
+        shape,
+        shown: image.as_ref().map(|i| Shown {
+            first: 0,
+            image: i.clone(),
+            name: None,
+            whole: true,
+        }),
+        vk: None,
+        target: 0,
+        changes: VecDeque::new(),
+        next_change: 0,
+        ready: VecDeque::new(),
+        busy: false,
+        begun: false,
+        cpu_image: None,
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            memory: l.memory,
+            size: l.size,
+            row_prefix,
+        })),
+    };
+    with_mips(|m| {
+        let handle = insert(m, rec);
+        if handle == HANDLE {
+            return handle;
+        }
+        if let (Ok(r), Some(image)) = (record(m, handle), image) {
+            let n = image
+                .desc
+                .source
+                .as_ref()
+                .map_or(0, |s| s.subresources.len() as u32);
+            let vk = handle_texture(TexKey::Handle(handle), image);
+            let t = super::global();
+            t.handle_insert(TexKey::Handle(handle), &vk);
+            if n > 0 {
+                let mut table = super::lock(&t.table);
+                table
+                    .pending
+                    .entry(vk.texture_id())
+                    .or_default()
+                    .extend(0..n);
+            }
+            r.vk = Some(vk);
+        }
+        handle
+    })
+}
+
+/// Whether `handle` is a loaded handle that lives.
+pub fn is_loaded(handle: u64) -> bool {
+    is_handle(handle) && with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+}
+
+/// Whether the texture's memory field names loaded handle `handle` (LARP's
+/// `field_names`): released when neither the field nor an object names it.
+pub fn field_names(handle: u64, names: bool) {
+    let freed = with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let l = r.loaded.as_mut()?;
+        l.told = true;
+        l.field = names;
+        if l.field || l.objects > 0 {
+            return None;
+        }
+        RELEASED.fetch_add(1, Relaxed);
+        let r = free(m, handle)?;
+        unlist(handle, &r);
+        Some(r)
+    });
+    if let Some(r) = freed {
+        let_go(handle, r);
+    }
+}
+
+/// The plain image of level 0 kept for a handle handed out with
+/// [`Range::cpu_read`]; none while level 0 has not landed.
+pub fn cpu_image(handle: u64) -> Option<CpuImage> {
+    with_mips(|m| match mip_record(m, handle) {
+        Ok(r) => r.cpu_image.clone(),
+        Err(kind) => {
+            premise(kind, || format!("cpu_image({handle:#x})"));
+            None
+        }
+    })
+}
+
+/// A reader's plain image of title level `level` of loaded handle
+/// `handle`'s texture, detiled from its placement memory (the title read
+/// its texels there).
+pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+    let got = with_mips(|m| {
+        let r = match record(m, handle) {
+            Ok(r) => r,
+            Err(kind) => {
+                premise(kind, || format!("level_image({handle:#x}, {level})"));
+                return None;
+            }
+        };
+        let Some(l) = r.loaded.as_ref() else {
+            premise(Premise::OtherKind, || {
+                format!("level_image({handle:#x}, {level}) of a mip handle")
+            });
+            return None;
+        };
+        let layout = r.shape.as_ref().and_then(|s| s.layout.clone());
+        Some((layout, l.memory, l.size))
+    })?;
+    let (Some(layout), memory, size) = got else {
+        premise(Premise::NotRead, || {
+            format!("level {level} of loaded handle {handle:#x}: no console layout")
+        });
+        return None;
+    };
+    if memory == 0 || size < layout.size {
+        premise(Premise::NotRead, || {
+            format!(
+                "level {level} of loaded handle {handle:#x}: its {size:#x} bytes are not its layout's"
+            )
+        });
+        return None;
+    }
+    // SAFETY: the placement memory, alive while the texture is (the reader's
+    // texture).
+    let bytes = unsafe { std::slice::from_raw_parts(memory as *const u8, layout.size as usize) };
+    let image = image_of(&layout, bytes, level);
+    if image.is_none() {
+        premise(Premise::NotRead, || {
+            format!("level {level} of loaded handle {handle:#x} not detiled")
+        });
+    } else {
+        LEVEL_IMAGES.fetch_add(1, Relaxed);
+    }
+    image
+}
+
+/// The original row prefix, if it covers the request (or the whole
+/// placement, for a short texture).
+pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
+    with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let l = r.loaded.as_ref()?;
+        let bytes = l.row_prefix.as_ref()?;
+        (bytes.len() >= len.min(l.size as usize)).then(|| bytes.clone())
+    })
+}
+
+/// The first `len` bytes of loaded handle `handle`'s memory as the title
+/// placed them (fewer where the texture is smaller): the placement memory
+/// itself, for a texture whose layout is known.
+pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
+    let got = with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let l = r.loaded.as_ref()?;
+        let known = r.shape.as_ref().is_some_and(|s| s.layout.is_some());
+        known.then_some((l.memory, l.size))
+    });
+    let Some((memory, size)) = got.filter(|&(m, _)| m != 0) else {
+        premise(Premise::NotRead, || {
+            format!("the memory of loaded handle {handle:#x} asked for: no layout")
+        });
+        return None;
+    };
+    let len = len.min(size as usize);
+    // SAFETY: the placement memory, alive while the texture is.
+    Some(unsafe { std::slice::from_raw_parts(memory as *const u8, len) }.to_vec())
+}
+
+// ---- the handles' textures in vk_tex ------------------------------------------
+
+/// A `VkTexture` of a handle: no guard, watch, policy, audit, staleness or
+/// re-upload hashing (`VkTexture::handle`).
+fn handle_texture(key: TexKey, image: Arc<TexImage>) -> Arc<VkTexture> {
+    use std::sync::atomic::AtomicU8;
+    let t = super::global();
+    // Its own id (an image found in the store has another handle's).
+    let id = u64::from(next_id());
+    let first = image.first_level;
+    let raw = vk::Handle::as_raw(image.image);
+    Arc::new(VkTexture {
+        id,
+        key,
+        first: AtomicU32::new(first),
+        cur_image: AtomicU64::new(raw),
+        swaps: AtomicU32::new(0),
+        queued: AtomicBool::new(false),
+        cur: RwLock::new(image),
+        last: OnceLock::new(),
+        dead: t.dead.clone(),
+        class: crate::vk_heap::SourceClass::NoSource,
+        uploaded: Mutex::new(Default::default()),
+        reup_count: AtomicU32::new(0),
+        last_upload_frame: AtomicU32::new(u32::MAX),
+        needs_rearm: AtomicBool::new(false),
+        hash_misses: AtomicU32::new(0),
+        partial_dense: AtomicU32::new(0),
+        superseded: AtomicBool::new(false),
+        superseded_unslotted: AtomicBool::new(false),
+        eager_gen: AtomicU32::new(0),
+        eager_queued: AtomicBool::new(false),
+        eager_asked: AtomicU32::new(0),
+        covered_whole: AtomicBool::new(false),
+        born: crate::frame::current() as u32,
+        sup_same: AtomicBool::new(false),
+        swap_maybe: AtomicBool::new(false),
+        held_small: AtomicBool::new(false),
+        sampled_only: true,
+        copy_src: AtomicBool::new(false),
+        stale: Mutex::new(false),
+        twin: None,
+        back_kind: false,
+        back: AtomicU8::new(0),
+        back_seq: AtomicU64::new(0),
+        handle: true,
+    })
+}
+
+impl VkTexture {
+    /// The worker's swap: `image` becomes the image lists name; the one it
+    /// replaces is returned (it retires when its last holder drops it: it is
+    /// a replaced image, so the drain reads `submitted()` then).
+    fn show(&self, image: Arc<TexImage>) -> Arc<TexImage> {
+        let first = image.first_level;
+        let raw = vk::Handle::as_raw(image.image);
+        self.swaps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let old = std::mem::replace(
+            &mut *self.cur.write().unwrap_or_else(|e| e.into_inner()),
+            image,
+        );
+        self.cur_image
+            .store(raw, std::sync::atomic::Ordering::SeqCst);
+        self.first.store(first, Relaxed);
+        old
+    }
+}
+
+impl Textures {
+    /// A handle's texture enters the lookups (under the handles' lock).
+    fn handle_insert(&self, key: TexKey, t: &Arc<VkTexture>) {
+        let mut table = super::lock(&self.table);
+        table.slots.insert(key, super::Slot::Ready(t.clone()));
+        table.by_id.insert(t.texture_id(), Arc::downgrade(t));
+        drop(table);
+        self.fast_shard(&key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, t.clone());
+    }
+
+    /// A handle's texture leaves the lookups (under the handles' lock).
+    fn handle_remove(&self, key: TexKey) -> Option<Arc<VkTexture>> {
+        let mut table = super::lock(&self.table);
+        let slot = table.slots.remove(&key);
+        self.fast_shard(&key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        match slot {
+            Some(super::Slot::Ready(a)) => {
+                let id = a.texture_id();
+                table.by_id.remove(&id);
+                table.pending.remove(&id);
+                table.held.remove(&id);
+                Some(a)
+            }
+            _ => None,
+        }
+    }
+}
+
+// ---- the periodic line ---------------------------------------------------------
+
+/// The counters, for the 10 s line.
+pub(crate) fn line() -> String {
+    let p: Vec<u64> = PREMISE_COUNT.iter().map(|c| c.load(Relaxed)).collect();
+    let (kept, kept_mb, stored) = with_mips(|m| {
+        (
+            m.store.kept.len(),
+            m.store.kept_bytes >> 20,
+            m.store.by_name.len(),
+        )
+    });
+    format!(
+        "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
+         found={} stored={} kept={} kept_mb={} kept_dropped={} items={} shows={} uploaded={} retries={} \
+         views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} pool_misses={} \
+         pooled_mb={} premises={:?}",
+        LIVE.load(Relaxed),
+        HANDED.load(Relaxed),
+        HANDED_LOADED.load(Relaxed),
+        RELEASED.load(Relaxed),
+        CHANGES.load(Relaxed),
+        READS.load(Relaxed),
+        READ_BYTES.load(Relaxed) >> 20,
+        READS_SAVED.load(Relaxed),
+        READ_BYTES_SAVED.load(Relaxed) >> 20,
+        FOUND.load(Relaxed),
+        stored,
+        kept,
+        kept_mb,
+        KEPT_DROPPED.load(Relaxed),
+        ITEMS.load(Relaxed),
+        SHOWS.load(Relaxed),
+        UPLOADED_SUBS.load(Relaxed),
+        RETRIES.load(Relaxed),
+        VIEWS.load(Relaxed),
+        OBJECTS.load(Relaxed),
+        NULLS.load(Relaxed),
+        LEVEL_IMAGES.load(Relaxed),
+        REGIONS.load(Relaxed),
+        REGION_BYTES.load(Relaxed) >> 20,
+        POOL_HITS.load(Relaxed),
+        POOL_MISSES.load(Relaxed),
+        pooled_bytes() >> 20,
+        p,
+    )
+}
+
+/// Starts what the layer runs (the worker): at the install.
+pub(crate) fn start() {
+    worker();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_have_their_shape_and_generations_move_on() {
+        let h = handle_of(5, 3);
+        assert!(is_handle(h));
+        assert_eq!(parts(h), Some((5, 3)));
+        assert_eq!(parts(h | 1 << 50), None);
+        assert!(!is_handle(0x1_4000_0000));
+    }
+
+    #[test]
+    fn size_classes_waste_at_most_a_quarter() {
+        assert_eq!(class_size(1), 64 << 10);
+        assert_eq!(class_size(64 << 10), 64 << 10);
+        assert_eq!(class_size((64 << 10) + 1), 80 << 10);
+        assert_eq!(class_size(1 << 20), 1 << 20);
+        assert_eq!(class_size((1 << 20) + 4096), 1280 << 10);
+        assert_eq!(class_size(3 << 20), 3 << 20);
+        for len in [70_000usize, 300_000, 5 << 20, (7 << 20) + 1, 100 << 20] {
+            let c = class_size(len);
+            assert!(c >= len && c - len <= len / 4 + 1, "{len} -> {c}");
+        }
+    }
+
+    #[test]
+    fn regions_are_above_the_page_window_and_reused() {
+        let window_end = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+        let a = Memory::new(200_000).unwrap();
+        assert!(cfg!(not(windows)) || a.at as u64 >= window_end);
+        assert_eq!((a.len, a.cap), (200_704, class_size(200_704)));
+        let at = a.at;
+        drop(a);
+        let b = Memory::new(class_size(200_704)).unwrap();
+        assert_eq!(b.at, at, "a region of the same class is reused");
+    }
+
+    #[test]
+    fn landed_bytes_join_and_cover() {
+        let mut l = BTreeMap::new();
+        assert!(!cover(&mut l, 0, 10));
+        assert!(!cover(&mut l, 20, 30));
+        assert!(!covers(&l, 0, 30));
+        assert!(!cover(&mut l, 10, 20));
+        assert!(covers(&l, 0, 30));
+        assert_eq!(l.len(), 1);
+        assert!(cover(&mut l, 5, 25), "bytes landed twice are said");
+        assert!(covers(&l, 3, 3));
+    }
+
+    #[test]
+    fn the_shifted_description_halves_and_drops_levels() {
+        let mut k = [0u32; 14];
+        k[4] = 1024;
+        k[6] = 512;
+        k[7] = 6 | 11 << 16;
+        let s = shifted_key(&k, 2);
+        assert_eq!((s[4], s[6], s[7] & 0xFFFF, s[7] >> 16), (256, 128, 6, 9));
+    }
+
+    #[test]
+    fn the_store_keeps_released_images_under_its_cap_only() {
+        // An image is needed for the store; its bookkeeping is tested with
+        // names alone through `kept_bytes` (no card in the CPU tests).
+        let mut s = Store::default();
+        s.trim(0);
+        assert_eq!(s.kept_bytes, 0);
+    }
+
+    #[test]
+    fn a_change_completes_once_issued_and_landed_in_order() {
+        let range = Range {
+            kind: Kind::InPlace,
+            texinfo: 1,
+            class: 0,
+            desc: [0; 14],
+            first: 2,
+            size: 0x4000,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        };
+        let h = hand_out(&range);
+        assert!(is_handle(h));
+        assert!(wants_reads(h));
+        let at = read_into(h, 0x1000, 0x800) as usize;
+        assert!(reads_pending(h));
+        issued(h);
+        assert!(reads_pending(h), "issued, its read still to land");
+        landed(at, 0x400, true);
+        assert!(reads_pending(h));
+        landed(at + 0x400, 0x400, true);
+        assert!(!reads_pending(h), "every byte landed");
+        set_levels(h, 1);
+        issued(h);
+        assert!(!reads_pending(h));
+        release(h);
+        assert!(!reads_pending(h), "a released handle reads nothing");
+        assert!(!is_loaded(h));
+    }
+}

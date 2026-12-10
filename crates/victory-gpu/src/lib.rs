@@ -268,6 +268,102 @@ pub fn log_vk_at_crash() {
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_tex;
+
+/// Streamed textures' engine hooks (`VICTORY_VK_MIPS_HOOKS`, default on for
+/// the build `b99f876b74d4a77f…` under vk): the sites apps/victory has
+/// victory-loader patch, and DirectStorage's notice of a request's end.
+/// Ported from larpcity/larp (GPL-3.0); the layer is `vk_tex::mips`.
+pub mod mips_hooks {
+    /// A function replaced whole: its image offset, the bytes its entry
+    /// must hold, the replacement.
+    pub struct Replace {
+        pub name: &'static str,
+        pub rva: usize,
+        pub entry: &'static [u8],
+        pub hook: usize,
+    }
+
+    /// A direct call retargeted: its image offset, five bytes, the hook.
+    pub struct Call {
+        pub name: &'static str,
+        pub rva: usize,
+        pub bytes: [u8; 5],
+        pub hook: usize,
+    }
+
+    /// Whether the hooks are wanted for the image of this hash (under vk,
+    /// the table's build, the switches not `0`).
+    pub fn wanted(blake3_hex: &str) -> bool {
+        #[cfg(all(windows, feature = "vk"))]
+        {
+            crate::vk_tex::mips::wanted(blake3_hex)
+        }
+        #[cfg(not(all(windows, feature = "vk")))]
+        {
+            let _ = blake3_hex;
+            false
+        }
+    }
+
+    /// The sites to patch for the build of this hash.
+    pub fn sites(blake3_hex: &str) -> Option<(Vec<Replace>, Vec<Call>)> {
+        #[cfg(all(windows, feature = "vk"))]
+        {
+            let (r, c) = crate::vk_tex::mips::front::sites(blake3_hex)?;
+            Some((
+                r.into_iter()
+                    .map(|s| Replace {
+                        name: s.name,
+                        rva: s.rva,
+                        entry: s.entry,
+                        hook: s.hook,
+                    })
+                    .collect(),
+                c.into_iter()
+                    .map(|s| Call {
+                        name: s.name,
+                        rva: s.rva,
+                        bytes: s.bytes,
+                        hook: s.hook,
+                    })
+                    .collect(),
+            ))
+        }
+        #[cfg(not(all(windows, feature = "vk")))]
+        {
+            let _ = blake3_hex;
+            None
+        }
+    }
+
+    /// Every site was patched in the image at `base` (before the title ran).
+    /// `tls_index` is the slot of the thread's TLS array that holds the
+    /// title's static block (`victory_loader::title_tls_index`).
+    pub fn installed(blake3_hex: &str, base: usize, tls_index: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        crate::vk_tex::mips::front::installed(blake3_hex, base, tls_index);
+        #[cfg(not(all(windows, feature = "vk")))]
+        let _ = (blake3_hex, base, tls_index);
+    }
+
+    /// The install's outcome, said once.
+    pub fn said(what: &str) {
+        tracing::info!(outcome = what, "mips: engine hooks of streamed textures");
+    }
+
+    /// A DirectStorage request into `[at, at + len)` ended (`ok` or failed,
+    /// or dropped unrun), before its status entry is written. Takes no lock
+    /// while no region of the layer waits for bytes.
+    #[inline]
+    pub fn landed(at: usize, len: usize, ok: bool) {
+        #[cfg(all(windows, feature = "vk"))]
+        if crate::vk_tex::mips::regions_live() {
+            crate::vk_tex::mips::landed(at, len, ok);
+        }
+        #[cfg(not(all(windows, feature = "vk")))]
+        let _ = (at, len, ok);
+    }
+}
 // Main 12-07: per-tile ownership of the vk alias pool and the takeover
 // discard (`VICTORY_VK_ALIAS_TAKEOVER`).
 #[cfg(feature = "vk")]

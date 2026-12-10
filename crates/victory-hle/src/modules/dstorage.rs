@@ -525,6 +525,16 @@ impl Scheduler {
         written: super::xmem::Written,
         started: std::time::Instant,
     ) -> MutexGuard<'_, Lanes> {
+        // The engine hooks' streamed textures (`victory_gpu::mips_hooks`):
+        // a read into a layer's region has landed, before the status entry
+        // behind it is written.
+        if job.request.options & PAGE_DESTINATION == 0 {
+            victory_gpu::mips_hooks::landed(
+                job.request.destination as usize,
+                job.request.destination_size as usize,
+                result.is_ok(),
+            );
+        }
         let mut lanes = self.lock();
         let orphan = lanes.finish(job, result, written);
         if !orphan.is_empty() {
@@ -1977,6 +1987,30 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    // Reads dropped unrun: a layer region's bytes will not come.
+    for request in lane
+        .unsubmitted
+        .iter()
+        .chain(lane.held.iter())
+        .filter_map(|c| match c {
+            Command::Read(r) => Some(r),
+            _ => None,
+        })
+        // (Not the reads running: they end through `complete`.)
+        .chain(
+            lane.reads
+                .iter()
+                .filter(|(seq, _)| !lane.running.contains(seq))
+                .map(|(_, r)| r),
+        )
+        .filter(|r| r.options & PAGE_DESTINATION == 0)
+    {
+        victory_gpu::mips_hooks::landed(
+            request.destination as usize,
+            request.destination_size as usize,
+            false,
+        );
+    }
     lane.unsubmitted.clear();
     lane.held.clear();
     lane.reads.clear();

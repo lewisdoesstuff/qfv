@@ -1491,7 +1491,8 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
                 e.height,
                 t.texture().format.as_raw()
             ),
-            crate::vk_tex::TexKey::Placed { address, .. } => {
+            crate::vk_tex::TexKey::Placed { address, .. }
+            | crate::vk_tex::TexKey::Handle(address) => {
                 format!(
                     "frame-{frame}-{tag}{id}-p{address:#x}-{}x{}",
                     e.width, e.height
