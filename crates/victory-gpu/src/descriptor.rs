@@ -14,6 +14,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 #[cfg(windows)]
 mod sync_thread;
+// vk-sync-page-fast: the submit thread's sync as one pipeline.
+#[cfg(all(windows, feature = "vk"))]
+mod sync_pipe;
 
 pub(crate) const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -878,7 +881,11 @@ fn sync_heaps_vk() {
     ensure_vk_sync_thread();
     crate::sync_join::register_mem_runner();
     if vk_sync_bg_threads() == 0 {
-        sync_heaps_vk_with(sync_threads());
+        if sync_pipe::on() {
+            sync_pipe::run(None, sync_threads());
+        } else {
+            sync_heaps_vk_with(sync_threads());
+        }
         return;
     }
     let t_bg = std::time::Instant::now();
@@ -892,6 +899,17 @@ fn sync_heaps_vk() {
     };
     BG_SPLIT[0].fetch_add(t_bg.elapsed().as_nanos() as u64, Relaxed);
     let threads = sync_threads();
+    if sync_pipe::on() {
+        BG_WAIT_NS.fetch_add(t_bg.elapsed().as_nanos() as u64, Relaxed);
+        if active_batch.is_some() {
+            BG_SPLIT[3].fetch_add(1, Relaxed);
+        }
+        sync_pipe::run(active_batch, threads);
+        let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.submit_waiting = false;
+        BG_SYNC.wake_bg.notify_all();
+        return;
+    }
     // vk-sync-contention-opt: the own take first, while the bg workers drain.
     // The order every page is synced in stays: the batch's pages (taken
     // before) are all done before any page of the own take is looked at, and
@@ -1091,6 +1109,14 @@ fn push_retries(heaps: &[(u64, u64, usize)], work: &mut Vec<SyncPage>) {
 /// The written ranges of every claimed heap in `heaps`, as pages.
 #[cfg(all(windows, feature = "vk"))]
 fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
+    take_own_pages_parts(heaps, true, true)
+}
+
+/// [`take_own_pages`]'s parts (vk-sync-page-fast's pipeline takes them
+/// apart): `cpu`, the memory engine's CPU watches; `ring`, the ring's write
+/// watch and the kernel write watches of the other heaps.
+#[cfg(all(windows, feature = "vk"))]
+fn take_own_pages_parts(heaps: &[(u64, u64, usize)], cpu: bool, ring: bool) -> Vec<SyncPage> {
     let mut work: Vec<SyncPage> = Vec::new();
     let mut cpu_writes: Vec<victory_mem::Range> = Vec::new();
     for &(start, end, at) in heaps.iter() {
@@ -1108,6 +1134,7 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
         // engine's CPU watch (vk-mem WP-M19).
         let t_part = std::time::Instant::now();
         let ranges: Vec<(usize, usize, u8)> = match &heap.written {
+            Some(_) if !ring => Vec::new(),
             Some(written) => {
                 let r = written
                     .take(start as usize, end as usize)
@@ -1122,11 +1149,13 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
             }
             None => {
                 cpu_writes.clear();
-                let took = crate::vkdesc::take_cpu_writes(at, &mut cpu_writes);
-                TAKE_SPLIT[1].fetch_add(
-                    t_part.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                let took = cpu && crate::vkdesc::take_cpu_writes(at, &mut cpu_writes);
+                if cpu {
+                    TAKE_SPLIT[1].fetch_add(
+                        t_part.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 let mut out: Vec<(usize, usize, u8)> = if !took {
                     Vec::new()
                 } else {
@@ -1147,7 +1176,7 @@ fn take_own_pages(heaps: &[(u64, u64, usize)]) -> Vec<SyncPage> {
                 // query hardware PTE dirty pages on the ring overlap via
                 // `GetWriteWatch` so dynamic descriptor writes in the ring are
                 // mirrored with zero SEH faults!
-                if let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() {
+                if ring && let Some((r_start, r_end)) = crate::vram_home::vk_ring_bounds() {
                     let o_from = (start as usize).max(r_start);
                     let o_to = (end as usize).min(r_end);
                     if o_from < o_to {
@@ -1245,6 +1274,13 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
         );
     }
     let pages_ns = t_pages.elapsed().as_nanos() as u64;
+    sync_split_line(take_ns, pages_ns, work.len());
+}
+
+/// The sync's 10 s lines: a sync's take and pages (wall ns) and its page
+/// count go into them.
+#[cfg(all(windows, feature = "vk"))]
+fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
     {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static TAKE: AtomicU64 = AtomicU64::new(0);
@@ -1254,7 +1290,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         TAKE.fetch_add(take_ns, Relaxed);
         PAGES.fetch_add(pages_ns, Relaxed);
-        NPAGES.fetch_add(work.len() as u64, Relaxed);
+        NPAGES.fetch_add(npages as u64, Relaxed);
         if let Ok(mut g) = LAST.try_lock() {
             let now = std::time::Instant::now();
             if g.is_none_or(|t| now.duration_since(t).as_secs() >= 10)
@@ -1295,6 +1331,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 let ts: [u64; 5] = std::array::from_fn(|i| TAKE_SPLIT[i].swap(0, Relaxed));
                 let ps: [u64; 8] = std::array::from_fn(|i| PAR_SPLIT[i].swap(0, Relaxed));
                 let jn = crate::sync_join::counts();
+                let pp = sync_pipe::counts();
                 let cw = victory_mem::Engine::take_cpu_split();
                 tracing::info!(
                     take_split = %format_args!(
@@ -1318,7 +1355,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                         cw[5]
                     ),
                     par_split = %format_args!(
-                        "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms own_pages=cpu:{}/ring:{}/early:{}",
+                        "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms own_pages=cpu:{}/ring:{}/early:{} pipe={}/{:.0}ms/cpu_take={:.0}ms/idle={:.0}ms",
                         ps[PS_OWN] as f64 / 1e6,
                         ps[PS_CYC] as f64 / 1e6,
                         ps[PS_BG] as f64 / 1e6,
@@ -1332,7 +1369,11 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                         jn[2] as f64 / 1e6,
                         OWN_SRC[0].swap(0, Relaxed),
                         OWN_SRC[1].swap(0, Relaxed),
-                        OWN_SRC[2].swap(0, Relaxed)
+                        OWN_SRC[2].swap(0, Relaxed),
+                        pp[0],
+                        pp[1] as f64 / 1e6,
+                        pp[2] as f64 / 1e6,
+                        pp[3] as f64 / 1e6
                     ),
                     "vk sync_heaps_vk take/threads (10 s totals)"
                 );
