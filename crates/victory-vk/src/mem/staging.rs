@@ -21,6 +21,15 @@
 //! then the image copy's reads; run 1890's PCIe TX tracked upload volume).
 //! `VICTORY_VK_DETILE_VRAM=0` turns it off; `VICTORY_VK_DETILE_VRAM_MB`
 //! (default 128) caps its slabs. A refusal there falls back to an up piece.
+//!
+//! **Card slabs are small** (vk-submit-pace-and-detile, 12-10;
+//! `VICTORY_VK_DETILE_SLAB_MB`, default 16): a slab is reused only once
+//! every piece in it has passed, and the house pan moves ~70 MB of detile
+//! rows a frame (8 GB / 10 s at ~11 fps, run 1916). With the ring's 64 MB
+//! slabs the 128 MB cap was two slabs, each held by its newest piece, and
+//! 2,600-8,600 pieces a 10 s window fell back to system memory. Eight
+//! 16 MB slabs turn over as each eighth of the stream passes, in the same
+//! video memory.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -76,7 +85,7 @@ pub fn detile_vram() -> bool {
 }
 
 /// Bytes the `Card` direction may hold (`VICTORY_VK_DETILE_VRAM_MB`, 128).
-fn card_cap() -> u64 {
+pub(crate) fn card_cap() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("VICTORY_VK_DETILE_VRAM_MB")
@@ -87,9 +96,31 @@ fn card_cap() -> u64 {
     })
 }
 
+/// Bytes of one `Card` slab (`VICTORY_VK_DETILE_SLAB_MB`, 16; at most the
+/// cap). A piece bigger than this goes to an up piece ([`CARD_BIG`]).
+pub(crate) fn card_slab() -> u64 {
+    static SLAB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SLAB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VK_DETILE_SLAB_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(16)
+            .max(1);
+        (mb << 20).min(card_cap().max(1 << 20))
+    })
+}
+
+/// The most `Card` slabs (the cap over the slab size, 1..=256).
+fn card_slabs() -> usize {
+    (card_cap() / card_slab()).clamp(1, 256) as usize
+}
+
 /// `[Card pieces taken, bytes, refusals]` (the submit line's 10 s figures).
 pub(crate) static CARD_DIAG: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `Card` pieces refused for being bigger than a card slab (the 10 s line).
+pub(crate) static CARD_BIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One mapped buffer, filled from the front by a bump pointer. Its space is
 /// reused only once no piece of it is pending (taken, or committed and not
@@ -276,11 +307,21 @@ impl StagingRing {
         })
     }
 
-    /// One device-local, unmapped buffer of `self.slab` bytes (a `Card`
+    /// Bytes of one slab of `dir`.
+    fn slab_size(&self, dir: Direction) -> u64 {
+        if dir == Direction::Card {
+            card_slab()
+        } else {
+            self.slab
+        }
+    }
+
+    /// One device-local, unmapped buffer of [`card_slab`] bytes (a `Card`
     /// slab): not host-visible memory, so no ReBAR is spent.
     fn make_card_slab(&self) -> Result<Buf> {
         let d = &self.device;
-        let bci = vk::BufferCreateInfo::default().size(self.slab).usage(
+        let size = card_slab();
+        let bci = vk::BufferCreateInfo::default().size(size).usage(
             vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::STORAGE_BUFFER
@@ -332,13 +373,13 @@ impl StagingRing {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
         // `Device::free` takes an unmapped buffer off `vram::Site::Buffer`.
-        crate::vram::made(crate::vram::Site::Buffer, self.slab);
+        crate::vram::made(crate::vram::Site::Buffer, size);
         Ok(Buf {
             buffer,
             memory,
             mapped: std::ptr::null_mut(),
             address,
-            size: self.slab,
+            size,
         })
     }
 
@@ -358,18 +399,22 @@ impl StagingRing {
     /// submissions, it never blocks a title thread. Many threads may take
     /// at once.
     pub fn take(&self, dir: Direction, len: u64, align: u64) -> Result<Staged> {
-        if len == 0 || len > self.slab {
+        let card = dir == Direction::Card;
+        let slab = self.slab_size(dir);
+        if card && len > slab {
+            CARD_BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::Exhausted("staging card piece bigger than a card slab"));
+        }
+        if len == 0 || len > slab {
             return Err(Error::Other(format!(
-                "staging piece of {len} bytes in {}-byte slabs",
-                self.slab
+                "staging piece of {len} bytes in {slab}-byte slabs"
             )));
         }
         let d = dir_index(dir);
         let align = align.max(1);
-        let card = dir == Direction::Card;
         // The `Card` direction's own cap, in slabs (at least one).
         let max_slabs = if card {
-            (card_cap() / self.slab).clamp(1, u64::from(self.max_slabs)) as usize
+            card_slabs()
         } else {
             self.max_slabs as usize
         };
@@ -393,7 +438,7 @@ impl StagingRing {
                 s.used = 0;
             }
             let off = s.used.div_ceil(align) * align;
-            if off + len <= self.slab {
+            if off + len <= slab {
                 s.used = off + len;
                 s.pending += 1;
                 spot = Some((i, off));
@@ -449,7 +494,7 @@ impl StagingRing {
         }
         let buf = &slabs[d][i].buf;
         Ok(Staged {
-            // SAFETY: `offset + len <= self.slab`, and the slab is mapped for
+            // SAFETY: `offset + len <= slab`, and the slab is mapped for
             // its whole size, so the pointer lies inside that mapping (a
             // `Card` slab is unmapped: null).
             ptr: if buf.mapped.is_null() {
@@ -625,6 +670,38 @@ mod tests {
         ring.commit(&[up.ticket, card.ticket, down.ticket], e(1));
         ring.recycle(e(1));
         assert_eq!(ring.counts()[0].0, 0);
+        ring.destroy(d);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_card_slabs_have_their_own_size_and_turn_over() {
+        // vk-submit-pace-and-detile (12-10): Card slabs are `card_slab()`
+        // bytes whatever the ring's slab; a piece bigger than one is refused
+        // (counted, `Exhausted`, so the detile falls back to an up piece);
+        // a slab whose pieces all passed starts again at its front.
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let ring = StagingRing::new(d, 1 << 20, 2).unwrap();
+        let cs = super::card_slab();
+        let big0 = super::CARD_BIG.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            ring.take(Direction::Card, cs + 1, 256),
+            Err(Error::Exhausted(_))
+        ));
+        assert!(super::CARD_BIG.load(std::sync::atomic::Ordering::Relaxed) > big0);
+        let a = ring.take(Direction::Card, cs / 2, 256).unwrap();
+        let b = ring.take(Direction::Card, cs / 2, 256).unwrap();
+        assert_eq!(a.buffer, b.buffer, "two halves share a card slab");
+        assert_eq!((a.offset, b.offset), (0, cs / 2));
+        // Full: the next piece needs a second slab (the cap permitting).
+        let c = ring.take(Direction::Card, 4096, 256).unwrap();
+        assert_ne!(c.buffer, a.buffer);
+        ring.commit(&[a.ticket, b.ticket, c.ticket], e(1));
+        ring.recycle(e(1));
+        let again = ring.take(Direction::Card, 4096, 256).unwrap();
+        assert_eq!((again.buffer, again.offset), (a.buffer, 0));
+        ring.cancel(&[again.ticket]);
         ring.destroy(d);
         k.vvl_check().unwrap();
     }
