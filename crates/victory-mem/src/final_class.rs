@@ -92,6 +92,13 @@ pub enum Source {
     Fread = 3,
     /// A DirectStorage request into plain (not physical) memory.
     DirectStorage = 4,
+    /// The title's streaming pager placed a resource whose physical chunks
+    /// hold the unit (`finals.rs`, [`crate::finals::Class::Streamed`]).
+    Streamed = 5,
+    /// The title closed a write lock on (or created with initial data) a
+    /// buffer of its write-combined heap holding the unit (`finals.rs`,
+    /// [`crate::finals::Class::WcHeap`]).
+    WcHeap = 6,
 }
 
 impl Source {
@@ -103,6 +110,17 @@ impl Source {
         Source::DirectStorage,
     ];
 
+    /// Every source, the title-hook classes' too (counters).
+    pub const EVERY: [Source; 7] = [
+        Source::Other,
+        Source::ReadFile,
+        Source::ReadAsync,
+        Source::Fread,
+        Source::DirectStorage,
+        Source::Streamed,
+        Source::WcHeap,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Source::Other => "other",
@@ -110,6 +128,8 @@ impl Source {
             Source::ReadAsync => "async",
             Source::Fread => "fread",
             Source::DirectStorage => "dstorage",
+            Source::Streamed => "streamed",
+            Source::WcHeap => "wcheap",
         }
     }
 
@@ -195,10 +215,13 @@ pub fn whole_unit_mask(offset: u32, len: u32) -> u16 {
 }
 
 /// One page's final state: units waiting for their push, and units final.
+/// `hooked`: of those, the units a title hook made final or pending
+/// (`finals.rs`: the title said so, no fault heuristic).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FinalUnits {
     pub pending: u16,
     pub fin: u16,
+    pub hooked: u16,
 }
 
 impl FinalUnits {
@@ -216,12 +239,29 @@ impl FinalUnits {
         now
     }
 
+    /// A title hook says `units` are final now (their card bytes are
+    /// current: nothing waits to be pushed for them).
+    pub fn mark_hooked_now(&mut self, units: u16) {
+        self.fin |= units;
+        self.pending &= !units;
+        self.hooked |= units;
+    }
+
+    /// A title hook says `units` are final once their pending bytes are
+    /// pushed (they are open: written since their last push).
+    pub fn mark_hooked_pending(&mut self, units: u16) {
+        let new = units & !self.fin;
+        self.pending |= new;
+        self.hooked |= units;
+    }
+
     /// The generation of `units` ended (claimed, refetched, re-uploaded):
     /// neither pending nor final. Returns the units that were final.
     pub fn reset(&mut self, units: u16) -> u16 {
         let was = self.fin & units;
         self.fin &= !units;
         self.pending &= !units;
+        self.hooked &= !units;
         was
     }
 
@@ -247,6 +287,10 @@ pub struct Violation {
     /// beside it), and units of the page final now.
     pub page_faults: u16,
     pub page_final: u16,
+    /// Units of the page armed (write-guarded) when the change was found:
+    /// an armed final unit that changed was written by something no guard
+    /// sees (not a title store).
+    pub page_armed: u16,
 }
 
 /// What the verifier found at one comparison.
@@ -460,7 +504,8 @@ mod tests {
             f,
             FinalUnits {
                 pending: 0b0110,
-                fin: 0
+                fin: 0,
+                hooked: 0,
             }
         );
         // A push of other units changes nothing.
@@ -471,7 +516,8 @@ mod tests {
             f,
             FinalUnits {
                 pending: 0b0100,
-                fin: 0b0010
+                fin: 0b0010,
+                hooked: 0,
             }
         );
         // Marking a final unit again keeps it final, not pending.
@@ -485,7 +531,8 @@ mod tests {
             f,
             FinalUnits {
                 pending: 0,
-                fin: 0b0100
+                fin: 0b0100,
+                hooked: 0,
             }
         );
         // Freed: all of it.

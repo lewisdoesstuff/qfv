@@ -132,6 +132,7 @@ fn report_final_violations(engine: &victory_mem::Engine) {
                 rounds_final = v.age,
                 page_faulted = format_args!("{:#06x}", v.page_faults),
                 page_final = format_args!("{:#06x}", v.page_final),
+                page_armed = format_args!("{:#06x}", v.page_armed),
                 "final class VIOLATION: a final unit changed after its upload; back on the guarded path (VICTORY_VK_FINAL_CHECK)"
             );
         }
@@ -158,6 +159,8 @@ fn report_final_violations(engine: &victory_mem::Engine) {
             final_view_ended = g.final_view_ended,
             final_skipped_pinned = g.final_skipped_pinned,
             by_source = %engine.final_sources(),
+            hooked_faults = g.final_hooked_faults,
+            finals = %engine.finals.report(),
             units_compared = compared,
             violations = total,
             "final class check (10 s; violations must stay 0)"
@@ -1486,7 +1489,8 @@ impl MemRelease {
         REL_SUB_NS[0].fetch_add(t_arm.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // VICTORY_VK_FINAL_CHECK: the final class's verifier (victory-mem
         // `final_class.rs`), outside the arm's time.
-        if victory_mem::final_class::final_chunks_on() && victory_mem::final_class::final_check_on()
+        if (victory_mem::final_class::final_chunks_on() || victory_mem::finals::hooked_on())
+            && victory_mem::final_class::final_check_on()
         {
             engine.check_final();
             report_final_violations(engine);

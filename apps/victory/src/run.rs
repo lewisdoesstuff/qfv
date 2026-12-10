@@ -281,6 +281,9 @@ pub fn run(
                 victory_gpu::writeback::said_hooked(&format!("inlined {i} at {at:#x}: {done:?}"));
             }
         }
+        // The title's statements of final memory (streamed chunks, the
+        // write-combined heap; VICTORY_VK_STREAMED_FINALS / _WCHEAP_FINALS).
+        victory_hle::modules::xmem::finals::install(image.base(), size, hash.as_str());
         victory_gpu::limiter::note_base(image.base());
         // The title's frame-latency limiter (VICTORY_TITLE_FRAMES; a
         // measurement).

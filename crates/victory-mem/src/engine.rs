@@ -97,6 +97,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 mod census;
+mod finals_hook;
 mod gpu_read;
 mod tex_bypass;
 pub use census::BackedCensus;
@@ -498,7 +499,7 @@ fn ends_final(producer: Producer) -> bool {
     !matches!(
         producer,
         Producer::Guard | Producer::XmemMap | Producer::XmemRemap
-    ) && crate::final_class::final_chunks_on_or_test()
+    ) && (crate::final_class::final_chunks_on_or_test() || crate::finals::hooked_on())
 }
 
 /// A kernel write into title memory under way (WP-M20e;
@@ -681,8 +682,11 @@ pub struct Engine {
     final_violations: Mutex<Vec<crate::final_class::Violation>>,
     /// Per `final_class::Source`: units its writes made final-pending, and
     /// units it filled whole that its source kept from the class.
-    final_by_source: [StdAtomicU64; 5],
-    final_skipped_source: [StdAtomicU64; 5],
+    final_by_source: [StdAtomicU64; 7],
+    final_skipped_source: [StdAtomicU64; 7],
+    /// Title-stated final ranges (`finals.rs`: the streaming pager's
+    /// chunks, the write-combined heap's buffers).
+    pub finals: crate::finals::Registry,
     /// Roadmap B3's state and counters (`engine/tex_bypass.rs`).
     tex_bypass: tex_bypass::TexBypass,
     /// T3.2: the class A named meter and the class C texture refresh
@@ -824,6 +828,7 @@ impl Engine {
             final_violations: Mutex::new(Vec::new()),
             final_by_source: Default::default(),
             final_skipped_source: Default::default(),
+            finals: Default::default(),
             tex_bypass: Default::default(),
             gpu_read: Default::default(),
         }
@@ -889,6 +894,11 @@ impl Engine {
         if ends_final(producer) {
             let runs = self.class_b_runs(&[range]);
             self.guards.end_final_runs(&runs);
+            // A title-stated final range our write touches ends whole
+            // (`finals.rs`; either pager window).
+            if self.finals.live() != 0 {
+                self.finals_written(range.start, range.len());
+            }
         }
         self.with_ranges(|t| self.log.record(t, &self.pages, range, producer))
     }
@@ -908,7 +918,9 @@ impl Engine {
     /// three violations from writes told ~50 ms after they landed, two
     /// verifier rounds). Returns the units that were final or pending.
     pub fn will_write_phys(&self, runs: &[PhysRange]) -> u64 {
-        if runs.is_empty() || !crate::final_class::final_chunks_on_or_test() {
+        if runs.is_empty()
+            || !(crate::final_class::final_chunks_on_or_test() || crate::finals::hooked_on())
+        {
             return 0;
         }
         self.guards.view_will_write(runs)
@@ -1608,6 +1620,7 @@ impl Engine {
             let va = self.pages.aliases(page).first().copied();
             let origin = locked(&self.final_check).take_origin(page, u);
             let (page_faults, page_final) = self.guards.final_page_state(page);
+            let page_armed = self.guards.armed_mask(page);
             found.push(crate::final_class::Violation {
                 page,
                 unit: u,
@@ -1617,6 +1630,7 @@ impl Engine {
                 age: origin.map_or(0, |o| o.1),
                 page_faults,
                 page_final,
+                page_armed,
             });
             let ops = self.guards.unfinal(page, 1 << u);
             if let Some(protector) = self.protector.get() {
@@ -2693,7 +2707,7 @@ impl Engine {
     pub fn final_sources(&self) -> String {
         use crate::final_class::Source;
         let mut out = String::new();
-        for s in Source::ALL {
+        for s in Source::EVERY {
             let made = self.final_by_source[s as usize].load(std::sync::atomic::Ordering::Relaxed);
             let skipped =
                 self.final_skipped_source[s as usize].load(std::sync::atomic::Ordering::Relaxed);

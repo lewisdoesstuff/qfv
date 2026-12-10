@@ -33,6 +33,9 @@ pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+/// The title's statements of final memory (streamed chunks, the write-combined heap).
+#[cfg(windows)]
+pub mod streamed_wcheap_hooks;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
