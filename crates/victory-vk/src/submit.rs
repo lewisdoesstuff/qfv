@@ -801,11 +801,13 @@ struct ExecInner {
     staging: Option<Arc<crate::mem::staging::StagingRing>>,
     /// The latest epoch an execution of it signalled (`None`: never ran).
     last: Mutex<Option<GpuEpoch>>,
-    /// Per queue: the last timeline value whose submission carried one of
-    /// its command buffers (0: none). Without `SIMULTANEOUS_USE`
+    /// Per segment (command buffer), per queue: the last timeline value
+    /// whose submission carried it (0: none). Without `SIMULTANEOUS_USE`
     /// ([`crate::list::simultaneous_use`]) a command buffer must not be
-    /// handed again before that value completes (`Shared::release`).
-    pend: [AtomicU64; 3],
+    /// handed again before that value completes (`Shared::release`). Per
+    /// segment, not per list: run 1910 waited ~2x a frame for an earlier
+    /// segment of the *same* execution (another command buffer).
+    pend: Box<[[AtomicU64; 3]]>,
     /// Per queue: the value reserved for its last segment by its latest
     /// execution there (`Submitter::execute`): a later execution on the same
     /// queue is held until it completes ([`Cond::Done`]).
@@ -1727,7 +1729,7 @@ impl Shared {
                 let sg = &exec.rec().segments[seg];
                 writes = !sg.writes.is_empty();
                 if !sim {
-                    for (n, v) in need.iter_mut().zip(&exec.0.pend) {
+                    for (n, v) in need.iter_mut().zip(&exec.0.pend[seg]) {
                         *n = (*n).max(v.load(Ordering::Acquire));
                     }
                     if batch_cbs.contains(&sg.cb) {
@@ -1816,8 +1818,8 @@ impl Shared {
         let last = b.items[b.items.len() - 1].item.value;
         debug_assert_eq!(st.sent[qi], last);
         for p in &b.items {
-            if let Work::Segment { list, .. } = p.item.work {
-                st.lists[&list].rec.0.pend[qi].fetch_max(p.item.value, Ordering::AcqRel);
+            if let Work::Segment { list, seg } = p.item.work {
+                st.lists[&list].rec.0.pend[seg][qi].fetch_max(p.item.value, Ordering::AcqRel);
             }
         }
         if prep_wrote {
@@ -2300,13 +2302,14 @@ impl Submitter {
         rec: Recorded,
         keep: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Executable {
+        let pend = (0..rec.segments.len()).map(|_| Default::default()).collect();
         Executable(Arc::new(ExecInner {
             rec: Some(rec),
             keep,
             arenas: self.sh.arenas.clone(),
             staging: self.sh.staging.get().cloned(),
             last: Mutex::new(None),
-            pend: Default::default(),
+            pend,
             resv: Default::default(),
         }))
     }
@@ -3637,6 +3640,26 @@ mod tests {
         assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
         wait_until("the executions' holds go", || ex.holders() == 1);
         drop(ex);
+        // A later segment of one execution released while an earlier one
+        // (another command buffer) is still pending: no host wait (run 1910).
+        let (gate, _) = r.at(10);
+        let w = ValueWait {
+            address: gate,
+            comparison: 3,
+            reference: 1,
+            wide: false,
+        };
+        let none = &|_: vk::CommandBuffer| {};
+        let two = r.list(dev, vec![(None, vec![], &fill), (Some(w), vec![], none)]);
+        let waits0 = SIM_DIAG[0].load(Ordering::Relaxed);
+        let et = r.s.submit(dev, QueueKind::Graphics, vec![two], 0).unwrap();
+        r.set(10, 1);
+        assert!(r.h.wait_epoch(et, 5 * SECOND).unwrap());
+        assert_eq!(
+            SIM_DIAG[0].load(Ordering::Relaxed),
+            waits0,
+            "no wait for another segment of the same execution"
+        );
         // Merging: four one-segment lists with no wait (the second writes a
         // value, so it keeps its own signal); everything runs, in order.
         let none = &|_: vk::CommandBuffer| {};
