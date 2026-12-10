@@ -633,18 +633,58 @@ fn pace_limit_ns() -> u64 {
     })
 }
 
-/// `VICTORY_VK_MERGE_INFOS=1`: runs of items share one submit info
-/// (`Shared::release`). Off by default: runs 1902/1904 (12-10) cut the
-/// infos ~4x and `qsub_call_ms` by about half, but frames got slower
-/// (house-fast 99-146 ms against 83-88; pres_khr 2.0-2.6 s / 10 s) and
-/// the picture wrong (magenta tints, 1902; other lighting, 1904): the
-/// per-info signal's drain is what orders lists the title leaves without
-/// a barrier across an ExecuteCommandLists boundary, and a cross-queue
-/// wait on an item's own value then waits for the whole run.
+/// `VICTORY_VK_MERGE_INFOS` (on by default, `=0` off): runs of items share
+/// one submit info (`Shared::release`). Runs 1902/1904 (12-10, no barrier)
+/// cut the infos ~4x but the picture went wrong (magenta tints, 1902; other
+/// lighting, 1904): the per-info signal's drain is what orders lists the
+/// title leaves without a barrier across an ExecuteCommandLists boundary.
+/// With the reused barrier between merged items (`merge_barrier`, run 1977,
+/// same exe as 1987): infos 47.2k -> 15.5k / 10 s, `qsub_call_ms` 1676 ->
+/// 1111 (with the borderless window 669, run 1983), house-fast 70.6/68.0
+/// against 72.8/71.6, house-still 37.1 against 37.0, picture as 1987, no
+/// device loss. Only the waits that name an item's own value keep its
+/// signal (`closes_prev`), so no cross-queue wait waits for a whole run.
 fn merge_infos() -> bool {
+    #[cfg(test)]
+    if tests::FORCE_MERGE.load(Ordering::Relaxed) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MERGE_INFOS").map_or(true, |v| v != "0"))
 }
+
+/// Where a merged run (`merge_infos`) puts a full barrier between its items
+/// (`VICTORY_VK_MERGE_BARRIER`): the per-info signal it replaces drained the
+/// queue and flushed caches between them, and the title leaves some lists
+/// unordered across an ExecuteCommandLists boundary that relied on it (runs
+/// 1902/1904: magenta, other lighting). The barrier is one pre-recorded
+/// `SIMULTANEOUS_USE` command buffer (`Shared::merge_bar`), so it costs no
+/// recording and no driver submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeBar {
+    /// `0`: none (the 1902/1904 picture).
+    Off,
+    /// `list`: only where a new list (or a non-list item) starts; segments
+    /// of one list stay unordered as the title recorded them.
+    List,
+    /// `1`/`all` (default): before every merged item, as the signals were.
+    All,
+}
+
+fn merge_barrier() -> MergeBar {
+    static M: std::sync::OnceLock<MergeBar> = std::sync::OnceLock::new();
+    *M.get_or_init(
+        || match std::env::var("VICTORY_VK_MERGE_BARRIER").as_deref() {
+            Ok("0") | Ok("off") => MergeBar::Off,
+            Ok("list") => MergeBar::List,
+            _ => MergeBar::All,
+        },
+    )
+}
+
+/// Barriers put between merged items (`merge_barrier`), and the items
+/// merged into an earlier info (signals saved).
+static MERGE_DIAG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// T1.4: ns `Backend::present` waited, before its acquire, for the previous
 /// present to return on the `vk-present` thread (the title-side hand-off;
 /// 0 with the thread off; `Submitter::wait_presents_issued`).
@@ -785,6 +825,12 @@ fn maybe_log_submit_sub() {
                 qsub_items = %format_args!("{}/{}/{}", qn[0][3], qn[1][3], qn[2][3]),
                 run_item_n = %format_args!("{}/{}/{}", rn[0], rn[1], rn[2]),
                 merge_infos = merge_infos(),
+                merge_bar = %format_args!(
+                    "{:?} n={} merged={}",
+                    merge_barrier(),
+                    MERGE_DIAG[0].swap(0, Ordering::Relaxed),
+                    MERGE_DIAG[1].swap(0, Ordering::Relaxed)
+                ),
                 simultaneous_use = crate::list::simultaneous_use(),
                 sim_wait_n = sd[0],
                 sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
@@ -1119,6 +1165,10 @@ struct Shared {
     /// `completed` query; `SubmitHandle::reached` reads it lock-free).
     done: [AtomicU64; 3],
     scratch: Arc<Mutex<Vec<Scratch>>>,
+    /// The merged runs' barrier (`merge_barrier`): its pool and one command
+    /// buffer recorded once with `SIMULTANEOUS_USE` (every queue is of one
+    /// family), made at the first merge; `None` if that failed (no merging).
+    merge_bar: std::sync::OnceLock<Option<(vk::CommandPool, vk::CommandBuffer)>>,
     stop: AtomicBool,
     /// Value waits on a fence's address read its slot (core review L6c).
     slab: Arc<FenceSlab>,
@@ -1389,6 +1439,54 @@ impl Shared {
             cbs: Vec::new(),
             used: 0,
         })
+    }
+
+    /// The merged runs' barrier command buffer ([`MergeBar`]), made once:
+    /// `ALL_COMMANDS`/`MEMORY_WRITE` -> `ALL_COMMANDS`/`MEMORY_READ |
+    /// MEMORY_WRITE`, begun `SIMULTANEOUS_USE` so any number of pending
+    /// submissions (on any queue: one family) may carry it, several times
+    /// each. `None` if it could not be made (the caller does not merge).
+    fn merge_bar(&self) -> Option<vk::CommandBuffer> {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let made = self.merge_bar.get_or_init(|| {
+            let d = &self.dev.device;
+            let ci = vk::CommandPoolCreateInfo::default().queue_family_index(self.queues.family);
+            // SAFETY: valid create info; destroyed by `Submitter::destroy`.
+            let pool = unsafe { d.create_command_pool(&ci, None) }.ok()?;
+            let make = || -> Result<vk::CommandBuffer> {
+                let ai = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: our pool, used here once.
+                let cb = unsafe { d.allocate_command_buffers(&ai) }
+                    .map_err(|r| Error::vk("vkAllocateCommandBuffers (merge barrier)", r))?[0];
+                let bi = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+                // SAFETY: fresh.
+                unsafe { d.begin_command_buffer(cb, &bi) }
+                    .map_err(|r| Error::vk("vkBeginCommandBuffer (merge barrier)", r))?;
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                    (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+                );
+                end(d, cb)?;
+                Ok(cb)
+            };
+            match make() {
+                Ok(cb) => Some((pool, cb)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "vk: no merge barrier; submit infos stay unmerged");
+                    // SAFETY: nothing of it was submitted.
+                    unsafe { d.destroy_command_pool(pool, None) };
+                    None
+                }
+            }
+        });
+        made.map(|(_, cb)| cb)
     }
 
     fn retire_scratch(&self, s: Scratch, after: GpuEpoch) {
@@ -1852,7 +1950,7 @@ impl Shared {
             signals.push(s);
         }
         // vk-submit-gpu-bubble (12-10): the infos. With `VICTORY_VK_MERGE_INFOS=1`
-        // (off by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
+        // (on by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
         // signals only its last item's value: each signal is a driver-side
         // fence and a drain of the queue before it, and a batch had one per
         // item (a list segment, a fence store, a flip). A timeline wait for an
@@ -1876,8 +1974,21 @@ impl Shared {
         // completes (`sim_split`). Every wait is on a value Vulkan has (an
         // earlier submission, whose waits were on values Vulkan had), so it
         // ends without the title or the submitter.
+        //
+        // vk-submit-merge (12-10): a merged item goes behind a full barrier
+        // (`merge_barrier`, default before every merged item): the drain and
+        // cache flush its own signal gave, without the driver submission.
         let sim = crate::list::simultaneous_use();
-        let merge = merge_infos();
+        let bar_mode = merge_barrier();
+        let bar_cb = if merge_infos() && bar_mode != MergeBar::Off {
+            self.merge_bar()
+        } else {
+            None
+        };
+        let merge = merge_infos() && (bar_mode == MergeBar::Off || bar_cb.is_some());
+        // Per item: the barrier goes before its command buffers.
+        let mut bar = vec![false; b.items.len()];
+        let mut prev_work: Option<Work> = None;
         // (first item, last item) per info; the info index where each
         // `vkQueueSubmit2` starts.
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(b.items.len());
@@ -1911,12 +2022,33 @@ impl Shared {
             let starts =
                 !merge || groups.is_empty() || closes_prev || dup || present || !waits[i].is_empty();
             match groups.last_mut() {
-                Some(g) if !starts => g.1 = i,
+                Some(g) if !starts => {
+                    g.1 = i;
+                    MERGE_DIAG[1].fetch_add(1, Ordering::Relaxed);
+                    // The next segment of the list just before it continues
+                    // that list's own order (its barriers cover the earlier
+                    // segments: submission order spans command buffers).
+                    let continues = match (prev_work, p.item.work) {
+                        (
+                            Some(Work::Segment { list: l0, seg: s0 }),
+                            Work::Segment { list: l1, seg: s1 },
+                        ) => l0 == l1 && s1 == s0 + 1,
+                        _ => false,
+                    };
+                    bar[i] = match bar_mode {
+                        MergeBar::Off => false,
+                        MergeBar::All => true,
+                        MergeBar::List => !continues,
+                    };
+                }
                 _ => groups.push((i, i)),
             }
             closes_prev = i == 0 || present || writes || matches!(p.item.work, Work::Signal { .. });
+            prev_work = Some(p.item.work);
         }
         chunk_at.push(groups.len());
+        let bar_info = bar_cb.map(|cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb));
+        MERGE_DIAG[0].fetch_add(bar.iter().filter(|&&x| x).count() as u64, Ordering::Relaxed);
         if !sim {
             self.wait_pending(need)?;
         }
@@ -1925,7 +2057,16 @@ impl Shared {
             let gs = &groups[chunk_at[c]..chunk_at[c + 1]];
             let gcbs: Vec<Vec<vk::CommandBufferSubmitInfo>> = gs
                 .iter()
-                .map(|&(a, z)| (a..=z).flat_map(|i| cbs[i].iter().copied()).collect())
+                .map(|&(a, z)| {
+                    (a..=z)
+                        .flat_map(|i| {
+                            bar_info
+                                .filter(|_| bar[i])
+                                .into_iter()
+                                .chain(cbs[i].iter().copied())
+                        })
+                        .collect()
+                })
                 .collect();
             let infos: Vec<vk::SubmitInfo2> = gs
                 .iter()
@@ -2350,6 +2491,7 @@ impl Submitter {
             sent_now: Default::default(),
             done: Default::default(),
             scratch: Arc::new(Mutex::new(Vec::new())),
+            merge_bar: std::sync::OnceLock::new(),
             stop: AtomicBool::new(false),
             slab: deps.slab,
             staging: std::sync::OnceLock::new(),
@@ -2857,6 +2999,10 @@ impl Submitter {
         for s in std::mem::take(&mut *lock(&sh.scratch)) {
             // SAFETY: idle (waited above); the pool owns its buffers.
             unsafe { dev.device.destroy_command_pool(s.pool, None) };
+        }
+        if let Some(Some((pool, _))) = sh.merge_bar.get() {
+            // SAFETY: idle (waited above); the pool owns the barrier's buffer.
+            unsafe { dev.device.destroy_command_pool(*pool, None) };
         }
         for t in &sh.tl {
             // SAFETY: ours; idle.
@@ -3868,6 +4014,92 @@ mod tests {
             assert_eq!(infos, items);
         }
         dev.free(&big);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// Forces [`merge_infos`] on for the merged-run test (card tests run one
+    /// at a time, `--test-threads=1`).
+    pub(super) static FORCE_MERGE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[test]
+    fn vk_gpu_merged_items_run_behind_the_merge_barrier() {
+        // vk-submit-merge (12-10): lists that share one VkSubmitInfo2 are
+        // ordered by the reused barrier between them. A list that copies what
+        // the list before it filled, with no barrier of its own (as the title
+        // leaves lists across an ExecuteCommandLists boundary), reads the
+        // fill; the barrier's one command buffer (SIMULTANEOUS_USE) goes in a
+        // submission several times and in several submissions; VVL (with
+        // `VICTORY_VK_VVL_SYNC=1` its sync validation) finds nothing.
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if merge_barrier() == MergeBar::Off {
+            eprintln!("SKIPPED (VICTORY_VK_MERGE_BARRIER=0)");
+            return;
+        }
+        FORCE_MERGE.store(true, Ordering::Relaxed);
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        const PART: u64 = 16 << 20;
+        let src = dev
+            .buffer(
+                4 * PART,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        let sb = src.buffer;
+        let none = &|_: vk::CommandBuffer| {};
+        let bars0 = MERGE_DIAG[0].load(Ordering::Relaxed);
+        let q0: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        for round in 0..3u64 {
+            let value = 0x1000_0000 + round as u32;
+            let at = round * PART;
+            // A large fill (slow), then copies of its last word: without
+            // the barrier the copies start before the fill reaches it.
+            let fill = move |cb: vk::CommandBuffer| {
+                // SAFETY: recording; `src` lives to the end of the test.
+                unsafe { d.cmd_fill_buffer(cb, sb, at, PART, value) };
+            };
+            let copy = |word: usize| {
+                let vals = r.vals.buffer;
+                move |cb: vk::CommandBuffer| {
+                    let region = [vk::BufferCopy {
+                        src_offset: at + PART - 4,
+                        dst_offset: word as u64 * 4,
+                        size: 4,
+                    }];
+                    // SAFETY: recording; both buffers outlive the test's waits.
+                    unsafe { d.cmd_copy_buffer(cb, sb, vals, &region) };
+                    barrier(d, cb, (S::COPY, A::TRANSFER_WRITE), (S::HOST, A::HOST_READ));
+                }
+            };
+            let w0 = 20 + 2 * round as usize;
+            let (c0, c1) = (copy(w0), copy(w0 + 1));
+            let lists = vec![
+                r.list(dev, vec![(None, vec![], none)]),
+                r.list(dev, vec![(None, vec![], &fill)]),
+                r.list(dev, vec![(None, vec![], &c0)]),
+                r.list(dev, vec![(None, vec![], none)]),
+                r.list(dev, vec![(None, vec![], &c1)]),
+            ];
+            let e = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+            assert_eq!(r.get(w0), value, "round {round}: the first copy saw the fill");
+            assert_eq!(r.get(w0 + 1), value, "round {round}: the second copy saw the fill");
+        }
+        let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
+        let (infos, items) = (q1[1] - q0[1], q1[3] - q0[3]);
+        assert!(infos < items, "items share infos ({infos} for {items})");
+        let bars = MERGE_DIAG[0].load(Ordering::Relaxed) - bars0;
+        assert!(bars >= 3, "barriers between merged items ({bars})");
+        FORCE_MERGE.store(false, Ordering::Relaxed);
+        dev.free(&src);
         r.end(dev);
         k.vvl_check().unwrap();
     }

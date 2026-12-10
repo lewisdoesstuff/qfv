@@ -12034,23 +12034,39 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             right: width as i32,
             bottom: height as i32,
         };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
         // `VICTORY_WINDOW_HIDDEN=1` (`victory replay --headless`): the flips
         // go to a window never shown.
         let hidden = std::env::var_os("VICTORY_WINDOW_HIDDEN").is_some_and(|v| v == "1");
+        // `VICTORY_BORDERLESS=1` (or `VICTORY_VK_BORDERLESS=1`): a borderless
+        // popup covering the primary monitor exactly, so the driver can flip
+        // the swapchain straight to the display (independent flip) instead
+        // of DWM composing every present (10-12% of the card on house-still,
+        // Nsight 1890/1945). The flip's blit scales the source to it.
+        let borderless = ["VICTORY_BORDERLESS", "VICTORY_VK_BORDERLESS"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| v != "0" && !v.is_empty()));
+        let (style, x, y, w, h) = if borderless {
+            let (mw, mh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            (WS_POPUP, 0, 0, mw.max(1), mh.max(1))
+        } else {
+            AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+            (
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            )
+        };
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("VIctory"),
-            if hidden {
-                WS_OVERLAPPEDWINDOW
-            } else {
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE
-            },
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            if hidden { style } else { style | WS_VISIBLE },
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),
