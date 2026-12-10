@@ -13,17 +13,25 @@
 //!
 //! The rule: over a [`WINDOW_MS`] window, when the shrinks started freed at
 //! least [`MIN_FREED`] bytes and usage fell by less than a quarter of that,
-//! the pressure shrinks pause for [`PAUSE_MS`]. Never at or above
-//! [`HARD_PCT`] of the budget: there the step keeps freeing whatever it can.
+//! or at least [`MIN_SHRINKS`] shrinks started and usage fell by less than
+//! [`MIN_FELL`] (run 1873: ~1600 small shrinks a window, a few MB each, never
+//! reached the byte rule), the pressure shrinks pause for [`PAUSE_MS`].
+//! Never at or above [`HARD_PCT`] of the budget: there the step keeps
+//! freeing whatever it can.
 
 use std::sync::Mutex;
 
 /// The window over which shrinks are weighed against usage.
 pub(crate) const WINDOW_MS: u64 = 2_000;
 /// How long the pressure shrinks pause once found futile.
-pub(crate) const PAUSE_MS: u64 = 4_000;
-/// Shrinks of fewer bytes in a window are not judged.
+pub(crate) const PAUSE_MS: u64 = 8_000;
+/// Shrinks of fewer bytes in a window are not judged by bytes.
 pub(crate) const MIN_FREED: u64 = 256 << 20;
+/// Shrinks in a window that are judged by count.
+pub(crate) const MIN_SHRINKS: u64 = 200;
+/// Usage that falls by less than this over a window of [`MIN_SHRINKS`] did
+/// not see them.
+pub(crate) const MIN_FELL: u64 = 64 << 20;
 /// Usage at or above this share of the budget never pauses.
 pub(crate) const HARD_PCT: u64 = 92;
 
@@ -33,6 +41,8 @@ pub(crate) struct Calm {
     win: Option<(u64, u64)>,
     /// Bytes the window's started shrinks said they free.
     freed: u64,
+    /// Shrinks started in the window.
+    shrinks: u64,
     /// No pressure shrinks before this time.
     pause_until: u64,
     /// Pauses so far.
@@ -49,6 +59,7 @@ pub(crate) enum Verdict {
     PauseNow {
         freed: u64,
         fell: u64,
+        shrinks: u64,
     },
 }
 
@@ -57,6 +68,7 @@ impl Calm {
         Calm {
             win: None,
             freed: 0,
+            shrinks: 0,
             pause_until: 0,
             pauses: 0,
         }
@@ -80,13 +92,19 @@ impl Calm {
         if now_ms.saturating_sub(start) < WINDOW_MS {
             return Verdict::Shrink;
         }
-        let freed = self.freed;
+        let (freed, shrinks) = (self.freed, self.shrinks);
         let fell = u0.saturating_sub(usage);
         self.restart(now_ms, usage);
-        if freed >= MIN_FREED && fell < freed / 4 {
+        let by_bytes = freed >= MIN_FREED && fell < freed / 4;
+        let by_count = shrinks >= MIN_SHRINKS && fell < MIN_FELL;
+        if by_bytes || by_count {
             self.pause_until = now_ms + PAUSE_MS;
             self.pauses += 1;
-            return Verdict::PauseNow { freed, fell };
+            return Verdict::PauseNow {
+                freed,
+                fell,
+                shrinks,
+            };
         }
         Verdict::Shrink
     }
@@ -94,11 +112,13 @@ impl Calm {
     /// A pressure shrink started that frees `bytes`.
     pub(crate) fn started(&mut self, bytes: u64) {
         self.freed = self.freed.saturating_add(bytes);
+        self.shrinks += 1;
     }
 
     fn restart(&mut self, now_ms: u64, usage: u64) {
         self.win = Some((now_ms, usage));
         self.freed = 0;
+        self.shrinks = 0;
     }
 }
 
@@ -123,12 +143,13 @@ mod tests {
             c.may_shrink(2_000, u - (10 << 20), BUDGET),
             Verdict::PauseNow {
                 freed: 600 << 20,
-                fell: 10 << 20
+                fell: 10 << 20,
+                shrinks: 1
             }
         );
         assert_eq!(c.may_shrink(3_000, u, BUDGET), Verdict::Paused);
-        assert_eq!(c.may_shrink(5_999, u, BUDGET), Verdict::Paused);
-        assert_eq!(c.may_shrink(6_000, u, BUDGET), Verdict::Shrink);
+        assert_eq!(c.may_shrink(9_999, u, BUDGET), Verdict::Paused);
+        assert_eq!(c.may_shrink(10_000, u, BUDGET), Verdict::Shrink);
         assert_eq!(c.pauses, 1);
     }
 
@@ -146,6 +167,30 @@ mod tests {
         c.started(100 << 20);
         assert_eq!(c.may_shrink(4_000, 12 * GB, BUDGET), Verdict::Shrink);
         assert_eq!(c.pauses, 0);
+    }
+
+    #[test]
+    fn vk_cpu_calm_pauses_many_small_shrinks_that_move_nothing() {
+        let mut c = Calm::new();
+        let u = 12 * GB;
+        assert_eq!(c.may_shrink(0, u, BUDGET), Verdict::Shrink);
+        for _ in 0..MIN_SHRINKS {
+            c.started(256 << 10);
+        }
+        assert!(matches!(
+            c.may_shrink(2_000, u - (8 << 20), BUDGET),
+            Verdict::PauseNow {
+                shrinks: MIN_SHRINKS,
+                ..
+            }
+        ));
+        // As many that bring usage down are kept.
+        let mut c = Calm::new();
+        assert_eq!(c.may_shrink(0, u, BUDGET), Verdict::Shrink);
+        for _ in 0..MIN_SHRINKS {
+            c.started(1 << 20);
+        }
+        assert_eq!(c.may_shrink(2_000, u - MIN_FELL, BUDGET), Verdict::Shrink);
     }
 
     #[test]

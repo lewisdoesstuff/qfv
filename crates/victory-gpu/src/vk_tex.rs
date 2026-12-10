@@ -6384,8 +6384,13 @@ fn calm_allows(card: &dyn TexCard) -> bool {
     match v {
         calm::Verdict::Shrink => true,
         calm::Verdict::Paused => false,
-        calm::Verdict::PauseNow { freed, fell } => {
+        calm::Verdict::PauseNow {
+            freed,
+            fell,
+            shrinks,
+        } => {
             tracing::info!(
+                shrinks,
                 freed_mb = freed >> 20,
                 usage_fell_mb = fell >> 20,
                 usage_mb = b.device_usage >> 20,
