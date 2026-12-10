@@ -3216,9 +3216,7 @@ fn note_partial(t: &VkTexture, offered: bool, subs: u32, saved: u64, dense: u32)
     } else if dense > 0 || (!offered && tex::partial::on()) {
         t.partial_dense.fetch_add(1, Relaxed);
     }
-    TEX_HOOK_STATS
-        .part_subs
-        .fetch_add(u64::from(subs), Relaxed);
+    TEX_HOOK_STATS.part_subs.fetch_add(u64::from(subs), Relaxed);
     TEX_HOOK_STATS.part_saved.fetch_add(saved, Relaxed);
     TEX_HOOK_STATS
         .part_dense
@@ -5002,10 +5000,11 @@ impl Textures {
             }
         };
         let VisitOutcome {
-            up: tex::Uploaded {
-                not_done: rest,
-                ring_full,
-            },
+            up:
+                tex::Uploaded {
+                    not_done: rest,
+                    ring_full,
+                },
             mode,
             fresh_hashes,
             hash_skipped,
@@ -5025,9 +5024,7 @@ impl Textures {
         TEX_HOOK_STATS
             .after_copy_subs
             .fetch_add(u64::from(after_copy), Relaxed);
-        TEX_HOOK_STATS
-            .narrow_bytes
-            .fetch_add(narrow_bytes, Relaxed);
+        TEX_HOOK_STATS.narrow_bytes.fetch_add(narrow_bytes, Relaxed);
         TEX_HOOK_STATS
             .narrow_full_bytes
             .fetch_add(narrow_full_bytes, Relaxed);

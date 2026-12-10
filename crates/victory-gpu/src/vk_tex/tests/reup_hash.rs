@@ -537,7 +537,11 @@ fn the_batched_walk_hashes_and_skips_as_the_serial_one() {
     let serial = walk(false, 1, skip_scenario);
     assert_eq!(serial.1.len(), 4, "{serial:?}");
     for threads in [1, 4] {
-        assert_eq!(walk(true, threads, skip_scenario), serial, "{threads} threads");
+        assert_eq!(
+            walk(true, threads, skip_scenario),
+            serial,
+            "{threads} threads"
+        );
     }
 }
 
@@ -644,7 +648,10 @@ fn a_batch_of_many_textures_is_prepared_in_parallel_and_emitted_once() {
             for x in &xs {
                 x.last_upload_frame.store(u32::MAX, Relaxed);
             }
-            let marks: Vec<_> = xs.iter().map(|x| (x.texture_id(), sub_range(x, 0))).collect();
+            let marks: Vec<_> = xs
+                .iter()
+                .map(|x| (x.texture_id(), sub_range(x, 0)))
+                .collect();
             card.emits.lock().unwrap().clear();
             t.on_release_with(&rec(), &marks, &mut Vec::new());
             card.emits.lock().unwrap().clone()
@@ -683,7 +690,10 @@ fn a_batch_cut_by_a_full_ring_leaves_the_rest_pending() {
             })
             .collect();
         *card.ring_room.lock().unwrap() = Some(3);
-        let marks: Vec<_> = xs.iter().map(|x| (x.texture_id(), sub_range(x, 0))).collect();
+        let marks: Vec<_> = xs
+            .iter()
+            .map(|x| (x.texture_id(), sub_range(x, 0)))
+            .collect();
         t.on_release_with(&rec(), &marks, &mut Vec::new());
         let done = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
         assert_eq!(done(&card), 3, "three fit");
