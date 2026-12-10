@@ -1102,6 +1102,43 @@ impl GpuDetiler {
         }
     }
 
+    /// Binds the detile pipeline on `cb`, for [`Self::dispatch_bda_bound`]
+    /// (vk-tex-hook-round2: one bind for a batch's detiles, not one each).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch_bda`].
+    pub unsafe fn bind(&self, device: &ash::Device, cb: vk::CommandBuffer) {
+        // SAFETY: per the contract above.
+        unsafe { device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
+    }
+
+    /// [`Self::dispatch_bda`] with the pipeline already bound on `cb`
+    /// ([`Self::bind`], nothing else bound since).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch_bda`], and the pipeline is bound on `cb`.
+    pub unsafe fn dispatch_bda_bound(
+        &self,
+        device: &ash::Device,
+        cb: vk::CommandBuffer,
+        p: &GpuDetileParams,
+        src_address: u64,
+        dst_address: u64,
+    ) {
+        let [gx, gy] = p.groups();
+        // SAFETY: per the contract above.
+        unsafe {
+            device.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &p.to_bytes_bda(src_address, dst_address),
+            );
+            device.cmd_dispatch(cb, gx, gy, 1);
+        }
+    }
+
     /// # Safety
     /// No pending work uses the pipeline.
     pub unsafe fn destroy(&self, device: &ash::Device) {

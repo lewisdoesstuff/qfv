@@ -710,6 +710,201 @@ fn a_batch_cut_by_a_full_ring_leaves_the_rest_pending() {
     });
 }
 
+// ---- vk-tex-hook-round2: every turn on the pool, the emit overlapped ----
+
+/// Runs `f` with the batched walk's turns on the pool (`begin`) or only the
+/// prepares (the 12-10 batch), the card halves overlapped with the next
+/// batch or not, on `threads` threads.
+fn walk_par<R>(begin: bool, overlap: bool, threads: usize, f: impl FnOnce() -> R) -> R {
+    TEX_PAR_BEGIN_TEST.with(|c| c.set(Some(begin)));
+    TEX_EMIT_OVERLAP_TEST.with(|c| c.set(Some(overlap)));
+    let r = walk(true, threads, f);
+    TEX_PAR_BEGIN_TEST.with(|c| c.set(None));
+    TEX_EMIT_OVERLAP_TEST.with(|c| c.set(None));
+    r
+}
+
+/// Every way of running the batched walk: turns on the pool or not, emit
+/// overlapped or not, 1 or 4 threads.
+const PAR_WAYS: [(bool, bool, usize); 6] = [
+    (false, false, 4),
+    (true, false, 1),
+    (true, false, 4),
+    (true, true, 1),
+    (true, true, 4),
+    (true, true, 6),
+];
+
+/// With each texture's whole turn on the pool, the hash modes, the skips,
+/// the uploads and the streak are the serial walk's.
+#[test]
+fn the_turns_on_the_pool_hash_and_skip_as_the_serial_walk() {
+    let serial = walk(false, 1, skip_scenario);
+    assert_eq!(serial.1.len(), 4, "{serial:?}");
+    for (begin, overlap, threads) in PAR_WAYS {
+        assert_eq!(
+            walk_par(begin, overlap, threads, skip_scenario),
+            serial,
+            "begin={begin} overlap={overlap} threads={threads}"
+        );
+    }
+}
+
+/// vk-reup-narrow with the turns on the pool: the same plans reach the
+/// card (only the asked subresources' digests and stripes are copied out
+/// of the image now).
+#[test]
+fn the_turns_on_the_pool_narrow_as_the_serial_walk() {
+    if !reup_narrow_on() {
+        return;
+    }
+    let run = || {
+        let (t, card, a) = hashing();
+        card.stripe_count.store(4, Relaxed);
+        mark(&t, &a, 0);
+        mark(&t, &a, 1);
+        mark(&t, &a, 0);
+        card.digests.lock().unwrap().insert(0, 42);
+        mark(&t, &a, 0);
+        mark(&t, &a, 0);
+        mark(&t, &a, 1);
+        let narrows: Vec<Vec<u32>> = card
+            .narrows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| v.iter().map(|n| n.index).collect())
+            .collect();
+        let kept: Vec<u32> = lock(&a.texture().stripes).iter().map(|e| e.0).collect();
+        (modes(&card), narrows, uploads_to(&card, image_of(&a)), kept)
+    };
+    let serial = walk(false, 1, run);
+    for (begin, overlap, threads) in PAR_WAYS {
+        assert_eq!(
+            walk_par(begin, overlap, threads, run),
+            serial,
+            "begin={begin} overlap={overlap} threads={threads}"
+        );
+    }
+}
+
+/// More textures than a batch takes: each batch's card halves are
+/// recorded once, in walk order, whether or not they wait for the next
+/// batch's turns; every texture staged once, then skipped by its own hash.
+#[test]
+fn several_batches_are_emitted_in_order_with_or_without_the_overlap() {
+    for (begin, overlap, threads) in PAR_WAYS {
+        walk_par(begin, overlap, threads, || {
+            let (t, card) = setup();
+            card.hashing.store(true, Relaxed);
+            let n = tex_batch_max() * 2 + 22;
+            let xs: Vec<_> = (1..=n as u64)
+                .map(|k| {
+                    t.get_or_create(key(k), &plain(64, 64, RGBA8, 1), addr(k))
+                        .expect("create")
+                })
+                .collect();
+            let release = || {
+                for x in &xs {
+                    x.last_upload_frame.store(u32::MAX, Relaxed);
+                }
+                let marks: Vec<_> = xs
+                    .iter()
+                    .map(|x| (x.texture_id(), sub_range(x, 0)))
+                    .collect();
+                card.emits.lock().unwrap().clear();
+                t.on_release_with(&rec(), &marks, &mut Vec::new());
+                card.emits.lock().unwrap().clone()
+            };
+            let b = tex_batch_max();
+            assert_eq!(release(), vec![b, b, 22], "begin={begin} overlap={overlap}");
+            let staged = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
+            assert_eq!(staged(&card), n);
+            release();
+            assert_eq!(staged(&card), n, "unchanged: skipped");
+            card.digests.lock().unwrap().insert(0, 5);
+            release();
+            assert_eq!(staged(&card), 2 * n, "changed: staged again");
+            for x in &xs {
+                assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0], vec![0]]);
+            }
+            assert!(lock(&t.table).pending.is_empty());
+        });
+    }
+}
+
+/// The ring runs out while several threads take turns: what was not
+/// started, and what a refused prepare did not do, waits in `pending`; the
+/// next release with room uploads each texture exactly once overall.
+#[test]
+fn a_full_ring_under_parallel_turns_leaves_the_rest_pending_once() {
+    for (begin, overlap, threads) in PAR_WAYS {
+        walk_par(begin, overlap, threads, || {
+            let (t, card) = setup();
+            card.hashing.store(true, Relaxed);
+            let xs: Vec<_> = (1..=12)
+                .map(|n| {
+                    t.get_or_create(key(n), &plain(256, 256, RGBA8, MIPS), addr(n))
+                        .expect("create")
+                })
+                .collect();
+            *card.ring_room.lock().unwrap() = Some(3);
+            let marks: Vec<_> = xs
+                .iter()
+                .map(|x| (x.texture_id(), sub_range(x, 0)))
+                .collect();
+            t.on_release_with(&rec(), &marks, &mut Vec::new());
+            let done = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
+            assert_eq!(done(&card), 3, "three fit");
+            assert!(card.ring_refusals.load(Relaxed) >= 1);
+            assert_eq!(lock(&t.table).pending.len(), 9, "the rest wait");
+            *card.ring_room.lock().unwrap() = None;
+            t.on_release_with(&rec(), &[], &mut Vec::new());
+            assert_eq!(done(&card), 12);
+            assert!(lock(&t.table).pending.is_empty());
+            for x in &xs {
+                assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0]], "once each");
+            }
+            assert_eq!(
+                card.violations.load(Relaxed),
+                0,
+                "no card call under `table`"
+            );
+        });
+    }
+}
+
+/// A texture released between the plan and its turn is skipped (and
+/// counted) by a turn on the pool as by the serial walk.
+#[test]
+fn a_texture_released_before_its_turn_is_skipped_on_the_pool() {
+    walk_par(true, true, 4, || {
+        let (t, card) = setup();
+        card.hashing.store(true, Relaxed);
+        let known = make(&t, 1);
+        let gone = make(&t, 2);
+        let (gone_id, gone_range) = (gone.texture_id(), sub_range(&gone, 0));
+        drop(gone);
+        t.release(&key(2), || {}, || {}, || {});
+        let held = make(&t, 3);
+        t.release(&key(3), || {}, || {}, || {});
+        let dirty = [
+            (TextureId(9999), Range::new(addr(1), 16)),
+            (gone_id, gone_range),
+            (held.texture_id(), sub_range(&held, 0)),
+            (known.texture_id(), sub_range(&known, 0)),
+        ];
+        let mut uploads = Vec::new();
+        t.on_release_with(&rec(), &dirty, &mut uploads);
+        assert_eq!(
+            *card.uploads_to.lock().unwrap(),
+            vec![(image_of(&known), vec![0])]
+        );
+        let c = t.counters();
+        assert_eq!((c.hook_skips, c.hook_uploads), (3, 1));
+    });
+}
+
 /// The emit's cut: an image on the alias pool alone, the plain ones
 /// between them together, in order.
 #[test]
