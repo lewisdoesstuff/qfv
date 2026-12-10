@@ -65,6 +65,13 @@ pub(super) struct Index {
     /// Older textures found superseded at a creation, to decide (with the
     /// frame from which they may be asked: 0 at once).
     queue: Mutex<Vec<(Weak<VkTexture>, u32, bool)>>,
+    /// Wakes `vk-eager-stale` ([`Textures::start_eager_worker`]) when the
+    /// queue gets work; `worker`: that thread runs (the title entries then
+    /// leave the decisions to it).
+    wake: std::sync::Condvar,
+    pub(super) worker: AtomicBool,
+    /// Of `staled`, at the second ask.
+    pub(super) staled_retry: AtomicU64,
     /// Textures newly flagged superseded at a creation (not by the audit).
     pub(super) marked: AtomicU64,
     /// Overlaps found at creations (flagged now or already flagged).
@@ -89,6 +96,9 @@ impl Default for Index {
                 .map(|_| Mutex::new(Default::default()))
                 .collect(),
             queue: Mutex::new(Vec::new()),
+            wake: std::sync::Condvar::new(),
+            worker: AtomicBool::new(false),
+            staled_retry: AtomicU64::new(0),
             marked: AtomicU64::new(0),
             overlaps: AtomicU64::new(0),
             same_shape: AtomicU64::new(0),
@@ -197,6 +207,19 @@ impl Index {
 
     fn queue(&self, t: Weak<VkTexture>, from: u32, retry: bool) {
         lock(&self.queue).push((t, from, retry));
+        if from == 0 && self.worker.load(Relaxed) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// `vk-eager-stale`'s wait: until a decision is queued, or `max` (the
+    /// retries, due some frames on, are looked at then).
+    fn wait(&self, max: Duration) {
+        let q = lock(&self.queue);
+        if q.iter().any(|e| e.1 == 0) {
+            return;
+        }
+        let _ = self.wake.wait_timeout(q, max);
     }
 
     fn take_due(&self, frame: u32, max: usize) -> Vec<(Weak<VkTexture>, bool)> {
@@ -246,7 +269,8 @@ impl Textures {
             if old.last().is_some() {
                 continue;
             }
-            if !old.superseded.swap(true, Relaxed) {
+            let newly = !old.superseded.swap(true, Relaxed);
+            if newly {
                 self.eager.marked.fetch_add(1, Relaxed);
                 if same {
                     self.eager.same_shape.fetch_add(1, Relaxed);
@@ -260,7 +284,12 @@ impl Textures {
             // copy source, not stale already, and not flagged unslotted by
             // the audit (the hook's own stale decision takes those at their
             // next mark).
-            if old.sampled_only
+            // Asked once a flag (run 1941: queued at every overlap, the same
+            // textures were asked ~8 times each, 86% of the asks still named
+            // by a slot, ~100 ms a second of asks); one already superseded
+            // is the audit's.
+            if newly
+                && old.sampled_only
                 && !old.copy_src.load(Relaxed)
                 && !old.superseded_unslotted.load(Relaxed)
                 && !old.eager_queued.swap(true, Relaxed)
@@ -275,17 +304,17 @@ impl Textures {
     /// The stale decisions queued by [`Self::eager_supersede`], at a
     /// mutating title entry (no lock of ours or the backend's held; no
     /// release hook runs meanwhile): at most [`DECIDE_PER_ENTRY`] a call.
-    pub(crate) fn eager_decide_step(&self) {
+    pub(crate) fn eager_decide_step(&self) -> bool {
         if !self.stale_on.load(Relaxed) {
-            return;
+            return false;
         }
         let Some(card) = self.card.get() else {
-            return;
+            return false;
         };
         let frame = crate::frame::current() as u32;
         let due = self.eager.take_due(frame, DECIDE_PER_ENTRY);
         if due.is_empty() {
-            return;
+            return false;
         }
         let mut live: Vec<(Arc<VkTexture>, bool)> = Vec::with_capacity(due.len());
         for (w, retry) in due {
@@ -316,7 +345,7 @@ impl Textures {
             }
         }
         if asked.is_empty() {
-            return;
+            return true;
         }
         let keys: Vec<(TexKey, u64)> = asked
             .iter()
@@ -333,6 +362,9 @@ impl Textures {
                 self.counts.went_stale.fetch_add(1, Relaxed);
                 self.counts.stale_now.fetch_add(1, Relaxed);
                 self.eager.staled.fetch_add(1, Relaxed);
+                if *retry {
+                    self.eager.staled_retry.fetch_add(1, Relaxed);
+                }
                 card.pause_source(t.texture_id());
                 stale_ids.push(t.texture_id());
             } else {
@@ -380,6 +412,36 @@ impl Textures {
         drop(guards);
         // The Arcs go last, with nothing held (one may be the last).
         drop(live);
+        true
+    }
+}
+
+impl Textures {
+    /// Starts `vk-eager-stale`, which makes the queued stale decisions off
+    /// the title's threads and the submit pipe (run 1941: made at the title
+    /// entries, they cost ~100 ms a second there). The decision needs no
+    /// lock held and no particular thread: the stale lock is the protocol.
+    pub(crate) fn start_eager_worker(self: &Arc<Self>) -> bool {
+        if self.eager.worker.swap(true, Relaxed) {
+            return false;
+        }
+        let weak = Arc::downgrade(self);
+        let ok = std::thread::Builder::new()
+            .name("vk-eager-stale".into())
+            .spawn(move || {
+                loop {
+                    let Some(t) = weak.upgrade() else { return };
+                    t.eager.wait(Duration::from_millis(50));
+                    // Drain what is due, a batch at a time.
+                    while t.eager_decide_step() {}
+                    drop(t);
+                }
+            })
+            .is_ok();
+        if !ok {
+            self.eager.worker.store(false, Relaxed);
+        }
+        ok
     }
 }
 

@@ -2335,6 +2335,7 @@ impl TexHookStats {
         let sup_eager_mb = self.sup_eager_bytes.swap(0, Relaxed) >> 20;
         let eager = &global().eager;
         let eager_now = [
+            eager.staled_retry.load(Relaxed),
             eager.marked.load(Relaxed),
             eager.same_shape.load(Relaxed),
             eager.asked.load(Relaxed),
@@ -2342,8 +2343,8 @@ impl TexHookStats {
             eager.named.load(Relaxed),
             eager.skipped.load(Relaxed),
         ];
-        static EAGER_LAST: Mutex<[u64; 6]> = Mutex::new([0; 6]);
-        let eager_d: [u64; 6] = {
+        static EAGER_LAST: Mutex<[u64; 7]> = Mutex::new([0; 7]);
+        let eager_d: [u64; 7] = {
             let mut g = lock(&EAGER_LAST);
             let d = std::array::from_fn(|i| eager_now[i].saturating_sub(g[i]));
             *g = eager_now;
@@ -2441,16 +2442,18 @@ impl TexHookStats {
             sup_same_mb,
             sup_eager_mb,
             eager = %format_args!(
-                "on={} marked={} same={} asked={} staled={} named={} skipped={} queued={} index={}",
+                "on={} marked={} same={} asked={} staled={} staled_retry={} named={} skipped={} queued={} index={} worker={}",
                 eager_super::on(),
-                eager_d[0],
                 eager_d[1],
                 eager_d[2],
                 eager_d[3],
                 eager_d[4],
+                eager_d[0],
                 eager_d[5],
+                eager_d[6],
                 eager.queued(),
-                eager.entries.load(Relaxed)
+                eager.entries.load(Relaxed),
+                eager.worker.load(Relaxed)
             ),
             hold = coalesce_hold_on(),
             top = %top_str.join(" "),
@@ -7216,7 +7219,7 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
         // vk-tex-sup-reup-opt: the stale decisions of textures superseded
         // since (`vk_tex/eager_super.rs`); asks the reverse map, as
         // `alias_private_step`'s re-point does.
-        if mutate {
+        if mutate && !global().eager.worker.load(Relaxed) {
             global().eager_decide_step();
         }
         let t1 = std::time::Instant::now();
@@ -8124,6 +8127,12 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
     // threads (`VICTORY_VK_DEAD_ASYNC=0`: on the title entries, as before).
     if dead_drain::on_from_env() && t.start_dead_drain() {
         tracing::info!("vk_tex: the dead queue drains on vk-dead-drain (VICTORY_VK_DEAD_ASYNC)");
+    }
+    // vk-tex-sup-reup-opt: the eager stale decisions on their own thread.
+    if t.stale_on.load(Relaxed) && t.start_eager_worker() {
+        tracing::info!(
+            "vk_tex: eager stale decisions on vk-eager-stale (VICTORY_VK_TEX_EAGER_SUPER)"
+        );
     }
     if residency_on() {
         t.set_presence(true);
