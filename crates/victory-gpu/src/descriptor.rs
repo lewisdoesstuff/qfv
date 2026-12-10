@@ -1427,6 +1427,9 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 if let Some(c) = crate::vkdesc::sync_cyc_line() {
                     tracing::info!("vk sync_cyc (TSC cycles, 10 s): {c}");
                 }
+                if let Some(w) = crate::vkdesc::sync_why_line() {
+                    tracing::info!("vk sync_why (slow-path records, 10 s): {w}");
+                }
                 // B4's line (`VICTORY_VK_GPU_DESC=1`; nothing with it off).
                 crate::vkdesc::gpu_log_10s();
                 // A6's line (`VICTORY_VK_HW_RT=1`; nothing with it off).
@@ -2645,6 +2648,32 @@ fn live(i: u32) -> Option<u32> {
     let chunk = LIVE.get(i as usize / LIVE_CHUNK)?.load(Acquire);
     // SAFETY: a chunk, once made, is never freed.
     (!chunk.is_null()).then(|| unsafe { &(*chunk)[i as usize % LIVE_CHUNK] }.load(Acquire))
+}
+
+/// vk-desc-micro-opt: a hint that entry `i`'s [`LIVE`] word is read soon
+/// (the sync's look-ahead): its line is prefetched. Never faults.
+#[cfg(all(windows, feature = "vk"))]
+#[inline(always)]
+pub(crate) fn prefetch_live(i: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(at) = LIVE.get(i as usize / LIVE_CHUNK) else {
+        return;
+    };
+    let chunk = at.load(Relaxed);
+    if chunk.is_null() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `prefetcht0` only hints the cache; the address is inside a
+    // chunk that is never freed.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            chunk
+                .cast::<std::sync::atomic::AtomicU32>()
+                .add(i as usize % LIVE_CHUNK)
+                .cast::<i8>(),
+        );
+    }
 }
 
 /// Entry `i` holds a view under `generation` (0: it is free). Called under

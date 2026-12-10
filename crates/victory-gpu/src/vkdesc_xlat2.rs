@@ -212,6 +212,25 @@ impl DenseXlat {
         Some(unsafe { &*p.add(i) })
     }
 
+    /// vk-desc-micro-opt: a hint that the entry of `key` at `at` is read
+    /// soon (the sync, a few records ahead): its line is prefetched. Never
+    /// makes a chunk, never faults.
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, at: At, key: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(s) = self.slot(at, key, false) {
+            // SAFETY: `prefetcht0` only hints the cache.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    (s as *const Slot).cast::<i8>(),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (at, key);
+    }
+
     /// The translation kept for the record of key `key` at `at`, if one is
     /// and `valid(start, len, ver)` holds for it.
     #[cfg(test)]
