@@ -153,6 +153,47 @@ impl ImageShadow {
         Some(b)
     }
 
+    /// vk-xlat2-1200cyc: [`Self::store`] of the shadow alone (a batched
+    /// write: the heap's store is [`Self::settle`]'s), under the slot's shard
+    /// lock as there (two writers never tear the wide form's words). True if
+    /// the slot changed: the caller lists it for the settle.
+    #[inline]
+    pub(super) fn store_shadow(&self, slot: u32, lo: u64, hi: u64) -> bool {
+        self.store(slot, lo, hi, |_, _| {})
+    }
+
+    /// vk-xlat2-1200cyc: the heap stores of the batched slots `slots` (any
+    /// order, repeats fine; sorted here): each slot's shadow value *now*,
+    /// stored by `heap(slot, lo, hi)` under the slot's shard lock, one lock a
+    /// shard. A store under the lock is what [`Self::store`] makes: a writer
+    /// that changes the slot after takes the lock after, and stores (or
+    /// lists) its own value, so the heap ends with the shadow's last value
+    /// with no recheck; each unlock drains the shard's stores (a locked
+    /// instruction), once a shard, not once a slot.
+    pub(super) fn settle(&self, slots: &mut Vec<u32>, mut heap: impl FnMut(u32, u64, u64)) {
+        if slots.is_empty() {
+            return;
+        }
+        slots.sort_unstable_by_key(|&s| (lock_shard(s), s));
+        slots.dedup();
+        let mut i = 0;
+        while i < slots.len() {
+            let shard = lock_shard(slots[i]);
+            let _g = self.locks[shard]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while i < slots.len() && lock_shard(slots[i]) == shard {
+                let s = slots[i];
+                if let Some((lo, hi)) = self.get(s) {
+                    heap(s, lo, hi);
+                }
+                i += 1;
+            }
+        }
+        slots.clear();
+    }
+
     /// Stores `(lo, hi)` into `slot` (`slot` in range: the caller checked):
     /// when the slot changes, `heap(lo, hi)` (the write-combined store of the
     /// slot's bytes) then the shadow, both under the slot's shard lock. An
@@ -435,6 +476,94 @@ mod tests {
                     "slot {slot}: {shadow:x?}"
                 );
             }
+        }
+    }
+
+    /// vk-xlat2-1200cyc: a batched write changes the shadow only; the settle
+    /// stores each listed slot's shadow value of that moment (repeats once,
+    /// in shard order), and lists nothing for an unchanged slot.
+    #[test]
+    fn vk_cpu_batched_image_stores_reach_the_heap_at_the_settle() {
+        for (stride, narrow) in [(4u64, true), (16, false)] {
+            let s = ImageShadow::with(1024, stride, narrow);
+            let heap = FakeHeap::new(1024, stride);
+            let mut listed = Vec::new();
+            for slot in [900u32, 5, 130, 5] {
+                if s.store_shadow(slot, 0x100 + u64::from(slot), 7) {
+                    listed.push(slot);
+                }
+            }
+            assert_eq!(listed, vec![900, 5, 130], "the repeat is unchanged");
+            assert!(!s.store_shadow(900, 0x100 + 900, 7));
+            // Nothing in the heap yet.
+            for slot in [900u32, 5, 130] {
+                assert_eq!(heap.get(slot), (0, 0));
+            }
+            // A later write of a listed slot before the settle: its value
+            // then is what is stored.
+            assert!(s.store_shadow(130, 0xffff_ffff, 0));
+            listed.push(130);
+            let mut order = Vec::new();
+            s.settle(&mut listed, |slot, lo, hi| {
+                order.push(slot);
+                heap.put(slot, lo, hi)
+            });
+            assert!(listed.is_empty());
+            // Shard 0 (slots 0..128 and 8192..) first: 5, then 130 (shard 1),
+            // then 900 (shard 7); each once.
+            assert_eq!(order, vec![5, 130, 900], "stride {stride}");
+            for slot in [900u32, 5, 130] {
+                assert_eq!(heap.get(slot), heap.reduce(s.get(slot).unwrap()));
+            }
+            assert_eq!(heap.get(130), (0xffff_ffff, 0));
+        }
+    }
+
+    /// Batched writers settling now and then beside unbatched writers of the
+    /// same slots: after the last settle the heap holds the shadow's value on
+    /// every slot (an unbatched store and a settle's store of a slot are both
+    /// under its shard lock).
+    #[test]
+    fn vk_cpu_batched_and_unbatched_image_writers_end_equal() {
+        const SLOTS: u32 = 1024;
+        let s = Arc::new(ImageShadow::with(SLOTS, 4, true));
+        let heap = Arc::new(FakeHeap::new(SLOTS, 4));
+        let threads: Vec<_> = (0..6u64)
+            .map(|t| {
+                let (s, heap) = (s.clone(), heap.clone());
+                std::thread::spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(t + 3);
+                    let mut listed = Vec::new();
+                    for n in 0..40_000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let slot = (x % u64::from(SLOTS)) as u32;
+                        let lo = if x & 2 == 0 {
+                            0xffff_ffff
+                        } else {
+                            0x100 + u64::from(slot)
+                        };
+                        if t % 2 == 0 {
+                            if s.store_shadow(slot, lo, 0) {
+                                listed.push(slot);
+                            }
+                            if n % 97 == 0 {
+                                s.settle(&mut listed, |sl, lo, hi| heap.put(sl, lo, hi));
+                            }
+                        } else {
+                            s.store(slot, lo, 0, |lo, hi| heap.put(slot, lo, hi));
+                        }
+                    }
+                    s.settle(&mut listed, |sl, lo, hi| heap.put(sl, lo, hi));
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        for slot in 0..SLOTS {
+            assert_eq!(heap.get(slot), s.get(slot).unwrap(), "slot {slot}");
         }
     }
 }

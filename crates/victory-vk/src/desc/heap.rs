@@ -454,6 +454,9 @@ struct WcBatchState {
     strides: Vec<u32>,
     /// Its settle's scratch.
     strides_stored: Vec<(u32, u32, u64)>,
+    /// vk-xlat2-1200cyc: binding 2's (the image array) slots whose shadow
+    /// changed under an [`image_defer`] guard.
+    image: Vec<u32>,
 }
 
 thread_local! {
@@ -469,8 +472,41 @@ thread_local! {
             stored: Vec::new(),
             strides: Vec::new(),
             strides_stored: Vec::new(),
+            image: Vec::new(),
         })
     };
+    /// vk-xlat2-1200cyc: whether this thread's batch takes binding 2's
+    /// stores now ([`image_defer`]).
+    static WC_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// vk-xlat2-1200cyc: while the guard lives, binding 2's (the image array's)
+/// stores this thread makes go into its write-combined batch, as binding 0's
+/// and 1's do: the shadow takes the value at once (under its shard lock, as
+/// before) and the heap's store waits for the batch's settle, where it is
+/// made under the shard lock again, one lock a shard
+/// (`image_shadow::ImageShadow::settle`). Before this each changed image slot
+/// stored 4 bytes to the write-combined mapping and unlocked its shard right
+/// after (a locked instruction): one partial line drained to the card a
+/// slot. Inert outside a batch (`Heap::wc_batch`).
+///
+/// The sync takes a guard around a slot's own write only (the record it
+/// reads names what the slot holds next): never around a retire's or a
+/// repoint's nulls and stores, which keep storing at once.
+#[must_use = "the deferral ends when the guard drops"]
+pub struct ImageDefer(bool);
+
+/// See [`ImageDefer`].
+#[inline]
+pub fn image_defer() -> ImageDefer {
+    ImageDefer(WC_IMAGES.try_with(|c| c.replace(true)).unwrap_or(true))
+}
+
+impl Drop for ImageDefer {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = WC_IMAGES.try_with(|c| c.set(self.0));
+    }
 }
 
 /// A thread's batch of binding 0/1 heap stores and strides-table stores
@@ -1473,7 +1509,7 @@ impl Heap {
                 } else {
                     b.slots.push(slot);
                 }
-                if b.slots.len() + b.texel.len() >= WC_BATCH_MAX {
+                if b.slots.len() + b.texel.len() + b.image.len() >= WC_BATCH_MAX {
                     self.settle_wc(&mut b);
                 }
             })
@@ -1482,9 +1518,11 @@ impl Heap {
 
     /// The heap stores of this thread's batch: each listed slot's shadow
     /// value now, in list order, then a recheck after they are globally
-    /// visible (the module notes above `WC_BATCH_MAX`).
+    /// visible (the module notes above `WC_BATCH_MAX`). Binding 2's listed
+    /// slots are stored under their shard locks (`ImageShadow::settle`; no
+    /// recheck), after binding 0's and 1's.
     fn settle_wc(&self, b: &mut WcBatchState) {
-        if b.slots.is_empty() && b.texel.is_empty() {
+        if b.slots.is_empty() && b.texel.is_empty() && b.image.is_empty() {
             return;
         }
         // This thread's earlier write-combined stores (an image store, a
@@ -1494,6 +1532,7 @@ impl Heap {
             slots,
             texel,
             stored,
+            image,
             ..
         } = b;
         stored.clear();
@@ -1513,6 +1552,15 @@ impl Heap {
                 self.store_texel_heap(base, stride, s, lo, hi);
                 stored.push((s, lo, hi));
             }
+        }
+        // vk-xlat2-1200cyc: binding 2's, under the shard locks (whose
+        // unlocks drain them, and binding 0's and 1's before them).
+        if let Some((base, stride)) = self.image {
+            self.image_shadow.settle(image, |s, lo, hi| {
+                self.store_texel_heap(base, stride, s, lo, hi)
+            });
+        } else {
+            image.clear();
         }
         // The recheck: after the stores are globally visible (`mfence`), a
         // slot whose shadow moved on is stored again, until a pass stores
@@ -1761,6 +1809,22 @@ impl Heap {
         let Some((base, stride)) = self.image else {
             return;
         };
+        // vk-xlat2-1200cyc: under an `image_defer` guard, inside this
+        // heap's batch: the shadow now, the heap at the settle.
+        if WC_IMAGES.try_with(std::cell::Cell::get).unwrap_or(false)
+            && WC_HEAP.try_with(std::cell::Cell::get).unwrap_or(0) == self as *const Heap as usize
+        {
+            if self.image_shadow.store_shadow(slot, lo, hi) {
+                let _ = WC_BATCH.try_with(|b| {
+                    let mut b = b.borrow_mut();
+                    b.image.push(slot);
+                    if b.slots.len() + b.texel.len() + b.image.len() >= WC_BATCH_MAX {
+                        self.settle_wc(&mut b);
+                    }
+                });
+            }
+            return;
+        }
         self.image_shadow.store(slot, lo, hi, |lo, hi| {
             self.store_texel_heap(base, stride, slot, lo, hi)
         });
