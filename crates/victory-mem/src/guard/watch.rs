@@ -278,6 +278,64 @@ fn watch_idle_takes() -> u8 {
 /// Units a take handles per hold of the engine's protect lock.
 const CHUNK: usize = 128;
 
+/// Guard rest (Project Luna's `VICTORY_GUARD_REST`, ported to the texture
+/// guards): a texture guard's unit a write fault opened less than this many
+/// nanoseconds ago is left open by the consumer's re-arm, and the texture is
+/// marked again for the next plan instead (`VICTORY_VK_GUARD_REST_US`,
+/// microseconds, 3,000 unless given; `0`: off, every re-arm arms).
+///
+/// Luna measured 220 of a frame's 586 faults within 3 ms of the re-arm that
+/// closed the block, while the title was still writing it: armed, written,
+/// opened, a fault and two `VirtualProtect`s each time. A resting unit
+/// counts as written at every asking (its texture is marked at each re-arm
+/// that leaves it open), so no store is missed: the first re-arm after its
+/// rest arms it, and the read after that re-arm has every store before it.
+/// 50 ms regressed in Luna; 3 ms is its measured setting.
+#[cfg(not(test))]
+pub(super) fn guard_rest_ns_env() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("VICTORY_VK_GUARD_REST_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(3000)
+            .min(1_000_000)
+            * 1000
+    })
+}
+#[cfg(test)]
+pub(super) fn guard_rest_ns_env() -> u64 {
+    0
+}
+
+/// `VICTORY_VK_GUARD_REST_REMAP=1`: a unit a remap left open
+/// (`RemapModes::defer`) rests too, as if a fault had opened it at the remap
+/// (off unless given: a remapped page is not known to be written).
+#[cfg(not(test))]
+pub(super) fn guard_rest_remap_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VICTORY_VK_GUARD_REST_REMAP").is_ok_and(|s| s.trim() == "1"))
+}
+#[cfg(test)]
+pub(super) fn guard_rest_remap_env() -> bool {
+    false
+}
+
+/// The window [`TexSourceCounters::quick_refaults`] is counted over when the
+/// rest is off (Luna's 3 ms).
+const QUICK_NS: u64 = 3_000_000;
+
+/// Nanoseconds since the first call, never 0 (0 is "no time" in
+/// [`Unit::hash`] of a texture guard's unit).
+pub(super) fn now_ns() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+        + 1
+}
+
 const U64: u64 = UNIT as u64;
 const PAGE64: u64 = PAGE;
 
@@ -374,10 +432,22 @@ pub struct TexSourceCounters {
     pub lazy_kept: u64,
     pub lazy_empty: u64,
     pub lazy_faults: u64,
+    /// Guard rest ([`guard_rest_ns_env`]): units a re-arm left open because
+    /// a fault opened them less than the rest ago, and the marks queued for
+    /// them (the texture is asked about again at the next plan).
+    pub rested_units: u64,
+    pub rest_marks: u64,
+    /// Faults on a texture guard's unit within the rest (3 ms when the rest
+    /// is off) of the re-arm that closed it: what the rest is for.
+    pub quick_refaults: u64,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Unit {
+    /// A CPU watch's unit: the hash of its bytes (`HASHED`). A texture
+    /// guard's unit (no hashes): the time ([`now_ns`]) a write fault last
+    /// opened it while it is `OPEN`, or it was last re-armed while it is not;
+    /// 0 when neither (opened by a remap or a kernel write: never rests).
     hash: u64,
     /// The take (`Watch::takes`) this unit was last dirty in.
     last: u32,
@@ -433,6 +503,19 @@ fn tex_pieces(ranges: &[Range]) -> Vec<Range> {
         out = vec![Range { start, end }];
     }
     out
+}
+
+/// The mark of `n` units of texture guard `w` from unit `first` on, clipped
+/// to the texture's own range (as a fault's marks are), pushed to `marks`.
+fn push_unit_mark(w: &Watch, first: usize, n: usize, marks: &mut Vec<(TextureId, Range)>) {
+    let Some(tex) = w.tex else {
+        return;
+    };
+    let lo = (w.start + first as u64 * U64).max(w.range.start);
+    let hi = (w.start + (first + n) as u64 * U64).min(w.range.end);
+    if lo < hi {
+        marks.push((tex, Range { start: lo, end: hi }));
+    }
 }
 
 /// Where a 64 KiB virtual page falls in a watch.
@@ -605,6 +688,10 @@ pub(super) struct WatchSet {
     /// vk-tex-hook-round2: the texture guards' `opened`, counted for a
     /// look without the lock (shared with `GuardTable::open`).
     pub(super) open: std::sync::Arc<OpenSlots>,
+    /// Guard rest in nanoseconds (0: off) and whether remap-opened units
+    /// rest too ([`guard_rest_ns_env`], [`guard_rest_remap_env`]).
+    pub(super) rest_ns: u64,
+    pub(super) rest_remap: bool,
 }
 
 impl WatchSet {
@@ -613,6 +700,8 @@ impl WatchSet {
     pub(super) fn with_open(open: std::sync::Arc<OpenSlots>) -> WatchSet {
         WatchSet {
             open,
+            rest_ns: guard_rest_ns_env(),
+            rest_remap: guard_rest_remap_env(),
             ..WatchSet::default()
         }
     }
@@ -661,6 +750,14 @@ impl WatchSet {
             return 0;
         };
         let at = 1u16 << (offset / UNIT);
+        // Guard rest: a texture guard's unit opened here rests from now on
+        // (`Unit::hash`), and a fault soon after its re-arm is counted.
+        let now = now_ns();
+        let quick = if self.rest_ns != 0 {
+            self.rest_ns
+        } else {
+            QUICK_NS
+        };
         // Which units open: the faulting one, and each covering texture
         // guard's units on the page that are still armed, but not the units
         // of a CPU watch (it hears its own stores).
@@ -740,7 +837,16 @@ impl WatchSet {
             for k in 0..=s.n {
                 let on = k < s.n && hit & (1 << (s.bit + k)) != 0;
                 if on {
-                    w.units[s.first + k as usize].flags |= OPEN;
+                    let u = &mut w.units[s.first + k as usize];
+                    if 1u16 << (s.bit + k) == at
+                        && u.flags & OPEN == 0
+                        && u.hash != 0
+                        && now.saturating_sub(u.hash) < quick
+                    {
+                        self.tc.quick_refaults += 1;
+                    }
+                    u.flags |= OPEN;
+                    u.hash = now;
                     match &mut run {
                         Some((_, n)) => *n += 1,
                         None => run = Some((s.first as u32 + k, 1)),
@@ -1070,6 +1176,7 @@ impl Inner {
             return;
         }
         let ws = &mut self.watch;
+        let (rest_remap, now) = (ws.rest_ns != 0 && ws.rest_remap, now_ns());
         let Some(w) = ws.watches.get_mut(&id) else {
             return;
         };
@@ -1085,7 +1192,10 @@ impl Inner {
         for k in 0..=s.n {
             let on = k < s.n && open & (1 << (s.bit + k)) != 0;
             if on {
-                w.units[s.first + k as usize].flags |= OPEN;
+                let u = &mut w.units[s.first + k as usize];
+                u.flags |= OPEN;
+                // Rests only with `VICTORY_VK_GUARD_REST_REMAP=1`.
+                u.hash = if rest_remap { now } else { 0 };
                 match &mut run {
                     Some((_, n)) => *n += 1,
                     None => run = Some((s.first as u32 + k, 1)),
@@ -1397,6 +1507,11 @@ impl GuardTable {
 
     // ---- texture sources (WP-M20b) -----------------------------------------------
 
+    /// The texture guards' running counters (the gauges left 0).
+    pub fn tex_running(&self) -> TexSourceCounters {
+        self.lock().watch.tc
+    }
+
     /// The exact counters of the texture-source guards.
     pub fn tex_counters(&self) -> TexSourceCounters {
         let inner = self.lock();
@@ -1577,8 +1692,16 @@ impl GuardTable {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn tex_rearm(&self, id: TextureId) -> Vec<GuardOp> {
+    pub(crate) fn tex_rearm(&self, id: TextureId) -> (Vec<GuardOp>, Vec<(TextureId, Range)>) {
         self.tex_rearm_held(id, &|_| true).unwrap_or_default()
+    }
+
+    /// This table's guard rest ([`guard_rest_ns_env`]; tests), in
+    /// microseconds (0: off), and whether remap-opened units rest too.
+    pub fn set_guard_rest_us(&self, us: u64, remap: bool) {
+        let mut inner = self.lock();
+        inner.watch.rest_ns = us * 1000;
+        inner.watch.rest_remap = remap;
     }
 
     /// The pages of texture `id`'s open units, which a re-arm would change
@@ -1610,17 +1733,22 @@ impl GuardTable {
     /// [`tex_rearm`](GuardTable::tex_rearm) if every page of an open unit
     /// is `held` (its protect shard is the caller's); `None`, with nothing
     /// changed, if one is not.
+    ///
+    /// Guard rest ([`guard_rest_ns_env`]): a unit a fault opened less than
+    /// the rest ago stays open, and its texture is marked for it again: the
+    /// marks are returned with the OS changes, for the caller to queue for
+    /// the next plan (as a fault's), so the open unit is read again then.
     pub(crate) fn tex_rearm_held(
         &self,
         id: TextureId,
         held: &dyn Fn(PhysPage) -> bool,
-    ) -> Option<Vec<GuardOp>> {
+    ) -> Option<(Vec<GuardOp>, Vec<(TextureId, Range)>)> {
         let mut inner = self.lock();
         let Inner {
             pages, watch: ws, ..
         } = &mut *inner;
         let Some(wids) = ws.tex.get(&id) else {
-            return Some(Vec::new());
+            return Some((Vec::new(), Vec::new()));
         };
         for wid in wids {
             let Some(w) = ws.watches.get(wid).filter(|w| w.opened) else {
@@ -1637,7 +1765,11 @@ impl GuardTable {
         }
         ws.tc.rearm_calls += 1;
         let mut arms: Vec<(PhysPage, u16)> = Vec::new();
+        let mut marks: Vec<(TextureId, Range)> = Vec::new();
         let mut deferred = 0u64;
+        let mut rested = 0u64;
+        let rest = ws.rest_ns;
+        let now = now_ns();
         for wid in wids {
             let Some(w) = ws.watches.get_mut(wid) else {
                 continue;
@@ -1646,6 +1778,8 @@ impl GuardTable {
                 continue;
             }
             let mut left = false;
+            // The run of resting units being marked: (first unit, count).
+            let mut run: Option<(usize, usize)> = None;
             for i in 0..w.units.len() {
                 if w.units[i].flags & OPEN == 0 {
                     continue;
@@ -1663,7 +1797,27 @@ impl GuardTable {
                     deferred += 1;
                     continue;
                 }
+                // Guard rest: the title wrote it a moment ago and is likely
+                // still writing it. It stays open, counted as written: the
+                // texture is marked for it again (below), and a re-arm after
+                // its rest arms it.
+                let opened_at = w.units[i].hash;
+                if rest != 0 && opened_at != 0 && now.saturating_sub(opened_at) < rest {
+                    left = true;
+                    rested += 1;
+                    run = match run {
+                        Some((first, n)) if first + n == i => Some((first, n + 1)),
+                        Some((first, n)) => {
+                            push_unit_mark(w, first, n, &mut marks);
+                            Some((i, 1))
+                        }
+                        None => Some((i, 1)),
+                    };
+                    continue;
+                }
                 w.units[i].flags &= !OPEN;
+                // Re-armed now (a fault soon after is a quick re-fault).
+                w.units[i].hash = now;
                 if let Some(g) = pages.get_mut(&page)
                     && g.protect == Protect::WriteGuard
                 {
@@ -1671,21 +1825,26 @@ impl GuardTable {
                     arms.push((page, bit));
                 }
             }
+            if let Some((first, n)) = run {
+                push_unit_mark(w, first, n, &mut marks);
+            }
             // Units left open are the next re-arm's to walk for.
             if left {
                 w.set_opened();
             }
         }
         ws.tc.kernel_rearms_deferred += deferred;
+        ws.tc.rested_units += rested;
+        ws.tc.rest_marks += marks.len() as u64;
         if arms.is_empty() {
-            return Some(Vec::new());
+            return Some((Vec::new(), marks));
         }
         ws.tc.rearms += 1;
         ws.tc.rearmed_units += arms.len() as u64;
         for &(p, m) in &arms {
             ws.rearmed(p, m);
         }
-        Some(merge_ops(arms, Protect::WriteGuard))
+        Some((merge_ops(arms, Protect::WriteGuard), marks))
     }
 
     // ---- kernel writes (WP-M20e) -------------------------------------------------
@@ -1718,7 +1877,7 @@ impl GuardTable {
             }
             // A new upload into a final unit: its generation ends (it
             // becomes final again when this write ends and is pushed).
-            super::end_final(c, g, mask);
+            super::end_final(c, g, mask, super::EndWhy::Kernel);
             for u in 0..super::UNITS as u8 {
                 if mask & (1 << u) != 0 {
                     *ws.pins.entry((r.page, u)).or_insert(0) += 1;
@@ -1744,7 +1903,12 @@ impl GuardTable {
                         let m = s.mask() & open;
                         for k in 0..s.n {
                             if m & (1 << (s.bit + k)) != 0 {
-                                w.units[s.first + k as usize].flags |= OPEN;
+                                let u = &mut w.units[s.first + k as usize];
+                                u.flags |= OPEN;
+                                if w.tex.is_some() {
+                                    // Held by the pin, not by a rest.
+                                    u.hash = 0;
+                                }
                             }
                         }
                         if m != 0 && w.tex.is_some() {
@@ -1801,6 +1965,7 @@ impl GuardTable {
                     if w.tex.is_none() {
                         w.mark_dirty(i);
                     } else {
+                        w.units[i].hash = 0;
                         w.set_opened();
                     }
                 }
@@ -1962,7 +2127,7 @@ impl GuardTable {
                 match table.get_mut(&page) {
                     Some(g) if g.watched != 0 => {
                         clear_hot(c, g);
-                        super::end_final(c, g, ALL);
+                        super::end_final(c, g, ALL, super::EndWhy::Unback);
                         hot_pages.remove(&page);
                         g.hashed = 0;
                         g.card = false;

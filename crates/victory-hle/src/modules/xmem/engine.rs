@@ -846,6 +846,7 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     let Some(s) = state() else {
         return;
     };
+    mem_report(s);
     let (section, first) = (id_of(&slice.section), slice.index as u32);
     s.views.insert(base, len, section, first);
     // The pages this call newly shows inside the engine's window (P2c / D1;
@@ -911,6 +912,68 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
         REMAP_CALLS.fetch_add(1, Ordering::Relaxed);
         REMAP_PAGES.fetch_add(n as u64, Ordering::Relaxed);
     }
+}
+
+/// Every 10 s (looked at once in 256 maps), one line of the memory engine's
+/// guard-rest, new-view, final-class and submit-thread splits
+/// (vk-guard-rest-and-finals diagnostics; `VICTORY_VK_MEM_REPORT=0`: none).
+fn mem_report(s: &State) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 256 != 0
+        || !*ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_MEM_REPORT").map_or(true, |v| v.trim() != "0")
+        })
+    {
+        return;
+    }
+    let now = std::time::Instant::now();
+    {
+        let Ok(mut last) = LAST.try_lock() else {
+            return;
+        };
+        match *last {
+            Some(t) if now.duration_since(t).as_secs() < 10 => return,
+            None => {
+                *last = Some(now);
+                return;
+            }
+            _ => *last = Some(now),
+        }
+    }
+    let t = s.engine.texture_source_running();
+    let nv = victory_mem::guard::take_new_view_split();
+    let m = victory_mem::engine::take_mem_split();
+    let ms = |ns: u64| ns as f64 / 1e6;
+    tracing::info!(
+        "vk mem split (10 s): rest[us={} faults={} quick_refaults={} rested_units={} rest_marks={} units_opened={} rearmed_units={}] \
+         new_view_pages[card={} watch={} tex={} lazy={}] final_ended_by[{}] \
+         drain[pushed_wait={:.0} body={:.0}]ms claims[calls={} pages={} hashed_pages={} sort={:.0} hot={:.0} block_hash={:.0} pushed_wait={:.0} protect_wait={:.0} claim={:.0}]ms",
+        victory_mem::guard::guard_rest_us(),
+        t.faults,
+        t.quick_refaults,
+        t.rested_units,
+        t.rest_marks,
+        t.units_opened,
+        t.rearmed_units,
+        nv[0],
+        nv[1],
+        nv[2],
+        nv[3],
+        victory_mem::guard::final_ended_split(),
+        ms(m[0]),
+        ms(m[1]),
+        m[8],
+        m[9],
+        m[10],
+        ms(m[2]),
+        ms(m[3]),
+        ms(m[4]),
+        ms(m[5]),
+        ms(m[6]),
+        ms(m[7]),
+    );
 }
 
 /// A new view starts read-write; if the page is guarded at its other views,

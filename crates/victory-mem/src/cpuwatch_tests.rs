@@ -2157,3 +2157,102 @@ mod loom_tests {
         });
     }
 }
+
+// ---- guard rest (Luna's `VICTORY_GUARD_REST`, `VICTORY_VK_GUARD_REST_US`) ----
+
+/// A unit a fault opened a moment ago rests: the re-arm leaves it open (no
+/// protection change) and marks its texture again for the next plan, so a
+/// store into it while it rests faults nothing and is read by that plan's
+/// consumer. Once the rest is over the next re-arm arms it, and the store
+/// after that faults and marks as before.
+#[test]
+fn a_unit_just_written_rests_open_and_is_marked_at_every_asking() {
+    let t = tenv();
+    let id = TextureId(21);
+    let r = Range::new(t.va(2, 0), PAGE);
+    t.e.guards.set_guard_rest_us(10_000_000, false);
+    assert!(t.e.guard_texture_source(id, &[r]));
+    let first = |t: &Env| t.mem.read(pg(2), 0, 1)[0];
+
+    t.write(t.va(2, 0), &[1]);
+    assert_eq!(marks(&t.e), vec![(id, r)], "the fault's mark");
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::Open), "resting: left open");
+    let c = texsrc(&t);
+    assert_eq!((c.rested_units, c.rest_marks, c.rearms), (16, 1, 0));
+    // A store while it rests: no fault, but the texture is asked about again.
+    let faults = c.faults;
+    t.write(t.va(2, 0), &[2]);
+    assert_eq!(texsrc(&t).faults, faults, "no fault while it rests");
+    assert_eq!(marks(&t.e), vec![(id, r)], "marked again by the re-arm");
+    // Still resting: marked again at the next asking too.
+    t.e.rearm_texture_source(id);
+    assert_eq!(first(&t), 2, "the read after the re-arm holds the store");
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+    // The rest is over: the re-arm arms, nothing is marked for it.
+    t.e.guards.set_guard_rest_us(0, false);
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::WriteGuard), "armed after its rest");
+    assert!(marks(&t.e).is_empty(), "nothing open, nothing marked");
+    // And a store after it faults and marks as ever.
+    t.write(t.va(2, 0), &[3]);
+    assert_eq!(texsrc(&t).faults, faults + 1);
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+}
+
+/// The rest ends by time: a unit opened longer ago than the rest is armed
+/// by the next re-arm.
+#[test]
+fn a_rest_ends_with_its_time() {
+    let t = tenv();
+    let id = TextureId(22);
+    t.e.guards.set_guard_rest_us(2_000, false);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.write(t.va(2, 0), &[1]);
+    let _ = marks(&t.e);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert_eq!(texsrc(&t).rested_units, 0);
+    assert!(marks(&t.e).is_empty());
+}
+
+/// Only a unit a write fault opened rests: one a remap left open (deferred
+/// arm) is armed by the first re-arm, unless `rest_remap` is on.
+#[test]
+fn a_unit_a_remap_opened_rests_only_when_asked() {
+    for remap in [false, true] {
+        let t = renv();
+        let id = TextureId(23);
+        t.e.guards.set_guard_rest_us(10_000_000, remap);
+        let r = Range::new(t.va(2, 0), PAGE);
+        assert!(t.e.guard_texture_source(id, &[r]));
+        assert!(t.os.all(pg(2), Protect::WriteGuard));
+        // The title shows another page there (deferred: left open, marked).
+        assert_eq!(t.e.map(t.va(2, 0), pg(7)), Some(pg(2)));
+        assert!(t.os.all(pg(7), Protect::Open));
+        assert_eq!(texsrc(&t).remap_deferred_units, 16);
+        assert_eq!(marks(&t.e), vec![(id, r)], "the remap marked it");
+        t.e.rearm_texture_source(id);
+        assert_eq!(t.os.all(pg(7), Protect::Open), remap, "remap {remap}");
+        assert_eq!(!marks(&t.e).is_empty(), remap);
+    }
+}
+
+/// The rest's evidence counter: a fault on a unit soon after the re-arm that
+/// closed it is a quick re-fault (counted with the rest off, over 3 ms).
+#[test]
+fn a_fault_soon_after_the_re_arm_is_a_quick_re_fault() {
+    let t = tenv();
+    let id = TextureId(24);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.write(t.va(2, 0), &[1]);
+    assert_eq!(
+        texsrc(&t).quick_refaults,
+        0,
+        "the first fault follows no re-arm"
+    );
+    t.e.rearm_texture_source(id);
+    t.write(t.va(2, 0), &[2]);
+    assert_eq!(texsrc(&t).quick_refaults, 1);
+}
