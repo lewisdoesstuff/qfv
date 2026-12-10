@@ -38,6 +38,9 @@ pub(crate) struct CardBase {
     /// (page, its pool offset), sorted by page.
     pub pages: Vec<(PhysPage, u64)>,
     pub device: ash::Device,
+    /// Where the card is with `buf` ([`Life`]): a buffer goes back to the
+    /// stock, or is freed, only when the card never had it or is done.
+    life: Life,
 }
 
 // SAFETY: the mapping is plain host memory, read only after the epoch passed.
@@ -45,11 +48,60 @@ unsafe impl Send for CardBase {}
 // SAFETY: as above; shared use reads the mapping and the handles only.
 unsafe impl Sync for CardBase {}
 
+/// A card base buffer's state for the card (vk-tic-rt-alloc-opt, 12-10).
+/// The buffer used to go back to the stock, or be freed, whenever the last
+/// `Arc` dropped. In the normal path that is the release's retire closure,
+/// after its epoch. But a merged pump's lead release (`submit.rs`, `lead`) is
+/// dropped without `after` when a later batch of the pump fails, and its
+/// prelude, with the card-base copy, was already given to Vulkan. The copy
+/// could then land in a buffer another release had taken from the stock (or
+/// in freed memory). Now:
+/// - [`CardBase::record`] marks the buffer recorded (from then on a command
+///   buffer may write it);
+/// - the retire closure (`MemRelease::after`, after the release's epoch)
+///   marks it retired;
+/// - at the drop, a buffer that was recorded but never retired is neither
+///   stocked nor freed. It is left alone and counted (`STOCK_COUNTS[3]`):
+///   that only happens when a submission failed, and a leak is safe there.
+#[derive(Default)]
+struct Life {
+    recorded: std::sync::atomic::AtomicBool,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl Life {
+    fn mark_recorded(&self) {
+        self.recorded.store(true, Ordering::Release);
+    }
+
+    fn mark_retired(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn recorded(&self) -> bool {
+        self.recorded.load(Ordering::Acquire)
+    }
+
+    /// Whether the buffer may be reused or freed at the drop: the card
+    /// never had it, or its epoch passed.
+    fn done_with(&self) -> bool {
+        !self.recorded.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for CardBase {
     fn drop(&mut self) {
-        // The last holder is the release's retire closure, which runs after
-        // its epoch (see `register`), so the card is done with the buffer:
-        // it may go back to the stock for the next release.
+        if !self.life.done_with() {
+            // Recorded, never retired: a command buffer the card may still
+            // run writes it. Leave it (see `Life`).
+            if STOCK_COUNTS[3].fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    bytes = self.buf.size,
+                    "vk: a card base dropped before its release retired (a failed submission?): its buffer is left, not reused"
+                );
+            }
+            return;
+        }
         let b = crate::device::Buf {
             buffer: self.buf.buffer,
             memory: self.buf.memory,
@@ -57,7 +109,7 @@ impl Drop for CardBase {
             address: self.buf.address,
             size: self.buf.size,
         };
-        if let Some(b) = keep(b) {
+        if let Some(b) = keep(&self.device, b) {
             free_buf(&self.device, &b);
         }
     }
@@ -80,11 +132,17 @@ fn free_buf(device: &ash::Device, b: &crate::device::Buf) {
     }
 }
 
-/// `VICTORY_VK_CARD_BASE_STOCK` (off by default; `=1` on). Off since run
-/// 1876: its first lap with the stock on ended in a title crash at a site no
-/// other run has (a null read); a base buffer reused while a dropped,
-/// uncommitted release's copy might still write it would give wrong hashes,
-/// and the stock had no frame-time gain (run 1873). Frame pacing
+/// `VICTORY_VK_CARD_BASE_STOCK` (on by default since vk-tic-rt-alloc-opt;
+/// `=0` off). It was off from run 1876, whose first lap with the stock on
+/// (and `RES_CALM`) ended in a title crash at a site no other run has (a
+/// null read). The suspicion was that a base buffer could be reused while a
+/// dropped, uncommitted release's copy still wrote it, giving wrong hashes.
+/// The audit (12-10) found one such path: a merged pump's lead release,
+/// dropped when a later batch failed. [`Life`] now keeps a buffer out of the
+/// stock unless the card never had it or its release retired. Stocked
+/// buffers are kept per device. Every page slot that is hashed is written
+/// whole by the release's own copy ([`copy_regions`]), so a previous
+/// release's bytes are never read. Frame pacing
 /// (WPR of run 1866): each release with claims made its card base with
 /// `vkAllocateMemory` and freed it at the retire, ~36 a second in a still
 /// scene. Each was a paging packet, a page-table update and a commitment
@@ -105,7 +163,7 @@ fn stock_on() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let on = std::env::var("VICTORY_VK_CARD_BASE_STOCK").is_ok_and(|v| v != "0");
+            let on = std::env::var("VICTORY_VK_CARD_BASE_STOCK").map_or(true, |v| v != "0");
             STOCK_ON.store(u8::from(on), Ordering::Relaxed);
             on
         }
@@ -119,9 +177,12 @@ const STOCK_BYTES: u64 = 64 << 20;
 /// The smallest stocked size.
 const STOCK_MIN: u64 = 256 << 10;
 
-static STOCK: Mutex<Vec<crate::device::Buf>> = Mutex::new(Vec::new());
-/// All time: buffers taken from the stock, kept, and made.
-pub static STOCK_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Kept buffers and the device (`vk::Device` handle) each belongs to: tests
+/// make several devices in one process.
+static STOCK: Mutex<Vec<(vk::Device, crate::device::Buf)>> = Mutex::new(Vec::new());
+/// All time: buffers taken from the stock, kept, made, and left because
+/// they were dropped before their release retired ([`Life`]).
+pub static STOCK_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The size a stocked buffer for `need` bytes is made with: the next power
 /// of two (at least [`STOCK_MIN`]), or `need` itself when too big to keep.
@@ -131,14 +192,11 @@ fn stock_size(need: u64) -> u64 {
 }
 
 /// The index of the smallest of `sizes` at least `need`, and at most four
-/// times its stocked size (a big buffer stays for a big release).
+/// times its stocked size (a big buffer stays for a big release). One
+/// device's ([`stock_pick_of`]).
+#[cfg(test)]
 fn stock_pick(sizes: impl Iterator<Item = u64>, need: u64) -> Option<usize> {
-    let most = stock_size(need).saturating_mul(4);
-    sizes
-        .enumerate()
-        .filter(|&(_, s)| s >= need && s <= most)
-        .min_by_key(|&(_, s)| s)
-        .map(|(i, _)| i)
+    stock_pick_of(sizes.map(|s| ((), s)), (), need)
 }
 
 /// Whether a buffer of `size` joins a stock holding `held` (count, bytes).
@@ -146,34 +204,57 @@ fn stock_takes(held: (usize, u64), size: u64) -> bool {
     size <= STOCK_BYTES / 2 && held.0 < STOCK_MAX && held.1 + size <= STOCK_BYTES
 }
 
-/// A kept buffer of at least `need` bytes.
-fn take(need: u64) -> Option<crate::device::Buf> {
+/// A kept buffer of `device`'s of at least `need` bytes.
+fn take(device: &ash::Device, need: u64) -> Option<crate::device::Buf> {
     let mut g = STOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let i = stock_pick(g.iter().map(|b| b.size), need)?;
+    let d = device.handle();
+    let i = stock_pick_of(g.iter().map(|(o, b)| (*o, b.size)), d, need)?;
     STOCK_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    Some(g.swap_remove(i))
+    Some(g.swap_remove(i).1)
 }
 
-/// Keeps `b` when the stock is on and has room; otherwise hands it back to
-/// be freed.
-fn keep(b: crate::device::Buf) -> Option<crate::device::Buf> {
+/// [`stock_pick`] among the buffers of device `d` (`(device, size)` each).
+fn stock_pick_of<D: PartialEq>(
+    held: impl Iterator<Item = (D, u64)>,
+    d: D,
+    need: u64,
+) -> Option<usize> {
+    let most = stock_size(need).saturating_mul(4);
+    held.enumerate()
+        .filter(|(_, (o, s))| *o == d && *s >= need && *s <= most)
+        .min_by_key(|(_, (_, s))| *s)
+        .map(|(i, _)| i)
+}
+
+/// Keeps `b` (the card is done with it) when the stock is on and has room;
+/// otherwise hands it back to be freed.
+fn keep(device: &ash::Device, b: crate::device::Buf) -> Option<crate::device::Buf> {
     if !stock_on() {
         return Some(b);
     }
     let mut g = STOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let held = (g.len(), g.iter().map(|b| b.size).sum::<u64>());
+    let held = (g.len(), g.iter().map(|(_, b)| b.size).sum::<u64>());
     if !stock_takes(held, b.size) {
         return Some(b);
     }
     STOCK_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-    g.push(b);
+    g.push((device.handle(), b));
     None
 }
 
-/// With the stock off (the in-run A/B): frees what it kept.
-fn drain_stock(device: &ash::Device) {
-    let all = std::mem::take(&mut *STOCK.lock().unwrap_or_else(PoisonError::into_inner));
-    for b in &all {
+/// With the stock off (the in-run A/B), or at the device's end: frees what
+/// it kept of `device`'s.
+pub(crate) fn drain_stock(device: &ash::Device) {
+    let d = device.handle();
+    let mine: Vec<crate::device::Buf> = {
+        let mut g = STOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *g)
+            .into_iter()
+            .partition(|(o, _)| *o == d);
+        *g = rest;
+        mine.into_iter().map(|(_, b)| b).collect()
+    };
+    for b in &mine {
         free_buf(device, b);
     }
 }
@@ -186,16 +267,10 @@ impl CardBase {
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-        let regions: Vec<vk::BufferCopy> = self
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, o))| vk::BufferCopy {
-                src_offset: o,
-                dst_offset: i as u64 * PAGE,
-                size: PAGE,
-            })
-            .collect();
+        let regions = copy_regions(&self.pages);
+        // From here a command buffer writes `buf`: it is reused or freed only
+        // after the release's retire (`Life`).
+        self.life.mark_recorded();
         let host = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -218,6 +293,32 @@ impl CardBase {
         };
         victory_mem::engine::page_block_hashes(bytes)
     }
+
+    /// Whether [`record`](Self::record) put the read into a command buffer.
+    pub(crate) fn recorded(&self) -> bool {
+        self.life.recorded()
+    }
+
+    /// The release's epoch passed (its retire closure): the card is done with
+    /// the buffer, which may go back to the stock at the last drop.
+    pub(crate) fn mark_retired(&self) {
+        self.life.mark_retired();
+    }
+}
+
+/// The read's copies: page `i` (its pool offset) to bytes `i * PAGE ..
+/// (i + 1) * PAGE` of the buffer. Every slot [`CardBase::hashes`] reads is
+/// written whole, so a stocked buffer's earlier bytes are never read.
+fn copy_regions(pages: &[(PhysPage, u64)]) -> Vec<vk::BufferCopy> {
+    pages
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, o))| vk::BufferCopy {
+            src_offset: o,
+            dst_offset: i as u64 * PAGE,
+            size: PAGE,
+        })
+        .collect()
 }
 
 type Pending = HashMap<PhysPage, (Arc<CardBase>, usize)>;
@@ -235,7 +336,7 @@ pub(crate) fn make(
     pages.dedup_by_key(|p| p.0);
     let need = pages.len() as u64 * PAGE;
     let stocked = if stock_on() {
-        take(need)
+        take(&dev.device, need)
     } else {
         drain_stock(&dev.device);
         None
@@ -261,6 +362,7 @@ pub(crate) fn make(
         buf,
         pages,
         device: dev.device.clone(),
+        life: Life::default(),
     }))
 }
 
@@ -352,6 +454,93 @@ mod tests {
         assert_eq!(stock_pick(sizes.into_iter(), 9 << 20), None);
         // 8 MB is more than four times 1 MB's stocked size.
         assert_eq!(stock_pick([8u64 << 20].into_iter(), 1 << 20), None);
+    }
+
+    /// vk-tic-rt-alloc-opt: a base buffer goes back to the stock (or is
+    /// freed) only when the card never had it or its release retired. One
+    /// that was recorded and then dropped without a retire (the failed pump's
+    /// lead release) never does.
+    #[test]
+    fn vk_cpu_card_base_reuse_is_epoch_gated() {
+        // Made, never recorded (an error before `record`): no command buffer
+        // names it, so it may be reused.
+        let l = Life::default();
+        assert!(l.done_with(), "never recorded");
+        // Recorded and dropped before `after` (or before its retire ran): a
+        // command buffer that may be on the card writes it.
+        let l = Life::default();
+        l.mark_recorded();
+        assert!(l.recorded());
+        assert!(!l.done_with(), "recorded, not retired: never reused");
+        // The normal path: recorded, submitted, retired after the epoch.
+        l.mark_retired();
+        assert!(l.done_with(), "retired: reused");
+        // A retire is the only way back: marking recorded again (a second
+        // record) does not undo it, and order of the stores does not matter.
+        l.mark_recorded();
+        assert!(l.done_with());
+        let l = Life::default();
+        l.mark_retired();
+        l.mark_recorded();
+        assert!(l.done_with());
+    }
+
+    /// The same invariant across threads: the retire closure runs on the
+    /// retire thread, the last drop on any. A drop that sees the buffer as
+    /// done with must also see the retire.
+    #[test]
+    fn vk_cpu_card_base_retire_on_another_thread_is_seen_at_the_drop() {
+        for _ in 0..200 {
+            let l = Arc::new(Life::default());
+            l.mark_recorded();
+            let r = l.clone();
+            let t = std::thread::spawn(move || r.mark_retired());
+            // Before the join the drop may see either; after it, done with.
+            let _ = l.done_with();
+            t.join().unwrap();
+            assert!(l.done_with());
+        }
+    }
+
+    /// Every page slot `hashes` reads (`i * PAGE`, `PAGE` bytes for `i` in
+    /// `0..pages.len()`) is written whole by the read's own copy, so a stocked
+    /// buffer's bytes from an earlier release are never hashed.
+    #[test]
+    fn vk_cpu_card_base_copies_cover_every_hashed_slot() {
+        let pages: Vec<(PhysPage, u64)> = (0..37u32)
+            .map(|i| {
+                let p = PhysPage {
+                    section: victory_mem::SectionId(2),
+                    page: i * 3 + 1,
+                };
+                (p, (100 + u64::from(i) * 7) * PAGE)
+            })
+            .collect();
+        let regions = copy_regions(&pages);
+        assert_eq!(regions.len(), pages.len());
+        let mut covered = vec![false; pages.len()];
+        for r in &regions {
+            assert_eq!(r.size, PAGE, "a whole page");
+            assert_eq!(r.dst_offset % PAGE, 0);
+            let i = (r.dst_offset / PAGE) as usize;
+            assert!(!covered[i], "one copy a slot");
+            covered[i] = true;
+            assert_eq!(r.src_offset, pages[i].1, "slot i holds page i");
+        }
+        assert!(covered.iter().all(|&c| c), "every slot written");
+        // The buffer holds them all, whatever the stock rounded it to.
+        let need = pages.len() as u64 * PAGE;
+        assert!(stock_size(need) >= need);
+    }
+
+    /// Stocked buffers are kept per device: one device never takes another's.
+    #[test]
+    fn vk_cpu_card_base_stock_is_per_device() {
+        let held = [(1u8, 512u64 << 10), (2, 256 << 10), (1, 1 << 20)];
+        assert_eq!(stock_pick_of(held.into_iter(), 1, PAGE), Some(0));
+        assert_eq!(stock_pick_of(held.into_iter(), 2, PAGE), Some(1));
+        assert_eq!(stock_pick_of(held.into_iter(), 2, 300 << 10), None);
+        assert_eq!(stock_pick_of(held.into_iter(), 3, PAGE), None);
     }
 
     #[test]
