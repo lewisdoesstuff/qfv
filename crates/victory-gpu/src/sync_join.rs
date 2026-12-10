@@ -89,6 +89,37 @@ fn pool(threads: usize) -> &'static Pool {
     })
 }
 
+/// The memory engine's parallel runner (its CPU watch's hot-unit hashes,
+/// `victory_mem::Engine::set_par_runner`): this pool, while
+/// `VICTORY_VK_WATCH_PAR_HASH` is on (default; in-run A/B-able).
+fn mem_runner(job: &(dyn Fn() + Sync)) {
+    if crate::toggled!("VICTORY_VK_WATCH_PAR_HASH", on) {
+        run(crate::descriptor::sync_threads(), job);
+    } else {
+        job();
+    }
+}
+
+/// Registers [`mem_runner`] with the memory engine (once).
+pub(crate) fn register_mem_runner() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| victory_mem::Engine::set_par_runner(mem_runner));
+}
+
+/// This thread's executed cycles (user and kernel, not the time it waited
+/// or was preempted): `QueryThreadCycleTime`.
+pub(crate) fn thread_cycles() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+    }
+    let mut c = 0u64;
+    // SAFETY: the pseudo-handle of the current thread; `c` is written.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+
 /// Raise this thread to the title's priority, as the `vk-par` pool's.
 fn raise_priority() {
     if std::env::var("VICTORY_VK_THREAD_PRIORITY").as_deref() == Ok("0") {

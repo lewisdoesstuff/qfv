@@ -586,6 +586,7 @@ fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
     let len = batch.pages.len();
     let mut done_here = 0u64;
     let t = std::time::Instant::now();
+    let c0 = crate::sync_join::thread_cycles();
     loop {
         let lo = batch.cursor.fetch_add(8, Ordering::Relaxed);
         if lo >= len {
@@ -599,6 +600,11 @@ fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) {
         let at = if is_bg { PS_BG } else { PS_HELP };
         PAR_SPLIT[at].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         PAR_SPLIT[at + 1].fetch_add(done_here, Ordering::Relaxed);
+        let k = if is_bg { 1 } else { 2 };
+        PAR_SPLIT[PS_CYC + k].fetch_add(
+            crate::sync_join::thread_cycles().saturating_sub(c0),
+            Ordering::Relaxed,
+        );
     }
     if is_bg && done_here != 0 {
         BG_SYNC.bg_pages.fetch_add(done_here, Ordering::Relaxed);
@@ -818,8 +824,12 @@ static BG_SPLIT: [std::sync::atomic::AtomicU64; 4] =
 /// the submit thread's helpers' ns, their pages]`. Against `pages_ms` and
 /// `bg_split`'s drain (wall), how well the threads share the pages.
 #[cfg(all(windows, feature = "vk"))]
-static PAR_SPLIT: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static PAR_SPLIT: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// `PAR_SPLIT[PS_CYC + k]`: the executed cycles (`QueryThreadCycleTime`)
+/// of own / bg / help (k = 0, 1, 2) in the same spans.
+#[cfg(all(windows, feature = "vk"))]
+const PS_CYC: usize = 5;
 #[cfg(all(windows, feature = "vk"))]
 const PS_OWN: usize = 0;
 #[cfg(all(windows, feature = "vk"))]
@@ -851,6 +861,7 @@ fn bg_overlap_on() -> bool {
 fn sync_heaps_vk() {
     use std::sync::atomic::Ordering::Relaxed;
     ensure_vk_sync_thread();
+    crate::sync_join::register_mem_runner();
     if vk_sync_bg_threads() == 0 {
         sync_heaps_vk_with(sync_threads());
         return;
@@ -1135,6 +1146,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         let chunks = || {
             let t = std::time::Instant::now();
+            let c0 = crate::sync_join::thread_cycles();
             loop {
                 let lo = cursor.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
                 if lo >= len {
@@ -1146,6 +1158,10 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 t.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
+            PAR_SPLIT[PS_CYC].fetch_add(
+                crate::sync_join::thread_cycles().saturating_sub(c0),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         };
         if crate::sync_join::on() {
             crate::sync_join::run(threads, chunks);
@@ -1154,9 +1170,14 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
         }
     } else {
         let t = std::time::Instant::now();
+        let c0 = crate::sync_join::thread_cycles();
         sync_pages(work);
         PAR_SPLIT[PS_OWN].fetch_add(
             t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        PAR_SPLIT[PS_CYC].fetch_add(
+            crate::sync_join::thread_cycles().saturating_sub(c0),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -1209,7 +1230,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                 // vk-sync-page-fast: the take's parts, the pages' thread
                 // time, and the join pool's jobs.
                 let ts: [u64; 5] = std::array::from_fn(|i| TAKE_SPLIT[i].swap(0, Relaxed));
-                let ps: [u64; 5] = std::array::from_fn(|i| PAR_SPLIT[i].swap(0, Relaxed));
+                let ps: [u64; 8] = std::array::from_fn(|i| PAR_SPLIT[i].swap(0, Relaxed));
                 let jn = crate::sync_join::counts();
                 let cw = victory_mem::Engine::take_cpu_split();
                 tracing::info!(
@@ -1222,21 +1243,27 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
                         ts[4]
                     ),
                     cpu_watch_split = %format_args!(
-                        "hash={:.0}ms begin={:.0}ms rearm={:.0}ms finish={:.0}ms protects={} hot_units={}",
+                        "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",
                         cw[0] as f64 / 1e6,
                         cw[1] as f64 / 1e6,
                         cw[2] as f64 / 1e6,
+                        cw[6] as f64 / 1e6,
+                        cw[7] as f64 / 1e6,
+                        cw[8],
                         cw[3] as f64 / 1e6,
                         cw[4],
                         cw[5]
                     ),
                     par_split = %format_args!(
-                        "own={:.0}ms bg={:.0}ms/{} help={:.0}ms/{} join={}/{}/{:.0}ms",
+                        "own={:.0}ms/{:.0}Mcyc bg={:.0}ms/{}/{:.0}Mcyc help={:.0}ms/{}/{:.0}Mcyc join={}/{}/{:.0}ms",
                         ps[PS_OWN] as f64 / 1e6,
+                        ps[PS_CYC] as f64 / 1e6,
                         ps[PS_BG] as f64 / 1e6,
                         ps[PS_BG + 1],
+                        ps[PS_CYC + 1] as f64 / 1e6,
                         ps[PS_HELP] as f64 / 1e6,
                         ps[PS_HELP + 1],
+                        ps[PS_CYC + 2] as f64 / 1e6,
                         jn[0],
                         jn[1],
                         jn[2] as f64 / 1e6
@@ -1317,7 +1344,7 @@ const SYNC_SPLIT_MIN: usize = 12;
 
 /// `VICTORY_VK_SYNC_THREADS` (default 6; 1: on the submit thread only).
 #[cfg(all(windows, feature = "vk"))]
-fn sync_threads() -> usize {
+pub(crate) fn sync_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_VK_SYNC_THREADS")

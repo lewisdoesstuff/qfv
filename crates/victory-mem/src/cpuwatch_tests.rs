@@ -310,6 +310,42 @@ fn a_unit_written_in_two_takes_stays_open_and_is_reported_only_when_it_changes()
     assert_nothing_for_the_card(&t.e, 1);
 }
 
+/// vk-sync-page-fast: many hot units hashed on the parallel runner (three
+/// threads share the cursor) report exactly the units whose bytes changed.
+#[test]
+fn hot_units_hashed_in_parallel_report_only_the_changed_ones() {
+    fn three_threads(job: &(dyn Fn() + Sync)) {
+        std::thread::scope(|s| {
+            s.spawn(job);
+            s.spawn(job);
+            job();
+        });
+    }
+    Engine::set_par_runner(three_threads);
+    let t = env();
+    let n = MEM_PAGES as u64 * (PAGE / U);
+    let w =
+        t.e.watch_cpu(Range::new(t.va(0, 0), MEM_PAGES as u64 * PAGE));
+    let at = |i: u64| t.va(i / (PAGE / U), i % (PAGE / U));
+    for round in 1..=2u8 {
+        for i in 0..n {
+            t.write(at(i), &[round; 8]);
+        }
+        assert_eq!(t.take(w), vec![Range::new(t.va(0, 0), n * U)]);
+    }
+    assert_eq!(t.e.cpu_watch_counters().hot_units, n);
+    assert_eq!(t.take(w), vec![], "nothing changed");
+    for &i in &[5u64, 77, 127] {
+        t.write(at(i) + 0x10, &[9; 4]);
+    }
+    assert_eq!(
+        t.take(w),
+        vec![unit(at(5)), unit(at(77)), unit(at(127))],
+        "exactly the changed units"
+    );
+    assert_eq!(t.take(w), vec![]);
+}
+
 /// A write in one take and a gap, then a write, is not hot: the unit is
 /// armed again at each take.
 #[test]
