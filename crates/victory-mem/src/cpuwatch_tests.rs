@@ -146,6 +146,10 @@ impl PageBytes for Bytes {
             .collect();
         f(&v)
     }
+    fn alias(&self, p: PhysPage) -> Option<NonNull<u8>> {
+        (p.section == SectionId(1) && (p.page as usize) < MEM_PAGES)
+            .then(|| NonNull::new(self.0.at(p, 0)).unwrap())
+    }
 }
 
 struct Env {
@@ -2304,4 +2308,173 @@ fn a_lazy_pages_new_view_is_left_open_and_the_page_opens_in_the_table() {
     assert!(matches!(t.e.on_touch(pg(2), 0x10, true), Touch::Watched(_)));
     assert!(t.os.all(pg(2), Protect::Open));
     assert_eq!(g.tracked(pg(2)), None);
+}
+
+// ---- own stores (vk-eliminate-11mb-cpu-watch, `guard/own_write.rs`) --------
+
+/// An own store into a watched page lands in the page through its alias: no
+/// fault, the unit stays armed, no take reports it. A title store to the
+/// same unit still faults and is reported.
+#[test]
+fn an_own_store_goes_past_the_watch() {
+    let t = env();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), 2 * PAGE));
+    let own = t.e.own_writes(w).expect("a CPU watch has a map");
+    assert!(
+        std::sync::Arc::ptr_eq(&own, &t.e.own_writes(w).unwrap()),
+        "one map"
+    );
+    assert!(t.e.write_own(&own, t.va(2, 3) + 0x20, &[7, 8, 9]));
+    assert_eq!(t.mem.read(pg(2), 3 * UNIT + 0x20, 3), vec![7, 8, 9]);
+    assert_eq!(t.faults(), 0);
+    assert!(t.os.all(pg(2), Protect::WriteGuard), "still armed");
+    assert_eq!(t.take(w), vec![]);
+    // Over a 64 KiB page's end: both pages, still no fault.
+    let at = t.va(3, 0) - 4;
+    assert!(t.e.write_own(&own, at, &[1, 2, 3, 4, 5, 6, 7, 8]));
+    assert_eq!(
+        t.mem.read(pg(2), 15 * UNIT + (UNIT - 4), 4),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(t.mem.read(pg(3), 0, 4), vec![5, 6, 7, 8]);
+    assert_eq!(t.take(w), vec![]);
+    assert_eq!(t.faults(), 0);
+    // The title's own store is the watch's, as before.
+    t.write(t.va(2, 3) + 0x40, &[1]);
+    assert_eq!(t.faults(), 1);
+    assert_eq!(t.take(w), vec![unit(t.va(2, 3))]);
+    // Outside the watched range: not the map's.
+    assert!(!t.e.write_own(&own, t.va(4, 0), &[1]));
+    assert!(!t.e.write_own(&own, t.va(3, 15) + U - 2, &[1, 2, 3, 4]));
+    assert_nothing_for_the_card(&t.e, 1);
+}
+
+/// Without a page-bytes source with aliases, own stores are the caller's.
+#[test]
+fn an_own_store_without_an_alias_is_the_callers() {
+    let t = env_with(false);
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), PAGE));
+    let own = t.e.own_writes(w).unwrap();
+    assert!(!t.e.write_own(&own, t.va(2, 0), &[1]));
+    // (Known from then on: no second look.)
+    assert!(!t.e.write_own(&own, t.va(2, 0), &[1]));
+    assert_eq!(t.mem.read(pg(2), 0, 1), vec![0]);
+}
+
+/// A remap under the watch: the next own store goes to the new page, never
+/// to the old one.
+#[test]
+fn an_own_store_follows_a_remap() {
+    let t = env();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), PAGE));
+    let own = t.e.own_writes(w).unwrap();
+    assert!(t.e.write_own(&own, t.va(2, 1), &[1]));
+    assert_eq!(t.mem.read(pg(2), UNIT, 1), vec![1]);
+    assert_eq!(t.e.map(t.va(2, 0), pg(5)), Some(pg(2)));
+    assert!(t.e.write_own(&own, t.va(2, 1), &[2]));
+    assert_eq!(t.mem.read(pg(5), UNIT, 1), vec![2]);
+    assert_eq!(
+        t.mem.read(pg(2), UNIT, 1),
+        vec![1],
+        "the old page untouched"
+    );
+    // Unmapped: nothing to store into.
+    assert_eq!(t.e.unmap(t.va(2, 0)), Some(pg(5)));
+    assert!(!t.e.write_own(&own, t.va(2, 1), &[3]));
+    assert_eq!(t.e.map(t.va(2, 0), pg(6)), None);
+    assert!(t.e.write_own(&own, t.va(2, 1), &[4]));
+    assert_eq!(t.mem.read(pg(6), UNIT, 1), vec![4]);
+}
+
+/// A page the card claims or backs: own stores are left to the title
+/// address (they must fault: fetch first, or be pushed); an unwatched heap:
+/// the same.
+#[test]
+fn an_own_store_on_a_card_page_or_a_gone_watch_is_the_callers() {
+    let t = env();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), 2 * PAGE));
+    let own = t.e.own_writes(w).unwrap();
+    assert!(t.e.write_own(&own, t.va(2, 0), &[1]));
+    assert!(t.e.write_own(&own, t.va(3, 0), &[1]));
+    let _ = t.e.guards.claimed(&[pg(2)]);
+    assert!(!t.e.write_own(&own, t.va(2, 0), &[2]));
+    assert_eq!(t.mem.read(pg(2), 0, 1), vec![1]);
+    assert!(
+        t.e.write_own(&own, t.va(3, 0), &[2]),
+        "the other page is as it was"
+    );
+    // Back to the watch alone: past the watch again.
+    let _ = t.e.guards.unback(&[pg(2)]);
+    assert!(t.e.write_own(&own, t.va(2, 0), &[3]));
+    assert_eq!(t.mem.read(pg(2), 0, 1), vec![3]);
+    t.e.unwatch_cpu(w);
+    assert!(!t.e.write_own(&own, t.va(3, 0), &[4]));
+    assert_eq!(t.mem.read(pg(3), 0, 1), vec![2]);
+    assert_eq!(t.e.own_writes(w).map(|_| ()), None);
+}
+
+/// A texture guard on a watched page: own stores fault as before (the
+/// texture must hear of them).
+#[test]
+fn an_own_store_on_a_texture_page_is_the_callers() {
+    let t = tenv();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 8), 4 * U));
+    let own = t.e.own_writes(w).unwrap();
+    assert!(t.e.write_own(&own, t.va(2, 8), &[1]));
+    assert!(t.e.guard_texture_source(TextureId(1), &[Range::new(t.va(2, 0), PAGE)]));
+    assert!(!t.e.write_own(&own, t.va(2, 8), &[2]));
+    assert_eq!(t.mem.read(pg(2), 8 * UNIT, 1), vec![1]);
+}
+
+/// Stores in flight on other threads while the page is remapped and
+/// claimed: each lands in a page the address showed while it was in
+/// flight (never after the change that let the page go), or is refused.
+#[test]
+fn own_stores_race_remaps_and_claims() {
+    let t = env();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), PAGE));
+    let own = t.e.own_writes(w).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|k| {
+            let (e, own, stop) = (t.e.clone(), own.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // A new value each store: a store landing late shows.
+                    if e.write_own(&own, A + 2 * PAGE + k * U, &[n as u8 | 1; 64]) {
+                        n += 1;
+                    }
+                }
+                n
+            })
+        })
+        .collect();
+    for i in 0..200 {
+        // Page 2 or 5 at the address, by turns; page 5 sometimes claimed.
+        let (now, other) = if i % 2 == 0 {
+            (pg(5), pg(2))
+        } else {
+            (pg(2), pg(5))
+        };
+        t.e.map(t.va(2, 0), now);
+        // The page let go is no longer written from here on.
+        let before = t.mem.read(other, 0, 4 * U as usize);
+        std::thread::yield_now();
+        assert_eq!(t.mem.read(other, 0, 4 * U as usize), before, "round {i}");
+        if i % 7 == 0 {
+            let _ = t.e.guards.claimed(&[now]);
+            let before = t.mem.read(now, 0, 4 * U as usize);
+            std::thread::yield_now();
+            assert_eq!(
+                t.mem.read(now, 0, 4 * U as usize),
+                before,
+                "claimed, round {i}"
+            );
+            let _ = t.e.guards.unback(&[now]);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let stored: u64 = writers.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(stored > 0);
 }

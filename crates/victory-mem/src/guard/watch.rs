@@ -211,6 +211,7 @@
 
 use std::collections::HashMap;
 
+use super::own_write::{OwnWrites, TITLE, UNKNOWN};
 use super::{
     ALL, GuardOp, GuardTable, Inner, PageGuard, Protect, UNIT, clear_hot, merge_ops, set_protect,
     unit_mask,
@@ -570,6 +571,9 @@ struct Watch {
     opened: bool,
     /// A texture guard's table's [`OpenSlots`] (`opened` counted there).
     open: Option<std::sync::Arc<OpenSlots>>,
+    /// A CPU watch's own-store map, once asked for (`own_write.rs`): reset
+    /// at every change of a page under the watch.
+    own: Option<std::sync::Arc<OwnWrites>>,
 }
 
 /// vk-tex-hook-round2: one guard table's count, per texture slot
@@ -953,8 +957,26 @@ impl WatchSet {
         })
     }
 
+    /// What `page` is changed (the card backs or claims it, a texture guard
+    /// takes it): every CPU watch that shows it forgets whether its own
+    /// stores may go through its alias there (`own_write.rs`), and none is
+    /// in flight when this returns. Under the table's lock.
+    pub(super) fn own_invalidate_page(&self, page: PhysPage) {
+        let Some(links) = self.links.get(&page) else {
+            return;
+        };
+        for l in links {
+            if let Some(w) = self.watches.get(&l.watch)
+                && let Some(own) = &w.own
+            {
+                own.invalidate(((l.va - w.first_page) / PAGE64) as usize);
+            }
+        }
+    }
+
     /// `page` is gone from every watch: they have no page there now.
     pub(super) fn unlink_page(&mut self, page: PhysPage) {
+        self.own_invalidate_page(page);
         let Some(links) = self.links.remove(&page) else {
             return;
         };
@@ -1110,6 +1132,9 @@ impl Inner {
     /// reset to armed; the caller marks them dirty if their bytes are new).
     fn watch_link(&mut self, id: u32, va: u64, phys: PhysPage, ops: &mut Vec<GuardOp>) {
         let ws = &mut self.watch;
+        // The CPU watches already on `phys` (a texture guard taking it, say)
+        // and this watch at `va` look again before an own store goes there.
+        ws.own_invalidate_page(phys);
         let Some(w) = ws.watches.get_mut(&id) else {
             return;
         };
@@ -1117,6 +1142,9 @@ impl Inner {
             return;
         };
         let j = ((va - w.first_page) / PAGE64) as usize;
+        if let Some(own) = &w.own {
+            own.invalidate(j);
+        }
         w.pages[j] = Some(phys);
         w.epoch = w.epoch.wrapping_add(1);
         for k in 0..s.n as usize {
@@ -1234,6 +1262,9 @@ impl Inner {
         {
             released = s.mask();
             let j = ((va - w.first_page) / PAGE64) as usize;
+            if let Some(own) = &w.own {
+                own.invalidate(j);
+            }
             if w.pages[j] == Some(phys) {
                 w.pages[j] = None;
             }
@@ -1300,6 +1331,7 @@ impl Inner {
                 tex,
                 opened: false,
                 open: tex.map(|_| std::sync::Arc::clone(&self.watch.open)),
+                own: None,
             },
         );
         let mut ops = Vec::new();
@@ -1318,6 +1350,11 @@ impl Inner {
         let Some(w) = self.watch.watches.get(&id) else {
             return Vec::new();
         };
+        // Own stores into its range go to the title address from here on,
+        // none through an alias in flight once this returns.
+        if let Some(own) = &w.own {
+            own.invalidate_all(TITLE);
+        }
         let vas: Vec<u64> = (0..w.pages.len())
             .map(|j| w.first_page + j as u64 * PAGE64)
             .collect();
@@ -1341,6 +1378,11 @@ impl Inner {
             }
         }
         if let Some(w) = self.watch.watches.remove(&id) {
+            // (The unlinks above set its pages `UNKNOWN`: a look finds no
+            // watch, but `TITLE` spares it the look.)
+            if let Some(own) = &w.own {
+                own.invalidate_all(TITLE);
+            }
             w.drop_opened();
         }
         ops
@@ -1511,6 +1553,89 @@ impl GuardTable {
             }
         }
         c
+    }
+
+    // ---- own stores (`own_write.rs`) -----------------------------------------
+
+    /// CPU watch `id`'s own-store map (made at the first ask). `None`: no
+    /// such CPU watch.
+    pub(crate) fn own_writes(&self, id: u32) -> Option<std::sync::Arc<OwnWrites>> {
+        let mut inner = self.lock();
+        let w = inner.watch.watches.get_mut(&id)?;
+        if w.tex.is_some() {
+            return None;
+        }
+        let npages = w.pages.len();
+        let (range, first_page) = (w.range, w.first_page);
+        Some(std::sync::Arc::clone(w.own.get_or_insert_with(|| {
+            std::sync::Arc::new(OwnWrites::new(id, range, first_page, npages))
+        })))
+    }
+
+    /// The page at slot `j` of `own`'s watch, if own stores may go through
+    /// its alias as the table stands (module doc of `own_write.rs`): the
+    /// watch is there and is `own`'s, the page is mapped there, write-guarded,
+    /// not the card's and under no texture guard.
+    fn own_page(inner: &Inner, own: &std::sync::Arc<OwnWrites>, j: usize) -> Option<PhysPage> {
+        let ws = &inner.watch;
+        let w = ws.watches.get(&own.watch)?;
+        if !w
+            .own
+            .as_ref()
+            .is_some_and(|o| std::sync::Arc::ptr_eq(o, own))
+        {
+            return None;
+        }
+        let page = (*w.pages.get(j)?)?;
+        let g = inner.pages.get(&page)?;
+        let tex_on_page = ws.links.get(&page).is_some_and(|ls| {
+            ls.iter()
+                .any(|l| ws.watches.get(&l.watch).is_none_or(|x| x.tex.is_some()))
+        });
+        (g.protect == Protect::WriteGuard && !g.card && !tex_on_page).then_some(page)
+    }
+
+    /// A look at slot `j` of `own` (its first half): the page whose alias the
+    /// engine is to find, or `None` (the slot is known already, or own stores
+    /// go to the title address there: set so).
+    pub(crate) fn own_probe(&self, own: &std::sync::Arc<OwnWrites>, j: usize) -> Option<PhysPage> {
+        let inner = self.lock();
+        if own.get(j) != UNKNOWN {
+            return None;
+        }
+        let page = Self::own_page(&inner, own, j);
+        if page.is_none() {
+            own.set(j, TITLE);
+        }
+        page
+    }
+
+    /// The look's second half: `alias` is `page`'s (from `PageBytes::alias`,
+    /// found with no lock held). Stored if the slot is still unknown and the
+    /// page is still `j`'s and may take own stores; a page that changed
+    /// meanwhile is left unknown (the next store looks again).
+    pub(crate) fn own_commit(
+        &self,
+        own: &std::sync::Arc<OwnWrites>,
+        j: usize,
+        page: PhysPage,
+        alias: Option<usize>,
+    ) -> bool {
+        let inner = self.lock();
+        if own.get(j) != UNKNOWN {
+            return false;
+        }
+        match (Self::own_page(&inner, own, j), alias) {
+            (Some(p), Some(a)) if p == page && a > TITLE => {
+                own.set(j, a);
+                true
+            }
+            (Some(p), _) if p != page => false,
+            _ => {
+                own.set(j, TITLE);
+                false
+            }
+        }
     }
 
     /// Whether any watch exists, CPU or texture (the map/unmap hook's first
@@ -2155,6 +2280,9 @@ impl GuardTable {
                         hot_pages.remove(&page);
                         g.hashed = 0;
                         g.card = false;
+                        // Guarded for its watches alone again: own stores
+                        // may go through its alias after a look.
+                        watch.own_invalidate_page(page);
                         let keep = g.watched;
                         if g.protect == Protect::NoAccess {
                             set_protect(c, g, Protect::WriteGuard);

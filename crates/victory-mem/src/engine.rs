@@ -99,6 +99,7 @@ use std::collections::HashSet;
 mod census;
 mod finals_hook;
 mod gpu_read;
+mod own_write;
 mod tex_bypass;
 pub use census::BackedCensus;
 pub use gpu_read::ClassCCounters;
@@ -470,6 +471,17 @@ pub trait PageBytes: Send + Sync {
     /// into `out`; false if the page's section is gone. The same rules as
     /// `with`. The default goes through `with`; xmem's allocates nothing
     /// (`Engine::read_bytes` is polled under the submitter's lock).
+    /// vk-eliminate-11mb-cpu-watch (`Engine::write_own`): `page`'s first
+    /// byte in a view of its section that no protection ever touches, which
+    /// stays mapped, and committed over the page, until the section is freed
+    /// (and its free reaches `Engine::drop_section` before that view goes).
+    /// `None` (the default): no such view, or the section is gone. The same
+    /// rules as `with` for the caller (no engine lock held).
+    fn alias(&self, page: PhysPage) -> Option<std::ptr::NonNull<u8>> {
+        let _ = page;
+        None
+    }
+
     fn read(&self, page: PhysPage, offset: usize, out: &mut [u8]) -> bool {
         debug_assert!(offset + out.len() <= PAGE as usize);
         let mut done = false;

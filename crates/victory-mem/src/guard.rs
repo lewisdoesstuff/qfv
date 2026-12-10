@@ -72,7 +72,9 @@ use crate::final_class::FinalUnits;
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange, Range, TextureId};
 
+pub(crate) mod own_write;
 mod watch;
+pub use own_write::{OwnWrites, take_own_counts};
 pub use watch::{CpuWatchCounters, TexSourceCounters};
 
 /// The guard unit (the OS page).
@@ -1425,6 +1427,9 @@ impl GuardTable {
             g.card = true;
             if watched != 0 {
                 watch.c.claimed += 1;
+                // The card path pushes its stores now: own stores go to the
+                // title address (`own_write.rs`).
+                watch.own_invalidate_page(p);
             }
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
@@ -1673,6 +1678,9 @@ impl GuardTable {
             g.card = true;
             if g.watched != 0 {
                 watch.c.claimed += 1;
+                // Card-owned from here: own stores fault and fetch first
+                // (`own_write.rs`).
+                watch.own_invalidate_page(page);
             }
             clear_hot(c, g);
             end_final(c, g, ALL, EndWhy::Claimed);

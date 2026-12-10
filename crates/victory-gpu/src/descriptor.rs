@@ -1344,6 +1344,8 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 let jn = crate::sync_join::counts();
                 let pp = sync_pipe::counts();
                 let cw = victory_mem::Engine::take_cpu_split();
+                // vk-eliminate-11mb-cpu-watch: own stores past the watch.
+                let ow = victory_mem::guard::take_own_counts();
                 tracing::info!(
                     take_split = %format_args!(
                         "locks={:.0}ms cpu_watch={:.0}ms ring={:.0}ms written={:.0}ms takes={}",
@@ -1352,6 +1354,18 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                         ts[2] as f64 / 1e6,
                         ts[3] as f64 / 1e6,
                         ts[4]
+                    ),
+                    own_writes = %format_args!(
+                        "on={} alias={}/{}KB title={} looks={}/{} resets={}/{} copy_chg={}",
+                        u8::from(crate::vkdesc::own_writes_on()),
+                        ow[0],
+                        ow[1] >> 10,
+                        ow[2],
+                        ow[3],
+                        ow[4],
+                        ow[5],
+                        ow[6],
+                        crate::vkdesc::OWN_COPY_CHANGED.swap(0, Relaxed)
                     ),
                     cpu_watch_split = %format_args!(
                         "hash={:.0}ms begin={:.0}ms rearm={:.0}ms (lock={:.0}ms vp={:.0}ms all_shards={}) finish={:.0}ms protects={} hot_units={}",
@@ -3153,6 +3167,29 @@ fn texture_records() -> bool {
     }
 }
 
+/// Stores a record's words at descriptor slot `handle`. vk-eliminate-11mb-
+/// cpu-watch: into a CPU-watched heap past the watch (`record` mirrors the
+/// slot from these bytes itself, so the watch need not hear of them).
+///
+/// # Safety
+/// `handle` is a descriptor slot of at least `4 * N` bytes.
+unsafe fn store_record<const N: usize>(handle: u64, words: [u32; N]) {
+    #[cfg(all(windows, feature = "vk"))]
+    {
+        let mut bytes = [0u8; 32];
+        if N <= 8 {
+            for (k, w) in words.iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if crate::vkdesc::own_write(handle, &bytes[..N * 4]) {
+                return;
+            }
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { (handle as *mut [u32; N]).write_unaligned(words) };
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -3218,16 +3255,13 @@ fn record(handle: u64, view: View) {
             words[7] = victory_shader::emit::record_buffer_check(VIEW_TAG, i, generation);
         }
         // SAFETY: as below; a view descriptor is 32 bytes.
-        unsafe { (handle as *mut [u32; 8]).write_unaligned(words) };
+        unsafe { store_record(handle, words) };
     } else if whole {
         // SAFETY: as below; a view descriptor is 32 bytes.
-        unsafe {
-            (handle as *mut [u32; 8])
-                .write_unaligned([VIEW_TAG, i, generation, texture, 0, 0, 0, 0])
-        };
+        unsafe { store_record(handle, [VIEW_TAG, i, generation, texture, 0, 0, 0, 0]) };
     } else {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
     }
     // A known write of ours (`crate::known_writes`; `VICTORY_S32` pushes
     // its page).
@@ -3743,8 +3777,19 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
-        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        // vk-eliminate-11mb-cpu-watch: into a CPU-watched heap, our copy goes
+        // past the watch (no fault, no walk of the page); what the walk would
+        // have done for these slots is done below.
+        #[cfg(all(windows, feature = "vk"))]
+        let copied = crate::vkdesc::own_copy(dst, src, len as usize);
+        #[cfg(not(all(windows, feature = "vk")))]
+        let copied: Option<bool> = None;
+        if copied.is_none() {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        }
+        #[cfg(all(windows, feature = "vk"))]
+        let own = copied == Some(true);
         #[cfg(all(windows, feature = "diagnostics"))]
         if kind == VIEWS_KIND {
             crate::t2census::noted(dst, count as usize, crate::t2census::COPY);
@@ -3754,6 +3799,12 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // by `mirror`'s vk branch (samplers have no slot copy).
         #[cfg(all(windows, feature = "vk"))]
         let handled = crate::vkdesc::copy_views(kind, dst, src, count);
+        // A slot copy carries the source's last-seen record: checked against
+        // the bytes copied (the walk's check), as no fault sends it there.
+        #[cfg(all(windows, feature = "vk"))]
+        if own && handled {
+            crate::vkdesc::own_copied(dst, count, step);
+        }
         #[cfg(all(windows, not(feature = "vk")))]
         let handled = false;
         #[cfg(windows)]

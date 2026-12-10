@@ -787,6 +787,23 @@ impl PageBytes for XPageBytes {
         );
     }
 
+    /// vk-eliminate-11mb-cpu-watch (`Engine::write_own`): the page in the
+    /// section's own view, which is mapped until the section drops
+    /// (`Section`'s drop runs `dropped`, hence `Engine::drop_section`, before
+    /// it unmaps the view) and committed over the page from here on.
+    fn alias(&self, page: PhysPage) -> Option<NonNull<u8>> {
+        let section = sections().get(&page.section.0).and_then(Weak::upgrade)?;
+        let at = (|| {
+            let alias = section.alias()?;
+            let at = alias + page.page as usize * PAGE;
+            section
+                .commit_in_alias(alias, at, PAGE)
+                .then(|| NonNull::new(at as *mut u8))?
+        })();
+        bury([section]);
+        at
+    }
+
     /// One page, nothing allocated (`Engine::read_bytes`, polled under the
     /// submitter's lock): the same section view as `with`.
     fn read(&self, page: PhysPage, offset: usize, out: &mut [u8]) -> bool {
