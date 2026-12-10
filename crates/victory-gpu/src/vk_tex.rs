@@ -223,6 +223,7 @@ const CLASS_LOGGED: u32 = 16;
 
 pub(crate) mod alias_watch;
 mod audit;
+mod calm;
 mod class_c;
 pub(crate) mod class_c_refresh;
 mod dead_drain;
@@ -5254,9 +5255,14 @@ impl Textures {
 
         let ts6 = std::time::Instant::now();
         // 3. Shrink under pressure.
+        // Frame pacing (12-10): pressure shrinks that free nothing the
+        // budget sees pause (`calm`, `VICTORY_VK_RES_CALM`; `=0` off).
+        let calm_ok = pressure == 0 || !may(done) || calm_allows(card);
         if may(done) {
             if pressure == 0 {
                 self.counts.pressure_zero_steps.fetch_add(1, Relaxed);
+            } else if !calm_ok {
+                CALM_SKIPS.fetch_add(1, Relaxed);
             } else {
                 // Shrinks in flight, and the ones finished a moment ago (the
                 // reading has not seen their bytes go), already free theirs.
@@ -5321,6 +5327,7 @@ impl Textures {
                             done += 1;
                             started = true;
                             left = left.saturating_sub(freed);
+                            lock(&calm::CALM).started(freed);
                             if freed > 0 {
                                 const MAX_EVICT_CREDIT: u64 = 8 << 20;
                                 let _ = self.evict_credit.fetch_update(Relaxed, Relaxed, |c| {
@@ -6359,6 +6366,37 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
         max_time: Duration::from_millis(1),
         max_grow_bytes: StepBudget::DEFAULT.max_grow_bytes,
     })
+}
+
+/// Pressure steps that [`calm`] paused (all time).
+pub(crate) static CALM_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the pressure shrinks may run now ([`calm`]); logs a pause as it
+/// begins.
+fn calm_allows(card: &dyn TexCard) -> bool {
+    if !crate::toggled!("VICTORY_VK_RES_CALM", on) {
+        return true;
+    }
+    // Both card calls before the calm's lock (no lock of ours over a card call).
+    let b = card.reading().budget;
+    let now = card.now_ms();
+    let v = lock(&calm::CALM).may_shrink(now, b.device_usage, b.device_budget);
+    match v {
+        calm::Verdict::Shrink => true,
+        calm::Verdict::Paused => false,
+        calm::Verdict::PauseNow { freed, fell } => {
+            tracing::info!(
+                freed_mb = freed >> 20,
+                usage_fell_mb = fell >> 20,
+                usage_mb = b.device_usage >> 20,
+                budget_mb = b.device_budget >> 20,
+                pause_ms = calm::PAUSE_MS,
+                skips = CALM_SKIPS.load(Relaxed),
+                "vk texture residency calm: pressure shrinks paused (they freed nothing the budget sees)"
+            );
+            false
+        }
+    }
 }
 
 /// How often a title entry may run the wider pressure step ([`pressure_budget`]).
