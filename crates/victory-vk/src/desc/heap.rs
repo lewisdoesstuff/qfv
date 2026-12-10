@@ -329,6 +329,8 @@ impl HeapAddrs {
                 .address(root_view_sets)
                 .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
         ];
+        // The card's texture-header cache flush (`super::tic_flush`).
+        let _flush = super::tic_flush::bind_guard(self.resource);
         // SAFETY: `cb` is recording; the three buffers are alive until the
         // submission completes (the caller's contract); set 0 is read from
         // binding 0 and set 1 from binding 1, both at offset 0. Set 2's
@@ -379,6 +381,8 @@ impl HeapAddrs {
                 .address(self.samplers)
                 .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
         ];
+        // The card's texture-header cache flush (`super::tic_flush`).
+        let _flush = super::tic_flush::bind_guard(self.resource);
         // SAFETY: `cb` is recording; both buffers are alive until the
         // submission completes (the caller's contract); set 0 is read from
         // binding 0 and set 1 from binding 1, both at offset 0.
@@ -1295,6 +1299,7 @@ impl Heap {
                 }
             );
         });
+        super::tic_flush::register(dev, heap.address);
         Ok(heap)
     }
 
@@ -2482,6 +2487,7 @@ impl Heap {
     }
 
     pub fn destroy(self, dev: &Device) {
+        super::tic_flush::unregister(self.address);
         if let Some(g) = &self.gpu {
             g.destroy(dev);
         }
