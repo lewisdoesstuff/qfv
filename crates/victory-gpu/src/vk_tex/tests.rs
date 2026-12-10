@@ -107,6 +107,9 @@ mod dead_drain;
 // vk-audit-spike-killer: the audit's lock-light snapshot and the batched
 // phase 2 (`tests/audit_snapshot.rs`).
 mod audit_snapshot;
+// vk-tex-sup-reup-opt: superseded at creation, the coalescing hold, the
+// stale prefilter (`tests/eager_super.rs`).
+mod eager_super;
 
 // ---- descriptions (the decode tests' helpers) ----
 

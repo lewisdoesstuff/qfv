@@ -227,6 +227,7 @@ mod calm;
 mod class_c;
 pub(crate) mod class_c_refresh;
 mod dead_drain;
+mod eager_super;
 mod feed;
 mod id_map;
 pub(crate) use alias_watch::alias_watch_tick;
@@ -1467,6 +1468,19 @@ pub(crate) struct VkTexture {
     /// `pause_source` can silence a texture's watch/guard, because `on_named`
     /// only fires when a slot transitions 0 -> 1.
     superseded_unslotted: AtomicBool,
+    /// vk-tex-sup-reup-opt (`vk_tex/eager_super.rs`): flagged superseded
+    /// when a newer texture over its source was made, with the audit pass
+    /// counter then (+1; 0: not, or the audit has seen it since).
+    eager_gen: AtomicU32,
+    /// In the eager stale-decision queue (its dedupe).
+    eager_queued: AtomicBool,
+    /// A newer texture with the same source range and shape superseded it
+    /// (diagnostics: the 10 s split's `sup_same_mb`).
+    sup_same: AtomicBool,
+    /// A residency swap of it may be in flight (set with its `resid.pending`
+    /// entry, under `resid`; cleared under `resid` by the hook's window note
+    /// when it finds none): the note takes `resid` only when set.
+    swap_maybe: AtomicBool,
     /// Main 12-03 (`VICTORY_VK_TEX_SHRINK_SUPERSEDED`): shrunk to its
     /// coarsest level as a superseded texture no slot names; no grow until a
     /// slot names it again ([`on_named`]).
@@ -2092,6 +2106,15 @@ struct TexHookStats {
     gate_aliased: AtomicU64,
     /// Uploads not hashed because the source is class C (read on the card).
     gate_class_c: AtomicU64,
+    /// vk-tex-sup-reup-opt: marks of stale textures dropped by the walk
+    /// before a turn; turns the frame coalescing put back; bytes staged
+    /// for superseded textures whose newer one had the same range and
+    /// shape; and for textures flagged superseded at a creation, not yet
+    /// by an audit pass.
+    pre_stale: AtomicU64,
+    coal_back: AtomicU64,
+    sup_same_bytes: AtomicU64,
+    sup_eager_bytes: AtomicU64,
     last_ms: AtomicU64,
     hot: OnceLock<Mutex<HashMap<u32, HotTex>>>,
 }
@@ -2187,6 +2210,10 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     gate_card_wrote: AtomicU64::new(0),
     gate_aliased: AtomicU64::new(0),
     gate_class_c: AtomicU64::new(0),
+    pre_stale: AtomicU64::new(0),
+    coal_back: AtomicU64::new(0),
+    sup_same_bytes: AtomicU64::new(0),
+    sup_eager_bytes: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
@@ -2302,6 +2329,26 @@ impl TexHookStats {
         let gate_cw = self.gate_card_wrote.swap(0, Relaxed);
         let gate_al = self.gate_aliased.swap(0, Relaxed);
         let gate_cc = self.gate_class_c.swap(0, Relaxed);
+        let pre_stale = self.pre_stale.swap(0, Relaxed);
+        let coal_back = self.coal_back.swap(0, Relaxed);
+        let sup_same_mb = self.sup_same_bytes.swap(0, Relaxed) >> 20;
+        let sup_eager_mb = self.sup_eager_bytes.swap(0, Relaxed) >> 20;
+        let eager = &global().eager;
+        let eager_now = [
+            eager.marked.load(Relaxed),
+            eager.same_shape.load(Relaxed),
+            eager.asked.load(Relaxed),
+            eager.staled.load(Relaxed),
+            eager.named.load(Relaxed),
+            eager.skipped.load(Relaxed),
+        ];
+        static EAGER_LAST: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+        let eager_d: [u64; 6] = {
+            let mut g = lock(&EAGER_LAST);
+            let d = std::array::from_fn(|i| eager_now[i].saturating_sub(g[i]));
+            *g = eager_now;
+            d
+        };
         let mut top: Vec<(u32, HotTex)> = self
             .hot
             .get()
@@ -2389,6 +2436,23 @@ impl TexHookStats {
             gate_cw,
             gate_al,
             gate_cc,
+            pre_stale,
+            coal_back,
+            sup_same_mb,
+            sup_eager_mb,
+            eager = %format_args!(
+                "on={} marked={} same={} asked={} staled={} named={} skipped={} queued={} index={}",
+                eager_super::on(),
+                eager_d[0],
+                eager_d[1],
+                eager_d[2],
+                eager_d[3],
+                eager_d[4],
+                eager_d[5],
+                eager.queued(),
+                eager.entries.load(Relaxed)
+            ),
+            hold = coalesce_hold_on(),
             top = %top_str.join(" "),
             "vk tex_hook 10s split"
         );
@@ -2409,6 +2473,12 @@ struct Table {
     /// pops it from the front, oldest texture first, and a walk that stops
     /// leaves the rest in place.
     pending: BTreeMap<TextureId, BTreeSet<u32>>,
+    /// vk-tex-sup-reup-opt (`VICTORY_VK_TEX_COALESCE_HOLD`, on): what the
+    /// frame coalescing put back in frame `held_frame`, held out of the walk
+    /// until a later frame's first hook call moves it into `pending` (it
+    /// was put back on every call of the frame, each a visit for nothing).
+    held: BTreeMap<TextureId, BTreeSet<u32>>,
+    held_frame: u32,
 }
 
 /// The counters (the house report logs them). `created`, `retired`,
@@ -2682,6 +2752,8 @@ pub(crate) struct Textures {
     /// Sampled class C textures re-uploaded from the card once a frame while
     /// in use (`vk_tex/class_c_refresh.rs`: the UI glyph cache).
     class_c_refresh: class_c_refresh::Refresh,
+    /// vk-tex-sup-reup-opt: superseded at creation (`vk_tex/eager_super.rs`).
+    eager: eager_super::Index,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -2739,6 +2811,27 @@ pub(crate) struct StepReport {
 pub(crate) fn stale_while_named_allowed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_STALE_NAMED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// WP-M28: `VICTORY_VK_STALE_SUPERSEDED` (on; `=0`: the stale decision asks
+/// the card's reverse map at each decision instead of the audit's flag).
+fn stale_all_super() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_STALE_SUPERSEDED").as_deref() != Ok("0"))
+}
+
+/// vk-tex-sup-reup-opt: `VICTORY_VK_TEX_COALESCE_HOLD` (on; `=0`: what the
+/// frame coalescing puts back goes into `pending`, and every later hook call
+/// of the frame visits it to put it back again). Flippable in an in-run A/B.
+fn coalesce_hold_on() -> bool {
+    crate::toggled!("VICTORY_VK_TEX_COALESCE_HOLD", on)
+}
+
+/// vk-tex-sup-reup-opt: `VICTORY_VK_TEX_STALE_PREFILTER` (on; `=0`: a mark
+/// of a stale texture takes a turn on the pool to be dropped there).
+/// Flippable in an in-run A/B.
+fn stale_prefilter_on() -> bool {
+    crate::toggled!("VICTORY_VK_TEX_STALE_PREFILTER", on)
 }
 
 /// [`stale_while_named_allowed`]'s "cold": frames since last named.
@@ -3571,6 +3664,11 @@ impl Textures {
             {
                 lock(&self.resid).recompute.insert(a.texture_id());
             }
+            // vk-tex-sup-reup-opt: the older textures under its source are
+            // superseded from now (`vk_tex/eager_super.rs`). No lock held.
+            if let (Ok(a), true) = (&made, ours) {
+                self.eager_supersede(a);
+            }
             made
         })
         .clone()
@@ -3793,6 +3891,10 @@ impl Textures {
             partial_dense: AtomicU32::new(0),
             superseded: AtomicBool::new(false),
             superseded_unslotted: AtomicBool::new(false),
+            eager_gen: AtomicU32::new(0),
+            eager_queued: AtomicBool::new(false),
+            sup_same: AtomicBool::new(false),
+            swap_maybe: AtomicBool::new(false),
             held_small: AtomicBool::new(false),
             sampled_only,
             copy_src: AtomicBool::new(false),
@@ -3902,14 +4004,22 @@ impl Textures {
     /// [`AUDIT_PHASE_US`] for the audit line.
     pub(crate) fn audit(&self) -> (audit::Report, u64, u64) {
         let t0 = std::time::Instant::now();
+        // vk-tex-sup-reup-opt: an eager flag made from here on is newer than
+        // this snapshot (`eager_super.rs`).
+        let pass_gen = eager_super::AUDIT_GEN.fetch_add(1, AcqRel).wrapping_add(1);
         let live = {
             let _normal = audit_prio::Normal::raise();
             self.live_snapshot()
         };
         let (pending_textures, pending_subs) = {
             let table = lock(&self.table);
-            let subs: u64 = table.pending.values().map(|s| s.len() as u64).sum();
-            (table.pending.len() as u64, subs)
+            let subs: u64 = table
+                .pending
+                .values()
+                .chain(table.held.values())
+                .map(|s| s.len() as u64)
+                .sum();
+            (table.pending.len() as u64 + table.held.len() as u64, subs)
         };
         let t1 = std::time::Instant::now();
         let card = self.card.get().map(|c| &**c);
@@ -3928,7 +4038,15 @@ impl Textures {
         // counts what lands on them), and for the old ones of the overlap
         // clusters the heap slots that name them and their last use are read.
         for (a, it) in live.iter().zip(&items) {
-            a.superseded.store(it.superseded, Relaxed);
+            // vk-tex-sup-reup-opt: an eager flag made after the snapshot
+            // stays (its newer texture is not in this pass); one made before
+            // is this pass's to say, and its eager state ends.
+            let g = a.eager_gen.load(Relaxed);
+            let after = g != 0 && g.wrapping_sub(pass_gen) as i32 > 0;
+            a.superseded.store(it.superseded || after, Relaxed);
+            if g != 0 && !after {
+                let _ = a.eager_gen.compare_exchange(g, 0, Relaxed, Relaxed);
+            }
         }
         if let Some(card) = card {
             {
@@ -3984,6 +4102,9 @@ impl Textures {
                 let _normal = audit_prio::Normal::raise();
                 self.retire_pass(card, cands);
             }
+        }
+        if eager_super::on() {
+            self.eager.prune();
         }
         let t6 = std::time::Instant::now();
         drop(items);
@@ -4199,6 +4320,7 @@ impl Textures {
                 if table.by_id.get(id).is_some_and(|w| w.strong_count() == 0) {
                     table.by_id.remove(id);
                     table.pending.remove(id);
+                    table.held.remove(id);
                 }
             }
         }
@@ -4233,6 +4355,7 @@ impl Textures {
                 let id = a.texture_id();
                 table.by_id.remove(&id);
                 table.pending.remove(&id);
+                table.held.remove(&id);
             }
             slot
         };
@@ -4372,6 +4495,21 @@ impl Textures {
         // phase 1 reads the counter before its copy is ordered, and every
         // call numbered above that is outside what the copy carries.
         let seq = self.hook_seq.fetch_add(1, AcqRel) + 1;
+        // vk-tex-sup-reup-opt: what the frame coalescing held in an earlier
+        // frame joins the work now (`Table::held`).
+        let hold = coalesce_hold_on();
+        let hold_frame = crate::frame::current() as u32;
+        {
+            let mut table = lock(&self.table);
+            if !table.held.is_empty() && table.held_frame != hold_frame {
+                let held = std::mem::take(&mut table.held);
+                for (id, subs) in held {
+                    if table.by_id.contains_key(&id) {
+                        table.pending.entry(id).or_default().extend(subs);
+                    }
+                }
+            }
+        }
         // The work, in this order: the subresources an earlier call left
         // (`table.pending`, ascending id: the oldest first, as ever), each with
         // this release's dirty ranges for the same id merged in; then the
@@ -4405,6 +4543,9 @@ impl Textures {
         // both go into `table.pending` at the end (the walk pops from it).
         let mut back: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
         let mut deferred: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
+        // vk-tex-sup-reup-opt: what the frame coalescing puts back, held to
+        // a later frame (`hold`), else into `back` as before.
+        let mut held: BTreeMap<TextureId, BTreeSet<u32>> = BTreeMap::new();
         let mut stopped = false;
         // Per-FRAME texture upload budget (`VICTORY_VK_TEX_BUDGET_US`, e.g.
         // 5000 = 5 ms/frame total across all ~23 submissions of a frame; 0 = off).
@@ -4502,15 +4643,34 @@ impl Textures {
                     }
                 }
                 // Upgraded with the table let go (as `by_id`).
-                let items: Vec<(Work, Option<Arc<VkTexture>>)> = took
-                    .into_iter()
-                    .map(|(w, weak)| (w, weak.and_then(|x| x.upgrade())))
-                    .collect();
+                let n_took = took.len();
+                let pre = stale_prefilter_on() && self.stale_on.load(Relaxed);
+                let mut items: Vec<(Work, Option<Arc<VkTexture>>)> = Vec::with_capacity(n_took);
+                for (w, weak) in took {
+                    let t = weak.and_then(|x| x.upgrade());
+                    // vk-tex-sup-reup-opt: a mark on a texture already stale
+                    // is dropped here, as its turn would ([`Self::go_stale`]'s
+                    // fast path: no re-arm, nothing uploaded), without a turn
+                    // on the pool.
+                    if pre
+                        && w.dirty
+                        && let Some(t) = &t
+                        && self.stale_fast(t)
+                    {
+                        self.count_mark(t);
+                        TEX_HOOK_STATS.pre_stale.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    items.push((w, t));
+                }
                 TEX_HOOK_STATS
                     .collect_ns
                     .fetch_add(t_col.elapsed().as_nanos() as u64, Relaxed);
-                if items.is_empty() {
+                if n_took == 0 {
                     break;
+                }
+                if items.is_empty() {
+                    continue;
                 }
                 if self.run_batch_par(
                     &**card,
@@ -4521,6 +4681,7 @@ impl Textures {
                     uploads,
                     &mut back,
                     &mut deferred,
+                    if hold { Some(&mut held) } else { None },
                 ) {
                     stopped = true;
                 }
@@ -4562,7 +4723,13 @@ impl Textures {
                         dirty: ranges.is_some(),
                         ranges: ranges.unwrap_or_default(),
                     };
-                    if let Some(b) = self.begin_visit(&**card, seq, item, &mut back) {
+                    if let Some(b) = self.begin_visit(
+                        &**card,
+                        seq,
+                        item,
+                        &mut back,
+                        if hold { Some(&mut held) } else { None },
+                    ) {
                         batch.push(b);
                     }
                 }
@@ -4579,7 +4746,13 @@ impl Textures {
                         ranges,
                         dirty: true,
                     };
-                    if let Some(b) = self.begin_visit(&**card, seq, item, &mut back) {
+                    if let Some(b) = self.begin_visit(
+                        &**card,
+                        seq,
+                        item,
+                        &mut back,
+                        if hold { Some(&mut held) } else { None },
+                    ) {
                         batch.push(b);
                     }
                 }
@@ -4624,7 +4797,15 @@ impl Textures {
                     ranges: ranges.unwrap_or_default(),
                 };
                 visited_any = true;
-                if self.visit(&**card, rec, seq, uploads, item, &mut back) {
+                if self.visit(
+                    &**card,
+                    rec,
+                    seq,
+                    uploads,
+                    item,
+                    &mut back,
+                    if hold { Some(&mut held) } else { None },
+                ) {
                     stopped = true;
                     break;
                 }
@@ -4647,7 +4828,15 @@ impl Textures {
                     dirty: true,
                 };
                 visited_any = true;
-                if self.visit(&**card, rec, seq, uploads, item, &mut back) {
+                if self.visit(
+                    &**card,
+                    rec,
+                    seq,
+                    uploads,
+                    item,
+                    &mut back,
+                    if hold { Some(&mut held) } else { None },
+                ) {
                     stopped = true;
                 }
             }
@@ -4683,6 +4872,16 @@ impl Textures {
                 // (the entry goes with the texture).
                 if table.by_id.contains_key(&id) {
                     table.pending.entry(id).or_default().extend(subs);
+                }
+            }
+            if !held.is_empty() {
+                // Everything held is of this call's frame (an older frame's
+                // was moved into `pending` at its start).
+                table.held_frame = hold_frame;
+                for (id, subs) in held {
+                    if table.by_id.contains_key(&id) {
+                        table.held.entry(id).or_default().extend(subs);
+                    }
                 }
             }
         }
@@ -4732,10 +4931,7 @@ impl Textures {
         if !t.superseded() || !t.sampled_only || t.copy_src.load(Relaxed) {
             return false;
         }
-        let stale_all_super = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var("VICTORY_VK_STALE_SUPERSEDED").as_deref() != Ok("0"))
-        };
+        let stale_all_super = stale_all_super();
         let mut stale = lock(&t.stale);
         if t.last.get().is_some() {
             return false; // released: nothing to keep
@@ -4775,8 +4971,14 @@ impl Textures {
                 dropped.extend(tex::dirty_subresources(&shape, r));
             }
         }
-        if pending && let Some(p) = lock(&self.table).pending.remove(&t.texture_id()) {
-            dropped.extend(p);
+        if pending {
+            let mut table = lock(&self.table);
+            if let Some(p) = table.pending.remove(&t.texture_id()) {
+                dropped.extend(p);
+            }
+            if let Some(h) = table.held.remove(&t.texture_id()) {
+                dropped.extend(h);
+            }
         }
         let bytes: u64 = {
             let cur = t.texture();
@@ -4791,6 +4993,18 @@ impl Textures {
         };
         self.counts.stale_bytes_skipped.fetch_add(bytes, Relaxed);
         true
+    }
+
+    /// vk-tex-sup-reup-opt: a dirty mark of `t` that [`Self::go_stale`]
+    /// would drop on its fast path (stale already: no re-arm, nothing
+    /// uploaded, what the turn popped dropped with it), so the walk need not
+    /// give it a turn. The same tests, in the same order.
+    fn stale_fast(&self, t: &VkTexture) -> bool {
+        if !stale_all_super() || !t.superseded() || !t.sampled_only || t.copy_src.load(Relaxed) {
+            return false;
+        }
+        let stale = lock(&t.stale);
+        *stale && t.last.get().is_none()
     }
 
     /// WP-M28: a heap slot names texture `id` of `key` for the first time
@@ -4901,7 +5115,7 @@ impl Textures {
             return true;
         }
         let v: Vec<u32> = subs.iter().copied().collect();
-        self.note_window(id, seq, &v);
+        self.note_window(&t, seq, &v);
         deferred.entry(id).or_default().extend(subs);
         true
     }
@@ -4952,8 +5166,9 @@ impl Textures {
         uploads: &mut Vec<Ticket>,
         item: Work,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        held: Option<&mut BTreeMap<TextureId, BTreeSet<u32>>>,
     ) -> bool {
-        let Some(b) = self.begin_visit(card, seq, item, back) else {
+        let Some(b) = self.begin_visit(card, seq, item, back, held) else {
             return false;
         };
         let outcome = match b.plan() {
@@ -4989,13 +5204,16 @@ impl Textures {
         seq: u64,
         item: Work,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        held: Option<&mut BTreeMap<TextureId, BTreeSet<u32>>>,
     ) -> Option<BatchItem> {
         // The table is held only inside `by_id`, not across the upload.
         let t = self.by_id(item.id);
         match self.begin_visit_with(card, seq, item, t) {
             Begun::Item(b) => Some(b),
             Begun::Back(id, subs) => {
-                back.entry(id).or_default().extend(subs);
+                TEX_HOOK_STATS.coal_back.fetch_add(1, Relaxed);
+                // vk-tex-sup-reup-opt: held to a later frame (`Table::held`).
+                held.unwrap_or(back).entry(id).or_default().extend(subs);
                 None
             }
             Begun::Skip => None,
@@ -5139,7 +5357,7 @@ impl Textures {
         // below, the snapshot is the new image and the re-mark is a
         // harmless repeat; if the entry is already gone, the swap was made
         // before and the snapshot is the new image.
-        self.note_window(item.id, seq, &subs);
+        self.note_window(&t, seq, &subs);
         let cur = t.texture();
         // vk-residency-batch: the levels the snapshot does not hold are
         // dropped here, after the window has them (all of them).
@@ -5360,6 +5578,16 @@ impl Textures {
                 TEX_HOOK_STATS.bytes.fetch_add(actual_bytes, Relaxed);
                 if t.superseded() {
                     TEX_HOOK_STATS.super_bytes.fetch_add(actual_bytes, Relaxed);
+                    if t.sup_same.load(Relaxed) {
+                        TEX_HOOK_STATS
+                            .sup_same_bytes
+                            .fetch_add(actual_bytes, Relaxed);
+                    }
+                    if t.eager_gen.load(Relaxed) != 0 {
+                        TEX_HOOK_STATS
+                            .sup_eager_bytes
+                            .fetch_add(actual_bytes, Relaxed);
+                    }
                 }
             }
             TEX_HOOK_STATS.record_visit(
@@ -5446,6 +5674,7 @@ impl Textures {
         uploads: &mut Vec<Ticket>,
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
         deferred: &mut BTreeMap<TextureId, BTreeSet<u32>>,
+        mut held: Option<&mut BTreeMap<TextureId, BTreeSet<u32>>>,
     ) -> bool {
         /// One texture's turn on the pool.
         enum Out {
@@ -5615,7 +5844,13 @@ impl Textures {
                     }
                 }
                 Some(Out::Skip) => {}
-                Some(Out::Back(id, s)) => back.entry(id).or_default().extend(s),
+                Some(Out::Back(id, s)) => {
+                    TEX_HOOK_STATS.coal_back.fetch_add(1, Relaxed);
+                    match held.as_deref_mut() {
+                        Some(h) => h.entry(id).or_default().extend(s),
+                        None => back.entry(id).or_default().extend(s),
+                    }
+                }
                 Some(Out::Done {
                     ready: r,
                     full: f,
@@ -5809,12 +6044,27 @@ impl Textures {
     /// it named, or returned them not done): when a swap of `id` is pending,
     /// they join its window. Called under the submitter's lock: takes `resid`
     /// (a leaf) and nothing else.
-    fn note_window(&self, id: TextureId, seq: u64, subs: &[u32]) {
+    fn note_window(&self, t: &VkTexture, seq: u64, subs: &[u32]) {
+        // vk-tex-sup-reup-opt: no swap of it in flight (its flag is set with
+        // its entry, under `resid`), no lock. One set after this look was
+        // pushed after it; the swap's copy then waits for this release (its
+        // card call takes the submitter's lock this hook holds), as when the
+        // locked walk below finds no entry.
+        if !t.swap_maybe.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let id = t.texture_id();
         let mut r = lock(&self.resid);
-        if let Some(p) = r.pending.iter_mut().find(|p| p.id == id)
-            && seq > p.seq0
-        {
-            p.window.extend(subs);
+        match r.pending.iter_mut().find(|p| p.id == id) {
+            Some(p) => {
+                if seq > p.seq0 {
+                    p.window.extend(subs);
+                }
+            }
+            // Under `resid`, so no push of an entry for it is missed.
+            None => t
+                .swap_maybe
+                .store(false, std::sync::atomic::Ordering::SeqCst),
         }
     }
 
@@ -6416,6 +6666,8 @@ impl Textures {
             if r.pending.iter().any(|p| p.id == id) {
                 return Started::Skipped;
             }
+            vk.swap_maybe
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             r.pending.push(Pending {
                 id,
                 seq0,
@@ -6960,6 +7212,12 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
         }
         if mutate && crate::vk_alias_own::readers_on() {
             global().alias_private_step();
+        }
+        // vk-tex-sup-reup-opt: the stale decisions of textures superseded
+        // since (`vk_tex/eager_super.rs`); asks the reverse map, as
+        // `alias_private_step`'s re-point does.
+        if mutate {
+            global().eager_decide_step();
         }
         let t1 = std::time::Instant::now();
         if mutate && residency_on() {
