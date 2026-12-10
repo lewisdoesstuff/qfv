@@ -575,7 +575,7 @@ fn take_ahead(d: &[AtomicU64; 3]) -> (u64, f64) {
 /// title's, or `vk-pipe-submit`) sleeps in `vkWaitSemaphores` while more
 /// than this many items (submit infos: list segments, fence stores, flips;
 /// one timeline value each) of its queue are handed to Vulkan and not yet
-/// completed, until half of them have.
+/// completed, until `VICTORY_VK_SUBMIT_PACE_LOW` % of the cap are left (half by default).
 ///
 /// **Why** (runs 1906/1908 against 1916, house-pan): with nothing holding
 /// it back the submitter keeps WDDM's queues full, and `vkQueueSubmit2`
@@ -598,6 +598,20 @@ fn submit_max_ahead() -> u64 {
 /// The default of [`submit_max_ahead`]: about a fifth of a house frame's
 /// graphics items (~270-290, runs 1916/1906).
 const SUBMIT_MAX_AHEAD: u64 = 64;
+
+/// How far one paced wait drains the queue, in % of the cap
+/// (`VICTORY_VK_SUBMIT_PACE_LOW`, 1..=99, default 50): it sleeps until at
+/// most `cap * low / 100` items are in flight.
+fn pace_low_pct() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_VK_SUBMIT_PACE_LOW")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(50)
+            .clamp(1, 99)
+    })
+}
 
 /// The longest one paced wait may take, ns (`VICTORY_VK_SUBMIT_PACE_MS`, 50).
 fn pace_limit_ns() -> u64 {
@@ -791,8 +805,9 @@ fn maybe_log_submit_sub() {
                 // queue g/c/t the items in flight after a title batch's
                 // submit (peak/mean), and graphics' at each present.
                 pace = %format_args!(
-                    "max_ahead={} wait_n={} wait_ms={:.1} timeouts={}",
+                    "max_ahead={} low={} wait_n={} wait_ms={:.1} timeouts={}",
                     submit_max_ahead(),
+                    pace_low_pct(),
                     pace[0],
                     pace[1] as f64 / 1e6,
                     pace[2]
@@ -1297,16 +1312,17 @@ impl Shared {
 
     /// vk-submit-pace ([`submit_max_ahead`]): sleeps while more than `k`
     /// items of queue `qi` are handed to Vulkan and not yet completed, until
-    /// at most `k / 2` are (or [`pace_limit_ns`] runs out). Called without
+    /// at most `VICTORY_VK_SUBMIT_PACE_LOW` % of `k` are (or [`pace_limit_ns`] runs out). Called without
     /// `st`: the watcher, the present thread and other queues go on. Only
     /// values Vulkan has are waited for, so the wait ends by itself; a
     /// failure is left for the caller's next look at the device.
     fn pace(&self, qi: usize) {
-        self.pace_to(qi, submit_max_ahead());
+        self.pace_to(qi, submit_max_ahead(), pace_low_pct());
     }
 
-    /// [`pace`](Self::pace) with the cap `k` (`0`: none). Whether it slept.
-    fn pace_to(&self, qi: usize, k: u64) -> bool {
+    /// [`pace`](Self::pace) with the cap `k` (`0`: none), draining to
+    /// `k * low / 100`. Whether it slept.
+    fn pace_to(&self, qi: usize, k: u64, low: u64) -> bool {
         if k == 0 {
             return false;
         }
@@ -1321,7 +1337,7 @@ impl Shared {
         if sent.saturating_sub(now) <= k {
             return false;
         }
-        let target = sent - k / 2;
+        let target = sent - (k * low / 100).min(k);
         let t0 = std::time::Instant::now();
         let sems = [self.tl[qi].semaphore];
         let vals = [target];
@@ -3885,7 +3901,7 @@ mod tests {
         let cap = 6;
         let waits0 = PACE_DIAG[0].load(Ordering::Relaxed);
         let ahead0 = sent.saturating_sub(sh.tl[0].completed(dev).unwrap());
-        let slept = sh.pace_to(0, cap);
+        let slept = sh.pace_to(0, cap, 50);
         let ahead1 = sent.saturating_sub(sh.tl[0].completed(dev).unwrap());
         if slept {
             assert!(PACE_DIAG[0].load(Ordering::Relaxed) > waits0);
@@ -3894,8 +3910,8 @@ mod tests {
             assert!(ahead0 <= cap, "{ahead0} items in flight and no sleep");
         }
         // Under the cap: no sleep.
-        assert!(!sh.pace_to(0, sent + 1));
-        assert!(!sh.pace_to(0, 0), "0 is off");
+        assert!(!sh.pace_to(0, sent + 1, 50));
+        assert!(!sh.pace_to(0, 0, 50), "0 is off");
         assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
         dev.free(&big);
         r.end(dev);
