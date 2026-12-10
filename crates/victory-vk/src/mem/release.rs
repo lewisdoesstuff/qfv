@@ -1961,7 +1961,14 @@ impl MemRelease {
         // GPU write is claimed, so nothing is ever copied back over the
         // title's CPU bytes (the card's writes to class B stay on the card).
         if !no_claims() {
-            match &p.base {
+            // Only a base whose read was recorded (`MemRelease::record`): an
+            // unrecorded one's buffer never gets the card's bytes, and its
+            // hashes would be a fresh or a stocked buffer's (`cardbase::Life`).
+            debug_assert!(
+                p.base.as_ref().is_none_or(|b| b.recorded()),
+                "a card base reached `after` without its read recorded"
+            );
+            match p.base.as_ref().filter(|b| b.recorded()) {
                 Some(b) => {
                     let based: Vec<PhysPage> = b.pages.iter().map(|x| x.0).collect();
                     // Pending before the claim: a copy-back after the claim
@@ -1976,11 +1983,15 @@ impl MemRelease {
             }
         }
         let t1 = std::time::Instant::now();
-        if let Some(b) = p.base.clone() {
+        if let Some(b) = p.base.clone().filter(|b| b.recorded()) {
             let engine = self.engine.clone();
             retire.after(
                 commit_at,
                 Box::new(move || {
+                    // The epoch passed: the read landed, and the buffer may
+                    // go back to the stock once the last holder drops it
+                    // (`cardbase::Life`).
+                    b.mark_retired();
                     super::cardbase::settle(&engine, &b);
                     drop(b);
                 }),

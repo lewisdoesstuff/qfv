@@ -816,11 +816,11 @@ fn magenta_watch(b: &Backend, frame: u64) {
 fn meter_present() {
     static DRAWS_SEEN: AtomicU64 = AtomicU64::new(0);
     // Frame pacing (12-09/12-10): read each frame so the in-run A/B flips
-    // them. The present gate, the present skip and the card-base stock are
-    // off (`=1` on).
+    // them. The present gate and the present skip are off (`=1` on); the
+    // card-base stock is on (`=0` off; vk-tic-rt-alloc-opt, epoch-gated).
     victory_vk::submit::set_present_gate(crate::toggled!("VICTORY_VK_PRESENT_GATE"));
     victory_vk::submit::set_present_skip(crate::toggled!("VICTORY_VK_PRESENT_SKIP"));
-    victory_vk::mem::cardbase::set_stock(crate::toggled!("VICTORY_VK_CARD_BASE_STOCK"));
+    victory_vk::mem::cardbase::set_stock(crate::toggled!("VICTORY_VK_CARD_BASE_STOCK", on));
     let Some(hwnd) = attached_window() else {
         return;
     };

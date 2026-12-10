@@ -1260,6 +1260,9 @@ impl Drop for Device {
         // SAFETY: everything the probes made is gone; tear down in order.
         unsafe {
             let _ = self.device.device_wait_idle();
+            // The card-base stock's buffers of this device (kept per device;
+            // the card is done with them after the wait).
+            crate::mem::cardbase::drain_stock(&self.device);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             if let Some((du, m)) = self.messenger.take() {
