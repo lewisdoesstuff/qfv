@@ -784,7 +784,8 @@ fn maybe_log_submit_sub() {
             let qn: [[u64; 4]; 3] = std::array::from_fn(|q| {
                 std::array::from_fn(|k| QSUB_COUNT[q][k].swap(0, Ordering::Relaxed))
             });
-            let rn: [u64; 3] = std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
+            let rn: [u64; 3] =
+                std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
             let sd: [u64; 4] = std::array::from_fn(|k| SIM_DIAG[k].swap(0, Ordering::Relaxed));
             let cd3: [u64; 3] = std::array::from_fn(|k| {
                 crate::mem::staging::CARD_DIAG[k].swap(0, Ordering::Relaxed)
@@ -1077,6 +1078,29 @@ struct Scratch {
     pool: vk::CommandPool,
     cbs: Vec<vk::CommandBuffer>,
     used: usize,
+    /// Wave 10D: a pool of the copy lane's family (`Queues::transfer_family`),
+    /// for items on the copy lane when that is another family.
+    copy: bool,
+}
+
+/// Wave 10D: the Vulkan queue that runs work of a timeline, and the queue
+/// locks around each use of it (`Shared::lane`).
+#[derive(Clone, Copy, Debug)]
+struct Lane {
+    queue: vk::Queue,
+    /// Take `gfx_queue`.
+    gfx: bool,
+    /// Take `Device::transfer_queue` (after `gfx_queue` when both).
+    tq: bool,
+    /// The queue is of the copy lane's own family (command buffers from a
+    /// `Scratch { copy: true }` pool).
+    copy_family: bool,
+}
+
+/// The locks of a [`Lane`], held for one use of its queue.
+struct LaneGuard<'a> {
+    _gq: Option<crate::lockrank::RankedGuard<'a, ()>>,
+    _tq: Option<MutexGuard<'a, ()>>,
 }
 
 impl Scratch {
@@ -1205,27 +1229,101 @@ struct Shared {
 }
 
 impl Shared {
+    /// The queue title work and items of timeline `qi` run on (never the
+    /// copy lane of another family: see [`Shared::lane`]).
     fn queue(&self, qi: usize) -> vk::Queue {
-        match qi {
-            0 => self.queues.graphics,
-            1 => self.queues.compute,
-            _ => self.queues.transfer,
+        self.lane(qi, false).queue
+    }
+
+    /// Wave 10D: where work of timeline `qi` runs and which locks guard it.
+    /// `copy_ok`: the work only copies buffers, with TRANSFER / HOST /
+    /// ALL_COMMANDS stages (copy-backs): it may run on the copy lane of the
+    /// copy family. Anything else on the transfer timeline (residency's
+    /// image copies, items moved off a queue holding title work: RT builds,
+    /// fills, dispatches) runs on a graphics-family queue.
+    ///
+    /// - legacy: graphics, compute, transfer as before (family 0 each).
+    /// - single modes: graphics and compute on the graphics queue; transfer
+    ///   on the copy lane when `copy_ok` and the copy lane is its own queue,
+    ///   else on the graphics queue. Every timeline's values stay ordered:
+    ///   transfer work always waits on the previous transfer value (L2), on
+    ///   whichever queue it runs.
+    fn lane(&self, qi: usize, copy_ok: bool) -> Lane {
+        let q = &self.queues;
+        let shared = q.transfer_is_graphics();
+        let gr = Lane {
+            queue: q.graphics,
+            gfx: true,
+            tq: shared,
+            copy_family: false,
+        };
+        if q.mode == crate::device::queues::Mode::Legacy {
+            return match qi {
+                0 => Lane { tq: false, ..gr },
+                1 => Lane {
+                    queue: q.compute,
+                    gfx: false,
+                    tq: false,
+                    copy_family: false,
+                },
+                _ => Lane {
+                    queue: q.transfer,
+                    gfx: false,
+                    tq: true,
+                    copy_family: false,
+                },
+            };
         }
+        if qi == crate::submit_core::TRANSFER && copy_ok && !shared {
+            return Lane {
+                queue: q.transfer,
+                gfx: false,
+                tq: true,
+                copy_family: q.transfer_family != q.family,
+            };
+        }
+        gr
+    }
+
+    /// Takes `l`'s locks (`gfx_queue` first: the lock order).
+    fn lock_lane(&self, l: &Lane) -> LaneGuard<'_> {
+        let _gq = l.gfx.then(|| lock(&self.gfx_queue));
+        let _tq = l.tq.then(|| lock(&self.dev.transfer_queue));
+        LaneGuard { _gq, _tq }
+    }
+
+    /// The locks around a present on the graphics queue: `gfx_queue`, and
+    /// the transfer lock too when the copy lane is the graphics queue.
+    fn lock_present(&self) -> LaneGuard<'_> {
+        let _gq = Some(lock(&self.gfx_queue));
+        let _tq = self
+            .queues
+            .transfer_is_graphics()
+            .then(|| lock(&self.dev.transfer_queue));
+        LaneGuard { _gq, _tq }
     }
 
     /// `vkQueuePresentKHR` of `op` on queue `qi` (under the lock, right
     /// after the submit that signals `op.done`). Suboptimal or out of date
     /// marks the swapchain stale for the next `Backend::present`; a lost
     /// device fails the submitter; anything else is counted and skipped.
+    ///
+    /// Takes the graphics queue's locks ([`Shared::lock_present`]) around
+    /// the driver call only, not the present gate's wait for the card
+    /// (Wave 10D: with presents on the graphics queue, a gate wait under
+    /// `gfx_queue` would hold off every graphics and compute submit).
     fn queue_present(&self, qi: usize, op: &crate::device::present::PresentOp) -> Result<()> {
-        self.queue_present_on(qi, self.queue(qi), op)
+        self.queue_present_on(qi, self.queue(qi), op, true)
     }
 
+    /// `locked`: take [`Shared::lock_present`] around `vkQueuePresentKHR`
+    /// (`false` on the dedicated present queue, owned by the present thread).
     fn queue_present_on(
         &self,
         qi: usize,
         queue: vk::Queue,
         op: &crate::device::present::PresentOp,
+        locked: bool,
     ) -> Result<()> {
         let fns = self
             .swapchain_fns
@@ -1261,8 +1359,10 @@ impl Shared {
                 .load(Ordering::Acquire)
                 .saturating_sub(sent_last),
         );
+        let lk = locked.then(|| self.lock_present());
         let t_khr = std::time::Instant::now();
         let res = unsafe { fns.queue_present(queue, &info) };
+        drop(lk);
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);
         crate::pace::add(crate::pace::P::PresKhrCalls, 1);
@@ -1419,8 +1519,19 @@ impl Shared {
     }
 
     fn scratch(&self) -> Result<Scratch> {
+        self.scratch_on(false)
+    }
+
+    /// A scratch pool of the graphics family, or (`copy`) of the copy
+    /// lane's family (Wave 10D).
+    fn scratch_on(&self, copy: bool) -> Result<Scratch> {
         let d = &self.dev.device;
-        let free = lock(&self.scratch).pop();
+        let free = {
+            let mut l = lock(&self.scratch);
+            l.iter()
+                .rposition(|s| s.copy == copy)
+                .map(|i| l.swap_remove(i))
+        };
         if let Some(mut s) = free {
             // SAFETY: retired: nothing of it is pending on the card.
             unsafe { d.reset_command_pool(s.pool, vk::CommandPoolResetFlags::empty()) }
@@ -1428,9 +1539,14 @@ impl Shared {
             s.used = 0;
             return Ok(s);
         }
+        let family = if copy {
+            self.queues.transfer_family
+        } else {
+            self.queues.family
+        };
         let ci = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-            .queue_family_index(self.queues.family);
+            .queue_family_index(family);
         // SAFETY: valid create info; destroyed by `Submitter::destroy`.
         let pool = unsafe { d.create_command_pool(&ci, None) }
             .map_err(|r| Error::vk("vkCreateCommandPool (submit)", r))?;
@@ -1438,6 +1554,7 @@ impl Shared {
             pool,
             cbs: Vec::new(),
             used: 0,
+            copy,
         })
     }
 
@@ -1650,10 +1767,9 @@ impl Shared {
             return Ok(());
         }
         crate::pipe::phase(crate::pipe::Phase::FlipPresents);
-        let _gq = lock(&self.gfx_queue);
         for (qi, op) in ops {
+            // The queue's locks around the driver call only (`queue_present`).
             if let Err(e) = self.queue_present(qi, &op) {
-                drop(_gq);
                 lock(&self.st).failed.get_or_insert_with(|| e.to_string());
                 return Err(e);
             }
@@ -2019,8 +2135,12 @@ impl Shared {
                 chunk_at.push(groups.len());
                 SIM_DIAG[2].fetch_add(1, Ordering::Relaxed);
             }
-            let starts =
-                !merge || groups.is_empty() || closes_prev || dup || present || !waits[i].is_empty();
+            let starts = !merge
+                || groups.is_empty()
+                || closes_prev
+                || dup
+                || present
+                || !waits[i].is_empty();
             match groups.last_mut() {
                 Some(g) if !starts => {
                     g.1 = i;
@@ -2087,8 +2207,9 @@ impl Shared {
             let t_one = std::time::Instant::now();
             crate::pipe::phase(crate::pipe::Phase::QueueSubmit);
             {
-                let _gq = (qi == 0).then(|| lock(&self.gfx_queue));
-                let _tq = (qi == 2).then(|| lock(&self.dev.transfer_queue));
+                // Title work: never the copy family's lane (Wave 10D).
+                let lane = self.lane(qi, false);
+                let _lk = self.lock_lane(&lane);
                 // M3: lock wait (a present in the driver holds `gfx_queue`)
                 // against the driver call.
                 let t_call = std::time::Instant::now();
@@ -2096,7 +2217,7 @@ impl Shared {
                 QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
                 crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
                 // SAFETY: as above (the queue's lock is held).
-                let r = unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) };
+                let r = unsafe { d.queue_submit2(lane.queue, &infos, vk::Fence::null()) };
                 QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 crate::pace::add_since(crate::pace::P::QsubCallNs, t_call);
                 r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
@@ -2535,10 +2656,10 @@ impl Submitter {
                     crate::set_current_thread_priority(1);
                     crate::submit_present::run(&pq, |(qi, op)| {
                         if let Some(pres_q) = dedicated {
-                            w.queue_present_on(qi, pres_q, &op)
+                            w.queue_present_on(qi, pres_q, &op, false)
                                 .map_err(|e| e.to_string())
                         } else {
-                            let _gq = lock(&w.gfx_queue);
+                            // `gfx_queue` around the driver call only.
                             w.queue_present(qi, &op).map_err(|e| e.to_string())
                         }
                     })
@@ -2612,7 +2733,9 @@ impl Submitter {
         rec: Recorded,
         keep: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Executable {
-        let pend = (0..rec.segments.len()).map(|_| Default::default()).collect();
+        let pend = (0..rec.segments.len())
+            .map(|_| Default::default())
+            .collect();
         Executable(Arc::new(ExecInner {
             rec: Some(rec),
             keep,
@@ -2675,8 +2798,7 @@ impl Submitter {
             } else {
                 let pending = |q: usize| {
                     let v = exec.0.resv[q].load(Ordering::Acquire);
-                    (v > sh.done[q].load(Ordering::Acquire)
-                        && (q == qi || v <= st.sent[q]))
+                    (v > sh.done[q].load(Ordering::Acquire) && (q == qi || v <= st.sent[q]))
                         .then_some((q, v))
                 };
                 pending(qi).or_else(|| (0..3).filter(|&q| q != qi).find_map(pending))
@@ -3101,11 +3223,39 @@ impl SubmitHandle {
         after: GpuEpoch,
         record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
     ) -> Result<(QueueKind, u64, GpuEpoch)> {
+        self.run_item_on(queue, false, after, record)
+    }
+
+    /// Wave 10D: [`run_item_ex`](Self::run_item_ex) for an item that only
+    /// copies buffers made shareable with the copy lane (the sparse pool,
+    /// the staging slabs) with TRANSFER / HOST / ALL_COMMANDS stages in its
+    /// barriers: on the transfer timeline it runs on the copy lane
+    /// (`Queues::transfer`, the copy engines in `single_gr`), off the GR
+    /// engine. Copy-backs.
+    pub fn run_copy_item_ex(
+        &self,
+        queue: QueueKind,
+        after: GpuEpoch,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(QueueKind, u64, GpuEpoch)> {
+        self.run_item_on(queue, true, after, record)
+    }
+
+    fn run_item_on(
+        &self,
+        queue: QueueKind,
+        copy_ok: bool,
+        after: GpuEpoch,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(QueueKind, u64, GpuEpoch)> {
         let sh = &*self.sh;
         let d = &sh.dev.device;
         let mut st = lock(&sh.st);
         sh.check(&st)?;
-        let mut sc = sh.scratch()?;
+        // The queue it will run on, before recording: a copy-lane item of
+        // another family records into a pool of that family.
+        let lane = sh.lane(st.core.run_item_queue(queue as usize), copy_ok);
+        let mut sc = sh.scratch_on(lane.copy_family)?;
         let cb = sc.next(d)?;
         record(d, cb);
         end(d, cb)?;
@@ -3128,10 +3278,12 @@ impl SubmitHandle {
             .signal_semaphore_infos(&signal)];
         // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
         // `value` is the next value of its timeline; on transfer it waits on
-        // the previous transfer value (L2).
-        let _gq = (qi == 0).then(|| lock(&sh.gfx_queue));
-        let _tq = (qi == 2).then(|| lock(&sh.dev.transfer_queue));
-        if let Err(r) = unsafe { d.queue_submit2(sh.queue(qi), &info, vk::Fence::null()) } {
+        // the previous transfer value (L2). Every wait is on a value already
+        // given to Vulkan, so on a shared queue it is never ahead of its
+        // signal. The lane was chosen for `qi` above (same lock, same core).
+        debug_assert_eq!(lane.queue, sh.lane(qi, copy_ok).queue);
+        let _lk = sh.lock_lane(&lane);
+        if let Err(r) = unsafe { d.queue_submit2(lane.queue, &info, vk::Fence::null()) } {
             // The value is reserved and will never signal: fail for good.
             let e = Error::vk("vkQueueSubmit2 (item)", r);
             st.failed.get_or_insert_with(|| e.to_string());
@@ -3220,13 +3372,14 @@ impl SubmitHandle {
     /// anything else that must use a queue the submitter owns).
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
-        if matches!(queue, QueueKind::Graphics) {
+        // Transfer: the copy lane itself (`Queues::transfer`).
+        let lane = self.sh.lane(queue as usize, true);
+        if lane.gfx {
             // T1.4: under `st` (no new pushes), before `gfx_queue`.
             self.sh.drain_presents();
         }
-        let _gq = matches!(queue, QueueKind::Graphics).then(|| lock(&self.sh.gfx_queue));
-        let _tq = matches!(queue, QueueKind::Transfer).then(|| lock(&self.sh.dev.transfer_queue));
-        f(self.sh.queue(queue as usize))
+        let _lk = self.sh.lock_lane(&lane);
+        f(lane.queue)
     }
 
     /// Runs `f` with the device idle, under the submitter's lock (every
@@ -3412,8 +3565,9 @@ mod tests {
         let arenas = Arc::new(CmdArenaPool::new(dev));
         let writer = Arc::new(ValueWriter::new(dev).unwrap());
         let slab = Arc::new(FenceSlab::new(dev, 8).unwrap());
+        // Shared with the copy lane (the copy-lane card test copies it there).
         let vals = dev
-            .buffer(
+            .buffer_copy_lane(
                 4096,
                 vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC
@@ -3883,6 +4037,194 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// Wave 10D: a graphics segment that waits on a compute write the title
+    /// gives *later* (graphics first in title order) is held on the host
+    /// until the compute list goes to Vulkan, then waits on compute's
+    /// timeline behind it. With graphics and compute on one Vulkan queue
+    /// (`single_gr`) a wait handed ahead of its signal would hang the queue
+    /// for good; this finishes in order in every mode.
+    #[test]
+    fn vk_gpu_a_wait_on_later_compute_work_never_sits_ahead_on_a_shared_queue() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let (x, x_gpu) = r.at(4);
+        let copy = |cb: vk::CommandBuffer| {
+            let region = [vk::BufferCopy2::default()
+                .src_offset(16)
+                .dst_offset(40)
+                .size(4)];
+            // SAFETY: recording; `vals` is ours.
+            unsafe {
+                d.cmd_copy_buffer2(
+                    cb,
+                    &vk::CopyBufferInfo2::default()
+                        .src_buffer(r.vals.buffer)
+                        .dst_buffer(r.vals.buffer)
+                        .regions(&region),
+                )
+            };
+            dev.host_read_barrier(cb);
+        };
+        let none = &|_: vk::CommandBuffer| {};
+        let w = ValueWait {
+            address: x,
+            comparison: 3,
+            reference: 9,
+            wide: false,
+        };
+        // Graphics first: wait for x == 9, then copy x to word 10.
+        let lg = r.list(dev, vec![(Some(w), vec![], &copy)]);
+        let eg = r.s.submit(dev, QueueKind::Graphics, vec![lg], 0).unwrap();
+        assert_eq!(r.s.held(QueueKind::Graphics), 1, "nothing writes x yet");
+        // Then compute writes x = 9 (and a wait on graphics' handed value 0:
+        // none), given at once; the graphics segment follows it.
+        let write = ValueWrite {
+            address: x,
+            gpu: x_gpu,
+            value: 9,
+            wide: false,
+        };
+        let lc = r.list(dev, vec![(None, vec![write], none)]);
+        let ec = r.s.submit(dev, QueueKind::Compute, vec![lc], 0).unwrap();
+        assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap(), "compute ran");
+        assert!(
+            r.h.wait_epoch(eg, 5 * SECOND).unwrap(),
+            "graphics ran after the compute write (no queue deadlock)"
+        );
+        assert_eq!(r.get(10), 9, "the copy read compute's write");
+        assert_eq!(r.s.held(QueueKind::Graphics), 0);
+        // Mode layout: one queue for graphics and compute unless legacy.
+        let q = dev.queues;
+        if q.mode != crate::device::queues::Mode::Legacy {
+            assert_eq!(q.graphics, q.compute);
+        }
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// Wave 10D: a copy item (`run_copy_item_ex`) on the transfer timeline
+    /// runs on the copy lane (`Queues::transfer`: the copy family in
+    /// `single_gr`), after the graphics work it names, while graphics holds
+    /// title work; a moved non-copy item runs on a graphics-family queue.
+    /// Buffers shared with the copy lane (`buffer_copy_lane`).
+    #[test]
+    fn vk_gpu_a_copy_item_runs_on_the_copy_lane_after_graphics_work() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        let big = dev
+            .buffer(
+                256 << 20,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        // Graphics: slow fills, then x = 9.
+        let fill = |cb: vk::CommandBuffer| {
+            for i in 0..8 {
+                if i > 0 {
+                    barrier(
+                        d,
+                        cb,
+                        (S::CLEAR, A::TRANSFER_WRITE),
+                        (S::CLEAR, A::TRANSFER_WRITE),
+                    );
+                }
+                // SAFETY: recording; `big` is ours.
+                unsafe { d.cmd_fill_buffer(cb, big.buffer, 0, vk::WHOLE_SIZE, 0x5A5A_5A5A) };
+            }
+        };
+        let (x, x_gpu) = r.at(4);
+        let write = ValueWrite {
+            address: x,
+            gpu: x_gpu,
+            value: 9,
+            wide: false,
+        };
+        let lg = r.list(dev, vec![(None, vec![write], &fill)]);
+        let eg = r.s.submit(dev, QueueKind::Graphics, vec![lg], 0).unwrap();
+        // Graphics now holds title work (a wait nothing meets yet).
+        let (gate, _) = r.at(2);
+        let none = &|_: vk::CommandBuffer| {};
+        let held = r.list(
+            dev,
+            vec![(
+                Some(ValueWait {
+                    address: gate,
+                    comparison: 3,
+                    reference: 1,
+                    wide: false,
+                }),
+                vec![],
+                none,
+            )],
+        );
+        let eh = r.s.submit(dev, QueueKind::Graphics, vec![held], 0).unwrap();
+        assert!(r.h.held(QueueKind::Graphics));
+        // The copy item: word 4 -> word 12, then visible to the host. Only
+        // transfer stages and HOST: valid on a transfer-only queue.
+        let vals = r.vals.buffer;
+        let (ran_q, ran_v, _) =
+            r.h.run_copy_item_ex(QueueKind::Transfer, eg, &mut |d, cb| {
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_TRANSFER, A::MEMORY_WRITE),
+                    (S::ALL_TRANSFER, A::TRANSFER_READ | A::TRANSFER_WRITE),
+                );
+                let region = [vk::BufferCopy::default()
+                    .src_offset(16)
+                    .dst_offset(48)
+                    .size(4)];
+                // SAFETY: recording; `vals` is ours.
+                unsafe { d.cmd_copy_buffer(cb, vals, vals, &region) };
+                barrier(
+                    d,
+                    cb,
+                    (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+                    (S::HOST, A::HOST_READ),
+                );
+            })
+            .unwrap();
+        assert_eq!(ran_q, QueueKind::Transfer);
+        assert!(r.h.wait_queue(ran_q, ran_v, 5 * SECOND).unwrap());
+        assert_eq!(r.get(12), 9, "the copy ran after graphics' write");
+        // A moved non-copy item (graphics holds title work): the transfer
+        // timeline, on a graphics-family queue (a fill: not a copy-lane op
+        // on every family; here only to show it runs).
+        let small = r.vals.buffer;
+        let (mq, mv, _) =
+            r.h.run_item_ex(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+                // SAFETY: recording; `vals` is ours.
+                unsafe { d.cmd_fill_buffer(cb, small, 64, 4, 7) };
+                dev.host_read_barrier(cb);
+            })
+            .unwrap();
+        assert_eq!(mq, QueueKind::Transfer, "moved off graphics");
+        assert!(r.h.wait_queue(mq, mv, 5 * SECOND).unwrap());
+        assert_eq!(r.get(16), 7);
+        let q = dev.queues;
+        if q.mode == crate::device::queues::Mode::SingleGr && q.transfer_family != q.family {
+            assert_eq!(r.s.sh.lane(2, true).queue, q.transfer, "the copy lane");
+            assert!(r.s.sh.lane(2, true).copy_family);
+            assert_eq!(r.s.sh.lane(2, false).queue, q.graphics, "moved items");
+        }
+        r.set(2, 1);
+        assert!(r.h.wait_epoch(eh, 5 * SECOND).unwrap());
+        dev.free(&big);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
     #[test]
     fn vk_gpu_a_list_executed_again_while_pending_waits_and_merges_infos() {
         // vk-submit-gpu-bubble (12-10): without SIMULTANEOUS_USE (the rig's
@@ -4090,8 +4432,16 @@ mod tests {
             ];
             let e = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
             assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
-            assert_eq!(r.get(w0), value, "round {round}: the first copy saw the fill");
-            assert_eq!(r.get(w0 + 1), value, "round {round}: the second copy saw the fill");
+            assert_eq!(
+                r.get(w0),
+                value,
+                "round {round}: the first copy saw the fill"
+            );
+            assert_eq!(
+                r.get(w0 + 1),
+                value,
+                "round {round}: the second copy saw the fill"
+            );
         }
         let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
         let (infos, items) = (q1[1] - q0[1], q1[3] - q0[3]);
@@ -4152,7 +4502,10 @@ mod tests {
         let ahead1 = sent.saturating_sub(sh.tl[0].completed(dev).unwrap());
         if slept {
             assert!(PACE_DIAG[0].load(Ordering::Relaxed) > waits0);
-            assert!(ahead1 <= cap / 2, "{ahead1} items left in flight, cap {cap}");
+            assert!(
+                ahead1 <= cap / 2,
+                "{ahead1} items left in flight, cap {cap}"
+            );
         } else {
             assert!(ahead0 <= cap, "{ahead0} items in flight and no sleep");
         }

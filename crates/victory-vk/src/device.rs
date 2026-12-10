@@ -523,12 +523,14 @@ pub struct Device {
     pub family: u32,
     /// The graphics queue (= `queues.graphics`; one-shot submits use it).
     pub queue: vk::Queue,
-    /// The three queues of [`Device::family`].
+    /// The queues (`queues` module: the layout of `VICTORY_VK_QUEUE_MODE`).
     pub queues: queues::Queues,
     /// Leaf lock serializing Vulkan external synchronization on
     /// `queues.transfer` (`vkQueueSubmit2` from the submitter vs
     /// `vkQueueBindSparse` from `SparsePool` and `tex::make_image_aliased`).
-    /// Never held across waits or any other lock.
+    /// Never held across waits or any other lock. When the copy lane is the
+    /// graphics queue (`Queues::transfer_is_graphics`) the submitter takes it
+    /// after `gfx_queue` around every use of that queue too.
     pub transfer_queue: Mutex<()>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem: vk::PhysicalDeviceMemoryProperties,
@@ -814,34 +816,41 @@ impl Device {
             .map(|n| CString::new(n.as_str()).unwrap())
             .collect();
         let name_ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
-        let (family, count) =
-            queues::Queues::find(&instance, pdev).map_err(|e| format!("queues: {e}"))?;
-        let bg_family = queues::Queues::find_compute_only(&instance, pdev, family);
-        // When a dedicated compute-only queue family exists, take up to 4
-        // queues on `family` (3 title queues + optional dedicated present
-        // queue at priority 1.0) and 1 background compute queue at priority
-        // 0.0 on `bg_family` so it runs concurrently with graphics. Otherwise
-        // take 4 queues on `family` with the 4th at priority 0.0 for
-        // background compute.
-        let main_count = count;
-        let prio = if bg_family.is_some() {
-            [1.0f32, 1.0, 1.0, 1.0]
-        } else {
-            [1.0f32, 1.0, 1.0, 0.0]
-        };
-        let bg_prio = [0.0f32];
-        let mut qci = vec![
-            vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(family)
-                .queue_priorities(&prio[..main_count as usize]),
-        ];
-        if let Some(bf) = bg_family {
-            qci.push(
+        // Wave 10D: the queue layout of `VICTORY_VK_QUEUE_MODE` (default
+        // single_gr: one GR queue, the copy lane on the copy family, the
+        // background compute queue on the compute-only family at priority
+        // 0.0; `queues` module notes).
+        let mode = queues::Mode::from_env();
+        let plan =
+            queues::Queues::plan(&instance, pdev, mode).map_err(|e| format!("queues: {e}"))?;
+        let family = plan.family;
+        tracing::info!(
+            mode = mode.name(),
+            graphics = ?plan.graphics,
+            compute = ?plan.compute,
+            transfer = ?plan.transfer,
+            background = ?plan.background,
+            present = ?plan.present,
+            "vk: queue layout (VICTORY_VK_QUEUE_MODE)"
+        );
+        eprintln!(
+            "victory-vk: queue mode {} (graphics {:?}, compute {:?}, transfer {:?}, background {:?}, present {:?})",
+            mode.name(),
+            plan.graphics,
+            plan.compute,
+            plan.transfer,
+            plan.background,
+            plan.present
+        );
+        let qci: Vec<vk::DeviceQueueCreateInfo> = plan
+            .create
+            .iter()
+            .map(|(f, prio)| {
                 vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(bf)
-                    .queue_priorities(&bg_prio),
-            );
-        }
+                    .queue_family_index(*f)
+                    .queue_priorities(prio)
+            })
+            .collect();
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&name_ptrs);
@@ -900,7 +909,7 @@ impl Device {
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
             .map_err(|e| format!("device: {e}"))?;
-        let queues = queues::Queues::get(&device, family, main_count, bg_family);
+        let queues = queues::Queues::get(&device, &plan);
         let queue = queues.graphics;
         let pci = vk::CommandPoolCreateInfo::default()
             .queue_family_index(family)
@@ -976,6 +985,26 @@ impl Device {
         self.exts.contains(ext)
     }
 
+    /// Wave 10D: `info` made `CONCURRENT` over the graphics family and the
+    /// copy lane's family when they differ (a buffer the copy lane copies:
+    /// the sparse pool, the staging slabs); unchanged (`EXCLUSIVE`) when the
+    /// copy lane is on the graphics family. `families` holds the indices for
+    /// as long as `info` is used.
+    pub fn share_copy_lane<'a>(
+        &self,
+        info: vk::BufferCreateInfo<'a>,
+        families: &'a mut [u32; 2],
+    ) -> vk::BufferCreateInfo<'a> {
+        match self.queues.share() {
+            Some(f) => {
+                *families = f;
+                info.sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(&families[..])
+            }
+            None => info,
+        }
+    }
+
     /// Whether the alias pool's targets are made with compression off
     /// (`VkImageCompressionControlEXT`, `VK_IMAGE_COMPRESSION_DISABLED_EXT`):
     /// `VICTORY_VK_ALIAS_NO_DCC` (on; `=0` off) and a device with
@@ -1021,10 +1050,39 @@ impl Device {
         usage: vk::BufferUsageFlags,
         want: vk::MemoryPropertyFlags,
     ) -> Result<Buf, String> {
+        self.buffer_on(size, usage, want, false)
+    }
+
+    /// [`Device::buffer`], shared with the copy lane
+    /// ([`Device::share_copy_lane`]; Wave 10D).
+    #[track_caller]
+    pub fn buffer_copy_lane(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        want: vk::MemoryPropertyFlags,
+    ) -> Result<Buf, String> {
+        self.buffer_on(size, usage, want, true)
+    }
+
+    #[track_caller]
+    fn buffer_on(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        want: vk::MemoryPropertyFlags,
+        copy_lane: bool,
+    ) -> Result<Buf, String> {
         let d = &self.device;
+        let mut share = [0u32; 2];
         let bci = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let bci = if copy_lane {
+            self.share_copy_lane(bci, &mut share)
+        } else {
+            bci
+        };
         // SAFETY: valid create info.
         let buffer = unsafe { d.create_buffer(&bci, None) }.map_err(|e| e.to_string())?;
         // SAFETY: our buffer.

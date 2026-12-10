@@ -443,14 +443,20 @@ impl SparsePool {
         let d = &dev.device;
         // A title buffer's usage (the same set as `HostImport`).
         let usage = super::TITLE_BUFFER_USAGE;
-        let bci = vk::BufferCreateInfo::default()
-            .size(BUFFER_SIZE)
-            .flags(
-                vk::BufferCreateFlags::SPARSE_BINDING
-                    | vk::BufferCreateFlags::SPARSE_RESIDENCY
-                    | vk::BufferCreateFlags::SPARSE_ALIASED,
-            )
-            .usage(usage);
+        // Wave 10D: copy-backs copy the pool on the copy lane (`CONCURRENT`
+        // when that is another family; `Device::share_copy_lane`).
+        let mut share = [0u32; 2];
+        let bci = dev.share_copy_lane(
+            vk::BufferCreateInfo::default()
+                .size(BUFFER_SIZE)
+                .flags(
+                    vk::BufferCreateFlags::SPARSE_BINDING
+                        | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                        | vk::BufferCreateFlags::SPARSE_ALIASED,
+                )
+                .usage(usage),
+            &mut share,
+        );
         // SAFETY: valid create info; destroyed by `destroy` or on the error
         // paths below.
         let buffer = unsafe { d.create_buffer(&bci, None) }
