@@ -2964,7 +2964,9 @@ mod tests {
         with_mips(|m| apply(m, first));
         assert!(!reads_pending(h));
         let (open, covered) = with_mips_ref(|m| {
-            let r = record_ref(m, h).unwrap();
+            let Ok(r) = record_ref(m, h) else {
+                panic!("the handle lives")
+            };
             (
                 r.changes.len(),
                 r.changes.front().map(|c| covers(&c.landed, 0, 0x2000)),
