@@ -6126,10 +6126,9 @@ pub fn note_allocate_upload(bytes: u64) {
 /// (`VICTORY_VK_DEAD_BATCH`, 64; 0: all of them, the old drain).
 /// `VICTORY_VK_RETIRE_BATCH` (default on; `0`: each dead texture's image
 /// retires on its own, a pass of the view cache's 64 index shards each, as
-/// before vk-desc-sync-fast).
+/// before vk-desc-sync-fast). Flippable in an in-run A/B.
 fn retire_batch_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_RETIRE_BATCH").map_or(true, |v| v.trim() != "0"))
+    crate::toggled!("VICTORY_VK_RETIRE_BATCH", on)
 }
 
 fn dead_batch() -> usize {
