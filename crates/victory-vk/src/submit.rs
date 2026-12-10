@@ -575,7 +575,7 @@ fn take_ahead(d: &[AtomicU64; 3]) -> (u64, f64) {
 /// title's, or `vk-pipe-submit`) sleeps in `vkWaitSemaphores` while more
 /// than this many items (submit infos: list segments, fence stores, flips;
 /// one timeline value each) of its queue are handed to Vulkan and not yet
-/// completed, until `VICTORY_VK_SUBMIT_PACE_LOW` % of the cap are left (half by default).
+/// completed, until `VICTORY_VK_SUBMIT_PACE_LOW` % of the cap are left (85).
 ///
 /// **Why** (runs 1906/1908 against 1916, house-pan): with nothing holding
 /// it back the submitter keeps WDDM's queues full, and `vkQueueSubmit2`
@@ -595,20 +595,27 @@ fn submit_max_ahead() -> u64 {
     })
 }
 
-/// The default of [`submit_max_ahead`]: about a fifth of a house frame's
-/// graphics items (~270-290, runs 1916/1906).
-const SUBMIT_MAX_AHEAD: u64 = 64;
+/// The default of [`submit_max_ahead`], about a third of a house frame's
+/// graphics items (~270-290). House-pan, against 1916 (unpaced; still
+/// 38.2/37.8, fast p50 80-82, >125/min 59): 64 draining to 50% (1926)
+/// fast 71-73, >125 12.6, but still 44.3/44.7 (the card starved); 160 (1930)
+/// still 36.6, fast 75-84, >125 63.9 (`vkQueuePresentKHR` spun again, 1.1-1.8
+/// s / 10 s); 96 draining to 85% (1933) still 38.2/37.7, fast 69-74, >125
+/// 28.6.
+const SUBMIT_MAX_AHEAD: u64 = 96;
 
 /// How far one paced wait drains the queue, in % of the cap
-/// (`VICTORY_VK_SUBMIT_PACE_LOW`, 1..=99, default 50): it sleeps until at
-/// most `cap * low / 100` items are in flight.
+/// (`VICTORY_VK_SUBMIT_PACE_LOW`, 1..=99, default 85): it sleeps until at
+/// most `cap * low / 100` items are in flight. A deep drain (50%, run 1926)
+/// let the card run dry in house-still (each `vkQueueSubmit2` there costs
+/// ~0.7 ms); 85% keeps it near the cap.
 fn pace_low_pct() -> u64 {
     static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *P.get_or_init(|| {
         std::env::var("VICTORY_VK_SUBMIT_PACE_LOW")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(50)
+            .unwrap_or(85)
             .clamp(1, 99)
     })
 }
