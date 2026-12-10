@@ -3108,9 +3108,15 @@ mod tests {
                     .command_buffer_count(1);
                 // SAFETY: the arena's pool, this thread; freed with the pool.
                 let cb = unsafe { d.allocate_command_buffers(&ci) }.unwrap()[0];
+                // As the recorder begins them (`list::begin_cb`).
+                let flags = if crate::list::simultaneous_use() {
+                    vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
+                } else {
+                    vk::CommandBufferUsageFlags::empty()
+                };
                 // SAFETY: a fresh buffer.
                 unsafe {
-                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(flags))
                         .unwrap()
                 };
                 extra(cb);
