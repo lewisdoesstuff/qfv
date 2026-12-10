@@ -791,6 +791,45 @@ pub fn retire(
     retire_image(t, dev, views, heap, arena, retire, last);
 }
 
+/// [`retire`] of several textures, each after its own `last`
+/// (vk-desc-sync-fast): the view cache's index gives up all their slots in
+/// one pass over its shards ([`crate::desc::ViewCache::forget_images_held`])
+/// instead of one an image. Each image's order is [`retire_image`]'s: its
+/// slots nulled, then its views and the image retired, its tombstone lifted
+/// once it is destroyed.
+#[allow(clippy::too_many_arguments)]
+pub fn retire_many(
+    ts: Vec<(Texture, victory_mem::GpuEpoch)>,
+    dev: &Device,
+    views: &crate::desc::ViewCache,
+    heap: &crate::desc::Heap,
+    arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>,
+    engine: &victory_mem::Engine,
+    policy: &victory_mem::resid::ResidencyPolicy,
+    retire: &crate::submit::Retire,
+) {
+    for (t, _) in &ts {
+        engine.textures.forget(t.id);
+        policy.forget(t.id);
+    }
+    if ts.len() == 1 || audit_retire() {
+        for (t, last) in ts {
+            retire_image(t, dev, views, heap, arena, retire, last);
+        }
+        return;
+    }
+    let images: Vec<(vk::Image, victory_mem::GpuEpoch)> =
+        ts.iter().map(|(t, last)| (t.image, *last)).collect();
+    let (slots, tombs) = views.forget_images_held(&images, retire);
+    for (slot, kind) in slots {
+        // A slot the heap no longer has holds nothing of ours: nothing to null.
+        let _ = heap.write_null(slot, kind);
+    }
+    for ((t, last), tomb) in ts.into_iter().zip(tombs) {
+        retire_image_after(t, dev, arena, retire, last, tomb);
+    }
+}
+
 /// Retires one image of a live or dying texture (WP-20b: the image a swap
 /// replaced): the heap slots still naming it get a same-kind null, its cached
 /// views go to the retire queue, and the image and its place are freed, all
@@ -872,8 +911,21 @@ pub fn retire_image(
             }
         }
     }
-    // After the view closures `forget_image` queued (same epoch, pushed
-    // first): the image, then its place.
+    retire_image_after(t, dev, arena, retire, last, tomb);
+}
+
+/// [`retire_image`]'s second half, once the image's slots are nulled: the
+/// image, then its place, retired after `last` (after the view closures
+/// `forget_image` queued: same epoch, pushed first), and `tomb` lifted once
+/// the image is destroyed.
+fn retire_image_after(
+    t: Texture,
+    dev: &Device,
+    arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>,
+    retire: &crate::submit::Retire,
+    last: victory_mem::GpuEpoch,
+    tomb: crate::desc::cache::Tombstone,
+) {
     let (d, arena) = (dev.device.clone(), std::sync::Arc::clone(arena));
     let (image, place) = (t.image, t.place);
     let (depth, id) = (is_depth(t.format), t.id);
