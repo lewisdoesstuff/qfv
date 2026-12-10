@@ -1789,7 +1789,10 @@ mod tests {
         c.completed([l1, 0, 0]);
         let b = c.pump(&mut mem(&none));
         assert_eq!(values(&b), vec![(0, vec![l2, s])]);
-        assert!(b[0].items.iter().all(|p| p.wait.is_none()), "no timeline wait");
+        assert!(
+            b[0].items.iter().all(|p| p.wait.is_none()),
+            "no timeline wait"
+        );
     }
 
     fn values(b: &[Batch]) -> Vec<(usize, Vec<u64>)> {

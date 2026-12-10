@@ -784,7 +784,8 @@ fn maybe_log_submit_sub() {
             let qn: [[u64; 4]; 3] = std::array::from_fn(|q| {
                 std::array::from_fn(|k| QSUB_COUNT[q][k].swap(0, Ordering::Relaxed))
             });
-            let rn: [u64; 3] = std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
+            let rn: [u64; 3] =
+                std::array::from_fn(|q| RUN_ITEM_COUNT[q].swap(0, Ordering::Relaxed));
             let sd: [u64; 4] = std::array::from_fn(|k| SIM_DIAG[k].swap(0, Ordering::Relaxed));
             let cd3: [u64; 3] = std::array::from_fn(|k| {
                 crate::mem::staging::CARD_DIAG[k].swap(0, Ordering::Relaxed)
@@ -2019,8 +2020,12 @@ impl Shared {
                 chunk_at.push(groups.len());
                 SIM_DIAG[2].fetch_add(1, Ordering::Relaxed);
             }
-            let starts =
-                !merge || groups.is_empty() || closes_prev || dup || present || !waits[i].is_empty();
+            let starts = !merge
+                || groups.is_empty()
+                || closes_prev
+                || dup
+                || present
+                || !waits[i].is_empty();
             match groups.last_mut() {
                 Some(g) if !starts => {
                     g.1 = i;
@@ -2612,7 +2617,9 @@ impl Submitter {
         rec: Recorded,
         keep: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Executable {
-        let pend = (0..rec.segments.len()).map(|_| Default::default()).collect();
+        let pend = (0..rec.segments.len())
+            .map(|_| Default::default())
+            .collect();
         Executable(Arc::new(ExecInner {
             rec: Some(rec),
             keep,
@@ -2675,8 +2682,7 @@ impl Submitter {
             } else {
                 let pending = |q: usize| {
                     let v = exec.0.resv[q].load(Ordering::Acquire);
-                    (v > sh.done[q].load(Ordering::Acquire)
-                        && (q == qi || v <= st.sent[q]))
+                    (v > sh.done[q].load(Ordering::Acquire) && (q == qi || v <= st.sent[q]))
                         .then_some((q, v))
                 };
                 pending(qi).or_else(|| (0..3).filter(|&q| q != qi).find_map(pending))
@@ -4090,8 +4096,16 @@ mod tests {
             ];
             let e = r.s.submit(dev, QueueKind::Graphics, lists, 0).unwrap();
             assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
-            assert_eq!(r.get(w0), value, "round {round}: the first copy saw the fill");
-            assert_eq!(r.get(w0 + 1), value, "round {round}: the second copy saw the fill");
+            assert_eq!(
+                r.get(w0),
+                value,
+                "round {round}: the first copy saw the fill"
+            );
+            assert_eq!(
+                r.get(w0 + 1),
+                value,
+                "round {round}: the second copy saw the fill"
+            );
         }
         let q1: [u64; 4] = std::array::from_fn(|k| QSUB_COUNT[0][k].load(Ordering::Relaxed));
         let (infos, items) = (q1[1] - q0[1], q1[3] - q0[3]);
@@ -4152,7 +4166,10 @@ mod tests {
         let ahead1 = sent.saturating_sub(sh.tl[0].completed(dev).unwrap());
         if slept {
             assert!(PACE_DIAG[0].load(Ordering::Relaxed) > waits0);
-            assert!(ahead1 <= cap / 2, "{ahead1} items left in flight, cap {cap}");
+            assert!(
+                ahead1 <= cap / 2,
+                "{ahead1} items left in flight, cap {cap}"
+            );
         } else {
             assert!(ahead0 <= cap, "{ahead0} items in flight and no sleep");
         }

@@ -403,7 +403,9 @@ impl StagingRing {
         let slab = self.slab_size(dir);
         if card && len > slab {
             CARD_BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(Error::Exhausted("staging card piece bigger than a card slab"));
+            return Err(Error::Exhausted(
+                "staging card piece bigger than a card slab",
+            ));
         }
         if len == 0 || len > slab {
             return Err(Error::Other(format!(
