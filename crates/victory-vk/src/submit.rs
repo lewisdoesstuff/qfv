@@ -490,6 +490,29 @@ pub fn set_present_gate(on: bool) {
     PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
 }
 
+/// `VICTORY_VK_PRESENT_SKIP` (on by default; `=0` off): a flip that finds
+/// the previous present still in the driver is skipped
+/// (`Backend::present`). Set every frame by victory-gpu, as the gate.
+static PRESENT_SKIP: AtomicU8 = AtomicU8::new(2);
+
+/// Sets the present skip (see [`PRESENT_SKIP`]).
+pub fn set_present_skip(on: bool) {
+    PRESENT_SKIP.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// Whether the present skip is on (see [`PRESENT_SKIP`]).
+pub fn present_skip() -> bool {
+    match PRESENT_SKIP.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("VICTORY_VK_PRESENT_SKIP").as_deref() != Ok("0");
+            PRESENT_SKIP.store(u8::from(on), Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 fn present_gate() -> bool {
     match PRESENT_GATE.load(Ordering::Relaxed) {
         0 => false,
@@ -2650,6 +2673,18 @@ mod tests {
     use super::*;
     use crate::list::ValueWrite;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Frame pacing (12-09): the present gate and skip follow what the glue
+    // sets each frame (the in-run A/B), whatever the environment said.
+    #[test]
+    fn vk_cpu_present_gate_and_skip_follow_the_glue() {
+        set_present_gate(false);
+        set_present_skip(false);
+        assert!(!present_gate() && !present_skip());
+        set_present_gate(true);
+        set_present_skip(true);
+        assert!(present_gate() && present_skip());
+    }
 
     // vk-lead 12-02: the wait check (`given`): a wait on a value Vulkan has is fine; one beyond
     // it (rung 0.5's deadlock shape) is caught in debug builds.

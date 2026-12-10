@@ -86,6 +86,9 @@ pub struct Backend {
 const FLIP_WAIT_NS: u64 = 5_000_000_000;
 /// How long `present` waits for a swapchain image.
 const ACQUIRE_NS: u64 = 2_000_000_000;
+/// `VICTORY_VK_PRESENT_SKIP`: how long a flip waits for the previous
+/// present to leave the driver before it is skipped.
+const PRESENT_SKIP_NS: u64 = 2_000_000;
 
 /// The swapchain on the title's window and its flips in flight.
 pub struct Flip {
@@ -647,12 +650,29 @@ impl Backend {
         // T1.4 (`VICTORY_VK_PRESENT_THREAD=1`): the previous flip's present
         // has returned before this acquire (swapchain sync) and before
         // `take_stale` reads its result. A no-op with the thread off.
+        //
+        // Frame pacing (12-09, `VICTORY_VK_PRESENT_SKIP`, on; `=0` off): the
+        // driver's `vkQueuePresentKHR` blocks for 13-60 ms on many frames
+        // (windowed, IMMEDIATE and MAILBOX alike; worse as video memory
+        // fills: runs 1857/1860/1863), and this wait held the submit worker
+        // (and so the title's next lists, and the card) for all of it. With
+        // the skip, a flip that finds the previous present still in the
+        // driver after a moment is not shown: the frame goes on, the
+        // present thread shows a newer one once the driver lets it.
+        let skip = crate::submit::present_skip();
+        let limit = if skip { PRESENT_SKIP_NS } else { FLIP_WAIT_NS };
         let th = std::time::Instant::now();
         let issued = self
             .submit
-            .wait_presents_issued(std::time::Duration::from_nanos(FLIP_WAIT_NS));
+            .wait_presents_issued(std::time::Duration::from_nanos(limit));
         crate::pace::add_since(crate::pace::P::FlipHandoffNs, th);
         if !issued {
+            if skip {
+                crate::pace::add(crate::pace::P::FlipsSkipped, 1);
+                return Ok(Presented::Skipped(
+                    "the previous present is still in the driver (VICTORY_VK_PRESENT_SKIP)",
+                ));
+            }
             return Ok(Presented::Skipped("the previous present did not return"));
         }
         if self.submit.take_stale() {

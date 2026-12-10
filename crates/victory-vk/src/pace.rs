@@ -23,6 +23,9 @@ pub enum P {
     /// `Backend::present` as a whole, and how many.
     FlipNs,
     Flips,
+    /// Flips skipped because the previous present was still in the driver
+    /// (`VICTORY_VK_PRESENT_SKIP`).
+    FlipsSkipped,
     /// `vkQueuePresentKHR` (whichever thread calls it), and how many.
     PresKhrNs,
     PresKhrCalls,
