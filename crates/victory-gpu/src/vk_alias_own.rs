@@ -59,6 +59,13 @@
 //!   compression (`victory_vk::device::Device::alias_no_dcc`); the 5070 Ti
 //!   has no way to do that for sparse images, so there the discards remain
 //!   what resets a taker's compression state.
+//! - **The title's discard is the claim** (Wave 10B, [`title_claim_on`]): an
+//!   image the title itself discards before any other use in a list
+//!   (`UNDEFINED` / `DISCARD` / aliasing barriers, recorded inline) is
+//!   claimed without a discard of ours ahead of the list; a list whose
+//!   claims are all such has no prelude (one `ALL_COMMANDS` drain and one
+//!   recording fewer). Counted every 10 s ([`log_opt_now`]), with the kinds
+//!   of the first uses whose discards are kept.
 
 //! - **Bitsets, not tiles** (main 12-08, runs 1633/1636: ~4-6 ms a frame
 //!   walking ~1,000 tiles per target at each use and each claim). An
@@ -283,6 +290,67 @@ impl Drop for Alias {
     }
 }
 
+/// Wave 10B (`VICTORY_VK_ALIAS_TITLE_CLAIM`, on; `=0` the 18f90c2d5 path;
+/// flippable by lap with `VICTORY_BENCH_AB`): a pooled image whose first
+/// mention in a recording is the title's own discard (an enhanced texture
+/// barrier with `LayoutBefore = UNDEFINED` or the `DISCARD` flag, or a
+/// legacy aliasing barrier naming it after) needs no discard of ours
+/// ahead of the list: `vklist::copies` records that discard inline (the
+/// same `UNDEFINED -> GENERAL` of every subresource behind an
+/// `ALL_COMMANDS` source scope) right there, before any use of the image in
+/// the list. So the claim at submission is made (ownership moves as
+/// before) but discards nothing, and a list whose claims are all of this
+/// kind gets no prelude recording at all.
+///
+/// Why it is the same: the prelude's discard and the inline one are the
+/// same barrier on the same queue; the inline one only runs later, after
+/// the list's commands ahead of it. Those commands use no tile of the image
+/// (a noted use of an image sharing one is a handover: discarded inline at
+/// its use, as before) or read the tiles' current owner, which the
+/// prelude's discard would have destroyed *before* that read: the title's
+/// placement is the one the console ran. Run 2021 (house-pan, 18f90c2d5):
+/// ~1,200 title discards a second inside lists, each also discarded a
+/// second time ahead of its list.
+pub(crate) fn title_claim_on() -> bool {
+    crate::toggled!("VICTORY_VK_ALIAS_TITLE_CLAIM", on)
+}
+
+/// What an image's first noted use in a recording was (the kinds of the
+/// discards kept, for the 10 s line).
+pub(crate) mod kind {
+    /// Bound as a colour or depth target (`OMSetRenderTargets`).
+    pub(crate) const TARGET: u8 = 0;
+    /// A table UAV of a draw or dispatch.
+    pub(crate) const UAV: u8 = 1;
+    /// A clear of every texel of the whole image (one mip, every layer,
+    /// both aspects of a depth-stencil image).
+    pub(crate) const CLEAR_FULL: u8 = 2;
+    /// Any other clear.
+    pub(crate) const CLEAR_PART: u8 = 3;
+    /// A copy destination.
+    pub(crate) const COPY: u8 = 4;
+    /// A resolve destination.
+    pub(crate) const RESOLVE: u8 = 5;
+    /// An upload of title bytes.
+    pub(crate) const UPLOAD: u8 = 6;
+    /// Named by a title barrier into a write state (`vklist::alias_barrier_note`).
+    pub(crate) const BARRIER: u8 = 7;
+    /// The title's own discard ([`super::title_claim_on`]).
+    pub(crate) const TITLE: u8 = 8;
+    pub(crate) const N: usize = 9;
+    pub(crate) const NAMES: [&str; N] = [
+        "target",
+        "uav",
+        "clear_full",
+        "clear_part",
+        "copy",
+        "resolve",
+        "upload",
+        "barrier",
+        "title_discard",
+    ];
+}
+
 /// One image's first use in a recording.
 pub(crate) struct Use<T> {
     pub(crate) item: T,
@@ -290,6 +358,11 @@ pub(crate) struct Use<T> {
     /// That first use took tiles over from another image of the recording
     /// (discarded inline then; no claim at submission).
     handed: bool,
+    /// That first use was the title's own discard, recorded inline
+    /// ([`title_claim_on`]): claimed at submission, never discarded again.
+    title: bool,
+    /// [`kind`] of that first use.
+    kind: u8,
 }
 
 /// A recording's uses of pooled images (D3D12's `InList`): the images it
@@ -353,19 +426,56 @@ impl<T> InList<T> {
     /// use (then the caller records the discard ahead of the use). `item`
     /// is kept with the first use (what the submission-time claim
     /// discards).
-    pub(crate) fn used(&mut self, slot: u32, item: impl FnOnce() -> T) -> bool {
+    pub(crate) fn used(&mut self, slot: u32, kind: u8, item: impl FnOnce() -> T) -> bool {
         if self.valid.get(slot) {
             return false;
         }
         let r = reg();
-        self.used_with(slot, r.overlap(slot), item)
+        self.used_kind(slot, r.overlap(slot), kind, false, item)
     }
 
     /// [`InList::used`] with the image's overlap set given.
+    #[cfg(test)]
     pub(crate) fn used_with(
         &mut self,
         slot: u32,
         overlap: &Bits,
+        item: impl FnOnce() -> T,
+    ) -> bool {
+        self.used_kind(slot, overlap, kind::TARGET, false, item)
+    }
+
+    /// The title discarded the image in `slot` inline, here
+    /// ([`title_claim_on`]): a use whose discard is already recorded. It
+    /// takes the image's tiles like any use (the images sharing one stop
+    /// owning theirs; it owns its own); if it is the image's first use in
+    /// the recording, the claim at submission discards nothing.
+    pub(crate) fn title_discarded(&mut self, slot: u32, item: impl FnOnce() -> T) {
+        let r = reg();
+        self.title_discarded_with(slot, r.overlap(slot), item);
+    }
+
+    /// [`InList::title_discarded`] with the image's overlap set given.
+    pub(crate) fn title_discarded_with(
+        &mut self,
+        slot: u32,
+        overlap: &Bits,
+        item: impl FnOnce() -> T,
+    ) {
+        if self.valid.get(slot) {
+            // Its own since its last use here: nothing changes.
+            return;
+        }
+        self.used_kind(slot, overlap, kind::TITLE, true, item);
+    }
+
+    /// The use itself: `title` when its discard is already recorded inline.
+    fn used_kind(
+        &mut self,
+        slot: u32,
+        overlap: &Bits,
+        kind: u8,
+        title: bool,
         item: impl FnOnce() -> T,
     ) -> bool {
         if self.valid.get(slot) {
@@ -385,6 +495,8 @@ impl<T> InList<T> {
                 item: item(),
                 slot,
                 handed: from,
+                title,
+                kind,
             });
         }
         from
@@ -428,29 +540,65 @@ impl Owners {
     /// (D3D12's "readers go private", alias5 / run 992); the caller moves
     /// them off the pool. (An image that never owned its tiles is among them
     /// too; the caller leaves out those never claimed.)
+    #[cfg(test)]
     pub(crate) fn submit_readers<'a, T>(
         &mut self,
         list: &'a InList<T>,
         reg: &Reg,
     ) -> (Vec<&'a T>, Vec<&'a T>) {
+        let c = self.submit_claims(list, reg);
+        (c.discard, c.readers)
+    }
+
+    /// [`Owners::submit_readers`] with the counts of the 10 s line.
+    pub(crate) fn submit_claims<'a, T>(&mut self, list: &'a InList<T>, reg: &Reg) -> Claims<'a, T> {
         let readers: Vec<&T> = list
             .read_order
             .iter()
             .filter(|(s, taken, _)| *taken || !self.valid.get(*s))
             .map(|(_, _, item)| item)
             .collect();
-        let out: Vec<&T> = list
-            .order
-            .iter()
-            .filter(|u| !u.handed && !self.valid.get(u.slot))
-            .map(|u| &u.item)
-            .collect();
+        let mut c = Claims {
+            discard: Vec::new(),
+            readers,
+            claims: 0,
+            title_saved: 0,
+            kinds: [0; kind::N],
+        };
+        for u in list.order.iter().filter(|u| !u.handed) {
+            c.claims += 1;
+            if self.valid.get(u.slot) {
+                continue;
+            }
+            if u.title {
+                // Discarded inline by the title, ahead of any use here.
+                c.title_saved += 1;
+            } else {
+                c.kinds[usize::from(u.kind).min(kind::N - 1)] += 1;
+                c.discard.push(&u.item);
+            }
+        }
         for u in &list.order {
             self.valid.and_not(reg.overlap(u.slot));
         }
         self.valid.or(&list.valid);
-        (out, readers)
+        c
     }
+}
+
+/// One submitted list's claims ([`Owners::submit_claims`]).
+pub(crate) struct Claims<'a, T> {
+    /// The images to discard ahead of the list.
+    pub(crate) discard: Vec<&'a T>,
+    /// Readers after a takeover ([`Owners::submit_readers`]).
+    pub(crate) readers: Vec<&'a T>,
+    /// Images claimed (first uses that were not handovers inside the list).
+    pub(crate) claims: u64,
+    /// Claims that took tiles over but were discarded inline by the title
+    /// ([`title_claim_on`]): no discard of ours.
+    pub(crate) title_saved: u64,
+    /// The discards kept, by [`kind`] of their first use.
+    pub(crate) kinds: [u64; kind::N],
 }
 
 /// The owners, one for every queue (claims follow submission order).
@@ -462,10 +610,112 @@ fn owners() -> std::sync::MutexGuard<'static, Owners> {
     OWNERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// [`Owners::submit_readers`] on the shared owners.
-pub(crate) fn submit_readers<T>(list: &InList<T>) -> (Vec<&T>, Vec<&T>) {
+/// [`Owners::submit_claims`] on the shared owners (counted for the 10 s line).
+pub(crate) fn submit_claims<T>(list: &InList<T>) -> Claims<'_, T> {
     let r = reg();
-    owners().submit_readers(list, &r)
+    let c = owners().submit_claims(list, &r);
+    OPT[OPT_LISTS].fetch_add(1, Relaxed);
+    OPT[OPT_CLAIMS].fetch_add(c.claims, Relaxed);
+    OPT[OPT_KEPT].fetch_add(c.discard.len() as u64, Relaxed);
+    OPT[OPT_TITLE_SAVED].fetch_add(c.title_saved, Relaxed);
+    if c.discard.is_empty() && c.title_saved > 0 {
+        // Without the title's claim this list had a prelude of its own (one
+        // `ALL_COMMANDS -> ALL_COMMANDS` drain and one recording).
+        OPT[OPT_PRELUDES_SAVED].fetch_add(1, Relaxed);
+    }
+    for (k, n) in c.kinds.iter().enumerate() {
+        if *n > 0 {
+            KEPT_KIND[k].fetch_add(*n, Relaxed);
+        }
+    }
+    c
+}
+
+/// The 10 s line's counters (`vk alias discard-opt`), since the last line.
+pub(crate) static OPT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Lists claimed (with any pooled image use).
+pub(crate) const OPT_LISTS: usize = 0;
+/// Images claimed at submission.
+pub(crate) const OPT_CLAIMS: usize = 1;
+/// Discards kept (ahead of their list).
+pub(crate) const OPT_KEPT: usize = 2;
+/// Takeover discards the title's own discard made (none of ours).
+pub(crate) const OPT_TITLE_SAVED: usize = 3;
+/// Lists left with no prelude thanks to it.
+pub(crate) const OPT_PRELUDES_SAVED: usize = 4;
+/// Title discards of pooled images noted inline, and of them first uses.
+pub(crate) const OPT_TITLE_NOTED: usize = 5;
+pub(crate) const OPT_TITLE_FIRST: usize = 6;
+/// Executes with preludes, and those with two or more (preludes past the
+/// first: what any batching of one Execute could save at most).
+pub(crate) const OPT_EXEC_WITH: usize = 7;
+pub(crate) const OPT_EXEC_MULTI: usize = 8;
+pub(crate) const OPT_EXTRA_PRELUDES: usize = 9;
+
+/// The discards kept, by [`kind`] of the image's first use in its list.
+pub(crate) static KEPT_KIND: [AtomicU64; kind::N] = [const { AtomicU64::new(0) }; kind::N];
+
+/// One Execute's preludes ([`OPT_EXEC_WITH`]).
+pub(crate) fn note_execute_preludes(n: usize) {
+    if n == 0 {
+        return;
+    }
+    OPT[OPT_EXEC_WITH].fetch_add(1, Relaxed);
+    if n > 1 {
+        OPT[OPT_EXEC_MULTI].fetch_add(1, Relaxed);
+        OPT[OPT_EXTRA_PRELUDES].fetch_add(n as u64 - 1, Relaxed);
+    }
+}
+
+/// A title discard of a pooled image noted inline (`first`: its first use
+/// in the recording).
+pub(crate) fn note_title_discard(first: bool) {
+    OPT[OPT_TITLE_NOTED].fetch_add(1, Relaxed);
+    if first {
+        OPT[OPT_TITLE_FIRST].fetch_add(1, Relaxed);
+    }
+}
+
+/// The `vk alias discard-opt` line, every ~10 s: per second, with the
+/// switch's state now (a lap A/B flips it; the line straddles a flip at
+/// most once a lap).
+pub(crate) fn log_opt_now() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(at) = *g else {
+        *g = Some(now);
+        return;
+    };
+    let secs = now.duration_since(at).as_secs_f64();
+    if secs < 10.0 {
+        return;
+    }
+    *g = Some(now);
+    drop(g);
+    let c: [u64; 10] = std::array::from_fn(|i| OPT[i].swap(0, Relaxed));
+    let ps = |n: u64| n as f64 / secs;
+    let kinds = KEPT_KIND
+        .iter()
+        .enumerate()
+        .map(|(k, n)| format!("{}={:.1}", kind::NAMES[k], ps(n.swap(0, Relaxed))))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(
+        "vk alias discard-opt (10 s, per second; VICTORY_VK_ALIAS_TITLE_CLAIM={}): lists_claimed={:.1} claims={:.1} discards_kept={:.1} discards_skipped_title={:.1} preludes_saved={:.1} (= ALL_COMMANDS drains and recordings saved) title_discards_noted={:.1} title_first_use={:.1} executes_with_preludes={:.1} executes_multi={:.1} extra_preludes={:.1} kept_by_first_use=[{}]",
+        u8::from(title_claim_on()),
+        ps(c[OPT_LISTS]),
+        ps(c[OPT_CLAIMS]),
+        ps(c[OPT_KEPT]),
+        ps(c[OPT_TITLE_SAVED]),
+        ps(c[OPT_PRELUDES_SAVED]),
+        ps(c[OPT_TITLE_NOTED]),
+        ps(c[OPT_TITLE_FIRST]),
+        ps(c[OPT_EXEC_WITH]),
+        ps(c[OPT_EXEC_MULTI]),
+        ps(c[OPT_EXTRA_PRELUDES]),
+        kinds,
+    );
 }
 
 /// [`Alias::first_claim`], for `submit`'s callers (a count).
@@ -930,6 +1180,31 @@ mod tests {
                     self.order.push((id, tiles.to_vec(), from));
                 }
                 from
+            }
+
+            /// Wave 10B: the title's own discard, recorded inline: a use
+            /// whose discard is done (never claimed with one).
+            pub(super) fn title_discarded(&mut self, id: u64, tiles: &[u32]) {
+                let first = match self.seen.get(&id) {
+                    Some(&at) if at == self.handovers => return,
+                    Some(_) => false,
+                    None => true,
+                };
+                let mut from = false;
+                for &t in tiles {
+                    if let Some(o) = self.tiles.insert(t, id)
+                        && o != id
+                    {
+                        from = true;
+                    }
+                }
+                if from {
+                    self.handovers += 1;
+                }
+                self.seen.insert(id, self.handovers);
+                if first {
+                    self.order.push((id, tiles.to_vec(), true));
+                }
             }
         }
 
@@ -1398,6 +1673,405 @@ mod tests {
                 assert_eq!(d1, d2);
             }
         }
+    }
+
+    // ---- Wave 10B: the title's discard as the claim ----------------------
+
+    /// What a list does, in the title's order: a write-use of a pooled
+    /// image (a target, UAV, clear, copy or barrier into a write), the
+    /// title's own discard of one (recorded inline by `vklist::copies`),
+    /// or a sampled read nothing notes.
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        Use(u64),
+        Discard(u64),
+        Read(u64),
+    }
+
+    /// One queue's tiles, run event by event against both the title's view
+    /// (the console: tiles change only at the title's own writes and
+    /// discards) and ours (preludes run ahead of their list). Each tile
+    /// holds the image whose state (bytes and compression) is on it.
+    #[derive(Default)]
+    struct Tiles {
+        title: HashMap<u32, u64>,
+        ours: HashMap<u32, u64>,
+        /// Uses that found another image's state on their tiles (a stale
+        /// compression state the discards exist to prevent).
+        dirty_uses: usize,
+        /// Reads the title makes of its own live data that found another
+        /// image's state instead (a discard of ours ran too early: the run
+        /// 1643 failure).
+        bad_reads: Vec<usize>,
+        reads: usize,
+        /// Discards of ours ahead of lists, preludes, inline discards.
+        ahead: usize,
+        preludes: usize,
+    }
+
+    impl Tiles {
+        fn owns(map: &HashMap<u32, u64>, id: u64, tiles: &[u32]) -> bool {
+            tiles.iter().all(|t| map.get(t) == Some(&id))
+        }
+        fn set(map: &mut HashMap<u32, u64>, id: u64, tiles: &[u32]) {
+            for &t in tiles {
+                map.insert(t, id);
+            }
+        }
+    }
+
+    /// Records `evs` as a list (`title_claim`: [`InList::title_discarded_with`]
+    /// on the title's discards, as `vklist::alias_title_discard` with the
+    /// switch on), then executes it `times` times: claims, the prelude, and
+    /// the events with their inline discards.
+    fn run_list(m: &mut Both, t: &mut Tiles, evs: &[Ev], times: usize, title_claim: bool) {
+        let mut l = InList::<u64>::default();
+        // Per event: an inline discard of ours recorded ahead of it.
+        let mut inline = Vec::with_capacity(evs.len());
+        for e in evs {
+            match *e {
+                Ev::Use(id) => {
+                    let s = m.live[&id].1;
+                    inline.push(l.used_with(s, m.reg.overlap(s), || id));
+                }
+                Ev::Discard(id) => {
+                    if title_claim {
+                        let s = m.live[&id].1;
+                        l.title_discarded_with(s, m.reg.overlap(s), || id);
+                    }
+                    inline.push(false);
+                }
+                Ev::Read(_) => inline.push(false),
+            }
+        }
+        for _ in 0..times {
+            let c = m.owners.submit_claims(&l, &m.reg);
+            if !c.discard.is_empty() {
+                t.preludes += 1;
+            }
+            for &&id in &c.discard {
+                let tiles = m.live[&id].0.clone();
+                Tiles::set(&mut t.ours, id, &tiles);
+                t.ahead += 1;
+            }
+            for (e, &inl) in evs.iter().zip(&inline) {
+                match *e {
+                    Ev::Use(id) => {
+                        let tiles = m.live[&id].0.clone();
+                        if inl {
+                            Tiles::set(&mut t.ours, id, &tiles);
+                        }
+                        if !Tiles::owns(&t.ours, id, &tiles) {
+                            t.dirty_uses += 1;
+                        }
+                        Tiles::set(&mut t.ours, id, &tiles);
+                        Tiles::set(&mut t.title, id, &tiles);
+                    }
+                    Ev::Discard(id) => {
+                        let tiles = m.live[&id].0.clone();
+                        Tiles::set(&mut t.ours, id, &tiles);
+                        Tiles::set(&mut t.title, id, &tiles);
+                    }
+                    Ev::Read(id) => {
+                        let tiles = m.live[&id].0.clone();
+                        // Only a read of live data counts (on the console
+                        // too, a target read after another took its tiles
+                        // reads the other's bytes).
+                        if Tiles::owns(&t.title, id, &tiles) {
+                            if !Tiles::owns(&t.ours, id, &tiles) {
+                                t.bad_reads.push(t.reads);
+                            }
+                            t.reads += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_alias_title_discard_first_is_the_claim_and_moves_ownership() {
+        // A and B share tiles 2 and 3; C shares nothing.
+        let mut m = Both::new();
+        let a = m.add(&[0, 1, 2, 3]);
+        let b = m.add(&[2, 3, 4]);
+        let c = m.add(&[9]);
+        let (sa, sb, sc) = (m.live[&a].1, m.live[&b].1, m.live[&c].1);
+        let claim = |m: &mut Both, l: &InList<u64>| -> (Vec<u64>, u64, u64) {
+            let c = m.owners.submit_claims(l, &m.reg);
+            (
+                c.discard.into_iter().copied().collect(),
+                c.title_saved,
+                c.claims,
+            )
+        };
+        // A first claimed by a plain use: discarded ahead, as before.
+        let mut l = InList::<u64>::default();
+        l.used_with(sa, m.reg.overlap(sa), || a);
+        assert_eq!(claim(&mut m, &l), (vec![a], 0, 1));
+        // B: the title discards it, then writes it: its claim takes A's
+        // tiles but discards nothing of ours (counted as saved).
+        let mut l = InList::<u64>::default();
+        l.title_discarded_with(sb, m.reg.overlap(sb), || b);
+        assert!(
+            !l.used_with(sb, m.reg.overlap(sb), || b),
+            "B's write after its discard: its own, no inline discard"
+        );
+        assert_eq!(claim(&mut m, &l), (vec![], 1, 1));
+        // A lost tiles 2 and 3 to B: its next plain use is discarded.
+        let mut l = InList::<u64>::default();
+        l.used_with(sa, m.reg.overlap(sa), || a);
+        assert_eq!(claim(&mut m, &l), (vec![a], 0, 1));
+        // A title discard of an image that still owns its tiles: nothing
+        // saved (there was nothing to discard), nothing discarded.
+        let mut l = InList::<u64>::default();
+        l.title_discarded_with(sa, m.reg.overlap(sa), || a);
+        assert_eq!(claim(&mut m, &l), (vec![], 0, 1));
+        // C's first claim by the title's discard: saved too.
+        let mut l = InList::<u64>::default();
+        l.title_discarded_with(sc, m.reg.overlap(sc), || c);
+        assert_eq!(claim(&mut m, &l), (vec![], 1, 1));
+    }
+
+    #[test]
+    fn vk_cpu_alias_title_discard_after_a_use_keeps_the_claims_discard() {
+        // B used before the title discards it in the same list: that use
+        // found A's state, so B's claim still discards it ahead.
+        let mut m = Both::new();
+        let a = m.add(&[0, 1]);
+        let b = m.add(&[1, 2]);
+        let (sa, sb) = (m.live[&a].1, m.live[&b].1);
+        let mut l = InList::<u64>::default();
+        l.used_with(sa, m.reg.overlap(sa), || a);
+        m.owners.submit_claims(&l, &m.reg);
+        let mut l = InList::<u64>::default();
+        l.used_with(sb, m.reg.overlap(sb), || b);
+        l.title_discarded_with(sb, m.reg.overlap(sb), || b);
+        let c = m.owners.submit_claims(&l, &m.reg);
+        assert_eq!(c.discard, vec![&b]);
+        assert_eq!(c.title_saved, 0);
+        assert_eq!(c.kinds[usize::from(kind::TARGET)], 1);
+    }
+
+    #[test]
+    fn vk_cpu_alias_title_discard_inside_a_list_after_a_peer_needs_no_second_discard() {
+        // A used, then the title discards B (sharing a tile) and writes it:
+        // the title's discard is the handover's; B's write is its own.
+        let mut m = Both::new();
+        let a = m.add(&[0, 1]);
+        let b = m.add(&[1, 2]);
+        let (sa, sb) = (m.live[&a].1, m.live[&b].1);
+        let mut l = InList::<u64>::default();
+        l.used_with(sa, m.reg.overlap(sa), || a);
+        l.title_discarded_with(sb, m.reg.overlap(sb), || b);
+        assert!(!l.used_with(sb, m.reg.overlap(sb), || b));
+        // Then A again: B took tile 1 since, so a handover discard of A.
+        assert!(l.used_with(sa, m.reg.overlap(sa), || a));
+        let c = m.owners.submit_claims(&l, &m.reg);
+        assert_eq!(c.discard, vec![&a], "A's first claim");
+        assert_eq!(c.claims, 1, "B was handed over inside the list");
+    }
+
+    /// The latent hole the title's claim closes: a title discard with no
+    /// write noted after it (into a read layout) wrote B's state over the
+    /// tiles it shares with A, yet A kept owning them and its next use was
+    /// not discarded.
+    #[test]
+    fn vk_cpu_alias_a_lone_title_discard_takes_the_tiles() {
+        for title_claim in [false, true] {
+            let mut m = Both::new();
+            let mut t = Tiles::default();
+            let a = m.add(&[0, 1]);
+            let b = m.add(&[1, 2]);
+            run_list(&mut m, &mut t, &[Ev::Use(a)], 1, title_claim);
+            run_list(&mut m, &mut t, &[Ev::Discard(b)], 1, title_claim);
+            run_list(&mut m, &mut t, &[Ev::Use(a)], 1, title_claim);
+            assert_eq!(
+                t.dirty_uses,
+                usize::from(!title_claim),
+                "title_claim={title_claim}"
+            );
+        }
+    }
+
+    /// Regression (alias fix 12-08, run 1643): a list that samples A (a
+    /// read nothing notes) ahead of a list that takes A's tiles with B.
+    /// B's discard must run after the read: with the title's discard it
+    /// runs at the title's place in the later list; without, ahead of the
+    /// later list (never ahead of the reading one: no batching).
+    #[test]
+    fn vk_cpu_alias_reader_before_takeover_across_lists_keeps_its_tiles() {
+        for title_claim in [false, true] {
+            let mut m = Both::new();
+            let mut t = Tiles::default();
+            let a = m.add(&[0, 1, 2]);
+            let b = m.add(&[2, 3]);
+            run_list(&mut m, &mut t, &[Ev::Use(a)], 1, title_claim);
+            // List 0 reads A; list 1 takes tile 2 with B (a plain target
+            // bind; then the title's discard and a write).
+            run_list(&mut m, &mut t, &[Ev::Read(a)], 1, title_claim);
+            run_list(&mut m, &mut t, &[Ev::Use(b)], 1, title_claim);
+            run_list(&mut m, &mut t, &[Ev::Use(a)], 1, title_claim);
+            run_list(&mut m, &mut t, &[Ev::Read(a)], 1, title_claim);
+            run_list(
+                &mut m,
+                &mut t,
+                &[Ev::Discard(b), Ev::Use(b)],
+                1,
+                title_claim,
+            );
+            assert!(t.bad_reads.is_empty(), "title_claim={title_claim}");
+            assert_eq!(t.dirty_uses, 0);
+            assert_eq!(t.reads, 2);
+        }
+        // The batch placement stays off by default: each list's discards
+        // run right ahead of it (`vklist::alias_preludes_placed`).
+        if std::env::var_os("VICTORY_VK_ALIAS_PRELUDE_BATCH").is_none() {
+            assert!(!batch_on());
+        }
+    }
+
+    /// Reader-before-takeover inside one list: the list samples A, then the
+    /// title discards and writes B over A's tile. A prelude discard of B
+    /// (ahead of the whole list) wrote B's state before the read; the
+    /// title's own inline discard runs after it.
+    #[test]
+    fn vk_cpu_alias_reader_before_takeover_inside_a_list_reads_live_data_with_the_title_claim() {
+        let evs = [Ev::Read(1), Ev::Discard(2), Ev::Use(2)];
+        let mut bad = [0usize; 2];
+        for (k, title_claim) in [false, true].into_iter().enumerate() {
+            let mut m = Both::new();
+            let mut t = Tiles::default();
+            let a = m.add(&[0, 1, 2]);
+            let b = m.add(&[2, 3]);
+            assert_eq!((a, b), (1, 2));
+            run_list(&mut m, &mut t, &[Ev::Use(a)], 1, title_claim);
+            run_list(&mut m, &mut t, &evs, 1, title_claim);
+            assert_eq!(t.dirty_uses, 0);
+            bad[k] = t.bad_reads.len();
+            assert_eq!(t.preludes, if title_claim { 1 } else { 2 });
+        }
+        assert_eq!(
+            bad,
+            [1, 0],
+            "the prelude read-corrupts (18f90c2d5), the title's claim does not"
+        );
+    }
+
+    /// Random lists of uses, title discards (each followed by a write of
+    /// the same image, as a barrier into a write layout notes both) and
+    /// reads, over partly overlapping images that come and go: with the
+    /// title's claim no use ever finds another image's state, no read of
+    /// live data is corrupted that 18f90c2d5 left alone, and fewer images
+    /// are discarded ahead of their lists.
+    #[test]
+    fn vk_cpu_alias_title_claim_is_clean_on_random_runs() {
+        let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
+        let (mut saved, mut prel_saved, mut reads) = (0usize, 0usize, 0usize);
+        for _ in 0..150 {
+            let pool = 16 + rng.below(32) as u32;
+            let mut shapes: Vec<Vec<u32>> = Vec::new();
+            for _ in 0..(3 + rng.below(10)) {
+                let n = 1 + rng.below(6) as u32;
+                let start = rng.below(u64::from(pool)) as u32;
+                shapes.push((0..n).map(|k| (start + k) % pool).collect());
+            }
+            // The same events for both: lists of events by image index.
+            let mut lists: Vec<(Vec<(u8, usize)>, usize)> = Vec::new();
+            for _ in 0..80 {
+                let mut evs = Vec::new();
+                for _ in 0..(1 + rng.below(6)) {
+                    let i = rng.below(shapes.len() as u64) as usize;
+                    match rng.below(5) {
+                        0 | 1 => evs.push((0, i)),
+                        2 => {
+                            evs.push((1, i));
+                            evs.push((0, i));
+                        }
+                        _ => evs.push((2, i)),
+                    }
+                }
+                lists.push((evs, 1 + rng.below(2) as usize));
+            }
+            let mut out = Vec::new();
+            for title_claim in [false, true] {
+                let mut m = Both::new();
+                let mut t = Tiles::default();
+                let ids: Vec<u64> = shapes.iter().map(|s| m.add(s)).collect();
+                for (evs, times) in &lists {
+                    let evs: Vec<Ev> = evs
+                        .iter()
+                        .map(|&(k, i)| match k {
+                            0 => Ev::Use(ids[i]),
+                            1 => Ev::Discard(ids[i]),
+                            _ => Ev::Read(ids[i]),
+                        })
+                        .collect();
+                    run_list(&mut m, &mut t, &evs, *times, title_claim);
+                }
+                assert_eq!(t.dirty_uses, 0, "title_claim={title_claim}");
+                out.push(t);
+            }
+            let (off, on) = (&out[0], &out[1]);
+            assert_eq!(off.reads, on.reads);
+            for r in &on.bad_reads {
+                assert!(
+                    off.bad_reads.contains(r),
+                    "read {r} corrupted only with the title's claim"
+                );
+            }
+            assert!(on.ahead <= off.ahead);
+            assert!(on.preludes <= off.preludes);
+            saved += off.ahead - on.ahead;
+            prel_saved += off.preludes - on.preludes;
+            reads += on.reads;
+        }
+        assert!(
+            saved > 100 && prel_saved > 50 && reads > 1000,
+            "{saved} {prel_saved} {reads}"
+        );
+    }
+
+    /// The bitsets still match the per-tile model with title discards in:
+    /// a title discard is a use whose discard is done (handed over).
+    #[test]
+    fn vk_cpu_alias_title_discards_match_per_tile_ownership() {
+        let mut rng = Rng(0x0123_4567_89AB_CDEF);
+        for _ in 0..100 {
+            let mut m = Both::new();
+            let pool = 16 + rng.below(24) as u32;
+            let mut ids = Vec::new();
+            for _ in 0..(3 + rng.below(8)) {
+                let n = 1 + rng.below(5) as u32;
+                let start = rng.below(u64::from(pool)) as u32;
+                ids.push(m.add(&(0..n).map(|k| (start + k) % pool).collect::<Vec<_>>()));
+            }
+            for _ in 0..60 {
+                let mut l = InList::<u64>::default();
+                let mut r = tiles::InList::default();
+                for _ in 0..(1 + rng.below(5)) {
+                    let id = ids[rng.below(ids.len() as u64) as usize];
+                    let (t, s) = m.live[&id].clone();
+                    if rng.below(3) == 0 {
+                        l.title_discarded_with(s, m.reg.overlap(s), || id);
+                        r.title_discarded(id, &t);
+                    } else {
+                        assert_eq!(l.used_with(s, m.reg.overlap(s), || id), r.used(id, &t));
+                    }
+                }
+                let mut a: Vec<u64> = m.owners.submit(&l, &m.reg).into_iter().copied().collect();
+                let mut b = m.ref_owners.submit(&r);
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_alias_kind_names_cover_every_kind() {
+        assert_eq!(kind::NAMES.len(), kind::N);
+        assert_eq!(usize::from(kind::TITLE), kind::N - 1);
     }
 
     #[test]

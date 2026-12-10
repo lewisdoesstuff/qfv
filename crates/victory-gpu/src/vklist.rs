@@ -794,8 +794,32 @@ pub(crate) fn alias_use(
     alias: &mut crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
     rec: &mut Recorder,
     snap: &Arc<crate::vk_tex::TexImage>,
+    kind: u8,
 ) {
-    alias_note(alias, rec, snap, true);
+    alias_note(alias, rec, snap, true, kind);
+}
+
+/// Wave 10B (`vk_alias_own::title_claim_on`): the title's own discard of
+/// `snap` (its barrier's `UNDEFINED` / `DISCARD`, or a legacy aliasing
+/// barrier), just recorded inline as `image`, counts as the image's use
+/// here with its discard done: a first use of it in the list needs no
+/// discard of ours ahead of the list. Only when `image` is the image the
+/// barrier discarded (a residency swap between the two looks finds
+/// another, which then keeps its claim).
+pub(crate) fn alias_title_discard(
+    alias: &mut crate::vk_alias_own::InList<Arc<crate::vk_tex::TexImage>>,
+    snap: &Arc<crate::vk_tex::TexImage>,
+    image: vk::Image,
+) {
+    let Some(a) = snap.alias() else {
+        return;
+    };
+    if snap.image != image || !crate::vk_alias_own::on() || !crate::vk_alias_own::title_claim_on() {
+        return;
+    }
+    let first = !alias.used_bits().get(a.slot);
+    alias.title_discarded(a.slot, || snap.clone());
+    crate::vk_alias_own::note_title_discard(first);
 }
 
 /// [`alias_use`], or (`ahead` false) a write noted after it was made (a UAV
@@ -807,6 +831,7 @@ pub(crate) fn alias_note(
     rec: &mut Recorder,
     snap: &Arc<crate::vk_tex::TexImage>,
     ahead: bool,
+    kind: u8,
 ) {
     let Some(a) = snap.alias() else {
         return;
@@ -814,7 +839,7 @@ pub(crate) fn alias_note(
     if !crate::vk_alias_own::on() {
         return;
     }
-    if alias.used(a.slot, || snap.clone()) {
+    if alias.used(a.slot, kind, || snap.clone()) {
         if ahead {
             rec.alias_discard_images(&[(snap.image, a.aspect)]);
             crate::vk_alias_own::STATS[crate::vk_alias_own::IN_LIST].fetch_add(1, Relaxed);
@@ -847,7 +872,13 @@ pub(crate) fn alias_barrier_note(
         return;
     };
     let held = Held::new(&vk);
-    alias_note(alias, rec, &held.snap, ahead);
+    alias_note(
+        alias,
+        rec,
+        &held.snap,
+        ahead,
+        crate::vk_alias_own::kind::BARRIER,
+    );
     crate::vk_alias_own::STATS[crate::vk_alias_own::BARRIER].fetch_add(1, Relaxed);
     if !holds.iter().any(|h| Arc::ptr_eq(&h.snap, &held.snap)) {
         holds.push(held);
@@ -1726,7 +1757,7 @@ impl Side {
         // Main 12-07: pooled images it writes take their tiles (a handover
         // inside the list is discarded here, ahead of the dispatch).
         for p in &pooled {
-            alias_use(alias, rec, p);
+            alias_use(alias, rec, p, crate::vk_alias_own::kind::UAV);
         }
         twins_before(b, rec, &twins);
         // T2.7: the last complete bind of this pipeline under these heaps
@@ -2358,8 +2389,11 @@ impl Side {
                 crate::vk_texback::note(back, &t);
             }
         }
-        for p in alias_draw_uavs.iter().chain(alias_bound.iter()) {
-            alias_use(alias, rec, p);
+        for p in alias_draw_uavs.iter() {
+            alias_use(alias, rec, p, crate::vk_alias_own::kind::UAV);
+        }
+        for p in alias_bound.iter() {
+            alias_use(alias, rec, p, crate::vk_alias_own::kind::TARGET);
         }
         if !same_bind {
             keep_call(rec, "draw", shaders, &roots[0], heaps);
@@ -5101,7 +5135,8 @@ pub(crate) fn execute_taken(
 /// that took tiles over (to be discarded ahead of the list).
 fn alias_claims(keep: &ListKeep) -> Vec<Arc<crate::vk_tex::TexImage>> {
     use crate::vk_alias_own as own;
-    let (hit, readers) = own::submit_readers(&keep.alias);
+    let claims = own::submit_claims(&keep.alias);
+    let (hit, readers) = (claims.discard, claims.readers);
     // Readers after a takeover go private (claimed before: one never
     // claimed read nothing of its own). Before the first claims below.
     for img in readers {
@@ -5178,20 +5213,24 @@ fn with_alias_preludes(
         })
         .collect();
     crate::vk_alias_own::log_now();
+    crate::vk_alias_own::log_opt_now();
     if takes.iter().all(Vec::is_empty) {
         return recs;
     }
     let at = alias_preludes_placed(&takes, holds);
     let mut out = Vec::with_capacity(recs.len() + 1);
+    let mut preludes = 0;
     for (i, e) in recs.into_iter().enumerate() {
         if at[i] == i {
             let group: Vec<usize> = (i..takes.len()).filter(|&j| at[j] == i).collect();
             if let Some(pre) = alias_prelude(b, &takes, &group, holds) {
                 out.push(pre);
+                preludes += 1;
             }
         }
         out.push(e);
     }
+    crate::vk_alias_own::note_execute_preludes(preludes);
     out
 }
 
