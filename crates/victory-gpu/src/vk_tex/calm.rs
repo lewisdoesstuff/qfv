@@ -1,6 +1,9 @@
 //! Frame pacing (12-10): the residency step's pressure shrinks pause while
-//! they free nothing the budget sees. `VICTORY_VK_RES_CALM` (on by default;
-//! `=0` off; the in-run A/B flips it).
+//! they free nothing the budget sees. `VICTORY_VK_RES_CALM` (off by default;
+//! `=1` on; the in-run A/B flips it). Off since run 1879: it never paused in
+//! runs 1873/1876/1879 (pressure shrinks were ~100 per 5 s at house-still;
+//! the churn was superseded shrinks, phase 3b, which it does not judge) and
+//! its lap A/B was flat (house-still p99 +8 ms on, noise).
 //!
 //! Runs 1854 (`ARENA_KEEP_EMPTY=0`), 1857 and 1866 (`=1`), house-still:
 //! usage held ~12.5 GB of a 15.2 GB budget (above `RES_HIGH`), the step kept

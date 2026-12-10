@@ -5211,8 +5211,9 @@ impl Textures {
             // back into a new Vec on every step (`ss`, up to ~330 ms / 10 s).
             let mut list = std::mem::take(&mut lock(&self.resid).super_shrink);
             let mut keep = Vec::new();
+            let cap = begin_cap();
             while let Some(id) = list.pop() {
-                if !may(done) {
+                if !may(done) || batch.len() >= cap {
                     list.push(id);
                     break;
                 }
@@ -5256,7 +5257,7 @@ impl Textures {
         let ts6 = std::time::Instant::now();
         // 3. Shrink under pressure.
         // Frame pacing (12-10): pressure shrinks that free nothing the
-        // budget sees pause (`calm`, `VICTORY_VK_RES_CALM`; `=0` off).
+        // budget sees pause (`calm`, `VICTORY_VK_RES_CALM=1`; off by default).
         let calm_ok = pressure == 0 || !may(done) || calm_allows(card);
         if may(done) {
             if pressure == 0 {
@@ -5314,8 +5315,9 @@ impl Textures {
                 let mut started = false;
                 let mut left = want;
                 let mut waits = Vec::new();
+                let cap = begin_cap();
                 while left > 0 {
-                    if !may(done) {
+                    if !may(done) || batch.len() >= cap {
                         break;
                     }
                     let Some((id, to, freed)) = q.pop_front() else {
@@ -6368,13 +6370,38 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
     })
 }
 
+/// Frame pacing (12-10, run 1879): the swaps one residency step may begin
+/// in its pressure and superseded phases (`VICTORY_VK_RES_BEGIN_CAP`, off
+/// by default: not yet measured in a run; `=1` on; `VICTORY_VK_RES_BEGIN_MAX`,
+/// default 6). The swaps a step queues
+/// are begun together at its end (`flush_swaps`, on the title's submission
+/// path) and the step's time limit is read only before each item, so a
+/// pressure step (32 items every 4 ms) that took 32 superseded shrinks spent
+/// 13-35 ms beginning them: the long frames' `resid` spikes. Superseded
+/// shrinks came in bursts of thousands (the audit's pick), ~97% of all
+/// shrinks at house-still; they are not urgent, and title entries run many
+/// steps a frame.
+fn begin_cap() -> usize {
+    if !crate::toggled!("VICTORY_VK_RES_BEGIN_CAP") {
+        return usize::MAX;
+    }
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_VK_RES_BEGIN_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(6)
+    })
+}
+
 /// Pressure steps that [`calm`] paused (all time).
 pub(crate) static CALM_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the pressure shrinks may run now ([`calm`]); logs a pause as it
 /// begins.
 fn calm_allows(card: &dyn TexCard) -> bool {
-    if !crate::toggled!("VICTORY_VK_RES_CALM", on) {
+    if !crate::toggled!("VICTORY_VK_RES_CALM") {
         return true;
     }
     // Both card calls before the calm's lock (no lock of ours over a card call).
