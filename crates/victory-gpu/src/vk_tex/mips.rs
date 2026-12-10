@@ -49,7 +49,7 @@ pub(crate) mod table;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -548,28 +548,87 @@ struct Entry {
 struct Mips {
     entries: Vec<Entry>,
     free: VecDeque<u32>,
-    /// Regions with reads to land, by their start.
-    regions: BTreeMap<usize, Landing>,
     store: Store,
     /// Handles with a complete change for the worker.
     work: VecDeque<u64>,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+/// The handles' records, the store and the worker's queue. Run 2002's pans
+/// timed every hook at 10-73 ms worst cases with one plain lock over all of
+/// it (the title's view and residency hooks, every storage completion and
+/// the worker), so with [`split`] on: the hooks that only look (views,
+/// textures, `reads_pending`, `wants_reads`, the loaded handles' readers)
+/// share it; the landing index has its own lock ([`LANDINGS`]); and region
+/// allocation, image swaps, the table work of a new loaded handle and the
+/// store's dropped images are done outside it.
+static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 
-/// The worker's wake-up.
+/// Regions with reads to land, by their start (LARP keeps its landing
+/// bookkeeping apart from its handles too). Lock order: [`MIPS`], then
+/// this; with [`split`] on, [`landed`] holds only this one for its
+/// bookkeeping and takes [`MIPS`] after it let this go.
+static LANDINGS: Mutex<BTreeMap<usize, Landing>> = Mutex::new(BTreeMap::new());
+
+/// The worker's wake-up: work was queued since it last looked.
+static WORK_FLAG: Mutex<bool> = Mutex::new(false);
 static WORK: Condvar = Condvar::new();
 
 /// Regions with reads to land: with none, [`landed`] takes no lock.
 static REGIONS: AtomicU64 = AtomicU64::new(0);
 
-fn lock_mips() -> MutexGuard<'static, Option<Mips>> {
-    MIPS.lock().unwrap_or_else(|e| e.into_inner())
+/// `VICTORY_VK_MIPS_SPLIT` (on; `=0`: one exclusive lock over everything,
+/// as run 2002; flips by bench lap).
+fn split() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_SPLIT", on)
 }
 
+/// Wakes the worker.
+fn wake() {
+    *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WORK.notify_one();
+}
+
+fn write_mips() -> RwLockWriteGuard<'static, Option<Mips>> {
+    let _t = timed(Spot::lock_write);
+    MIPS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The records, to change. What the store let go is dropped after the lock
+/// (with [`split`] on).
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = lock_mips();
-    f(g.get_or_insert_with(Mips::default))
+    let mut g = write_mips();
+    let held = Instant::now();
+    let m = g.get_or_insert_with(Mips::default);
+    let out = f(m);
+    let dropped = if split() {
+        std::mem::take(&mut m.store.dropped)
+    } else {
+        m.store.dropped.clear();
+        Vec::new()
+    };
+    drop(g);
+    spot_add(Spot::lock_held, held.elapsed().as_nanos() as u64);
+    drop(dropped);
+    out
+}
+
+/// The records, to look at: shared with other lookers (with [`split`] on).
+fn with_mips_ref<R>(f: impl FnOnce(&Mips) -> R) -> R {
+    if split() {
+        let g = {
+            let _t = timed(Spot::lock_read);
+            MIPS.read().unwrap_or_else(|e| e.into_inner())
+        };
+        if let Some(m) = g.as_ref() {
+            return f(m);
+        }
+    }
+    with_mips(|m| f(m))
+}
+
+fn lock_landings() -> MutexGuard<'static, BTreeMap<usize, Landing>> {
+    let _t = timed(Spot::lock_landings);
+    LANDINGS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Why a handle's use was refused (counted, said once a kind).
@@ -671,6 +730,12 @@ spots!(
     worker_wait,
     worker_finish,
     worker_repoint,
+    // The locks (not hooks): waits for the records' lock to change them, to
+    // look at them, for the landing index, and the records' lock held.
+    lock_write,
+    lock_read,
+    lock_landings,
+    lock_held,
 );
 const SPOTS: usize = SPOT_NAMES.len();
 /// Per spot: calls, ns, the longest call's ns (since the last line).
@@ -685,12 +750,15 @@ pub(crate) fn timed(spot: Spot) -> Timed {
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        let ns = self.1.elapsed().as_nanos() as u64;
-        let c = &SPOT_TIME[self.0 as usize];
-        c[0].fetch_add(1, Relaxed);
-        c[1].fetch_add(ns, Relaxed);
-        c[2].fetch_max(ns, Relaxed);
+        spot_add(self.0, self.1.elapsed().as_nanos() as u64);
     }
+}
+
+fn spot_add(spot: Spot, ns: u64) {
+    let c = &SPOT_TIME[spot as usize];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(ns, Relaxed);
+    c[2].fetch_max(ns, Relaxed);
 }
 
 /// The spots of the last 10 s, most time first: `name=calls/ms/max_ms`.
@@ -736,6 +804,30 @@ fn record_in(entries: &mut [Entry], handle: u64) -> Result<&mut Record, Premise>
         return Err(Premise::Stale);
     }
     e.record.as_mut().ok_or(Premise::Stale)
+}
+
+/// [`record`], to look at.
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, Premise> {
+    let (index, generation) = parts(handle).ok_or(Premise::Unknown)?;
+    let e = m.entries.get(index as usize).ok_or(Premise::Unknown)?;
+    if generation == 0 {
+        return Err(Premise::Unknown);
+    }
+    if e.generation != generation {
+        return Err(Premise::Stale);
+    }
+    e.record.as_ref().ok_or(Premise::Stale)
+}
+
+/// [`mip_record`], to look at.
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, Premise> {
+    record_ref(m, handle).and_then(|r| {
+        if r.loaded.is_some() {
+            Err(Premise::OtherKind)
+        } else {
+            Ok(r)
+        }
+    })
 }
 
 fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, Premise> {
@@ -1002,7 +1094,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// Whether the front end makes the storage reads of the handle's open
 /// change: not for one whose image was found in the store.
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_ref(|m| match mip_record_ref(m, handle) {
         Ok(r) => !r
             .changes
             .back()
@@ -1046,92 +1138,156 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     READS.fetch_add(1, Relaxed);
     READ_BYTES.fetch_add(len, Relaxed);
-    with_mips(|m| {
-        let Mips {
-            entries, regions, ..
-        } = m;
-        let target = match record_in(entries, handle) {
-            Err(kind) => {
-                premise(kind, || {
-                    format!("read_into({handle:#x}, {offset:#x}, {len:#x})")
-                });
-                None
-            }
-            Ok(r) if r.loaded.is_some() => {
-                premise(Premise::OtherKind, || {
-                    format!("read_into({handle:#x}) of a loaded handle")
-                });
-                None
-            }
-            Ok(r) => {
-                let size = region_len(r);
-                if offset.saturating_add(len) > size as u64 {
-                    premise(Premise::Place, || {
-                        format!(
-                            "a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes"
-                        )
-                    });
-                }
-                match r.changes.back_mut().filter(|c| !c.issued) {
-                    Some(c) if c.found.is_some() => {
-                        premise(Premise::NoChange, || {
-                            format!("read_into({handle:#x}) of a change answered from the store")
-                        });
-                        None
-                    }
-                    Some(c) => {
-                        if c.region.is_none() {
-                            c.region = Memory::new(size.max((offset + len) as usize));
-                        }
-                        match c.region.clone() {
-                            Some(mem) if (offset + len) as usize <= mem.len => {
-                                c.open += 1;
-                                Some((mem, c.id))
-                            }
-                            _ => {
-                                premise(Premise::Place, || {
-                                    format!(
-                                        "read_into({handle:#x}, {offset:#x}, {len:#x}): no region for it"
-                                    )
-                                });
-                                None
-                            }
-                        }
-                    }
-                    None => {
-                        premise(Premise::NoChange, || {
-                            format!(
-                                "read_into({handle:#x}, {offset:#x}, {len:#x}) with no change open"
-                            )
-                        });
-                        None
+    if !split() {
+        // As run 2002: the region made and the read entered under the
+        // records' lock.
+        return with_mips(|m| {
+            let target = match read_target(m, handle, offset, len, None) {
+                Target::Make(size, id) => {
+                    let made = Memory::new(size);
+                    match read_target(m, handle, offset, len, Some((id, made))) {
+                        Target::Have(mem, id) => Some((mem, id)),
+                        _ => None,
                     }
                 }
-            }
-        };
-        let (mem, change, from) = match target {
-            Some((mem, change)) => (mem, change, offset as usize),
-            // A region of its own whose bytes nothing takes.
-            None => match Memory::new(len as usize) {
-                Some(mem) => (mem, u64::MAX, 0),
-                None => return std::ptr::NonNull::<u8>::dangling().as_ptr(),
-            },
-        };
-        let at = mem.at + from;
-        let l = regions.entry(mem.at).or_insert_with(|| {
-            REGIONS.fetch_add(1, Relaxed);
-            Landing {
-                memory: mem.clone(),
-                handle,
-                change,
-                reads: Vec::new(),
-                landed: BTreeMap::new(),
-                failed: false,
-            }
+                Target::Have(mem, id) => Some((mem, id)),
+                Target::Nothing => None,
+            };
+            enter_read(handle, offset, len, target)
         });
-        l.reads.push((from, from + len as usize, false));
-        at as *mut u8
-    })
+    }
+    let target = match with_mips(|m| read_target(m, handle, offset, len, None)) {
+        Target::Have(mem, id) => Some((mem, id)),
+        Target::Nothing => None,
+        // The region made outside the lock (a miss of the pool commits
+        // fresh memory), then given to the change if it still has none.
+        Target::Make(size, id) => {
+            let made = Memory::new(size);
+            match with_mips(|m| read_target(m, handle, offset, len, Some((id, made)))) {
+                Target::Have(mem, id) => Some((mem, id)),
+                _ => None,
+            }
+        }
+    };
+    enter_read(handle, offset, len, target)
+}
+
+/// Where a read lands ([`read_target`]).
+enum Target {
+    /// The open change's region and the change.
+    Have(Arc<Memory>, u64),
+    /// The open change (by id) has no region yet: one of this size first.
+    Make(usize, u64),
+    /// Nowhere of a change (said): memory of its own.
+    Nothing,
+}
+
+/// The open change of `handle` that a read of `[offset, offset + len)` goes
+/// into, counted open (once it has a region; `made` is the region made for
+/// change `id`, given to it if it still has none).
+fn read_target(
+    m: &mut Mips,
+    handle: u64,
+    offset: u64,
+    len: u64,
+    made: Option<(u64, Option<Arc<Memory>>)>,
+) -> Target {
+    let r = match record_in(&mut m.entries, handle) {
+        Err(kind) => {
+            premise(kind, || {
+                format!("read_into({handle:#x}, {offset:#x}, {len:#x})")
+            });
+            return Target::Nothing;
+        }
+        Ok(r) if r.loaded.is_some() => {
+            premise(Premise::OtherKind, || {
+                format!("read_into({handle:#x}) of a loaded handle")
+            });
+            return Target::Nothing;
+        }
+        Ok(r) => r,
+    };
+    let size = region_len(r);
+    if made.is_none() && offset.saturating_add(len) > size as u64 {
+        premise(Premise::Place, || {
+            format!(
+                "a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes"
+            )
+        });
+    }
+    let c = match r.changes.back_mut().filter(|c| !c.issued) {
+        Some(c) if c.found.is_some() => {
+            premise(Premise::NoChange, || {
+                format!("read_into({handle:#x}) of a change answered from the store")
+            });
+            return Target::Nothing;
+        }
+        Some(c) => c,
+        None => {
+            premise(Premise::NoChange, || {
+                format!("read_into({handle:#x}, {offset:#x}, {len:#x}) with no change open")
+            });
+            return Target::Nothing;
+        }
+    };
+    match made {
+        None if c.region.is_none() => return Target::Make(size.max((offset + len) as usize), c.id),
+        None => {}
+        Some((id, made)) => {
+            if c.id != id {
+                premise(Premise::NoChange, || {
+                    format!(
+                        "read_into({handle:#x}, {offset:#x}, {len:#x}): its change was issued while its region was made"
+                    )
+                });
+                return Target::Nothing;
+            }
+            if c.region.is_none() {
+                c.region = made;
+            }
+        }
+    }
+    match c.region.clone() {
+        Some(mem) if (offset + len) as usize <= mem.len => {
+            c.open += 1;
+            Target::Have(mem, c.id)
+        }
+        _ => {
+            premise(Premise::Place, || {
+                format!("read_into({handle:#x}, {offset:#x}, {len:#x}): no region for it")
+            });
+            Target::Nothing
+        }
+    }
+}
+
+/// The read enters the landing index (its region's entry, made at its first
+/// read); its destination is returned. No target: a region of its own whose
+/// bytes nothing takes.
+fn enter_read(handle: u64, offset: u64, len: u64, target: Option<(Arc<Memory>, u64)>) -> *mut u8 {
+    let (mem, change, from) = match target {
+        Some((mem, change)) => (mem, change, offset as usize),
+        None => match Memory::new(len as usize) {
+            Some(mem) => (mem, u64::MAX, 0),
+            None => return std::ptr::NonNull::<u8>::dangling().as_ptr(),
+        },
+    };
+    let at = mem.at + from;
+    let mut regions = lock_landings();
+    let l = regions.entry(mem.at).or_insert_with(|| {
+        REGIONS.fetch_add(1, Relaxed);
+        Landing {
+            memory: mem.clone(),
+            handle,
+            change,
+            reads: Vec::new(),
+            landed: BTreeMap::new(),
+            failed: false,
+        }
+    });
+    l.reads.push((from, from + len as usize, false));
+    drop(regions);
+    at as *mut u8
 }
 
 /// Every read of the handle's open change has been asked for: the change is
@@ -1163,12 +1319,12 @@ pub fn issued(handle: u64) {
         }
         advance(store, work, handle, r);
     });
-    WORK.notify_one();
+    wake();
 }
 
 /// Whether a read into the handle is still to land.
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_ref(|m| match mip_record_ref(m, handle) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -1341,85 +1497,142 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
         return;
     }
     let _t = timed(Spot::landed);
-    let mut wake = false;
-    with_mips(|m| {
-        let Some((&start, l)) = m.regions.range_mut(..=at).next_back() else {
-            return;
+    let woke = if split() {
+        // The index alone, then (a read done) the records: a completion
+        // that ends no read takes only the index's lock.
+        let (done, gone) = {
+            let mut regions = lock_landings();
+            land(&mut regions, at, len, ok)
         };
-        if at >= start + l.memory.len {
-            return;
-        }
-        let from = at - start;
-        let to = (from + len).min(l.memory.len);
-        if from + len > l.memory.len {
-            let handle = l.handle;
-            premise(Premise::Outside, || {
-                format!(
-                    "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s region runs past it"
-                )
-            });
-        }
-        if cover(&mut l.landed, from, to) {
-            let handle = l.handle;
-            premise(Premise::Outside, || {
-                format!(
-                    "a request into handle {handle:#x}'s region brings bytes that had landed (counted once)"
-                )
-            });
-        }
-        l.failed |= !ok;
-        let mut done = 0u32;
-        for read in l.reads.iter_mut().filter(|r| !r.2) {
-            if covers(&l.landed, read.0, read.1) {
-                read.2 = true;
-                done += 1;
-            }
-        }
-        if done == 0 {
-            return;
-        }
-        let (handle, change, failed) = (l.handle, l.change, l.failed);
-        let landed_now = l.landed.clone();
-        if l.reads.iter().all(|r| r.2) {
-            m.regions.remove(&start);
-            REGIONS.fetch_sub(1, Relaxed);
-        }
-        if change == u64::MAX {
-            return;
-        }
-        let Mips {
-            entries,
-            store,
-            work,
-            ..
-        } = m;
-        let Ok(r) = record_in(entries, handle) else {
-            return;
-        };
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == change) else {
-            return;
-        };
-        c.open = c.open.saturating_sub(done);
-        c.failed |= failed;
-        // (A change's region may have had an index entry before this one,
-        // for reads that landed before the next was asked: what each
-        // brought adds up.)
-        for (s, e) in landed_now {
-            cover(&mut c.landed, s, e);
-        }
-        if failed {
-            premise(Premise::Unlanded, || {
-                format!(
-                    "a read into handle {handle:#x}'s region failed: its levels are not uploaded"
-                )
-            });
-        }
-        advance(store, work, handle, r);
-        wake = true;
-    });
-    if wake {
-        WORK.notify_one();
+        // A region whose reads all landed may hold its memory's last
+        // reference: let go outside both locks.
+        drop(gone);
+        done.is_some_and(|d| with_mips(|m| apply(m, d)))
+    } else {
+        // As run 2002: all of it under the records' lock.
+        with_mips(|m| {
+            let (done, gone) = {
+                let mut regions = lock_landings();
+                land(&mut regions, at, len, ok)
+            };
+            drop(gone);
+            done.is_some_and(|d| apply(m, d))
+        })
+    };
+    if woke {
+        wake();
     }
+}
+
+/// Reads that a completion ended, for their change ([`apply`]).
+struct Landed {
+    handle: u64,
+    change: u64,
+    done: u32,
+    failed: bool,
+    /// What of the region has landed so far.
+    ranges: BTreeMap<usize, usize>,
+}
+
+/// A completion into `[at, at + len)` in the landing index: the reads it
+/// ended (none: nothing more to do), and the region's entry if every read
+/// of it has landed (out of the index).
+fn land(
+    regions: &mut BTreeMap<usize, Landing>,
+    at: usize,
+    len: usize,
+    ok: bool,
+) -> (Option<Landed>, Option<Landing>) {
+    let Some((&start, l)) = regions.range_mut(..=at).next_back() else {
+        return (None, None);
+    };
+    if at >= start + l.memory.len {
+        return (None, None);
+    }
+    let from = at - start;
+    let to = (from + len).min(l.memory.len);
+    if from + len > l.memory.len {
+        let handle = l.handle;
+        premise(Premise::Outside, || {
+            format!(
+                "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s region runs past it"
+            )
+        });
+    }
+    if cover(&mut l.landed, from, to) {
+        let handle = l.handle;
+        premise(Premise::Outside, || {
+            format!(
+                "a request into handle {handle:#x}'s region brings bytes that had landed (counted once)"
+            )
+        });
+    }
+    l.failed |= !ok;
+    let mut done = 0u32;
+    for read in l.reads.iter_mut().filter(|r| !r.2) {
+        if covers(&l.landed, read.0, read.1) {
+            read.2 = true;
+            done += 1;
+        }
+    }
+    if done == 0 {
+        return (None, None);
+    }
+    let (handle, change, failed) = (l.handle, l.change, l.failed);
+    let all = l.reads.iter().all(|r| r.2);
+    let ranges = if change == u64::MAX {
+        BTreeMap::new()
+    } else if all {
+        std::mem::take(&mut l.landed)
+    } else {
+        l.landed.clone()
+    };
+    let gone = all.then(|| {
+        REGIONS.fetch_sub(1, Relaxed);
+        regions.remove(&start)
+    });
+    let landed = (change != u64::MAX).then_some(Landed {
+        handle,
+        change,
+        done,
+        failed,
+        ranges,
+    });
+    (landed, gone.flatten())
+}
+
+/// The ended reads count for their change (in any order: what landed only
+/// adds up, and the count only falls), and the changes that completes go to
+/// the worker; whether any did.
+fn apply(m: &mut Mips, d: Landed) -> bool {
+    let Mips {
+        entries,
+        store,
+        work,
+        ..
+    } = m;
+    let handle = d.handle;
+    let Ok(r) = record_in(entries, handle) else {
+        return false;
+    };
+    let Some(c) = r.changes.iter_mut().find(|c| c.id == d.change) else {
+        return false;
+    };
+    c.open = c.open.saturating_sub(d.done);
+    c.failed |= d.failed;
+    // (A change's region may have had an index entry before this one, for
+    // reads that landed before the next was asked: what each brought adds
+    // up.)
+    for (s, e) in d.ranges {
+        cover(&mut c.landed, s, e);
+    }
+    if d.failed {
+        premise(Premise::Unlanded, || {
+            format!("a read into handle {handle:#x}'s region failed: its levels are not uploaded")
+        });
+    }
+    advance(store, work, handle, r);
+    true
 }
 
 // ---- views and objects --------------------------------------------------------
@@ -1445,7 +1658,7 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
     // SAFETY: the caller's descriptions.
     let (words, view_words) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
     let handle = u64::from(view_words[10]) | u64::from(view_words[11]) << 32;
-    let known = with_mips(|m| match record(m, handle) {
+    let known = with_mips_ref(|m| match record_ref(m, handle) {
         Err(kind) => {
             premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}"));
             false
@@ -1482,7 +1695,7 @@ pub(crate) fn texture(handle: u64) -> Option<Arc<VkTexture>> {
     if let Some(t) = super::global().lookup(&TexKey::Handle(handle)) {
         return Some(t);
     }
-    let vk = with_mips(|m| record(m, handle).ok().and_then(|r| r.vk.clone()));
+    let vk = with_mips_ref(|m| record_ref(m, handle).ok().and_then(|r| r.vk.clone()));
     if vk.is_none() {
         NULLS.fetch_add(1, Relaxed);
     }
@@ -1580,23 +1793,20 @@ struct Job {
 fn run_worker() {
     let mut last_line = Instant::now();
     loop {
-        // The round: every handle's front complete change, at most 128.
-        let jobs: Vec<Job> = {
-            let mut g = lock_mips();
-            loop {
-                let m = g.get_or_insert_with(Mips::default);
-                if !m.work.is_empty() {
-                    break;
-                }
-                g = WORK
-                    .wait_timeout(g, Duration::from_secs(2))
+        // Until work was queued (the flag: set after the queue, under the
+        // records' lock, so none is missed), or the line is due.
+        {
+            let mut flag = WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+            while !*flag && last_line.elapsed() < Duration::from_secs(10) {
+                flag = WORK
+                    .wait_timeout(flag, Duration::from_secs(2))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
-                if last_line.elapsed() >= Duration::from_secs(10) {
-                    break;
-                }
             }
-            let m = g.get_or_insert_with(Mips::default);
+            *flag = false;
+        }
+        // The round: every handle's front complete change, at most 128.
+        let jobs: Vec<Job> = with_mips(|m| {
             let mut jobs = Vec::new();
             let mut later = VecDeque::new();
             while let Some(handle) = m.work.pop_front() {
@@ -1633,8 +1843,12 @@ fn run_worker() {
                 });
             }
             m.work = later;
+            if !m.work.is_empty() {
+                // More than a round's worth: the next round at once.
+                *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            }
             jobs
-        };
+        });
         if last_line.elapsed() >= Duration::from_secs(10) {
             last_line = Instant::now();
             tracing::info!("{}", line());
@@ -1878,7 +2092,7 @@ fn requeue(mut j: Job, tried: bool) {
             }
         }
     });
-    WORK.notify_one();
+    wake();
 }
 
 /// A shifted range's levels detiled by the shifted layout and put back by
@@ -1982,6 +2196,13 @@ fn image_of(
 fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Option<CpuImage>) {
     let mut repoint: Option<Arc<VkTexture>> = None;
     let mut old: Option<Arc<TexImage>> = None;
+    // With [`split`] on, the swap of an existing texture's image is made
+    // after the records' lock (its `cur` lock waits for the lists that read
+    // it). The worker alone shows images, one job a handle at a time, and
+    // a released handle's texture is let go as the re-point after it.
+    let mut swap: Option<(Arc<VkTexture>, Arc<TexImage>)> = None;
+    let mut more = false;
+    let split = split();
     with_mips(|m| {
         let Mips {
             entries,
@@ -2000,6 +2221,7 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
         r.begun = false;
         if !r.ready.is_empty() {
             work.push_back(handle);
+            more = true;
         }
         if let Some(cpu) = cpu {
             r.cpu_image = Some(cpu);
@@ -2051,11 +2273,17 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
         }
         SHOWS.fetch_add(1, Relaxed);
         match &r.vk {
+            Some(vk) if split => {
+                swap = Some((vk.clone(), image));
+                repoint = Some(vk.clone());
+            }
             Some(vk) => {
                 old = Some(vk.show(image));
                 repoint = Some(vk.clone());
             }
             None => {
+                // The first image: the texture enters the table under the
+                // lock, so a release ([`unlist`]) after it takes it out.
                 let vk = handle_texture(TexKey::Handle(handle), image);
                 super::global().handle_insert(TexKey::Handle(handle), &vk);
                 r.vk = Some(vk.clone());
@@ -2063,12 +2291,17 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
             }
         }
     });
+    if more {
+        wake();
+    }
+    let replaced = swap.map(|(vk, image)| vk.show(image));
     if let Some(vk) = repoint
         && let Some(card) = super::global().card.get()
     {
         let _t = timed(Spot::worker_repoint);
         card.repoint(TexKey::Handle(handle), &vk);
     }
+    drop(replaced);
     drop(old);
     drop(done);
 }
@@ -2104,6 +2337,9 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
+    /// Images the trim let go, dropped after the records' lock
+    /// ([`with_mips`]): a last reference retires its image.
+    dropped: Vec<Arc<TexImage>>,
 }
 
 impl Store {
@@ -2174,6 +2410,7 @@ impl Store {
             if let Some(s) = self.by_name.remove(&name) {
                 self.kept_bytes -= s.bytes;
                 KEPT_DROPPED.fetch_add(1, Relaxed);
+                self.dropped.push(s.image);
             }
         }
     }
@@ -2274,11 +2511,28 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             row_prefix,
         })),
     };
-    with_mips(|m| {
+    // Its texture enters the table and its subresources are pending: under
+    // the records' lock as run 2002, or (with [`split`] on) after it: no one
+    // knows the handle before it is returned, so no release can come first.
+    let enter = |handle: u64, vk: &Arc<VkTexture>, n: u32| {
+        let t = super::global();
+        t.handle_insert(TexKey::Handle(handle), vk);
+        if n > 0 {
+            let mut table = super::lock(&t.table);
+            table
+                .pending
+                .entry(vk.texture_id())
+                .or_default()
+                .extend(0..n);
+        }
+    };
+    let split = split();
+    let (handle, later) = with_mips(|m| {
         let handle = insert(m, rec);
         if handle == HANDLE {
-            return handle;
+            return (handle, None);
         }
+        let mut later = None;
         if let (Ok(r), Some(image)) = (record(m, handle), image) {
             let n = image
                 .desc
@@ -2286,25 +2540,24 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 .as_ref()
                 .map_or(0, |s| s.subresources.len() as u32);
             let vk = handle_texture(TexKey::Handle(handle), image);
-            let t = super::global();
-            t.handle_insert(TexKey::Handle(handle), &vk);
-            if n > 0 {
-                let mut table = super::lock(&t.table);
-                table
-                    .pending
-                    .entry(vk.texture_id())
-                    .or_default()
-                    .extend(0..n);
+            if split {
+                later = Some((vk.clone(), n));
+            } else {
+                enter(handle, &vk, n);
             }
             r.vk = Some(vk);
         }
-        handle
-    })
+        (handle, later)
+    });
+    if let Some((vk, n)) = later {
+        enter(handle, &vk, n);
+    }
+    handle
 }
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    is_handle(handle) && with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    is_handle(handle) && with_mips_ref(|m| record_ref(m, handle).is_ok_and(|r| r.loaded.is_some()))
 }
 
 /// Whether the texture's memory field names loaded handle `handle` (LARP's
@@ -2331,7 +2584,7 @@ pub fn field_names(handle: u64, names: bool) {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not landed.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_ref(|m| match mip_record_ref(m, handle) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -2344,8 +2597,8 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// `handle`'s texture, detiled from its placement memory (the title read
 /// its texels there).
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
-    let got = with_mips(|m| {
-        let r = match record(m, handle) {
+    let got = with_mips_ref(|m| {
+        let r = match record_ref(m, handle) {
             Ok(r) => r,
             Err(kind) => {
                 premise(kind, || format!("level_image({handle:#x}, {level})"));
@@ -2392,8 +2645,8 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// The original row prefix, if it covers the request (or the whole
 /// placement, for a short texture).
 pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
-    with_mips(|m| {
-        let r = record(m, handle).ok()?;
+    with_mips_ref(|m| {
+        let r = record_ref(m, handle).ok()?;
         let l = r.loaded.as_ref()?;
         let bytes = l.row_prefix.as_ref()?;
         (bytes.len() >= len.min(l.size as usize)).then(|| bytes.clone())
@@ -2404,8 +2657,8 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 /// placed them (fewer where the texture is smaller): the placement memory
 /// itself, for a texture whose layout is known.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
-    let got = with_mips(|m| {
-        let r = record(m, handle).ok()?;
+    let got = with_mips_ref(|m| {
+        let r = record_ref(m, handle).ok()?;
         let l = r.loaded.as_ref()?;
         let known = r.shape.as_ref().is_some_and(|s| s.layout.is_some());
         known.then_some((l.memory, l.size))
@@ -2528,7 +2781,7 @@ impl Textures {
 /// The counters, for the 10 s line.
 pub(crate) fn line() -> String {
     let p: Vec<u64> = PREMISE_COUNT.iter().map(|c| c.load(Relaxed)).collect();
-    let (kept, kept_mb, stored) = with_mips(|m| {
+    let (kept, kept_mb, stored) = with_mips_ref(|m| {
         (
             m.store.kept.len(),
             m.store.kept_bytes >> 20,
@@ -2677,5 +2930,50 @@ mod tests {
         release(h);
         assert!(!reads_pending(h), "a released handle reads nothing");
         assert!(!is_loaded(h));
+    }
+
+    /// With the split, two completions may reach the records in the other
+    /// order than the index saw them: the change completes once both did,
+    /// with every byte counted.
+    #[test]
+    fn landings_applied_out_of_order_complete_the_change() {
+        let range = Range {
+            kind: Kind::InPlace,
+            texinfo: 2,
+            class: 0,
+            desc: [0; 14],
+            first: 1,
+            size: 0x4000,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        };
+        let h = hand_out(&range);
+        let a = read_into(h, 0, 0x1000) as usize;
+        let b = read_into(h, 0x1000, 0x1000) as usize;
+        assert_eq!(b, a + 0x1000, "one region for the change");
+        issued(h);
+        let (first, gone_first) = land(&mut lock_landings(), a, 0x1000, true);
+        assert!(gone_first.is_none(), "a read still to land");
+        let (second, gone_second) = land(&mut lock_landings(), b, 0x1000, true);
+        assert!(gone_second.is_some(), "every read landed: out of the index");
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(second.ranges.get(&0), Some(&0x2000));
+        with_mips(|m| apply(m, second));
+        assert!(reads_pending(h), "the first read is not counted yet");
+        with_mips(|m| apply(m, first));
+        assert!(!reads_pending(h));
+        let (open, covered) = with_mips_ref(|m| {
+            let Ok(r) = record_ref(m, h) else {
+                panic!("the handle lives")
+            };
+            (
+                r.changes.len(),
+                r.changes.front().map(|c| covers(&c.landed, 0, 0x2000)),
+            )
+        });
+        // No shape (an empty description): the complete change is dropped.
+        assert_eq!((open, covered), (0, None));
+        release(h);
     }
 }
