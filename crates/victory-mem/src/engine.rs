@@ -194,6 +194,14 @@ pub fn block_hash_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_BLOCK_HASH").map_or(true, |v| v != "0"))
 }
 
+/// [`Engine::map_many`] / [`Engine::unmap_many`] follow the CPU watches and
+/// texture-source guards of a whole view in one protector call
+/// (`VICTORY_VK_REMAP_BATCH`, default on; `0`: one call a page, as before).
+pub fn remap_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_REMAP_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
 /// 32-bit hash of one [`BLOCK`]-byte block (not cryptographic).
 pub fn block_hash(b: &[u8]) -> u32 {
     let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -296,10 +304,13 @@ pub enum Vp {
     Kernel,
     /// The budget's reclaim and the texture bypass.
     Reclaim,
+    /// CPU watches and texture-source guards following the title's
+    /// `map`/`unmap` of the pages under them (counted as `watch` before).
+    Remap,
 }
 
 /// Number of [`Vp`] sources.
-pub const VP_SOURCES: usize = 11;
+pub const VP_SOURCES: usize = 12;
 /// Names of the [`Vp`] sources, in order.
 pub const VP_NAMES: [&str; VP_SOURCES] = [
     "arm",
@@ -313,7 +324,24 @@ pub const VP_NAMES: [&str; VP_SOURCES] = [
     "tex_rearm",
     "kernel",
     "reclaim",
+    "remap",
 ];
+
+/// OS protection calls the protector made (one per `VirtualProtect`),
+/// counted by the protector itself ([`note_os_protects`]).
+static OS_PROTECTS: StdAtomicU64 = StdAtomicU64::new(0);
+
+/// The protector made `n` OS protection calls (xmem: one per
+/// `VirtualProtect`).
+#[inline]
+pub fn note_os_protects(n: u64) {
+    OS_PROTECTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The OS protection calls since the last call, reset.
+pub fn take_os_protects() -> u64 {
+    OS_PROTECTS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Per source: protect calls with ops, ops (page runs), units.
 static VP_COUNTS: [[StdAtomicU64; 3]; VP_SOURCES] =
@@ -794,6 +822,57 @@ impl Engine {
             self.follow_cpu_watches(va, None);
         }
         old
+    }
+
+    /// [`map`](Engine::map) of each `(va, phys)` in turn (xmem: a view's
+    /// pages), with the CPU watches over them followed in one hold of the
+    /// protect lock and **one** protector call instead of one a page: a
+    /// streamed texture's view of N pages is then one `VirtualProtect` per
+    /// title view of the run, not N (run 1884: ~6,000 single-page `watch`
+    /// calls a second). The OS changes are those of the maps one by one
+    /// (`follow_cpu_watches_many`). Returns, for each map, whether the page
+    /// table took it (inside its window), in order.
+    /// `VICTORY_VK_REMAP_BATCH=0`: one map at a time, as before.
+    pub fn map_many(&self, maps: &[(u64, PhysPage)]) -> Vec<bool> {
+        if !remap_batch_on() {
+            return maps
+                .iter()
+                .map(|&(va, phys)| {
+                    self.map(va, phys);
+                    self.pages.phys_at(va) == Some(phys)
+                })
+                .collect();
+        }
+        let mut taken = Vec::with_capacity(maps.len());
+        let mut moves = Vec::with_capacity(maps.len());
+        for &(va, phys) in maps {
+            self.pages.map(va, phys);
+            let took = self.pages.phys_at(va) == Some(phys);
+            if took {
+                moves.push((va, Some(phys)));
+            }
+            taken.push(took);
+        }
+        self.follow_cpu_watches_many(&moves);
+        taken
+    }
+
+    /// [`unmap`](Engine::unmap) of each page in turn, followed as
+    /// [`map_many`](Engine::map_many).
+    pub fn unmap_many(&self, vas: &[u64]) {
+        if !remap_batch_on() {
+            for &va in vas {
+                self.unmap(va);
+            }
+            return;
+        }
+        let mut moves = Vec::with_capacity(vas.len());
+        for &va in vas {
+            if self.pages.unmap(va).is_some() {
+                moves.push((va, None));
+            }
+        }
+        self.follow_cpu_watches_many(&moves);
     }
 
     /// xmem freed a section: page table and ownership forget it; returns the
@@ -2398,7 +2477,22 @@ impl Engine {
         pages.dedup();
         let mut out = Vec::with_capacity(units.len());
         self.with_page_bytes(&pages, &mut |ptrs| {
-            for &(id, page, off) in units {
+            let at = |page: &PhysPage| {
+                pages
+                    .binary_search(page)
+                    .ok()
+                    .and_then(|k| ptrs.get(k).copied().flatten())
+            };
+            for (n, &(id, page, off)) in units.iter().enumerate() {
+                // The next unit loads while this one hashes.
+                if let Some(&(_, np, noff)) = units.get(n + 1)
+                    && let Some(p) = at(&np)
+                {
+                    // SAFETY: as `bytes` below, for the next unit.
+                    crate::guard::prefetch_unit(unsafe {
+                        std::slice::from_raw_parts(p.as_ptr().add(noff as usize), UNIT as usize)
+                    });
+                }
                 let hash = pages
                     .binary_search(&page)
                     .ok()
@@ -2429,14 +2523,35 @@ impl Engine {
     /// changes), called by `map`/`unmap` after the page table changed; a
     /// look at the table's lock when there is no watch.
     fn follow_cpu_watches(&self, va: u64, new: Option<PhysPage>) {
-        if !self.guards.has_cpu_watches() {
+        self.follow_cpu_watches_many(&[(va, new)]);
+    }
+
+    /// [`follow_cpu_watches`](Engine::follow_cpu_watches) of each move in
+    /// turn, in one hold of the protect lock and one protector call: the
+    /// table changes and the OS changes land together, as for one page, so
+    /// no fault or take sees a page the table moved and the OS did not. A
+    /// page let go by one move and taken by a later one (in the same call)
+    /// ends as the later move left it: the protector applies a unit's ops
+    /// in order (`guard::fold_ops`).
+    fn follow_cpu_watches_many(&self, moves: &[(u64, Option<PhysPage>)]) {
+        if moves.is_empty() || !self.guards.has_cpu_watches() {
             return;
         }
         let Some(protector) = self.protector.get() else {
             return;
         };
         let _p = self.lock_protect_all();
-        protector.protect_as(Vp::Watch, &self.guards.watch_remap(va, new));
+        let ops = match moves {
+            [(va, new)] => self.guards.watch_remap(*va, *new),
+            _ => {
+                let mut ops = Vec::new();
+                for &(va, new) in moves {
+                    ops.extend(self.guards.watch_remap(va, new));
+                }
+                ops
+            }
+        };
+        protector.protect_as(Vp::Remap, &ops);
     }
 
     // ---- budget -------------------------------------------------------------

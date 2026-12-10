@@ -304,8 +304,12 @@ impl Views {
             // The fault path's one op: nothing allocated.
             [op] => r.segments(op, |seg| set_protection(&seg)),
             _ => {
+                // Sorting by address reorders the ops: first leave each unit
+                // only its last op (a call may open a unit and guard it
+                // again; `fold_ops`), so the order no longer matters.
+                let ops = victory_mem::guard::fold_ops(ops);
                 let mut segs: Vec<Seg> = Vec::new();
-                for op in ops {
+                for op in ops.iter() {
                     r.segments(op, |seg| segs.push(seg));
                 }
                 segs.sort_unstable_by_key(|s| s.at);
@@ -399,6 +403,7 @@ fn set_protection(seg: &Seg) {
     // only those, and a view leaves it (under its write lock, which waits for
     // this call) before it is unmapped.
     let done = unsafe { VirtualProtect(seg.at as *const c_void, seg.len, seg.prot, &mut old) };
+    victory_mem::engine::note_os_protects(1);
     if done == 0 && PROTECT_FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::warn!(
             at = format_args!("{:#x}", seg.at),
@@ -540,24 +545,30 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     // bytes at those addresses are new, whatever the card holds for a
     // texture over them.
     let mut shown: Option<(usize, usize)> = None; // (first page index, count)
-    for k in 0..len.div_ceil(PAGE) {
-        let (at, page) = (
-            base + k * PAGE,
-            PhysPage {
-                section,
-                page: first + k as u32,
-            },
-        );
-        if fresh {
-            s.engine.map(at as u64, page);
-            if s.engine.pages.phys_at(at as u64) == Some(page) {
+    let n_pages = len.div_ceil(PAGE);
+    let page_at = |k: usize| PhysPage {
+        section,
+        page: first + k as u32,
+    };
+    // The view's pages in one engine call: the watches and texture guards
+    // over them follow in one protector call (`Engine::map_many`), not one
+    // a page. Then each page's view gets the card path's protection, as
+    // before (after its watches, as before).
+    if fresh {
+        let maps: Vec<(u64, PhysPage)> = (0..n_pages)
+            .map(|k| ((base + k * PAGE) as u64, page_at(k)))
+            .collect();
+        for (k, took) in s.engine.map_many(&maps).into_iter().enumerate() {
+            if took {
                 shown = Some(match shown {
                     Some((from, n)) => (from, n + 1),
                     None => (k, 1),
                 });
             }
         }
-        guard_new_view(&s.engine, page, at);
+    }
+    for k in 0..n_pages {
+        guard_new_view(&s.engine, page_at(k), base + k * PAGE);
     }
     // One mark a call, by address: the textures over these addresses
     // re-upload. No write is recorded: the card's bytes are what they were,
@@ -604,12 +615,14 @@ pub(super) fn unmapped(at: usize, size: usize, slice: &Slice, base: usize, end: 
     };
     let (section, first) = (id_of(&slice.section), slice.index as u32);
     s.views.remove(at, size, section, first);
-    for k in 0..size.div_ceil(PAGE) {
-        let va = at + k * PAGE;
-        if va >= base && va < end {
-            s.engine.unmap(va as u64);
-        }
-    }
+    // One engine call for the view's pages (`Engine::unmap_many`: the
+    // watches over them follow in one protector call).
+    let vas: Vec<u64> = (0..size.div_ceil(PAGE))
+        .map(|k| at + k * PAGE)
+        .filter(|&va| va >= base && va < end)
+        .map(|va| va as u64)
+        .collect();
+    s.engine.unmap_many(&vas);
     // WP-M17: the textures over the pages just unmapped have less of
     // themselves mapped (the residency step recomputes which levels are
     // present; a no-op while the feed is off).

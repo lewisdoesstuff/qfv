@@ -39,6 +39,11 @@ struct Os {
     /// protection does.
     before: Mutex<Option<Box<dyn Fn(&GuardOp) + Send>>>,
     calls: Mutex<u64>,
+    /// `Protector::protect` calls with at least one op.
+    protects: Mutex<u64>,
+    /// Apply `guard::fold_ops` of each call's ops in reverse order, as a
+    /// protector that reorders them (xmem sorts by address) may.
+    reorder: Mutex<bool>,
 }
 
 impl Os {
@@ -58,6 +63,16 @@ impl Os {
 struct P(Arc<Os>);
 impl Protector for P {
     fn protect(&self, ops: &[GuardOp]) {
+        if !ops.is_empty() {
+            *self.0.protects.lock().unwrap() += 1;
+        }
+        let folded: Vec<GuardOp>;
+        let ops = if *self.0.reorder.lock().unwrap() {
+            folded = crate::guard::fold_ops(ops).iter().rev().copied().collect();
+            &folded[..]
+        } else {
+            ops
+        };
         for op in ops {
             if let Some(f) = &*self.0.before.lock().unwrap() {
                 f(op);
@@ -1458,6 +1473,136 @@ fn bench_take_cost_on_the_fake_os() {
 /// A take that races a store may or may not report it; the safety property
 /// is that after one more take the mirror is current: a store is reported by
 /// the take it raced or by the next, never by neither.
+// ---- batched remaps (`Engine::map_many` / `unmap_many`) ----------------------
+
+fn protects(t: &Env) -> u64 {
+    *t.os.protects.lock().unwrap()
+}
+
+/// A view's pages mapped in one call under a watch end as one map a page
+/// leaves them (new pages guarded, old ones let go, each unit reported once),
+/// with one protector call for the view instead of one a page; unmapped in one
+/// call, likewise.
+#[test]
+fn map_many_under_a_watch_is_one_protector_call_with_the_same_result() {
+    let t = env();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), 3 * PAGE));
+    assert_eq!(t.take(w), vec![]);
+    let before = protects(&t);
+    let taken = t.e.map_many(&[
+        (t.va(2, 0), pg(5)),
+        (t.va(3, 0), pg(6)),
+        (t.va(4, 0), pg(7)),
+    ]);
+    assert_eq!(taken, vec![true; 3]);
+    assert_eq!(protects(&t) - before, 1, "one protector call for the view");
+    for p in [5, 6, 7] {
+        assert!(t.os.all(pg(p), Protect::WriteGuard), "page {p} guarded");
+    }
+    for p in [2, 3, 4] {
+        assert!(t.os.all(pg(p), Protect::Open), "page {p} let go");
+        assert_eq!(t.e.guards.tracked(pg(p)), None);
+    }
+    assert_eq!(t.e.cpu_watch_counters().remaps, 3);
+    assert_eq!(t.take(w), vec![Range::new(t.va(2, 0), 3 * PAGE)]);
+    assert_eq!(t.take(w), vec![]);
+    // A store through the new pages is reported; one to an old page is
+    // nobody's.
+    t.write(t.va(3, 4), &[7]);
+    assert_eq!(t.take(w), vec![unit(t.va(3, 4))]);
+    assert_eq!(t.e.on_touch(pg(3), 0x4000, true), Touch::NotOurs);
+
+    let before = protects(&t);
+    t.e.unmap_many(&[t.va(2, 0), t.va(3, 0), t.va(4, 0)]);
+    assert_eq!(protects(&t) - before, 1);
+    for p in [5, 6, 7] {
+        assert!(t.os.all(pg(p), Protect::Open), "page {p} let go");
+    }
+    assert_eq!(t.e.cpu_watch_counters().unmapped_units, 48);
+    // An unmap of an address with nothing mapped is no call at all.
+    let before = protects(&t);
+    t.e.unmap_many(&[t.va(2, 0)]);
+    assert_eq!(protects(&t), before);
+}
+
+/// Two pages of one watch swapped in one call: each is let go by one move and
+/// taken by the other, so the call carries an open and a guard of the same
+/// units. Applied in any order after `fold_ops` (the fake protector reverses
+/// them), both pages end guarded, as two single maps leave them.
+#[test]
+fn map_many_that_lets_go_and_takes_a_page_in_one_call_leaves_it_guarded() {
+    let t = env();
+    *t.os.reorder.lock().unwrap() = true;
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), 2 * PAGE));
+    assert_eq!(t.take(w), vec![]);
+    // Page 4 moves to va 2 and page 2 to va 3; page 3 is let go.
+    t.e.map_many(&[(t.va(2, 0), pg(4)), (t.va(3, 0), pg(2))]);
+    assert!(t.os.all(pg(4), Protect::WriteGuard));
+    assert!(
+        t.os.all(pg(2), Protect::WriteGuard),
+        "let go by the first move, taken by the second: guarded"
+    );
+    assert!(t.os.all(pg(3), Protect::Open));
+    assert_eq!(t.take(w), vec![Range::new(t.va(2, 0), 2 * PAGE)]);
+    // Every unit of both pages still faults into the watch.
+    for (va, p) in [(t.va(2, 5), pg(4)), (t.va(3, 9), pg(2))] {
+        let f = t.faults();
+        t.write(va, &[1]);
+        assert_eq!(t.faults(), f + 1, "a store to {p:?} faulted");
+    }
+    assert_eq!(t.take(w), vec![unit(t.va(2, 5)), unit(t.va(3, 9))]);
+
+    // And back, the other way round, in one call.
+    t.e.map_many(&[(t.va(3, 0), pg(4)), (t.va(2, 0), pg(2))]);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert!(t.os.all(pg(4), Protect::WriteGuard));
+}
+
+/// A texture source's view mapped and unmapped in one call each: one
+/// protector call, the new pages guarded (a store marks the texture), the
+/// old ones let go.
+#[test]
+fn map_many_under_a_texture_source_is_one_protector_call() {
+    let t = tenv();
+    *t.os.reorder.lock().unwrap() = true;
+    let id = TextureId(9);
+    assert!(t.e.guard_texture_source(id, &[Range::new(A + 20 * PAGE, 4 * PAGE)]));
+    assert_eq!(texsrc(&t).unmapped_units, 64);
+    let before = protects(&t);
+    let maps: Vec<(u64, PhysPage)> = (0..4u64)
+        .map(|k| (A + (20 + k) * PAGE, pg(k as u32 + 2)))
+        .collect();
+    assert_eq!(t.e.map_many(&maps), vec![true; 4]);
+    assert_eq!(protects(&t) - before, 1);
+    assert_eq!(texsrc(&t).unmapped_units, 0);
+    assert_eq!(texsrc(&t).remaps, 4);
+    for p in 2..6 {
+        assert!(t.os.all(pg(p), Protect::WriteGuard), "page {p} guarded");
+    }
+    t.e.on_touch(pg(4), 0x2000, true);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(A + 22 * PAGE, PAGE))]);
+
+    let before = protects(&t);
+    t.e.unmap_many(&maps.iter().map(|m| m.0).collect::<Vec<_>>());
+    assert_eq!(protects(&t) - before, 1);
+    for p in 2..6 {
+        assert!(t.os.all(pg(p), Protect::Open), "page {p} let go");
+    }
+    assert_eq!(texsrc(&t).unmapped_units, 64);
+}
+
+/// A map outside the page table's window is not taken, and costs no
+/// protector call.
+#[test]
+fn map_many_outside_the_window_is_not_taken() {
+    let t = env();
+    let _w = t.e.watch_cpu(Range::new(t.va(2, 0), PAGE));
+    let before = protects(&t);
+    let out = A + (POOL_PAGES + 4) * PAGE;
+    assert_eq!(t.e.map_many(&[(out, pg(5))]), vec![false]);
+    assert_eq!(protects(&t), before);
+}
+
 #[cfg(loom)]
 mod loom_tests {
     use super::*;

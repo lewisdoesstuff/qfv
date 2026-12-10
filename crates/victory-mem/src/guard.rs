@@ -120,6 +120,51 @@ pub struct GuardOp {
     pub to: Protect,
 }
 
+/// `ops` as the protector must apply them when it reorders or merges them:
+/// each unit ends with the protection of the **last** op that names it, as
+/// if the ops were applied one by one in order. An op is trimmed of the
+/// units a later op of the same page names (and dropped if none is left),
+/// so no two ops left share a unit and they can be applied in any order.
+/// No page named twice: `ops` itself, nothing allocated.
+///
+/// A protector that sorts its segments by address (xmem) needs this: one
+/// call may carry an `Open` and a `WriteGuard` of the same unit (a texture
+/// registered again: its old guard is removed and its new one added in the
+/// same call; a page let go by one remap and taken by the next one of the
+/// same view), and an unstable sort could apply them the wrong way round,
+/// leaving a unit open that the table says is armed.
+pub fn fold_ops(ops: &[GuardOp]) -> std::borrow::Cow<'_, [GuardOp]> {
+    use std::borrow::Cow;
+    if ops.len() < 2 {
+        return Cow::Borrowed(ops);
+    }
+    let repeats = if ops.len() <= 16 {
+        ops.iter()
+            .enumerate()
+            .any(|(i, a)| ops[i + 1..].iter().any(|b| b.page == a.page))
+    } else {
+        let mut seen: HashSet<PhysPage> = HashSet::default();
+        seen.reserve(ops.len());
+        !ops.iter().all(|o| seen.insert(o.page))
+    };
+    if !repeats {
+        return Cow::Borrowed(ops);
+    }
+    // Backwards: the units a later op of the page already decides.
+    let mut decided: HashMap<PhysPage, u16> = HashMap::default();
+    let mut out: Vec<GuardOp> = Vec::with_capacity(ops.len());
+    for op in ops.iter().rev() {
+        let d = decided.entry(op.page).or_insert(0);
+        let units = op.units & !*d;
+        *d |= op.units;
+        if units != 0 {
+            out.push(GuardOp { units, ..*op });
+        }
+    }
+    out.reverse();
+    Cow::Owned(out)
+}
+
 /// What [`GuardTable::on_touch`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -702,6 +747,46 @@ unsafe fn hash_unit_avx2(unit: &[u8]) -> u64 {
     }
 }
 
+/// Asks the CPU to start loading the cache lines of `bytes` (at most one
+/// unit), so the next [`hash_unit`] does not wait for them line by line.
+/// The units a release or a take hashes are scattered 4 KiB pieces of title
+/// memory, often just written on another core: the hardware prefetcher
+/// starts again at each 4 KiB boundary, and `hash_unit_vaes` measured IPC
+/// 0.10 / 34% L1 misses (run 1884, uProf). Hashing unit `n` while unit
+/// `n + 1` loads overlaps the two. A prefetch never faults and changes no
+/// byte. `VICTORY_VK_HASH_PREFETCH=0`: off.
+#[inline]
+pub fn prefetch_unit(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !hash_prefetch_on() {
+            return;
+        }
+        let n = bytes.len().min(UNIT as usize);
+        let p = bytes.as_ptr();
+        let mut i = 0;
+        while i < n {
+            // SAFETY: a prefetch is a hint: it reads nothing architecturally
+            // and never faults; the address is inside `bytes`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    p.add(i).cast(),
+                );
+            }
+            i += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
+}
+
+/// [`prefetch_unit`]'s switch (`VICTORY_VK_HASH_PREFETCH`, default on).
+pub fn hash_prefetch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_HASH_PREFETCH").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
     debug_assert_eq!(unit.len(), UNIT as usize);
     #[cfg(target_arch = "x86_64")]
@@ -1247,6 +1332,10 @@ impl GuardTable {
         let mut hashes = [0u64; N];
         for u in first..end {
             let s = (u * unit - off) as usize;
+            if u + 1 < end {
+                // The next unit loads while this one hashes.
+                prefetch_unit(&bytes[s + UNIT as usize..s + 2 * UNIT as usize]);
+            }
             hashes[u as usize] = hash_unit(&bytes[s..s + UNIT as usize]);
         }
         let mut partial = 0u16;
@@ -1371,6 +1460,10 @@ impl GuardTable {
         let mut hashes = [0u64; N];
         for u in first..end {
             let s = (u * unit - off) as usize;
+            if u + 1 < end {
+                // The next unit loads while this one hashes.
+                prefetch_unit(&bytes[s + UNIT as usize..s + 2 * UNIT as usize]);
+            }
             hashes[u as usize] = hash_unit(&bytes[s..s + UNIT as usize]);
         }
         let mut partial = 0u16;
@@ -1620,6 +1713,130 @@ mod tests {
             offset: unit * UNIT,
             len: UNIT,
         }
+    }
+
+    fn op(page: u32, units: u16, to: Protect) -> GuardOp {
+        GuardOp {
+            page: pg(page),
+            units,
+            to,
+        }
+    }
+
+    /// Each unit's protection after `ops` applied one by one, in order.
+    fn apply(ops: &[GuardOp]) -> std::collections::BTreeMap<(PhysPage, u32), Protect> {
+        let mut m = std::collections::BTreeMap::new();
+        for o in ops {
+            for u in 0..16 {
+                if o.units & (1 << u) != 0 {
+                    m.insert((o.page, u), o.to);
+                }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn fold_ops_without_a_repeated_page_is_the_ops_themselves() {
+        let ops = [
+            op(1, 0x00ff, Protect::WriteGuard),
+            op(2, 0xffff, Protect::Open),
+            op(3, 0x0001, Protect::NoAccess),
+        ];
+        let f = fold_ops(&ops);
+        assert!(matches!(f, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*f, &ops);
+        assert!(matches!(fold_ops(&[]), std::borrow::Cow::Borrowed(_)));
+    }
+
+    /// An open then a guard of the same units (a texture registered again,
+    /// a page let go and taken back by remaps in one call): the guard is
+    /// all that is left, so no order of applying them can leave a unit open.
+    #[test]
+    fn fold_ops_keeps_the_last_op_of_each_unit() {
+        let ops = [
+            op(1, 0xffff, Protect::Open),
+            op(2, 0x000f, Protect::WriteGuard),
+            op(1, 0x0ff0, Protect::WriteGuard),
+        ];
+        let f = fold_ops(&ops);
+        assert_eq!(
+            &*f,
+            &[
+                op(1, 0xf00f, Protect::Open),
+                op(2, 0x000f, Protect::WriteGuard),
+                op(1, 0x0ff0, Protect::WriteGuard),
+            ]
+        );
+        // A later op that covers an earlier one whole drops it.
+        let covered = [
+            op(4, 0x0003, Protect::WriteGuard),
+            op(4, 0x0007, Protect::Open),
+        ];
+        let f = fold_ops(&covered);
+        assert_eq!(&*f, &[op(4, 0x0007, Protect::Open)]);
+    }
+
+    /// Folded ops name each unit once, so every order of applying them ends
+    /// where applying the ops one by one does (many pages: the hashed path).
+    #[test]
+    fn folded_ops_applied_in_any_order_end_as_the_ops_in_order() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let tos = [Protect::Open, Protect::WriteGuard, Protect::NoAccess];
+        for len in [2usize, 5, 16, 17, 40] {
+            for _ in 0..200 {
+                let ops: Vec<GuardOp> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        op(
+                            (r % 6) as u32,
+                            (r >> 8) as u16 | 1,
+                            tos[(r >> 40) as usize % 3],
+                        )
+                    })
+                    .collect();
+                let want = apply(&ops);
+                let f = fold_ops(&ops);
+                let mut seen = std::collections::BTreeSet::new();
+                for o in f.iter() {
+                    for u in 0..16 {
+                        if o.units & (1 << u) != 0 {
+                            assert!(seen.insert((o.page, u)), "a unit named twice: {ops:?}");
+                        }
+                    }
+                }
+                let mut rev: Vec<GuardOp> = f.iter().rev().copied().collect();
+                assert_eq!(apply(&rev), want);
+                rev.sort_unstable_by_key(|o| (o.units, o.page));
+                assert_eq!(apply(&rev), want);
+            }
+        }
+    }
+
+    /// The prefetch changes nothing: a run hashes the same with it on, and
+    /// as each unit hashed alone.
+    #[test]
+    fn hash_run_with_the_prefetch_hashes_each_unit_as_alone() {
+        let bytes: Vec<u8> = (0..crate::PAGE as usize)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        let run = PhysRange {
+            page: pg(1),
+            offset: 0x1000,
+            len: 0x5000,
+        };
+        let r = GuardTable::hash_run(run, &bytes[0x1000..0x6000]);
+        for u in 1..6usize {
+            assert_eq!(r.hashes[u], hash_unit(&bytes[u * 0x1000..(u + 1) * 0x1000]));
+        }
+        prefetch_unit(&bytes[..10]);
+        prefetch_unit(&[]);
     }
 
     #[test]
