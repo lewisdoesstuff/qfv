@@ -116,6 +116,29 @@ pub fn flip_done() {
     g.push(t);
 }
 
+/// The presents that left the driver not yet taken (ns on [`now_ns`]'s
+/// clock): what the screen was handed, for the shown frames' cadence.
+static SHOWN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// A present returned from `vkQueuePresentKHR` (with the flip times on).
+pub fn shown() {
+    if !flip_times() {
+        return;
+    }
+    let t = now_ns();
+    let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 4096 {
+        g.drain(..2048);
+    }
+    g.push(t);
+}
+
+/// Moves the presents noted by [`shown`] since the last call into `out`.
+pub fn take_shown(out: &mut Vec<u64>) {
+    let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    out.append(&mut g);
+}
+
 /// Moves the flip completions noted since the last call into `out`.
 pub fn take_flip_times(out: &mut Vec<u64>) {
     let mut g = FLIPS_DONE.lock().unwrap_or_else(|e| e.into_inner());

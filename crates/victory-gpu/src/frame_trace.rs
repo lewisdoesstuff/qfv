@@ -36,7 +36,9 @@ use vkp::P;
 /// victory-vk's totals (all zero without the vk backend).
 #[cfg(feature = "vk")]
 mod vkp {
-    pub(super) use victory_vk::pace::{COUNT, P, set_flip_times, snapshot, take_flip_times};
+    pub(super) use victory_vk::pace::{
+        COUNT, P, set_flip_times, snapshot, take_flip_times, take_shown,
+    };
 
     pub(super) fn card_idle_ns() -> u64 {
         victory_vk::submit::card_idle_ns()
@@ -80,6 +82,8 @@ mod vkp {
     pub(super) fn set_flip_times(_: bool) {}
 
     pub(super) fn take_flip_times(_: &mut Vec<u64>) {}
+
+    pub(super) fn take_shown(_: &mut Vec<u64>) {}
 
     pub(super) fn card_idle_ns() -> u64 {
         0
@@ -416,6 +420,10 @@ struct State {
     tag_spikes: [u64; TAGS.len()],
     gap_hist: [u64; 64],
     card_flips: Vec<u64>,
+    /// When presents left the driver (the shown frames), and the window's
+    /// flips skipped (`VICTORY_VK_PRESENT_SKIP`).
+    shown: Vec<u64>,
+    win_skipped: f64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -527,6 +535,8 @@ pub(crate) fn presented(present_ns: u64) {
     let now = snap();
     let mut flips = Vec::new();
     vkp::take_flip_times(&mut flips);
+    let mut shown = Vec::new();
+    vkp::take_shown(&mut shown);
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = guard.as_mut() else {
         *guard = Some(State {
@@ -545,14 +555,18 @@ pub(crate) fn presented(present_ns: u64) {
             tag_spikes: [0; TAGS.len()],
             gap_hist: [0; 64],
             card_flips: flips,
+            shown,
+            win_skipped: 0.0,
         });
         return;
     };
     s.n += 1;
     s.card_flips.extend(flips);
+    s.shown.extend(shown);
     let dt = (now.at - s.last.at).as_secs_f64() * 1e3;
     let c = cols(&s.last, &now, paced_us);
     s.last = now;
+    s.win_skipped += c.flips_skipped;
     let median = {
         let mut v: Vec<f64> = s.recent.iter().copied().collect();
         v.sort_by(f64::total_cmp);
@@ -688,6 +702,19 @@ fn window_line(s: &mut State) {
         s.card_flips.push(last);
     }
     card.sort_by(f64::total_cmp);
+    // What the screen was handed: present-to-present gaps as they left the
+    // driver.
+    let mut shown: Vec<f64> = s
+        .shown
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]) as f64 / 1e6)
+        .collect();
+    if let Some(&last) = s.shown.last() {
+        s.shown.clear();
+        s.shown.push(last);
+    }
+    shown.sort_by(f64::total_cmp);
+    let skipped = std::mem::take(&mut s.win_skipped);
     let co: Vec<String> = TAGS
         .iter()
         .enumerate()
@@ -720,6 +747,15 @@ fn window_line(s: &mut State) {
         max = %format_args!("{:.1}", v[v.len() - 1]),
         ticks = %format_args!("1:{} 2:{} 3:{} 4:{} 5+:{}", buckets[0], buckets[1], buckets[2], buckets[3], buckets[4]),
         spikes = spikes.len(),
+        shown_gaps = %format_args!(
+            "n={} p50={:.1} p90={:.1} p99={:.1} max={:.1} skipped={:.0}",
+            shown.len(),
+            pct(&shown, 0.5),
+            pct(&shown, 0.9),
+            pct(&shown, 0.99),
+            shown.last().copied().unwrap_or(0.0),
+            skipped
+        ),
         card_flip_gaps = %format_args!(
             "n={} p50={:.1} p90={:.1} p99={:.1} max={:.1}",
             card.len(),

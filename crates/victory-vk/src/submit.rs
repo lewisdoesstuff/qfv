@@ -1031,6 +1031,7 @@ impl Shared {
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);
         crate::pace::add(crate::pace::P::PresKhrCalls, 1);
+        crate::pace::shown();
         let after_khr = self.tl[qi].completed(&self.dev).unwrap_or(0);
         PRES_GPU_DIAG[0].fetch_add(1, Ordering::Relaxed);
         if after_khr > sent_last {
