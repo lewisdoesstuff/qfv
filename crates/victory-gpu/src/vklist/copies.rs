@@ -744,6 +744,40 @@ pub(crate) fn clamp_rects(rects: &[RECT], extent: vk::Extent2D) -> Vec<vk::Rect2
         .collect()
 }
 
+/// Wave 10B (the kinds of the `vk alias discard-opt` line): whether `r`
+/// covers all of `extent`.
+fn covers(r: &vk::Rect2D, extent: vk::Extent2D) -> bool {
+    r.offset.x == 0
+        && r.offset.y == 0
+        && r.extent.width >= extent.width
+        && r.extent.height >= extent.height
+}
+
+/// Whether `aspect` has stencil.
+fn has_stencil(aspect: vk::ImageAspectFlags) -> bool {
+    aspect.contains(vk::ImageAspectFlags::STENCIL)
+}
+
+/// The use kind of a clear of `m`: `CLEAR_FULL` when `whole` (every texel
+/// of the view, every aspect) and the view is all of the image (its only
+/// mip and every layer at the image's size), else `CLEAR_PART`.
+fn full_kind(m: &super::TargetView, whole: bool) -> u8 {
+    use crate::vk_alias_own::kind;
+    let d = &m.snap.desc;
+    let all = m.mip == 0
+        && d.mips == 1
+        && m.first_layer == 0
+        && m.layers >= d.layers
+        && m.extent.width >= d.extent.width
+        && m.extent.height >= d.extent.height
+        && d.extent.depth <= 1;
+    if whole && all {
+        kind::CLEAR_FULL
+    } else {
+        kind::CLEAR_PART
+    }
+}
+
 /// A title barrier as the recorder's, `None` for one that records nothing:
 /// the first half of a split barrier (its second half transitions, as on
 /// D3D12) and a type this build does not know. Images rest in `GENERAL` and
@@ -918,6 +952,8 @@ impl Side {
         // land in buffer memory, need not be flushed before it.
         let mut textures_only = true;
         let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
+        // Wave 10B: the pooled images those are (`super::alias_title_discard`).
+        let mut alias_discarded: Vec<std::sync::Arc<crate::vk_tex::TexImage>> = Vec::new();
         // Main 12-07: textures this barrier hands to a write (`alias_barrier_note`).
         let mut alias_writes: Vec<usize> = Vec::new();
         // Magenta fix: textures found in a read layout (`alias_read_note`).
@@ -985,7 +1021,9 @@ impl Side {
                         if let Some((vk, img, aspect)) =
                             crate::vk_tex::global().aliased_target(res_ptr)
                         {
-                            o.holds.push(super::Held::new(&vk));
+                            let held = super::Held::new(&vk);
+                            alias_discarded.push(held.snap.clone());
+                            o.holds.push(held);
                             alias_discards.push((img, aspect));
                         }
                     }
@@ -1020,6 +1058,12 @@ impl Side {
         // Reads first: a barrier out of a read state into a write is both.
         for r in alias_reads {
             super::alias_read_note(o.alias, o.holds, r);
+        }
+        // Wave 10B: the title's discards just recorded are those images'
+        // uses with their discard done (before the writes below, which then
+        // find them their own and discard nothing more).
+        for (snap, &(img, _)) in alias_discarded.iter().zip(&alias_discards) {
+            super::alias_title_discard(o.alias, snap, img);
         }
         // These record nothing but more alias discards (full barriers).
         for r in alias_writes {
@@ -1310,6 +1354,8 @@ impl Open<'_> {
         let mut list = Vec::new();
         let mut buffers = false;
         let mut alias_discards: Vec<(ash::vk::Image, ash::vk::ImageAspectFlags)> = Vec::new();
+        // Wave 10B: the pooled images those are (`super::alias_title_discard`).
+        let mut alias_discarded: Vec<std::sync::Arc<crate::vk_tex::TexImage>> = Vec::new();
         // Main 12-07: textures handed to a write (`true`) or whose shader
         // writes a UAV barrier orders (`false`): `alias_barrier_note`.
         let mut alias_writes: Vec<(usize, bool)> = Vec::new();
@@ -1364,7 +1410,9 @@ impl Open<'_> {
                     if let Some((vk, img, aspect)) =
                         crate::vk_tex::global().aliased_target(after as usize)
                     {
-                        self.holds.push(super::Held::new(&vk));
+                        let held = super::Held::new(&vk);
+                        alias_discarded.push(held.snap.clone());
+                        self.holds.push(held);
                         alias_discards.push((img, aspect));
                     }
                 }
@@ -1391,6 +1439,10 @@ impl Open<'_> {
         // Reads first: a barrier out of a read state into a write is both.
         for r in alias_reads {
             super::alias_read_note(self.alias, self.holds, r);
+        }
+        // Wave 10B: the title's discards just recorded (as above).
+        for (snap, &(img, _)) in alias_discarded.iter().zip(&alias_discards) {
+            super::alias_title_discard(self.alias, snap, img);
         }
         // These record nothing but more alias discards (full barriers).
         for (r, ahead) in alias_writes {
@@ -1443,7 +1495,7 @@ impl Open<'_> {
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
         super::flip::note_copy(u64::from(dt.id.0));
         crate::vk_tex::global().note_card_copy(dt.id);
-        super::alias_use(self.alias, self.rec, &dt);
+        super::alias_use(self.alias, self.rec, &dt, crate::vk_alias_own::kind::COPY);
         self.written(dst);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
@@ -1505,7 +1557,7 @@ impl Open<'_> {
         let (dt, st) = (self.texture(dst.resource)?, self.texture(src.resource)?);
         super::flip::note_copy(u64::from(dt.id.0));
         crate::vk_tex::global().note_card_copy(dt.id);
-        super::alias_use(self.alias, self.rec, &dt);
+        super::alias_use(self.alias, self.rec, &dt, crate::vk_alias_own::kind::COPY);
         self.written(dst.resource);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let same = copy_compatible(s.desc.dxgi, s.format, d.format);
@@ -1742,7 +1794,7 @@ impl Open<'_> {
             self.footprint_side(dst.resource, dst.footprint.offset, &fp)?;
         super::flip::note_copy(u64::from(vt.id.0));
         crate::vk_tex::global().note_card_copy(vt.id);
-        super::alias_use(self.alias, self.rec, &vt);
+        super::alias_use(self.alias, self.rec, &vt, crate::vk_alias_own::kind::UPLOAD);
         self.written(dst.resource);
         let t: &Texture = &vt;
         let subject = Subject {
@@ -1821,7 +1873,12 @@ impl Open<'_> {
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
         super::flip::note_copy(u64::from(dt.id.0));
         crate::vk_tex::global().note_card_copy(dt.id);
-        super::alias_use(self.alias, self.rec, &dt);
+        super::alias_use(
+            self.alias,
+            self.rec,
+            &dt,
+            crate::vk_alias_own::kind::RESOLVE,
+        );
         self.written(dst);
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);
@@ -1913,7 +1970,8 @@ impl Open<'_> {
             mip: m.mip,
             first_layer: m.first_layer,
         };
-        super::alias_use(self.alias, self.rec, &m.snap);
+        let whole = rects.is_empty() || (cut.len() == 1 && covers(&cut[0], m.extent));
+        super::alias_use(self.alias, self.rec, &m.snap, full_kind(&m, whole));
         crate::vk_texback::note(self.back, &m.tex);
         self.rec.clear_color(&target, *color, &cut);
         count(K::ColorClears, 1);
@@ -1958,7 +2016,10 @@ impl Open<'_> {
             first_layer: m.first_layer,
             read_only: false,
         };
-        super::alias_use(self.alias, self.rec, &m.snap);
+        let whole = (rects.is_empty() || (cut.len() == 1 && covers(&cut[0], m.extent)))
+            && depth.is_some()
+            && (stencil.is_some() || !has_stencil(m.aspect));
+        super::alias_use(self.alias, self.rec, &m.snap, full_kind(&m, whole));
         self.rec.clear_depth(&target, depth, stencil, &cut);
         if let Some(tw) = m.tex.twin() {
             tw.mark_stale();
