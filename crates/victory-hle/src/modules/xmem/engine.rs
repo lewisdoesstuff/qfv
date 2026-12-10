@@ -846,6 +846,7 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     let Some(s) = state() else {
         return;
     };
+    mem_report(s);
     let (section, first) = (id_of(&slice.section), slice.index as u32);
     s.views.insert(base, len, section, first);
     // The pages this call newly shows inside the engine's window (P2c / D1;
@@ -913,6 +914,75 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     }
 }
 
+/// Every 10 s (looked at once in 256 maps), one line of the memory engine's
+/// guard-rest, new-view, final-class and submit-thread splits
+/// (vk-guard-rest-and-finals diagnostics; `VICTORY_VK_MEM_REPORT=0`: none).
+fn mem_report(s: &State) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 256 != 0
+        || !*ON.get_or_init(|| {
+            std::env::var("VICTORY_VK_MEM_REPORT").map_or(true, |v| v.trim() != "0")
+        })
+    {
+        return;
+    }
+    let now = std::time::Instant::now();
+    {
+        let Ok(mut last) = LAST.try_lock() else {
+            return;
+        };
+        match *last {
+            Some(t) if now.duration_since(t).as_secs() < 10 => return,
+            None => {
+                *last = Some(now);
+                return;
+            }
+            _ => *last = Some(now),
+        }
+    }
+    let t = s.engine.texture_source_running();
+    let nv = victory_mem::guard::take_new_view_split();
+    let m = victory_mem::engine::take_mem_split();
+    let (card, card_us) = victory_mem::guard::card_rest_counters();
+    let ms = |ns: u64| ns as f64 / 1e6;
+    tracing::info!(
+        "vk mem split (10 s): rest[us={} faults={} quick_refaults={} rested_units={} rest_marks={} units_opened={} rearmed_units={}] \
+         card_rest[us={} quick_refaults={} rested_pushes={} armed_after_rest={}] \
+         new_view_pages[card={} watch={} tex={} lazy={} lazy_left_open={}] final_ended_by[{}] \
+         drain[pushed_wait={:.0} body={:.0}]ms claims[calls={} pages={} hashed_pages={} sort={:.0} hot={:.0} block_hash={:.0} pushed_wait={:.0} protect_wait={:.0} claim={:.0}]ms",
+        victory_mem::guard::guard_rest_us(),
+        t.faults,
+        t.quick_refaults,
+        t.rested_units,
+        t.rest_marks,
+        t.units_opened,
+        t.rearmed_units,
+        card_us,
+        card[0],
+        card[1],
+        card[2],
+        nv[0],
+        nv[1],
+        nv[2],
+        nv[3],
+        nv[4],
+        victory_mem::guard::final_ended_split(),
+        ms(m[0]),
+        ms(m[1]),
+        m[8],
+        m[9],
+        m[10],
+        ms(m[2]),
+        ms(m[3]),
+        ms(m[4]),
+        ms(m[5]),
+        ms(m[6]),
+        ms(m[7]),
+    );
+}
+
 /// A new view starts read-write; if the page is guarded at its other views,
 /// this one gets the same protection (the whole page: the table doesn't say
 /// which units are armed, and a store to an open unit that faults is opened
@@ -957,7 +1027,8 @@ fn new_view_batch_on() -> bool {
 /// all of them at once, and runs that continue from one page into the next
 /// at this view are one `VirtualProtect`.
 fn guard_new_view_exact_many(s: &State, pages: &[PhysPage], base: usize) {
-    s.engine.with_protection_units_many(pages, |now| {
+    let vas: Vec<u64> = (0..pages.len()).map(|k| (base + k * PAGE) as u64).collect();
+    s.engine.with_new_view_units_many(pages, &vas, |now| {
         let r = s.views.read();
         let _l = stripe::lock_many(pages.iter().copied());
         let mut segs: Vec<Seg> = Vec::new();
@@ -1494,6 +1565,16 @@ mod tests {
     ///
     /// `serial_`: process-global state (the handler, xmem's tables); run
     /// with `--test-threads=1`.
+    /// An engine for these tests with the guard rests off (victory-mem's
+    /// `VICTORY_VK_GUARD_REST_US` / `VICTORY_VK_GUARD_REST_CARD_US`, on in a
+    /// non-test build of it): they check what each fault and re-arm does at
+    /// the OS. `serial_a_resting_unit_*` checks the rest.
+    fn rest_off(engine: Engine) -> Arc<Engine> {
+        engine.guards.set_guard_rest_us(0, false);
+        engine.guards.set_card_rest_us(0);
+        Arc::new(engine)
+    }
+
     #[test]
     fn serial_engine_guards_fault_once_at_every_view_and_fetch_on_claim() {
         let mut pages = [0usize; 1];
@@ -1515,7 +1596,7 @@ mod tests {
         let (a_at, b_at) = (a as usize, b as usize);
 
         // The engine's class B window covers `a` only.
-        let engine = Arc::new(Engine::new(Range::new(a_at as u64, PAGE as u64)));
+        let engine = rest_off(Engine::new(Range::new(a_at as u64, PAGE as u64)));
         let copy_back = Arc::new(FakeCopyBack {
             pages: pages.to_vec(),
             ran: Mutex::new(Vec::new()),
@@ -1901,7 +1982,7 @@ mod tests {
     fn attached(n: usize) -> (Vec<usize>, usize, Arc<Engine>) {
         let (pages, at) = pages_and_views(n, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
         attach(engine.clone());
         (pages, a, engine)
     }
@@ -1930,7 +2011,7 @@ mod tests {
     fn watched_window() -> (Vec<usize>, usize, Arc<Engine>) {
         let (pages, at) = pages_and_views(4, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (3 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (3 * PAGE) as u64)));
         attach(engine.clone());
         engine
             .textures
@@ -2055,7 +2136,7 @@ mod tests {
     fn serial_a_remap_of_a_backed_page_marks_only_its_address_and_pushes_nothing() {
         let (pages, at) = pages_and_views(6, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (5 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (5 * PAGE) as u64)));
         attach(engine.clone());
         let p0 = page_id(pages[0]);
         let watch = |id, k: usize| {
@@ -2169,7 +2250,7 @@ mod tests {
         let (pages, a, engine) = (|| {
             let (pages, at) = pages_and_views(1, 1);
             let a = at[0] as usize;
-            let engine = Arc::new(Engine::new(Range::new(a as u64, PAGE as u64)));
+            let engine = rest_off(Engine::new(Range::new(a as u64, PAGE as u64)));
             engine.set_copy_back(Box::new(Failing));
             attach(engine.clone());
             (pages, a, engine)
@@ -2233,7 +2314,7 @@ mod tests {
         }
         let (pages, at) = pages_and_views(1, 2);
         let (a, b) = (at[0] as usize, at[1] as usize);
-        let engine = Arc::new(Engine::new(Range::new(a as u64, PAGE as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, PAGE as u64)));
         attach(engine.clone());
         let p = page_id(pages[0]);
         let plan = engine.begin_submission(1, &[Range::new(a as u64, 4)]);
@@ -2279,7 +2360,7 @@ mod tests {
         }
         let (pages, at) = pages_and_views(3, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (3 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (3 * PAGE) as u64)));
         attach(engine.clone());
         let ps: Vec<PhysPage> = pages.iter().map(|&p| page_id(p)).collect();
         let plan = engine.begin_submission(1, &[Range::new(a as u64, (3 * PAGE) as u64)]);
@@ -2369,7 +2450,7 @@ mod tests {
     fn serial_a_cpu_watch_hears_title_stores_at_every_view_and_hot_units_take_no_faults() {
         let (pages, at) = pages_and_views(4, 2);
         let (a, b) = (at[0] as usize, at[1] as usize);
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
         attach(engine.clone());
         let w = engine.watch_cpu(Range::new((a + PAGE) as u64, (2 * PAGE) as u64));
         let unit = |view: usize, page: usize, u: usize| view + page * PAGE + u * UNIT as usize;
@@ -2499,7 +2580,7 @@ mod tests {
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(4, 2);
         let (a, b) = (at[0] as usize, at[1] as usize);
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
         engine.edit_ranges(|t| {
             t.insert(
                 Range::new(a as u64, (4 * PAGE) as u64),
@@ -2674,6 +2755,89 @@ mod tests {
         release_views(&pages, &[a, b]);
     }
 
+    /// `VICTORY_VK_NEW_VIEW_LAZY_OPEN` on real views: a page a remap took out
+    /// of its texture guard (kept armed, lazy) and then shown at an address
+    /// no watch covers gets no protection there, and the table holds it open;
+    /// its old view keeps its read-only units, and a store through that view
+    /// opens it everywhere and forgets it, with no mark (it is nobody's).
+    #[test]
+    fn serial_a_lazy_pages_new_view_is_left_open() {
+        use victory_mem::{ArenaId, Class, Home, Kind};
+        let (pages, at) = pages_and_views(4, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        engine
+            .guards
+            .set_remap_modes(victory_mem::guard::RemapModes {
+                defer: true,
+                lazy: true,
+                exact: true,
+            });
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(a as u64, (4 * PAGE) as u64),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        attach(engine.clone());
+        let id = TextureId(7);
+        assert!(engine.guard_texture_source(id, &[Range::new((a + PAGE) as u64, PAGE as u64)]));
+        let p1 = phys_of(b + PAGE).unwrap().0;
+        for v in [a, b] {
+            assert_eq!(os_prot(v + PAGE), PAGE_READONLY);
+        }
+        // Page 3 now shows where page 1 did: page 1 leaves the guard, kept
+        // armed (still shown at `b`).
+        assert_eq!(
+            XMemMapPhysicalPages((a + PAGE) as *mut c_void, 1, pages[3..].as_ptr()),
+            (a + PAGE) as *mut c_void
+        );
+        assert_eq!(os_prot(b + PAGE), PAGE_READONLY, "kept armed (lazy)");
+        // Page 1 shown again where no watch is: nothing set there.
+        let c = a + 2 * PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(c as *mut c_void, 1, pages[1..2].as_ptr()),
+            c as *mut c_void
+        );
+        let left_open = victory_mem::guard::new_view_lazy_open_on();
+        let want = if left_open {
+            PAGE_READWRITE
+        } else {
+            PAGE_READONLY
+        };
+        assert_eq!(os_prot(c), want, "the lazy page's new view");
+        assert_eq!(os_prot(c + PAGE - 1), want);
+        assert_eq!(
+            os_prot(b + PAGE),
+            PAGE_READONLY,
+            "its old view keeps its units"
+        );
+        let armed = if left_open { 0 } else { 0xFFFF };
+        assert_eq!(
+            engine.guards.tracked_units(p1),
+            Some((Protect::WriteGuard, armed))
+        );
+        let f = engine.texture_source_counters().faults;
+        store(c + 0x10, 1);
+        // Through the old view: opened everywhere and forgotten, no mark.
+        store(b + PAGE + 0x20, 2);
+        assert_eq!(os_prot(b + PAGE), PAGE_READWRITE);
+        assert_eq!(os_prot(c), PAGE_READWRITE);
+        assert_eq!(engine.guards.tracked(p1), None);
+        assert_eq!(engine.texture_source_counters().faults, f, "nobody's");
+        assert!(engine.begin_submission(1, &[]).dirty_textures.iter().all(
+            |m| m.0 != id || m.1.start >= (a + PAGE) as u64 && m.1.end <= (a + 2 * PAGE) as u64
+        ));
+        engine.unguard_texture_source(id);
+        release_views(&pages, &[a, b]);
+    }
+
     /// `VICTORY_VK_NEW_VIEW_EXACT` on real views: a new view of a page whose
     /// units are partly open gets the protection of its armed units only, so
     /// a store to an open unit through it takes no fault (and marks nothing
@@ -2684,7 +2848,7 @@ mod tests {
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(2, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (2 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (2 * PAGE) as u64)));
         engine.edit_ranges(|t| {
             t.insert(
                 Range::new(a as u64, (2 * PAGE) as u64),
@@ -2767,6 +2931,88 @@ mod tests {
         (dir, file)
     }
 
+    /// Guard rest on real views (victory-mem `VICTORY_VK_GUARD_REST_US`): a
+    /// store through one view opens its page (at that view only under
+    /// `VICTORY_VK_VP_SHADOW`); the consumer's re-arm leaves it open while
+    /// it rests and marks the texture again, so a store meanwhile takes no
+    /// fault and is in the next read. A `ReadFile` through the other view,
+    /// which the fault left read-only under the shadow while the table holds
+    /// the unit open, still lands once announced (`kernel_open` opens every
+    /// unit it writes at every view; it opened the armed ones only, and the
+    /// kernel's write failed there). After its rest the re-arm guards the
+    /// page at both views again.
+    #[test]
+    fn serial_a_resting_unit_stays_open_is_marked_again_and_takes_a_kernel_write_at_any_view() {
+        use std::io::Read;
+        use victory_mem::{ArenaId, Class, Home, Kind};
+        let (pages, at) = pages_and_views(2, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = rest_off(Engine::new(Range::new(a as u64, (2 * PAGE) as u64)));
+        engine.guards.set_guard_rest_us(10_000_000, false);
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(a as u64, (2 * PAGE) as u64),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        attach(engine.clone());
+        let id = TextureId(6);
+        let src = Range::new(a as u64, PAGE as u64);
+        engine.textures.watch(id, src);
+        assert!(engine.guard_texture_source(id, &[src]));
+        let unit = |view: usize, u: usize| view + u * UNIT as usize;
+        let marks = |frame: u32| engine.begin_submission(frame, &[]).dirty_textures;
+        let faults = || engine.texture_source_counters().faults;
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 0)), PAGE_READONLY);
+        }
+
+        store(unit(b, 2), 1);
+        assert_eq!(faults(), 1);
+        assert_eq!(os_prot(unit(b, 2)), PAGE_READWRITE);
+        assert!(!marks(1).is_empty(), "the fault's mark");
+        // The consumer's re-arm: resting, left open, asked about again.
+        engine.rearm_texture_source(id);
+        assert_eq!(os_prot(unit(b, 2)), PAGE_READWRITE, "resting");
+        assert_eq!(marks(2), vec![(id, src)], "marked again by the re-arm");
+        store(unit(b, 3), 2);
+        assert_eq!(faults(), 1, "no fault while it rests");
+
+        // A kernel write through the other view, announced: it lands.
+        let read_into = |at: usize, n: usize| {
+            let (_dir, mut file) = file_of(n, 0x5A);
+            // SAFETY: our view, `n` bytes; the kernel writes it.
+            let buf = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, n) };
+            file.read(buf)
+        };
+        let r = Range::new(unit(a, 4) as u64, UNIT as u64);
+        let k = engine.kernel_will_write(r);
+        assert_eq!(os_prot(unit(a, 4)), PAGE_READWRITE, "opened at every view");
+        assert_eq!(read_into(unit(a, 4), UNIT as usize).unwrap(), UNIT as usize);
+        engine.kernel_wrote(k);
+        // SAFETY: our view, read back.
+        assert_eq!(unsafe { (unit(b, 4) as *const u8).read_volatile() }, 0x5A);
+
+        // The rest is over: the re-arm guards the page at both views.
+        engine.guards.set_guard_rest_us(0, false);
+        let _ = marks(3);
+        engine.rearm_texture_source(id);
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 2)), PAGE_READONLY, "armed after its rest");
+            assert_eq!(os_prot(unit(v, 4)), PAGE_READONLY);
+        }
+        store(unit(a, 2), 3);
+        assert_eq!(faults(), 2, "a store after it faults again");
+        engine.unguard_texture_source(id);
+        release_views(&pages, &[a, b]);
+    }
+
     /// The loader stall (run 1127), on real views: the title's `ReadFile` into
     /// a guarded page. Without the engine's announcement the kernel's write
     /// fails (it does not fault into the handler) and the title retries it
@@ -2779,7 +3025,7 @@ mod tests {
         use victory_mem::{ArenaId, Class, Home, Kind};
         let (pages, at) = pages_and_views(4, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
         engine.edit_ranges(|t| {
             t.insert(
                 Range::new(a as u64, (4 * PAGE) as u64),
@@ -2866,7 +3112,7 @@ mod tests {
         let n = 1250;
         let (pages, at) = pages_and_views(n, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
         attach(engine.clone());
         let t0 = Instant::now();
         let w = engine.watch_cpu(Range::new(a as u64, (n * PAGE) as u64));
@@ -2926,7 +3172,7 @@ mod tests {
         let n = 16;
         let (pages, at) = pages_and_views(n, 1);
         let a = at[0] as usize;
-        let engine = Arc::new(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
+        let engine = rest_off(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
         attach(engine.clone());
         let ring = Range::new((a + 3 * PAGE) as u64, 460 * 1024);
         let w = engine.watch_cpu(ring);

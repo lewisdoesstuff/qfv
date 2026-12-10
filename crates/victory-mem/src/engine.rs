@@ -711,6 +711,25 @@ pub fn take_begin_sub_ns() -> [u64; 5] {
     std::array::from_fn(|i| BEGIN_SUB_NS[i].swap(0, Ordering::Relaxed))
 }
 
+/// Diagnostics (vk-guard-rest-and-finals): where `begin[drain]` and
+/// `after[claims]` spend their wall time, ns totals since the last
+/// [`take_mem_split`]:
+/// `[drain: pushed-lock wait, log drain; claims: sort + backed look, hot
+/// runs, block hashes, pushed-lock wait, protect-lock wait, claim + protect;
+/// claims: calls, pages, pages block-hashed]`.
+static MEM_SPLIT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Takes and zeroes [`MEM_SPLIT`].
+pub fn take_mem_split() -> [u64; 11] {
+    std::array::from_fn(|i| MEM_SPLIT[i].swap(0, Ordering::Relaxed))
+}
+
+fn split_add(i: usize, since: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    MEM_SPLIT[i].fetch_add((now - since).as_nanos() as u64, Ordering::Relaxed);
+    now
+}
+
 const PROTECT_SHARDS: usize = 64;
 
 /// Most protect shards a texture guard's change takes one by one
@@ -1046,6 +1065,21 @@ impl Engine {
         apply(&self.guards.tracked_units_many(pages));
     }
 
+    /// [`with_protection_units_many`](Engine::with_protection_units_many)
+    /// for new views of `pages` at the 64 KiB virtual pages `vas`, with the
+    /// lazy-page rule (`GuardTable::new_view_units_many`): a lazily kept page
+    /// no watch covers there gets nothing at the new view and is open in the
+    /// table from now on. Same locks.
+    pub fn with_new_view_units_many(
+        &self,
+        pages: &[PhysPage],
+        vas: &[u64],
+        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>]),
+    ) {
+        let _p = self.lock_protect_pages(pages);
+        apply(&self.guards.new_view_units_many(pages, vas));
+    }
+
     // ---- names --------------------------------------------------------------
 
     /// A per-use name (record time hint; the submission names again).
@@ -1302,10 +1336,12 @@ impl Engine {
         let (drained, mut push, t_drain, t_plan) = {
             // One step for CPU readers (see `pushed`).
             let mut pushed = locked(&self.pushed);
+            let tw = split_add(0, t1);
             // Drain before the take: writes on pages backed in this
             // submission are in the fill (it reads current bytes), so
             // dropping them is right.
             let drained = self.with_ranges(|t| self.log.drain(t, &self.pages, &self.textures));
+            split_add(1, tw);
             let t_drain = t1.elapsed().as_nanos() as u64;
             let t2 = std::time::Instant::now();
             // Before any claim of this submission (end_submission): run 942.
@@ -1707,6 +1743,8 @@ impl Engine {
         // Sorted, exact copies dropped: the claim is per page (runs
         // 1150-1152 hung on a locked backing lookup for each of thousands of
         // repeated runs a release).
+        let ts = std::time::Instant::now();
+        MEM_SPLIT[8].fetch_add(1, Ordering::Relaxed);
         let mut runs = runs.to_vec();
         runs.sort_unstable_by_key(|r| (r.page, r.offset, r.len));
         runs.dedup();
@@ -1720,9 +1758,11 @@ impl Engine {
         let mut keep = backed.iter();
         pages.retain(|_| *keep.next().unwrap_or(&false));
         runs.retain(|r| pages.binary_search(&r.page).is_ok());
+        let ts = split_add(2, ts);
         if runs.is_empty() {
             return unbacked;
         }
+        MEM_SPLIT[9].fetch_add(pages.len() as u64, Ordering::Relaxed);
         // Main 12-03 (runs 1180/1183, Neon review): hot units are open, so
         // the title's writes to them are logged only at the next
         // `begin_submission`; a fetch before that copied the card's older
@@ -1741,6 +1781,7 @@ impl Engine {
                 self.log.record_phys(&hot, Producer::Guard);
             }
         }
+        let ts = split_add(3, ts);
         // Block hashes of the pages the CPU owns now (a page already the
         // card's keeps the hashes of its first claim: since then only the
         // card, and pushes of the title's own bytes, changed it).
@@ -1760,6 +1801,7 @@ impl Engine {
                 }
             }
             if !fresh.is_empty() {
+                MEM_SPLIT[10].fetch_add(fresh.len() as u64, Ordering::Relaxed);
                 let mut made: Vec<(PhysPage, Option<Box<[u32]>>)> = Vec::with_capacity(fresh.len());
                 self.with_page_bytes(&fresh, &mut |ptrs| {
                     for (p, ptr) in fresh.iter().zip(ptrs) {
@@ -1791,18 +1833,22 @@ impl Engine {
         // waits for this epoch, after this submission's pushes ran. Under
         // the same lock as the claim, so a reader sees the old owner with
         // its runs or the new owner without them.
+        let ts = split_add(4, ts);
         let mut pushed = locked(&self.pushed);
+        let ts = split_add(5, ts);
         pushed.retain(|r| pages.binary_search(&r.page).is_err());
         let protector = self.protector.get();
         // Claim and protect together (module doc): a fault on another thread
         // sees either the old state with its protection or the new one.
         let _p = protector.map(|_| self.lock_protect_pages(&pages));
+        let ts = split_add(6, ts);
         self.owners.note_gpu_write(&runs, epoch);
         if let Some(protector) = protector {
             protector.protect_as(Vp::Claim, &self.guards.claimed(&pages));
         }
         drop(_p);
         drop(pushed);
+        split_add(7, ts);
         unbacked
     }
 
@@ -2483,13 +2529,28 @@ impl Engine {
         let hint = self.guards.tex_rearm_pages(id);
         if let Some((_p, mask)) = self.lock_protect_some(&hint) {
             let held = |p: PhysPage| (mask >> Self::protect_shard(p)) & 1 != 0;
-            if let Some(ops) = self.guards.tex_rearm_held(id, &held) {
+            if let Some((ops, rested)) = self.guards.tex_rearm_held(id, &held) {
                 protector.protect_as(Vp::TexRearm, &ops);
+                self.queue_rest_marks(rested);
                 return;
             }
         }
         let _p = self.lock_protect_all();
-        protector.protect_as(Vp::TexRearm, &self.guards.tex_rearm(id));
+        let (ops, rested) = self.guards.tex_rearm(id);
+        protector.protect_as(Vp::TexRearm, &ops);
+        self.queue_rest_marks(rested);
+    }
+
+    /// Guard rest (`guard/watch.rs`, `VICTORY_VK_GUARD_REST_US`): the marks
+    /// of the units a re-arm left open, queued for the next plan as a
+    /// fault's are, under the same `protect` hold as the re-arm (`carry` is
+    /// a leaf). The consumer reads those units again after the next re-arm,
+    /// which arms them once their rest is over: a store into one while it
+    /// rests is in that read.
+    fn queue_rest_marks(&self, marks: Vec<(TextureId, Range)>) {
+        if !marks.is_empty() {
+            locked(&self.carry).marked.extend(marks);
+        }
     }
 
     /// Ends texture `id`'s guard (WP-M20b): its pages are opened (a page
@@ -2647,6 +2708,13 @@ impl Engine {
     }
 
     /// The exact counters of the texture-source guards.
+    /// The texture guards' running counters only (no scan of the guards for
+    /// the gauges, as [`texture_source_counters`](Engine::texture_source_counters)
+    /// makes): for a frequent diagnostic line.
+    pub fn texture_source_running(&self) -> crate::guard::TexSourceCounters {
+        self.guards.tex_running()
+    }
+
     pub fn texture_source_counters(&self) -> crate::guard::TexSourceCounters {
         self.guards.tex_counters()
     }
@@ -3314,6 +3382,51 @@ mod tests {
             })
         );
         assert_eq!(e.guards.counters().write_faults, 1);
+    }
+
+    /// Card rest (`VICTORY_VK_GUARD_REST_CARD_US`): a unit a fault opened a
+    /// moment before its push stays open and is pushed again at the next
+    /// submissions (also after one that skips the hot runs), and the first
+    /// push after its rest arms it; a store after that faults again.
+    #[test]
+    fn a_card_unit_just_written_rests_and_is_pushed_until_a_push_arms_it() {
+        let (e, ops, _) = guarded();
+        e.guards.set_card_rest_us(10_000_000);
+        back_page_0(&e);
+        let unit3 = PhysRange {
+            page: pg(0),
+            offset: 0x3000,
+            len: 0x1000,
+        };
+        let armed3 = GuardOp {
+            page: pg(0),
+            units: 1 << 3,
+            to: Protect::WriteGuard,
+        };
+        assert!(matches!(e.on_touch(pg(0), 0x3008, true), Touch::Opened(_)));
+        let n = ops.0.lock().unwrap().len();
+        let plan = e.begin_submission(2, &[]);
+        assert_eq!(plan.push.runs, vec![unit3]);
+        e.arm(&plan);
+        assert_eq!(ops.0.lock().unwrap().len(), n, "resting: not armed");
+        // A submission that skips the hot runs pushes nothing, and keeps it.
+        let plan = e.begin_submission_opts(2, &[], true);
+        assert!(plan.push.runs.is_empty());
+        e.arm(&plan);
+        assert_eq!(ops.0.lock().unwrap().len(), n);
+        // The next one pushes it again (a store meanwhile is in that push).
+        let plan = e.begin_submission(3, &[]);
+        assert_eq!(plan.push.runs, vec![unit3]);
+        // Its rest is over: the push arms it, before its bytes are read.
+        e.guards.set_card_rest_us(0);
+        e.arm(&plan);
+        assert_eq!(ops.0.lock().unwrap().last(), Some(&armed3));
+        let plan = e.begin_submission(4, &[]);
+        assert!(plan.push.runs.is_empty(), "armed: nothing more to push");
+        e.arm(&plan);
+        assert_eq!(e.guards.counters().write_faults, 1);
+        assert!(matches!(e.on_touch(pg(0), 0x3010, true), Touch::Opened(_)));
+        assert_eq!(e.guards.counters().write_faults, 2);
     }
 
     #[test]

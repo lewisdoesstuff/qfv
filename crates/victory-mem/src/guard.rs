@@ -486,6 +486,14 @@ struct PageGuard {
     /// Final (write-once) units, and units waiting for their push to
     /// become final (`final_class.rs`).
     fin: FinalUnits,
+    /// Guard rest of the card path (`VICTORY_VK_GUARD_REST_CARD_US`): open
+    /// units a fault opened less than the rest ago when their push came;
+    /// they stay open and are pushed again at every submission until a push
+    /// after their rest arms them ([`GuardTable::after_push`]).
+    rest: u16,
+    /// Per unit: when ([`rest_now`]) a fault last opened it while it is open,
+    /// or `after_push` last armed it while it is armed; 0: neither.
+    stamp: [u32; N],
 }
 
 impl PageGuard {
@@ -504,6 +512,8 @@ impl PageGuard {
             watched: 0,
             card: false,
             fin: FinalUnits::default(),
+            rest: 0,
+            stamp: [0; N],
         }
     }
 
@@ -564,6 +574,11 @@ struct Inner {
     keep_force: Option<bool>,
     /// How texture guards follow remaps ([`RemapModes`]).
     remap: RemapModes,
+    /// Pages with resting units (`PageGuard::rest`; may hold stale ones,
+    /// cleaned by `after_push`), and the card path's rest in
+    /// [`rest_now`] ticks (0: off).
+    rest_pages: HashSet<PhysPage>,
+    rest_ticks: u32,
 }
 
 /// Changes a page's protection, keeping `guarded_pages` exact.
@@ -577,14 +592,63 @@ fn set_protect(c: &mut GuardCounters, g: &mut PageGuard, to: Protect) {
 }
 
 /// Ends the final generation of `units` of a page, keeping the final
-/// counters exact.
-fn end_final(c: &mut GuardCounters, g: &mut PageGuard, units: u16) {
+/// counters exact; `why` counts the ended units by reason
+/// ([`take_final_ended_split`]).
+fn end_final(c: &mut GuardCounters, g: &mut PageGuard, units: u16, why: EndWhy) {
     let was = g.fin.reset(units);
     if was != 0 {
         let n = u64::from(was.count_ones());
         c.final_units -= n;
         c.final_ended += n;
+        FINAL_ENDED_BY[why as usize].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Why a final generation ended (`final_class.rs`; diagnostics: run 1957
+/// ended 89% of the units it made final).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum EndWhy {
+    /// A store faulted on it (the bet failed: `final_faults`).
+    Store = 0,
+    /// A lazily kept page was written and forgotten.
+    Lazy = 1,
+    /// The page was fetched back from the card.
+    Fetch = 2,
+    /// The page was backed again.
+    Backed = 3,
+    /// The card claimed the page (it may write it).
+    Claimed = 4,
+    /// The page was forgotten (freed, remapped away, unbacked).
+    Forgot = 5,
+    /// A recorded write of ours over it (`end_final_runs`).
+    Runs = 6,
+    /// One of our views writes it (`view_will_write`).
+    View = 7,
+    /// The verifier found it changed (`unfinal`).
+    Check = 8,
+    /// A kernel write opened it again (a new upload).
+    Kernel = 9,
+    /// Its page lost its backing under a watch (`unback`).
+    Unback = 10,
+}
+
+/// Units whose final generation ended, by [`EndWhy`].
+static FINAL_ENDED_BY: [std::sync::atomic::AtomicU64; 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// The [`EndWhy`] counts since the start, as `name=count` pairs.
+pub fn final_ended_split() -> String {
+    const NAMES: [&str; 11] = [
+        "store", "lazy", "fetch", "backed", "claimed", "forgot", "runs", "view", "check", "kernel",
+        "unback",
+    ];
+    NAMES
+        .iter()
+        .zip(&FINAL_ENDED_BY)
+        .map(|(n, c)| format!("{n}={}", c.load(std::sync::atomic::Ordering::Relaxed)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Drops a page's hot units (and their probes), keeping `hot_units` exact.
@@ -879,6 +943,103 @@ pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
     h
 }
 
+/// The card path's guard rest (Luna's `VICTORY_GUARD_REST` on the card's
+/// pages): a unit a fault opened less than this many microseconds before
+/// its push stays open, pushed again at each submission, and a push after
+/// its rest arms it (`VICTORY_VK_GUARD_REST_CARD_US`, 3,000 unless given;
+/// `0`: off, every push arms as before). The hot rules count frames, so a
+/// unit the title writes in a burst across a frame's submissions faulted
+/// once a submission and never turned hot. Nothing is missed: a resting
+/// unit is open and pushed like a hot one, and it is armed only by
+/// `after_push` of a submission that pushes it (the push's bytes are read
+/// after that arm: a store after it faults).
+#[cfg(not(test))]
+fn card_rest_ticks_env() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let us = std::env::var("VICTORY_VK_GUARD_REST_CARD_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(3000)
+            .min(1_000_000);
+        // Ticks of 1,024 ns.
+        (us * 1000 / 1024) as u32
+    })
+}
+#[cfg(test)]
+fn card_rest_ticks_env() -> u32 {
+    0
+}
+
+/// Now in ticks of 1,024 ns, never 0 ([`PageGuard::stamp`]; wraps after
+/// ~73 minutes: a unit that looks recent across a wrap only rests once more,
+/// which is safe).
+fn rest_now() -> u32 {
+    ((watch::now_ns() >> 10) as u32).max(1)
+}
+
+/// Whether a unit stamped at `stamp` is still within `ticks` of `now`.
+fn within(stamp: u32, now: u32, ticks: u32) -> bool {
+    stamp != 0 && now.wrapping_sub(stamp) < ticks
+}
+
+/// The card path's rest counters (diagnostics, since the start): `[faults
+/// on a unit within 3 ms (or the rest) of the push that armed it, unit-pushes
+/// left open by the rest, resting units armed after their rest]`.
+static CARD_REST: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`CARD_REST`] and the card rest in microseconds.
+pub fn card_rest_counters() -> ([u64; 3], u64) {
+    (
+        std::array::from_fn(|k| CARD_REST[k].load(std::sync::atomic::Ordering::Relaxed)),
+        u64::from(card_rest_ticks_env()) * 1024 / 1000,
+    )
+}
+
+/// The guard rest of texture guards in this process, in microseconds (0:
+/// off; `VICTORY_VK_GUARD_REST_US`, `guard/watch.rs`).
+pub fn guard_rest_us() -> u64 {
+    watch::guard_rest_ns_env() / 1000
+}
+
+/// What the pages xmem's new views were protected for
+/// ([`GuardTable::tracked_units_many`], `VICTORY_VK_NEW_VIEW_EXACT`): pages
+/// with units to protect, by [`new_view_kind`] (`[card, cpu watch, texture
+/// guard, lazy, lazy left open]`), since the last [`take_new_view_split`].
+static NEW_VIEW_SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// [`NEW_VIEW_SPLIT`]'s slot for a page with protected units: the card
+/// backs it (0), a CPU watch covers it (1), only texture guards do (2), or
+/// nothing does and it stays armed from a lazy release (3:
+/// `RemapModes::lazy`, its protection serves nobody).
+fn new_view_kind(g: &PageGuard) -> usize {
+    if g.card || g.protect == Protect::NoAccess {
+        0
+    } else if g.watched == 0 {
+        3
+    } else {
+        // The table does not tell CPU watches from texture guards by page:
+        // `watch.rs` does; texture guards are by far the most.
+        2
+    }
+}
+
+/// `VICTORY_VK_NEW_VIEW_LAZY_OPEN` (default on; `0`: a lazy page's new view
+/// is protected as its other views are): [`GuardTable::new_view_units_many`].
+pub fn new_view_lazy_open_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_NEW_VIEW_LAZY_OPEN").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Takes the [`NEW_VIEW_SPLIT`] counts (pages; diagnostics).
+pub fn take_new_view_split() -> [u64; 5] {
+    std::array::from_fn(|k| NEW_VIEW_SPLIT[k].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 pub struct GuardTable {
     inner: Mutex<Inner>,
     /// vk-tex-hook-round2: the texture guards' `opened`, counted per
@@ -905,10 +1066,18 @@ impl GuardTable {
                 finalized: Vec::new(),
                 keep_force: None,
                 remap: remap_modes_env(),
+                rest_pages: HashSet::default(),
+                rest_ticks: card_rest_ticks_env(),
             }),
             open,
             rearm_fast: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// This table's card rest in microseconds (tests; production reads
+    /// `VICTORY_VK_GUARD_REST_CARD_US` once). 0: off.
+    pub fn set_card_rest_us(&self, us: u64) {
+        self.lock().rest_ticks = (us.min(1_000_000) * 1000 / 1024) as u32;
     }
 
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
@@ -968,6 +1137,7 @@ impl GuardTable {
             sub,
             c,
             watch,
+            rest_ticks,
             ..
         } = &mut *inner;
         let Some(g) = pages.get_mut(&page) else {
@@ -995,7 +1165,7 @@ impl GuardTable {
                     // release would have done.
                     let units = ALL;
                     clear_hot(c, g);
-                    end_final(c, g, ALL);
+                    end_final(c, g, ALL, EndWhy::Lazy);
                     set_protect(c, g, Protect::Open);
                     pages.remove(&page);
                     hot_pages.remove(&page);
@@ -1013,13 +1183,26 @@ impl GuardTable {
                 // through another view): the write-once bet failed for it;
                 // it goes back to the ordinary path (`final_class.rs`).
                 if g.fin.fin & bit != 0 {
-                    end_final(c, g, bit);
+                    end_final(c, g, bit, EndWhy::Store);
                     c.final_faults += 1;
                 }
                 // An already open unit (a second thread faulted on it before
                 // the first one's protection landed) opens again: harmless.
                 let was_armed = g.armed;
                 g.armed &= !bit;
+                // Card rest: when the fault opened it (and whether the push
+                // that armed it was a moment ago).
+                {
+                    let u = (offset / UNIT) as usize;
+                    let now_t = rest_now();
+                    if g.card && was_armed & bit != 0 {
+                        let quick = if *rest_ticks != 0 { *rest_ticks } else { 2930 };
+                        if within(g.stamp[u], now_t, quick) {
+                            CARD_REST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    g.stamp[u] = now_t;
+                }
                 let mut op = GuardOp {
                     page,
                     units: bit,
@@ -1124,7 +1307,7 @@ impl GuardTable {
             if g.protect != Protect::NoAccess {
                 continue;
             }
-            end_final(c, g, ALL);
+            end_final(c, g, ALL, EndWhy::Fetch);
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
             // The card's bytes are the page's now: a CPU watch over it hears
@@ -1165,9 +1348,14 @@ impl GuardTable {
             sub_frame,
             finalized,
             keep_force,
+            rest_pages,
+            rest_ticks,
             ..
         } = &mut *inner;
         let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
+        let rest_ticks = *rest_ticks;
+        let now_t = rest_now();
+        let (mut rested_n, mut rest_armed_n) = (0u64, 0u64);
         // Per frame: `sub` moves at the first submission of a new frame, and
         // the hot units age only then.
         let per_frame = frame.is_some();
@@ -1187,7 +1375,7 @@ impl GuardTable {
         for &p in backed {
             let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
             clear_hot(c, g);
-            end_final(c, g, ALL);
+            end_final(c, g, ALL, EndWhy::Backed);
             let (protect, watched) = (g.protect, g.watched);
             *g = PageGuard::new(now);
             g.protect = protect;
@@ -1309,17 +1497,71 @@ impl GuardTable {
                 };
                 if hot {
                     g.hot |= bit;
+                    g.rest &= !bit;
                     g.age[u as usize] = rule.recheck;
                     c.hot_units += 1;
                     hot_pages.insert(r.page);
+                } else if rest_ticks != 0
+                    && g.card
+                    && within(g.stamp[u as usize], now_t, rest_ticks)
+                {
+                    // Card rest: written a moment ago, likely being written
+                    // still. Open, pushed again next submission (below).
+                    g.rest |= bit;
+                    rest_pages.insert(r.page);
+                    rested_n += 1;
                 } else {
                     arm |= bit;
+                    if g.rest & bit != 0 {
+                        g.rest &= !bit;
+                        rest_armed_n += 1;
+                    }
+                    g.stamp[u as usize] = now_t;
                 }
             }
             if arm != 0 {
                 g.armed |= arm;
                 raw.push((r.page, arm));
             }
+        }
+
+        // Resting units (card rest) go into the next submission, as the hot
+        // ones do, until a push after their rest arms them. Every resting
+        // unit is listed at every call (not only the ones pushed now: a
+        // submission that skips the hot runs must not lose them).
+        if !rest_pages.is_empty() {
+            let mut list: Vec<PhysPage> = rest_pages.iter().copied().collect();
+            list.sort_unstable();
+            for p in list {
+                let Some(g) = pages.get_mut(&p) else {
+                    rest_pages.remove(&p);
+                    continue;
+                };
+                if g.protect != Protect::WriteGuard || !g.card {
+                    // Not the card's to push any more (claimed, fetched,
+                    // unbacked): open as the table says, nobody's to push.
+                    g.rest = 0;
+                }
+                // Armed, hot or final by another path meanwhile: not resting.
+                g.rest &= !g.armed & !g.hot & !g.fin.fin;
+                if g.rest == 0 {
+                    rest_pages.remove(&p);
+                    continue;
+                }
+                for_each_unit_run(g.rest, |first, n| {
+                    hot_runs.push(PhysRange {
+                        page: p,
+                        offset: first * UNIT,
+                        len: n * UNIT,
+                    });
+                });
+            }
+        }
+        if rested_n != 0 {
+            CARD_REST[1].fetch_add(rested_n, std::sync::atomic::Ordering::Relaxed);
+        }
+        if rest_armed_n != 0 {
+            CARD_REST[2].fetch_add(rest_armed_n, std::sync::atomic::Ordering::Relaxed);
         }
 
         // The hot units that are open now go into the next submission.
@@ -1373,7 +1615,7 @@ impl GuardTable {
                 watch.c.claimed += 1;
             }
             clear_hot(c, g);
-            end_final(c, g, ALL);
+            end_final(c, g, ALL, EndWhy::Claimed);
             g.armed = 0;
             // The card may write the page now: what was pushed is no longer
             // what the card holds.
@@ -1408,7 +1650,7 @@ impl GuardTable {
                 watch.unlink_page(page);
             }
             clear_hot(c, &mut g);
-            end_final(c, &mut g, ALL);
+            end_final(c, &mut g, ALL, EndWhy::Forgot);
             hot_pages.remove(&page);
             if g.protect != Protect::Open {
                 c.guarded_pages -= 1;
@@ -1630,7 +1872,8 @@ impl GuardTable {
     /// one hold of the table's lock.
     pub fn tracked_units_many(&self, pages: &[PhysPage]) -> Vec<Option<(Protect, u16)>> {
         let inner = self.lock();
-        pages
+        let mut split = [0u64; 4];
+        let out = pages
             .iter()
             .map(|p| {
                 inner.pages.get(p).map(|g| {
@@ -1639,10 +1882,87 @@ impl GuardTable {
                         Protect::WriteGuard => g.armed,
                         Protect::NoAccess => ALL,
                     };
+                    if units != 0 {
+                        split[new_view_kind(g)] += 1;
+                    }
                     (g.protect, units)
                 })
             })
-            .collect()
+            .collect();
+        for (k, n) in split.into_iter().enumerate() {
+            if n != 0 {
+                NEW_VIEW_SPLIT[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        out
+    }
+
+    /// [`tracked_units_many`](GuardTable::tracked_units_many) for new views
+    /// of `pages` at the 64 KiB virtual pages `vas` (xmem's batched new
+    /// view), with the lazy-page rule (`VICTORY_VK_NEW_VIEW_LAZY_OPEN`,
+    /// default on): a page a remap took out of its last texture guard and
+    /// kept armed (`RemapModes::lazy`: no guard, no CPU watch, not the
+    /// card's) protects nobody's bytes, so its new view is not protected,
+    /// and the table drops its armed units (they are open in the table; its
+    /// old views keep their read-only units, stricter than the table, as a
+    /// fault's view-only open leaves them under xmem's shadow). Only when no
+    /// watch covers `va`: a guard there links the page right after (the
+    /// map's own watch changes), and its armed units count for it.
+    ///
+    /// Safe as the shadow's stricter views are: a store through an old view
+    /// faults and opens the page everywhere (the lazy path of
+    /// [`on_touch_marks`](GuardTable::on_touch_marks)), a guard or the card
+    /// that takes the page later arms it at every view, and a kernel write
+    /// opens every unit it writes at every view (`kernel_open`). Run 1967:
+    /// all of xmem's ~37k new-view `VirtualProtect`s a 10 s were for lazy
+    /// pages.
+    pub fn new_view_units_many(
+        &self,
+        pages: &[PhysPage],
+        vas: &[u64],
+    ) -> Vec<Option<(Protect, u16)>> {
+        let lazy_open = new_view_lazy_open_on();
+        let mut inner = self.lock();
+        let Inner {
+            pages: table,
+            watch,
+            ..
+        } = &mut *inner;
+        let mut split = [0u64; 5];
+        let out = pages
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let g = table.get_mut(p)?;
+                let mut units = match g.protect {
+                    Protect::Open => 0,
+                    Protect::WriteGuard => g.armed,
+                    Protect::NoAccess => ALL,
+                };
+                if units != 0 {
+                    let kind = new_view_kind(g);
+                    if lazy_open
+                        && kind == 3
+                        && g.protect == Protect::WriteGuard
+                        && vas.get(k).is_some_and(|va| !watch.covers_va(*va))
+                    {
+                        // Lazy: open in the table, nothing set at this view.
+                        g.armed = 0;
+                        units = 0;
+                        split[4] += 1;
+                    } else {
+                        split[kind] += 1;
+                    }
+                }
+                Some((g.protect, units))
+            })
+            .collect();
+        for (k, n) in split.into_iter().enumerate() {
+            if n != 0 {
+                NEW_VIEW_SPLIT[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        out
     }
 
     pub fn protection(&self, page: PhysPage) -> Protect {
@@ -1711,7 +2031,7 @@ impl GuardTable {
             if m == 0 {
                 continue;
             }
-            end_final(c, g, m);
+            end_final(c, g, m, EndWhy::Runs);
             n += u64::from(m.count_ones());
         }
         c.final_known_ended += n;
@@ -1736,7 +2056,7 @@ impl GuardTable {
             if m == 0 {
                 continue;
             }
-            end_final(c, g, m);
+            end_final(c, g, m, EndWhy::View);
             n += u64::from(m.count_ones());
         }
         c.final_view_ended += n;
@@ -1788,7 +2108,7 @@ impl GuardTable {
             return Vec::new();
         };
         let was = g.fin.fin & units;
-        end_final(c, g, units);
+        end_final(c, g, units, EndWhy::Check);
         if was == 0 || g.protect != Protect::WriteGuard {
             return Vec::new();
         }
