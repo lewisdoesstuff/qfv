@@ -1482,6 +1482,12 @@ pub(crate) fn record_vk_ecl(entry_ns: u64, sync_ns: u64, submit_ns: u64) {
 }
 
 pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    // `VICTORY_VK_FRAME_TRACE=1`: the title's time in its submit calls.
+    #[cfg(windows)]
+    let _trace = {
+        crate::frame_trace::add(crate::frame_trace::G::TitleEcls, 1);
+        crate::frame_trace::Timer::new(crate::frame_trace::G::TitleEclNs)
+    };
     // T3.6: the submitting thread and the core it runs on (placement).
     #[cfg(windows)]
     crate::placement::note_submit();
@@ -2000,6 +2006,7 @@ pub(crate) extern "system" fn present(
             presenting.elapsed().as_micros() as u64,
         );
         crate::framelog::frame();
+        crate::frame_trace::presented(presenting.elapsed().as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
         crate::fence::pace::frame();
         // `VICTORY_AB`: the next phase may begin (switches flip here); in

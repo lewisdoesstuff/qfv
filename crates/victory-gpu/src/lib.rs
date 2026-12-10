@@ -452,6 +452,9 @@ mod fill_marks;
 mod fpsbox;
 // `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
 pub mod frame;
+/// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.
+#[cfg(windows)]
+pub(crate) mod frame_trace;
 #[cfg(windows)]
 pub mod framelog;
 mod front_cache;

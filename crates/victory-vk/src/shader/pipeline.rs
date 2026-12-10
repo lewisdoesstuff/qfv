@@ -1303,6 +1303,7 @@ impl CompilePool {
             if !slot.recreating.swap(true, Ordering::AcqRel)
                 && let Some(spec) = slot.recreate.get()
             {
+                crate::pace::add(crate::pace::P::PipeRecreated, 1);
                 match spec.clone() {
                     RecreateSpec::Compute(j) => self.shared.enqueue_urgent(Job::Compute(j)),
                     RecreateSpec::MonolithicGfx(j) => self.shared.enqueue_urgent(Job::Graphics(j)),
@@ -1343,6 +1344,12 @@ impl CompilePool {
     /// plus idle GPL libraries once all graphics links and fast pipelines
     /// have retired (`VICTORY_VK_TRIM_PIPELINES=0` disables).
     pub fn on_frame(&self, frame: u64) {
+        let t0 = std::time::Instant::now();
+        self.on_frame_inner(frame);
+        crate::pace::add_since(crate::pace::P::PipeOnFrameNs, t0);
+    }
+
+    fn on_frame_inner(&self, frame: u64) {
         static CFG: OnceLock<(bool, u64)> = OnceLock::new();
         let &(trim_on, retire_frames) = CFG.get_or_init(|| {
             let on = std::env::var("VICTORY_VK_TRIM_PIPELINES").map_or(true, |v| v.trim() != "0");
@@ -1452,6 +1459,8 @@ impl CompilePool {
                 lock(&sh.retire_fast).extend(to_retire);
             }
         }
+        crate::pace::add(crate::pace::P::PipeDestroyed, due_fast.len() as u64);
+        crate::pace::add(crate::pace::P::PipeEvicted, newly_evicted);
         if !due_fast.is_empty() || !due_libs.is_empty() || newly_evicted > 0 {
             let tf = sh
                 .trimmed_fast

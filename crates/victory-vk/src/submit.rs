@@ -77,7 +77,7 @@
 //!   order.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ash::vk;
@@ -473,6 +473,58 @@ pub struct SubmitDeps {
     pub slab: Arc<FenceSlab>,
     pub read: TitleRead,
     pub on_release: Option<ReleaseHook>,
+}
+
+/// The present gate's longest wait for a flip's blit, then the present goes
+/// anyway.
+const PRESENT_GATE_NS: u64 = 100_000_000;
+
+/// `VICTORY_VK_PRESENT_GATE` (off by default; `=1` on, a diagnostic: run
+/// 1866 showed no gain, the stall moves to the hand-off): before
+/// `vkQueuePresentKHR`, wait for the card to run the flip's blit
+/// ([`Shared::queue_present_on`]). victory-gpu sets it every frame (the
+/// in-run A/B flips it); unset, the environment's.
+static PRESENT_GATE: AtomicU8 = AtomicU8::new(2);
+
+/// Sets the present gate (see [`PRESENT_GATE`]).
+pub fn set_present_gate(on: bool) {
+    PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// `VICTORY_VK_PRESENT_SKIP` (off by default; `=1` on, a diagnostic only:
+/// run 1866 skipped 12-21% of flips for no frame-time gain): a flip that finds
+/// the previous present still in the driver is skipped
+/// (`Backend::present`). Set every frame by victory-gpu, as the gate.
+static PRESENT_SKIP: AtomicU8 = AtomicU8::new(2);
+
+/// Sets the present skip (see [`PRESENT_SKIP`]).
+pub fn set_present_skip(on: bool) {
+    PRESENT_SKIP.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// Whether the present skip is on (see [`PRESENT_SKIP`]).
+pub fn present_skip() -> bool {
+    match PRESENT_SKIP.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("VICTORY_VK_PRESENT_SKIP").is_ok_and(|v| v != "0");
+            PRESENT_SKIP.store(u8::from(on), Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+fn present_gate() -> bool {
+    match PRESENT_GATE.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("VICTORY_VK_PRESENT_GATE").is_ok_and(|v| v != "0");
+            PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Sub-phase ns totals (10 s): `[on_release_hook, vk_queue_submit2, mem_after,
@@ -963,10 +1015,25 @@ impl Shared {
         // swapchain and the semaphore are live (`Backend::present` re-makes or
         // drops a swapchain only once its flips have passed), and `info` and
         // its arrays outlive the call.
+        // Frame pacing (12-09): the present gate. NVIDIA's
+        // `vkQueuePresentKHR` blocks, every few frames, until the card has
+        // run the flip (13-28 ms, runs 1854/1857), and while it does the
+        // driver holds `vkQueueSubmit2` on the submit thread too: the
+        // title's next lists wait, the card goes idle, and the frame is
+        // 13-29 ms long. Waiting for the blit here first (no driver lock
+        // held) leaves the present nothing to block on.
+        if present_gate() && op.value != 0 {
+            let t_gate = std::time::Instant::now();
+            let _ = self.tl[qi].wait(&self.dev, op.value, PRESENT_GATE_NS)?;
+            crate::pace::add_since(crate::pace::P::PresentGateNs, t_gate);
+        }
         let sent_last = self.tl[qi].completed(&self.dev).unwrap_or(0);
         let t_khr = std::time::Instant::now();
         let res = unsafe { fns.queue_present(queue, &info) };
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);
+        crate::pace::add(crate::pace::P::PresKhrCalls, 1);
+        crate::pace::shown();
         let after_khr = self.tl[qi].completed(&self.dev).unwrap_or(0);
         PRES_GPU_DIAG[0].fetch_add(1, Ordering::Relaxed);
         if after_khr > sent_last {
@@ -1333,6 +1400,7 @@ impl Shared {
                 prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
             binds_at = p.binds_at;
             prepared = Some(p);
         }
@@ -1521,13 +1589,13 @@ impl Shared {
             // M3: lock wait (a present in the driver holds `gfx_queue`)
             // against the driver call.
             let t_call = std::time::Instant::now();
-            QSUB_LOCK_NS.fetch_add(
-                t_call.duration_since(t_qsub).as_nanos() as u64,
-                Ordering::Relaxed,
-            );
+            let lock_ns = t_call.duration_since(t_qsub).as_nanos() as u64;
+            QSUB_LOCK_NS.fetch_add(lock_ns, Ordering::Relaxed);
+            crate::pace::add(crate::pace::P::QsubLockNs, lock_ns);
             // SAFETY: as above (the queue's lock is held).
             let r = unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) };
             QSUB_CALL_NS.fetch_add(t_call.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::pace::add_since(crate::pace::P::QsubCallNs, t_call);
             r.map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1543,7 +1611,9 @@ impl Shared {
             if let Work::Present { id } = p.item.work
                 && let Some(op) = st.presents.remove(&id)
             {
-                flips.push((qi, op));
+                // The value the flip's blit signals (the present gate).
+                let value = p.item.value;
+                flips.push((qi, crate::device::present::PresentOp { value, ..op }));
             }
         }
         let did_mem = prepared.is_some();
@@ -2606,6 +2676,18 @@ mod tests {
     use super::*;
     use crate::list::ValueWrite;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Frame pacing (12-09): the present gate and skip follow what the glue
+    // sets each frame (the in-run A/B), whatever the environment said.
+    #[test]
+    fn vk_cpu_present_gate_and_skip_follow_the_glue() {
+        set_present_gate(false);
+        set_present_skip(false);
+        assert!(!present_gate() && !present_skip());
+        set_present_gate(true);
+        set_present_skip(true);
+        assert!(present_gate() && present_skip());
+    }
 
     // vk-lead 12-02: the wait check (`given`): a wait on a value Vulkan has is fine; one beyond
     // it (rung 0.5's deadlock shape) is caught in debug builds.

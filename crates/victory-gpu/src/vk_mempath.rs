@@ -149,6 +149,12 @@ pub(crate) fn log_line(reason: &str) {
         card_base_at_retire = victory_vk::mem::cardbase::COUNTS[1].load(Relaxed),
         card_base_at_copyback = victory_vk::mem::cardbase::COUNTS[2].load(Relaxed),
         card_base_failed = victory_vk::mem::cardbase::COUNTS[3].load(Relaxed),
+        card_base_stock = %format_args!(
+            "taken={} kept={} made={}",
+            victory_vk::mem::cardbase::STOCK_COUNTS[0].load(Relaxed),
+            victory_vk::mem::cardbase::STOCK_COUNTS[1].load(Relaxed),
+            victory_vk::mem::cardbase::STOCK_COUNTS[2].load(Relaxed)
+        ),
         cb_verify_changed = victory_vk::mem::copyback::VERIFY_WORDS[0].load(Relaxed),
         cb_verify_ptr_lost = victory_vk::mem::copyback::VERIFY_WORDS[1].load(Relaxed),
         claim_audit_pages = victory_vk::mem::release::CLAIM_AUDIT[0].load(Relaxed),
