@@ -26,10 +26,11 @@
 
 use super::*;
 
-/// `VICTORY_VK_RES_SKIP_RETIRABLE` (off by default; flippable in an in-run
-/// A/B).
+/// `VICTORY_VK_RES_SKIP_RETIRABLE` (on, `=0` off; flippable in an in-run
+/// A/B). With `VICTORY_VK_TEX_RETIRE_PARTIAL` (run 1985, A/B by lap):
+/// house-fast-l -2.9 ms mean, house-fast-r even; superseded shrinks 0.
 pub(super) fn on() -> bool {
-    crate::toggled!("VICTORY_VK_RES_SKIP_RETIRABLE")
+    crate::toggled!("VICTORY_VK_RES_SKIP_RETIRABLE", on)
 }
 
 /// Superseded shrinks left out of the list (3b), all time.

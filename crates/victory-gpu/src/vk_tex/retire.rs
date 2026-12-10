@@ -82,8 +82,11 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").is_ok_and(|v| v == "1"))
 }
 
-/// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; off by
-/// default, flippable in an in-run A/B): a superseded texture newer ones
+/// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`
+/// off, flippable in an in-run A/B; run 1985's A/B by lap with
+/// `VICTORY_VK_RES_SKIP_RETIRABLE`: house-fast-l -2.9 ms mean, -12.7 p99,
+/// house-fast-r even; run 1982: residency_ms ~1.2 s / 10 s from ~2.4,
+/// swaps begun ~1.6k / 10 s from ~5.2k, picture clean): a superseded texture newer ones
 /// cover only in part is a candidate too (every other condition the same).
 /// Run 1978 (house-pan): the ~4,300 superseded shrinks a 10 s that the
 /// residency step began on the title entries (an image made, the kept levels
@@ -93,7 +96,7 @@ pub(super) fn on() -> bool {
 /// texture covers still holds the old bytes, the rest is the newer ones'
 /// (D3D12's rule for an overlapped placed resource).
 pub(super) fn partial_on() -> bool {
-    crate::toggled!("VICTORY_VK_TEX_RETIRE_PARTIAL")
+    crate::toggled!("VICTORY_VK_TEX_RETIRE_PARTIAL", on)
 }
 
 /// `VICTORY_VK_TEX_RETIRE_FRAMES` (default 12, was 600): the least age of
