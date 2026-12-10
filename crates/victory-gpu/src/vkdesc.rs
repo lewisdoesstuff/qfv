@@ -3736,6 +3736,7 @@ struct CopyScratch {
     named: Vec<(TexKey, u64)>,
     noted: Vec<Option<vk::Image>>,
     saved: Vec<(u8, u64)>,
+    pins: Vec<Range>,
 }
 
 impl CopyScratch {
@@ -3746,6 +3747,7 @@ impl CopyScratch {
             named: Vec::new(),
             noted: Vec::new(),
             saved: Vec::new(),
+            pins: Vec::new(),
         }
     }
 
@@ -3764,7 +3766,52 @@ impl CopyScratch {
         clear(&mut self.named);
         clear(&mut self.noted);
         clear(&mut self.saved);
+        clear(&mut self.pins);
     }
+}
+
+/// Takes out of both lists every range found in each (as a multiset: one
+/// pin cancels one unpin of the same range). What is left pins and unpins
+/// to the same page counts as the whole lists did; the remaining order is
+/// sorted, which no caller relies on.
+fn cancel_pin_pairs(pins: &mut Vec<Range>, unpins: &mut Vec<Range>) {
+    if pins.is_empty() || unpins.is_empty() {
+        return;
+    }
+    pins.sort_unstable();
+    unpins.sort_unstable();
+    let (mut i, mut j) = (0, 0);
+    let (mut pk, mut uk) = (0, 0);
+    while i < pins.len() && j < unpins.len() {
+        match pins[i].cmp(&unpins[j]) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                pins[pk] = pins[i];
+                pk += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                unpins[uk] = unpins[j];
+                uk += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < pins.len() {
+        pins[pk] = pins[i];
+        pk += 1;
+        i += 1;
+    }
+    while j < unpins.len() {
+        unpins[uk] = unpins[j];
+        uk += 1;
+        j += 1;
+    }
+    pins.truncate(pk);
+    unpins.truncate(uk);
 }
 
 std::thread_local! {
@@ -5444,12 +5491,18 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     }
     crate::vk_tex::sparse_dup::copy_stamps(to, from, count_);
     // The copies name their ranges again; what they replaced is let go of.
-    for slot in to..to + count_ {
-        if let Some(r) = b.heap.title_of(slot) {
-            b.engine.pin(r);
-        }
+    // vk-desc-sync-fast: a range both pinned and let go (a copy over slots
+    // that named the same ranges, as a table copied to the same place each
+    // frame) is neither: every page's pin count ends the same and never
+    // drops on the way (pins first, then unpins, as before).
+    let pins = &mut sc.pins;
+    pins.extend((to..to + count_).filter_map(|slot| b.heap.title_of(slot)));
+    let mut unpins = old;
+    cancel_pin_pairs(pins, &mut unpins);
+    for &r in pins.iter() {
+        b.engine.pin(r);
     }
-    for r in old {
+    for r in unpins {
         b.engine.unpin(r);
     }
     b.strides.copy_slots(to, from, count_);
@@ -7528,6 +7581,30 @@ mod tests {
         // The same texture of a key the map knows as waiting (id 0): its
         // slots are counted as names, so the texture's own write is not new.
         assert!(!rev.set(21, named(0xc0, 5, Some(8), false)));
+    }
+
+    /// vk-desc-sync-fast: a copy's pins and unpins cancel as multisets; the
+    /// pages' net counts are those of the whole lists.
+    #[test]
+    fn vk_cpu_copy_pins_cancel_their_unpins_as_multisets() {
+        let r = |s: u64, e: u64| Range { start: s, end: e };
+        let mut pins = vec![r(0, 64), r(128, 256), r(0, 64), r(512, 600)];
+        let mut unpins = vec![r(0, 64), r(300, 400), r(512, 600), r(512, 600)];
+        let net = |p: &[Range], u: &[Range]| {
+            let mut m = std::collections::BTreeMap::<Range, i32>::new();
+            p.iter().for_each(|x| *m.entry(*x).or_default() += 1);
+            u.iter().for_each(|x| *m.entry(*x).or_default() -= 1);
+            m.retain(|_, v| *v != 0);
+            m
+        };
+        let before = net(&pins, &unpins);
+        cancel_pin_pairs(&mut pins, &mut unpins);
+        assert_eq!(net(&pins, &unpins), before);
+        assert_eq!(pins, vec![r(0, 64), r(128, 256)]);
+        assert_eq!(unpins, vec![r(300, 400), r(512, 600)]);
+        let (mut p, mut u) = (vec![r(1, 2)], vec![]);
+        cancel_pin_pairs(&mut p, &mut u);
+        assert_eq!((p, u), (vec![r(1, 2)], vec![]));
     }
 
     /// WP-M28: a copy reports the textures it names for the first time. A
