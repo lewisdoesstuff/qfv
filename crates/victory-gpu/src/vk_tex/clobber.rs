@@ -40,7 +40,7 @@
 //! other subresources stay live.
 //!
 //! The classification also runs without the switch (`VICTORY_VK_TEX_
-//! CLOBBER_DIAG`, on; `=0` off) for the `vk tex clobber 10s` line: the bytes
+//! CLOBBER_DIAG=1`) for the `vk tex clobber 10s` line: the bytes
 //! asked of superseded textures split by cover, first or repeat, newer count,
 //! and what the rule skipped.
 
@@ -52,9 +52,10 @@ pub(super) fn skip_on() -> bool {
     crate::toggled!("VICTORY_VK_TEX_SKIP_CLOBBERED")
 }
 
-/// `VICTORY_VK_TEX_CLOBBER_DIAG` (on; `=0` off): classify without skipping.
+/// `VICTORY_VK_TEX_CLOBBER_DIAG` (off; `=1` on): classify without skipping
+/// (run 1978: ~0.6 s of the walk's threads a 10 s).
 pub(super) fn diag_on() -> bool {
-    crate::toggled!("VICTORY_VK_TEX_CLOBBER_DIAG", on)
+    crate::toggled!("VICTORY_VK_TEX_CLOBBER_DIAG")
 }
 
 /// Newer textures with more subresources than this are not walked (an

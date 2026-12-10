@@ -4126,7 +4126,7 @@ impl Textures {
                     })
                     .filter(|(a, it)| {
                         let retirable = skip_retirable
-                            && it.covered
+                            && (it.covered || retire::partial_on())
                             && a.sampled_only
                             && matches!(a.key(), TexKey::Resource(_));
                         skipped += u64::from(retirable);
@@ -5576,7 +5576,9 @@ impl Textures {
         };
         self.counts.hook_uploads.fetch_add(1, Relaxed);
         let done: Vec<u32> = subs.iter().copied().filter(|s| !rest.contains(s)).collect();
-        if clobber::diag_or_skip() && !done.is_empty() {
+        // Kept whatever the switch says: an A/B that turns the rule on finds
+        // the images' fills already known.
+        if !done.is_empty() {
             lock(&cur.filled).extend(done.iter().copied());
         }
         after_upload(

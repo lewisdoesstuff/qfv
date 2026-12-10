@@ -62,6 +62,23 @@ fn retire_candidates_follow_the_audit_figures() {
     let mut items = [item(1, true, Some(0), None), item(2, false, Some(0), None)];
     items[0].covered = false;
     assert!(crate::vk_tex::retire::candidates_with(&live, &items, 1000, 600, 10).is_empty());
+    // vk-tex-super-and-res-opt (`VICTORY_VK_TEX_RETIRE_PARTIAL`): partly
+    // covered is enough; a slot still keeps it, and not superseded is never.
+    assert_eq!(
+        ids(crate::vk_tex::retire::candidates_partial(
+            &live, &items, 1000, 600, 10, true
+        )),
+        vec![old.texture_id()]
+    );
+    items[0].slots = Some(1);
+    assert!(
+        crate::vk_tex::retire::candidates_partial(&live, &items, 1000, 600, 10, true).is_empty()
+    );
+    items[0].slots = Some(0);
+    items[0].superseded = false;
+    assert!(
+        crate::vk_tex::retire::candidates_partial(&live, &items, 1000, 600, 10, true).is_empty()
+    );
     // A copy source: not a candidate.
     old.copy_src.store(true, Relaxed);
     let items = [item(1, true, Some(0), None), item(2, false, Some(0), None)];

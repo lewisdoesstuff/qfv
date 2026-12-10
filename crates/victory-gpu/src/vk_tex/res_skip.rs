@@ -52,7 +52,7 @@ pub(super) fn retirable(t: &VkTexture) -> bool {
         && t.sampled_only
         && matches!(t.key(), TexKey::Resource(_))
         && t.superseded_unslotted.load(Relaxed)
-        && t.covered_whole.load(Relaxed)
+        && (t.covered_whole.load(Relaxed) || retire::partial_on())
         && !t.copy_src.load(Relaxed)
 }
 
