@@ -12,7 +12,7 @@
 //! later). `VICTORY_VK_CARD_BASE=0` turns it off.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
@@ -47,20 +47,130 @@ unsafe impl Sync for CardBase {}
 
 impl Drop for CardBase {
     fn drop(&mut self) {
-        // The host-buffer books (`Device::free` keeps them; this frees
-        // directly). Main 12-04: without it "other mapped host buffers" read
-        // as a 6 GB leak (runs 1300-1305).
-        if !self.buf.mapped.is_null() {
-            crate::mem::hostmem::host_buf(self.buf.size, false);
-            crate::mem::hostmem::host_buf_site(self.buf.buffer, self.buf.size, None);
+        // The last holder is the release's retire closure, which runs after
+        // its epoch (see `register`), so the card is done with the buffer:
+        // it may go back to the stock for the next release.
+        let b = crate::device::Buf {
+            buffer: self.buf.buffer,
+            memory: self.buf.memory,
+            mapped: self.buf.mapped,
+            address: self.buf.address,
+            size: self.buf.size,
+        };
+        if let Some(b) = keep(b) {
+            free_buf(&self.device, &b);
         }
-        crate::vram::sys_freed(self.buf.memory);
-        // SAFETY: the last holder is the release's retire closure, which runs
-        // after its epoch (see `register`), so the card is done with it.
-        unsafe {
-            self.device.destroy_buffer(self.buf.buffer, None);
-            self.device.free_memory(self.buf.memory, None);
+    }
+}
+
+/// Frees a card-base buffer (no stock).
+fn free_buf(device: &ash::Device, b: &crate::device::Buf) {
+    // The host-buffer books (`Device::free` keeps them; this frees
+    // directly). Main 12-04: without it "other mapped host buffers" read
+    // as a 6 GB leak (runs 1300-1305).
+    if !b.mapped.is_null() {
+        crate::mem::hostmem::host_buf(b.size, false);
+        crate::mem::hostmem::host_buf_site(b.buffer, b.size, None);
+    }
+    crate::vram::sys_freed(b.memory);
+    // SAFETY: the card is done with it (a retired or stocked buffer).
+    unsafe {
+        device.destroy_buffer(b.buffer, None);
+        device.free_memory(b.memory, None);
+    }
+}
+
+/// `VICTORY_VK_CARD_BASE_STOCK` (on by default; `=0` off). Frame pacing
+/// (WPR of run 1866): each release with claims made its card base with
+/// `vkAllocateMemory` and freed it at the retire, ~36 a second in a still
+/// scene. Each was a paging packet, a page-table update and a commitment
+/// change in VidMm, beside the submit worker's and the present's
+/// submissions. The stock keeps finished buffers (power-of-two sizes, at
+/// most [`STOCK_MAX`] of them and [`STOCK_BYTES`]) for the next releases.
+/// victory-gpu sets it every frame (the in-run A/B flips it); unset, the
+/// environment's.
+static STOCK_ON: AtomicU8 = AtomicU8::new(2);
+
+/// Sets the card-base stock (see [`STOCK_ON`]).
+pub fn set_stock(on: bool) {
+    STOCK_ON.store(u8::from(on), Ordering::Relaxed);
+}
+
+fn stock_on() -> bool {
+    match STOCK_ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("VICTORY_VK_CARD_BASE_STOCK").as_deref() != Ok("0");
+            STOCK_ON.store(u8::from(on), Ordering::Relaxed);
+            on
         }
+    }
+}
+
+/// Kept buffers at most.
+const STOCK_MAX: usize = 8;
+/// Kept bytes at most; a buffer above half of it is never kept.
+const STOCK_BYTES: u64 = 64 << 20;
+/// The smallest stocked size.
+const STOCK_MIN: u64 = 256 << 10;
+
+static STOCK: Mutex<Vec<crate::device::Buf>> = Mutex::new(Vec::new());
+/// All time: buffers taken from the stock, kept, and made.
+pub static STOCK_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The size a stocked buffer for `need` bytes is made with: the next power
+/// of two (at least [`STOCK_MIN`]), or `need` itself when too big to keep.
+fn stock_size(need: u64) -> u64 {
+    let r = need.next_power_of_two().max(STOCK_MIN);
+    if r > STOCK_BYTES / 2 { need } else { r }
+}
+
+/// The index of the smallest of `sizes` at least `need`, and at most four
+/// times its stocked size (a big buffer stays for a big release).
+fn stock_pick(sizes: impl Iterator<Item = u64>, need: u64) -> Option<usize> {
+    let most = stock_size(need).saturating_mul(4);
+    sizes
+        .enumerate()
+        .filter(|&(_, s)| s >= need && s <= most)
+        .min_by_key(|&(_, s)| s)
+        .map(|(i, _)| i)
+}
+
+/// Whether a buffer of `size` joins a stock holding `held` (count, bytes).
+fn stock_takes(held: (usize, u64), size: u64) -> bool {
+    size <= STOCK_BYTES / 2 && held.0 < STOCK_MAX && held.1 + size <= STOCK_BYTES
+}
+
+/// A kept buffer of at least `need` bytes.
+fn take(need: u64) -> Option<crate::device::Buf> {
+    let mut g = STOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let i = stock_pick(g.iter().map(|b| b.size), need)?;
+    STOCK_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    Some(g.swap_remove(i))
+}
+
+/// Keeps `b` when the stock is on and has room; otherwise hands it back to
+/// be freed.
+fn keep(b: crate::device::Buf) -> Option<crate::device::Buf> {
+    if !stock_on() {
+        return Some(b);
+    }
+    let mut g = STOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = (g.len(), g.iter().map(|b| b.size).sum::<u64>());
+    if !stock_takes(held, b.size) {
+        return Some(b);
+    }
+    STOCK_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    g.push(b);
+    None
+}
+
+/// With the stock off (the in-run A/B): frees what it kept.
+fn drain_stock(device: &ash::Device) {
+    let all = std::mem::take(&mut *STOCK.lock().unwrap_or_else(PoisonError::into_inner));
+    for b in &all {
+        free_buf(device, b);
     }
 }
 
@@ -119,12 +229,25 @@ pub(crate) fn make(
     }
     pages.sort_unstable_by_key(|p| p.0);
     pages.dedup_by_key(|p| p.0);
-    let size = pages.len() as u64 * PAGE;
-    let usage = vk::BufferUsageFlags::TRANSFER_DST;
-    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    let buf = dev
-        .buffer(size, usage, host | vk::MemoryPropertyFlags::HOST_CACHED)
-        .or_else(|_| dev.buffer(size, usage, host));
+    let need = pages.len() as u64 * PAGE;
+    let stocked = if stock_on() {
+        take(need)
+    } else {
+        drain_stock(&dev.device);
+        None
+    };
+    let buf = match stocked {
+        Some(b) => Ok(b),
+        None => {
+            let size = if stock_on() { stock_size(need) } else { need };
+            let usage = vk::BufferUsageFlags::TRANSFER_DST;
+            let host =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            STOCK_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            dev.buffer(size, usage, host | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|_| dev.buffer(size, usage, host))
+        }
+    };
     let Ok(buf) = buf else {
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -201,4 +324,37 @@ fn keep_bytes(b: &CardBase, i: usize, p: PhysPage) {
 pub(crate) fn base_bytes(p: PhysPage) -> Option<Box<[u8]>> {
     let g = BYTES.lock().unwrap_or_else(PoisonError::into_inner);
     g.as_ref()?.get(&p).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_cpu_card_base_stock_sizes_round_up_and_big_ones_stay_exact() {
+        assert_eq!(stock_size(PAGE), STOCK_MIN);
+        assert_eq!(stock_size(5 * PAGE), 512 << 10);
+        assert_eq!(stock_size(STOCK_BYTES / 2), STOCK_BYTES / 2);
+        let big = STOCK_BYTES / 2 + PAGE;
+        assert_eq!(stock_size(big), big);
+    }
+
+    #[test]
+    fn vk_cpu_card_base_stock_picks_the_smallest_fit_not_a_far_bigger_one() {
+        let sizes = [1 << 20, 256 << 10, 8 << 20, 512 << 10];
+        assert_eq!(stock_pick(sizes.into_iter(), 300 << 10), Some(3));
+        assert_eq!(stock_pick(sizes.into_iter(), PAGE), Some(1));
+        assert_eq!(stock_pick(sizes.into_iter(), 2 << 20), Some(2));
+        assert_eq!(stock_pick(sizes.into_iter(), 9 << 20), None);
+        // 8 MB is more than four times 1 MB's stocked size.
+        assert_eq!(stock_pick([8u64 << 20].into_iter(), 1 << 20), None);
+    }
+
+    #[test]
+    fn vk_cpu_card_base_stock_holds_at_most_its_count_and_bytes() {
+        assert!(stock_takes((0, 0), 1 << 20));
+        assert!(!stock_takes((STOCK_MAX, 0), 1 << 20));
+        assert!(!stock_takes((1, STOCK_BYTES - (1 << 20) + 1), 1 << 20));
+        assert!(!stock_takes((0, 0), STOCK_BYTES / 2 + 1));
+    }
 }

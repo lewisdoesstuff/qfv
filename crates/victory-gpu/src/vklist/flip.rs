@@ -815,10 +815,12 @@ fn magenta_watch(b: &Backend, frame: u64) {
 /// into the shared draw count first, so the line's draws/frame counts them.
 fn meter_present() {
     static DRAWS_SEEN: AtomicU64 = AtomicU64::new(0);
-    // Frame pacing (12-09): the present gate, read each frame so the in-run
-    // A/B flips it (`VICTORY_VK_PRESENT_GATE`, on by default; `=0` off).
+    // Frame pacing (12-09/12-10): read each frame so the in-run A/B flips
+    // them. The present gate and skip are diagnostics (off; `=1` on); the
+    // card-base stock is on (`VICTORY_VK_CARD_BASE_STOCK=0` off).
     victory_vk::submit::set_present_gate(crate::toggled!("VICTORY_VK_PRESENT_GATE"));
     victory_vk::submit::set_present_skip(crate::toggled!("VICTORY_VK_PRESENT_SKIP"));
+    victory_vk::mem::cardbase::set_stock(crate::toggled!("VICTORY_VK_CARD_BASE_STOCK", on));
     let Some(hwnd) = attached_window() else {
         return;
     };
