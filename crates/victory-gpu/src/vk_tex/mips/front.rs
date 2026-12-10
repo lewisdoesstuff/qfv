@@ -186,14 +186,16 @@ impl At {
     /// As [`At::call1`].
     unsafe fn call3(&self, rva: usize, a: u64, b: u64, c: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "system" fn(u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(self.f(rva)) };
         f(a, b, c)
     }
     /// # Safety
     /// As [`At::call1`].
     unsafe fn call4(&self, rva: usize, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "system" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(self.f(rva)) };
         f(a, b, c, d)
     }
 
@@ -217,9 +219,12 @@ impl At {
         // `tex_mip_file_object_q(file index)` (byte +4), then the read of
         // (file, offset, destination, destination offset, size).
         unsafe {
-            let offset = self.call2(c.file_offset, texinfo as u64, u64::from(entry)).wrapping_add(u64::from(extra));
+            let offset = self
+                .call2(c.file_offset, texinfo as u64, u64::from(entry))
+                .wrapping_add(u64::from(extra));
             let file = self.call1(c.file_object, u64::from(get::<u8>(texinfo + 4)));
-            let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(self.f(c.read));
+            let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(self.f(c.read));
             f(file, offset, destination as u64, 0, u64::from(size));
         }
     }
@@ -228,9 +233,24 @@ impl At {
     /// `wants` is false (the layer answered the change from a texture on the
     /// card, `layer::wants_reads`) no read is made, and that is counted.
     #[allow(clippy::too_many_arguments)]
-    fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
+    fn read_for(
+        &self,
+        handle: u64,
+        wants: bool,
+        texinfo: usize,
+        entry: u32,
+        extra: u32,
+        offset: u32,
+        size: u32,
+    ) {
         if wants {
-            self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
+            self.read(
+                texinfo,
+                entry,
+                extra,
+                layer::read_into(handle, u64::from(offset), u64::from(size)),
+                size,
+            );
         } else {
             layer::not_read(u64::from(size));
         }
@@ -249,7 +269,13 @@ impl At {
     }
     fn slot_set_min_mip(&self, texinfo: usize, first: u32) {
         // SAFETY: `tex_mip_slot_srv_set_min_mip(slot index, first)`.
-        unsafe { self.call2(self.m.calls.slot_set_min_mip, u64::from(get::<u16>(texinfo + 6)), u64::from(first)) };
+        unsafe {
+            self.call2(
+                self.m.calls.slot_set_min_mip,
+                u64::from(get::<u16>(texinfo + 6)),
+                u64::from(first),
+            )
+        };
     }
     /// `tex_create_thunk(owner, desc, cpu 1, mapping 2, placement, bind 8,
     /// gpu 0, clear, packed 0, existing 0)`, placed at `address` with a view
@@ -264,17 +290,38 @@ impl At {
         unsafe {
             let f: extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(self.f(self.m.calls.create_texture));
-            f(owner, class.desc() as u64, 1, 2, placement.at() as u64, 8, 0, clear.at() as u64, 0, 0)
+            f(
+                owner,
+                class.desc() as u64,
+                1,
+                2,
+                placement.at() as u64,
+                8,
+                0,
+                clear.at() as u64,
+                0,
+                0,
+            )
         }
     }
     /// `tex_desc_to_d3d_desc_thunk(out, desc, bind, 1)`.
     fn d3d_desc(&self, out: &mut Block<56>, desc: usize, bind: u16) {
         // SAFETY: the title's description at `desc`; `out` 56 bytes.
-        unsafe { self.call4(self.m.calls.d3d_desc, out.at_mut() as u64, desc as u64, u64::from(bind), 1) };
+        unsafe {
+            self.call4(
+                self.m.calls.d3d_desc,
+                out.at_mut() as u64,
+                desc as u64,
+                u64::from(bind),
+                1,
+            )
+        };
     }
     fn tracked(&self, texture: usize) -> bool {
         // SAFETY: the title's texture and its global.
-        unsafe { get::<u16>(texture + 0x12).wrapping_sub(1) < get::<u16>(self.g(self.m.globals.tracked)) }
+        unsafe {
+            get::<u16>(texture + 0x12).wrapping_sub(1) < get::<u16>(self.g(self.m.globals.tracked))
+        }
     }
     fn class(&self, texinfo: usize) -> Class {
         // SAFETY: the title's texinfo.
@@ -289,18 +336,28 @@ impl At {
     fn content(&self, texinfo: usize) -> Option<layer::Content> {
         // SAFETY: the title's texinfo and its array of file records.
         unsafe {
-            let file = get::<usize>(self.g(self.m.globals.files) + 8 * usize::from(get::<u8>(texinfo + 4)));
+            let file = get::<usize>(
+                self.g(self.m.globals.files) + 8 * usize::from(get::<u8>(texinfo + 4)),
+            );
             if file == 0 {
                 return None;
             }
             let first = get::<usize>(file);
             let index = texinfo.checked_sub(first)? & 0x7_FFFF_FFF8;
-            Some(layer::Content { path: get::<u32>(file + 36), index: (index / 8) as u32 })
+            Some(layer::Content {
+                path: get::<u32>(file + 36),
+                index: (index / 8) as u32,
+            })
         }
     }
     fn slot(&self, texinfo: usize) -> Slot {
         // SAFETY: the title's slot array (a pointer to it) and texinfo.
-        unsafe { Slot(get::<usize>(self.g(self.m.globals.slots)) + 16 * usize::from(get::<u16>(texinfo + 6))) }
+        unsafe {
+            Slot(
+                get::<usize>(self.g(self.m.globals.slots))
+                    + 16 * usize::from(get::<u16>(texinfo + 6)),
+            )
+        }
     }
 }
 
@@ -406,7 +463,11 @@ impl Slot {
     /// 15 (the coarsest only) for none.
     fn shown(self, class: Class) -> u32 {
         let levels = self.requested().min(self.resident());
-        if levels != 0 { class.first(u32::from(levels)) } else { 15 }
+        if levels != 0 {
+            class.first(u32::from(levels))
+        } else {
+            15
+        }
     }
 }
 
@@ -497,7 +558,9 @@ fn warn(kind: Warn, what: impl FnOnce() -> String) {
 /// where it stands): one its callers cannot reach, or one where the title
 /// itself stops at a breakpoint. Said, then the process stops.
 fn unreached(address: u64, what: &str) -> ! {
-    tracing::error!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping");
+    tracing::error!(
+        "mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping"
+    );
     std::process::abort()
 }
 
@@ -515,7 +578,15 @@ fn small(size: u32) -> bool {
 
 /// A handle for the class's texture at `texinfo`: `kind`, from level entry
 /// `first`, of `size` bytes asked; `hash` the texinfo's name hash.
-fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: u32, hash: u64) -> u64 {
+fn hand_out(
+    t: &At,
+    kind: Kind,
+    texinfo: usize,
+    class: Class,
+    first: u32,
+    size: u32,
+    hash: u64,
+) -> u64 {
     let mut desc = Block::<56>::new();
     t.d3d_desc(&mut desc, class.desc(), 8);
     let cpu_read = hash == t.m.globals.readback_hash;
@@ -527,8 +598,15 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     // writer reads them from the texture's copy.
     let d = class.desc();
     // SAFETY: the class entry's description.
-    let (array, dim, levels, flags12, flags13) =
-        unsafe { (get::<u16>(d + 4), get::<u8>(d + 6), get::<u8>(d + 0xA), get::<u8>(d + 0xC), get::<i8>(d + 0xD)) };
+    let (array, dim, levels, flags12, flags13) = unsafe {
+        (
+            get::<u16>(d + 4),
+            get::<u8>(d + 6),
+            get::<u8>(d + 0xA),
+            get::<u8>(d + 0xC),
+            get::<i8>(d + 0xD),
+        )
+    };
     let shifted = kind == Kind::Whole
         && dim == 2
         && array < 7
@@ -549,17 +627,31 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
+        CPU_READ
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle);
     }
     handle
 }
 
 /// A whole handle of `size` (rounded) bytes, counted: a small one at its
 /// size into `counter`.
-fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
+fn hand_out_whole(
+    t: &At,
+    texinfo: usize,
+    class: Class,
+    first: u32,
+    size: u32,
+    hash: u64,
+    counter: &mut i32,
+) -> u64 {
     let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
+        SMALL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
     handle
@@ -570,20 +662,32 @@ fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, h
 /// not.
 fn release_whole(handle: u64, size: u32) -> Option<u32> {
     if !layer::is_handle(handle) {
-        warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
+        warn(Warn::NotHandle, || {
+            format!("a whole range given back is no handle ({handle:#x})")
+        });
         return None;
     }
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    let counted = SMALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
+    CPU_READ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
     layer::release(handle);
     match counted {
         Some(bytes) if bytes != size => {
-            warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
+            warn(Warn::SmallCount, || {
+                format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}")
+            });
             Some(bytes)
         }
         Some(bytes) => Some(bytes),
         None if small(size) => {
-            warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was not counted"));
+            warn(Warn::SmallCount, || {
+                format!("a small handle given back at {size:#x} bytes was not counted")
+            });
             Some(size)
         }
         None => None,
@@ -593,10 +697,15 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
 /// Releases an in-place handle.
 fn release_in_place(handle: u64) {
     if !layer::is_handle(handle) {
-        warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
+        warn(Warn::NotHandle, || {
+            format!("an in-place range given back is no handle ({handle:#x})")
+        });
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    CPU_READ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
     layer::release(handle);
 }
 
@@ -605,7 +714,9 @@ fn set_levels(handle: u64, first: u32) {
     if layer::is_handle(handle) {
         layer::set_levels(handle, first);
     } else {
-        warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        warn(Warn::NotHandle, || {
+            format!("an in-place texture's memory is no handle ({handle:#x})")
+        });
     }
 }
 
@@ -667,11 +778,27 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         let first = class.first(w);
                         let bytes = u32::from(class.pages(first)) << 12;
                         let size = t.round_size(bytes);
-                        let handle = hand_out_whole(t, texinfo, class, first, size, t.name_hash(texinfo), &mut counter);
+                        let handle = hand_out_whole(
+                            t,
+                            texinfo,
+                            class,
+                            first,
+                            size,
+                            t.name_hash(texinfo),
+                            &mut counter,
+                        );
                         entry.set_memory(handle);
                         // 0x140122F1B (none for a set the layer has on
                         // the card)
-                        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
+                        t.read_for(
+                            handle,
+                            layer::wants_reads(handle),
+                            texinfo,
+                            first,
+                            0,
+                            0,
+                            bytes,
+                        );
                         layer::issued(handle);
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
@@ -680,14 +807,30 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         let texture = if n >= w {
                             // 0x140123043: the first residency, whole.
                             let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
-                            fresh_range(t, texinfo, class.first(w), size, class.size(), &mut counter)
+                            fresh_range(
+                                t,
+                                texinfo,
+                                class.first(w),
+                                size,
+                                class.size(),
+                                &mut counter,
+                            )
                         } else {
                             // 0x140122F52: the first residency, in place. The
                             // title placed the texture at its range plus
                             // class+48; nothing is added to a handle.
                             let hash = t.name_hash(texinfo);
-                            let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
-                            let view = u64::from(class.size().wrapping_sub(u32::from(class.base())));
+                            let handle = hand_out(
+                                t,
+                                Kind::InPlace,
+                                texinfo,
+                                class,
+                                class.first(w),
+                                class.size(),
+                                hash,
+                            );
+                            let view =
+                                u64::from(class.size().wrapping_sub(u32::from(class.base())));
                             // 0x140122FF3
                             t.create_texture(hash, class, handle, view)
                         };
@@ -698,12 +841,28 @@ extern "system" fn residency_update(job: u64) -> u64 {
                     } else if n >= w {
                         // 0x140123015: whole -> whole.
                         let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
-                        let handle = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
+                        let handle = hand_out_whole(
+                            t,
+                            texinfo,
+                            class,
+                            class.first(w),
+                            size,
+                            t.name_hash(texinfo),
+                            &mut counter,
+                        );
                         entry.set_memory(handle);
                     } else if n >= cur {
                         // 0x140122E62: whole -> in place.
                         let hash = t.name_hash(texinfo);
-                        let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
+                        let handle = hand_out(
+                            t,
+                            Kind::InPlace,
+                            texinfo,
+                            class,
+                            class.first(w),
+                            class.size(),
+                            hash,
+                        );
                         entry.set_memory(handle);
                     }
                     // 0x14012306D (in place -> in place: the memory as it is).
@@ -720,14 +879,20 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // 0x14012308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_release(
+            (i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64,
+        );
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
         put::<usize>(job, 0);
         let reading = t.g(t.m.globals.jobs_reading);
         let tail = t.g(t.m.globals.jobs_reading_tail);
-        let last = if get::<usize>(reading) != 0 { get::<usize>(tail) } else { reading };
+        let last = if get::<usize>(reading) != 0 {
+            get::<usize>(tail)
+        } else {
+            reading
+        };
         put::<usize>(last, job);
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
@@ -800,7 +965,15 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
         // 0x1443C4BD8
-        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
+        t.read_for(
+            handle,
+            layer::wants_reads(handle),
+            texinfo,
+            first,
+            0,
+            0,
+            bytes,
+        );
         layer::issued(handle);
         return;
     }
@@ -826,7 +999,12 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     if slices != 0 {
         let to = u32::from(class.offset(next)) << 12;
         let last = class.first(w);
-        let bytes = u32::from(class.pages(last).wrapping_add(class.offset(last)).wrapping_sub(start)) << 12;
+        let bytes = u32::from(
+            class
+                .pages(last)
+                .wrapping_add(class.offset(last))
+                .wrapping_sub(start),
+        ) << 12;
         if slices == 1 {
             // 0x1443C4A7F: the new levels in one read.
             t.read_for(handle, wants, texinfo, next, 0, to, bytes);
@@ -841,12 +1019,20 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
             let at = class.first(k);
             // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
             // first dword, level entry)`.
-            let level = unsafe { t.call2(t.m.calls.level_bytes, u64::from(get::<u32>(texinfo)), u64::from(at)) } as u32;
+            let level = unsafe {
+                t.call2(
+                    t.m.calls.level_bytes,
+                    u64::from(get::<u32>(texinfo)),
+                    u64::from(at),
+                )
+            } as u32;
             if slices != 0 {
                 let part = level & 0xFFF_0000;
                 let mut from = 0u32;
                 for slice in 0..u32::from(slices) {
-                    let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
+                    let to = u32::from(class.offset(at))
+                        .wrapping_add(slice.wrapping_mul(u32::from(class.stride())))
+                        << 12;
                     // 0x1443C4B41
                     t.read_for(handle, wants, texinfo, at, from, to, part);
                     from = from.wrapping_add(part);
@@ -961,7 +1147,8 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         }
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
         // 0x140121EE7: `xmem_mip_free_gpu_only`; 0x140121F02 the count.
-        if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size)) {
+        if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size))
+        {
             if bytes != 0 {
                 t.pool_release(u64::from(bytes));
             }
@@ -976,7 +1163,9 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
             t.slot_set_min_mip(texinfo, slot.shown(class));
         }
         let at = class.first(entry.cur());
-        let bytes = ((u32::from(class.offset(at)) + u32::from(class.pages(at))) << 12).wrapping_add(0xFFFF) & 0x3FFF_0000;
+        let bytes = ((u32::from(class.offset(at)) + u32::from(class.pages(at))) << 12)
+            .wrapping_add(0xFFFF)
+            & 0x3FFF_0000;
         // 0x140121E56, 0x140121E62: the unmap and the address space's free.
         release_in_place(entry.memory());
         // 0x140121E73
@@ -1001,7 +1190,9 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     }
     // 0x144FD2697
     if !layer::is_handle(old) {
-        warn(Warn::NotHandle, || format!("a releasing job's old memory is no handle ({old:#x})"));
+        warn(Warn::NotHandle, || {
+            format!("a releasing job's old memory is no handle ({old:#x})")
+        });
         return 1;
     }
     u64::from(!layer::reads_pending(old))
@@ -1030,7 +1221,9 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     // 0x144FD2818, 0x144FD2762
     let handle = memory(t.slot(texinfo).texture());
     if !layer::is_handle(handle) {
-        warn(Warn::NotHandle, || format!("a dropping texture's memory is no handle ({handle:#x})"));
+        warn(Warn::NotHandle, || {
+            format!("a dropping texture's memory is no handle ({handle:#x})")
+        });
         return 1;
     }
     u64::from(!layer::reads_pending(handle))
@@ -1110,15 +1303,24 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
         let index = unsafe { get::<u16>(texinfo + 6) };
         let slot = t.slot(texinfo);
         let requested = u32::from(slot.requested());
-        let in_place = if requested != 0 { class.n() < requested } else { class.n() == 0 };
+        let in_place = if requested != 0 {
+            class.n() < requested
+        } else {
+            class.n() == 0
+        };
         if in_place {
             // 0x14516B649
             free_texture_va(texture);
         } else {
             // SAFETY: the title's texinfo; `tex_mip_slot_requested_bytes_q(its
             // first dword, slot index)`.
-            let bytes =
-                unsafe { t.call2(t.m.calls.requested_bytes, u64::from(get::<u32>(texinfo)), u64::from(index)) } as u32;
+            let bytes = unsafe {
+                t.call2(
+                    t.m.calls.requested_bytes,
+                    u64::from(get::<u32>(texinfo)),
+                    u64::from(index),
+                )
+            } as u32;
             let size = t.round_size(bytes);
             // 0x14516B682: `tex_mip_free_fresh_range_q`, of the slot's texture.
             let owner = slot.texture();
@@ -1148,7 +1350,8 @@ fn texture_address(texture: usize) -> u64 {
     unsafe {
         let resource = get::<usize>(texture + 0x20);
         if resource != 0 {
-            let address: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x58));
+            let address: extern "system" fn(usize) -> u64 =
+                std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x58));
             address(resource)
         } else {
             get(texture + 0x18)
@@ -1167,7 +1370,9 @@ extern "system" fn gpu_address(texture: u64) -> u64 {
     let address = texture_address(texture as usize);
     if layer::is_handle(address) && !layer::is_loaded(address) {
         warn(Warn::AddressOfHandle, || {
-            format!("tex_get_gpu_address asked of texture {texture:#x}, whose memory is a handle ({address:#x})")
+            format!(
+                "tex_get_gpu_address asked of texture {texture:#x}, whose memory is a handle ({address:#x})"
+            )
         });
     }
     address
@@ -1184,12 +1389,23 @@ fn placed_view(t: &At, texture: usize, resource: &Block<56>, view: &Block<64>, s
         // SAFETY: the two blocks live through the call; the slot is the
         // view's, then `desc_publish_record(slot, 0)`.
         unsafe {
-            layer::view(resource.at() as *const [u32; 14], view.at() as *const [u32; 16], slot);
+            layer::view(
+                resource.at() as *const [u32; 14],
+                view.at() as *const [u32; 16],
+                slot,
+            );
             t.call2(t.m.calls.publish_record, slot, 0)
         }
     } else {
         // SAFETY: `desc_create_placed_srv(resource desc, view desc, slot)`.
-        unsafe { t.call3(t.m.calls.create_placed_srv, resource.at() as u64, view.at() as u64, slot) }
+        unsafe {
+            t.call3(
+                t.m.calls.create_placed_srv,
+                resource.at() as u64,
+                view.at() as u64,
+                slot,
+            )
+        }
     }
 }
 
@@ -1227,9 +1443,20 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     let p64 = |o: usize| unsafe { get::<u64>(p + o) };
     let mut srv = Block::<40>::new();
     let texture_format = u32::from(tb(0x3F));
-    let mut format = if pb(0x1A) != 0 { u32::from(pb(0x1A)) } else { texture_format };
+    let mut format = if pb(0x1A) != 0 {
+        u32::from(pb(0x1A))
+    } else {
+        texture_format
+    };
     let mapping = p32(0);
-    srv.u32(8, if mapping == 2 { 0x1688 } else { (mapping & 0xFFFF_EFFF) ^ 0x1924 });
+    srv.u32(
+        8,
+        if mapping == 2 {
+            0x1688
+        } else {
+            (mapping & 0xFFFF_EFFF) ^ 0x1924
+        },
+    );
     let c = u32::from(pb(0x18));
     // 0x14501F5AD: the format's plane by params+0x18.
     match texture_format {
@@ -1266,14 +1493,45 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     srv.u32(0, format);
     let f14 = p32(0x14) as f32;
     // SAFETY: as above.
-    let (array, dim, msaa, flags13) = unsafe { (get::<u16>(tex + 0x3C), tb(0x3E), tb(0x41), get::<i8>(tex + 0x45)) };
+    let (array, dim, msaa, flags13) = unsafe {
+        (
+            get::<u16>(tex + 0x3C),
+            tb(0x3E),
+            tb(0x41),
+            get::<i8>(tex + 0x45),
+        )
+    };
     // 0x14501F5F5: the view kind, by params+0x19 or by the texture.
     let kind = match pb(0x19) {
         0 => match dim {
-            1 if msaa != 0 => if array > 1 || flags13 < 0 { 7 } else { 6 },
-            1 => if array > 1 || flags13 < 0 { 5 } else { 4 },
-            0 => if array > 1 || flags13 < 0 { 3 } else { 2 },
-            2 => if array > 6 || flags13 < 0 { 10 } else { 9 },
+            1 if msaa != 0 => {
+                if array > 1 || flags13 < 0 {
+                    7
+                } else {
+                    6
+                }
+            }
+            1 => {
+                if array > 1 || flags13 < 0 {
+                    5
+                } else {
+                    4
+                }
+            }
+            0 => {
+                if array > 1 || flags13 < 0 {
+                    3
+                } else {
+                    2
+                }
+            }
+            2 => {
+                if array > 6 || flags13 < 0 {
+                    10
+                } else {
+                    9
+                }
+            }
             3 => 8,
             _ => return 0,
         },
@@ -1338,13 +1596,24 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         _ => {}
     }
     // 0x14501F664: the alias format's view.
-    let alias = if pb(0x1B) == 1 { u32::from(tb(0x4B)) } else { 0 };
+    let alias = if pb(0x1B) == 1 {
+        u32::from(tb(0x4B))
+    } else {
+        0
+    };
     if alias != 0 {
         srv.u32(0, alias);
     } else if t.tracked(tex) {
         // 0x14501F753: `desc_create_srv(resource, srv, slot)`.
         // SAFETY: the texture's resource object; the block lives through it.
-        unsafe { t.call3(t.m.calls.create_srv, get::<u64>(tex + 0x20), srv.at() as u64, slot) };
+        unsafe {
+            t.call3(
+                t.m.calls.create_srv,
+                get::<u64>(tex + 0x20),
+                srv.at() as u64,
+                slot,
+            )
+        };
         return 1;
     }
     // 0x14501F686
@@ -1359,7 +1628,9 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         unsafe {
             let object = get::<usize>(tex + 0x20);
             if layer::is_handle(get::<u64>(tex + 0x18)) {
-                warn(Warn::ViewOfHandle, || format!("an alias-format view of texture {tex:#x}, whose memory is a handle"));
+                warn(Warn::ViewOfHandle, || {
+                    format!("an alias-format view of texture {tex:#x}, whose memory is a handle")
+                });
             }
             let describe: extern "system" fn(usize, usize) -> u64 =
                 std::mem::transmute(get::<usize>(get::<usize>(object) + 0x50));
@@ -1399,9 +1670,23 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     let mut srv = Block::<40>::new();
     srv.u32(0, format);
     let mode = mode as u32;
-    srv.u32(8, if mode == 2 { 0x1688 } else { (mode & 0xFFFF_EFFF) ^ 0x1924 });
+    srv.u32(
+        8,
+        if mode == 2 {
+            0x1688
+        } else {
+            (mode & 0xFFFF_EFFF) ^ 0x1924
+        },
+    );
     // SAFETY: as above.
-    let (array, dim, flags12, flags13) = unsafe { (get::<u16>(tex + 0x3C), tb(0x3E), tb(0x44), get::<i8>(tex + 0x45)) };
+    let (array, dim, flags12, flags13) = unsafe {
+        (
+            get::<u16>(tex + 0x3C),
+            tb(0x3E),
+            tb(0x44),
+            get::<i8>(tex + 0x45),
+        )
+    };
     let mut shifted = false;
     if (dim < 2 && array >= 2) || (dim == 2 && array >= 7) || flags13 < 0 {
         // 0x144ECC758
@@ -1419,8 +1704,10 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         srv.u32(0x14, levels.wrapping_sub(first));
         srv.u32(0x18, 0);
         // SAFETY: as above.
-        let handle = unsafe { get::<usize>(tex + 0x20) == 0 && layer::is_handle(get::<u64>(tex + 0x18)) };
-        shifted = flags12 & 0x10 == 0 && !t.tracked(tex) && first != levels.wrapping_sub(1) && !handle;
+        let handle =
+            unsafe { get::<usize>(tex + 0x20) == 0 && layer::is_handle(get::<u64>(tex + 0x18)) };
+        shifted =
+            flags12 & 0x10 == 0 && !t.tracked(tex) && first != levels.wrapping_sub(1) && !handle;
     } else if dim == 3 && array >= 2 {
         // 0x144ECC79C
         srv.u32(4, 8);
@@ -1438,7 +1725,14 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     if !shifted && t.tracked(tex) {
         // 0x144ECC7D5
         // SAFETY: the texture's resource object; the block lives through it.
-        return unsafe { t.call3(t.m.calls.create_srv, get::<u64>(tex + 0x20), srv.at() as u64, slot) };
+        return unsafe {
+            t.call3(
+                t.m.calls.create_srv,
+                get::<u64>(tex + 0x20),
+                srv.at() as u64,
+                slot,
+            )
+        };
     }
     if shifted {
         // 0x144ECC6C6: the view from level 0 of a description that starts
@@ -1467,7 +1761,9 @@ static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 fn tls_ready(t: &At) {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: the thread's TLS array and the title's slot in it; the title's
     // `TlsIndex`.
     unsafe {
@@ -1483,7 +1779,9 @@ fn tls_ready(t: &At) {
 fn title_tls_block(t: &At) -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: the thread's TLS array and the title's slot in it.
     unsafe { get::<usize>(array + 8 * get::<u32>(t.g(t.m.globals.tls_index)) as usize) }
 }
@@ -1519,15 +1817,25 @@ extern "system" fn readback_once() -> u64 {
         }
         let handle = memory(texture);
         if !layer::is_handle(handle) {
-            warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
+            warn(Warn::Reader, || {
+                format!("the CPU reader's texture's memory is no handle ({handle:#x})")
+            });
             return 0;
         }
-        if !CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
-            warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
+        if !CPU_READ
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&handle)
+        {
+            warn(Warn::Reader, || {
+                format!("the CPU reader's texture's handle {handle:#x} was not handed out for it")
+            });
         }
         let Some(image) = layer::cpu_image(handle) else {
             if NO_IMAGE.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::debug!("mips: the CPU reader's texture has no plain image yet; it is asked again at the next call");
+                tracing::debug!(
+                    "mips: the CPU reader's texture has no plain image yet; it is asked again at the next call"
+                );
             }
             return 0;
         };
@@ -1538,23 +1846,39 @@ extern "system" fn readback_once() -> u64 {
             return 0;
         }
         tls_ready(t);
-        let (width, height) = (u32::from(get::<u16>(item + 8)), u32::from(get::<u16>(item + 0xA)));
-        let depth = if get::<u8>(item + 0xE) == 3 { u32::from(get::<u16>(item + 0xC)).max(1) } else { 1 };
+        let (width, height) = (
+            u32::from(get::<u16>(item + 8)),
+            u32::from(get::<u16>(item + 0xA)),
+        );
+        let depth = if get::<u8>(item + 0xE) == 3 {
+            u32::from(get::<u16>(item + 0xC)).max(1)
+        } else {
+            1
+        };
         let format = get::<u8>(item + 0xF);
-        let blocks =
-            format.wrapping_sub(70) < 15 || format.wrapping_sub(94) < 6 || format.wrapping_sub(121) < 4;
+        let blocks = format.wrapping_sub(70) < 15
+            || format.wrapping_sub(94) < 6
+            || format.wrapping_sub(121) < 4;
         // The image as the item's plain-image mode reads it: rows (of 4x4
         // blocks for a block-compressed format) at a pitch, slices at a pitch.
         let layout: Option<(u32, u32, u64, u64)> = if blocks {
-            let block = (2 * t.call1(t.m.calls.bits_per_element, u64::from(format)) as u32) & 0x1FFF_FFFE;
+            let block =
+                (2 * t.call1(t.m.calls.bits_per_element, u64::from(format)) as u32) & 0x1FFF_FFFE;
             let (wide, high) = (((width + 3) & !3) >> 2, ((height + 3) & !3) >> 2);
             let row = block.wrapping_mul(wide);
             Some((row, high, u64::from(row), u64::from(row) * u64::from(high)))
         } else {
             let object = get::<usize>(item + 0x38);
-            if object != 0 && get::<usize>(get::<usize>(object) + 24) == t.f(t.m.calls.linear_offset) {
+            if object != 0
+                && get::<usize>(get::<usize>(object) + 24) == t.f(t.m.calls.linear_offset)
+            {
                 let row = get::<u32>(object + 48).wrapping_mul(width);
-                Some((row, height, u64::from(get::<u32>(object + 32)), u64::from(get::<u32>(object + 36))))
+                Some((
+                    row,
+                    height,
+                    u64::from(get::<u32>(object + 32)),
+                    u64::from(get::<u32>(object + 36)),
+                ))
             } else {
                 None
             }
@@ -1580,7 +1904,8 @@ extern "system" fn readback_once() -> u64 {
             });
         }
         let copy = u64::from(image.row_bytes.min(row));
-        let length = slice * u64::from(depth - 1) + pitch * u64::from(rows.max(1) - 1) + u64::from(row);
+        let length =
+            slice * u64::from(depth - 1) + pitch * u64::from(rows.max(1) - 1) + u64::from(row);
         let mut plain = vec![0u8; length as usize];
         for z in 0..u64::from(depth) {
             for y in 0..u64::from(rows.min(image.rows)) {
@@ -1605,7 +1930,17 @@ extern "system" fn readback_once() -> u64 {
         let mut row_start = 0i32;
         for x in 0..width {
             for y in 0..height {
-                texel(item, out.at_mut(), u64::from(x), u64::from(y), 0, 0, 0, 2, 0);
+                texel(
+                    item,
+                    out.at_mut(),
+                    u64::from(x),
+                    u64::from(y),
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                );
                 let index = row_start.wrapping_add(y as i32) as i64;
                 put::<[u8; 16]>((table as i64 + 16 * index) as usize, out.0);
             }
@@ -1658,9 +1993,19 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         // 0x1403250B4
         if t.call1(c.needs_state_track, u64::from(bind)) as u8 != 0 {
             // 0x1403250D5: slices 1 for a volume, else the array size.
-            let slices = if get::<u8>(tex + 0x3E) != 3 { u32::from(get::<u16>(tex + 0x3C)) } else { 1 };
+            let slices = if get::<u8>(tex + 0x3E) != 3 {
+                u32::from(get::<u16>(tex + 0x3C))
+            } else {
+                1
+            };
             // 0x1403250D9
-            t.call4(c.alloc_state_track, texture, u64::from(get::<u8>(tex + 0x42)), u64::from(slices), u64::from(bind));
+            t.call4(
+                c.alloc_state_track,
+                texture,
+                u64::from(get::<u8>(tex + 0x42)),
+                u64::from(slices),
+                u64::from(bind),
+            );
         }
         // 0x1403250EB: count * stride, the texture's bytes.
         let size = (u32::from(get::<u16>(tex + 0xC)) & 0xFFF).wrapping_mul(get::<u32>(tex + 8));
@@ -1685,7 +2030,9 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         let handle = if memory == 0 || layer::is_handle(memory) {
             warn(Warn::LoadedMemory, || {
-                format!("loaded texture {tex:#x} placed with memory {memory:#x}: no handle is handed out for it")
+                format!(
+                    "loaded texture {tex:#x} placed with memory {memory:#x}: no handle is handed out for it"
+                )
             });
             None
         } else {
@@ -1710,7 +2057,10 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
             layer::field_names(handle, get::<u64>(tex + 0x18) == handle);
         }
         if !created {
-            unreached(0x1_4032_522D, "tex_create_d3d_resource failed for a loaded texture");
+            unreached(
+                0x1_4032_522D,
+                "tex_create_d3d_resource failed for a loaded texture",
+            );
         }
         // 0x140325152
         t.call1(c.view_init, get::<u64>(tex + 0x28));
@@ -1719,13 +2069,41 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         let (array, flags13) = (get::<u16>(tex + 0x3C), get::<i8>(tex + 0x45));
         let (dimension, kind) = match get::<u8>(tex + 0x3E) {
             // 0x1403251EF
-            0 => (0u8, if array <= 1 && flags13 >= 0 { 0x20u8 } else { 0x30 }),
+            0 => (
+                0u8,
+                if array <= 1 && flags13 >= 0 {
+                    0x20u8
+                } else {
+                    0x30
+                },
+            ),
             // 0x140325244
-            1 if get::<u8>(tex + 0x41) != 0 => (1, if array <= 1 && flags13 >= 0 { 0x50 } else { 0x70 }),
+            1 if get::<u8>(tex + 0x41) != 0 => (
+                1,
+                if array <= 1 && flags13 >= 0 {
+                    0x50
+                } else {
+                    0x70
+                },
+            ),
             // 0x140325179
-            1 => (1, if array <= 1 && flags13 >= 0 { 0x40 } else { 0x60 }),
+            1 => (
+                1,
+                if array <= 1 && flags13 >= 0 {
+                    0x40
+                } else {
+                    0x60
+                },
+            ),
             // 0x14032520D
-            2 => (2, if array <= 6 && flags13 >= 0 { 0x80 } else { 0x90 }),
+            2 => (
+                2,
+                if array <= 6 && flags13 >= 0 {
+                    0x80
+                } else {
+                    0x90
+                },
+            ),
             // 0x14032523B
             3 => (3, 0xA0),
             // 0x140325262
@@ -1744,10 +2122,18 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         params.u32(0, u32::from(get::<u16>(tex + 0x4C)));
         let mut packed = Block::<16>::new();
         // 0x1403251CB
-        t.call3(c.view_params_clamp, texture, packed.at_mut() as u64, params.at_mut() as u64);
+        t.call3(
+            c.view_params_clamp,
+            texture,
+            packed.at_mut() as u64,
+            params.at_mut() as u64,
+        );
         // 0x1403251DA: the view writer, replaced above.
         if write_view(srv as u64, texture, params.at() as u64) as u8 == 0 {
-            unreached(0x1_4032_5233, "desc_write_texture_srv failed for a loaded texture");
+            unreached(
+                0x1_4032_5233,
+                "desc_write_texture_srv failed for a loaded texture",
+            );
         }
     }
     texture
@@ -1767,7 +2153,10 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            unreached(
+                0x1_44FB_0508,
+                "tex_release of a texture with description flag 0x40 and memory",
+            );
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1818,8 +2207,14 @@ extern "system" fn release(texture: u64) -> u64 {
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            RAMP_IMAGES
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&memory);
+            ROWS_MEMORY
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&memory);
         }
     }
     0
@@ -1861,7 +2256,11 @@ struct Measures {
 /// `to` is writable for `len` bytes.
 unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize, what: &str) {
     let slice = image.row_bytes as usize * image.rows as usize;
-    let slices = if slice != 0 { image.bytes.len() / slice } else { 0 };
+    let slices = if slice != 0 {
+        image.bytes.len() / slice
+    } else {
+        0
+    };
     if image.row_bytes != m.row || image.rows != m.rows || slices < m.depth as usize {
         warn(Warn::LoadedImage, || {
             format!(
@@ -1933,7 +2332,12 @@ const _: () = assert!(std::mem::offset_of!(PlainLayout, element) == 72);
 
 impl PlainLayout {
     fn measures(&self) -> Measures {
-        Measures { row: self.row, slice: self.slice, rows: self.rows, depth: self.depth }
+        Measures {
+            row: self.row,
+            slice: self.slice,
+            rows: self.rows,
+            depth: self.depth,
+        }
     }
 }
 
@@ -1986,17 +2390,28 @@ extern "system" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
 /// format, as the views' readers pass them (`tex_cpu_view_bc1_fetch_vfn_q`,
 /// `tex_cpu_view_bc7_fetch_vfn_q`: x >> 2, y >> 2). z is +28 when that is
 /// set, as the title's `tex_xg_layout_texel_offset_vfn_q` takes it.
-extern "system" fn layout_texel_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32, _sample: u32) -> u64 {
+extern "system" fn layout_texel_offset(
+    layout: *const PlainLayout,
+    x: u32,
+    y: u32,
+    z: u32,
+    _sample: u32,
+) -> u64 {
     // SAFETY: as above.
     let l = unsafe { &*layout };
     let z = if l.slice_index != 0 { l.slice_index } else { z };
-    u64::from(x) * u64::from(l.element) + u64::from(y) * u64::from(l.row) + u64::from(z) * u64::from(l.slice)
+    u64::from(x) * u64::from(l.element)
+        + u64::from(y) * u64::from(l.row)
+        + u64::from(z) * u64::from(l.slice)
 }
 
 extern "system" fn layout_linear_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32) -> u32 {
     // SAFETY: as above.
     let l = unsafe { &*layout };
-    l.bytes_per_element.wrapping_mul(x).wrapping_add(l.row.wrapping_mul(y)).wrapping_add(l.slice.wrapping_mul(z))
+    l.bytes_per_element
+        .wrapping_mul(x)
+        .wrapping_add(l.row.wrapping_mul(y))
+        .wrapping_add(l.slice.wrapping_mul(z))
 }
 
 /// Rows in or out: the image and the plain image are laid out alike.
@@ -2047,16 +2462,29 @@ pub unsafe fn plain_layout(block: usize) -> usize {
         let bits = t.call1(t.m.calls.bits_per_element, u64::from(format)) as u32;
         let (format, level64) = (u64::from(format), u64::from(level));
         // 0x140979D0C, 0x140979D22, 0x140979D34, 0x140979D4B
-        let row = (t.call3(c.row_pitch, u64::from(get::<u16>(block)), format, level64) as u32) << shift;
+        let row =
+            (t.call3(c.row_pitch, u64::from(get::<u16>(block)), format, level64) as u32) << shift;
         let slice = t.call2(c.slice_pitch, block as u64, level64) as u32;
-        let rows = (t.call3(c.level_extent, u64::from(get::<u16>(block + 2)), format, level64) as u32) >> shift;
-        let depth = t.call3(c.level_depth, u64::from(get::<u16>(block + 4)), u64::from(get::<u8>(block + 6)), level64) as u32;
+        let rows = (t.call3(
+            c.level_extent,
+            u64::from(get::<u16>(block + 2)),
+            format,
+            level64,
+        ) as u32)
+            >> shift;
+        let depth = t.call3(
+            c.level_depth,
+            u64::from(get::<u16>(block + 4)),
+            u64::from(get::<u8>(block + 6)),
+            level64,
+        ) as u32;
         PlainLayout {
             vtable: &LAYOUT_VTABLE,
             computer: 0,
             tiled_row: row,
             level,
-            subresource: level.wrapping_add(slice_index.wrapping_mul(u32::from(get::<u8>(block + 0xA)))),
+            subresource: level
+                .wrapping_add(slice_index.wrapping_mul(u32::from(get::<u8>(block + 0xA)))),
             slice_index: 0,
             row,
             slice,
@@ -2066,7 +2494,11 @@ pub unsafe fn plain_layout(block: usize) -> usize {
             pad: 0,
             size: u64::from(slice) * u64::from(depth),
             slice_size: u64::from(slice),
-            element: if shift != 0 { (2 * bits) & 0x1FFF_FFFE } else { bits >> 3 },
+            element: if shift != 0 {
+                (2 * bits) & 0x1FFF_FFFE
+            } else {
+                bits >> 3
+            },
         }
     };
     Box::leak(Box::new(layout)) as *mut PlainLayout as usize
@@ -2114,7 +2546,10 @@ fn fill(index: usize) {
                 }
                 (texture, other)
             }
-            ViewTexture::Getter { call, thrice: false } => {
+            ViewTexture::Getter {
+                call,
+                thrice: false,
+            } => {
                 let texture = t.call0(call) as usize;
                 if texture == 0 {
                     return;
@@ -2127,15 +2562,31 @@ fn fill(index: usize) {
         let (width, height) = (get::<u16>(texture + 0x38), get::<u16>(texture + 0x3A));
         let (entry, high) = match f.layout {
             ViewLayout::Fixed(entry) => (entry, height),
-            ViewLayout::ByHeight { height: h, at, otherwise } => {
-                if height == h { (at, h) } else { (otherwise, height) }
+            ViewLayout::ByHeight {
+                height: h,
+                at,
+                otherwise,
+            } => {
+                if height == h {
+                    (at, h)
+                } else {
+                    (otherwise, height)
+                }
             }
         };
-        let title_layout = get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
+        let title_layout =
+            get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
         let size = u64::from(high) << 32 | u64::from(width);
         let (layout, texels) = match loaded_handle(texture) {
             Some(handle) => loaded_view(texture, handle, title_layout, function),
-            None => (title_layout, t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20))),
+            None => (
+                title_layout,
+                t.call2(
+                    t.m.calls.cpu_address_of,
+                    get(texture + 0x18),
+                    get(texture + 0x20),
+                ),
+            ),
         };
         put::<usize>(view + 24, layout);
         put::<u64>(view + 16, size);
@@ -2150,13 +2601,22 @@ fn fill(index: usize) {
 ///
 /// # Safety
 /// The title's texture and its layout object (or 0).
-unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, u64) {
+unsafe fn loaded_view(
+    texture: usize,
+    handle: u64,
+    title_layout: usize,
+    function: u64,
+) -> (usize, u64) {
     // SAFETY: by the caller.
     unsafe {
         let level = if title_layout != 0 {
             get::<u32>(title_layout + 20)
         } else {
-            warn(Warn::ViewLayout, || format!("the view filled at {function:#x} has no layout of the title's: level 0 is read"));
+            warn(Warn::ViewLayout, || {
+                format!(
+                    "the view filled at {function:#x} has no layout of the title's: level 0 is read"
+                )
+            });
             0
         };
         // The description block as `xmem_readback_item_alloc_dest_q` makes
@@ -2169,8 +2629,11 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         block.u32(24, u32::from(get::<u16>(texture + 0xE)));
         let layout = plain_layout(block.at());
         let l = &*(layout as *const PlainLayout);
-        let (title_row, title_rows) =
-            if title_layout != 0 { (get::<u32>(title_layout + 32), get::<u32>(title_layout + 40)) } else { (l.row, l.rows) };
+        let (title_row, title_rows) = if title_layout != 0 {
+            (get::<u32>(title_layout + 32), get::<u32>(title_layout + 40))
+        } else {
+            (l.row, l.rows)
+        };
         if (title_row, title_rows) != (l.row, l.rows) {
             let (row, rows) = (l.row, l.rows);
             warn(Warn::ViewLayout, || {
@@ -2181,19 +2644,32 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
             });
         }
         let Some(image) = layer::level_image(handle, level) else {
-            unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
+            unreached(
+                function,
+                "a CPU sampler view's texture has no plain image (the layer's premise line says why)",
+            );
         };
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
-        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
+        lay_out(
+            &image,
+            l.measures(),
+            plain.as_mut_ptr(),
+            plain.len(),
+            "a CPU sampler view",
+        );
         let texels = plain.as_ptr() as u64;
-        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        VIEW_IMAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(plain);
         (layout, texels)
     }
 }
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> =
+    LazyLock::new(Default::default);
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2212,7 +2688,8 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let handle = if resource != 0 {
         // SAFETY: the title's resource object; its address method (vt+0x58).
         unsafe {
-            let address: extern "system" fn(u64) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource as usize) + 0x58));
+            let address: extern "system" fn(u64) -> u64 =
+                std::mem::transmute(get::<usize>(get::<usize>(resource as usize) + 0x58));
             address(resource)
         }
     } else {
@@ -2220,24 +2697,48 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     };
     if !layer::is_loaded(handle) {
         warn(Warn::RampTexture, || {
-            format!("the colour ramp's texture (memory {memory:#x}, resource {resource:#x}) has no loaded handle: read at its memory through a plain layout")
+            format!(
+                "the colour ramp's texture (memory {memory:#x}, resource {resource:#x}) has no loaded handle: read at its memory through a plain layout"
+            )
         });
         // SAFETY: `tex_cpu_address_of_q(memory, resource)`.
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
     }
-    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+    if let Some(image) = RAMP_IMAGES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+    {
         return image.as_ptr() as u64;
     }
     let Some(image) = layer::level_image(handle, 0) else {
-        warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
+        warn(Warn::RampTexture, || {
+            format!(
+                "the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"
+            )
+        });
         return 0;
     };
     // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
-    let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
-    let m = Measures { row, slice: row.wrapping_mul(image.rows), rows: image.rows, depth: 1 };
+    let row =
+        unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
+    let m = Measures {
+        row,
+        slice: row.wrapping_mul(image.rows),
+        rows: image.rows,
+        depth: 1,
+    };
     let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
     // SAFETY: `plain`'s bytes.
-    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
+    unsafe {
+        lay_out(
+            &image,
+            m,
+            plain.as_mut_ptr(),
+            plain.len(),
+            "the colour ramp",
+        )
+    };
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
     images.entry(handle).or_insert(plain).as_ptr() as u64
 }
@@ -2254,7 +2755,8 @@ extern "system" fn ramp_layout(block: u64) -> u64 {
 /// (`layer::memory_start`), by handle, for [`rows_from_memory`]: from the
 /// first object that reads the texture to the texture's release
 /// ([`release`]). Shared, so a release leaves a reader its bytes.
-static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
+static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> =
+    LazyLock::new(Default::default);
 
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
@@ -2353,20 +2855,27 @@ extern "system" fn rows_from_memory(object: u64) {
         let placed = if layer::is_loaded(memory) {
             Some(rows_memory(memory, 4 * rows as usize * row_len as usize))
         } else if layer::is_handle(memory) {
-            unreached(0x1_4404_D956, "the rows' texture is a mip texture, whose memory is a handle")
+            unreached(
+                0x1_4404_D956,
+                "the rows' texture is a mip texture, whose memory is a handle",
+            )
         } else {
             None
         };
         let mut values = Vec::with_capacity(row_len as usize);
         for row in 0..rows {
             // 0x14404D934: the row's place, by the texture's fields again.
-            let at = (u64::from((0x100u32 >> (get::<u8>(tex + 0x38) & 7)).wrapping_mul(row)) << 2) as usize;
+            let at = (u64::from((0x100u32 >> (get::<u8>(tex + 0x38) & 7)).wrapping_mul(row)) << 2)
+                as usize;
             values.clear();
             for i in 0..row_len as usize {
                 let value = match &placed {
                     Some(bytes) => match bytes.get(at + 4 * i..at + 4 * i + 4) {
                         Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                        None => unreached(0x1_4404_D956, "a row read past the end of its loaded texture's memory"),
+                        None => unreached(
+                            0x1_4404_D956,
+                            "a row read past the end of its loaded texture's memory",
+                        ),
                     },
                     None => get::<u32>(get::<usize>(tex + 0x18) + at + 4 * i),
                 };
@@ -2408,16 +2917,25 @@ fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
     if let Some(bytes) = layer::placed_row_prefix(handle, len) {
         return bytes;
     }
-    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
+    if let Some(bytes) = ROWS_MEMORY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
         && bytes.len() >= len
     {
         return bytes.clone();
     }
     let Some(bytes) = layer::memory_start(handle, len) else {
-        unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
+        unreached(
+            0x1_4404_D956,
+            "the rows' loaded texture has no memory the layer can rebuild",
+        )
     };
     let bytes: std::sync::Arc<[u8]> = bytes.into();
-    ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
+    ROWS_MEMORY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, bytes.clone());
     bytes
 }
 
@@ -2470,7 +2988,14 @@ const FILLS: [(&str, extern "system" fn() -> u64); 8] = [
 /// the item made, the card's work submitted and waited for.
 fn readback_item(t: &At, texture: u64, level: u32, copy_out: bool) -> usize {
     // SAFETY: the title's function of these arguments.
-    unsafe { t.call3(t.m.calls.readback_sync_level, texture, u64::from(level), u64::from(copy_out)) as usize }
+    unsafe {
+        t.call3(
+            t.m.calls.readback_sync_level,
+            texture,
+            u64::from(level),
+            u64::from(copy_out),
+        ) as usize
+    }
 }
 
 /// What the title's copy out (`tex_readback_item_copy_out_q` 0x1456E1930,
@@ -2490,27 +3015,39 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
     unsafe {
         if get::<u64>(item + 0x50) != 0 {
             warn(Warn::LoadedCopy, || {
-                format!("readback item {item:#x} of loaded handle {handle:#x} has a GPU copy destination")
+                format!(
+                    "readback item {item:#x} of loaded handle {handle:#x} has a GPU copy destination"
+                )
             });
         }
         let layout = get::<usize>(item + 0x38);
         if layout == 0 || get::<usize>(layout) != t.g(t.m.globals.layout_vtable) {
-            unreached(site, "a loaded texture's readback item has no layout object of the title's");
+            unreached(
+                site,
+                "a loaded texture's readback item has no layout object of the title's",
+            );
         }
         // 0x1456E1941: the plain image's size, layout vt+56.
-        let plain_size: extern "system" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
+        let plain_size: extern "system" fn(usize) -> u32 =
+            std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
         let size = plain_size(layout);
         put::<u32>(item + 0x24, size);
         // 0x1456E195A
         let to = t.call1(c.new16, u64::from(size)) as usize;
         if to == 0 {
-            unreached(site, "xmem_new16 gave no memory for a readback item's image");
+            unreached(
+                site,
+                "xmem_new16 gave no memory for a readback item's image",
+            );
         }
         // 0x140979D80: in place of the layout's detile (vt+40), the layer's
         // image of the level.
         let level = get::<u32>(item + 0x40);
         let Some(image) = layer::level_image(handle, level) else {
-            unreached(site, "a wind readback's texture has no plain image (the layer's premise line says why)");
+            unreached(
+                site,
+                "a wind readback's texture has no plain image (the layer's premise line says why)",
+            );
         };
         let measures = Measures {
             row: get::<u32>(layout + 32),
@@ -2518,7 +3055,13 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
             rows: get::<u32>(layout + 40),
             depth: get::<u32>(layout + 44),
         };
-        lay_out(&image, measures, to as *mut u8, size as usize, "a wind readback item");
+        lay_out(
+            &image,
+            measures,
+            to as *mut u8,
+            size as usize,
+            "a wind readback item",
+        );
         // 0x140979DB7
         t.call1(c.item_free_source, item as u64);
         put::<u64>(item + 0x18, to as u64);
@@ -2557,7 +3100,10 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
         put::<u64>(cache, item as u64);
         // 0x1456E19B6
         if !block_format(get::<u8>(tex + 0x3F)) {
-            unreached(0x1_456E_1A3C, "the wind's level 0 readback of a texture of no block format");
+            unreached(
+                0x1_456E_1A3C,
+                "the wind's level 0 readback of a texture of no block format",
+            );
         }
         // 0x1456E19DE: the tags, then the locks.
         std::ptr::write_bytes((cache + 0x4008) as *mut u8, 0xFF, 0x400);
@@ -2604,7 +3150,11 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
         if count != levels {
             // 0x140978371
             let items = get::<usize>(e + 0xE0);
-            std::ptr::write_bytes((items + 8 * count as usize) as *mut u8, 0, 8 * levels.wrapping_sub(count) as usize);
+            std::ptr::write_bytes(
+                (items + 8 * count as usize) as *mut u8,
+                0,
+                8 * levels.wrapping_sub(count) as usize,
+            );
         }
         put::<u32>(e + 0xDC, levels);
         let handle = loaded_handle(texture as usize);
@@ -2659,21 +3209,77 @@ pub struct CallSite {
 pub fn sites(blake3_hex: &str) -> Option<(Vec<ReplaceSite>, Vec<CallSite>)> {
     let m = game::mips(blake3_hex)?;
     let mut replacements: Vec<(&'static str, &'static Function, usize)> = vec![
-        ("tex_mip_residency_update_q", &m.residency_update, residency_update as *const () as usize),
-        ("tex_mip_release_levels_q", &m.release_levels, release_levels as *const () as usize),
-        ("tex_mip_release_ready_q", &m.release_ready, release_ready as *const () as usize),
-        ("tex_mip_drop_ready_q", &m.drop_ready, drop_ready as *const () as usize),
-        ("tex_mip_swap_in_levels", &m.swap_in, swap_in as *const () as usize),
-        ("tex_mip_slot_free_memory_q", &m.slot_free_memory, slot_free_memory as *const () as usize),
-        ("tex_get_gpu_address", &m.gpu_address, gpu_address as *const () as usize),
-        ("desc_write_texture_srv", &m.write_view, write_view as *const () as usize),
-        ("desc_rewrite_texture_srv_mip_range", &m.rewrite_view, rewrite_view as *const () as usize),
-        ("tex_hashed_texture_readback_once_q", &m.readback_once, readback_once as *const () as usize),
-        ("tex_init_loaded_q", &m.init_loaded, init_loaded as *const () as usize),
+        (
+            "tex_mip_residency_update_q",
+            &m.residency_update,
+            residency_update as *const () as usize,
+        ),
+        (
+            "tex_mip_release_levels_q",
+            &m.release_levels,
+            release_levels as *const () as usize,
+        ),
+        (
+            "tex_mip_release_ready_q",
+            &m.release_ready,
+            release_ready as *const () as usize,
+        ),
+        (
+            "tex_mip_drop_ready_q",
+            &m.drop_ready,
+            drop_ready as *const () as usize,
+        ),
+        (
+            "tex_mip_swap_in_levels",
+            &m.swap_in,
+            swap_in as *const () as usize,
+        ),
+        (
+            "tex_mip_slot_free_memory_q",
+            &m.slot_free_memory,
+            slot_free_memory as *const () as usize,
+        ),
+        (
+            "tex_get_gpu_address",
+            &m.gpu_address,
+            gpu_address as *const () as usize,
+        ),
+        (
+            "desc_write_texture_srv",
+            &m.write_view,
+            write_view as *const () as usize,
+        ),
+        (
+            "desc_rewrite_texture_srv_mip_range",
+            &m.rewrite_view,
+            rewrite_view as *const () as usize,
+        ),
+        (
+            "tex_hashed_texture_readback_once_q",
+            &m.readback_once,
+            readback_once as *const () as usize,
+        ),
+        (
+            "tex_init_loaded_q",
+            &m.init_loaded,
+            init_loaded as *const () as usize,
+        ),
         ("tex_release", &m.release, release as *const () as usize),
-        ("tex_bc_readback_sync_level0_q", &m.bc_level0, bc_level0 as *const () as usize),
-        ("tex_wind_entry_level_readbacks_create_q", &m.wind_levels, wind_levels as *const () as usize),
-        ("tex_rows_u32_read_from_memory_q", &m.rows_from_memory, rows_from_memory as *const () as usize),
+        (
+            "tex_bc_readback_sync_level0_q",
+            &m.bc_level0,
+            bc_level0 as *const () as usize,
+        ),
+        (
+            "tex_wind_entry_level_readbacks_create_q",
+            &m.wind_levels,
+            wind_levels as *const () as usize,
+        ),
+        (
+            "tex_rows_u32_read_from_memory_q",
+            &m.rows_from_memory,
+            rows_from_memory as *const () as usize,
+        ),
     ];
     for ((name, hook), f) in FILLS.iter().zip(&m.fills) {
         replacements.push((*name, &f.function, *hook as *const () as usize));
@@ -2708,7 +3314,9 @@ pub fn sites(blake3_hex: &str) -> Option<(Vec<ReplaceSite>, Vec<CallSite>)> {
 /// title code ran: the replacements find their table, and the layer's
 /// worker starts.
 pub fn installed(blake3_hex: &str, base: usize) {
-    let Some(m) = game::mips(blake3_hex) else { return };
+    let Some(m) = game::mips(blake3_hex) else {
+        return;
+    };
     let _ = AT.set(At { m, base });
     layer::start();
     layer::set_installed();
@@ -2725,7 +3333,10 @@ mod row_tests {
         let (rows, words) = row_dimensions(13);
         assert_eq!((rows, words), (1, 8));
         let len = (rows * words * 4) as usize;
-        let mut placement: Vec<u8> = [0x12345678, ROW_END, 2, 3, 4, 5, 6, 7, 8].into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut placement: Vec<u8> = [0x12345678, ROW_END, 2, 3, 4, 5, 6, 7, 8]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
         let expected = placement[..len].to_vec();
         let handle = layer::hand_out_loaded(&layer::Loaded {
             texture: 0,
@@ -2748,7 +3359,10 @@ mod row_tests {
     fn a_short_placement_supplies_only_its_original_words() {
         // The reader stops at ROW_END, so the rest of this eight-word row
         // need not be present. Bytes beyond the allocation must not be read.
-        let bytes: Vec<u8> = [42, ROW_END].into_iter().flat_map(u32::to_le_bytes).collect();
+        let bytes: Vec<u8> = [42, ROW_END]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
         let handle = layer::hand_out_loaded(&layer::Loaded {
             texture: 0,
             desc: [0; 14],

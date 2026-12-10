@@ -223,7 +223,6 @@ const CLASS_LOGGED: u32 = 16;
 
 pub(crate) mod alias_watch;
 mod audit;
-pub(crate) mod mips;
 mod calm;
 mod class_c;
 pub(crate) mod class_c_refresh;
@@ -232,6 +231,7 @@ mod dead_drain;
 mod eager_super;
 mod feed;
 mod id_map;
+pub(crate) mod mips;
 mod res_skip;
 pub(crate) use alias_watch::alias_watch_tick;
 mod presence;

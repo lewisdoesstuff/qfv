@@ -103,7 +103,8 @@ pub unsafe fn check(
             return Err(Refused::Invalid(r.name, r.rva));
         }
         // SAFETY: inside the mapped image (checked above).
-        let there = unsafe { std::slice::from_raw_parts((base + r.rva) as *const u8, r.entry.len()) };
+        let there =
+            unsafe { std::slice::from_raw_parts((base + r.rva) as *const u8, r.entry.len()) };
         if there != r.entry {
             return Err(Refused::Differs(r.name, r.rva));
         }
@@ -146,7 +147,10 @@ pub unsafe fn install(
     let bytes = 16 * count;
     let page = near(base, size, bytes).ok_or(Refused::NoRoom)?;
     // The trampolines, 16 bytes apart; then the page is made read-execute.
-    let targets = replaces.iter().map(|r| r.hook).chain(retargets.iter().map(|c| c.hook));
+    let targets = replaces
+        .iter()
+        .map(|r| r.hook)
+        .chain(retargets.iter().map(|c| c.hook));
     for (i, target) in targets.enumerate() {
         let t = trampoline(target);
         // SAFETY: our fresh page of at least `bytes` writable bytes.
@@ -215,7 +219,9 @@ unsafe fn write_code(at: usize, code: &[u8]) -> bool {
 /// life of the process.
 #[cfg(windows)]
 fn near(base: usize, size: usize, len: usize) -> Option<*mut u8> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
     const GRANULE: usize = 0x1_0000;
     if size >= 1 << 30 {
         return None;
@@ -223,7 +229,10 @@ fn near(base: usize, size: usize, len: usize) -> Option<*mut u8> {
     let len = len.next_multiple_of(4096);
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
-        for hint in [base.checked_sub((k + 1) * GRANULE), Some(above + k * GRANULE)] {
+        for hint in [
+            base.checked_sub((k + 1) * GRANULE),
+            Some(above + k * GRANULE),
+        ] {
             let Some(hint) = hint else { continue };
             // SAFETY: a fresh allocation at a free address, or null.
             let p = unsafe {
@@ -250,7 +259,10 @@ mod tests {
     fn a_trampoline_jumps_through_the_quad_that_follows_it() {
         let t = trampoline(0x1122_3344_5566_7788);
         assert_eq!(&t[..6], &[0xFF, 0x25, 0, 0, 0, 0]);
-        assert_eq!(u64::from_le_bytes(t[6..].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(
+            u64::from_le_bytes(t[6..].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
     }
 
     #[test]
@@ -258,9 +270,15 @@ mod tests {
         let at = 0x1_4000_1000usize;
         let code = entry_jump(at, 8, at + 0x100).unwrap();
         assert_eq!(code[0], 0xE9);
-        assert_eq!(i32::from_le_bytes(code[1..5].try_into().unwrap()), 0x100 - 5);
+        assert_eq!(
+            i32::from_le_bytes(code[1..5].try_into().unwrap()),
+            0x100 - 5
+        );
         assert_eq!(&code[5..], &[0xCC; 3]);
-        assert!(entry_jump(at, 4, at + 0x100).is_none(), "no room for a jump");
+        assert!(
+            entry_jump(at, 4, at + 0x100).is_none(),
+            "no room for a jump"
+        );
         assert!(entry_jump(at, 5, at + (3 << 30)).is_none(), "out of reach");
     }
 
@@ -274,19 +292,55 @@ mod tests {
 
     #[test]
     fn a_site_that_differs_refuses_the_whole_set() {
-        let image = vec![0x56u8, 0x48, 0x83, 0xEC, 0x20, 0x90, 0x90, 0xE8, 1, 2, 3, 4, 0x90];
+        let image = vec![
+            0x56u8, 0x48, 0x83, 0xEC, 0x20, 0x90, 0x90, 0xE8, 1, 2, 3, 4, 0x90,
+        ];
         let base = image.as_ptr() as usize;
-        let good = Replace { name: "f", rva: 0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], hook: 1 };
-        let bad = Replace { name: "g", rva: 0, entry: &[0x57, 0x48, 0x83, 0xEC, 0x20], hook: 1 };
-        let call = Retarget { name: "c", rva: 7, bytes: [0xE8, 1, 2, 3, 4], hook: 1 };
-        let wrong_call = Retarget { name: "d", rva: 7, bytes: [0xE8, 1, 2, 3, 5], hook: 1 };
+        let good = Replace {
+            name: "f",
+            rva: 0,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            hook: 1,
+        };
+        let bad = Replace {
+            name: "g",
+            rva: 0,
+            entry: &[0x57, 0x48, 0x83, 0xEC, 0x20],
+            hook: 1,
+        };
+        let call = Retarget {
+            name: "c",
+            rva: 7,
+            bytes: [0xE8, 1, 2, 3, 4],
+            hook: 1,
+        };
+        let wrong_call = Retarget {
+            name: "d",
+            rva: 7,
+            bytes: [0xE8, 1, 2, 3, 5],
+            hook: 1,
+        };
         // SAFETY: our own bytes stand for the image.
         unsafe {
             assert_eq!(check(base, image.len(), &[good], &[call]), Ok(()));
-            assert_eq!(check(base, image.len(), &[good, bad], &[call]), Err(Refused::Differs("g", 0)));
-            assert_eq!(check(base, image.len(), &[good], &[wrong_call]), Err(Refused::Differs("d", 7)));
-            let past = Replace { name: "p", rva: 10, entry: &[0x90; 5], hook: 1 };
-            assert_eq!(check(base, image.len(), &[past], &[]), Err(Refused::Invalid("p", 10)));
+            assert_eq!(
+                check(base, image.len(), &[good, bad], &[call]),
+                Err(Refused::Differs("g", 0))
+            );
+            assert_eq!(
+                check(base, image.len(), &[good], &[wrong_call]),
+                Err(Refused::Differs("d", 7))
+            );
+            let past = Replace {
+                name: "p",
+                rva: 10,
+                entry: &[0x90; 5],
+                hook: 1,
+            };
+            assert_eq!(
+                check(base, image.len(), &[past], &[]),
+                Err(Refused::Invalid("p", 10))
+            );
         }
     }
 
@@ -309,13 +363,20 @@ mod tests {
         // and g(a) = callee(a) through a direct call.
         // SAFETY: a fresh page of ours.
         let page = unsafe {
-            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
         } as usize;
         let mut f = vec![0x48, 0x8D, 0x04, 0x11, 0xC3, 0x90, 0x90, 0x90];
         // g: sub rsp,28h; call callee (via an absolute stub at +0x40); add rsp,28h; ret
         let g_at = 0x10;
         let stub_at = 0x40;
-        let mut g = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        let mut g = vec![
+            0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+        ];
         let rel = (stub_at as i64 - (g_at as i64 + 4 + 5)) as i32;
         g[5..9].copy_from_slice(&rel.to_le_bytes());
         let stub = trampoline(callee as *const () as usize);
@@ -326,15 +387,26 @@ mod tests {
         // SAFETY: our page.
         unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), page as *mut u8, f.len()) };
         let call_bytes: [u8; 5] = f[g_at + 4..g_at + 9].try_into().unwrap();
-        let replaces = [Replace { name: "f", rva: 0, entry: &[0x48, 0x8D, 0x04, 0x11, 0xC3], hook: hook as *const () as usize }];
-        let retargets =
-            [Retarget { name: "g's call", rva: g_at + 4, bytes: call_bytes, hook: hooked_callee as *const () as usize }];
+        let replaces = [Replace {
+            name: "f",
+            rva: 0,
+            entry: &[0x48, 0x8D, 0x04, 0x11, 0xC3],
+            hook: hook as *const () as usize,
+        }];
+        let retargets = [Retarget {
+            name: "g's call",
+            rva: g_at + 4,
+            bytes: call_bytes,
+            hook: hooked_callee as *const () as usize,
+        }];
         // SAFETY: our page stands for the image; nothing runs it yet.
         let n = unsafe { install(page, 4096, &replaces, &retargets) }.unwrap();
         assert_eq!(n, 2);
         // SAFETY: our page holds those functions.
-        let (ff, gg): (extern "system" fn(u64, u64) -> u64, extern "system" fn(u64) -> u64) =
-            unsafe { (std::mem::transmute(page), std::mem::transmute(page + g_at)) };
+        let (ff, gg): (
+            extern "system" fn(u64, u64) -> u64,
+            extern "system" fn(u64) -> u64,
+        ) = unsafe { (std::mem::transmute(page), std::mem::transmute(page + g_at)) };
         assert_eq!(ff(4, 2), 402);
         assert_eq!(gg(7), 1007);
     }

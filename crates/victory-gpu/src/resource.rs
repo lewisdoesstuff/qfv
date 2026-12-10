@@ -4221,8 +4221,14 @@ pub(crate) extern "system" fn create_at_address(
     #[cfg(all(windows, feature = "vk"))]
     if crate::vk_tex::mips::is_handle(address) {
         // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-        if let crate::vk_tex::mips::AtHandle::Mip = crate::vk_tex::mips::object_asked(address, &words) {
+        let words = unsafe {
+            std::ptr::from_ref(&desc)
+                .cast::<[u32; 14]>()
+                .read_unaligned()
+        };
+        if let crate::vk_tex::mips::AtHandle::Mip =
+            crate::vk_tex::mips::object_asked(address, &words)
+        {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
                 unsafe { out.write(std::ptr::null()) };

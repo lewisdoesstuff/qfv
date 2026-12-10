@@ -640,7 +640,9 @@ fn shape_of(key: &[u32; 14], shifted_from: Option<u32>) -> Option<Shape> {
     });
     if shifted_from.is_some_and(|f| f > 0) && shifted.is_none() {
         premise(Premise::Place, || {
-            format!("no console layout of {key:x?} shifted to level {shifted_from:?}: its levels are not uploaded")
+            format!(
+                "no console layout of {key:x?} shifted to level {shifted_from:?}: its levels are not uploaded"
+            )
         });
     }
     Some(Shape {
@@ -826,11 +828,13 @@ fn region_len(r: &Record) -> usize {
     let layout = r.shape.as_ref().map_or(0, |s| {
         let full = s.layout.as_ref().map_or(0, |l| l.size);
         let shifted = s.shifted.as_ref().map_or(0, |(l, _)| l.size);
-        let source = s
-            .td
-            .source
-            .as_ref()
-            .map_or(0, |src| src.subresources.iter().map(|&(o, l)| o + l).max().unwrap_or(0));
+        let source = s.td.source.as_ref().map_or(0, |src| {
+            src.subresources
+                .iter()
+                .map(|&(o, l)| o + l)
+                .max()
+                .unwrap_or(0)
+        });
         full.max(shifted).max(source)
     });
     r.range.size.max(layout) as usize
@@ -852,18 +856,24 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         } = m;
         let target = match record_in(entries, handle) {
             Err(kind) => {
-                premise(kind, || format!("read_into({handle:#x}, {offset:#x}, {len:#x})"));
+                premise(kind, || {
+                    format!("read_into({handle:#x}, {offset:#x}, {len:#x})")
+                });
                 None
             }
             Ok(r) if r.loaded.is_some() => {
-                premise(Premise::OtherKind, || format!("read_into({handle:#x}) of a loaded handle"));
+                premise(Premise::OtherKind, || {
+                    format!("read_into({handle:#x}) of a loaded handle")
+                });
                 None
             }
             Ok(r) => {
                 let size = region_len(r);
                 if offset.saturating_add(len) > size as u64 {
                     premise(Premise::Place, || {
-                        format!("a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes")
+                        format!(
+                            "a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes"
+                        )
                     });
                 }
                 match r.changes.back_mut().filter(|c| !c.issued) {
@@ -884,7 +894,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                             }
                             _ => {
                                 premise(Premise::Place, || {
-                                    format!("read_into({handle:#x}, {offset:#x}, {len:#x}): no region for it")
+                                    format!(
+                                        "read_into({handle:#x}, {offset:#x}, {len:#x}): no region for it"
+                                    )
                                 });
                                 None
                             }
@@ -892,7 +904,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                     }
                     None => {
                         premise(Premise::NoChange, || {
-                            format!("read_into({handle:#x}, {offset:#x}, {len:#x}) with no change open")
+                            format!(
+                                "read_into({handle:#x}, {offset:#x}, {len:#x}) with no change open"
+                            )
                         });
                         None
                     }
@@ -936,12 +950,20 @@ pub fn issued(handle: u64) {
         } = m;
         let r = match record_in(entries, handle) {
             Ok(r) if r.loaded.is_none() => r,
-            Ok(_) => return premise(Premise::OtherKind, || format!("issued({handle:#x}) of a loaded handle")),
+            Ok(_) => {
+                return premise(Premise::OtherKind, || {
+                    format!("issued({handle:#x}) of a loaded handle")
+                });
+            }
             Err(kind) => return premise(kind, || format!("issued({handle:#x})")),
         };
         match r.changes.iter_mut().rev().find(|c| !c.issued) {
             Some(c) => c.issued = true,
-            None => return premise(Premise::NoChange, || format!("issued({handle:#x}) with no change open")),
+            None => {
+                return premise(Premise::NoChange, || {
+                    format!("issued({handle:#x}) with no change open")
+                });
+            }
         }
         advance(store, work, handle, r);
     });
@@ -968,7 +990,9 @@ pub fn release(handle: u64) {
             Ok(r) => {
                 if r.changes.iter().any(|c| c.open > 0) {
                     premise(Premise::Unlanded, || {
-                        format!("handle {handle:#x} released with reads still to land (dropped as they land)")
+                        format!(
+                            "handle {handle:#x} released with reads still to land (dropped as they land)"
+                        )
                     });
                 }
             }
@@ -991,12 +1015,10 @@ pub fn release(handle: u64) {
 /// the one before it is: each becomes a [`Done`] for the worker.
 fn advance(store: &mut Store, work: &mut VecDeque<u64>, handle: u64, r: &mut Record) {
     let mut any = false;
-    while r
-        .changes
-        .front()
-        .is_some_and(|c| c.issued && c.open == 0)
-    {
-        let Some(c) = r.changes.pop_front() else { break };
+    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+        let Some(c) = r.changes.pop_front() else {
+            break;
+        };
         if let Some(d) = complete(store, handle, r, c) {
             r.ready.push_back(d);
             any = true;
@@ -1037,10 +1059,17 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option
                 let (slice, level) = (sub / mips, sub % mips);
                 let first = r.range.first;
                 let shifted_mips = mips.checked_sub(first)?;
-                subs.get((slice * shifted_mips + level.checked_sub(first)?) as usize).copied()
+                subs.get((slice * shifted_mips + level.checked_sub(first)?) as usize)
+                    .copied()
             }
             (None, true) if r.range.first > 0 => None,
-            _ => shape.td.source.as_ref()?.subresources.get(sub as usize).copied(),
+            _ => shape
+                .td
+                .source
+                .as_ref()?
+                .subresources
+                .get(sub as usize)
+                .copied(),
         }
     };
     let mut upload = Vec::new();
@@ -1051,7 +1080,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option
             let ok = !c.failed
                 && c.region.as_ref().is_some_and(|mem| {
                     at(sub).is_some_and(|(o, l)| {
-                        l > 0 && (o + l) as usize <= mem.len && covers(&c.landed, o as usize, (o + l) as usize)
+                        l > 0
+                            && (o + l) as usize <= mem.len
+                            && covers(&c.landed, o as usize, (o + l) as usize)
                     })
                 });
             if ok {
@@ -1063,19 +1094,24 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> Option
     }
     if missing > 0 {
         let (new, failed) = (c.new, c.failed);
-        premise(if failed { Premise::Unlanded } else { Premise::Place }, || {
-            format!(
-                "handle {handle:#x}: {missing} pieces of levels {}..{} it brings landed in no read whole{}: not uploaded",
-                new.0,
-                new.1,
-                if failed { " (a read failed)" } else { "" }
-            )
-        });
+        premise(
+            if failed {
+                Premise::Unlanded
+            } else {
+                Premise::Place
+            },
+            || {
+                format!(
+                    "handle {handle:#x}: {missing} pieces of levels {}..{} it brings landed in no read whole{}: not uploaded",
+                    new.0,
+                    new.1,
+                    if failed { " (a read failed)" } else { "" }
+                )
+            },
+        );
     }
     // The levels it holds already, with nothing brought: no change.
-    if c.new.0 == c.new.1
-        && r.shown.as_ref().is_some_and(|s| s.first == c.first)
-    {
+    if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|s| s.first == c.first) {
         return None;
     }
     Some(Done {
@@ -1110,7 +1146,9 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
     }
     let mut wake = false;
     with_mips(|m| {
-        let Some((&start, l)) = m.regions.range_mut(..=at).next_back() else { return };
+        let Some((&start, l)) = m.regions.range_mut(..=at).next_back() else {
+            return;
+        };
         if at >= start + l.memory.len {
             return;
         }
@@ -1119,13 +1157,17 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
         if from + len > l.memory.len {
             let handle = l.handle;
             premise(Premise::Outside, || {
-                format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s region runs past it")
+                format!(
+                    "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s region runs past it"
+                )
             });
         }
         if cover(&mut l.landed, from, to) {
             let handle = l.handle;
             premise(Premise::Outside, || {
-                format!("a request into handle {handle:#x}'s region brings bytes that had landed (counted once)")
+                format!(
+                    "a request into handle {handle:#x}'s region brings bytes that had landed (counted once)"
+                )
             });
         }
         l.failed |= !ok;
@@ -1154,8 +1196,12 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
             work,
             ..
         } = m;
-        let Ok(r) = record_in(entries, handle) else { return };
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == change) else { return };
+        let Ok(r) = record_in(entries, handle) else {
+            return;
+        };
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == change) else {
+            return;
+        };
         c.open = c.open.saturating_sub(done);
         c.failed |= failed;
         // (A change's region may have had an index entry before this one,
@@ -1166,7 +1212,9 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
         }
         if failed {
             premise(Premise::Unlanded, || {
-                format!("a read into handle {handle:#x}'s region failed: its levels are not uploaded")
+                format!(
+                    "a read into handle {handle:#x}'s region failed: its levels are not uploaded"
+                )
             });
         }
         advance(store, work, handle, r);
@@ -1190,7 +1238,9 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
 /// slot the title owns, or 0.
 pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
     if resource.is_null() || desc.is_null() {
-        premise(Premise::Unknown, || "a view of a handle with no description".into());
+        premise(Premise::Unknown, || {
+            "a view of a handle with no description".into()
+        });
         return;
     }
     VIEWS.fetch_add(1, Relaxed);
@@ -1249,7 +1299,9 @@ pub(crate) fn texture(handle: u64) -> Option<Arc<VkTexture>> {
         let spent = start.elapsed();
         if spent >= limit {
             premise(Premise::Late, || {
-                format!("a use of handle {handle:#x} waited {spent:?} for its image: the slot is null until it has one")
+                format!(
+                    "a use of handle {handle:#x} waited {spent:?} for its image: the slot is null until it has one"
+                )
             });
             WAITS.fetch_add(1, Relaxed);
             WAIT_US.fetch_add(spent.as_micros() as u64, Relaxed);
@@ -1282,7 +1334,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14]) -> AtHandle {
         let r = match record(m, handle) {
             Ok(r) => r,
             Err(kind) => {
-                premise(kind, || format!("a resource object asked for at {handle:#x}"));
+                premise(kind, || {
+                    format!("a resource object asked for at {handle:#x}")
+                });
                 return AtHandle::Mip;
             }
         };
@@ -1388,14 +1442,15 @@ fn run_worker() {
                     r.ready.clear();
                     continue;
                 };
-                let Some(done) = r.ready.pop_front() else { continue };
+                let Some(done) = r.ready.pop_front() else {
+                    continue;
+                };
                 r.busy = true;
                 r.begun = false;
-                let id = r
-                    .vk
-                    .as_ref()
-                    .map(|v| v.texture_id())
-                    .unwrap_or_else(|| TextureId(next_id()));
+                let id =
+                    r.vk.as_ref()
+                        .map(|v| v.texture_id())
+                        .unwrap_or_else(|| TextureId(next_id()));
                 jobs.push(Job {
                     handle,
                     done,
@@ -1471,7 +1526,9 @@ fn round(jobs: Vec<Job>) {
             Ok(t) => t,
             Err(e) => {
                 let handle = j.handle;
-                premise(Premise::Card, || format!("no image for handle {handle:#x}: {e}"));
+                premise(Premise::Card, || {
+                    format!("no image for handle {handle:#x}: {e}")
+                });
                 direct.push((j, None));
                 continue;
             }
@@ -1535,7 +1592,8 @@ fn round(jobs: Vec<Job>) {
         while !card.wait_reached(e, 100_000_000) {
             if start.elapsed() > Duration::from_secs(10) {
                 premise(Premise::Card, || {
-                    "the card did not reach a mip item's epoch in 10 s: its images are shown anyway".into()
+                    "the card did not reach a mip item's epoch in 10 s: its images are shown anyway"
+                        .into()
                 });
                 break;
             }
@@ -1556,7 +1614,12 @@ fn round(jobs: Vec<Job>) {
                 }
                 let whole = swap.not_done.is_empty() && j.done.missing == 0;
                 let cpu = (j.cpu_read && j.done.new.0 == 0)
-                    .then(|| j.done.region.as_ref().and_then(|mem| level0_image(&j.shape, mem)))
+                    .then(|| {
+                        j.done
+                            .region
+                            .as_ref()
+                            .and_then(|mem| level0_image(&j.shape, mem))
+                    })
                     .flatten();
                 let mut image = swap.new;
                 image.desc.source = None;
@@ -1657,7 +1720,9 @@ fn retile(j: &Job, mem: &Arc<Memory>) -> Option<Arc<Memory>> {
     }
     for &sub in &j.done.upload {
         let (slice, level) = (sub / mips, sub % mips);
-        let Some(m) = full.mips.get(level as usize) else { continue };
+        let Some(m) = full.mips.get(level as usize) else {
+            continue;
+        };
         let row = m.width as usize * eb;
         let depth_pitch = row * m.height as usize;
         let mut linear = vec![0u8; depth_pitch * m.depth.max(1) as usize];
@@ -1666,7 +1731,9 @@ fn retile(j: &Job, mem: &Arc<Memory>) -> Option<Arc<Memory>> {
         if let Err(e) = to {
             let handle = j.handle;
             premise(Premise::Place, || {
-                format!("handle {handle:#x}: level {level} of slice {slice} not put back from its shifted range: {e:?}")
+                format!(
+                    "handle {handle:#x}: level {level} of slice {slice} not put back from its shifted range: {e:?}"
+                )
             });
         }
     }
@@ -1684,21 +1751,38 @@ fn level0_image(shape: &Shape, mem: &Memory) -> Option<CpuImage> {
 /// Level `level` of a console image `bytes` (laid out by `layout`) as a
 /// plain image: tight rows of elements, slices (or a volume's depth) in
 /// order.
-fn image_of(layout: &victory_formats::texture::Layout, bytes: &[u8], level: u32) -> Option<CpuImage> {
+fn image_of(
+    layout: &victory_formats::texture::Layout,
+    bytes: &[u8],
+    level: u32,
+) -> Option<CpuImage> {
     let m = layout.mips.get(level as usize)?;
     let eb = layout.desc.element_bytes as usize;
     let row = m.width as usize * eb;
     let three_d = layout.desc.dimension == victory_formats::texture::Dimension::Tex3d;
-    let depth = if three_d { m.depth.max(1) } else { layout.slices.max(1) };
+    let depth = if three_d {
+        m.depth.max(1)
+    } else {
+        layout.slices.max(1)
+    };
     let slice_bytes = row * m.height as usize;
     let mut out = vec![0u8; slice_bytes * depth as usize];
     if three_d {
-        layout.detile(bytes, level, 0, &mut out, row, slice_bytes).ok()?;
+        layout
+            .detile(bytes, level, 0, &mut out, row, slice_bytes)
+            .ok()?;
     } else {
         for slice in 0..depth {
             let at = slice as usize * slice_bytes;
             layout
-                .detile(bytes, level, slice, &mut out[at..at + slice_bytes], row, slice_bytes)
+                .detile(
+                    bytes,
+                    level,
+                    slice,
+                    &mut out[at..at + slice_bytes],
+                    row,
+                    slice_bytes,
+                )
                 .ok()?;
         }
     }
@@ -1850,7 +1934,9 @@ impl Store {
         let s = self.by_name.get_mut(&name)?;
         if s.key != *key {
             premise(Premise::OtherDesc, || {
-                format!("texinfo {texinfo:#x}'s name {name:?} found with another description: not taken")
+                format!(
+                    "texinfo {texinfo:#x}'s name {name:?} found with another description: not taken"
+                )
             });
             return None;
         }
@@ -1884,7 +1970,9 @@ impl Store {
     /// A user of `name`'s image lets it go: with none left it is kept, and
     /// the kept side trimmed to its cap.
     fn release(&mut self, name: Name, image: &Arc<TexImage>) {
-        let Some(s) = self.by_name.get_mut(&name) else { return };
+        let Some(s) = self.by_name.get_mut(&name) else {
+            return;
+        };
         if !Arc::ptr_eq(&s.image, image) || s.users == 0 {
             return;
         }
@@ -1901,7 +1989,9 @@ impl Store {
 
     fn trim(&mut self, cap: u64) {
         while self.kept_bytes > cap {
-            let Some((_, name)) = self.kept.pop_first() else { break };
+            let Some((_, name)) = self.kept.pop_first() else {
+                break;
+            };
             if let Some(s) = self.by_name.remove(&name) {
                 self.kept_bytes -= s.bytes;
                 KEPT_DROPPED.fetch_add(1, Relaxed);
@@ -1967,7 +2057,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     if shape.is_none() {
         let texture = l.texture;
         premise(Premise::Place, || {
-            format!("no host description of loaded texture {texture:#x}'s {key:x?}: it is not uploaded")
+            format!(
+                "no host description of loaded texture {texture:#x}'s {key:x?}: it is not uploaded"
+            )
         });
     }
     let image = made.map(|t| {
@@ -2018,7 +2110,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             t.handle_insert(TexKey::Handle(handle), &vk);
             if n > 0 {
                 let mut table = super::lock(&t.table);
-                table.pending.entry(vk.texture_id()).or_default().extend(0..n);
+                table
+                    .pending
+                    .entry(vk.texture_id())
+                    .or_default()
+                    .extend(0..n);
             }
             r.vk = Some(vk);
         }
@@ -2077,19 +2173,25 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             }
         };
         let Some(l) = r.loaded.as_ref() else {
-            premise(Premise::OtherKind, || format!("level_image({handle:#x}, {level}) of a mip handle"));
+            premise(Premise::OtherKind, || {
+                format!("level_image({handle:#x}, {level}) of a mip handle")
+            });
             return None;
         };
         let layout = r.shape.as_ref().and_then(|s| s.layout.clone());
         Some((layout, l.memory, l.size))
     })?;
     let (Some(layout), memory, size) = got else {
-        premise(Premise::NotRead, || format!("level {level} of loaded handle {handle:#x}: no console layout"));
+        premise(Premise::NotRead, || {
+            format!("level {level} of loaded handle {handle:#x}: no console layout")
+        });
         return None;
     };
     if memory == 0 || size < layout.size {
         premise(Premise::NotRead, || {
-            format!("level {level} of loaded handle {handle:#x}: its {size:#x} bytes are not its layout's")
+            format!(
+                "level {level} of loaded handle {handle:#x}: its {size:#x} bytes are not its layout's"
+            )
         });
         return None;
     }
@@ -2098,7 +2200,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let bytes = unsafe { std::slice::from_raw_parts(memory as *const u8, layout.size as usize) };
     let image = image_of(&layout, bytes, level);
     if image.is_none() {
-        premise(Premise::NotRead, || format!("level {level} of loaded handle {handle:#x} not detiled"));
+        premise(Premise::NotRead, || {
+            format!("level {level} of loaded handle {handle:#x} not detiled")
+        });
     } else {
         LEVEL_IMAGES.fetch_add(1, Relaxed);
     }
@@ -2127,7 +2231,9 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
         known.then_some((l.memory, l.size))
     });
     let Some((memory, size)) = got.filter(|&(m, _)| m != 0) else {
-        premise(Premise::NotRead, || format!("the memory of loaded handle {handle:#x} asked for: no layout"));
+        premise(Premise::NotRead, || {
+            format!("the memory of loaded handle {handle:#x} asked for: no layout")
+        });
         return None;
     };
     let len = len.min(size as usize);
@@ -2196,7 +2302,8 @@ impl VkTexture {
             &mut *self.cur.write().unwrap_or_else(|e| e.into_inner()),
             image,
         );
-        self.cur_image.store(raw, std::sync::atomic::Ordering::SeqCst);
+        self.cur_image
+            .store(raw, std::sync::atomic::Ordering::SeqCst);
         self.first.store(first, Relaxed);
         old
     }
