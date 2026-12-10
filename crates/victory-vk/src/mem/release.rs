@@ -408,6 +408,23 @@ fn t32_class_c(engine: &victory_mem::Engine) -> String {
 /// Freed backings go to the pool's free list, not back to the driver, so
 /// device use does not fall: nothing is taken while the free list (`pool_free`
 /// bytes) still holds a reclaim's worth, else every cold page would go.
+///
+/// vk-vram-fast-retire-and-reback (run 1957: `reback=15719/22341`, 70% of
+/// the reclaimed pages named and backed again within 600 frames; ~97k sparse
+/// binds and ~45k zero binds every 10 s for no memory saved). The old rule
+/// reclaimed whenever the free list was under 2 x `VICTORY_VK_RECLAIM_MB`
+/// (1 GB), and asked for up to 512 MB a time, so every 250 ms it took *every*
+/// page idle for more than `VICTORY_VK_COLD_FRAMES` (~2.3 s at 13 fps):
+/// the oldest-first order never mattered and the camera's next turn named
+/// them all again. Now (`VICTORY_VK_RECLAIM_RESERVE_MB`, default 128; `=0`
+/// the old rule) the reclaim runs only when the free list is under the
+/// reserve and takes only what refills it to twice the reserve, oldest
+/// first: the free list follows the pool's real demand (the backs), and the
+/// pages idle longest go. And pages that came back soon after a reclaim
+/// (`VICTORY_VK_RECLAIM_RECALL_FRAMES`, default 600; `=0` off) go after
+/// every other cold page for that long ([`PageTable::note_recalled`]).
+///
+/// [`PageTable::note_recalled`]: victory_mem::page::PageTable::note_recalled
 fn reclaim_cold(
     engine: &victory_mem::Engine,
     dev: &Device,
@@ -421,6 +438,9 @@ fn reclaim_cold(
         marks: victory_mem::Watermarks,
         frames: u32,
         max_pages: usize,
+        /// Free-list bytes under which the reclaim runs (0: the old rule).
+        reserve: u64,
+        recall_frames: u32,
     }
     static CFG: OnceLock<Cfg> = OnceLock::new();
     static START: OnceLock<Instant> = OnceLock::new();
@@ -438,8 +458,12 @@ fn reclaim_cold(
             ),
             frames: num("VICTORY_VK_COLD_FRAMES", 30) as u32,
             max_pages: ((num("VICTORY_VK_RECLAIM_MB", 512) << 20) / PAGE).max(1) as usize,
+            reserve: num("VICTORY_VK_RECLAIM_RESERVE_MB", 128) << 20,
+            recall_frames: num("VICTORY_VK_RECLAIM_RECALL_FRAMES", 600).min(1 << 30) as u32,
         }
     });
+    static RECALL: std::sync::Once = std::sync::Once::new();
+    RECALL.call_once(|| engine.pages.set_recall_frames(cfg.recall_frames));
     let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
     // T3.2 Phase 0 and the class C texture refresh: the engine's switches,
     // set at the first release (both off by default).
@@ -499,7 +523,12 @@ fn reclaim_cold(
             "vk card memory by allocator"
         );
     }
-    if !cfg.on || pool_free >= (cfg.max_pages as u64 * PAGE) * 2 {
+    let trigger = if cfg.reserve > 0 {
+        cfg.reserve
+    } else {
+        (cfg.max_pages as u64 * PAGE) * 2
+    };
+    if !cfg.on || pool_free >= trigger {
         return Vec::new();
     }
     let next = NEXT_MS.load(Ordering::Relaxed);
@@ -528,7 +557,12 @@ fn reclaim_cold(
     }
     crate::pace::add(crate::pace::P::MemReclaims, 1);
     let r = b.reclaim(cfg.marks.low, u64::MAX, 0);
-    let want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
+    let mut want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
+    if cfg.reserve > 0 {
+        // What refills the free list to twice the reserve, no more.
+        let refill = ((2 * cfg.reserve).saturating_sub(pool_free) / PAGE).max(1) as usize;
+        want = want.min(refill);
+    }
     let (freed, card) = engine.reclaim_sections(frame, cfg.frames, want);
     if freed.is_empty() {
         // Back off empty scans (250 -> 1000 ms) so hot streaming windows don't
@@ -557,34 +591,54 @@ fn reclaim_cold(
 /// a full refill, new binds at every alias and a fresh arm).
 const REBACK_FRAMES: u32 = 600;
 static REBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The rebacks by frames from their reclaim (`reback_age=[..]`): up to 60,
+/// 150, 300 and 600 frames.
+static REBACK_AGE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const REBACK_AGE_EDGES: [u32; 4] = [60, 150, 300, REBACK_FRAMES];
 
-fn note_rebacks(frame: u32, reclaimed: &[(PhysPage, Backing)], back: &[PhysPage]) {
+/// The reback bookkeeping; the pages that came back are also told to the
+/// page table, which then hands them to the reclaim last ([`reclaim_cold`]).
+fn note_rebacks(
+    engine: &victory_mem::Engine,
+    frame: u32,
+    reclaimed: &[(PhysPage, Backing)],
+    back: &[PhysPage],
+) {
     use std::collections::HashMap;
     static RECENT: Mutex<Option<HashMap<PhysPage, u32>>> = Mutex::new(None);
     if reclaimed.is_empty() && back.is_empty() {
         return;
     }
-    let mut g = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let m = g.get_or_insert_with(HashMap::new);
-    if m.is_empty() && reclaimed.is_empty() {
-        return;
-    }
-    let mut hits = 0u64;
-    for p in back {
-        if let Some(at) = m.remove(p)
-            && frame.wrapping_sub(at) <= REBACK_FRAMES
-        {
-            hits += 1;
+    let mut recalled: Vec<PhysPage> = Vec::new();
+    {
+        let mut g = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.is_empty() && reclaimed.is_empty() {
+            return;
+        }
+        for p in back {
+            if let Some(at) = m.remove(p) {
+                let age = frame.wrapping_sub(at);
+                if age <= REBACK_FRAMES {
+                    recalled.push(*p);
+                    let k = REBACK_AGE_EDGES
+                        .iter()
+                        .position(|&e| age <= e)
+                        .unwrap_or(REBACK_AGE_EDGES.len() - 1);
+                    REBACK_AGE[k].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if !reclaimed.is_empty() {
+            m.retain(|_, at| frame.wrapping_sub(*at) <= REBACK_FRAMES);
+            for (p, _) in reclaimed {
+                m.insert(*p, frame);
+            }
+            REBACK[1].fetch_add(reclaimed.len() as u64, Ordering::Relaxed);
         }
     }
-    if !reclaimed.is_empty() {
-        m.retain(|_, at| frame.wrapping_sub(*at) <= REBACK_FRAMES);
-        for (p, _) in reclaimed {
-            m.insert(*p, frame);
-        }
-        REBACK[1].fetch_add(reclaimed.len() as u64, Ordering::Relaxed);
-    }
-    REBACK[0].fetch_add(hits, Ordering::Relaxed);
+    REBACK[0].fetch_add(recalled.len() as u64, Ordering::Relaxed);
+    engine.pages.note_recalled(&recalled, frame);
 }
 
 /// The engine, staging ring and sparse pool, as the release uses them.
@@ -701,9 +755,13 @@ fn take_rel_sub_report() -> String {
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
     ) + &format!(
-        " reback={}/{}",
+        " reback={}/{} reback_age=[{}/{}/{}/{}]",
         REBACK[0].swap(0, Ordering::Relaxed),
-        REBACK[1].swap(0, Ordering::Relaxed)
+        REBACK[1].swap(0, Ordering::Relaxed),
+        REBACK_AGE[0].swap(0, Ordering::Relaxed),
+        REBACK_AGE[1].swap(0, Ordering::Relaxed),
+        REBACK_AGE[2].swap(0, Ordering::Relaxed),
+        REBACK_AGE[3].swap(0, Ordering::Relaxed)
     ) + " "
         + &vp
         + " sparse_flush["
@@ -1396,7 +1454,7 @@ impl MemRelease {
         } else {
             Vec::new()
         };
-        note_rebacks(frame, &reclaimed, &plan.back);
+        note_rebacks(engine, frame, &reclaimed, &plan.back);
         REL_SUB_NS[8].fetch_add(t_reclaim.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
