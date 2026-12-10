@@ -219,16 +219,34 @@ impl Memory {
         let len = len.max(1).next_multiple_of(4096);
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::Memory::{
-                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            use windows_sys::Win32::System::Memory as mem;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // Above the memory engine's page window: an address inside it
+            // that no home names is "homeless" to the upload path, which
+            // leaves every subresource not done (run 1997: 316903 homeless
+            // uploads, no level of any handle ever uploaded). Outside it a
+            // source is read in place.
+            let lowest = victory_vk::mem::sparse::POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: lowest as *mut std::ffi::c_void,
+                HighestEndingAddress: std::ptr::null_mut(),
+                Alignment: 0,
             };
-            // SAFETY: a fresh allocation of ours.
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: a fresh allocation of ours at an address of the OS's
+            // choice; the parameter points at `requirements`, which outlives
+            // the call.
             let p = unsafe {
-                VirtualAlloc(
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
                     std::ptr::null(),
                     len,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
+                    mem::MEM_COMMIT | mem::MEM_RESERVE,
+                    mem::PAGE_READWRITE,
+                    &mut parameter,
+                    1,
                 )
             };
             if p.is_null() {
@@ -451,9 +469,8 @@ struct Mips {
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
-/// The worker's wake-up, and the waiters for an image ([`texture`]).
+/// The worker's wake-up.
 static WORK: Condvar = Condvar::new();
-static SHOWN: Condvar = Condvar::new();
 
 /// Regions with reads to land: with none, [`landed`] takes no lock.
 static REGIONS: AtomicU64 = AtomicU64::new(0);
@@ -490,11 +507,9 @@ enum Premise {
     OtherDesc,
     /// A CPU reader's level not to be had.
     NotRead,
-    /// A waiter gave up on an image (the worker late).
-    Late,
 }
 
-const PREMISES: usize = 11;
+const PREMISES: usize = 10;
 static PREMISE_COUNT: [AtomicU64; PREMISES] = [const { AtomicU64::new(0) }; PREMISES];
 static PREMISE_SAID: [AtomicBool; PREMISES] = [const { AtomicBool::new(false) }; PREMISES];
 
@@ -521,8 +536,8 @@ static SHOWS: AtomicU64 = AtomicU64::new(0);
 static ITEMS: AtomicU64 = AtomicU64::new(0);
 static UPLOADED_SUBS: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
-static WAITS: AtomicU64 = AtomicU64::new(0);
-static WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// Uses of a handle with no image yet ([`texture`]).
+static NULLS: AtomicU64 = AtomicU64::new(0);
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 static LEVEL_IMAGES: AtomicU64 = AtomicU64::new(0);
 static REGION_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -1273,50 +1288,21 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
     }
 }
 
-/// The texture of `handle`, waiting a little (the worker's latency) for one
-/// whose complete change is with the worker; none for a handle with no
-/// image yet (its slots are re-pointed when it gets one).
+/// The texture of `handle`; none for a handle with no image yet, whose
+/// slots are null until it gets one (the worker's `finish` re-points the
+/// handle's key, which fills the slots that waited). Never waits, as LARP's
+/// layer never does at a use: run 1997 waited 4-50 ms per use of a handle
+/// the worker had not shown yet and drew at 0 fps (118 s of waits in 3
+/// minutes).
 pub(crate) fn texture(handle: u64) -> Option<Arc<VkTexture>> {
-    let key = TexKey::Handle(handle);
-    if let Some(t) = super::global().lookup(&key) {
+    if let Some(t) = super::global().lookup(&TexKey::Handle(handle)) {
         return Some(t);
     }
-    let start = Instant::now();
-    let mut g = lock_mips();
-    loop {
-        let m = g.get_or_insert_with(Mips::default);
-        let (begun, waiting) = match record(m, handle) {
-            Ok(r) if r.vk.is_none() && (r.busy || !r.ready.is_empty()) => (r.begun, true),
-            Ok(r) => return r.vk.clone(),
-            Err(_) => return None,
-        };
-        if !waiting {
-            return None;
-        }
-        // An item the card runs: up to 50 ms; one the worker has not begun
-        // (it takes the submitter's lock, which the caller may hold): 4 ms.
-        let limit = Duration::from_millis(if begun { 50 } else { 4 });
-        let spent = start.elapsed();
-        if spent >= limit {
-            premise(Premise::Late, || {
-                format!(
-                    "a use of handle {handle:#x} waited {spent:?} for its image: the slot is null until it has one"
-                )
-            });
-            WAITS.fetch_add(1, Relaxed);
-            WAIT_US.fetch_add(spent.as_micros() as u64, Relaxed);
-            return None;
-        }
-        g = SHOWN
-            .wait_timeout(g, limit - spent)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-        if let Some(t) = super::global().lookup(&key) {
-            WAITS.fetch_add(1, Relaxed);
-            WAIT_US.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
-            return Some(t);
-        }
+    let vk = with_mips(|m| record(m, handle).ok().and_then(|r| r.vk.clone()));
+    if vk.is_none() {
+        NULLS.fetch_add(1, Relaxed);
     }
+    vk
 }
 
 /// The answer to a resource object asked for at a handle (device 0x428).
@@ -1884,7 +1870,6 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
             }
         }
     });
-    SHOWN.notify_all();
     if let Some(vk) = repoint
         && let Some(card) = super::global().card.get()
     {
@@ -2358,7 +2343,7 @@ pub(crate) fn line() -> String {
     format!(
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
          found={} stored={} kept={} kept_mb={} kept_dropped={} items={} shows={} uploaded={} retries={} \
-         views={} objects={} waits={} wait_ms={} level_images={} regions={} region_mb={} premises={:?}",
+         views={} objects={} nulls={} level_images={} regions={} region_mb={} premises={:?}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -2379,8 +2364,7 @@ pub(crate) fn line() -> String {
         RETRIES.load(Relaxed),
         VIEWS.load(Relaxed),
         OBJECTS.load(Relaxed),
-        WAITS.load(Relaxed),
-        WAIT_US.load(Relaxed) / 1000,
+        NULLS.load(Relaxed),
         LEVEL_IMAGES.load(Relaxed),
         REGIONS.load(Relaxed),
         REGION_BYTES.load(Relaxed) >> 20,
