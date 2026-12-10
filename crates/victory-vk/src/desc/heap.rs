@@ -1398,6 +1398,24 @@ impl Heap {
         let _ = slot;
     }
 
+    /// vk-desc-micro-opt: [`Self::prefetch_slot`] of binding 1's shadow (the
+    /// texel array's; nothing without it). Never faults, changes nothing.
+    #[inline(always)]
+    pub fn prefetch_texel_slot(&self, slot: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(w) = self.texel_shadow.get(slot as usize * 2) {
+            // SAFETY: `prefetcht0` only hints the cache; it never faults.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    w.as_ptr().cast::<i8>().cast_const(),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = slot;
+    }
+
     fn store(&self, slot: u32, bytes: &[u8; 16]) {
         self.untag(slot);
         let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -3057,6 +3075,28 @@ impl StridesTable {
                     .add(slot as usize),
             )
         }
+    }
+
+    /// vk-desc-micro-opt: a hint that `slot`'s shadow words are read soon
+    /// (the sync, with the heap's shadow lines): their lines are prefetched.
+    /// Never faults, changes nothing.
+    #[inline(always)]
+    pub fn prefetch_slot(&self, slot: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(s), Some(a)) = (
+            self.strides_shadow.get(slot as usize),
+            self.addresses_shadow.get(slot as usize),
+        ) {
+            // SAFETY: `prefetcht0` only hints the cache; it never faults.
+            #[allow(unused_unsafe)]
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch::<{ _MM_HINT_T0 }>(s.as_ptr().cast::<i8>().cast_const());
+                _mm_prefetch::<{ _MM_HINT_T0 }>(a.as_ptr().cast::<i8>().cast_const());
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = slot;
     }
 
     pub fn set(&self, slot: u32, stride: u32, title_address: u64) {

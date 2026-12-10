@@ -1479,6 +1479,9 @@ static SYNC_PAGE_SPLIT: [std::sync::atomic::AtomicU64; 5] =
 /// The records of `pages` handed to [`crate::vkdesc::sync_record`].
 #[cfg(all(windows, feature = "vk"))]
 fn sync_pages(pages: &[SyncPage]) {
+    // vk-desc-micro-opt: one write-combined batch over the run's pages
+    // (`VICTORY_VK_DESC_WC_RUN`), settled when this returns.
+    let _wc_run = crate::vkdesc::wc_run();
     let mut stack_buf = [0u8; crate::watch::PAGE];
     let mut heap_buf: Vec<u8> = Vec::new();
     let mut snap = crate::vkdesc::addr_snapshot();

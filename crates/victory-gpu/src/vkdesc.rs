@@ -1169,8 +1169,14 @@ pub(crate) fn sync_page_fast(
     // first changed slot on, the heap shadow's lines (16 bytes a slot, as
     // the metas) are prefetched with the metas'. A page with no change
     // prefetches none.
+    // vk-desc-micro-opt: the lazy path (CPU path only: B4's card path
+    // writes its nulls as before).
+    let lazy_not_ours = !samplers && is_claimed && card.is_none() && desc_lazy_not_ours_on();
     let heap_pf = !samplers;
     let mut shadow_pf = false;
+    // vk-desc-micro-opt: with the heap's shadow, binding 1's shadow and the
+    // strides table's (the null, buffer and texel writes read them all).
+    let side_pf = heap_pf && sync_side_pf_on();
     // vk-desc-micro-opt: the record `pf_ahead` slots on, if it changed, has
     // its XLAT-2 entry and its entry's `LIVE` word prefetched (both random
     // reads of tables far past L2; the metas above are sequential).
@@ -1187,6 +1193,9 @@ pub(crate) fn sync_page_fast(
             prefetch(t.slots.as_ptr().wrapping_add(meta_pf as usize));
             if shadow_pf {
                 b.heap.prefetch_slot(meta_pf as u32);
+                if side_pf {
+                    prefetch_side(b, meta_pf as u32);
+                }
             }
             meta_pf += META_PER_LINE;
         }
@@ -1220,7 +1229,8 @@ pub(crate) fn sync_page_fast(
         };
         let fp = fingerprint(words);
         if meta.seen.load(Relaxed) == fp {
-            if resid {
+            // A slot left lazily under words not of ours stamps nothing.
+            if resid && words[0] == crate::descriptor::VIEW_TAG {
                 let id = meta.tex.load(Relaxed);
                 if id != 0 {
                     crate::vk_tex::note_use(victory_mem::TextureId(id), frame);
@@ -1239,6 +1249,18 @@ pub(crate) fn sync_page_fast(
             m.hit(P_EMPTY);
             continue;
         }
+        // vk-desc-micro-opt: nonzero words not of ours (the title's ring data
+        // over a descriptor it is done with) leave the slot's descriptor and
+        // all that follows it (reverse map, view index, pins, kind) as they
+        // are: no shader reads a slot through such words. Zero words still
+        // write the null (a console title's empty slot). Run 1931: ~5.8M
+        // records / 10 s at ~630 cycles each.
+        if lazy_not_ours && words[0] != crate::descriptor::VIEW_TAG && words != [0; 3] {
+            meta.seen.store(fp, Relaxed);
+            unch_n += 1;
+            m.hit(P_LAZY);
+            continue;
+        }
         // The page's first slot the heap is written for: its shadow lines
         // from here to the metas' prefetch point, then on with the metas.
         if heap_pf && !shadow_pf {
@@ -1246,6 +1268,9 @@ pub(crate) fn sync_page_fast(
             let mut s = index & !(META_PER_LINE - 1);
             while s < meta_pf {
                 b.heap.prefetch_slot(s as u32);
+                if side_pf {
+                    prefetch_side(b, s as u32);
+                }
                 s += META_PER_LINE;
             }
         }
@@ -1539,6 +1564,74 @@ pub(crate) fn sync_page_fast(
         count(REFUSED, refused_n);
     }
     (unch_n, chg_n)
+}
+
+/// `VICTORY_VK_DESC_WC_RUN` (default on; `0`: a batch a page only, as
+/// before): [`wc_run`] opens one write-combined batch over a whole
+/// `sync_pages` run.
+fn wc_run_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_WC_RUN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Since the last split line: TSC cycles of the run batches' settles (the
+/// path meter's switch).
+static RUN_SETTLE_CYC: AtomicU64 = AtomicU64::new(0);
+
+/// vk-desc-micro-opt: a write-combined batch over a run of pages
+/// (`descriptor::sync_pages`): the pages' own batches are inert inside it
+/// (`Heap::wc_batch_with`), and the run's binding 0/1 and strides stores
+/// reach the mapping once, behind one fence pair and recheck, when this
+/// drops at the run's end (before the submission that reads them, as each
+/// page's did). Run 1931: a page's settle was ~8.3k TSC cycles, ~7% of the
+/// sync. Inert with the switch off or no backend.
+pub(crate) struct WcRun(Option<victory_vk::desc::heap::WcBatch<'static>>);
+
+pub(crate) fn wc_run() -> WcRun {
+    WcRun(
+        wc_run_on()
+            .then(active)
+            .flatten()
+            .map(|b| b.heap.wc_batch_with(Some(&b.strides))),
+    )
+}
+
+impl Drop for WcRun {
+    fn drop(&mut self) {
+        let Some(batch) = self.0.take() else { return };
+        if sync_cyc_on() {
+            let t0 = tsc();
+            drop(batch);
+            RUN_SETTLE_CYC.fetch_add(tsc().wrapping_sub(t0), Relaxed);
+        }
+    }
+}
+
+/// `VICTORY_VK_DESC_LAZY_NOT_OURS` (default on; `0`: off, every such
+/// record writes the slot's null as before): [`sync_page_fast`] leaves a
+/// slot holding its descriptor under nonzero words not of ours ([`P_LAZY`]).
+fn desc_lazy_not_ours_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_DESC_LAZY_NOT_OURS").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// `VICTORY_VK_SYNC_SIDE_PF` (default on; `0`: off): [`sync_page_fast`]
+/// prefetches the texel array's and the strides table's shadow lines with
+/// the heap's.
+fn sync_side_pf_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SYNC_SIDE_PF").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The side shadows' lines of `slot` (binding 1's 16 bytes a slot as the
+/// heap's; the strides table's 4 and 8, so most of these hit a line already
+/// asked for).
+#[inline(always)]
+fn prefetch_side(b: &Backend, slot: u32) {
+    b.heap.prefetch_texel_slot(slot);
+    b.strides.prefetch_slot(slot);
 }
 
 /// `VICTORY_VK_SYNC_PF_AHEAD=n` (default 4; `0`: off): how many records
@@ -2074,7 +2167,7 @@ fn xlat2_tex_check(
 }
 
 /// M6: changed-record paths of [`sync_page_fast`] (counts only).
-pub(crate) const CHG_PATHS: [&str; 14] = [
+pub(crate) const CHG_PATHS: [&str; N_PATHS] = [
     "unch",
     "empty",
     "card",
@@ -2089,7 +2182,9 @@ pub(crate) const CHG_PATHS: [&str; 14] = [
     "sampler",
     "unclaimed",
     "vt",
+    "lazy",
 ];
+const N_PATHS: usize = 15;
 const P_UNCH: usize = 0;
 const P_EMPTY: usize = 1;
 const P_CARD: usize = 2;
@@ -2104,19 +2199,22 @@ const P_UNCLAIMED: usize = 12;
 /// T3.1: kind-0 records the view table holds (`VICTORY_VK_BINDLESS_VIEWS=1`
 /// with `t251` bound to the records): skipped, a 12-byte header check.
 const P_VT: usize = 13;
+/// vk-desc-micro-opt: a nonzero record not of ours over a slot that holds
+/// a descriptor, left holding it ([`desc_lazy_not_ours_on`]).
+const P_LAZY: usize = 14;
 
 /// Since the last split line: records by [`CHG_PATHS`] (M6).
-pub(crate) static CHG_PATH_COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+pub(crate) static CHG_PATH_COUNTS: [AtomicU64; N_PATHS] = [const { AtomicU64::new(0) }; N_PATHS];
 
 /// A page's meters, summed per thread and added to the shared ones every
 /// ~64K records (no shared line written per page).
 #[derive(Clone, Copy, Default)]
 struct SyncMeters {
-    paths: [u64; 14],
+    paths: [u64; N_PATHS],
     x2: [u64; xlat2::N_COUNTS],
     /// vk-desc-micro-opt (`VICTORY_VK_SYNC_PATH_CYC=1`): TSC cycles of each
     /// path's records, from the top of the record's iteration to its path.
-    cyc: [u64; 14],
+    cyc: [u64; N_PATHS],
     /// `[pages, whole call, prologue, write-combined settle + card close]`
     /// cycles of the pages (the same switch).
     page: [u64; PAGE_CYC_N],
@@ -2218,7 +2316,7 @@ fn sync_cyc_on() -> bool {
 
 const PAGE_CYC_N: usize = 4;
 /// Since the last split line: TSC cycles by [`CHG_PATHS`].
-pub(crate) static CHG_PATH_CYC: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+pub(crate) static CHG_PATH_CYC: [AtomicU64; N_PATHS] = [const { AtomicU64::new(0) }; N_PATHS];
 /// Since the last split line: [`SyncMeters::page`] summed.
 pub(crate) static PAGE_CYC: [AtomicU64; PAGE_CYC_N] = [const { AtomicU64::new(0) }; PAGE_CYC_N];
 
@@ -2226,12 +2324,12 @@ pub(crate) static PAGE_CYC: [AtomicU64; PAGE_CYC_N] = [const { AtomicU64::new(0)
 /// mean TSC cycles a record of each path (with the counts the meter saw),
 /// and the pages' mean parts.
 pub(crate) fn sync_cyc_line() -> Option<String> {
-    let cyc: [u64; 14] = std::array::from_fn(|i| CHG_PATH_CYC[i].swap(0, Relaxed));
+    let cyc: [u64; N_PATHS] = std::array::from_fn(|i| CHG_PATH_CYC[i].swap(0, Relaxed));
     let page: [u64; PAGE_CYC_N] = std::array::from_fn(|i| PAGE_CYC[i].swap(0, Relaxed));
     if page[0] == 0 {
         return None;
     }
-    let n: [u64; 14] = std::array::from_fn(|i| CYC_PATH_N[i].swap(0, Relaxed));
+    let n: [u64; N_PATHS] = std::array::from_fn(|i| CYC_PATH_N[i].swap(0, Relaxed));
     let parts: Vec<String> = CHG_PATHS
         .iter()
         .enumerate()
@@ -2239,22 +2337,24 @@ pub(crate) fn sync_cyc_line() -> Option<String> {
         .collect();
     let slots: u64 = n.iter().sum();
     let loop_cyc: u64 = cyc.iter().sum();
+    let run = RUN_SETTLE_CYC.swap(0, Relaxed);
     Some(format!(
-        "per_record=[{}] pages={} per_page=whole:{} prologue:{} settle:{} records:{} slots_per_page={:.1} total_mcyc={}",
+        "per_record=[{}] pages={} per_page=whole:{} prologue:{} settle:{} run_settle:{} records:{} slots_per_page={:.1} total_mcyc={}",
         parts.join(" "),
         page[0],
         page[1] / page[0],
         page[2] / page[0],
         page[3] / page[0],
+        run / page[0],
         loop_cyc / page[0],
         slots as f64 / page[0] as f64,
-        page[1] / 1_000_000,
+        (page[1] + run) / 1_000_000,
     ))
 }
 
 /// The record counts the cycle meter saw (its own: [`CHG_PATH_COUNTS`]
 /// counts with the meter off too).
-static CYC_PATH_N: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static CYC_PATH_N: [AtomicU64; N_PATHS] = [const { AtomicU64::new(0) }; N_PATHS];
 
 std::thread_local! {
     static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
@@ -7524,8 +7624,15 @@ mod tests {
                 x = x
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
-                // Slots of a few pages of one shard, so holes are reused.
-                let slot = ((x >> 33) % 512) as u32 * if shift == 0 { 1 } else { 64 } % 4096;
+                // Slots of a few pages of one shard (a shard's map holds its
+                // own pages only: the key drops the shard bits), so holes
+                // are reused.
+                let slot = if shift == 0 {
+                    ((x >> 33) % 512) as u32
+                } else {
+                    ((x >> 33) % 4) as u32 * (REV_SHARDS << REV_PAGE_SHIFT) as u32
+                        + ((x >> 40) % (1 << REV_PAGE_SHIFT)) as u32
+                };
                 if (x >> 20) % 3 == 0 {
                     let got = m.remove(&slot).map(|n| n.texture_id);
                     assert_eq!(got, model.remove(&slot), "remove {slot} at {step}");
