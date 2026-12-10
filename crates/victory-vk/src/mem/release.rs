@@ -561,7 +561,7 @@ pub struct MemRelease {
 
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
 /// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post, reclaim, back, backed]`.
-static REL_SUB_NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static REL_SUB_NS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Wave 49 + 50: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes, skip_hot]`.
 static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -593,7 +593,32 @@ fn take_vp_report() -> String {
             c[2]
         );
     }
-    let _ = write!(s, "all={}/{}/{}]", tot[0], tot[1], tot[2]);
+    // `os`: the `VirtualProtect` calls those made (one per title view and
+    // contiguous run, after the protector merged them).
+    let _ = write!(
+        s,
+        "all={}/{}/{} os={}(",
+        tot[0],
+        tot[1],
+        tot[2],
+        victory_mem::engine::take_os_protects()
+    );
+    // The `VirtualProtect`s by the source that asked (`new_view`: xmem's
+    // own, a new view's protection and a settled fault).
+    let by = victory_mem::engine::take_os_by_source();
+    let mut first = true;
+    for (i, &n) in by.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let name = victory_mem::engine::VP_NAMES
+            .get(i)
+            .copied()
+            .unwrap_or("new_view");
+        let _ = write!(s, "{}{name}={n}", if first { "" } else { " " });
+        first = false;
+    }
+    s.push_str(")]");
     s
 }
 
@@ -601,7 +626,7 @@ fn take_rel_sub_report() -> String {
     let vp = take_vp_report();
     let a: [u64; 4] = std::array::from_fn(|i| AFTER_SUB_NS[i].swap(0, Ordering::Relaxed));
     let b = victory_mem::engine::take_begin_sub_ns();
-    let r: [u64; 11] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
+    let r: [u64; 13] = std::array::from_fn(|i| REL_SUB_NS[i].swap(0, Ordering::Relaxed));
     let hs: [u64; 5] = std::array::from_fn(|i| REL_HASH_STATS[i].swap(0, Ordering::Relaxed));
     let hash_gb_s = if r[3] > 0 {
         hs[2] as f64 / r[3] as f64
@@ -609,7 +634,7 @@ fn take_rel_sub_report() -> String {
         0.0
     };
     format!(
-        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[reclaim={:.0} back={:.0} backed={:.0} arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}]ms after[claims={:.0} base={:.0} commit={:.0} closures={:.0}]ms",
+        "begin[name={:.0} drain={:.0} plan={:.0} take={:.0} park={:.0}]ms rel[reclaim={:.0} back={:.0} backed={:.0} arm={:.0} binds={:.0} wpb={:.0} hash={:.0}({}s/{}sk/{}r/{:.0}MB/{:.0}MBchg/{:.1}GBs) judge={:.0} copy={:.0} prep={:.0} post={:.0}(flush={:.0} cbase={:.0})]ms after[claims={:.0} base={:.0} commit={:.0} closures={:.0}]ms",
         b[0] as f64 / 1e6,
         b[1] as f64 / 1e6,
         b[2] as f64 / 1e6,
@@ -632,12 +657,17 @@ fn take_rel_sub_report() -> String {
         r[5] as f64 / 1e6,
         r[6] as f64 / 1e6,
         r[7] as f64 / 1e6,
+        r[11] as f64 / 1e6,
+        r[12] as f64 / 1e6,
         a[0] as f64 / 1e6,
         a[1] as f64 / 1e6,
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
     ) + " "
         + &vp
+        + " sparse_flush["
+        + &super::sparse::take_flush_report()
+        + "]"
 }
 
 fn push_threads() -> usize {
@@ -1252,6 +1282,9 @@ impl MemRelease {
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Option<u64>> {
         let mut pool = lock_pool(&self.sparse);
+        // Binds that leave their page as the batch found it go first
+        // (`VICTORY_VK_SPARSE_PRUNE`): a batch left empty is not sent.
+        pool.prune();
         if !pool.pending() {
             return Ok(None);
         }
@@ -1552,6 +1585,24 @@ impl MemRelease {
                                 let i = lo + j;
                                 let run = pushes[i].0;
                                 let base = raw_ptrs[push_page_idx[i]];
+                                // The next run's first unit loads while this
+                                // one hashes (`guard::prefetch_unit`).
+                                if let Some(&(next, _)) = pushes.get(i + 1) {
+                                    let nb = raw_ptrs[push_page_idx[i + 1]];
+                                    if nb != 0 {
+                                        // SAFETY: as `bytes` below, for the
+                                        // next run (its page is pinned for this
+                                        // call and its range was checked).
+                                        let nbytes = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (nb as *const u8).add(next.offset as usize),
+                                                (next.len as usize)
+                                                    .min(victory_mem::guard::UNIT as usize),
+                                            )
+                                        };
+                                        victory_mem::guard::prefetch_unit(nbytes);
+                                    }
+                                }
                                 if base == 0 {
                                     *slot = None;
                                     continue;
@@ -1712,6 +1763,7 @@ impl MemRelease {
         }
 
         // The binds in one flush (the transfer queue is touched only here).
+        let t_flush = std::time::Instant::now();
         let binds_at = match self.flush_binds(dev, reserve) {
             Ok(at) => at,
             Err(e) => {
@@ -1719,6 +1771,7 @@ impl MemRelease {
                 return Err(e);
             }
         };
+        REL_SUB_NS[11].fetch_add(t_flush.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.totals.add(&counters);
 
         // The claim audit: CPU-owned, backed pages the lists will claim.
@@ -1778,6 +1831,7 @@ impl MemRelease {
         // (cardbase, main 12-03, run 1248).
         // Not with `VICTORY_VK_NO_CLAIMS=1` (Neon 12-04: run 1302 made a
         // card base every submission for pages that never became card-owned).
+        let t_cbase = std::time::Instant::now();
         let base = (super::cardbase::on() && !claims.is_empty() && !no_claims())
             .then(|| {
                 let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
@@ -1795,6 +1849,7 @@ impl MemRelease {
                 super::cardbase::make(dev, pages)
             })
             .flatten();
+        REL_SUB_NS[12].fetch_add(t_cbase.elapsed().as_nanos() as u64, Ordering::Relaxed);
         REL_SUB_NS[7].fetch_add(t_post.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         Ok(Prepared {

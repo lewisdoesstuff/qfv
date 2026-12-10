@@ -233,7 +233,9 @@ fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32,
     let table = crate::vk_tex::global();
     let mut tracked = 0usize;
     for s in &snaps {
-        let Some((key, tid, _)) = s.entry else { continue };
+        let Some((key, tid, _)) = s.entry else {
+            continue;
+        };
         tracked += 1;
         current.entry(tid).or_insert_with(|| {
             let t = u32::try_from(tid)
@@ -241,7 +243,8 @@ fn round(b: &Backend, prev: &HashSet<(Class, u32, u64)>) -> HashSet<(Class, u32,
                 .and_then(|id| table.by_id(victory_mem::TextureId(id)))?;
             let img = t.current_image();
             images.insert(img, (tid, t.first_level()));
-            let twins: Vec<vk::Image> = t.twin().map(|tw| tw.images().collect()).unwrap_or_default();
+            let twins: Vec<vk::Image> =
+                t.twin().map(|tw| tw.images().collect()).unwrap_or_default();
             let st = t.stale_state();
             if st.4 {
                 held_small_named += 1;

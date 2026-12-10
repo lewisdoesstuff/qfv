@@ -131,7 +131,9 @@ fn make(dev: &Device) -> Result<Flusher> {
     else {
         // SAFETY: made above, never used.
         unsafe { d.destroy_image(image, None) };
-        return Err(Error::Unsupported("no device-local type for the header flush image"));
+        return Err(Error::Unsupported(
+            "no device-local type for the header flush image",
+        ));
     };
     let ai = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
@@ -189,7 +191,10 @@ pub fn bind_guard(heap: vk::DeviceAddress) -> Option<MutexGuard<'static, ()>> {
     }
     let n = FLUSHES.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || (n.is_power_of_two() && n >= 1 << 20) {
-        tracing::info!(n, "vk: texture-header flushes at descriptor-buffer binds (VICTORY_VK_TIC_FLUSH)");
+        tracing::info!(
+            n,
+            "vk: texture-header flushes at descriptor-buffer binds (VICTORY_VK_TIC_FLUSH)"
+        );
     }
     Some(g)
 }

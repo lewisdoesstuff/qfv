@@ -172,11 +172,104 @@ struct Run {
 #[derive(Default)]
 struct BindQueue {
     runs: std::collections::BTreeMap<u64, Run>,
+    /// `VICTORY_VK_SPARSE_PRUNE`: each page queued in this batch, with what
+    /// was bound there when the batch began (what the card has, once the
+    /// batches before it have landed).
+    before: HashMap<u64, Option<Backing>>,
+}
+
+/// Drop the binds of a batch that leave a page as the batch found it, and
+/// judge a remap by what the batch changes (`VICTORY_VK_SPARSE_PRUNE`,
+/// default on). A title page moved away and back between two releases (a
+/// tile mapped out and in again, a backing parked and unparked) costs no
+/// bind and no wait for the readers. Off: every bind goes, and any bind
+/// over real backing is a remap, as before.
+pub fn sparse_prune_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SPARSE_PRUNE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Flush counters, since the last [`take_flush_report`]: `[flushes, runs,
+/// pages bound, pages pruned, remap flushes, queue-lock wait ns, bind call
+/// ns]`.
+static FLUSH_STATS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+fn flush_stat(i: usize, n: u64) {
+    FLUSH_STATS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `n=<flushes> runs=<runs> pages=<pages> pruned=<pages> remaps=<flushes>
+/// lock=<ms> call=<ms>` of the sparse-bind flushes since the last call.
+pub fn take_flush_report() -> String {
+    let s: [u64; 7] =
+        std::array::from_fn(|i| FLUSH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    format!(
+        "n={} runs={} pages={} pruned={} remaps={} lock={:.0} call={:.0}",
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        s[4],
+        s[5] as f64 / 1e6,
+        s[6] as f64 / 1e6
+    )
 }
 
 impl BindQueue {
     fn is_empty(&self) -> bool {
         self.runs.is_empty()
+    }
+
+    /// Notes what pool page `off` showed before this batch's first bind of
+    /// it (`VICTORY_VK_SPARSE_PRUNE`).
+    fn note_before(&mut self, off: u64, was: Option<Backing>) {
+        self.before.entry(off).or_insert(was);
+    }
+
+    /// Drops the queued binds that leave their page as the batch found it
+    /// (`bound` is the state the queued binds make), and returns how many it
+    /// dropped and whether a page that had real backing changed (a remap).
+    fn prune(&mut self, bound: &Bound) -> (u64, bool) {
+        let (mut dropped, mut remap) = (0, false);
+        for (off, was) in std::mem::take(&mut self.before) {
+            if bound.at.get(&off).copied() == was {
+                self.cut(off);
+                dropped += 1;
+            } else if was.is_some() {
+                remap = true;
+            }
+        }
+        (dropped, remap)
+    }
+
+    /// Cuts pool page `off` out of the run that covers it, if any.
+    fn cut(&mut self, off: u64) {
+        if let Some((&start, &run)) = self.runs.range(..=off).next_back() {
+            let end = start + run.size;
+            if end > off {
+                self.runs.remove(&start);
+                if start < off {
+                    self.runs.insert(
+                        start,
+                        Run {
+                            size: off - start,
+                            ..run
+                        },
+                    );
+                }
+                if off + PAGE < end {
+                    self.runs.insert(
+                        off + PAGE,
+                        Run {
+                            size: end - off - PAGE,
+                            memory_offset: run.memory_offset + (off + PAGE - start),
+                            ..run
+                        },
+                    );
+                }
+            }
+        }
     }
 
     /// Queues pool page `off` (a multiple of `PAGE`) onto `memory` at
@@ -570,7 +663,13 @@ impl SparsePool {
                 b.va.checked_sub(POOL_BASE)
                     .filter(|&o| o < BUFFER_SIZE && o % PAGE == 0)
                     .unwrap_or_else(|| panic!("sparse bind at {:#x}: not a pool page", b.va));
-            if self.bound.set(off, b.to) {
+            if sparse_prune_on() {
+                // The remap is judged at the flush, by what the batch
+                // changes (`prune`).
+                let was = self.bound.at.get(&off).copied();
+                self.queue.note_before(off, was);
+                self.bound.set(off, b.to);
+            } else if self.bound.set(off, b.to) {
                 self.remap = true;
             }
             let (memory, memory_offset) = match b.to {
@@ -599,9 +698,23 @@ impl SparsePool {
     }
 
     /// Whether binds are queued (the release reserves a transfer value only
-    /// then).
+    /// then). Call [`prune`](SparsePool::prune) first.
     pub fn pending(&self) -> bool {
         !self.queue.is_empty()
+    }
+
+    /// `VICTORY_VK_SPARSE_PRUNE`: drops the queued binds that leave their
+    /// page as this batch found it, and judges whether the batch remaps by
+    /// the pages it changes. Called before [`pending`](SparsePool::pending)
+    /// and [`flush`](SparsePool::flush) (a batch left empty is not sent). A
+    /// no-op while off.
+    pub fn prune(&mut self) {
+        if !sparse_prune_on() {
+            return;
+        }
+        let (dropped, remap) = self.queue.prune(&self.bound);
+        self.remap = remap;
+        flush_stat(3, dropped);
     }
 
     /// (bytes of device memory the pool holds in live blocks, of those the
@@ -680,7 +793,16 @@ impl SparsePool {
     /// waits for the transfer timeline to reach `prev`.
     pub fn flush(&mut self, dev: &Device, slot: &TransferSlot) -> Result<()> {
         let mut binds = Vec::new();
+        // A batch not pruned yet (a caller that skipped `prune`): judged
+        // now, as `prune` would.
+        if !self.queue.before.is_empty() {
+            self.prune();
+        }
         self.queue.drain_into(&mut binds);
+        flush_stat(0, 1);
+        flush_stat(1, binds.len() as u64);
+        flush_stat(2, binds.iter().map(|b| b.size / PAGE).sum());
+        flush_stat(4, u64::from(self.remap));
         let bb = [vk::SparseBufferMemoryBindInfo::default()
             .buffer(self.buffer)
             .binds(&binds)];
@@ -714,15 +836,21 @@ impl SparsePool {
             timeline = timeline.wait_semaphore_values(&wait_values[..n]);
         }
         let info = [info.push_next(&mut timeline)];
-        // SAFETY: our buffer and the memory the binds name (all alive until
-        // `destroy`); `transfer_queue` serializes the transfer queue across
-        // SparsePool, Submitter, and `tex::make_image_aliased`.
+        let t_lock = Instant::now();
         let sent = {
             let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe {
+            let t_call = Instant::now();
+            flush_stat(5, (t_call - t_lock).as_nanos() as u64);
+            // SAFETY: our buffer and the memory the binds name (all alive
+            // until `destroy`); `transfer_queue` serializes the transfer
+            // queue across SparsePool, Submitter, and
+            // `tex::make_image_aliased`.
+            let r = unsafe {
                 dev.device
                     .queue_bind_sparse(slot.queue, &info, vk::Fence::null())
-            }
+            };
+            flush_stat(6, t_call.elapsed().as_nanos() as u64);
+            r
         };
         // Sent or failed, the batch is spent (the value is reserved either
         // way; a failure is fatal to the release).
@@ -1450,6 +1578,55 @@ mod tests {
                 })
                 .collect();
             assert_eq!(got, [(2, 1, 5), (8, 1, 0)]);
+        }
+
+        fn bk(block: u32, page: u32) -> Backing {
+            Backing { block, page }
+        }
+
+        /// What `SparsePool::bind` does with `VICTORY_VK_SPARSE_PRUNE` on:
+        /// note what the page showed, move `Bound`, queue the bind (memory 1
+        /// at the backing's page index, or memory 9 for the zero page).
+        fn bind(q: &mut BindQueue, b: &mut Bound, page: u64, to: Option<Backing>) {
+            q.note_before(page * PAGE, b.at.get(&(page * PAGE)).copied());
+            b.set(page * PAGE, to);
+            match to {
+                Some(t) => set(q, page, 1, u64::from(t.page)),
+                None => set(q, page, 9, 0),
+            }
+        }
+
+        /// A batch that leaves a page as it found it sends no bind for it,
+        /// even from inside a merged run, and is a remap only if a page that
+        /// had real backing ends on something else.
+        #[test]
+        fn vk_cpu_a_batch_that_puts_pages_back_sends_only_what_changes() {
+            let (mut q, mut b) = (BindQueue::default(), Bound::default());
+            // Flushed before the batch: 5 on backing 1, 7 on backing 4.
+            b.set(5 * PAGE, Some(bk(0, 1)));
+            b.set(7 * PAGE, Some(bk(0, 4)));
+            // 5 moves away and back; 6 is fresh (backing 2: merges with 5).
+            bind(&mut q, &mut b, 5, Some(bk(0, 3)));
+            bind(&mut q, &mut b, 5, Some(bk(0, 1)));
+            bind(&mut q, &mut b, 6, Some(bk(0, 2)));
+            assert_eq!(runs(&q), [(5, 2, 1, 1)], "one merged run");
+            assert_eq!(q.prune(&b), (1, false), "5 is dropped; 6 is fresh");
+            assert_eq!(runs(&q), [(6, 1, 1, 2)]);
+            assert_eq!(b.target(bk(0, 1)), Some(5 * PAGE), "5 still shows it");
+
+            // Next batch: 7 goes to the zero page (a remap), 8 there and back.
+            bind(&mut q, &mut b, 7, None);
+            bind(&mut q, &mut b, 8, Some(bk(0, 6)));
+            bind(&mut q, &mut b, 8, None);
+            assert_eq!(q.prune(&b), (1, true));
+            assert_eq!(runs(&q), [(6, 1, 1, 2), (7, 1, 9, 0)]);
+            // A batch with nothing left to send is empty.
+            let mut out = Vec::new();
+            q.drain_into(&mut out);
+            bind(&mut q, &mut b, 7, Some(bk(0, 4)));
+            bind(&mut q, &mut b, 7, None);
+            assert_eq!(q.prune(&b), (1, false));
+            assert!(q.is_empty());
         }
     }
 }
