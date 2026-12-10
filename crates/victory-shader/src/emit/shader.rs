@@ -777,6 +777,10 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// The clean-up drops the group barriers that order no shared-memory access
+    /// (`bitcode/barriers.rs`; a console wave64 program run as two host waves, with
+    /// `VICTORY_WAVE_EXCHANGE_OPT`).
+    pub prune_barriers: bool,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -843,6 +847,7 @@ impl Shader {
             quad_derivatives: false,
             wave_size: None,
             lds_dwords: 0,
+            prune_barriers: false,
             lds: None,
             cleaned: false,
             mesh_prologue: None,
@@ -1334,6 +1339,9 @@ impl Shader {
             self.m.trim_guards();
         }
         self.m.optimise(passes);
+        if self.prune_barriers {
+            self.m.prune_barriers();
+        }
         #[cfg(test)]
         super::bitcode::interp::capture(&self.m);
         let used = self.m.usage();

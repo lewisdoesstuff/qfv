@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+pub(crate) mod barriers;
 pub mod census;
 pub mod cfg;
 pub mod guards;

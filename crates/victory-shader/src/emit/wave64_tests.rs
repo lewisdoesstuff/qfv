@@ -885,3 +885,37 @@ fn a_sampler_set_in_a_skipped_region_is_traced_with_branches_taken_wave_wide() {
     let paired = sampler(&st).expect("branches taken wave-wide");
     assert!(constant(&paired), "{paired:?}");
 }
+
+/// Wave 10C (`VICTORY_WAVE_EXCHANGE_OPT`, on in tests): three wave ORs in a row, each an
+/// exchange of the halves' results through shared memory. Before: two group barriers each,
+/// and the entry's for `wave_base` (7). The exchanges alternate between two arrays, so the
+/// barrier after each one's reads orders nothing and goes; the one before each one's reads
+/// and the entry's stay (4).
+#[test]
+fn three_exchanges_keep_one_group_barrier_each() {
+    let mut words = vec![
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+    ];
+    for _ in 0..3 {
+        words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+        // v_add_nc_u32 v7, s7, v7: the next OR is of new values
+        words.push(0x4A0E_0E07);
+    }
+    words.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    super::bitcode::barriers::LAST.set((0, 0));
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    assert!(super::lower::exchange::on());
+    assert_eq!(super::bitcode::barriers::LAST.get(), (7, 3));
+}
