@@ -30,9 +30,8 @@ use super::{
 /// Pages a thread takes at a time.
 const CHUNK: usize = 4;
 
-/// `[syncs, their wall ns, the CPU-watch take's ns, ns the threads waited
-/// for work (the batch's last chunks or the CPU watch's pages)]` since the
-/// last [`counts`].
+/// `[syncs, their wall ns, the CPU-watch take's ns, ns the submit thread
+/// waited for the batch's last chunks]` since the last [`counts`].
 static PIPE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`PIPE`], taken (the sync's 10 s line).
@@ -68,8 +67,11 @@ impl Pages {
         true
     }
 
-    fn spent(&self) -> bool {
-        self.next.load(Ordering::Relaxed) >= self.v.len()
+    /// Pages not handed out yet.
+    fn left(&self) -> usize {
+        self.v
+            .len()
+            .saturating_sub(self.next.load(Ordering::Relaxed))
     }
 }
 
@@ -93,6 +95,48 @@ pub(super) fn run(batch: Option<Arc<BgBatch>>, threads: usize) {
     let cpu_ns = AtomicU64::new(0);
     let idle_ns = AtomicU64::new(0);
     let t_pages = Instant::now();
+    // Phase 1: the helpers take what is ready (the batch's pages; the CPU
+    // watch's outside the ring once taken; the rest once the batch is done)
+    // while the submit thread takes the CPU watch, and leave when nothing is
+    // ready: no thread spins for work (run 1920's waiting helpers spun
+    // ~2-3 s per 10 s, CPU the title lost).
+    let step = || -> bool {
+        let mut did = false;
+        if let Some(b) = &batch
+            && !batch_done.load(Ordering::Acquire)
+        {
+            // Entered only while it has pages: a thread inside counts as
+            // active, and helpers re-entering a spent batch could keep the
+            // count above 0 for each other.
+            if b.cursor.load(Ordering::Relaxed) < b.pages.len() {
+                drain_bg_batch_held(b, false);
+                did = true;
+            }
+            // Every chunk handed out is done once no thread is inside.
+            if b.active.load(Ordering::SeqCst) == 0
+                && b.cursor.load(Ordering::SeqCst) >= b.pages.len()
+            {
+                batch_done.store(true, Ordering::Release);
+            }
+        }
+        let cpu_pages = cpu.get();
+        if let Some((free, _)) = cpu_pages
+            && free.step()
+        {
+            return true;
+        }
+        if batch_done.load(Ordering::Acquire) {
+            if late.step() {
+                return true;
+            }
+            if let Some((_, gated)) = cpu_pages
+                && gated.step()
+            {
+                return true;
+            }
+        }
+        did
+    };
     let job = || {
         if std::thread::current().id() == caller && cpu.get().is_none() {
             let t = Instant::now();
@@ -104,69 +148,12 @@ pub(super) fn run(batch: Option<Arc<BgBatch>>, threads: usize) {
             let _ = cpu.set((Pages::new(free), Pages::new(gated)));
             cpu_ns.store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        let mut idle_since: Option<Instant> = None;
-        let mut spins = 0u32;
-        loop {
-            let mut did = false;
-            if let Some(b) = &batch
-                && !batch_done.load(Ordering::Acquire)
-            {
-                // Returns when the batch's cursor is spent (the heaps are
-                // read-locked by the caller for every helper). Entered only
-                // while it has pages: a thread inside counts as active, and
-                // helpers re-entering a spent batch could keep the count
-                // above 0 for each other.
-                if b.cursor.load(Ordering::Relaxed) < b.pages.len() {
-                    drain_bg_batch_held(b, false);
-                }
-                // Every chunk handed out is done once no thread is inside.
-                if b.active.load(Ordering::SeqCst) == 0
-                    && b.cursor.load(Ordering::SeqCst) >= b.pages.len()
-                {
-                    batch_done.store(true, Ordering::Release);
-                }
-            }
-            let done = batch_done.load(Ordering::Acquire);
-            let cpu_pages = cpu.get();
-            if let Some((free, _)) = cpu_pages {
-                did |= free.step();
-            }
-            if !did && done {
-                did |= late.step();
-                if !did && let Some((_, gated)) = cpu_pages {
-                    did |= gated.step();
-                }
-            }
-            if did {
-                if let Some(t) = idle_since.take() {
-                    idle_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
-                spins = 0;
-                continue;
-            }
-            if done
-                && late.spent()
-                && cpu_pages.is_some_and(|(free, gated)| free.spent() && gated.spent())
-            {
-                break;
-            }
-            // Waiting: for the batch's last chunks (bg workers) or for the
-            // CPU watch's pages (the caller's take).
-            idle_since.get_or_insert_with(Instant::now);
-            spins += 1;
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-        if let Some(t) = idle_since {
-            idle_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
+        while step() {}
     };
     crate::sync_join::run(threads, job);
-    let pages_ns = t_pages.elapsed().as_nanos() as u64;
-    // The batch is done: let it go (as the serial sync's tail does).
+    // The batch's last chunks (bg workers inside it): wait, then let it go
+    // (as the serial sync's tail does).
+    let t_tail = Instant::now();
     if let Some(b) = &batch {
         let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
         while b.active.load(Ordering::Acquire) > 0 {
@@ -176,6 +163,19 @@ pub(super) fn run(batch: Option<Arc<BgBatch>>, threads: usize) {
             st.batch = None;
         }
     }
+    batch_done.store(true, Ordering::Release);
+    idle_ns.fetch_add(t_tail.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    // Phase 2: whatever is left, all of it ready now.
+    let left = late.left() + cpu.get().map_or(0, |(f, g)| f.left() + g.left());
+    if left > 0 {
+        let rest = || while step() {};
+        if left >= super::SYNC_SPLIT_MIN {
+            crate::sync_join::run(threads, rest);
+        } else {
+            rest();
+        }
+    }
+    let pages_ns = t_pages.elapsed().as_nanos() as u64;
     // B1: what a page could not read meanwhile (the batch's too) comes back
     // now.
     let mut retries = Vec::new();
