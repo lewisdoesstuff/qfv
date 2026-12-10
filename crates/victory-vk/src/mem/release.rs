@@ -551,6 +551,42 @@ fn reclaim_cold(
     freed
 }
 
+/// Reclaim churn (`sub_phases ... reback=<pages>/<reclaimed>`): pages the
+/// budget's reclaim took the backing of, and how many of them were named and
+/// backed again within [`REBACK_FRAMES`] (each such page costs its zero binds,
+/// a full refill, new binds at every alias and a fresh arm).
+const REBACK_FRAMES: u32 = 600;
+static REBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_rebacks(frame: u32, reclaimed: &[(PhysPage, Backing)], back: &[PhysPage]) {
+    use std::collections::HashMap;
+    static RECENT: Mutex<Option<HashMap<PhysPage, u32>>> = Mutex::new(None);
+    if reclaimed.is_empty() && back.is_empty() {
+        return;
+    }
+    let mut g = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.is_empty() && reclaimed.is_empty() {
+        return;
+    }
+    let mut hits = 0u64;
+    for p in back {
+        if let Some(at) = m.remove(p)
+            && frame.wrapping_sub(at) <= REBACK_FRAMES
+        {
+            hits += 1;
+        }
+    }
+    if !reclaimed.is_empty() {
+        m.retain(|_, at| frame.wrapping_sub(*at) <= REBACK_FRAMES);
+        for (p, _) in reclaimed {
+            m.insert(*p, frame);
+        }
+        REBACK[1].fetch_add(reclaimed.len() as u64, Ordering::Relaxed);
+    }
+    REBACK[0].fetch_add(hits, Ordering::Relaxed);
+}
+
 /// The engine, staging ring and sparse pool, as the release uses them.
 pub struct MemRelease {
     engine: Arc<victory_mem::Engine>,
@@ -664,11 +700,24 @@ fn take_rel_sub_report() -> String {
         a[1] as f64 / 1e6,
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
+    ) + &format!(
+        " reback={}/{}",
+        REBACK[0].swap(0, Ordering::Relaxed),
+        REBACK[1].swap(0, Ordering::Relaxed)
     ) + " "
         + &vp
         + " sparse_flush["
         + &super::sparse::take_flush_report()
         + "]"
+}
+
+/// `VICTORY_VK_HASH_SPLIT_BYTES` (default on): the release's parallel hash
+/// splits its runs among the threads by bytes, not by count.
+fn hash_split_bytes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_HASH_SPLIT_BYTES").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 fn push_threads() -> usize {
@@ -1347,6 +1396,7 @@ impl MemRelease {
         } else {
             Vec::new()
         };
+        note_rebacks(frame, &reclaimed, &plan.back);
         REL_SUB_NS[8].fetch_add(t_reclaim.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
@@ -1622,13 +1672,48 @@ impl MemRelease {
                         };
                     if threads > 1 && n >= 32 {
                         let pre_ptr = prehashed.as_mut_ptr() as usize;
+                        // `VICTORY_VK_HASH_SPLIT_BYTES` (default on): each
+                        // thread takes an equal share of the bytes, not of the
+                        // runs (a run is 4 KiB to 64 KiB: by count, one thread
+                        // could get most of the bytes and the rest wait).
+                        let ends: Vec<u64> = if hash_split_bytes_on() {
+                            let mut acc = 0u64;
+                            pushes
+                                .iter()
+                                .map(|(r, _)| {
+                                    acc += u64::from(r.len);
+                                    acc
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         run_parallel(threads, |tid, nthreads| {
-                            let step = n.div_ceil(nthreads);
-                            let lo = tid * step;
-                            if lo >= n {
+                            let (lo, hi) = if ends.is_empty() {
+                                let step = n.div_ceil(nthreads);
+                                ((tid * step).min(n), ((tid + 1) * step).min(n))
+                            } else {
+                                let total = ends[n - 1];
+                                // Every slot of `0..n` is written by exactly
+                                // one share: the first starts at 0, the last
+                                // ends at `n`, and the cuts only go up.
+                                let cut = |t: usize| -> usize {
+                                    if t == 0 {
+                                        return 0;
+                                    }
+                                    if t >= nthreads {
+                                        return n;
+                                    }
+                                    let want = total * t as u64 / nthreads as u64;
+                                    // The first run that ends past `want`.
+                                    ends.partition_point(|&e| e <= want)
+                                };
+                                (cut(tid), cut(tid + 1))
+                            };
+                            if lo >= hi {
                                 return;
                             }
-                            let len = step.min(n - lo);
+                            let len = hi - lo;
                             // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
                             let dst_slice = unsafe {
                                 std::slice::from_raw_parts_mut(
