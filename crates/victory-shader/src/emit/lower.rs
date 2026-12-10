@@ -1691,6 +1691,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // its exchanges in arrays of their own ([`exchange`])
+        let mut xsets_on = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // Two console lanes per host thread (`with_pairs`): console wave64 compute in groups
@@ -1799,8 +1801,10 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                // (with `VICTORY_WAVE_EXCHANGE_OPT`, in arrays of their own)
-                                if !exchange::on() {
+                                // (with `VICTORY_WAVE_EXCHANGE_OPT`, in arrays of their own
+                                // where they fit D3D12's 32 KiB with the program's own)
+                                xsets_on = exchange::fits(s.lds_dwords, group);
+                                if !xsets_on {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
                             }
@@ -2046,7 +2050,7 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
-            xsets: Default::default(),
+            xsets: exchange::Sets::new(xsets_on),
             halves,
             wave_base: None,
             flat: None,
@@ -4395,7 +4399,8 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let (on, slot) = (exchange::on(), if exchange::on() { 0 } else { slot });
+        let on = self.xsets.on();
+        let slot = if on { 0 } else { slot };
         let one = self.s.m.i32(if on {
             exchange::WORDS.trailing_zeros()
         } else {

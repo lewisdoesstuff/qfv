@@ -30,11 +30,33 @@ pub(in crate::emit) fn on() -> bool {
 /// Dwords of each exchange array per console wave: two values, one for each half.
 pub(super) const WORDS: u32 = 4;
 
+/// Whether a program with `lds_dwords` of its own (and `wave_base`'s counter) and groups of
+/// `group` threads takes its exchanges in the two arrays: with the switch, where the whole
+/// fits D3D12's 32 KiB of group-shared memory (else they go past its LDS as before).
+pub(super) fn fits(lds_dwords: u32, group: u32) -> bool {
+    on() && (lds_dwords + 1 + 2 * WORDS * group.div_ceil(64)) * 4 <= 32 * 1024
+}
+
 /// The two exchange arrays, made on first use, and which one the next exchange takes.
-#[derive(Default)]
 pub(super) struct Sets {
+    on: bool,
     next: usize,
     arrays: [Option<V>; 2],
+}
+
+impl Sets {
+    /// `on`: the program's exchanges use the arrays ([`fits`]).
+    pub(super) fn new(on: bool) -> Sets {
+        Sets {
+            on,
+            next: 0,
+            arrays: [None; 2],
+        }
+    }
+
+    pub(super) fn on(&self) -> bool {
+        self.on
+    }
 }
 
 impl Lower<'_> {
@@ -42,7 +64,7 @@ impl Lower<'_> {
     /// of this thread's console wave ([`Self::exchange_pair`]). With the switch, the two
     /// exchange arrays in turn; without it, the program's LDS at `slot`.
     pub(super) fn exchange_at(&mut self, slot: u32) -> (V, V) {
-        if !on() {
+        if !self.xsets.on() {
             let pair = self.exchange_pair(slot);
             return (self.s.lds(), pair);
         }
@@ -74,7 +96,7 @@ impl Lower<'_> {
     /// each.
     pub(super) fn exchange_halves2(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
         let slot = match &self.exchange {
-            Some((slot, false, _)) if on() && !self.local => *slot,
+            Some((slot, false, _)) if self.xsets.on() && !self.local => *slot,
             // (no other half, each half on its own, or the switch off: as before)
             _ => {
                 let x = self.exchange_halves(at, a);
