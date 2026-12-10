@@ -479,7 +479,8 @@ pub struct SubmitDeps {
 /// anyway.
 const PRESENT_GATE_NS: u64 = 100_000_000;
 
-/// `VICTORY_VK_PRESENT_GATE` (on by default; `=0` off): before
+/// `VICTORY_VK_PRESENT_GATE` (off by default; `=1` on, a diagnostic: run
+/// 1866 showed no gain, the stall moves to the hand-off): before
 /// `vkQueuePresentKHR`, wait for the card to run the flip's blit
 /// ([`Shared::queue_present_on`]). victory-gpu sets it every frame (the
 /// in-run A/B flips it); unset, the environment's.
@@ -490,7 +491,8 @@ pub fn set_present_gate(on: bool) {
     PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
 }
 
-/// `VICTORY_VK_PRESENT_SKIP` (on by default; `=0` off): a flip that finds
+/// `VICTORY_VK_PRESENT_SKIP` (off by default; `=1` on, a diagnostic only:
+/// run 1866 skipped 12-21% of flips for no frame-time gain): a flip that finds
 /// the previous present still in the driver is skipped
 /// (`Backend::present`). Set every frame by victory-gpu, as the gate.
 static PRESENT_SKIP: AtomicU8 = AtomicU8::new(2);
@@ -506,7 +508,7 @@ pub fn present_skip() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let on = std::env::var("VICTORY_VK_PRESENT_SKIP").as_deref() != Ok("0");
+            let on = std::env::var("VICTORY_VK_PRESENT_SKIP").is_ok_and(|v| v != "0");
             PRESENT_SKIP.store(u8::from(on), Ordering::Relaxed);
             on
         }
@@ -518,7 +520,7 @@ fn present_gate() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let on = std::env::var("VICTORY_VK_PRESENT_GATE").as_deref() != Ok("0");
+            let on = std::env::var("VICTORY_VK_PRESENT_GATE").is_ok_and(|v| v != "0");
             PRESENT_GATE.store(u8::from(on), Ordering::Relaxed);
             on
         }
