@@ -39,6 +39,7 @@ use ash::vk::{self, Handle};
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 
+pub mod decoded;
 pub mod remap;
 
 #[cfg(test)]
@@ -1105,6 +1106,92 @@ pub fn build_blas_static_batch(
     Ok(prepared.into_iter().map(|(_, _, a, _)| a).collect())
 }
 
+/// Options of [`build_blas_jobs_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JobOpts {
+    /// Each job's sizes come from a cache by shape ([`cached_blas_sizes`])
+    /// instead of a `vkGetAccelerationStructureBuildSizesKHR` call per job.
+    pub cache_sizes: bool,
+}
+
+/// Build-size cache answers since the process began: `[hits, misses]`.
+pub static SIZES_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What `vkGetAccelerationStructureBuildSizesKHR` reads of a BLAS build:
+/// the flags and, per geometry, its format, stride, highest vertex, index
+/// type, flags and triangle count. (The spec has it ignore the mode, the
+/// source and destination and every address but whether a transform's is
+/// null; none is given here.)
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SizesKey {
+    flags: u32,
+    geoms: Vec<(i32, u64, u32, i32, u32, bool)>,
+}
+
+impl SizesKey {
+    fn new(flags: vk::BuildAccelerationStructureFlagsKHR, geometry: &[Geometry]) -> SizesKey {
+        SizesKey {
+            flags: flags.as_raw(),
+            geoms: geometry
+                .iter()
+                .map(|g| {
+                    (
+                        g.vertex_format.as_raw(),
+                        g.vertex_stride,
+                        g.max_vertex,
+                        g.indices
+                            .map_or(vk::IndexType::NONE_KHR, |(_, t)| t)
+                            .as_raw(),
+                        g.triangles,
+                        g.opaque,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The sizes of a BLAS job of `flags` over `geometry`: the answer kept for
+/// its shape, else `job`'s query (then kept). At most 8192 shapes are kept
+/// (then the cache starts again).
+fn cached_blas_sizes(
+    f: &ash::khr::acceleration_structure::Device,
+    job: &Job<'_>,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+    geometry: &[Geometry],
+) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
+    static CACHE: OnceLock<Mutex<HashMap<SizesKey, [u64; 3]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = SizesKey::new(flags, geometry);
+    let kept = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied();
+    if let Some([a, u, b]) = kept {
+        SIZES_STATS[0].fetch_add(1, Ordering::Relaxed);
+        return vk::AccelerationStructureBuildSizesInfoKHR::default()
+            .acceleration_structure_size(a)
+            .update_scratch_size(u)
+            .build_scratch_size(b);
+    }
+    SIZES_STATS[1].fetch_add(1, Ordering::Relaxed);
+    let s = job.sizes(f);
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() >= 8192 {
+        c.clear();
+    }
+    c.insert(
+        key,
+        [
+            s.acceleration_structure_size,
+            s.update_scratch_size,
+            s.build_scratch_size,
+        ],
+    );
+    s
+}
+
 /// One BLAS of [`build_blas_jobs`].
 #[derive(Clone, Copy)]
 pub struct BlasJob<'a> {
@@ -1153,6 +1240,17 @@ pub fn build_blas_jobs(
     cb: vk::CommandBuffer,
     scratch: &mut BuildScratch,
     jobs: &[BlasJob<'_>],
+) -> Result<Vec<BlasOut>> {
+    build_blas_jobs_with(dev, cb, scratch, jobs, JobOpts::default())
+}
+
+/// [`build_blas_jobs`] with `opts`.
+pub fn build_blas_jobs_with(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    jobs: &[BlasJob<'_>],
+    opts: JobOpts,
 ) -> Result<Vec<BlasOut>> {
     if jobs.is_empty() {
         return Ok(Vec::new());
@@ -1217,7 +1315,11 @@ pub fn build_blas_jobs(
             counts: &counts,
             src: src.map_or(vk::AccelerationStructureKHR::null(), |s| s.handle),
         };
-        let sizes = job.sizes(f);
+        let sizes = if opts.cache_sizes {
+            cached_blas_sizes(f, &job, flags, j.geometry)
+        } else {
+            job.sizes(f)
+        };
         let src_handle = job.src;
         let need = if src.is_some() {
             sizes.update_scratch_size
@@ -1925,6 +2027,54 @@ mod tests {
         assert!(kept.give([(1, 32), (2, 32)], 64).is_empty());
         assert!(kept.take(33).is_none());
         assert_eq!(kept.take(32).map(|c| c.1), Some(32));
+    }
+
+    /// The build-size key ignores addresses and keeps everything the size
+    /// query reads.
+    #[test]
+    fn vk_cpu_sizes_key_ignores_addresses_only() {
+        let g = Geometry {
+            vertices: 0x1000,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_vertex: 99,
+            indices: Some((0x2000, vk::IndexType::UINT16)),
+            triangles: 40,
+            opaque: true,
+        };
+        let f = BLAS_STATIC_FLAGS;
+        let k = |g: Geometry| SizesKey::new(f, &[g]);
+        let moved = Geometry {
+            vertices: 0x9000,
+            indices: Some((0xA000, vk::IndexType::UINT16)),
+            ..g
+        };
+        assert!(k(g) == k(moved));
+        for other in [
+            Geometry { triangles: 41, ..g },
+            Geometry {
+                max_vertex: 100,
+                ..g
+            },
+            Geometry { opaque: false, ..g },
+            Geometry {
+                indices: Some((0x2000, vk::IndexType::UINT32)),
+                ..g
+            },
+            Geometry { indices: None, ..g },
+            Geometry {
+                vertex_format: vk::Format::R16G16B16A16_SFLOAT,
+                ..g
+            },
+            Geometry {
+                vertex_stride: 16,
+                ..g
+            },
+        ] {
+            assert!(k(g) != k(other));
+        }
+        assert!(SizesKey::new(BLAS_UPDATABLE_FLAGS, &[g]) != k(g));
+        assert!(SizesKey::new(f, &[g, g]) != k(g));
     }
 
     #[test]

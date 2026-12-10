@@ -711,7 +711,22 @@ pub(crate) const R_REFRESH_ERR: usize = 23;
 /// TLAS builds into the structure already at their console address
 /// (`VICTORY_VK_RT_TLAS_INPLACE`); `tlas` less this made a new one.
 pub(crate) const R_TLAS_INPLACE: usize = 24;
-const R_N: usize = 25;
+/// Decodes of [`R_DECODE`] given a kept copy of the same bytes, decoded
+/// into a new kept block, and decoded into the scratch (the cache full);
+/// `VICTORY_VK_RT_DECODE_CACHE`.
+pub(crate) const R_DECODE_HIT: usize = 25;
+pub(crate) const R_DECODE_MISS: usize = 26;
+pub(crate) const R_DECODE_FALLBACK: usize = 27;
+/// `VirtualQuery` calls of the decode's readability checks.
+pub(crate) const R_VQ: usize = 28;
+/// BLAS requests not built: the structure at their address was built from
+/// the same descriptors and the same decoded bytes (`VICTORY_VK_RT_SKIP_SAME`).
+pub(crate) const R_BLAS_SKIP: usize = 29;
+/// BLAS requests with the descriptors and shape of the structure at their
+/// address whose content is not known (a geometry the card reads from title
+/// memory as it is), built.
+pub(crate) const R_SAME_UNKNOWN: usize = 30;
+const R_N: usize = 31;
 
 pub(crate) fn rt10(i: usize, n: u64) {
     RT10[i].fetch_add(n, Ordering::Relaxed);
@@ -761,6 +776,9 @@ fn count(i: usize, what: &str) {
 pub(crate) use host::RtKeep;
 
 #[cfg(all(windows, feature = "vk"))]
+mod decode;
+
+#[cfg(all(windows, feature = "vk"))]
 mod host {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -771,6 +789,7 @@ mod host {
     use victory_vk::addr::AddrTable;
     use victory_vk::backend::Backend;
     use victory_vk::list::Recorder;
+    use victory_vk::rt::decoded::DecodedBlock;
     use victory_vk::rt::remap::{RemapPass, RemapTable};
     use victory_vk::rt::{self, Accel, BlasJob, BlasOut, BuildScratch, Geometry, ScratchStock};
     use victory_vk::submit::QueueKind;
@@ -1001,6 +1020,9 @@ mod host {
         aliased: bool,
         /// The title's descriptors of the last build here (`desc_key`).
         desc: AtomicU64,
+        /// The content of the last build here (`content_key`: every source
+        /// decoded and hashed); 0 unknown.
+        content: AtomicU64,
     }
 
     impl Entry {
@@ -1013,8 +1035,43 @@ mod host {
                 updatable,
                 aliased: false,
                 desc: AtomicU64::new(desc),
+                content: AtomicU64::new(0),
             }
         }
+
+        fn with_content(self, content: u64) -> Entry {
+            self.content.store(content, Ordering::Relaxed);
+            self
+        }
+    }
+
+    /// `VICTORY_VK_RT_SKIP_SAME` (default on; `=0` every request is built): a
+    /// BLAS request is not built when the structure at its address (its own,
+    /// no copy's) was last built from the same descriptors and flags, of the
+    /// same shape, and from the same bytes of every source, all of them
+    /// decoded on the host and hashed (`decode`, with
+    /// `VICTORY_VK_RT_DECODE_CACHE`): the build would write what is there.
+    /// Its postbuild sizes are still given. A request whose card input is
+    /// title memory read as it is (any other format) is always built.
+    fn skip_same_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_SKIP_SAME", on)
+    }
+
+    /// `VICTORY_VK_RT_SIZES_CACHE` (default on; `=0` a driver query per
+    /// build): BLAS build sizes come from a cache by shape
+    /// (`victory_vk::rt::JobOpts::cache_sizes`).
+    fn sizes_cache_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_SIZES_CACHE", on)
+    }
+
+    /// The content of a BLAS build from its geometries' tokens
+    /// (`resolve_geometry_ext`): `None` if any is unknown; never 0.
+    pub(super) fn content_key(tokens: &[Option<u128>]) -> Option<u64> {
+        let mut bytes = Vec::with_capacity(tokens.len() * 16);
+        for t in tokens {
+            bytes.extend_from_slice(&(*t)?.to_le_bytes());
+        }
+        Some(twox_hash::XxHash3_128::oneshot(&bytes) as u64 | 1)
     }
 
     /// Where a TLAS build goes (`VkRtManager::tlas_storage`).
@@ -1066,6 +1123,9 @@ mod host {
         /// once the command buffer finishes (in `Drop`, before `scratch` is
         /// reset/returned).
         liveness_tables: Mutex<Vec<(usize, usize)>>,
+        /// The kept decoded blocks this recording's builds read
+        /// (`decode::DecodeCache`).
+        decoded: Mutex<Vec<Arc<DecodedBlock>>>,
     }
 
     impl RtKeep {
@@ -1080,6 +1140,7 @@ mod host {
                 held: Mutex::new(Vec::new()),
                 held_refs: Mutex::new(Vec::new()),
                 liveness_tables: Mutex::new(Vec::new()),
+                decoded: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1094,6 +1155,11 @@ mod host {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             self.held_refs
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            // The card is done with them (as with the scratch above).
+            self.decoded
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -1230,6 +1296,10 @@ mod host {
         last_sweep_frame: AtomicU64,
         /// Total BLASes evicted by TLAS liveness LRU.
         lru_evicted: AtomicU64,
+        /// Decoded title geometry by source (`VICTORY_VK_RT_DECODE_CACHE`).
+        decode_cache: super::decode::DecodeCache,
+        /// `victory_vk::rt::SIZES_STATS` at the last 10 s line.
+        sizes_last: Mutex<[u64; 2]>,
     }
 
     /// The manager, made at first use; `None` when hardware RT is not
@@ -1322,6 +1392,8 @@ mod host {
                 last_harvest_frame: AtomicU64::new(0),
                 last_sweep_frame: AtomicU64::new(0),
                 lru_evicted: AtomicU64::new(0),
+                decode_cache: super::decode::DecodeCache::new(),
+                sizes_last: Mutex::new([0; 2]),
             })
         }
 
@@ -1567,6 +1639,15 @@ mod host {
             let ms = |ns: u64| ns as f64 / 1e6;
             let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
             let (stock_dev, stock_host, stock_n) = self.stock.held();
+            let (dkept, dbytes, dused) = self.decode_cache.held();
+            let sizes: [u64; 2] = {
+                let now: [u64; 2] =
+                    std::array::from_fn(|i| rt::SIZES_STATS[i].load(Ordering::Relaxed));
+                let mut last = self.sizes_last.lock().unwrap_or_else(|e| e.into_inner());
+                let d = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+                *last = now;
+                d
+            };
             tracing::info!(
                 cbs = c[R_CBS],
                 ops = c[R_OPS],
@@ -1605,13 +1686,32 @@ mod host {
                     if stock_on() { "" } else { " off" }
                 ),
                 switches = %format_args!(
-                    "inplace={} refit={} remap_cache={} tlas_batch={} tlas_inplace={}",
+                    "inplace={} refit={} remap_cache={} tlas_batch={} tlas_inplace={} \
+                     decode_cache={} skip_same={} sizes_cache={}",
                     u8::from(inplace_on()),
                     u8::from(refit_on()),
                     u8::from(remap_cache_on()),
                     u8::from(tlas_batch_on()),
-                    u8::from(tlas_inplace_on())
+                    u8::from(tlas_inplace_on()),
+                    u8::from(super::decode::cache_on()),
+                    u8::from(skip_same_on()),
+                    u8::from(sizes_cache_on())
                 ),
+                dcache = %format_args!(
+                    "hit={} miss={} fallback={} vq={} kept={}/{:.0}MB/{:.0}MB",
+                    c[R_DECODE_HIT],
+                    c[R_DECODE_MISS],
+                    c[R_DECODE_FALLBACK],
+                    c[R_VQ],
+                    dkept,
+                    mb(dbytes),
+                    mb(dused)
+                ),
+                skip_same = %format_args!(
+                    "skipped={} unknown={}",
+                    c[R_BLAS_SKIP], c[R_SAME_UNKNOWN]
+                ),
+                sizes = %format_args!("hit={} miss={}", sizes[0], sizes[1]),
                 "vk RT: 10 s"
             );
         }
@@ -1945,8 +2045,17 @@ mod host {
         ) -> usize {
             let refit = refit_on();
             let inplace = inplace_on();
+            let skip_same = skip_same_on();
+            let mut decoder = super::decode::Decoder {
+                dev: &self.b.dev,
+                scratch,
+                cache: super::decode::cache_on().then_some(&self.decode_cache),
+                blocks: Vec::new(),
+            };
             let mut ready_builds: Vec<(&OwnedBuild, Vec<Range>)> = Vec::with_capacity(builds.len());
             let mut batch_geoms: Vec<Vec<Geometry>> = Vec::with_capacity(builds.len());
+            // Per ready build: its content (`content_key`), when known.
+            let mut contents: Vec<Option<u64>> = Vec::with_capacity(builds.len());
             for b in builds {
                 if b.flags & TITLE_PERFORM_UPDATE != 0 {
                     rt10(R_T_UPDATE, 1);
@@ -1961,20 +2070,18 @@ mod host {
                 }
                 let mut named = Vec::new();
                 let mut inactive = 0u64;
+                let mut tokens: Vec<Option<u128>> = Vec::with_capacity(b.geometries.len());
                 let mut geoms: Vec<Option<Geometry>> = b
                     .geometries
                     .iter()
                     .map(|g| {
-                        let r = resolve_geometry_ext(
-                            g,
-                            true,
-                            Some((&self.b.dev, scratch)),
-                            |addr, len| {
+                        let (r, token) =
+                            resolve_geometry_ext(g, true, Some(&mut decoder), |addr, len| {
                                 let r = self.b.resolve(snap, addr, Some(len)).ok()?;
                                 named.push(Range::new(addr, len));
                                 Some(r.address)
-                            },
-                        );
+                            });
+                        tokens.push(token);
                         if r.is_none() {
                             inactive += 1;
                         }
@@ -1997,39 +2104,85 @@ mod host {
                 }
                 ready_builds.push((b, named));
                 batch_geoms.push(geoms);
+                contents.push(content_key(&tokens));
+            }
+            let super::decode::Decoder {
+                scratch, blocks, ..
+            } = decoder;
+            if !blocks.is_empty() {
+                keep.decoded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(blocks);
             }
             if batch_geoms.is_empty() {
                 return 0;
             }
-            // Per build: its shape, the title's descriptors, whether it is
-            // built updatable, and the structures it writes in place and
-            // refits from (held here, then by the recording).
+            // Per build: its shape, the title's descriptors, its content,
+            // whether it is built updatable, the structures it writes in
+            // place and refits from (held here, then by the recording), and
+            // the structure already holding what it would build (not built).
             struct Plan {
                 shape: u64,
                 desc: u64,
+                content: Option<u64>,
                 updatable: bool,
                 into: Option<Arc<Owned>>,
                 from: Option<Arc<Owned>>,
+                same: Option<Arc<Owned>>,
             }
             let plans: Vec<Plan> = {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                 // An address written in place once per batch (the first).
                 let mut taken: Vec<u64> = Vec::new();
+                // Destinations of the batch's earlier requests: a later one at
+                // the same address is always built (the earlier may change it).
+                let mut seen: Vec<u64> = Vec::new();
                 ready_builds
                     .iter()
                     .zip(&batch_geoms)
-                    .map(|((b, _), geoms)| {
+                    .zip(&contents)
+                    .map(|(((b, _), geoms), &content)| {
                         let updatable = refit && b.flags & TITLE_ALLOW_UPDATE != 0;
                         let shape = shape_key(geoms, updatable);
                         let desc = desc_key(b);
                         let dest = map.get(&b.dest_va).filter(|e| e.kind == AsKind::Blas);
+                        let first_here = !seen.contains(&b.dest_va);
+                        seen.push(b.dest_va);
+                        let mut same = None;
                         if let Some(e) = dest {
-                            if e.desc.load(Ordering::Relaxed) == desc {
+                            let same_desc = e.desc.load(Ordering::Relaxed) == desc;
+                            if same_desc {
                                 rt10(R_SAME_DESC, 1);
                             }
                             if e.shape == shape {
                                 rt10(R_SAME_SHAPE, 1);
                             }
+                            if same_desc && e.shape == shape && !e.aliased {
+                                match content {
+                                    Some(c)
+                                        if skip_same
+                                            && first_here
+                                            && e.accel.accel().is_some()
+                                            && e.content.load(Ordering::Relaxed) == c =>
+                                    {
+                                        same = Some(e.accel.clone());
+                                    }
+                                    Some(_) => {}
+                                    None => rt10(R_SAME_UNKNOWN, 1),
+                                }
+                            }
+                        }
+                        if same.is_some() {
+                            return Plan {
+                                shape,
+                                desc,
+                                content,
+                                updatable,
+                                into: None,
+                                from: None,
+                                same,
+                            };
                         }
                         // A refit source: the title's (or the destination
                         // itself), built updatable over the same shape.
@@ -2061,16 +2214,30 @@ mod host {
                         Plan {
                             shape,
                             desc,
+                            content,
                             updatable,
                             into,
                             from,
+                            same: None,
                         }
                     })
                     .collect()
             };
+            // The requests not built: the structure at their address stays,
+            // used now, and gives their postbuild sizes.
+            let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
+            for ((b, _), p) in ready_builds.iter().zip(&plans) {
+                let Some(owned) = &p.same else { continue };
+                self.touch_entry(b.dest_va, owned, p.desc, p.content.unwrap_or(0));
+                postbuild(b, owned.size(), done);
+                held.push(owned.clone());
+                rt10(R_BLAS_SKIP, 1);
+            }
+            drop(held);
             let jobs: Vec<BlasJob<'_>> = plans
                 .iter()
                 .zip(&batch_geoms)
+                .filter(|(p, _)| p.same.is_none())
                 .map(|(p, geoms)| BlasJob {
                     geometry: geoms,
                     updatable: p.updatable,
@@ -2078,12 +2245,19 @@ mod host {
                     update_from: p.from.as_deref().and_then(Owned::accel),
                 })
                 .collect();
-            let outs = match rt::build_blas_jobs(&self.b.dev, cb, scratch, &jobs) {
+            if jobs.is_empty() {
+                return 0;
+            }
+            let n_jobs = jobs.len();
+            let opts = rt::JobOpts {
+                cache_sizes: sizes_cache_on(),
+            };
+            let outs = match rt::build_blas_jobs_with(&self.b.dev, cb, scratch, &jobs, opts) {
                 Ok(a) => a,
                 Err(e) => {
-                    SKIP_WHY[W_BLAS_ERR].fetch_add(batch_geoms.len() as u64, Ordering::Relaxed);
-                    tracing::warn!(error = %e, n = batch_geoms.len(), "vk RT: a BLAS batch build failed");
-                    for _ in 0..batch_geoms.len() {
+                    SKIP_WHY[W_BLAS_ERR].fetch_add(n_jobs as u64, Ordering::Relaxed);
+                    tracing::warn!(error = %e, n = n_jobs, "vk RT: a BLAS batch build failed");
+                    for _ in 0..n_jobs {
                         count(S_SKIPPED, "a structure build was skipped");
                     }
                     return 0;
@@ -2092,8 +2266,13 @@ mod host {
             drop(jobs);
             let built = outs.len();
             let mut held = keep.held.lock().unwrap_or_else(|e| e.into_inner());
-            for ((out, (b, named)), p) in outs.into_iter().zip(ready_builds).zip(plans) {
+            let to_build = ready_builds
+                .into_iter()
+                .zip(plans)
+                .filter(|(_, p)| p.same.is_none());
+            for (out, ((b, named), p)) in outs.into_iter().zip(to_build) {
                 let BlasOut { made, refit } = out;
+                let content = p.content.unwrap_or(0);
                 let size = match (made, p.into) {
                     (Some(accel), _) => {
                         let size = accel.size;
@@ -2101,14 +2280,15 @@ mod host {
                         held.push(owned.clone());
                         self.insert_entry(
                             b.dest_va,
-                            Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc),
+                            Entry::new(AsKind::Blas, owned, p.shape, p.updatable, p.desc)
+                                .with_content(content),
                         );
                         rt10(if refit { R_BLAS_REFIT } else { R_BLAS_NEW }, 1);
                         size
                     }
                     (None, Some(owned)) => {
                         let size = owned.size();
-                        self.touch_entry(b.dest_va, &owned, p.desc);
+                        self.touch_entry(b.dest_va, &owned, p.desc, content);
                         held.push(owned);
                         rt10(if refit { R_BLAS_REFIT } else { R_BLAS_INPLACE }, 1);
                         size
@@ -2276,7 +2456,7 @@ mod host {
 
         /// A build wrote `owned` in place at `dest_va`: its entry (if still
         /// `owned`'s) is used now and remembers the descriptors.
-        fn touch_entry(&self, dest_va: u64, owned: &Arc<Owned>, desc: u64) {
+        fn touch_entry(&self, dest_va: u64, owned: &Arc<Owned>, desc: u64, content: u64) {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = map.get(&dest_va)
                 && Arc::ptr_eq(&e.accel, owned)
@@ -2284,6 +2464,7 @@ mod host {
                 e.last_used
                     .store(crate::frame::current(), Ordering::Relaxed);
                 e.desc.store(desc, Ordering::Relaxed);
+                e.content.store(content, Ordering::Relaxed);
             }
         }
 
@@ -2678,312 +2859,41 @@ mod host {
         }
     }
 
-    /// Readable byte length starting at `addr` (up to `max_bytes`), after
-    /// materializing any soft-view mappings so `VirtualQuery` sees committed
-    /// title memory.
-    fn readable_len(addr: u64, max_bytes: u64) -> u64 {
-        #[repr(C)]
-        #[derive(Default)]
-        struct MemBasicInfo {
-            base_address: usize,
-            allocation_base: usize,
-            allocation_protect: u32,
-            partition_id: u16,
-            _pad: u16,
-            region_size: usize,
-            state: u32,
-            protect: u32,
-            ty: u32,
-            _pad2: u32,
-        }
-        unsafe extern "system" {
-            fn VirtualQuery(
-                address: *const std::ffi::c_void,
-                buffer: *mut MemBasicInfo,
-                length: usize,
-            ) -> usize;
-        }
-        const MEM_COMMIT: u32 = 0x1000;
-        const PAGE_NOACCESS: u32 = 0x01;
-        const PAGE_GUARD: u32 = 0x100;
-
-        if addr == 0 || max_bytes == 0 {
-            return 0;
-        }
-        let mut total = 0u64;
-        let mut cur = addr;
-        while total < max_bytes {
-            let mut mbi = MemBasicInfo::default();
-            // SAFETY: plain VirtualQuery into stack struct.
-            let got = unsafe {
-                VirtualQuery(
-                    cur as *const std::ffi::c_void,
-                    &mut mbi,
-                    size_of::<MemBasicInfo>(),
-                )
-            };
-            if got == 0 || mbi.state != MEM_COMMIT {
-                break;
-            }
-            let prot = mbi.protect;
-            if (prot & PAGE_NOACCESS) != 0 || (prot & PAGE_GUARD) != 0 {
-                break;
-            }
-            let region_end = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
-            if region_end <= cur {
-                break;
-            }
-            let avail = (region_end - cur).min(max_bytes - total);
-            total += avail;
-            cur += avail;
-        }
-        total
-    }
-
-    fn title_readable(addr: u64, len: u64) -> bool {
-        len > 0 && readable_len(addr, len) >= len
-    }
-
-    /// The bits of `1e10` as an `f32`: components farther than this (or
-    /// non-finite) become NaN so Vulkan AS builds treat the triangle as
-    /// inactive rather than hanging/corrupting BVH bounds.
-    const FAR_BITS: u32 = 0x5015_02F9;
-    const NAN_BITS: u32 = 0x7FC0_0000;
-
-    fn sane_position(p: [f32; 3]) -> [f32; 3] {
-        if p.iter().any(|c| c.to_bits() & 0x7FFF_FFFF > FAR_BITS) {
-            [f32::from_bits(NAN_BITS); 3]
-        } else {
-            p
-        }
-    }
-
-    /// Counts one CPU decode of title geometry and its time (on drop).
-    struct DecodeTimer(std::time::Instant);
-
-    impl Drop for DecodeTimer {
-        fn drop(&mut self) {
-            rt10(R_DECODE, 1);
-            rt10(R_DECODE_NS, self.0.elapsed().as_nanos() as u64);
-        }
-    }
-
-    struct MeshletLayout {
-        ib: u64,
-        num_meshlets: u32,
-        tris: u32,
-        packed_tris_off: u64,
-        vertex_indices_off: u64,
-        max_vi_u16s: u64,
-    }
-
-    fn meshlet_layout(ib_va: u64, icount: u32) -> Option<MeshletLayout> {
-        let ib = ib_va & !3;
-        let req_tris = icount / 3;
-        if ib == 0 || req_tris == 0 || !title_readable(ib, 12) {
-            return None;
-        }
-        // SAFETY: `title_readable(ib, 12)` verified.
-        let (w0, w1) = unsafe {
-            let p = ib as *const u32;
-            (p.read_unaligned(), p.add(1).read_unaligned())
-        };
-        let num_meshlets = w0 & 0x1_FFFF;
-        let num_packed_tris = w1;
-        let tris = req_tris.min(num_packed_tris);
-        if num_meshlets == 0 || tris == 0 {
-            return None;
-        }
-        let packed_tris_off = 12u64.checked_add(u64::from(num_meshlets) * 16)?;
-        let vertex_indices_off = packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)?;
-        if !title_readable(ib, vertex_indices_off) {
-            return None;
-        }
-        let vi_addr = ib.checked_add(vertex_indices_off)?;
-        let max_vi_u16s = readable_len(vi_addr, (0x1_FFFF + 0x7F + 1) * 2) / 2;
-        if max_vi_u16s == 0 {
-            return None;
-        }
-        Some(MeshletLayout {
-            ib,
-            num_meshlets,
-            tris,
-            packed_tris_off,
-            vertex_indices_off,
-            max_vi_u16s,
-        })
-    }
-
-    unsafe fn meshlet_triangle(l: &MeshletLayout, packed: u32) -> Option<[u64; 3]> {
-        let i0_loc = packed & 0x7F;
-        let i1_loc = (packed >> 7) & 0x7F;
-        let i2_loc = (packed >> 14) & 0x7F;
-        let meshlet_id = (packed >> 21) & 0x7FF;
-        if meshlet_id >= l.num_meshlets {
-            return None;
-        }
-        let m_off = 12u64 + u64::from(meshlet_id) * 16;
-        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
-        let (m0, m1) = unsafe {
-            let mp = (l.ib + m_off) as *const u32;
-            (mp.read_unaligned(), mp.add(1).read_unaligned())
-        };
-        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
-        let max_loc = i0_loc.max(i1_loc).max(i2_loc);
-        if u64::from(base_vi + max_loc) >= l.max_vi_u16s {
-            return None;
-        }
-        Some([
-            u64::from(base_vi + i0_loc),
-            u64::from(base_vi + i1_loc),
-            u64::from(base_vi + i2_loc),
-        ])
-    }
-
-    /// Decodes a title meshlet-compressed index buffer (`IndexFormat == 53`)
-    /// directly into `scratch` as standard `UINT16` indices.
-    fn decode_meshlet_ib(
-        dev: &victory_vk::device::Device,
-        scratch: &mut BuildScratch,
-        ib_va: u64,
-        icount: u32,
-        vertex_count: u32,
-        flip_winding: bool,
-    ) -> Option<(vk::DeviceAddress, u32)> {
-        if vertex_count == 0 {
-            return None;
-        }
-        let _t = DecodeTimer(std::time::Instant::now());
-        let l = meshlet_layout(ib_va, icount)?;
-        let bytes = u64::from(l.tris) * 6;
-        let (dst_va, dst_ptr) = scratch.stage(dev, bytes, 16).ok()?;
-        let packed_ptr = (l.ib + l.packed_tris_off) as *const u32;
-        let vi_ptr = (l.ib + l.vertex_indices_off) as *const u16;
-        let out = dst_ptr.cast::<u16>();
-        for t in 0..l.tris as usize {
-            // SAFETY: `meshlet_layout` verified all packed triangles readable.
-            let packed = unsafe { packed_ptr.add(t).read_unaligned() };
-            // SAFETY: `l` is verified readable; `out` has `l.tris * 3` u16s.
-            let (v0, v1, v2) = if let Some(v) = unsafe { meshlet_triangle(&l, packed) } {
-                let (mut a, b, mut c) = unsafe {
-                    (
-                        vi_ptr.add(v[0] as usize).read_unaligned(),
-                        vi_ptr.add(v[1] as usize).read_unaligned(),
-                        vi_ptr.add(v[2] as usize).read_unaligned(),
-                    )
-                };
-                if flip_winding {
-                    std::mem::swap(&mut a, &mut c);
-                }
-                if u32::from(a) < vertex_count
-                    && u32::from(b) < vertex_count
-                    && u32::from(c) < vertex_count
-                {
-                    (a, b, c)
-                } else {
-                    (0, 0, 0)
-                }
-            } else {
-                (0, 0, 0)
-            };
-            // SAFETY: `t * 3 + 2 < l.tris * 3`, host-visible coherent scratch.
-            unsafe {
-                out.add(t * 3).write(v0);
-                out.add(t * 3 + 1).write(v1);
-                out.add(t * 3 + 2).write(v2);
-            }
-        }
-        Some((dst_va, l.tris))
-    }
-
-    /// Decodes a title 24-24-16 quantized vertex buffer (`VertexFormat == 16`,
-    /// 8 bytes/vertex with 32-byte header at `vb_va - 0x20`) directly into
-    /// `scratch` as `R32G32B32_SFLOAT` (`stride = 12`).
-    fn decode_quant24_vb(
-        dev: &victory_vk::device::Device,
-        scratch: &mut BuildScratch,
-        vb_va: u64,
-        vcount: u32,
-        stride: u64,
-    ) -> Option<vk::DeviceAddress> {
-        let actual_stride = (stride & 0x7FFF).max(8);
-        let _t = DecodeTimer(std::time::Instant::now());
-        if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
-            return None;
-        }
-        let vbytes = u64::from(vcount.saturating_sub(1))
-            .checked_mul(actual_stride)?
-            .checked_add(8)?;
-        if !title_readable(vb_va, vbytes) {
-            return None;
-        }
-        // SAFETY: `title_readable(vb_va - 0x20, 0x20)` verified.
-        let (bias, swizzle, scale) = unsafe {
-            let h = (vb_va - 0x20) as *const u32;
-            (
-                [
-                    f32::from_bits(h.read_unaligned()),
-                    f32::from_bits(h.add(1).read_unaligned()),
-                    f32::from_bits(h.add(2).read_unaligned()),
-                ],
-                h.add(3).read_unaligned(),
-                [
-                    f32::from_bits(h.add(4).read_unaligned()),
-                    f32::from_bits(h.add(5).read_unaligned()),
-                    f32::from_bits(h.add(6).read_unaligned()),
-                ],
-            )
-        };
-        if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
-            return None;
-        }
-        let bytes = u64::from(vcount) * 12;
-        let (dst_va, dst_ptr) = scratch.stage(dev, bytes, 16).ok()?;
-        let out = dst_ptr.cast::<f32>();
-        for i in 0..vcount as usize {
-            // SAFETY: `title_readable(vb_va, vbytes)` verified.
-            let (w0, w1) = unsafe {
-                let p = (vb_va + (i as u64) * actual_stride) as *const u32;
-                (p.read_unaligned(), p.add(1).read_unaligned())
-            };
-            let q0 = w0 >> 8;
-            let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
-            let q2 = w1 >> 16;
-            let a = scale[0].mul_add(q0 as f32, bias[0]);
-            let b = scale[1].mul_add(q1 as f32, bias[1]);
-            let c = scale[2].mul_add(q2 as f32, bias[2]);
-            let pos = sane_position(match swizzle {
-                0 => [c, b, a],
-                1 => [b, c, a],
-                _ => [a, b, c],
-            });
-            // SAFETY: `i * 3 + 2 < vcount * 3`, host-visible coherent scratch.
-            unsafe {
-                out.add(i * 3).write(pos[0]);
-                out.add(i * 3 + 1).write(pos[1]);
-                out.add(i * 3 + 2).write(pos[2]);
-            }
-        }
-        Some(dst_va)
-    }
-
     /// The BLAS geometry of a console one, with `resolve(title address,
     /// bytes)` giving the card address of a buffer; `None`: the geometry
     /// cannot be given (an unsupported format, an empty or unresolved buffer,
-    /// procedural primitives) and stays inactive.
+    /// procedural primitives) and stays inactive. (Tests: the builds take
+    /// [`resolve_geometry_ext`].)
+    #[cfg(test)]
     pub(super) fn resolve_geometry(
         g: &OwnedGeometry,
         resolve: impl FnMut(u64, u64) -> Option<vk::DeviceAddress>,
     ) -> Option<Geometry> {
-        resolve_geometry_ext(g, false, None, resolve)
+        resolve_geometry_ext(g, false, None, resolve).0
     }
 
+    /// [`resolve_geometry_ext`] without a decoder, every address resolving
+    /// to itself (tests).
+    #[cfg(test)]
+    pub(super) fn resolve_geometry_token(g: &OwnedGeometry) -> (Option<Geometry>, Option<u128>) {
+        resolve_geometry_ext(g, false, None, |a, _| Some(a))
+    }
+
+    /// The content token of a geometry that stays inactive whatever title
+    /// memory holds (procedural, no vertices).
+    const INACTIVE_TOKEN: u128 = 0x1A_C71E;
+
+    /// [`resolve_geometry`], decoding the title builder's own formats with
+    /// `decode`, and the geometry's content token: `Some` only when what the
+    /// card builds from is wholly known on the host (decoded sources hashed
+    /// with `VICTORY_VK_RT_DECODE_CACHE`, or a geometry inactive by its
+    /// descriptor alone); `None` when the card reads title memory as it is.
     fn resolve_geometry_ext(
         g: &OwnedGeometry,
         record_why: bool,
-        mut decode: Option<(&victory_vk::device::Device, &mut BuildScratch)>,
+        mut decode: Option<&mut decode::Decoder<'_>>,
         mut resolve: impl FnMut(u64, u64) -> Option<vk::DeviceAddress>,
-    ) -> Option<Geometry> {
+    ) -> (Option<Geometry>, Option<u128>) {
         let note = |idx: usize| {
             if record_why {
                 SKIP_WHY[idx].fetch_add(1, Ordering::Relaxed);
@@ -3002,93 +2912,94 @@ mod host {
         } = *g
         else {
             note(W_GEOM_AABB);
-            return None;
+            return (None, Some(INACTIVE_TOKEN));
         };
         if vertex_count == 0 || vertex_buffer == 0 {
             note(W_GEOM_RESOLVE);
-            return None;
+            return (None, Some(INACTIVE_TOKEN));
         }
         // Bit 15 of vertex_stride is the title's winding-flip flag for meshlet IBs.
         let flip_winding = (vertex_stride & 0x8000) != 0;
-        let (vertices, stride, vk_vfmt) = if console_vfmt == TITLE_QUANT24_VFMT {
-            let Some((dev, scratch)) = decode.as_mut() else {
+        let (vertices, stride, vk_vfmt, vb_content) = if console_vfmt == TITLE_QUANT24_VFMT {
+            let Some(d) = decode.as_deref_mut() else {
                 note(W_GEOM_VFMT16);
-                return None;
+                return (None, None);
             };
-            let Some(addr) =
-                decode_quant24_vb(dev, scratch, vertex_buffer, vertex_count, vertex_stride)
+            let Some((addr, content)) = d.quant24_vb(vertex_buffer, vertex_count, vertex_stride)
             else {
                 note(W_GEOM_VFMT16);
-                return None;
+                return (None, None);
             };
-            (addr, 12u64, vk::Format::R32G32B32_SFLOAT)
+            (addr, 12u64, vk::Format::R32G32B32_SFLOAT, content)
         } else {
             let Some(vf) = super::vertex_format(console_vfmt) else {
                 note(W_GEOM_VFMT_OTHER);
-                return None;
+                return (None, None);
             };
             let stride = (vertex_stride & 0x7FFF).max(vf.bytes);
             if stride % vf.align != 0 || vertex_buffer % vf.align != 0 {
                 note(W_GEOM_RESOLVE);
-                return None;
+                return (None, None);
             }
             let vertex_len = u64::from(vertex_count - 1) * stride + vf.bytes;
             let Some(addr) = resolve(vertex_buffer, vertex_len) else {
                 note(W_GEOM_RESOLVE);
-                return None;
+                return (None, None);
             };
-            (addr, stride, vf.format)
+            (addr, stride, vf.format, None)
         };
-        let (indices, triangles) = if index_count > 0 {
+        let (indices, triangles, ib_content) = if index_count > 0 {
             if index_format == TITLE_MESHLET_IFMT {
-                let Some((dev, scratch)) = decode.as_mut() else {
+                let Some(d) = decode.as_deref_mut() else {
                     note(W_GEOM_IFMT53);
-                    return None;
+                    return (None, None);
                 };
-                let Some((at, tris)) = decode_meshlet_ib(
-                    dev,
-                    scratch,
-                    index_buffer,
-                    index_count,
-                    vertex_count,
-                    flip_winding,
-                ) else {
+                let Some((at, tris, content)) =
+                    d.meshlet_ib(index_buffer, index_count, vertex_count, flip_winding)
+                else {
                     note(W_GEOM_IFMT53);
-                    return None;
+                    return (None, None);
                 };
-                (Some((at, vk::IndexType::UINT16)), tris)
+                (Some((at, vk::IndexType::UINT16)), tris, content)
             } else {
                 let Some((ty, index_bytes)) = super::index_type(index_format) else {
                     note(W_GEOM_IFMT_OTHER);
-                    return None;
+                    return (None, None);
                 };
                 let n = u64::from(index_count / 3) * 3;
                 if index_buffer == 0 || index_buffer % index_bytes != 0 || n == 0 {
                     note(W_GEOM_RESOLVE);
-                    return None;
+                    return (None, None);
                 }
                 let Some(at) = resolve(index_buffer, n * index_bytes) else {
                     note(W_GEOM_RESOLVE);
-                    return None;
+                    return (None, None);
                 };
-                (Some((at, ty)), index_count / 3)
+                (Some((at, ty)), index_count / 3, None)
             }
         } else {
-            (None, vertex_count / 3)
+            (None, vertex_count / 3, Some(0))
         };
         if triangles == 0 {
             note(W_GEOM_RESOLVE);
-            return None;
+            return (None, None);
         }
-        Some(Geometry {
-            vertices,
-            vertex_stride: stride,
-            vertex_format: vk_vfmt,
-            max_vertex: vertex_count - 1,
-            indices,
-            triangles,
-            opaque: flags & 1 != 0,
-        })
+        let token = match (vb_content, ib_content) {
+            (Some(v), Some(i)) => Some(v ^ i.rotate_left(64) ^ u128::from(triangles) << 1),
+            _ => None,
+        };
+        (
+            Some(Geometry {
+                vertices,
+                vertex_stride: stride,
+                vertex_format: vk_vfmt,
+                max_vertex: vertex_count - 1,
+                indices,
+                triangles,
+                opaque: flags & 1 != 0,
+            }),
+            token,
+        )
     }
 
     /// The shapes of `geometries` (counts and formats, addresses 0), for the
@@ -3353,8 +3264,9 @@ mod tests {
         assert_eq!(g.indices, Some((0x1_0000_2000, IndexType::UINT16)));
         assert_eq!(g.vertices, 0x1_0000_3000);
         assert!(g.opaque);
-        // 9 u16 indices, then (4 - 1) * 16 + 12 vertex bytes.
-        assert_eq!(asked, [(0x2000, 18), (0x3000, 60)]);
+        // (4 - 1) * 16 + 12 vertex bytes, then 9 u16 indices (the vertices
+        // are resolved first, as since the decode came in).
+        assert_eq!(asked, [(0x3000, 60), (0x2000, 18)]);
         // No indices: a triangle list over the vertices.
         let g = host::resolve_geometry(&tri(0, 0, 6, 9, 12), |a, _| Some(a)).unwrap();
         assert_eq!((g.triangles, g.indices), (3, None));
@@ -3506,5 +3418,77 @@ mod tests {
             1,
             "one address twice: one at a time"
         );
+    }
+
+    /// A build's content is known only when every geometry's is; it follows
+    /// each token and their order, and is never 0 (unknown).
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn a_build_content_needs_every_geometry_known_and_follows_each() {
+        let k = host::content_key;
+        assert_eq!(k(&[Some(1), None]), None);
+        assert_eq!(k(&[None]), None);
+        let a = k(&[Some(1), Some(2)]).unwrap();
+        assert_eq!(Some(a), k(&[Some(1), Some(2)]));
+        assert_ne!(Some(a), k(&[Some(2), Some(1)]));
+        assert_ne!(Some(a), k(&[Some(1), Some(3)]));
+        assert_ne!(Some(a), k(&[Some(1)]));
+        assert_ne!(k(&[]), None);
+        assert_ne!(k(&[]), Some(0));
+    }
+
+    /// Geometries the card reads from title memory as it is have no content
+    /// token; those inactive by their descriptor alone have one.
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn only_host_known_geometry_has_a_content_token() {
+        let float_tri = OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: 0,
+            index_format: 57,
+            vertex_format: 6,
+            index_count: 9,
+            vertex_count: 4,
+            index_buffer: 0x1000,
+            vertex_buffer: 0x2000,
+            vertex_stride: 12,
+        };
+        let (g, t) = host::resolve_geometry_token(&float_tri);
+        assert!(g.is_some());
+        assert_eq!(t, None);
+        let aabb = OwnedGeometry::Aabbs {
+            flags: 0,
+            count: 4,
+            start_address: 0x1000,
+            stride: 32,
+        };
+        let (g, t) = host::resolve_geometry_token(&aabb);
+        assert!(g.is_none());
+        assert!(t.is_some());
+        let empty = OwnedGeometry::Triangles {
+            flags: 0,
+            transform3x4: 0,
+            index_format: 0,
+            vertex_format: 0,
+            index_count: 0,
+            vertex_count: 0,
+            index_buffer: 0,
+            vertex_buffer: 0,
+            vertex_stride: 0,
+        };
+        assert!(host::resolve_geometry_token(&empty).1.is_some());
+        // The title's own formats without a decoder: unknown.
+        let quant = OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: 0,
+            index_format: 57,
+            vertex_format: TITLE_QUANT24_VFMT,
+            index_count: 9,
+            vertex_count: 4,
+            index_buffer: 0x1000,
+            vertex_buffer: 0x2000,
+            vertex_stride: 12,
+        };
+        assert_eq!(host::resolve_geometry_token(&quant), (None, None));
     }
 }
