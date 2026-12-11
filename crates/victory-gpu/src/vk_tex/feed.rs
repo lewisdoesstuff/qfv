@@ -59,15 +59,17 @@ impl BudgetFeed {
     pub(crate) fn marks_from_env() -> Watermarks {
         let get = |k: &str| std::env::var(k).ok();
         let (high, low) = (get("VICTORY_VK_RES_HIGH"), get("VICTORY_VK_RES_LOW"));
-        let marks = Watermarks::from_percent(high.as_deref(), low.as_deref());
-        if (high.is_some() || low.is_some()) && marks == Watermarks::DEFAULT {
-            tracing::warn!(
-                ?high,
-                ?low,
-                "vk texture residency: VICTORY_VK_RES_HIGH/LOW ignored (need 0 < low <= high <= 100)"
-            );
+        match Watermarks::try_from_percent(high.as_deref(), low.as_deref()) {
+            Some(marks) => marks,
+            None => {
+                tracing::warn!(
+                    ?high,
+                    ?low,
+                    "vk texture residency: VICTORY_VK_RES_HIGH/LOW ignored (need 0 < low <= high <= 100)"
+                );
+                Watermarks::DEFAULT
+            }
         }
-        marks
     }
 
     /// The figures as of `now_ms`: the cached reading unless it is older than

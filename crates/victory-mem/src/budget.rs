@@ -41,9 +41,9 @@ impl Watermarks {
     /// The lines from `VICTORY_VK_RES_HIGH` and `VICTORY_VK_RES_LOW` (percent
     /// of the budget, e.g. `"92"`). A missing one keeps its default; the pair
     /// must satisfy `0 < low <= high <= 100`, or both are the defaults.
-    pub fn from_percent(high: Option<&str>, low: Option<&str>) -> Watermarks {
-        // A missing value is the default; text that is not a percent in
-        // `(0, 100]` poisons the pair.
+    /// Parses `high`/`low` percent overrides (`(0, 100]`, `low <= high`), falling
+    /// back to [`Self::DEFAULT`] for omitted sides; returns `None` if invalid.
+    pub fn try_from_percent(high: Option<&str>, low: Option<&str>) -> Option<Watermarks> {
         let one = |s: Option<&str>, default: f64| -> Option<f64> {
             match s {
                 None => Some(default),
@@ -53,13 +53,15 @@ impl Watermarks {
                 }
             }
         };
-        match (
-            one(high, Watermarks::DEFAULT.high),
-            one(low, Watermarks::DEFAULT.low),
-        ) {
-            (Some(high), Some(low)) if low <= high => Watermarks { high, low },
-            _ => Watermarks::DEFAULT,
-        }
+        let high = one(high, Watermarks::DEFAULT.high)?;
+        let low = one(low, Watermarks::DEFAULT.low)?;
+        (low <= high).then_some(Watermarks { high, low })
+    }
+
+    pub fn from_percent(high: Option<&str>, low: Option<&str>) -> Watermarks {
+        // A missing value is the default; text that is not a percent in
+        // `(0, 100]` poisons the pair.
+        Self::try_from_percent(high, low).unwrap_or(Watermarks::DEFAULT)
     }
 }
 
