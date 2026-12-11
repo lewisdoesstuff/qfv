@@ -277,6 +277,11 @@ pub struct Prepared {
     /// take_binds_resolving`): what the card writes through. `after` claims
     /// these, not a later resolution of the addresses (WP-M13).
     claims: Vec<PhysRange>,
+    /// Wave 14A (`VICTORY_VK_MEM_CLAIMS_OPT`): `claims`' distinct pages
+    /// (`victory_mem::engine::claim_pages`), made once by `before` for the
+    /// card base and handed to the claim in `after`; `None` with the switch
+    /// off when `before` ran.
+    claim_pages: Option<Vec<PhysPage>>,
     /// `VICTORY_VK_CLAIM_AUDIT=1`: see [`ClaimAudit`].
     audit: Option<ClaimAudit>,
     /// The card's bytes of the CPU-owned pages the lists claim
@@ -662,6 +667,61 @@ static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `[claims, cardbase, staging commit, closures]`.
 static AFTER_SUB_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Wave 14A (`VICTORY_VK_MEM_CLAIMS_OPT`), by the switch's state at each
+/// call (a 10 s window may hold both sides of an A/B): ns of
+/// `[after's claim on, off, before's card base on, off]`, and `after`
+/// claims on and off.
+static W14A_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static W14A_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The card base's pages: the distinct pages of `claims` the CPU owns now,
+/// ascending. `pages`: `claims`' [`victory_mem::engine::claim_pages`] when
+/// `before` made them (Wave 14A), else they are made here as before.
+fn cbase_cpu_pages(
+    engine: &victory_mem::Engine,
+    claims: &[PhysRange],
+    pages: Option<&[PhysPage]>,
+) -> Vec<PhysPage> {
+    let mut ps: Vec<PhysPage> = match pages {
+        Some(p) => p.to_vec(),
+        None => {
+            let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
+            ps.sort_unstable();
+            ps.dedup();
+            ps
+        }
+    };
+    engine.owners.retain_cpu_owned(&mut ps);
+    ps
+}
+
+fn ns_between(a: std::time::Instant, b: std::time::Instant) -> u64 {
+    b.saturating_duration_since(a).as_nanos() as u64
+}
+
+/// `w14a[on=<switch now> claims=<on ms>/<off ms> calls=<on>/<off>
+/// cbase=<on ms>/<off ms> renew=<claims>/<pages renewed>/<pages claimed in
+/// full>/<claims all renewed>]`.
+fn take_w14a_report() -> String {
+    let n: [u64; 4] = std::array::from_fn(|i| W14A_NS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2] = std::array::from_fn(|i| W14A_CALLS[i].swap(0, Ordering::Relaxed));
+    let r = victory_mem::engine::take_claims_opt_counts();
+    format!(
+        "w14a[on={} claims={:.0}/{:.0}ms calls={}/{} cbase={:.0}/{:.0}ms renew={}/{}/{}/{}]",
+        u8::from(victory_mem::engine::claims_opt_on()),
+        n[0] as f64 / 1e6,
+        n[1] as f64 / 1e6,
+        c[0],
+        c[1],
+        n[2] as f64 / 1e6,
+        n[3] as f64 / 1e6,
+        r[0],
+        r[1],
+        r[2],
+        r[3]
+    )
+}
+
 /// The engine's protection changes by source since the last report:
 /// `vp[<source>=<calls>/<page ops>/<units> ...]` (sources with none left
 /// out), and `keep_open` (the guard table's rule now).
@@ -769,7 +829,8 @@ fn take_rel_sub_report() -> String {
         + &vp
         + " sparse_flush["
         + &super::sparse::take_flush_report()
-        + "]"
+        + "] "
+        + &take_w14a_report()
 }
 
 /// `VICTORY_VK_HASH_SPLIT_BYTES` (default on): the release's parallel hash
@@ -1980,12 +2041,19 @@ impl MemRelease {
         // Not with `VICTORY_VK_NO_CLAIMS=1` (Neon 12-04: run 1302 made a
         // card base every submission for pages that never became card-owned).
         let t_cbase = std::time::Instant::now();
+        // Wave 14A: the claim's pages once, for the card base here and the
+        // claim in `after`.
+        let claims_opt = victory_mem::engine::claims_opt_on();
+        let claim_pages = (claims_opt && !claims.is_empty() && !no_claims())
+            .then(|| victory_mem::engine::claim_pages(&claims));
         let base = (super::cardbase::on() && !claims.is_empty() && !no_claims())
             .then(|| {
-                let mut ps: Vec<PhysPage> = claims.iter().map(|r| r.page).collect();
-                ps.sort_unstable();
-                ps.dedup();
-                engine.owners.retain_cpu_owned(&mut ps);
+                let ps = cbase_cpu_pages(engine, &claims, claim_pages.as_deref());
+                // Every page card-owned already (the steady state): no
+                // backing look, no pool lock.
+                if claims_opt && ps.is_empty() {
+                    return None;
+                }
                 let backings = engine.pages.backings(&ps);
                 let pool = lock_pool(&self.sparse);
                 let pages: Vec<(PhysPage, u64)> = ps
@@ -1997,7 +2065,9 @@ impl MemRelease {
                 super::cardbase::make(dev, pages)
             })
             .flatten();
-        REL_SUB_NS[12].fetch_add(t_cbase.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let cbase_ns = t_cbase.elapsed().as_nanos() as u64;
+        REL_SUB_NS[12].fetch_add(cbase_ns, Ordering::Relaxed);
+        W14A_NS[2 + usize::from(!claims_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
         REL_SUB_NS[7].fetch_add(t_post.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         Ok(Prepared {
@@ -2023,6 +2093,7 @@ impl MemRelease {
                 .map(|(_, b)| b)
                 .collect(),
             claims,
+            claim_pages,
             audit,
         })
     }
@@ -2159,6 +2230,7 @@ impl MemRelease {
         let _ = lists;
         // M2: [claims, cardbase, staging commit, closures] ns.
         let t0 = std::time::Instant::now();
+        let claims_opt = victory_mem::engine::claims_opt_on();
         let mut base_ns = 0u64;
         // `VICTORY_VK_NO_CLAIMS=1` (diagnostic, main 12-03, run 1180): no
         // GPU write is claimed, so nothing is ever copied back over the
@@ -2179,13 +2251,30 @@ impl MemRelease {
                     let tb = std::time::Instant::now();
                     super::cardbase::register(b);
                     base_ns += tb.elapsed().as_nanos() as u64;
-                    self.engine
-                        .end_submission_runs_based(&p.claims, claim_at, &based);
+                    self.engine.end_submission_claim(
+                        &p.claims,
+                        p.claim_pages.as_deref(),
+                        claim_at,
+                        &based,
+                    );
                 }
-                None => self.engine.end_submission_runs(&p.claims, claim_at),
+                None => self.engine.end_submission_claim(
+                    &p.claims,
+                    p.claim_pages.as_deref(),
+                    claim_at,
+                    &[],
+                ),
             }
         }
         let t1 = std::time::Instant::now();
+        {
+            let k = usize::from(!claims_opt);
+            W14A_NS[k].fetch_add(
+                ns_between(t0, t1).saturating_sub(base_ns),
+                Ordering::Relaxed,
+            );
+            W14A_CALLS[k].fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(b) = p.base.clone().filter(|b| b.recorded()) {
             let engine = self.engine.clone();
             retire.after(
@@ -3160,6 +3249,55 @@ pub(crate) mod tests {
             "the card's bytes after a skipped push",
         );
         rig.finish();
+    }
+
+    /// Wave 14A (`VICTORY_VK_MEM_CLAIMS_OPT`): the card base's pages made
+    /// from the claim's pages (`claim_pages`, made once in `before`) are the
+    /// ones the old selection made from the runs: distinct, ascending,
+    /// CPU-owned. A run of no bytes (never made by the resolvers) is the one
+    /// difference: it names no page in `claim_pages`.
+    #[test]
+    fn vk_cpu_w14a_card_base_pages_match_the_old_selection() {
+        let engine = Engine::new(victory_mem::Range::new(POOL_BASE, POOL_SIZE));
+        let pg = |page| PhysPage {
+            section: SectionId(3),
+            page,
+        };
+        let r = |n, offset, len| PhysRange {
+            page: pg(n),
+            offset,
+            len,
+        };
+        engine
+            .owners
+            .note_gpu_write(&[r(2, 0, 4), r(5, 0, 4)], GpuEpoch([1, 0, 0]));
+        let claims = vec![
+            r(7, 0, 16),
+            r(2, 0, 4),
+            r(1, 0x100, 4),
+            r(5, 0, 4),
+            r(1, 0, 4),
+            r(9, 0, 0x1_0000),
+            r(7, 0x20, 4),
+        ];
+        let pages = victory_mem::engine::claim_pages(&claims);
+        assert_eq!(pages, vec![pg(1), pg(2), pg(5), pg(7), pg(9)]);
+        let old = cbase_cpu_pages(&engine, &claims, None);
+        let new = cbase_cpu_pages(&engine, &claims, Some(&pages));
+        assert_eq!(old, new);
+        assert_eq!(new, vec![pg(1), pg(7), pg(9)]);
+        // Every page card-owned (the steady state): nothing to read.
+        engine.owners.note_gpu_write(&claims, GpuEpoch([2, 0, 0]));
+        assert!(cbase_cpu_pages(&engine, &claims, Some(&pages)).is_empty());
+        assert!(cbase_cpu_pages(&engine, &claims, None).is_empty());
+    }
+
+    /// The 10 s line's `w14a[..]` keeps both sides of the switch apart.
+    #[test]
+    fn vk_cpu_w14a_report_names_both_sides() {
+        let s = take_w14a_report();
+        assert!(s.starts_with("w14a[on="), "{s}");
+        assert!(s.contains(" claims=") && s.contains(" cbase=") && s.contains(" renew="));
     }
 
     #[test]

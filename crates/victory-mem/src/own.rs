@@ -306,6 +306,60 @@ impl OwnershipTable {
         }
     }
 
+    /// [`note_gpu_write`](OwnershipTable::note_gpu_write) by page (Wave 14A,
+    /// `VICTORY_VK_MEM_CLAIMS_OPT`): each of `pages` (the pages a claim's
+    /// runs write bytes on) becomes `Gpu`, its epoch the max of the old one
+    /// and `epoch`. One lookup a page: a page in the map already is in
+    /// `by_section` too (`State::set` keeps both), so only a CPU-owned page
+    /// is inserted. The same end state as `note_gpu_write` of runs on these
+    /// pages.
+    pub fn note_gpu_write_pages(&self, pages: &[PhysPage], epoch: GpuEpoch) {
+        let mut st = self.lock();
+        for &p in pages {
+            match st.owners.get_mut(&p) {
+                Some(o) => {
+                    let claim = match *o {
+                        Owner::Cpu => epoch,
+                        Owner::Gpu(old) | Owner::Mixed(old) | Owner::Fetching(old) => {
+                            old.max(&epoch)
+                        }
+                    };
+                    *o = Owner::Gpu(claim);
+                }
+                None => st.set(p, Owner::Gpu(epoch)),
+            }
+        }
+    }
+
+    /// Wave 14A (`VICTORY_VK_MEM_CLAIMS_OPT`): the steady re-claim. Of
+    /// `pages` (with `steady[i]`: the guard table has page `i` no-access),
+    /// each one that is exactly `Gpu(old)` now becomes `Gpu(old.max(epoch))`
+    /// in place, under one hold of the lock; every other page is returned,
+    /// in order, for the full claim. Mixed pages go to the full claim (their
+    /// pushed runs end there), Fetching ones too (a fetch is in flight; the
+    /// full claim waits for its protect lock). A `Gpu` page has no runs in
+    /// the engine's `pushed` (a push onto it makes it Mixed in the same
+    /// step) and is backed (no path drops a card-owned page's backing,
+    /// invariant 4), so only its epoch moves, as the full claim would move it.
+    pub fn renew_gpu_claims(
+        &self,
+        pages: &[PhysPage],
+        steady: &[bool],
+        epoch: GpuEpoch,
+    ) -> Vec<PhysPage> {
+        debug_assert_eq!(pages.len(), steady.len());
+        let mut rest = Vec::new();
+        let mut st = self.lock();
+        for (&p, &s) in pages.iter().zip(steady) {
+            if s && let Some(Owner::Gpu(old)) = st.owners.get_mut(&p) {
+                *old = old.max(&epoch);
+                continue;
+            }
+            rest.push(p);
+        }
+        rest
+    }
+
     /// A CPU reader (title fetch-before-touch, HLE, DirectStorage) needs
     /// `runs`. Card-owned pages among them become Fetching and go in
     /// `fetch`, with their undrained CPU writes from `log` in `push_first`;
@@ -920,6 +974,75 @@ mod tests {
         );
         assert_eq!(p.fetch, vec![pg(2)]);
         assert_eq!(o.owner(pg(1)), Owner::Cpu);
+    }
+
+    /// Wave 14A: the claim by page ends where the claim by runs ends, for
+    /// every state a page can be in, and keeps `by_section` (drop_section
+    /// forgets every page it claimed).
+    #[test]
+    fn note_by_page_ends_as_note_by_runs() {
+        let build = || {
+            let o = OwnershipTable::new();
+            let log = WriteLog::new();
+            o.note_gpu_write(&[run(1, 0, 4), run(2, 0, 4), run(3, 0, 4)], E1);
+            o.plan_push(&[(run(2, 0x10, 4), true)]); // Mixed
+            o.acquire_for_cpu(&[run(3, 0, 4)], false, &log); // Fetching
+            o
+        };
+        let (a, b) = (build(), build());
+        let e = GpuEpoch([2, 9, 0]);
+        a.note_gpu_write(
+            &[
+                run(1, 0, 4),
+                run(1, 8, 4),
+                run(2, 0, 4),
+                run(3, 0, 4),
+                run(4, 0, 4),
+            ],
+            e,
+        );
+        b.note_gpu_write_pages(&[pg(1), pg(2), pg(3), pg(4)], e);
+        for p in 0..6 {
+            assert_eq!(a.owner(pg(p)), b.owner(pg(p)), "page {p}");
+        }
+        assert_eq!(b.owner(pg(4)), Owner::Gpu(e));
+        assert_eq!(b.owner(pg(1)), Owner::Gpu(E1.max(&e)));
+        assert_eq!(a.counters(), b.counters());
+        b.drop_section(SectionId(1));
+        assert_eq!(b.counters().gpu_owned, 0);
+        assert!((0..6).all(|p| b.owner(pg(p)) == Owner::Cpu));
+    }
+
+    /// Wave 14A: the steady re-claim moves only exact `Gpu` pages the guard
+    /// table says are no-access; every other page is handed back, in order.
+    #[test]
+    fn renew_moves_only_steady_gpu_pages() {
+        let o = OwnershipTable::new();
+        let log = WriteLog::new();
+        o.note_gpu_write(
+            &[run(1, 0, 4), run(2, 0, 4), run(3, 0, 4), run(5, 0, 4)],
+            E1,
+        );
+        o.plan_push(&[(run(2, 0x10, 4), true)]); // Mixed
+        o.acquire_for_cpu(&[run(3, 0, 4)], false, &log); // Fetching
+        let pages = [pg(1), pg(2), pg(3), pg(4), pg(5)];
+        // Page 5 is card-owned but its guard is not no-access: full claim.
+        let steady = [true, true, true, true, false];
+        let rest = o.renew_gpu_claims(&pages, &steady, E5);
+        assert_eq!(rest, vec![pg(2), pg(3), pg(4), pg(5)]);
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(E5));
+        assert_eq!(o.owner(pg(2)), Owner::Mixed(E1), "untouched");
+        assert_eq!(o.owner(pg(3)), Owner::Fetching(E1), "untouched");
+        assert_eq!(o.owner(pg(4)), Owner::Cpu, "untouched");
+        assert_eq!(o.owner(pg(5)), Owner::Gpu(E1), "untouched");
+        // An older epoch never moves a claim back.
+        assert_eq!(
+            o.renew_gpu_claims(&[pg(1)], &[true], E1),
+            Vec::<PhysPage>::new()
+        );
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(E5));
+        let c = o.counters();
+        assert_eq!((c.gpu_owned, c.mixed, c.fetching), (2, 1, 1));
     }
 
     #[test]

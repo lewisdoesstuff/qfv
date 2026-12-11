@@ -88,6 +88,18 @@ fn bench_driven() -> Option<Asked> {
 pub(crate) fn drive(bits: u32) {
     if asked().is_some_and(|a| a.driven) {
         BITS.store(bits, Relaxed);
+        sync_switches();
+    }
+}
+
+/// Switches read outside victory-gpu, which `toggled!` cannot reach: their
+/// crate gets the A/B's value whenever it may have changed (each present and
+/// each lap). Wave 14A: `VICTORY_VK_MEM_CLAIMS_OPT` (victory-mem's claim).
+/// Not named in the A/B: nothing is set, the crate reads its environment.
+fn sync_switches() {
+    static CLAIMS: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *CLAIMS.get_or_init(|| bit("VICTORY_VK_MEM_CLAIMS_OPT")) {
+        victory_mem::engine::set_claims_opt(on(b));
     }
 }
 
@@ -243,6 +255,10 @@ fn summary(frames: &mut [f32]) -> Summary {
 /// `change`: called when another phase begins, before any switch changes,
 /// with what `switch` is and what it will be.
 pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+    if asked().is_none() {
+        return;
+    }
+    sync_switches();
     let Some(asked) = asked().filter(|a| !a.driven) else {
         return;
     };
@@ -301,6 +317,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         }
     }
     BITS.store(will, Relaxed);
+    sync_switches();
     PHASE_NUMBER.store(number, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();

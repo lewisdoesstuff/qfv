@@ -97,6 +97,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 mod census;
+#[cfg(test)]
+mod claims_opt_tests;
 mod finals_hook;
 mod gpu_read;
 mod own_write;
@@ -738,6 +740,74 @@ static MEM_SPLIT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Takes and zeroes [`MEM_SPLIT`].
 pub fn take_mem_split() -> [u64; 11] {
     std::array::from_fn(|i| MEM_SPLIT[i].swap(0, Ordering::Relaxed))
+}
+
+/// `VICTORY_VK_MEM_CLAIMS_OPT` (Wave 14A; on unless `0`). Run 2044: the
+/// claim at each release (`after[claims]`, ~1,000 ms / 10 s on the submit
+/// thread) re-claimed ~1,270 pages a call, nearly all card-owned and
+/// no-access since an earlier claim, at ~450 ns a page: a sort of the runs, a
+/// backing look, a CPU-owned look, four hash operations in `note_gpu_write`
+/// and the guard look, all for a new epoch. On:
+/// - the claim works on the distinct pages, not the sorted runs (a run's
+///   only use was its page: `note_gpu_write` claims the whole page);
+/// - a page the guard table has no-access and the ownership table has
+///   exactly `Gpu` only gets its epoch moved
+///   ([`OwnershipTable::renew_gpu_claims`]: one look in each table, no
+///   protect lock); the rest takes the full claim, as before;
+/// - the backend computes the distinct pages once per release for its card
+///   base and hands them to the claim
+///   ([`Engine::end_submission_claim`]).
+///
+/// `=0` is the claim of 7a5dcba0d. Flips at run time ([`set_claims_opt`]:
+/// victory-gpu's A/B sets it at each lap or phase); each claim reads it once.
+pub fn claims_opt_on() -> bool {
+    match CLAIMS_OPT_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => claims_opt_env(),
+    }
+}
+
+fn claims_opt_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MEM_CLAIMS_OPT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// 0: the environment decides; 1: off; 2: on.
+static CLAIMS_OPT_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`claims_opt_on`] (the in-run A/B).
+pub fn set_claims_opt(on: bool) {
+    CLAIMS_OPT_SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wave 14A counters since the last [`take_claims_opt_counts`]: `[claims on
+/// the optimised path, pages renewed in place, pages that took the full
+/// claim, claims with every page renewed]`.
+static CLAIMS_OPT_COUNTS: [StdAtomicU64; 4] = [const { StdAtomicU64::new(0) }; 4];
+
+/// Takes and zeroes [`CLAIMS_OPT_COUNTS`].
+pub fn take_claims_opt_counts() -> [u64; 4] {
+    std::array::from_fn(|i| CLAIMS_OPT_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn claims_opt_count(i: usize, n: u64) {
+    if n != 0 {
+        CLAIMS_OPT_COUNTS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The distinct pages `runs` write bytes on, ascending (Wave 14A): what a
+/// claim of `runs` claims. Runs of no bytes name nothing (the resolvers
+/// never make them). Runs a resolver made in address order are often in page
+/// order already: then no sort.
+pub fn claim_pages(runs: &[PhysRange]) -> Vec<PhysPage> {
+    let mut pages: Vec<PhysPage> = runs.iter().filter(|r| r.len != 0).map(|r| r.page).collect();
+    if !pages.is_sorted() {
+        pages.sort_unstable();
+    }
+    pages.dedup();
+    pages
 }
 
 fn split_add(i: usize, since: std::time::Instant) -> std::time::Instant {
@@ -1763,9 +1833,37 @@ impl Engine {
         }
     }
 
+    /// [`end_submission_runs_based`](Engine::end_submission_runs_based)
+    /// (`based` empty: [`end_submission_runs`](Engine::end_submission_runs)),
+    /// with `pages` the backend's [`claim_pages`] of `runs` if it made them
+    /// (Wave 14A: the release makes them once for its card base). With
+    /// [`claims_opt_on`] off, `pages` is not looked at.
+    pub fn end_submission_claim(
+        &self,
+        runs: &[PhysRange],
+        pages: Option<&[PhysPage]>,
+        epoch: GpuEpoch,
+        based: &[PhysPage],
+    ) {
+        if claims_opt_on() {
+            self.claim_runs_opt(runs, pages, epoch, based);
+        } else {
+            self.claim_runs_old(runs, epoch, based);
+        }
+    }
+
     /// The claim of `runs` (steps 7 and `claim_written`). Returns how many
     /// distinct pages were left out for having no backing.
     fn claim_runs(&self, runs: &[PhysRange], epoch: GpuEpoch, based: &[PhysPage]) -> u64 {
+        if claims_opt_on() {
+            self.claim_runs_opt(runs, None, epoch, based)
+        } else {
+            self.claim_runs_old(runs, epoch, based)
+        }
+    }
+
+    /// The claim of 7a5dcba0d (`VICTORY_VK_MEM_CLAIMS_OPT=0`).
+    fn claim_runs_old(&self, runs: &[PhysRange], epoch: GpuEpoch, based: &[PhysPage]) -> u64 {
         // Sorted, exact copies dropped: the claim is per page (runs
         // 1150-1152 hung on a locked backing lookup for each of thousands of
         // repeated runs a release).
@@ -1873,6 +1971,194 @@ impl Engine {
             protector.protect_as(Vp::Claim, &self.guards.claimed(&pages));
         }
         drop(_p);
+        drop(pushed);
+        split_add(7, ts);
+        unbacked
+    }
+
+    /// [`claim_runs_old`](Engine::claim_runs_old) by page, with the steady
+    /// re-claim (Wave 14A, [`claims_opt_on`]): the same end state and the
+    /// same lock order (`pushed`, the protect shards, then the tables).
+    /// `sorted`: [`claim_pages`] of `runs` if the caller has them.
+    ///
+    /// A page the guard table has no-access and the ownership table has
+    /// exactly `Gpu` is renewed in place first ([`OwnershipTable::renew_gpu_claims`]):
+    /// the full claim would change only its epoch there (`claimed` passes a
+    /// no-access page over; a `Gpu` page has no pushed runs, no hot units and
+    /// its backing). Without the protect lock: a fault on it either took it
+    /// Fetching first (then it is not `Gpu` and goes the full way, which
+    /// waits for the fault's protect lock) or comes after and fetches after
+    /// the new epoch, the two orders the full claim allows. Every other page
+    /// takes the full claim of 7a5dcba0d.
+    fn claim_runs_opt(
+        &self,
+        runs: &[PhysRange],
+        sorted: Option<&[PhysPage]>,
+        epoch: GpuEpoch,
+        based: &[PhysPage],
+    ) -> u64 {
+        let ts = std::time::Instant::now();
+        MEM_SPLIT[8].fetch_add(1, Ordering::Relaxed);
+        claims_opt_count(0, 1);
+        let made;
+        let all: &[PhysPage] = match sorted {
+            Some(p) => {
+                debug_assert_eq!(
+                    p,
+                    claim_pages(runs).as_slice(),
+                    "pages are claim_pages(runs)"
+                );
+                p
+            }
+            None => {
+                made = claim_pages(runs);
+                &made
+            }
+        };
+        if all.is_empty() {
+            split_add(2, ts);
+            return 0;
+        }
+        let protector = self.protector.get();
+        let ts = split_add(2, ts);
+        // The steady re-claim (guard look, then ownership look; never the
+        // other way round, see `renew_gpu_claims`). Without a protector no
+        // page is ever no-access.
+        let mut rest: Vec<PhysPage> = match protector {
+            Some(_) => {
+                let steady = self.guards.no_access_many(all);
+                if steady.contains(&true) {
+                    self.owners.renew_gpu_claims(all, &steady, epoch)
+                } else {
+                    all.to_vec()
+                }
+            }
+            None => all.to_vec(),
+        };
+        let renewed = all.len() - rest.len();
+        claims_opt_count(1, renewed as u64);
+        claims_opt_count(2, rest.len() as u64);
+        if rest.is_empty() {
+            claims_opt_count(3, 1);
+        }
+        let ts = split_add(7, ts);
+        // A page with no backing has nothing on the card to claim (as in the
+        // full claim). One look per page that is not renewed.
+        let mut unbacked_pages: Vec<PhysPage> = Vec::new();
+        if !rest.is_empty() {
+            let backed = self.pages.backed_pages(&rest);
+            let mut keep = backed.iter();
+            rest.retain(|p| {
+                let b = *keep.next().unwrap_or(&false);
+                if !b {
+                    unbacked_pages.push(*p);
+                }
+                b
+            });
+        }
+        let unbacked = unbacked_pages.len() as u64;
+        let ts = split_add(2, ts);
+        if rest.is_empty() && renewed == 0 {
+            return unbacked;
+        }
+        // Every page claimed now, renewed or not (sorted).
+        let claimed_made;
+        let claimed: &[PhysPage] = if unbacked_pages.is_empty() {
+            all
+        } else {
+            claimed_made = all
+                .iter()
+                .copied()
+                .filter(|p| unbacked_pages.binary_search(p).is_err())
+                .collect::<Vec<_>>();
+            &claimed_made
+        };
+        MEM_SPLIT[9].fetch_add(claimed.len() as u64, Ordering::Relaxed);
+        // The claimed pages' hot units go to the log now (as in the full
+        // claim, main 12-03, runs 1180/1183).
+        if crate::own::keep_cpu() {
+            let hot: Vec<PhysRange> = {
+                let mut carry = locked(&self.carry);
+                if carry.hot.is_empty() {
+                    Vec::new()
+                } else {
+                    let (on, off): (Vec<PhysRange>, Vec<PhysRange>) =
+                        std::mem::take(&mut carry.hot)
+                            .into_iter()
+                            .partition(|r| claimed.binary_search(&r.page).is_ok());
+                    carry.hot = off;
+                    on
+                }
+            };
+            if !hot.is_empty() {
+                self.log.record_phys(&hot, Producer::Guard);
+            }
+        }
+        let ts = split_add(3, ts);
+        // Block hashes of the pages the CPU owns now: only pages that were
+        // not renewed can be CPU-owned.
+        if block_hash_on() && !rest.is_empty() {
+            let mut fresh: Vec<PhysPage> = rest.clone();
+            self.owners.retain_cpu_owned(&mut fresh);
+            let (fresh, from_card): (Vec<PhysPage>, Vec<PhysPage>) = fresh
+                .into_iter()
+                .partition(|p| based.binary_search(p).is_err());
+            if !from_card.is_empty() {
+                let mut m = locked(&self.block_hashes);
+                for p in &from_card {
+                    m.remove(p);
+                }
+            }
+            if !fresh.is_empty() {
+                MEM_SPLIT[10].fetch_add(fresh.len() as u64, Ordering::Relaxed);
+                let mut made: Vec<(PhysPage, Option<Box<[u32]>>)> = Vec::with_capacity(fresh.len());
+                self.with_page_bytes(&fresh, &mut |ptrs| {
+                    for (p, ptr) in fresh.iter().zip(ptrs) {
+                        let h = ptr.map(|ptr| {
+                            // SAFETY: `with_page_bytes` hands `PAGE` readable
+                            // bytes of the page for this call.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(ptr.as_ptr(), crate::PAGE as usize)
+                            };
+                            page_block_hashes(bytes)
+                        });
+                        made.push((*p, h));
+                    }
+                });
+                let mut m = locked(&self.block_hashes);
+                for (p, h) in made {
+                    match h {
+                        Some(h) => {
+                            m.insert(p, h);
+                        }
+                        None => {
+                            m.remove(&p);
+                        }
+                    }
+                }
+            }
+        }
+        let ts = split_add(4, ts);
+        // A claim supersedes the runs pushed onto its pages, under the same
+        // lock as the claim (see the full claim).
+        let mut pushed = locked(&self.pushed);
+        let ts = split_add(5, ts);
+        if !pushed.is_empty() {
+            pushed.retain(|r| claimed.binary_search(&r.page).is_err());
+        }
+        let ts = if rest.is_empty() {
+            ts
+        } else {
+            // Claim and protect together (module doc).
+            let _p = protector.map(|_| self.lock_protect_pages(&rest));
+            let ts = split_add(6, ts);
+            self.owners.note_gpu_write_pages(&rest, epoch);
+            if let Some(protector) = protector {
+                protector.protect_as(Vp::Claim, &self.guards.claimed(&rest));
+            }
+            drop(_p);
+            ts
+        };
         drop(pushed);
         split_add(7, ts);
         unbacked

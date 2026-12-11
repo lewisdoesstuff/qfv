@@ -1936,6 +1936,23 @@ impl GuardTable {
         })
     }
 
+    /// Wave 14A (`VICTORY_VK_MEM_CLAIMS_OPT`): whether each of `pages` is
+    /// no-access now (claimed, so a claim again changes nothing here:
+    /// [`claimed`](GuardTable::claimed) passes such a page over), in one hold
+    /// of the table's lock.
+    pub fn no_access_many(&self, pages: &[PhysPage]) -> Vec<bool> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| {
+                inner
+                    .pages
+                    .get(p)
+                    .is_some_and(|g| g.protect == Protect::NoAccess)
+            })
+            .collect()
+    }
+
     /// [`tracked_units`](GuardTable::tracked_units) of each of `pages`, in
     /// one hold of the table's lock.
     pub fn tracked_units_many(&self, pages: &[PhysPage]) -> Vec<Option<(Protect, u16)>> {
@@ -2586,6 +2603,25 @@ mod tests {
         }
         assert_eq!(g.counters().hot_units, 0);
         assert_eq!(g.protection(pg(1)), Protect::WriteGuard);
+    }
+
+    #[test]
+    fn no_access_many_is_true_only_for_claimed_pages() {
+        let g = GuardTable::new();
+        g.after_push(&[pg(1), pg(2), pg(3)], &[]);
+        g.claimed(&[pg(2), pg(3)]);
+        g.finish_fetch(&[pg(3)]); // fetched back: write-guarded again
+        // pg(4) was never seen; a claim again is still no-access.
+        assert_eq!(
+            g.no_access_many(&[pg(1), pg(2), pg(3), pg(4)]),
+            vec![false, true, false, false]
+        );
+        assert!(
+            g.claimed(&[pg(2)]).is_empty(),
+            "a claim again changes nothing"
+        );
+        g.forget(&[pg(2)]);
+        assert_eq!(g.no_access_many(&[pg(2)]), vec![false]);
     }
 
     #[test]
