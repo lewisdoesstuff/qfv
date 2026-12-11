@@ -95,12 +95,12 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     // translator's `host_float` default forms then apply under vk too (bare
     // FMax/FMin, which NVIDIA orders -0 below +0 as the console does). Unset
     // or without the bit: never said, as before (the spelled-out forms).
-    // Wave 21A: only where the device honours Vulkan 1.2 float controls for
-    // 32 bits (denormals flushed, as the console and D3D12 do; signed zeros,
-    // infinities and NaNs kept), which the direct emitter then declares in
-    // those modules. Run 2084 had the bare forms without them: NVIDIA's
-    // Vulkan compiler kept f32 denormals in min/max chains, and the house
-    // went black.
+    // Wave 21A: only where the device keeps signed zeros, infinities and NaNs
+    // on request (Vulkan 1.2 float controls); the direct emitter then declares
+    // SignedZeroInfNanPreserve 32 in those modules, and DenormFlushToZero 32
+    // (the console's mode) where the device has it too. Run 2084 had the bare
+    // forms without float controls and lit the house black; no unit case on
+    // the card has reproduced why (Wave 21A notes).
     if victory_shader::emit::w19c::opt() & victory_shader::emit::w19c::HOST != 0 {
         use victory_shader::emit_spirv::options::{FTZ_F32, PRESERVE_F32};
         let preserve32 = v12.shader_signed_zero_inf_nan_preserve_float32 != 0;
@@ -108,11 +108,16 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
             && v12.denorm_behavior_independence != vk::ShaderFloatControlsIndependence::NONE;
         let bits = if preserve32 { PRESERVE_F32 } else { 0 } | if ftz32 { FTZ_F32 } else { 0 };
         victory_shader::emit_spirv::options::set_float_controls(bits);
-        victory_shader::emit::set_host_nvidia(vendor == 0x10DE && preserve32 && ftz32);
+        // FTZ only where the device has it (run 2090: the RTX 5070 Ti does
+        // not; it flushes f32 denormals at arithmetic anyway, as the card test
+        // shows), so it is not required for the bare forms.
+        victory_shader::emit::set_host_nvidia(vendor == 0x10DE && preserve32);
         tracing::info!(
             vendor = format_args!("{vendor:#x}"),
             preserve32,
             ftz32,
+            ftz_float32 = v12.shader_denorm_flush_to_zero_float32,
+            denorm_independence = ?v12.denorm_behavior_independence,
             "vk: the translator's host vendor (bare FMax/FMin only with float controls)"
         );
     }

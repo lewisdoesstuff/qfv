@@ -120,12 +120,13 @@ fn wanted_float_controls() -> u32 {
 
 /// Wave 21A: the float controls every module declares where the lowering writes
 /// `host_float`'s bare FMax/FMin forms (`MAX_MIN`, `MED3`; vk sets them only with
-/// `w19c::HOST`): those the device honours, of [`wanted_float_controls`]. Our SPIR-V names no
-/// denormal mode otherwise, which leaves NVIDIA's Vulkan compiler free to keep f32 denormals
-/// in some instructions: the spelled-out forms happened to flush them, the bare ones let a
-/// min/max chain give 1e-40 where the console (and D3D12 on the same card) gives 0
-/// (`valu_tests::gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path`; run 2084
-/// lit the house black). 0 otherwise, as before.
+/// `w19c::HOST`): those the device honours, of [`wanted_float_controls`]. Without them Vulkan
+/// lets the driver assume no NaN, infinity or signed zero, and keep or flush f32 denormals as
+/// it likes, where the spelled-out forms pinned the console's results with integer tests (run
+/// 2084, bare forms without float controls, lit the house black; on the card, the forms differ
+/// only in a denormal a min/max passes to a store:
+/// `valu_tests::gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path`). 0
+/// otherwise, as before.
 pub fn module_float_controls() -> u32 {
     if crate::emit::bare_max_min() {
         #[cfg(test)]

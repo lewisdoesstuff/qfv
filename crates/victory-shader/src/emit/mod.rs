@@ -690,11 +690,12 @@ pub mod w19c {
     /// (bare FMax/FMin) then apply to vk too. Opt-in: run 2084 (this bit with
     /// WATERFALL) lit the house black with blocky holes, run 2085 (WATERFALL
     /// alone) was clean. Wave 21A: W19C's card test ran through dxil-spirv,
-    /// not the direct emitter; on the direct path NVIDIA kept f32 denormals
-    /// in bare min/max chains (the console flushes them). The bit now applies
-    /// only where the device takes float controls, and the modules declare
-    /// `DenormFlushToZero 32` and `SignedZeroInfNanPreserve 32`
-    /// (`emit_spirv::options::module_float_controls`).
+    /// not the direct emitter. On the direct path the forms match the
+    /// spelled-out ones on the card in every unit case but a denormal a
+    /// min/max passes to a store. The bit now applies only where the device
+    /// keeps signed zeros, infinities and NaNs on request; the modules declare
+    /// `SignedZeroInfNanPreserve 32`, and `DenormFlushToZero 32` where the
+    /// device has it (`emit_spirv::options::module_float_controls`).
     pub const HOST: u32 = 1;
     /// `bitcode::opt`: a waterfall self-loop whose work does not change
     /// between its passes runs once ([`super::bitcode::opt`]).
