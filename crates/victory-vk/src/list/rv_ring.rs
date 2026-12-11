@@ -353,6 +353,12 @@ impl GlobalSlot {
     pub fn take(self) -> Option<Arc<GlobalRing>> {
         self.0.into_inner().flatten()
     }
+
+    /// Wave 17B: a slot holding `r` already (a sub-pool sharing its
+    /// parent's ring).
+    pub fn seeded(r: Arc<GlobalRing>) -> GlobalSlot {
+        GlobalSlot(OnceLock::from(Some(r)))
+    }
 }
 
 /// Record bytes written into set-2 rings (both modes), and overflow rings

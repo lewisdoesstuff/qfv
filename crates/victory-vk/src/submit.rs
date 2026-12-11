@@ -546,6 +546,9 @@ static RUN_ITEM_COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SIM_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `sim_wait` by the queue waited on.
 static SIM_WAIT_Q: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Wave 17B: `[waiter][waited]` cross-queue prelude waits handed to Vulkan
+/// (`prep_wait`, and a merged pump's follower on its lead).
+static PREP_WAIT_DIAG: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 /// vk-submit-pace (12-10), the 10 s line: `[paced waits, ns waited, waits
 /// that ran out]` (`Shared::pace`).
 static PACE_DIAG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -833,6 +836,22 @@ fn maybe_log_submit_sub() {
                     MERGE_DIAG[1].swap(0, Ordering::Relaxed)
                 ),
                 simultaneous_use = crate::list::simultaneous_use(),
+                // Wave 17B: cross-queue prelude waits (graphics on compute,
+                // compute on graphics; `prep_wait`), prelude items and depth
+                // uploads left for a graphics prelude, graphics-only
+                // commands on compute lists, lists skipped for their family,
+                // and the barrier guard (`cq`).
+                async_q = %format_args!(
+                    "mode={} prep_wait_g<c={} c<g={} prelude_deferred={} depth_not_done={} gfx_refused={} family_skips={} {}",
+                    crate::device::queues::Mode::from_env().name(),
+                    PREP_WAIT_DIAG[0][1].swap(0, Ordering::Relaxed),
+                    PREP_WAIT_DIAG[1][0].swap(0, Ordering::Relaxed),
+                    crate::sync::PRELUDE_DEFERRED.load(Ordering::Relaxed),
+                    crate::tex::NOT_DONE_COMPUTE_DEPTH.load(Ordering::Relaxed),
+                    crate::list::ASYNC_COUNTERS[0].load(Ordering::Relaxed),
+                    crate::list::ASYNC_COUNTERS[1].load(Ordering::Relaxed),
+                    crate::device::cq::report()
+                ),
                 sim_wait_n = sd[0],
                 sim_wait_ms = %format_args!("{:.1}", sd[1] as f64 / 1e6),
                 sim_split_n = sd[2],
@@ -1078,9 +1097,11 @@ struct Scratch {
     pool: vk::CommandPool,
     cbs: Vec<vk::CommandBuffer>,
     used: usize,
-    /// Wave 10D: a pool of the copy lane's family (`Queues::transfer_family`),
-    /// for items on the copy lane when that is another family.
-    copy: bool,
+    /// The pool's queue family: graphics; Wave 10D the copy lane's
+    /// (`Queues::transfer_family`) for items on the copy lane when that is
+    /// another family; Wave 17B the compute-only family's for preludes and
+    /// items on the compute timeline under `async_compute`.
+    family: u32,
 }
 
 /// Wave 10D: the Vulkan queue that runs work of a timeline, and the queue
@@ -1092,14 +1113,18 @@ struct Lane {
     gfx: bool,
     /// Take `Device::transfer_queue` (after `gfx_queue` when both).
     tq: bool,
-    /// The queue is of the copy lane's own family (command buffers from a
-    /// `Scratch { copy: true }` pool).
-    copy_family: bool,
+    /// Wave 17B: take `Device::compute_queue` (the compute timeline's own
+    /// queue under `async_compute`).
+    cq: bool,
+    /// The queue's family (command buffers submitted there come from pools
+    /// of it: `Shared::scratch_on`).
+    family: u32,
 }
 
 /// The locks of a [`Lane`], held for one use of its queue.
 struct LaneGuard<'a> {
     _gq: Option<crate::lockrank::RankedGuard<'a, ()>>,
+    _cq: Option<MutexGuard<'a, ()>>,
     _tq: Option<MutexGuard<'a, ()>>,
 }
 
@@ -1192,7 +1217,9 @@ struct Shared {
     /// The merged runs' barrier (`merge_barrier`): its pool and one command
     /// buffer recorded once with `SIMULTANEOUS_USE` (every queue is of one
     /// family), made at the first merge; `None` if that failed (no merging).
-    merge_bar: std::sync::OnceLock<Option<(vk::CommandPool, vk::CommandBuffer)>>,
+    /// Wave 17B: one per family title batches go to (`[graphics, compute]`;
+    /// the second only under `async_compute`).
+    merge_bar: [std::sync::OnceLock<Option<(vk::CommandPool, vk::CommandBuffer)>>; 2],
     stop: AtomicBool,
     /// Value waits on a fence's address read its slot (core review L6c).
     slab: Arc<FenceSlab>,
@@ -1248,6 +1275,10 @@ impl Shared {
     ///   else on the graphics queue. Every timeline's values stay ordered:
     ///   transfer work always waits on the previous transfer value (L2), on
     ///   whichever queue it runs.
+    /// - `async_compute` (Wave 17B): as the single modes, but compute on its
+    ///   own queue of the compute-only family, under `Device::compute_queue`.
+    ///   Cross-timeline order is the timeline semaphores' alone (as in
+    ///   legacy, whose three queues never shared a FIFO either).
     fn lane(&self, qi: usize, copy_ok: bool) -> Lane {
         let q = &self.queues;
         let shared = q.transfer_is_graphics();
@@ -1255,7 +1286,8 @@ impl Shared {
             queue: q.graphics,
             gfx: true,
             tq: shared,
-            copy_family: false,
+            cq: false,
+            family: q.family,
         };
         if q.mode == crate::device::queues::Mode::Legacy {
             return match qi {
@@ -1264,14 +1296,23 @@ impl Shared {
                     queue: q.compute,
                     gfx: false,
                     tq: false,
-                    copy_family: false,
+                    ..gr
                 },
                 _ => Lane {
                     queue: q.transfer,
                     gfx: false,
                     tq: true,
-                    copy_family: false,
+                    ..gr
                 },
+            };
+        }
+        if qi == QueueKind::Compute as usize && q.compute_apart() {
+            return Lane {
+                queue: q.compute,
+                gfx: false,
+                tq: false,
+                cq: true,
+                family: q.compute_family,
             };
         }
         if qi == crate::submit_core::TRANSFER && copy_ok && !shared {
@@ -1279,17 +1320,20 @@ impl Shared {
                 queue: q.transfer,
                 gfx: false,
                 tq: true,
-                copy_family: q.transfer_family != q.family,
+                cq: false,
+                family: q.transfer_family,
             };
         }
         gr
     }
 
-    /// Takes `l`'s locks (`gfx_queue` first: the lock order).
+    /// Takes `l`'s locks (`gfx_queue` first: the lock order; then the
+    /// compute queue's, then the transfer queue's).
     fn lock_lane(&self, l: &Lane) -> LaneGuard<'_> {
         let _gq = l.gfx.then(|| lock(&self.gfx_queue));
+        let _cq = l.cq.then(|| lock(&self.dev.compute_queue));
         let _tq = l.tq.then(|| lock(&self.dev.transfer_queue));
-        LaneGuard { _gq, _tq }
+        LaneGuard { _gq, _cq, _tq }
     }
 
     /// The locks around a present on the graphics queue: `gfx_queue`, and
@@ -1300,7 +1344,11 @@ impl Shared {
             .queues
             .transfer_is_graphics()
             .then(|| lock(&self.dev.transfer_queue));
-        LaneGuard { _gq, _tq }
+        LaneGuard {
+            _gq,
+            _cq: None,
+            _tq,
+        }
     }
 
     /// `vkQueuePresentKHR` of `op` on queue `qi` (under the lock, right
@@ -1518,18 +1566,15 @@ impl Shared {
         true
     }
 
-    fn scratch(&self) -> Result<Scratch> {
-        self.scratch_on(false)
-    }
-
-    /// A scratch pool of the graphics family, or (`copy`) of the copy
-    /// lane's family (Wave 10D).
-    fn scratch_on(&self, copy: bool) -> Result<Scratch> {
+    /// A scratch pool of queue family `family` (the graphics family; the
+    /// copy lane's, Wave 10D; the compute-only family's, Wave 17B): the
+    /// family of the [`Lane`] its command buffers go to.
+    fn scratch_on(&self, family: u32) -> Result<Scratch> {
         let d = &self.dev.device;
         let free = {
             let mut l = lock(&self.scratch);
             l.iter()
-                .rposition(|s| s.copy == copy)
+                .rposition(|s| s.family == family)
                 .map(|i| l.swap_remove(i))
         };
         if let Some(mut s) = free {
@@ -1539,11 +1584,6 @@ impl Shared {
             s.used = 0;
             return Ok(s);
         }
-        let family = if copy {
-            self.queues.transfer_family
-        } else {
-            self.queues.family
-        };
         let ci = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
             .queue_family_index(family);
@@ -1554,21 +1594,22 @@ impl Shared {
             pool,
             cbs: Vec::new(),
             used: 0,
-            copy,
+            family,
         })
     }
 
     /// The merged runs' barrier command buffer ([`MergeBar`]), made once:
     /// `ALL_COMMANDS`/`MEMORY_WRITE` -> `ALL_COMMANDS`/`MEMORY_READ |
     /// MEMORY_WRITE`, begun `SIMULTANEOUS_USE` so any number of pending
-    /// submissions (on any queue: one family) may carry it, several times
+    /// submissions (on any queue of `family`) may carry it, several times
     /// each. `None` if it could not be made (the caller does not merge).
-    fn merge_bar(&self) -> Option<vk::CommandBuffer> {
+    fn merge_bar(&self, family: u32) -> Option<vk::CommandBuffer> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        let made = self.merge_bar.get_or_init(|| {
+        let slot = usize::from(family != self.queues.family);
+        let made = self.merge_bar[slot].get_or_init(|| {
             let d = &self.dev.device;
-            let ci = vk::CommandPoolCreateInfo::default().queue_family_index(self.queues.family);
+            let ci = vk::CommandPoolCreateInfo::default().queue_family_index(family);
             // SAFETY: valid create info; destroyed by `Submitter::destroy`.
             let pool = unsafe { d.create_command_pool(&ci, None) }.ok()?;
             let make = || -> Result<vk::CommandBuffer> {
@@ -1830,7 +1871,13 @@ impl Shared {
             .map(|id| st.lists[id].frame)
             .max()
             .unwrap_or(0);
-        let mut sc = self.scratch()?;
+        // Wave 17B: the prelude and the items' own command buffers come from
+        // a pool of the family of the queue they go to (title work: never
+        // the copy lane), and under `async_compute` the compute timeline's
+        // prelude records only what that family can run.
+        let lane_family = self.lane(qi, false).family;
+        let compute_only = lane_family != self.queues.family;
+        let mut sc = self.scratch_on(lane_family)?;
         let pre = sc.next(d)?;
         let mut binds_at = None;
         let mut prepared = None;
@@ -1887,12 +1934,17 @@ impl Shared {
             // and the zero fill after it would wipe it. A texture marked in
             // this release was created before the plan drained its mark, so
             // its prelude item is in what this records.
-            prep_wrote |= self.prelude.record_any(d, pre);
+            prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
             let t_hook = std::time::Instant::now();
             if let Some(h) = self.on_release.get() {
                 let before = p.uploads.len();
                 crate::pipe::phase(crate::pipe::Phase::HookBegin);
+                // Wave 17B: depth uploads wait for a graphics-family prelude
+                // (`tex::compute_prelude`); the hook runs under `st`, one at
+                // a time.
+                crate::tex::set_compute_prelude(compute_only);
                 h(d, pre, &mut p);
+                crate::tex::set_compute_prelude(false);
                 crate::pipe::phase(crate::pipe::Phase::HookEnd);
                 prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
@@ -1905,7 +1957,7 @@ impl Shared {
         // added since (images made on other title threads while the memory
         // half ran, or by the hook itself), so those wait no further batch.
         // With nothing new it returns at once.
-        prep_wrote |= self.prelude.record_any(d, pre);
+        prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
         // B4: the view heap's card writes pushed so far (every list of this
         // batch was synced before it was executed), before the lists; other
         // queues' next batches wait on this prelude (`prep_wrote`).
@@ -1995,6 +2047,7 @@ impl Shared {
                     {
                         given(st, q, v);
                         st.prep_waited[qi][q] = v;
+                        PREP_WAIT_DIAG[qi][q].fetch_add(1, Ordering::Relaxed);
                         w.push(sem(self.tl[q].semaphore, v));
                     }
                 }
@@ -2009,6 +2062,7 @@ impl Shared {
                         if v > st.prep_waited[qi][q] {
                             given(st, q, v);
                             st.prep_waited[qi][q] = v;
+                            PREP_WAIT_DIAG[qi][q].fetch_add(1, Ordering::Relaxed);
                             w.push(sem(self.tl[q].semaphore, v));
                         }
                     }
@@ -2097,7 +2151,7 @@ impl Shared {
         let sim = crate::list::simultaneous_use();
         let bar_mode = merge_barrier();
         let bar_cb = if merge_infos() && bar_mode != MergeBar::Off {
-            self.merge_bar()
+            self.merge_bar(lane_family)
         } else {
             None
         };
@@ -2612,7 +2666,7 @@ impl Submitter {
             sent_now: Default::default(),
             done: Default::default(),
             scratch: Arc::new(Mutex::new(Vec::new())),
-            merge_bar: std::sync::OnceLock::new(),
+            merge_bar: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
             stop: AtomicBool::new(false),
             slab: deps.slab,
             staging: std::sync::OnceLock::new(),
@@ -2768,8 +2822,26 @@ impl Submitter {
         // drop may be a list's last (it drops the frontend's holds, which
         // must never run under the submitter's lock).
         let mut idle = Vec::new();
+        // Wave 17B: command buffers go only to a queue of their pool's
+        // family (`Recorder::begin_on` with the queue the list is executed
+        // on); one of another family is skipped (said once, counted).
+        let family = sh.lane(qi, false).family;
         for exec in lists {
             let rec = exec.rec();
+            if rec.arena.family != family && !rec.segments.is_empty() {
+                crate::list::ASYNC_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::error!(
+                        queue = qi,
+                        list_family = rec.arena.family,
+                        queue_family = family,
+                        "vk: a list recorded for another queue family is skipped (Wave 17B)"
+                    );
+                }
+                idle.push(exec);
+                continue;
+            }
             st.core.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
             st.core.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
             st.core.stats.robust_calls += u64::from(rec.counters.robust_calls);
@@ -3122,9 +3194,11 @@ impl Submitter {
             // SAFETY: idle (waited above); the pool owns its buffers.
             unsafe { dev.device.destroy_command_pool(s.pool, None) };
         }
-        if let Some(Some((pool, _))) = sh.merge_bar.get() {
-            // SAFETY: idle (waited above); the pool owns the barrier's buffer.
-            unsafe { dev.device.destroy_command_pool(*pool, None) };
+        for m in &sh.merge_bar {
+            if let Some(Some((pool, _))) = m.get() {
+                // SAFETY: idle (waited above); the pool owns the barrier's buffer.
+                unsafe { dev.device.destroy_command_pool(*pool, None) };
+            }
         }
         for t in &sh.tl {
             // SAFETY: ours; idle.
@@ -3255,7 +3329,7 @@ impl SubmitHandle {
         // The queue it will run on, before recording: a copy-lane item of
         // another family records into a pool of that family.
         let lane = sh.lane(st.core.run_item_queue(queue as usize), copy_ok);
-        let mut sc = sh.scratch_on(lane.copy_family)?;
+        let mut sc = sh.scratch_on(lane.family)?;
         let cb = sc.next(d)?;
         record(d, cb);
         end(d, cb)?;
@@ -3394,6 +3468,7 @@ impl SubmitHandle {
         // needs `gfx_queue`, so this comes before taking it.
         self.sh.drain_presents();
         let _gq = lock(&self.sh.gfx_queue);
+        let _cq = lock(&self.sh.dev.compute_queue);
         let _tq = lock(&self.sh.dev.transfer_queue);
         // SAFETY: the submitter's queues are used under this lock only.
         unsafe { self.sh.dev.device.device_wait_idle() }
@@ -3644,10 +3719,25 @@ mod tests {
                 &dyn Fn(vk::CommandBuffer),
             )>,
         ) -> Recorded {
+            self.list_on(dev, QueueKind::Graphics, segs)
+        }
+
+        /// [`Rig::list`] for execution on `queue` (Wave 17B: from that
+        /// queue's family, `CmdArenaPool::for_queue`).
+        fn list_on(
+            &self,
+            dev: &Device,
+            queue: QueueKind,
+            segs: Vec<(
+                Option<ValueWait>,
+                Vec<ValueWrite>,
+                &dyn Fn(vk::CommandBuffer),
+            )>,
+        ) -> Recorded {
             use vk::AccessFlags2 as A;
             use vk::PipelineStageFlags2 as S;
             let d = &dev.device;
-            let arena = self.arenas.checkout(dev).unwrap();
+            let arena = self.arenas.for_queue(dev, queue).checkout(dev).unwrap();
             let mut segments = Vec::new();
             for (wait, writes, extra) in segs {
                 let ci = vk::CommandBufferAllocateInfo::default()
@@ -3992,7 +4082,7 @@ mod tests {
             value: 9,
             wide: false,
         };
-        let l = r.list(dev, vec![(None, vec![write], &fill)]);
+        let l = r.list_on(dev, QueueKind::Compute, vec![(None, vec![write], &fill)]);
         r.s.submit(dev, QueueKind::Compute, vec![l], 0).unwrap();
         // Graphics: wait for x == 9, then copy x to word 8.
         let copy = |cb: vk::CommandBuffer| {
@@ -4088,7 +4178,7 @@ mod tests {
             value: 9,
             wide: false,
         };
-        let lc = r.list(dev, vec![(None, vec![write], none)]);
+        let lc = r.list_on(dev, QueueKind::Compute, vec![(None, vec![write], none)]);
         let ec = r.s.submit(dev, QueueKind::Compute, vec![lc], 0).unwrap();
         assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap(), "compute ran");
         assert!(
@@ -4097,9 +4187,10 @@ mod tests {
         );
         assert_eq!(r.get(10), 9, "the copy read compute's write");
         assert_eq!(r.s.held(QueueKind::Graphics), 0);
-        // Mode layout: one queue for graphics and compute unless legacy.
+        // Mode layout: one queue for graphics and compute unless legacy or
+        // async_compute.
         let q = dev.queues;
-        if q.mode != crate::device::queues::Mode::Legacy {
+        if q.mode != crate::device::queues::Mode::Legacy && !q.compute_apart() {
             assert_eq!(q.graphics, q.compute);
         }
         r.end(dev);
@@ -4215,7 +4306,7 @@ mod tests {
         let q = dev.queues;
         if q.mode == crate::device::queues::Mode::SingleGr && q.transfer_family != q.family {
             assert_eq!(r.s.sh.lane(2, true).queue, q.transfer, "the copy lane");
-            assert!(r.s.sh.lane(2, true).copy_family);
+            assert_eq!(r.s.sh.lane(2, true).family, q.transfer_family);
             assert_eq!(r.s.sh.lane(2, false).queue, q.graphics, "moved items");
         }
         r.set(2, 1);
@@ -4289,21 +4380,24 @@ mod tests {
         assert!(r.h.wait_epoch(e2, 5 * SECOND).unwrap());
         assert_eq!(r.get(4), 3);
         // On another queue while pending (handed) on compute: held too.
-        let hold1 = SIM_DIAG[3].load(Ordering::Relaxed);
-        let ec =
-            r.s.execute(dev, QueueKind::Compute, vec![ex.clone()], 0)
-                .unwrap();
-        let eg =
-            r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
-                .unwrap();
-        if !sim {
-            assert!(
-                SIM_DIAG[3].load(Ordering::Relaxed) > hold1,
-                "held for the execution on compute"
-            );
+        // (Wave 17B: one list on two queues needs them of one family.)
+        if !dev.queues.compute_apart() {
+            let hold1 = SIM_DIAG[3].load(Ordering::Relaxed);
+            let ec =
+                r.s.execute(dev, QueueKind::Compute, vec![ex.clone()], 0)
+                    .unwrap();
+            let eg =
+                r.s.execute(dev, QueueKind::Graphics, vec![ex.clone()], 0)
+                    .unwrap();
+            if !sim {
+                assert!(
+                    SIM_DIAG[3].load(Ordering::Relaxed) > hold1,
+                    "held for the execution on compute"
+                );
+            }
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+            assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
         }
-        assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
-        assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
         wait_until("the executions' holds go", || ex.holders() == 1);
         drop(ex);
         // A later segment of one execution released while an earlier one
@@ -4540,12 +4634,51 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
-    /// A list on `queue` that waits `w` and then writes `value` to word `i`.
+    /// Wave 17B (`async_compute` only): a list recorded from the graphics
+    /// family is never handed to the compute queue (another family): it is
+    /// skipped and counted; one recorded for the compute queue runs there.
+    #[test]
+    fn vk_gpu_async_compute_skips_a_list_of_another_family() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        if !dev.queues.compute_apart() {
+            eprintln!("SKIPPED (VICTORY_VK_QUEUE_MODE is not async_compute)");
+            return;
+        }
+        let r = rig(k);
+        let none = &|_: vk::CommandBuffer| {};
+        let skips = crate::list::ASYNC_COUNTERS[1].load(Ordering::Relaxed);
+        let (address, gpu) = r.at(12);
+        let write = ValueWrite {
+            address,
+            gpu,
+            value: 4,
+            wide: false,
+        };
+        let wrong = r.list(dev, vec![(None, vec![write], none)]);
+        let _ = r.s.submit(dev, QueueKind::Compute, vec![wrong], 0);
+        assert_eq!(
+            crate::list::ASYNC_COUNTERS[1].load(Ordering::Relaxed),
+            skips + 1
+        );
+        let right = r.list_on(dev, QueueKind::Compute, vec![(None, vec![write], none)]);
+        let e = r.s.submit(dev, QueueKind::Compute, vec![right], 0).unwrap();
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        assert_eq!(r.get(12), 4, "the compute-family list ran");
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// A list for the compute queue that waits `w` and then writes `value`
+    /// to word `i`.
     fn waiter_list(r: &Rig, dev: &Device, w: ValueWait, i: usize, value: u64) -> Recorded {
         let (address, gpu) = r.at(i);
         let none = &|_: vk::CommandBuffer| {};
-        r.list(
+        r.list_on(
             dev,
+            QueueKind::Compute,
             vec![(
                 Some(w),
                 vec![ValueWrite {

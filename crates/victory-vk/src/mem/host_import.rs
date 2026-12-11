@@ -82,10 +82,15 @@ impl HostImport {
         let usage = super::TITLE_BUFFER_USAGE;
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-        let bci = vk::BufferCreateInfo::default()
-            .size(len)
-            .usage(usage)
-            .push_next(&mut ext_buf);
+        // Wave 17B: shared with the compute family under `async_compute`.
+        let mut share = [0u32; 3];
+        let bci = dev.share_buffer(
+            vk::BufferCreateInfo::default()
+                .size(len)
+                .usage(usage)
+                .push_next(&mut ext_buf),
+            &mut share,
+        );
         // SAFETY: valid create info.
         let buffer = unsafe { d.create_buffer(&bci, None) }
             .map_err(|e| Error::Other(format!("host import: buffer: {e}")))?;
@@ -243,9 +248,13 @@ impl RingVram {
     ) -> Result<RingVram> {
         let host = HostImport::new(dev, arena, ptr, len)?;
         let d = &dev.device;
-        let bci = vk::BufferCreateInfo::default()
-            .size(len)
-            .usage(super::TITLE_BUFFER_USAGE);
+        let mut share = [0u32; 3];
+        let bci = dev.share_buffer(
+            vk::BufferCreateInfo::default()
+                .size(len)
+                .usage(super::TITLE_BUFFER_USAGE),
+            &mut share,
+        );
         // SAFETY: valid create info.
         let buffer = match unsafe { d.create_buffer(&bci, None) } {
             Ok(b) => b,

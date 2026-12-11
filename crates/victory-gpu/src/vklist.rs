@@ -1133,6 +1133,9 @@ fn title_record(heap_start: u64, slot: u32) -> Option<[u8; TITLE_RECORD]> {
 /// A title list under vk.
 pub(crate) struct Side {
     b: &'static Backend,
+    /// The queue the list's type executes on (Wave 17B: its recordings'
+    /// command buffers are of that queue's family, `Recorder::begin_on`).
+    queue: QueueKind,
     /// The address snapshot of this recording.
     snap: Arc<AddrTable>,
     phase: Phase,
@@ -1438,10 +1441,11 @@ impl BindMemo {
 
 /// A side for a list made now, or `None` when the title's calls do not go to
 /// the vk backend. `pipeline` is the list's initial pipeline.
-pub(crate) fn new_side(pipeline: This) -> Option<Side> {
+pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
     let b = active()?;
     let mut side = Side {
         b,
+        queue: crate::vkq::map_kind(kind),
         snap: b.addr(),
         phase: Phase::Submitted,
         roots: [Vec::new(), Vec::new()],
@@ -1649,7 +1653,13 @@ impl Side {
         }
         let heaps = self.b.heap.addrs(&self.b.samplers);
         let opt = self.opt;
-        self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
+        self.phase = match Recorder::begin_on(
+            &self.b.dev,
+            &self.b.arenas,
+            &self.b.writer,
+            heaps,
+            self.queue,
+        ) {
             Ok(mut r) => {
                 r.set_record_opt(opt);
                 Phase::Open(r)
@@ -5876,7 +5886,7 @@ pub(crate) fn execute_taken(
         && crate::vk_alias_own::on()
         && holds.iter().any(|k| !k.alias.is_empty())
     {
-        with_alias_preludes(b, recs, &holds)
+        with_alias_preludes(b, kind, recs, &holds)
     } else {
         recs
     };
@@ -5982,6 +5992,7 @@ fn alias_preludes_placed(
 
 fn with_alias_preludes(
     b: &'static Backend,
+    kind: QueueKind,
     recs: Vec<Executable>,
     holds: &[Arc<ListKeep>],
 ) -> Vec<Executable> {
@@ -6006,7 +6017,7 @@ fn with_alias_preludes(
     for (i, e) in recs.into_iter().enumerate() {
         if at[i] == i {
             let group: Vec<usize> = (i..takes.len()).filter(|&j| at[j] == i).collect();
-            if let Some(pre) = alias_prelude(b, &takes, &group, holds) {
+            if let Some(pre) = alias_prelude(b, kind, &takes, &group, holds) {
                 out.push(pre);
                 preludes += 1;
             }
@@ -6023,6 +6034,7 @@ fn with_alias_preludes(
 /// keeps until it has run.
 fn alias_prelude(
     b: &'static Backend,
+    kind: QueueKind,
     takes: &[Vec<Arc<crate::vk_tex::TexImage>>],
     group: &[usize],
     holds: &[Arc<ListKeep>],
@@ -6041,7 +6053,7 @@ fn alias_prelude(
     own::STATS[own::MOVED].fetch_add(moved as u64, Relaxed);
     let keeps: Vec<Arc<ListKeep>> = group.iter().map(|&j| holds[j].clone()).collect();
     let heaps = b.heap.addrs(&b.samplers);
-    let mut rec = match Recorder::begin(&b.dev, &b.arenas, &b.writer, heaps) {
+    let mut rec = match Recorder::begin_on(&b.dev, &b.arenas, &b.writer, heaps, kind) {
         Ok(r) => r,
         Err(e) => {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

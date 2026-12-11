@@ -20,7 +20,7 @@
 //!   any thread returns `DeviceLost` (run 377 lost its report to a race).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -640,9 +640,42 @@ impl Prelude {
 
     /// `record`, and whether it recorded anything.
     pub fn record_any(&self, dev: &ash::Device, cb: vk::CommandBuffer) -> bool {
+        self.record_any_on(dev, cb, false)
+    }
+
+    /// [`Prelude::record_any`] into a command buffer of the compute-only
+    /// family when `compute_only` (Wave 17B, `async_compute`: the compute
+    /// timeline's prelude). A depth or stencil zero fill
+    /// (`vkCmdClearDepthStencilImage`) is a graphics queue's: those images'
+    /// items stay queued, whole (transition and fill), for the next
+    /// graphics-family prelude ([`PRELUDE_DEFERRED`] counts them). The title
+    /// makes depth targets for its graphics work; a compute list reading
+    /// one before any graphics submission is the case this leaves open.
+    pub fn record_any_on(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        compute_only: bool,
+    ) -> bool {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        let items = std::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
+        let items = {
+            let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            if compute_only {
+                let gfx = |i: &PreludeItem| {
+                    matches!(*i, PreludeItem::Image { aspect, zero: true, .. }
+                        if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL))
+                };
+                let (kept, take): (Vec<_>, Vec<_>) = q.drain(..).partition(gfx);
+                if !kept.is_empty() {
+                    PRELUDE_DEFERRED.fetch_add(kept.len() as u64, Ordering::Relaxed);
+                }
+                *q = kept;
+                take
+            } else {
+                std::mem::take(&mut *q)
+            }
+        };
         if items.is_empty() {
             return false;
         }
@@ -730,6 +763,10 @@ impl Prelude {
         true
     }
 }
+
+/// Wave 17B: prelude items a compute-family prelude left for a graphics one
+/// ([`Prelude::record_any_on`]).
+pub static PRELUDE_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 static LOST: AtomicBool = AtomicBool::new(false);
 static FIRST_LOST: OnceLock<&'static str> = OnceLock::new();

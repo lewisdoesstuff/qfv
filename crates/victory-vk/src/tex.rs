@@ -67,6 +67,23 @@ const SCRATCH_KEEP: usize = 128 << 20;
 static NOT_DONE_CARD_OWNED: AtomicU64 = AtomicU64::new(0);
 static NOT_DONE_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Wave 17B: depth and stencil subresources left for a graphics-family
+/// prelude (`async_compute`, [`set_compute_prelude`]).
+pub static NOT_DONE_COMPUTE_DEPTH: AtomicU64 = AtomicU64::new(0);
+
+/// Wave 17B: the release hook now runs for a prelude of the compute-only
+/// family (set by the submitter around the hook, under its lock).
+static COMPUTE_PRELUDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_compute_prelude(on: bool) {
+    COMPUTE_PRELUDE.store(on, Ordering::Release);
+}
+
+/// Whether uploads prepared now go into a compute-only family's prelude.
+pub fn compute_prelude() -> bool {
+    COMPUTE_PRELUDE.load(Ordering::Acquire)
+}
+
 /// `(card-owned, unmapped)`: how many subresources `record_upload` has
 /// returned as not done for each reason, since the process began.
 pub fn not_done_counts() -> (u64, u64) {
@@ -508,6 +525,11 @@ fn make_image(
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    // Wave 17B: `CONCURRENT` over graphics and compute under
+    // `async_compute` (title compute lists read and write textures; no
+    // ownership transfers anywhere); `EXCLUSIVE` otherwise.
+    let mut share = [0u32; 3];
+    ci = dev.share_image(ci, &mut share);
     if !list.is_empty() {
         ci = ci.push_next(&mut format_list);
     }
@@ -634,6 +656,9 @@ fn make_image_aliased(
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    // Wave 17B: as `make_image` (`Device::share_image`).
+    let mut share = [0u32; 3];
+    ci = dev.share_image(ci, &mut share);
     if !list.is_empty() {
         ci = ci.push_next(&mut format_list);
     }
@@ -2002,6 +2027,22 @@ pub fn prepare_upload_ring_planned(
             0,
         ));
     }
+    // Wave 17B: a depth or stencil upload is a graphics queue's: in the
+    // compute timeline's prelude (`async_compute`) it is left for a later
+    // release, as any other not-done subresource.
+    if compute_prelude()
+        && image_aspect(t.format)
+            .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+    {
+        NOT_DONE_COMPUTE_DEPTH.fetch_add(asked.len() as u64, Ordering::Relaxed);
+        return Ok(PreparedUpload::unstaged(
+            t,
+            asked,
+            Vec::new(),
+            Vec::new(),
+            0,
+        ));
+    }
     let shape = shape(t, src)?;
     let class_b = match source_at(engine, src.address) {
         SourceAt::Pages => true,
@@ -2801,6 +2842,15 @@ pub fn emit_uploads(
                 continue;
             }
             let aspect = image_aspect(p.format);
+            // Wave 17B: never a depth copy on a compute-only family's
+            // command buffer (prepared outside `compute_prelude`).
+            if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+                && crate::device::cq::is_compute(cb)
+            {
+                NOT_DONE_COMPUTE_DEPTH.fetch_add(1, Ordering::Relaxed);
+                tickets.extend(p.staged.iter().map(|s| s.ticket));
+                continue;
+            }
             let mut k = 0;
             while k < p.staged.len() {
                 let buffer = p.staged[k].buffer;

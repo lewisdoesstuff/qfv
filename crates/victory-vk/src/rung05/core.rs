@@ -138,7 +138,7 @@ fn vk_gpu_rung05_core_over_the_real_backend() {
     let ca = f.resolve(&mut snap, f.class_a_addr(), 2 * PAGE).unwrap();
     // Compute first: segment 0 empty, then the wait at alias 1, then the copy.
     let ec = {
-        let mut rec = f.recorder();
+        let mut rec = f.recorder_on(QueueKind::Compute);
         rec.wait_value(ValueWait {
             address: f.alias(3, 1),
             comparison: EQUAL,
@@ -203,7 +203,7 @@ fn vk_gpu_rung05_core_over_the_real_backend() {
             .wait_title_fence(QueueKind::Compute, &slot, frame + 1)
             .unwrap();
         let ec = {
-            let mut rec = f.recorder();
+            let mut rec = f.recorder_on(QueueKind::Compute);
             rec.note_named(f.class_a_range(2 * PAGE, 16));
             rec.note_gpu_write(f.class_a_range(2 * PAGE + 64, 16));
             rec.copy_buffer(
@@ -279,7 +279,7 @@ fn vk_gpu_rung05_core_over_the_real_backend() {
         )
         .unwrap();
     let ed = {
-        let mut rec = f.recorder();
+        let mut rec = f.recorder_on(QueueKind::Compute);
         rec.note_named(f.alias_range(5, 1, 0, 256));
         rec.note_gpu_write(f.class_a_range(3 * PAGE + 64, 256));
         rec.copy_buffer(

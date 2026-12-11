@@ -214,7 +214,7 @@ pub(crate) fn new_queue(kind: u32) -> Option<QueueVk> {
 /// 0 (direct) is the graphics queue, 2 compute; the copy queue (1 as the
 /// surface note has it, 3 as D3D12 numbers it) goes to the transfer queue.
 /// The title is not seen to make one, so it is said once.
-fn map_kind(kind: u32) -> QueueKind {
+pub(crate) fn map_kind(kind: u32) -> QueueKind {
     static SAID: AtomicBool = AtomicBool::new(false);
     // Neon 12-03 (vk/REVIEW-neon-corruption-1203.md, the user's video of run
     // 1242): screen-space tile corruption in single frames, a cross-queue
