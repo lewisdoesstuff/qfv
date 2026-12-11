@@ -23,6 +23,7 @@ pub mod heap;
 #[cfg(test)]
 mod test_shaders;
 pub mod tic_flush;
+pub mod tic_hold;
 pub mod view_table;
 
 pub use cache::{Born, DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};

@@ -411,6 +411,12 @@ impl Backend {
                 }
             }
         }
+        // vk-w24a (`VICTORY_VK_W24A_TIC_HOLD`): image memory waits for its
+        // views' texture headers to be reused (NVIDIA 4-byte descriptors).
+        crate::desc::tic_hold::enable(
+            dev.props.vendor_id,
+            heap.image_array_words().map_or(0, |(s, _)| s as usize),
+        );
         // vk-w24a (`VICTORY_VK_W24A_FIX`): every release's prelude ends with
         // a bind of the heaps and a no-op dispatch (the texture-header flush
         // for its lists). Only where the header flush is wanted (NVIDIA).

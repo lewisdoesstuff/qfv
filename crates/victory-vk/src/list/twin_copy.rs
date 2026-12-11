@@ -340,6 +340,11 @@ impl Recorder {
                 if crate::desc::grave::on() {
                     crate::desc::grave::twin_made(v, image);
                 }
+                // vk-w24a: its header index is not ours to read: the image's
+                // memory is held for the age limit once it goes.
+                if crate::desc::tic_hold::on() {
+                    crate::desc::tic_hold::leaving(v, image, None);
+                }
                 arena.views.push(v);
                 Some(v)
             }

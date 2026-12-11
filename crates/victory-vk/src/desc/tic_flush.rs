@@ -169,7 +169,9 @@ fn make(dev: &Device) -> Result<Flusher> {
     })
 }
 
-/// `VICTORY_VK_W24A_FIX` (default on; `=0`: as 8f7aee0f4): each batch's
+/// `VICTORY_VK_W24A_FIX=1` (default off since Build 2: 4K Series X
+/// `prologue` b1-r4/r5 lost the device with 3,111-3,179 of these flushes
+/// recorded; `desc::tic_hold` is the fix): each batch's
 /// prelude command buffer on the graphics or compute queue, recorded at
 /// submit time and run first on that queue, ends with a descriptor-buffer
 /// bind under [`bind_guard`] *and a 1x1x1 dispatch of a no-op program*
@@ -194,7 +196,7 @@ fn make(dev: &Device) -> Result<Flusher> {
 /// lock as the header change, so no other recording takes it in between.
 pub fn carrier_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_W24A_FIX").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_W24A_FIX").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Prelude flushes recorded (bind + no-op dispatch; [`carrier_on`]).

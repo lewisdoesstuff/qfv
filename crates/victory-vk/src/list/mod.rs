@@ -1337,6 +1337,9 @@ fn destroy_views(dev: &crate::device::Device, views: Vec<vk::ImageView>) {
         if crate::desc::grave::on() {
             crate::desc::grave::destroyed(v);
         }
+        if crate::desc::tic_hold::on() {
+            crate::desc::tic_hold::destroyed(v);
+        }
     }
 }
 

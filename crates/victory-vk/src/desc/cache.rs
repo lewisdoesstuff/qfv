@@ -816,6 +816,9 @@ impl ViewCache {
             if super::grave::on() {
                 super::grave::dropped(view, key.image, super::grave::word8(&bytes));
             }
+            if super::tic_hold::on() {
+                super::tic_hold::made_and_destroyed(key.image, super::grave::word8(&bytes));
+            }
             // Made just now by another thread: as new as ours.
             return Ok(Born {
                 view: kept.0,
@@ -834,6 +837,9 @@ impl ViewCache {
                 if super::grave::on() {
                     super::grave::dropped(view, key.image, super::grave::word8(&bytes));
                 }
+                if super::tic_hold::on() {
+                    super::tic_hold::made_and_destroyed(key.image, super::grave::word8(&bytes));
+                }
                 W23A_REFUSED.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::Unsupported(
                     "a view of an image on its way out (vk-w23a)",
@@ -846,6 +852,9 @@ impl ViewCache {
         // made: a gate that read `serial_now` before this is not one this
         // view may rely on (it reads as young, the safe side).
         let serial = self.births.fetch_add(1, Ordering::SeqCst) + 1;
+        if super::tic_hold::on() {
+            super::tic_hold::born(super::grave::word8(&bytes));
+        }
         s.views.insert(
             *key,
             Entry {
@@ -1121,6 +1130,9 @@ impl ViewCache {
                         e.born_ms,
                     );
                 }
+                if super::tic_hold::on() {
+                    super::tic_hold::leaving(e.view, image, Some(super::grave::word8(&e.bytes)));
+                }
                 out.push(e.view);
             }
         }
@@ -1245,6 +1257,13 @@ impl ViewCache {
                             e.born_ms,
                         );
                     }
+                    if super::tic_hold::on() {
+                        super::tic_hold::leaving(
+                            e.view,
+                            k.image,
+                            Some(super::grave::word8(&e.bytes)),
+                        );
+                    }
                     out.push((k.image, e.view));
                     removed_keys.push(*k);
                     false
@@ -1328,6 +1347,9 @@ impl ViewCache {
                     unsafe { d.destroy_image_view(v, None) };
                     if super::grave::on() {
                         super::grave::destroyed(v);
+                    }
+                    if super::tic_hold::on() {
+                        super::tic_hold::destroyed(v);
                     }
                 }),
             );

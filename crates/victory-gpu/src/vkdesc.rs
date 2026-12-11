@@ -6244,6 +6244,22 @@ pub(crate) fn w20a_log(reason: &str) {
         w24a_grave_on = victory_vk::desc::grave::on(),
         "vk w20a young views (VICTORY_VK_W20A_TIC_SAFE): never written over a live slot lists in flight read"
     );
+    {
+        use victory_vk::desc::tic_hold as h;
+        tracing::info!(
+            reason,
+            on = h::on(),
+            held_now = h::HELD_NOW.load(Relaxed),
+            held_mb = h::HELD_MB_NOW.load(Relaxed),
+            held_mb_high = h::HELD_MB_HIGH.load(Relaxed),
+            freed_reused = h::RELEASED_REUSED.load(Relaxed),
+            freed_aged = h::RELEASED_AGED.load(Relaxed),
+            freed_forced = h::RELEASED_FORCED.load(Relaxed),
+            tic_reuses = h::REUSES.load(Relaxed),
+            tics_tracked = h::TICS_NOW.load(Relaxed),
+            "vk w24a texture-header hold (VICTORY_VK_W24A_TIC_HOLD): image memory kept until its views' headers are reused"
+        );
+    }
 }
 
 /// vk-w20a: what `fill` does with a young view.
