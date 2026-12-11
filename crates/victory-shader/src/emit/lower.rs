@@ -76,6 +76,8 @@ pub(super) mod waterfall;
 mod f16_native;
 // Wave 10C (`VICTORY_WAVE_EXCHANGE_OPT`): two host waves exchange in alternating arrays.
 pub(super) mod exchange;
+// Wave 13B (`VICTORY_SHADER_NAN_SCRUB=1`): NaN/Inf colours and float image stores as 0.
+pub(crate) mod nan_scrub;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -3065,7 +3067,11 @@ impl<'a> Lower<'a> {
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
-        let dxil = if crate::emit_spirv::maybe_capture_spirv(&mut self.s) {
+        let captured = crate::emit_spirv::maybe_capture_spirv(&mut self.s);
+        // Wave 13B tests: the direct SPIR-V of a program built in the test.
+        #[cfg(test)]
+        let captured = captured || nan_scrub::test_capture(&mut self.s);
+        let dxil = if captured {
             Vec::new()
         } else {
             self.s.finish()
@@ -10708,14 +10714,20 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+            let (comp, kind) = (el.comp, el.kind);
+            // `VICTORY_SHADER_NAN_SCRUB=1` (`lower/nan_scrub.rs`): a pixel program's colour.
+            let colour = kind == 16 && !mesh && self.x.native.stage == HwStage::Ps;
+            let (suffix, x) = match comp {
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", if colour { self.scrub_nan(f) } else { f })
                 }
                 _ => (".i32", x),
             };

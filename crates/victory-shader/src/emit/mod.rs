@@ -120,6 +120,8 @@ mod lod_tests;
 mod lower;
 #[cfg(all(test, windows))]
 mod mesh_count_tests;
+#[cfg(test)]
+mod nan_scrub_tests;
 // T3.4 P4: per-program overrides (`VICTORY_SHADER_OVERRIDES`).
 pub(crate) mod overrides;
 mod own_bits;
@@ -624,6 +626,9 @@ pub fn translation_settings() -> String {
         (true, true) => " hw-rt=1",
         (true, false) => " hw-rt=1 hw-rt-lift=0",
     } + &overrides::settings_key()
+        // Wave 13B: only when on (unset and `=0` keep every key), so not in
+        // `TRANSLATION_SWITCHES`, which would key `=0` too.
+        + lower::nan_scrub::settings_key()
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1913,6 +1918,8 @@ mod tests {
             "VICTORY_HW_RT_LIFT",
             // T3.4 P4: ` overrides=<hash of the file>` (`overrides::settings_key`).
             "VICTORY_SHADER_OVERRIDES",
+            // Wave 13B: ` nan-scrub=1` when on (`lower::nan_scrub::settings_key`).
+            "VICTORY_SHADER_NAN_SCRUB",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
