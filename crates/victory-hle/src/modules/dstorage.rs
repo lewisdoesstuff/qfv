@@ -810,24 +810,19 @@ fn work(scheduler: &'static Scheduler) {
 fn batch_notify() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-        let on = std::env::var("VICTORY_VK_DS_BATCH_NOTIFY").map_or(true, |v| v.trim() != "0");
-        if on {
-            tracing::info!("dstorage: page writes told in batches, before their status entries");
-        }
-        on
+        // Always on (Stage 0 cleanup, runs 2072..2089).
+        tracing::info!("dstorage: page writes told in batches, before their status entries");
+        true
     })
 }
 
-/// `VICTORY_VK_DS_PLAIN_VIEW` (default 1 since the Stage 0 cleanup, runs
-/// 2072..2089; `=0` off): a plain destination (a title
+/// Always on since the Stage 0 cleanup (runs 2072..2089): a plain destination (a title
 /// address) that lies wholly in one view of physical pages is written
 /// through a view of our own, as physical-page destinations are, instead
 /// of at the title's address (where the GPU side's guards fault on it),
 /// and told as they are.
 fn plain_view() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_DS_PLAIN_VIEW").map_or(true, |v| v.trim() != "0"))
+    true
 }
 
 /// `VICTORY_VK_GPU_BCPACK=1` (default 0; B2 Phase 2a): under the vk

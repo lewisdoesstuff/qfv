@@ -777,9 +777,8 @@ impl Arenas {
             return;
         }
         let end = at + len;
-        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` is the A/B.
-        let ring_vram_on = std::env::var("VICTORY_VK_RING_VRAM").map_or(true, |v| v != "0");
-        if ring_vram_on {
+        // Always (Stage 0 cleanup, runs 2072..2089).
+        {
             let card = self.lock().card.clone();
             if let Some(card) = card {
                 let id = self.lock().ids.next();

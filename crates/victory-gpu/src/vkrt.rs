@@ -957,24 +957,24 @@ mod host {
         crate::toggled!("VICTORY_VK_RT_REMAP_CACHE", on)
     }
 
-    /// `VICTORY_VK_RT_INPLACE` (default on, runs 2072..2089; `=0` off): a full BLAS rebuild at an
+    /// Always on (runs 2072..2089): a full BLAS rebuild at an
     /// address that holds a BLAS of the same shape (and is no copy's) writes
     /// that structure in place (as the console does) instead of making a new
     /// one and retiring the old: no create/destroy, no grace queue, the
     /// address and the TLAS remap table stay.
     fn inplace_on() -> bool {
-        crate::toggled!("VICTORY_VK_RT_INPLACE", on)
+        true
     }
 
-    /// `VICTORY_VK_RT_REFIT` (default on, runs 2072..2089; `=0` off): the title's `ALLOW_UPDATE`
+    /// Always on (runs 2072..2089): the title's `ALLOW_UPDATE`
     /// BLASes are built updatable and its `PERFORM_UPDATE` requests are
     /// refits (`UPDATE` mode) of their source, in place when the source is
     /// the destination, instead of full builds.
     fn refit_on() -> bool {
-        crate::toggled!("VICTORY_VK_RT_REFIT", on)
+        true
     }
 
-    /// `VICTORY_VK_RT_TLAS_BATCH` (default on; `=0` one TLAS at a time):
+    /// Always on:
     /// consecutive TLAS builds of one title call ([`tlas_run`]) are recorded
     /// together: one remap table upload, one pre-barrier, every remap
     /// dispatch, one remap barrier, one `vkCmdBuildAccelerationStructuresKHR`
@@ -983,7 +983,7 @@ mod host {
     /// an `ALL_COMMANDS` drain between them (run 1786: ~2 TLAS per call, 5 a
     /// frame). The same structures, slots and postbuild sizes, in title order.
     fn tlas_batch_on() -> bool {
-        crate::toggled!("VICTORY_VK_RT_TLAS_BATCH", on)
+        true
     }
 
     /// `VICTORY_VK_RT_TLAS_INPLACE` (default on; `=0` a new structure every

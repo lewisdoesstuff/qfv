@@ -2546,19 +2546,13 @@ fn watch(sh: Arc<Shared>) {
         let _ = sh.flip_presents(flips);
         note_card_idle(&handed, &done.0);
         // Wave 18B: proactive streaming readback of hot card-owned pages whose
-        // GPU epoch has already completed (`VICTORY_VK_PREFETCH_HOT`, default on;
-        // =0 off). Runs off `sh.st` in one batched Transfer DMA so title threads
-        // never hit `NoAccess` faults on recurring double-buffered readback pages.
+        // GPU epoch has already completed. Runs off `sh.st` in one batched
+        // Transfer DMA so title threads never hit `NoAccess` faults on
+        // recurring double-buffered readback pages.
         if let Some(mem) = &sh.mem {
-            static PREFETCH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let on = *PREFETCH_ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_PREFETCH_HOT").map_or(true, |v| v != "0")
-            });
-            if on {
-                let ready = mem.engine().ready_hot_pages(done);
-                if !ready.is_empty() {
-                    mem.engine().prefetch_ready(&ready);
-                }
+            let ready = mem.engine().ready_hot_pages(done);
+            if !ready.is_empty() {
+                mem.engine().prefetch_ready(&ready);
             }
         }
         // Off the lock: blocked value waits read through the fetch path, so

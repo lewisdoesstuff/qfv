@@ -404,24 +404,11 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         // section is gone has nothing to push (its fetch page is skipped
         // below as well).
         let transfer = vk::PipelineStageFlags2::ALL_TRANSFER;
-        // Wave 15: run copy-backs on QueueKind::Transfer (`VICTORY_VK_CB_TRANSFER`,
-        // default on; =0 uses Graphics) so a faulting title thread waits ONLY on
-        // `plan.after` (the epoch that wrote the page) instead of queuing behind
-        // unrelated graphics draws submitted later!
-        let use_transfer = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var("VICTORY_VK_CB_TRANSFER").map_or(true, |v| v != "0"))
-        };
-        let queue = if use_transfer {
-            QueueKind::Transfer
-        } else {
-            QueueKind::Graphics
-        };
-        let src_stage = if use_transfer {
-            transfer
-        } else {
-            vk::PipelineStageFlags2::ALL_COMMANDS
-        };
+        // Wave 15: run copy-backs on QueueKind::Transfer so a faulting title
+        // thread waits ONLY on `plan.after` (the epoch that wrote the page)
+        // instead of queuing behind unrelated graphics draws submitted later!
+        let queue = QueueKind::Transfer;
+        let src_stage = transfer;
         let mut missing = false;
         let mut record = |dev: &ash::Device, cb: vk::CommandBuffer| {
             // The targets are chosen here, under the submitter's lock: no

@@ -2220,11 +2220,9 @@ impl xlat2::Pack for Xlat {
 /// The process's XLAT-2 cache.
 static XLAT2: xlat2::DenseXlat = xlat2::DenseXlat::new();
 
-/// `VICTORY_VK_XLAT2=0` turns it off (on by default since the Stage 0
-/// cleanup, runs 2072..2089; flippable in an in-run A/B: the address epochs
-/// keep being stamped while it is off, so what was kept stays right).
+/// XLAT-2 is always on (Stage 0 cleanup, runs 2072..2089).
 fn xlat2_on() -> bool {
-    crate::toggled!("VICTORY_VK_XLAT2", on)
+    true
 }
 
 /// `VICTORY_VK_XLAT2_CHECK=n`: every n-th XLAT-2 hit of a thread also takes
@@ -2428,11 +2426,10 @@ impl xlat2::Pack for TexXlat {
 /// The process's XLAT-2 texture cache (view table entries only).
 static XLAT2_TEX: xlat2::DenseXlat = xlat2::DenseXlat::new();
 
-/// `VICTORY_VK_XLAT2_TEX=0` keeps texture views out of XLAT-2 (on with it
-/// by default; flippable in an in-run A/B: what was kept is checked against
-/// the texture at each hit).
+/// Texture views are in XLAT-2 (always: what was kept is checked against the
+/// texture at each hit).
 fn xlat2_tex_on() -> bool {
-    crate::toggled!("VICTORY_VK_XLAT2_TEX", on)
+    true
 }
 
 /// Wave 11B: `VICTORY_VK_XLAT2_TEXEL` (default on; `0`: off, as before):

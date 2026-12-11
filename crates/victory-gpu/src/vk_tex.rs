@@ -3904,10 +3904,6 @@ impl Textures {
         // must read what its own writes left, and a pooled image's tiles can
         // be taken over (and discarded) by another target meanwhile.
         let alias_keys: Option<Vec<(usize, usize)>> = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let on = *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_ALIAS_TARGETS").map_or(true, |v| v != "0")
-            });
             // Not a depth texture shaders also write (main 12-07, as D3D12's
             // `resource.rs` keeps `flags & 6 == 6` off its pool): its colour
             // twin (`twin.rs`) is copied back into it whole after each such
@@ -3926,7 +3922,7 @@ impl Textures {
                 && td.mips == 1
                 && td.layers == 1
                 && td.samples == vk::SampleCountFlags::TYPE_1;
-            let fp = if on && target_like && shape_ok && address != 0 && address % (64 << 10) == 0 {
+            let fp = if target_like && shape_ok && address != 0 && address % (64 << 10) == 0 {
                 victory_decode::texture::footprint(desc).map_or(0, |a| a.size)
             } else {
                 0
@@ -7914,9 +7910,8 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
 }
 
 /// Frame pacing (12-10, run 1879): the swaps one residency step may begin
-/// in its pressure and superseded phases (`VICTORY_VK_RES_BEGIN_CAP`, on by
-/// default since the Stage 0 cleanup, runs 2072..2089; `=0` off;
-/// `VICTORY_VK_RES_BEGIN_MAX`, default 6). The swaps a step queues
+/// in its pressure and superseded phases (always capped since the Stage 0
+/// cleanup, runs 2072..2089; `VICTORY_VK_RES_BEGIN_MAX`, default 6). The swaps a step queues
 /// are begun together at its end (`flush_swaps`, on the title's submission
 /// path) and the step's time limit is read only before each item, so a
 /// pressure step (32 items every 4 ms) that took 32 superseded shrinks spent
@@ -7925,9 +7920,6 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
 /// shrinks at house-still; they are not urgent, and title entries run many
 /// steps a frame.
 fn begin_cap() -> usize {
-    if !crate::toggled!("VICTORY_VK_RES_BEGIN_CAP", on) {
-        return usize::MAX;
-    }
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_VK_RES_BEGIN_MAX")
@@ -8399,15 +8391,13 @@ pub(crate) fn initial_marks_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_INITIAL_MARK").map_or(true, |v| v != "0"))
 }
 
-/// `VICTORY_VK_TEX_STALE` (WP-M28, on by default since the Stage 0 cleanup,
-/// runs 2072..2089; `=0` off; read once): a superseded
+/// WP-M28 (always on since the Stage 0 cleanup, runs 2072..2089): a superseded
 /// texture no heap slot names goes stale when the release hook finds it dirty
 /// (its source is not guarded again, its dirty subresources are dropped), and
 /// uploads in full when a slot names it again ([`on_named`]). Each table copies
 /// the answer when it is made (`Textures::stale_on`), so a test can set its own.
 pub(crate) fn stale_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_STALE").map_or(true, |v| v != "0"))
+    true
 }
 
 /// WP-M28: heap slot writes (vkdesc, after its reverse-map lock is let go)
@@ -8443,12 +8433,11 @@ pub(crate) fn budget_verbose() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_BUDGET_VERBOSE").is_ok_and(|v| v == "1"))
 }
 
-/// `VICTORY_VK_TEX_SHRINK_SUPERSEDED` (main 12-03; on by default since the
-/// Stage 0 cleanup, runs 2072..2089; `=0` off): superseded, sampled-only
-/// textures no heap slot names are shrunk to their coarsest level.
+/// Superseded, sampled-only textures no heap slot names are shrunk to their
+/// coarsest level (main 12-03; always on since the Stage 0 cleanup, runs
+/// 2072..2089).
 pub(crate) fn super_shrink_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_SHRINK_SUPERSEDED").map_or(true, |v| v != "0"))
+    true
 }
 
 /// Frames since a superseded texture was last named before it is shrunk
@@ -8466,12 +8455,9 @@ fn super_shrink_frames() -> u32 {
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
 /// texture is made at the levels the title has mapped, the step follows the
 /// title's maps and unmaps, and the device-local budget drives the pressure
-/// shrink (WP-M17). On by default (Stage 0 cleanup, runs 2072..2089);
-/// `VICTORY_VK_RESIDENCY=0`: every texture holds every level from create and
-/// nothing swaps.
+/// shrink (WP-M17). Always on (Stage 0 cleanup, runs 2072..2089).
 pub(crate) fn residency_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").map_or(true, |v| v != "0"))
+    true
 }
 
 /// Lock-free filter of the texture ids whose image does not hold every level

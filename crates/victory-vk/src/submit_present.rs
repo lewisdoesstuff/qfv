@@ -1,4 +1,4 @@
-//! T1.4 (`VICTORY_VK_PRESENT_THREAD`, on by default): `vkQueuePresentKHR` on its own `vk-present`
+//! T1.4 (always on): `vkQueuePresentKHR` on its own `vk-present`
 //! thread, so the driver's frame-latency block leaves the title's thread.
 //!
 //! - **Order.** The submitter pushes each flip here under its lock `st`, in
@@ -24,16 +24,12 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// `VICTORY_VK_PRESENT_THREAD` (on by default since the Stage 0 cleanup, runs 2072..2089;
-/// `=0` off).
+/// Always on since the Stage 0 cleanup (runs 2072..2089).
 pub(crate) fn present_thread_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VK_PRESENT_THREAD").map_or(true, |v| v == "1");
-        if on {
-            tracing::info!("vk: present thread on (VICTORY_VK_PRESENT_THREAD=1)");
-        }
-        on
+        tracing::info!("vk: present thread on");
+        true
     })
 }
 

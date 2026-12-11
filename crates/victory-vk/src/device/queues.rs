@@ -366,15 +366,9 @@ impl Queues {
                 instance.get_physical_device_properties(pdev).device_type,
             )
         };
-        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` turns it off.
-        let present_own =
-            std::env::var("VICTORY_VK_PRESENT_DEDICATED_QUEUE").map_or(true, |v| v != "0");
-        Plan::new(
-            &families,
-            kind == vk::PhysicalDeviceType::CPU,
-            mode,
-            present_own,
-        )
+        // The present queue is its own (always, since the Stage 0 cleanup,
+        // runs 2072..2089).
+        Plan::new(&families, kind == vk::PhysicalDeviceType::CPU, mode, true)
     }
 
     /// Finds a dedicated compute-only queue family (COMPUTE without GRAPHICS,

@@ -577,7 +577,6 @@ mod coalesce {
     }
 
     struct Env {
-        on: bool,
         cfg: CoalesceConfig,
         stall_ns: u64,
         idle: bool,
@@ -596,8 +595,6 @@ mod coalesce {
     fn env() -> &'static Env {
         static ENV: OnceLock<Env> = OnceLock::new();
         ENV.get_or_init(|| {
-            // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-            let on = std::env::var("VICTORY_VK_ECL_COALESCE").as_deref() != Ok("0");
             let stall_ms = env_u64("VICTORY_VK_ECL_COALESCE_STALL_MS", 20);
             // Without the stall breaker nothing bounds a spin on a parked
             // write: writes flush at their call then, whatever was asked.
@@ -613,26 +610,23 @@ mod coalesce {
                 park_signals: std::env::var("VICTORY_VK_ECL_COALESCE_SIGNALS").as_deref()
                     != Ok("0"),
                 // T1.5: one batch per queue (no `diff_q` flushes).
-                per_queue: std::env::var("VICTORY_VK_ECL_COALESCE_PERQ").as_deref() != Ok("0"),
+                per_queue: true,
             };
             let idle = std::env::var("VICTORY_VK_ECL_COALESCE_IDLE").as_deref() == Ok("1");
             let sig_poll_ns = env_u64("VICTORY_VK_ECL_COALESCE_SIG_POLL_US", 0) * 1000;
-            if on {
-                tracing::info!(
-                    max_calls = cfg.max_calls,
-                    max_lists = cfg.max_lists,
-                    max_age_us = cfg.max_age_ns / 1000,
-                    hold_writes,
-                    park_signals = cfg.park_signals,
-                    per_queue = cfg.per_queue,
-                    sig_poll_us = sig_poll_ns / 1000,
-                    stall_ms,
-                    idle,
-                    "vk: ExecuteCommandLists coalescing on (VICTORY_VK_ECL_COALESCE=1)"
-                );
-            }
+            tracing::info!(
+                max_calls = cfg.max_calls,
+                max_lists = cfg.max_lists,
+                max_age_us = cfg.max_age_ns / 1000,
+                hold_writes,
+                park_signals = cfg.park_signals,
+                per_queue = cfg.per_queue,
+                sig_poll_us = sig_poll_ns / 1000,
+                stall_ms,
+                idle,
+                "vk: ExecuteCommandLists coalescing on"
+            );
             Env {
-                on,
                 cfg,
                 stall_ns: stall_ms * 1_000_000,
                 idle,
@@ -642,7 +636,7 @@ mod coalesce {
     }
 
     pub(super) fn on() -> bool {
-        env().on
+        true
     }
 
     /// T2.3 v2 phase B is on (see `pipe::present_on`).
@@ -1401,8 +1395,8 @@ mod coalesce {
         pub(super) fn q() -> Option<&'static PipeQueue> {
             static Q: OnceLock<Option<PipeQueue>> = OnceLock::new();
             Q.get_or_init(|| {
-                // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-                if !super::on() || std::env::var("VICTORY_VK_PIPE_SUBMIT").as_deref() == Ok("0") {
+                // On (Stage 0 cleanup, runs 2072..2089).
+                if !super::on() {
                     return None;
                 }
                 let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
@@ -1421,9 +1415,8 @@ mod coalesce {
                         tracing::info!(
                             depth,
                             hang_ms,
-                            present = present_env(),
                             lock_rank = victory_vk::lockrank::checking(),
-                            "vk: pipelined submit v2 on (VICTORY_VK_PIPE_SUBMIT=1): coalesced \
+                            "vk: pipelined submit v2 on: coalesced \
                              flushes are submitted on vk-pipe-submit; queue and CPU waits do \
                              not drain"
                         );
@@ -1438,25 +1431,13 @@ mod coalesce {
             .as_ref()
         }
 
-        fn present_env() -> bool {
-            static ON: OnceLock<bool> = OnceLock::new();
-            // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-            *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_PRESENT").as_deref() != Ok("0"))
-        }
-
-        /// Phase B (`VICTORY_VK_PIPE_PRESENT=1`): needs the pipe
-        /// (`VICTORY_VK_PIPE_SUBMIT=1` with coalescing on).
+        /// Phase B (always on since the Stage 0 cleanup, runs 2072..2089):
+        /// needs the pipe.
         pub(super) fn present_on() -> bool {
-            if !present_env() {
-                return false;
-            }
             if q().is_none() {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        "vk: VICTORY_VK_PIPE_PRESENT=1 is ignored without the pipe \
-                         (VICTORY_VK_PIPE_SUBMIT=1, VICTORY_VK_ECL_COALESCE=1)"
-                    );
+                    tracing::warn!("vk: the pipelined present is ignored without the pipe");
                 }
                 return false;
             }
