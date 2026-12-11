@@ -28,6 +28,7 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+pub(crate) mod chain;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -315,15 +316,17 @@ use victory_formats::xma;
 /// The XMA decoder's volume, for sizing its cost (reaudit 12-01): since the
 /// last line, frames decoded (mono, stereo), samples out per channel, and
 /// microseconds decoding. A line about every 5 s: "xma decoder per second".
-static XMA_COUNTS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static XMA_COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-fn xma_count(channels: usize, samples: usize, took: std::time::Duration) {
+/// `cycles`: the decoder thread's CPU cycles in the decode (Wave 20B).
+fn xma_count(channels: usize, samples: usize, took: std::time::Duration, cycles: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     XMA_COUNTS[if channels > 1 { 1 } else { 0 }].fetch_add(1, Relaxed);
     XMA_COUNTS[2].fetch_add(samples as u64 * channels.max(1) as u64, Relaxed);
     XMA_COUNTS[3].fetch_add(took.as_micros() as u64, Relaxed);
+    XMA_COUNTS[4].fetch_add(cycles, Relaxed);
     let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
     let start = *since.get_or_insert_with(std::time::Instant::now);
     let secs = start.elapsed().as_secs_f64();
@@ -332,7 +335,7 @@ fn xma_count(channels: usize, samples: usize, took: std::time::Duration) {
     }
     *since = Some(std::time::Instant::now());
     drop(since);
-    let c = [0, 1, 2, 3].map(|i| XMA_COUNTS[i].swap(0, Relaxed) as f64 / secs);
+    let c = [0, 1, 2, 3, 4].map(|i| XMA_COUNTS[i].swap(0, Relaxed) as f64 / secs);
     tracing::info!(
         "xma decoder per second (VICTORY_XMA_TABLES={}): {:.0} frames ({:.0} mono, {:.0} stereo), {:.2} s of audio decoded (channel-seconds at 48 kHz), {:.1} ms decoding",
         u8::from(victory_gpu::xma_tables()),
@@ -342,6 +345,26 @@ fn xma_count(channels: usize, samples: usize, took: std::time::Duration) {
         c[2] / 48_000.0,
         c[3] / 1000.0
     );
+    let s = XMA_CACHE.take_stats();
+    let all = (s.hits + s.misses).max(1) as f64;
+    tracing::info!(
+        "xma decoder cache (VICTORY_W20B_BGCPU_OPT={}): {:.0} Mcycles/s decoding, {:.1}% of frames from the cache, {:.0} decoded again to catch up/s, {:.0} chains kept/s, {:.1} MB kept",
+        u8::from(chain::opt()),
+        c[4] / 1e6,
+        100.0 * s.hits as f64 / all,
+        s.replayed as f64 / secs,
+        s.admitted as f64 / secs,
+        s.kept_mb
+    );
+}
+
+/// Decoded XMA frames by chain (Wave 20B; `VICTORY_XMA_CACHE_MB`, default
+/// 128: ~131k mono frames of 512 samples).
+static XMA_CACHE: chain::Cache<i16> = chain::Cache::new("VICTORY_XMA_CACHE_MB", 128);
+
+/// Where a voice's chain starts: a fresh decoder of `channels` at `rate`.
+fn xma_seed(channels: usize, rate: u32) -> u128 {
+    chain::link(0, b"xma", (channels as u64) << 32 | u64::from(rate))
 }
 
 const ENABLE_XMA: u32 = 5;
@@ -357,6 +380,8 @@ const INPUT_INVALID: u32 = 4;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// The decoder's place in the decode cache (Wave 20B, [`chain`]).
+    follow: chain::Follow,
     pcm: VecDeque<i16>,
     /// One frame's samples, kept between frames (was a `Vec` a frame).
     frame: Vec<i16>,
@@ -458,6 +483,7 @@ impl Xma {
         dump_input(index, context);
         *slot = Some(Voice {
             decoder: None,
+            follow: chain::Follow::default(),
             pcm: VecDeque::new(),
             frame: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -606,6 +632,14 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
                 let mut tail = Vec::new();
+                // The overlap is the decoder's: it catches up on what the
+                // cache handed out first.
+                voice.follow.catch_up(&XMA_CACHE, |owed, bits| {
+                    tail.clear();
+                    let _ = decoder.decode(owed, bits as usize, &mut tail);
+                });
+                voice.follow.chain = None;
+                tail.clear();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
             }
@@ -636,18 +670,55 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
+    let on = chain::opt();
+    if voice.decoder.is_none() {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+        let rate = RATES[context.field(1, 27, 2) as usize];
+        let decoder = xma::Decoder::new(channels, rate);
+        voice.follow.restart(xma_seed(decoder.channels(), rate), on);
+        voice.decoder = Some(decoder);
+    }
+    let Some(decoder) = voice.decoder.as_mut() else {
+        return false;
+    };
     let mut pcm = std::mem::take(&mut voice.frame);
     pcm.clear();
     pcm.reserve(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     decoder.set_tables(victory_gpu::xma_tables());
     let decoding = std::time::Instant::now();
-    let decoded = decoder.decode(&frame.data, frame.bits, &mut pcm);
-    xma_count(channels, pcm.len() / channels.max(1), decoding.elapsed());
+    let cycles = chain::thread_cycles();
+    // Wave 20B: the frame's samples from the cache when its chain was
+    // decoded before; else the decoder catches up, then decodes it.
+    let key = voice.follow.next(&frame.data, frame.bits as u64, on);
+    let decoded = match key.and_then(|k| XMA_CACHE.get(k).map(|hit| (k, hit))) {
+        Some((k, hit)) => {
+            pcm.extend_from_slice(&hit);
+            voice.follow.owe(&frame.data, frame.bits as u64, k);
+            Ok(())
+        }
+        None => {
+            voice.follow.catch_up(&XMA_CACHE, |owed, bits| {
+                pcm.clear();
+                let _ = decoder.decode(owed, bits as usize, &mut pcm);
+            });
+            pcm.clear();
+            let decoded = decoder.decode(&frame.data, frame.bits, &mut pcm);
+            voice.follow.decoded(key, decoded.is_ok());
+            if decoded.is_ok()
+                && let Some(k) = key
+            {
+                XMA_CACHE.offer(k, &pcm);
+            }
+            decoded
+        }
+    };
+    xma_count(
+        channels,
+        pcm.len() / channels.max(1),
+        decoding.elapsed(),
+        chain::thread_cycles().saturating_sub(cycles),
+    );
     if let Err(e) = decoded {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {

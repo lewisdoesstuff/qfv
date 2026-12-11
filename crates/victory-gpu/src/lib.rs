@@ -154,6 +154,16 @@ pub fn w18b_opt() -> bool {
     toggled!("VICTORY_VK_W18B_OPT", on)
 }
 
+/// Wave 20B (`VICTORY_W20B_BGCPU_OPT`, on; `=0`: 55c2d2507's behaviour;
+/// flips by bench lap with `VICTORY_BENCH_AB=VICTORY_W20B_BGCPU_OPT`):
+/// victory-hle's background CPU cuts. Decoded Opus (XApu) and XMA frames
+/// are kept by their stream's chain and handed out again, bit for bit
+/// (`modules::audio::chain`), and DirectStorage keeps its large inflate
+/// staging buffers instead of a zeroed allocation per request.
+pub fn w20b_bgcpu_opt() -> bool {
+    toggled!("VICTORY_W20B_BGCPU_OPT", on)
+}
+
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
