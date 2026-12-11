@@ -40,6 +40,7 @@ mod programs;
 pub mod rv_ring;
 #[cfg(test)]
 mod test_shaders;
+pub mod twin_copy;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -945,6 +946,9 @@ pub struct CmdArena {
     /// Device-local trip buffers the recording borrowed from the pool
     /// ([`Recorder::trip_buffer`]); back to the pool at `give_back`.
     trips: Vec<crate::device::Buf>,
+    /// Wave 18A: image views the recording made for its own programs
+    /// (`twin_copy`); the pool destroys them once the list has run.
+    views: Vec<vk::ImageView>,
 }
 
 /// One buffer of set-2 records (D3): bump-allocated, aligned to
@@ -1024,6 +1028,7 @@ impl CmdArena {
             reuses: 0,
             begun: None,
             trips: Vec::new(),
+            views: Vec::new(),
         }
     }
 
@@ -1320,6 +1325,15 @@ impl CmdPoolMode {
     }
 }
 
+/// Wave 18A: destroys views of lists the card is done with.
+fn destroy_views(dev: &crate::device::Device, views: Vec<vk::ImageView>) {
+    for v in views {
+        // SAFETY: made by a recording (`Recorder::own_view`) whose list has
+        // run; nothing else holds it.
+        unsafe { dev.device.destroy_image_view(v, None) };
+    }
+}
+
 /// Destroys arena `a`: its pool, query pools, rings, table and marks (the
 /// card is done with it and nobody else holds it).
 fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
@@ -1327,6 +1341,7 @@ fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
     for b in a.trips.drain(..) {
         dev.free(&b);
     }
+    destroy_views(dev, std::mem::take(&mut a.views));
     for r in a.rings {
         r.destroy(dev);
     }
@@ -1535,6 +1550,9 @@ pub struct CmdArenaPool {
     /// Idle device-local trip buffers ([`Recorder::trip_buffer`]): arenas
     /// borrow them while recording and give them back with themselves.
     trips: Mutex<Vec<crate::device::Buf>>,
+    /// Wave 18A: views of arenas given back (their lists have run),
+    /// destroyed at the next checkout (which has the device) or `destroy`.
+    dead_views: Mutex<Vec<vk::ImageView>>,
     /// The queue family of this pool's command pools.
     family: u32,
     /// Wave 17B (`async_compute`): the pool of the compute-only family the
@@ -1606,6 +1624,7 @@ impl CmdArenaPool {
                 None => rv_ring::GlobalSlot::default(),
             },
             trips: Mutex::new(Vec::new()),
+            dead_views: Mutex::new(Vec::new()),
             family,
             compute: OnceLock::new(),
             rv_shared,
@@ -1709,6 +1728,10 @@ impl CmdArenaPool {
     /// behind) or makes one.
     pub fn checkout(&self, dev: &crate::device::Device) -> Result<CmdArena> {
         self.tick();
+        {
+            let dead = std::mem::take(&mut *lock(&self.dead_views));
+            destroy_views(dev, dead);
+        }
         if self.doomed_n.load(Ordering::Relaxed) != 0 {
             let doomed = std::mem::take(&mut *lock(&self.doomed));
             self.doomed_n.fetch_sub(doomed.len(), Ordering::Relaxed);
@@ -1834,6 +1857,7 @@ impl CmdArenaPool {
             reuses: 0,
             begun: None,
             trips: Vec::new(),
+            views: Vec::new(),
         })
     }
 
@@ -1853,6 +1877,7 @@ impl CmdArenaPool {
                     a.rv_return_chunks();
                     a.begun = None;
                     lock(&self.trips).append(&mut a.trips);
+                    lock(&self.dead_views).append(&mut a.views);
                     lock(&self.doomed).push(a);
                     self.doomed_n.fetch_add(1, Ordering::Relaxed);
                     self.made.fetch_add(1, Ordering::Relaxed);
@@ -1867,6 +1892,10 @@ impl CmdArenaPool {
         // So are its trip buffers.
         if !a.trips.is_empty() {
             lock(&self.trips).append(&mut a.trips);
+        }
+        // And its views (Wave 18A).
+        if !a.views.is_empty() {
+            lock(&self.dead_views).append(&mut a.views);
         }
         a.begun = None;
         self.live.fetch_sub(1, Ordering::Relaxed);
@@ -1996,6 +2025,7 @@ impl CmdArenaPool {
         for b in std::mem::take(&mut *lock(&self.trips)) {
             dev.free(&b);
         }
+        destroy_views(dev, std::mem::take(&mut *lock(&self.dead_views)));
         // Every arena is gone, so this is the last holder of the ring (the
         // report's copy aside, which only reads counters); a sub-pool's ring
         // is its parent's.
@@ -5304,6 +5334,10 @@ mod tests {
     use crate::shader::pipeline::{Blend, CompilePool, DepthStencil, GraphicsKey, Layouts, Raster};
     use crate::shader::test_shaders::{TRI_FRAG, TRI_VERT};
     use crate::testkit::Kit;
+
+    // Wave 18A: the depth twins' copies with no buffer (maintenance8, the
+    // D24 programs of `twin_copy`).
+    mod twin_copy_tests;
 
     #[test]
     fn vk_cpu_a_range_named_again_by_the_next_call_is_kept_once() {
