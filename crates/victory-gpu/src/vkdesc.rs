@@ -2241,11 +2241,11 @@ impl xlat2::Pack for Xlat {
 /// The process's XLAT-2 cache.
 static XLAT2: xlat2::DenseXlat = xlat2::DenseXlat::new();
 
-/// `VICTORY_VK_XLAT2=1` (off by default; flippable in an in-run A/B: the
-/// address epochs keep being stamped while it is off, so what was kept
-/// stays right).
+/// `VICTORY_VK_XLAT2=0` turns it off (on by default since the Stage 0
+/// cleanup, runs 2072..2089; flippable in an in-run A/B: the address epochs
+/// keep being stamped while it is off, so what was kept stays right).
 fn xlat2_on() -> bool {
-    crate::toggled!("VICTORY_VK_XLAT2")
+    crate::toggled!("VICTORY_VK_XLAT2", on)
 }
 
 /// `VICTORY_VK_XLAT2_CHECK=n`: every n-th XLAT-2 hit of a thread also takes

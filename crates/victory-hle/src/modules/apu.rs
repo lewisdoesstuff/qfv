@@ -222,11 +222,13 @@ fn opus_seed(channels: usize) -> u128 {
     chain::link(0, b"opus", channels as u64)
 }
 
-/// `VICTORY_APU_ASYNC=1`: decode on the workers instead of the title's thread.
+/// Decode on the workers instead of the title's thread. On by default (Stage
+/// 0 cleanup, runs 2072..2089); `VICTORY_APU_ASYNC=0` decodes on the title's
+/// thread.
 fn async_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_APU_ASYNC").is_ok_and(|v| v.trim() == "1");
+        let on = std::env::var("VICTORY_APU_ASYNC").map_or(true, |v| v.trim() != "0");
         if on {
             tracing::info!(workers = workers().len(), "audio decoder: async decode");
         }

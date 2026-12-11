@@ -356,9 +356,11 @@ pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
     }
 }
 
-/// Wave 20B: dedicated `vk-submit` thread (`VICTORY_VK_ASYNC_SUBMIT`, default
-/// ON in production, `=0` off; off in unit tests) so `ExecuteCommandLists`,
-/// `Signal`, `Wait`, and `Present` run off title threads in strict FIFO order.
+/// Wave 20B: dedicated `vk-submit` thread (`VICTORY_VK_ASYNC_SUBMIT=1`, so
+/// `ExecuteCommandLists`, `Signal`, `Wait`, and `Present` run off title
+/// threads in strict FIFO order). OFF by default since the Stage 0 cleanup:
+/// every run 2072..2089 set `=0`, and ECL coalescing and the submit pipe
+/// (both on by default) are ignored while it is on. Off in unit tests.
 #[cfg(windows)]
 pub(crate) fn async_submit_on() -> bool {
     #[cfg(test)]
@@ -369,7 +371,7 @@ pub(crate) fn async_submit_on() -> bool {
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("VICTORY_VK_ASYNC_SUBMIT").map_or(true, |v| v != "0");
+            let on = std::env::var("VICTORY_VK_ASYNC_SUBMIT").is_ok_and(|v| v != "0");
             if on {
                 tracing::info!("vk: async submit thread enabled (VICTORY_VK_ASYNC_SUBMIT=1)");
             }
@@ -779,7 +781,8 @@ mod coalesce {
     fn env() -> &'static Env {
         static ENV: OnceLock<Env> = OnceLock::new();
         ENV.get_or_init(|| {
-            let mut on = std::env::var("VICTORY_VK_ECL_COALESCE").as_deref() == Ok("1");
+            // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
+            let mut on = std::env::var("VICTORY_VK_ECL_COALESCE").as_deref() != Ok("0");
             if on && super::async_submit_on() {
                 tracing::warn!(
                     "vk: VICTORY_VK_ECL_COALESCE=1 is ignored with the async submit thread \
@@ -802,7 +805,7 @@ mod coalesce {
                 park_signals: std::env::var("VICTORY_VK_ECL_COALESCE_SIGNALS").as_deref()
                     != Ok("0"),
                 // T1.5: one batch per queue (no `diff_q` flushes).
-                per_queue: std::env::var("VICTORY_VK_ECL_COALESCE_PERQ").as_deref() == Ok("1"),
+                per_queue: std::env::var("VICTORY_VK_ECL_COALESCE_PERQ").as_deref() != Ok("0"),
             };
             let idle = std::env::var("VICTORY_VK_ECL_COALESCE_IDLE").as_deref() == Ok("1");
             let sig_poll_ns = env_u64("VICTORY_VK_ECL_COALESCE_SIG_POLL_US", 0) * 1000;
@@ -1590,7 +1593,8 @@ mod coalesce {
         pub(super) fn q() -> Option<&'static PipeQueue> {
             static Q: OnceLock<Option<PipeQueue>> = OnceLock::new();
             Q.get_or_init(|| {
-                if !super::on() || std::env::var("VICTORY_VK_PIPE_SUBMIT").as_deref() != Ok("1") {
+                // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
+                if !super::on() || std::env::var("VICTORY_VK_PIPE_SUBMIT").as_deref() == Ok("0") {
                     return None;
                 }
                 let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
@@ -1628,7 +1632,8 @@ mod coalesce {
 
         fn present_env() -> bool {
             static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_PRESENT").as_deref() == Ok("1"))
+            // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
+            *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_PRESENT").as_deref() != Ok("0"))
         }
 
         /// Phase B (`VICTORY_VK_PIPE_PRESENT=1`): needs the pipe

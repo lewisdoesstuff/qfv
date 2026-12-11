@@ -751,18 +751,21 @@ fn static_samplers(
         .collect()
 }
 
-/// Stage 4A: direct `victory-shader` -> SPIR-V 1.6 emission (`VICTORY_VK_DIRECT_SPIRV=1`),
-/// bypassing DXIL serialization and `dxil-spirv`, with automatic fallback on unsupported ops.
+/// Stage 4A: direct `victory-shader` -> SPIR-V 1.6 emission, bypassing DXIL
+/// serialization and `dxil-spirv`, with automatic fallback on unsupported ops.
+/// On by default (Stage 0 cleanup, runs 2072..2089: `direct_fallback=0`);
+/// `VICTORY_VK_DIRECT_SPIRV=0` (or anything but `1`/`true`/`yes`/`on`) turns it off.
 fn direct_spirv_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
-            std::env::var("VICTORY_VK_DIRECT_SPIRV")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "true" | "yes" | "on")
-        )
+        match std::env::var("VICTORY_VK_DIRECT_SPIRV")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            None => true,
+            Some(v) => matches!(v, "1" | "true" | "yes" | "on"),
+        }
     })
 }
 

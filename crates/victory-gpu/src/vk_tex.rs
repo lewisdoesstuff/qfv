@@ -7984,9 +7984,9 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
 }
 
 /// Frame pacing (12-10, run 1879): the swaps one residency step may begin
-/// in its pressure and superseded phases (`VICTORY_VK_RES_BEGIN_CAP`, off
-/// by default: not yet measured in a run; `=1` on; `VICTORY_VK_RES_BEGIN_MAX`,
-/// default 6). The swaps a step queues
+/// in its pressure and superseded phases (`VICTORY_VK_RES_BEGIN_CAP`, on by
+/// default since the Stage 0 cleanup, runs 2072..2089; `=0` off;
+/// `VICTORY_VK_RES_BEGIN_MAX`, default 6). The swaps a step queues
 /// are begun together at its end (`flush_swaps`, on the title's submission
 /// path) and the step's time limit is read only before each item, so a
 /// pressure step (32 items every 4 ms) that took 32 superseded shrinks spent
@@ -7995,7 +7995,7 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
 /// shrinks at house-still; they are not urgent, and title entries run many
 /// steps a frame.
 fn begin_cap() -> usize {
-    if !crate::toggled!("VICTORY_VK_RES_BEGIN_CAP") {
+    if !crate::toggled!("VICTORY_VK_RES_BEGIN_CAP", on) {
         return usize::MAX;
     }
     static MAX: OnceLock<usize> = OnceLock::new();
@@ -8534,11 +8534,12 @@ fn super_shrink_frames() -> u32 {
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
 /// texture is made at the levels the title has mapped, the step follows the
 /// title's maps and unmaps, and the device-local budget drives the pressure
-/// shrink (WP-M17). Off (the default): every texture holds every level from
-/// create and nothing swaps.
+/// shrink (WP-M17). On by default (Stage 0 cleanup, runs 2072..2089);
+/// `VICTORY_VK_RESIDENCY=0`: every texture holds every level from create and
+/// nothing swaps.
 pub(crate) fn residency_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").map_or(true, |v| v != "0"))
 }
 
 /// Lock-free filter of the texture ids whose image does not hold every level
