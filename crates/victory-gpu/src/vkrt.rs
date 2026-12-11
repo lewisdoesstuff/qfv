@@ -82,8 +82,12 @@ pub fn requested() -> bool {
         use std::sync::OnceLock;
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
+            let rt_var = std::env::var("VICTORY_VK_HW_RT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::env::var("VICTORY_HW_RT").ok());
             crate::backend::selected() == crate::backend::Backend::Vk
-                && std::env::var_os("VICTORY_VK_HW_RT").is_none_or(|v| v != "0")
+                && rt_var.is_none_or(|v| v.trim() != "0")
         })
     }
     #[cfg(not(feature = "vk"))]

@@ -39,12 +39,16 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Optional frame-rate override (`VICTORY_FPS=<n>`, e.g. `60`, `120`, or
-/// `unlimited`; unset / `0` / `title` keeps the title's requested interval).
+/// Optional frame-rate override (`VICTORY_FPS=<n>` or `VICTORY_FRAME_RATE=<n>`,
+/// e.g. `60`, `120`, or `unlimited`; unset / `0` / `title` keeps the title's
+/// requested interval).
 fn fps_override() -> Option<Duration> {
     static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_FPS").ok()?;
+        let raw = std::env::var("VICTORY_FPS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_FRAME_RATE").ok())?;
         let s = raw.trim();
         if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("title") {
             return None;

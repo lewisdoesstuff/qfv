@@ -38,8 +38,19 @@ pub fn missing(
 /// Call it first thing in a command that runs the title (before any thread
 /// of ours reads the environment).
 pub fn export_defaults() {
-    let get = |k: &str| std::env::var(k).ok();
-    let (backend, hw_rt) = (get("VICTORY_BACKEND"), get("VICTORY_VK_HW_RT"));
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let backend = get("VICTORY_BACKEND");
+    let vk_hw_rt = get("VICTORY_VK_HW_RT");
+    // Alias `VICTORY_HW_RT` -> `VICTORY_VK_HW_RT` when the vk-specific var is
+    // unset (used by external bench harnesses such as actiVIty).
+    if vk_hw_rt.is_none()
+        && let Some(alias) = get("VICTORY_HW_RT")
+    {
+        // SAFETY: called at the start of `main`'s command dispatch, before
+        // any thread of ours reads or writes the environment.
+        unsafe { std::env::set_var("VICTORY_VK_HW_RT", alias.trim()) };
+    }
+    let hw_rt = get("VICTORY_VK_HW_RT");
     for (k, v) in missing(cfg!(feature = "vk"), backend.as_deref(), hw_rt.as_deref()) {
         // SAFETY: called at the start of `main`'s command dispatch, before
         // any thread of ours reads or writes the environment.

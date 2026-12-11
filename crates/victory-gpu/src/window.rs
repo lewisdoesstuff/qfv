@@ -86,14 +86,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         // go to a window never shown.
         let hidden = std::env::var_os("VICTORY_WINDOW_HIDDEN").is_some_and(|v| v == "1");
         // Borderless by default (Stage 0 cleanup, runs 2072..2089; off with
-        // `VICTORY_BORDERLESS=0` or `VICTORY_VK_BORDERLESS=0`): a borderless
-        // popup covering the primary monitor exactly, so the driver can flip
-        // the swapchain straight to the display (independent flip) instead
-        // of DWM composing every present (10-12% of the card on house-still,
-        // Nsight 1890/1945). The flip's blit scales the source to it.
-        let borderless = !["VICTORY_BORDERLESS", "VICTORY_VK_BORDERLESS"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| v == "0"));
+        // `VICTORY_BORDERLESS=0`, `VICTORY_VK_BORDERLESS=0`, or
+        // `VICTORY_DISPLAY=windowed`): a borderless popup covering the primary
+        // monitor exactly, so the driver can flip the swapchain straight to
+        // the display (independent flip) instead of DWM composing every
+        // present (10-12% of the card on house-still, Nsight 1890/1945). The
+        // flip's blit scales the source to it.
+        let windowed = std::env::var("VICTORY_DISPLAY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("windowed"));
+        let borderless = !windowed
+            && !["VICTORY_BORDERLESS", "VICTORY_VK_BORDERLESS"]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some_and(|v| v == "0"));
         let (style, x, y, w, h) = if borderless {
             let (mw, mh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             (WS_POPUP, 0, 0, mw.max(1), mh.max(1))
