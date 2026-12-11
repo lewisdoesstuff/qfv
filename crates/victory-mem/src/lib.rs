@@ -61,6 +61,9 @@ pub mod heap_feed;
 pub mod log;
 pub mod own;
 pub mod page;
+pub mod pin_tree;
+#[cfg(all(test, not(loom)))]
+mod pin_tree_tests;
 pub mod platform;
 pub mod presence;
 pub mod resid;

@@ -3946,16 +3946,78 @@ pub(crate) fn resident(mut l: Look, first: u32) -> Result<Look, &'static str> {
 // ---- the reverse map ----------------------------------------------------
 
 /// What a texture slot was written with: the record (so [`repoint`] can
-/// decode it again), the texture it names and the image it shows now.
+/// decode it again), the texture it names and the image it shows now. Its
+/// [`Hot`] part is what the sync reads and writes; `view` is read only to
+/// decode the record again ([`repoint`], [`prepare_views`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Named {
-    key: TexKey,
+    hot: Hot,
     view: View,
+}
+
+/// Wave 27A: the part of a [`Named`] the sync's hot paths use (~104 bytes
+/// of the ~232): the key, the texture, the image, the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hot {
+    key: TexKey,
     unordered: bool,
     /// The `VkTexture` it was made against (0: none was, a null).
     texture_id: u64,
     /// The image the heap slot names (`None`: a null of its kind).
     image: Option<vk::Image>,
+}
+
+impl std::ops::Deref for Named {
+    type Target = Hot;
+    #[inline]
+    fn deref(&self) -> &Hot {
+        &self.hot
+    }
+}
+
+impl Named {
+    #[inline]
+    fn new(
+        key: TexKey,
+        view: View,
+        unordered: bool,
+        texture_id: u64,
+        image: Option<vk::Image>,
+    ) -> Named {
+        Named {
+            hot: Hot {
+                key,
+                unordered,
+                texture_id,
+                image,
+            },
+            view,
+        }
+    }
+
+    /// The same record showing `image` (against `texture_id`).
+    #[inline]
+    fn showing(mut self, texture_id: u64, image: Option<vk::Image>) -> Named {
+        self.hot.texture_id = texture_id;
+        self.hot.image = image;
+        self
+    }
+}
+
+/// `VICTORY_VK_W27A_OPT` and `VICTORY_VK_W27A_HOT_REV` (both default on;
+/// either `=0`: one array of whole entries, as before). Read once: each map
+/// keeps the layout it was made with.
+fn hot_rev_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "0");
+        !off("VICTORY_VK_W27A_OPT") && !off("VICTORY_VK_W27A_HOT_REV")
+    })
+}
+
+/// [`hot_rev_on`], for the 10 s line.
+pub(crate) fn hot_rev_enabled() -> bool {
+    hot_rev_on()
 }
 
 /// Wave 36: inline single-slot fast path for `KeySlots` (replaces heap-allocated
@@ -4121,19 +4183,46 @@ struct KeySlots {
 /// 0.73): a removed entry leaves a hole on a free list instead of the last
 /// entry moving into it (a second random entry read and write, and its
 /// slot's index rewritten); an insert fills a hole first.
-#[derive(Default)]
+///
+/// Wave 27A (`VICTORY_VK_W27A_HOT_REV`): the entries are split in two
+/// arrays by position, the [`Hot`] parts (~104 bytes) and their views
+/// (128), so the sync's lookups, compares and removes touch the hot part
+/// only; a rewrite of the same view leaves its line clean. Off: one array
+/// of whole entries, as before.
 struct SlotMap {
     idx: Vec<u32>,
-    /// `None`: a hole (its position is on `free`).
+    /// Whole entries, without the split (`None`: a hole, its position on
+    /// `free`).
     entries: Vec<Option<Named>>,
+    /// With the split: the hot parts (`None`: a hole) ...
+    hot: Vec<Option<Hot>>,
+    /// ... and each one's view at the same position (a hole's is stale).
+    views: Vec<View>,
+    split: bool,
     /// Each entry's slot (`u32::MAX` for a hole).
     slots: Vec<u32>,
-    /// Holes of `entries`.
+    /// Holes of `entries` / `hot`.
     free: Vec<u32>,
     shift: u8,
     /// Whether this map is one of the process's reverse-map shards, whose
     /// entries [`REV_PRESENT`] mirrors (the tests' own maps are not).
     tracked: bool,
+    /// Wave 27A counts (under the shard's lock), taken by the 10 s line:
+    /// [`W27A_REV_STAT_NAMES`].
+    stats: [u64; W27A_REV_STATS],
+}
+
+/// [`SlotMap::stats`]: rewrites of an entry in place (`Rev::set`'s fast
+/// path), other inserts, removes, in-place rewrites whose view was the same
+/// (its line left clean; split only).
+const W27A_REV_STATS: usize = 4;
+pub(crate) const W27A_REV_STAT_NAMES: [&str; W27A_REV_STATS] =
+    ["same_key_sets", "inserts", "removes", "views_kept"];
+
+impl Default for SlotMap {
+    fn default() -> Self {
+        Self::with_shift(0)
+    }
 }
 
 /// One bit per title slot (`TITLE_SLOTS / 64` words, ~152 KB): set while the
@@ -4178,13 +4267,22 @@ impl SlotMap {
     const EMPTY: u32 = u32::MAX;
 
     fn with_shift(shift: u8) -> Self {
+        Self::with_mode(shift, hot_rev_on())
+    }
+
+    /// A map with the Wave 27A split on or off (tests compare the two).
+    fn with_mode(shift: u8, split: bool) -> Self {
         Self {
             idx: Vec::new(),
             entries: Vec::new(),
+            hot: Vec::new(),
+            views: Vec::new(),
+            split,
             slots: Vec::new(),
             free: Vec::new(),
             shift,
             tracked: false,
+            stats: [0; W27A_REV_STATS],
         }
     }
 
@@ -4223,104 +4321,155 @@ impl SlotMap {
     /// The entries held (holes not counted).
     #[inline]
     fn len(&self) -> usize {
-        self.entries.len() - self.free.len()
+        self.slots.len() - self.free.len()
+    }
+
+    /// The position of `slot`'s entry.
+    #[inline]
+    fn find(&self, slot: u32) -> Option<usize> {
+        let i = *self.idx.get(self.key(slot))?;
+        (i != Self::EMPTY).then_some(i as usize)
+    }
+
+    /// The hot part of the entry at position `i` (one that [`Self::find`]
+    /// gave).
+    #[inline]
+    fn hot_at(&self, i: usize) -> &Hot {
+        if self.split {
+            self.hot[i].as_ref()
+        } else {
+            self.entries[i].as_ref().map(|n| &n.hot)
+        }
+        .expect("a found position holds an entry")
     }
 
     #[inline]
-    fn get(&self, slot: &u32) -> Option<&Named> {
-        let k = self.key(*slot);
-        let i = *self.idx.get(k)?;
-        if i == Self::EMPTY {
-            None
+    fn get(&self, slot: &u32) -> Option<&Hot> {
+        self.find(*slot).map(|i| self.hot_at(i))
+    }
+
+    fn contains_key(&self, slot: &u32) -> bool {
+        self.find(*slot).is_some()
+    }
+
+    /// The whole entry of `slot` (its view copied): for [`repoint`] and the
+    /// copies, which write it on.
+    #[inline]
+    fn named(&self, slot: &u32) -> Option<Named> {
+        let i = self.find(*slot)?;
+        if self.split {
+            Some(Named {
+                hot: *self.hot[i].as_ref()?,
+                view: self.views[i].clone(),
+            })
         } else {
-            self.entries[i as usize].as_ref()
+            self.entries[i].clone()
         }
     }
 
+    /// Writes `n` over the entry at position `i`.
     #[inline]
-    fn get_mut(&mut self, slot: &u32) -> Option<&mut Named> {
-        let k = self.key(*slot);
-        let i = *self.idx.get(k)?;
-        if i == Self::EMPTY {
-            None
+    fn put_at(&mut self, i: usize, n: Named) {
+        if self.split {
+            self.hot[i] = Some(n.hot);
+            if self.views[i] == n.view {
+                self.stats[3] += 1;
+            } else {
+                self.views[i] = n.view;
+            }
         } else {
-            self.entries[i as usize].as_mut()
+            self.entries[i] = Some(n);
         }
     }
 
+    /// `slot` holds `n` now (a new entry, or `n` written over its entry).
     #[inline]
-    fn insert(&mut self, slot: u32, n: Named) -> Option<Named> {
+    fn insert(&mut self, slot: u32, n: Named) {
         let k = self.key(slot);
         if k >= self.idx.len() {
             self.idx.resize(k + 1, Self::EMPTY);
         }
         let i = self.idx[k];
         if i != Self::EMPTY {
-            return self.entries[i as usize].replace(n);
+            self.put_at(i as usize, n);
+            return;
         }
+        self.stats[1] += 1;
         let new_i = match self.free.pop() {
             Some(h) => {
-                self.entries[h as usize] = Some(n);
+                self.put_at(h as usize, n);
                 self.slots[h as usize] = slot;
                 h
             }
             None => {
-                self.entries.push(Some(n));
+                if self.split {
+                    self.hot.push(Some(n.hot));
+                    self.views.push(n.view);
+                } else {
+                    self.entries.push(Some(n));
+                }
                 self.slots.push(slot);
-                (self.entries.len() - 1) as u32
+                (self.slots.len() - 1) as u32
             }
         };
         self.idx[k] = new_i;
         if self.tracked {
             rev_mark_present(slot, true);
         }
-        None
     }
 
+    /// Takes `slot`'s entry out; returns its hot part (the view is left
+    /// where it is, unread).
     #[inline]
-    fn remove(&mut self, slot: &u32) -> Option<Named> {
+    fn remove(&mut self, slot: &u32) -> Option<Hot> {
         let k = self.key(*slot);
         let i = *self.idx.get(k)?;
         if i == Self::EMPTY {
             return None;
         }
+        self.stats[2] += 1;
         self.idx[k] = Self::EMPTY;
         if self.tracked {
             rev_mark_present(*slot, false);
         }
         self.slots[i as usize] = Self::EMPTY;
         self.free.push(i);
-        self.entries[i as usize].take()
+        if self.split {
+            self.hot[i as usize].take()
+        } else {
+            self.entries[i as usize].take().map(|n| n.hot)
+        }
     }
 
     /// The entries, with their slots (in no order).
     #[cfg(test)]
-    fn iter(&self) -> impl Iterator<Item = (u32, &Named)> {
+    fn iter(&self) -> impl Iterator<Item = (u32, Named)> + '_ {
         self.slots
             .iter()
-            .zip(&self.entries)
-            .filter_map(|(&s, e)| Some((s, e.as_ref()?)))
+            .filter(|&&s| s != Self::EMPTY)
+            .filter_map(|&s| Some((s, self.named(&s)?)))
     }
 }
 
 impl std::ops::Index<&u32> for SlotMap {
-    type Output = Named;
-    fn index(&self, slot: &u32) -> &Named {
+    type Output = Hot;
+    fn index(&self, slot: &u32) -> &Hot {
         self.get(slot).expect("slot present in SlotMap")
     }
 }
 
 impl IntoIterator for SlotMap {
-    type Item = (u32, Named);
-    type IntoIter = std::iter::FilterMap<
-        std::iter::Zip<std::vec::IntoIter<u32>, std::vec::IntoIter<Option<Named>>>,
-        fn((u32, Option<Named>)) -> Option<(u32, Named)>,
-    >;
+    type Item = (u32, Hot);
+    type IntoIter = std::vec::IntoIter<(u32, Hot)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.slots
-            .into_iter()
-            .zip(self.entries)
-            .filter_map(|(s, e)| Some((s, e?)))
+        let out: Vec<(u32, Hot)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(_, &s)| s != Self::EMPTY)
+            .map(|(i, &s)| (s, *self.hot_at(i)))
+            .collect();
+        out.into_iter()
     }
 }
 
@@ -4454,12 +4603,14 @@ impl Rev {
         // Wave 23 + Wave 49: direct-indexed fast path; if `slot` already holds
         // the exact same texture key/id/pending status, update in-place with
         // one array load and zero `by_key` lookups.
-        let prev = if let Some(cur) = self.by_slot.get_mut(&slot) {
+        let prev = if let Some(i) = self.by_slot.find(slot) {
+            let cur = self.by_slot.hot_at(i);
             if cur.key == n.key
                 && cur.texture_id == n.texture_id
                 && cur.image.is_some() == n.image.is_some()
             {
-                *cur = n;
+                self.by_slot.stats[0] += 1;
+                self.by_slot.put_at(i, n);
                 return false;
             }
             Some((cur.key, cur.image.is_none()))
@@ -4533,7 +4684,7 @@ impl Rev {
     }
 
     /// `slot` names no texture any more.
-    fn remove(&mut self, slot: u32) -> Option<Named> {
+    fn remove(&mut self, slot: u32) -> Option<Hot> {
         let n = self.by_slot.remove(&slot)?;
         slot_tex(slot, 0);
         if let Some(ent) = self.by_key.get_mut(&n.key) {
@@ -4586,7 +4737,7 @@ impl Rev {
     fn copy(&mut self, to: u32, from: u32, count: u32) -> (Vec<IndexOp>, Vec<(TexKey, u64)>) {
         // Sources first: the runs may overlap.
         let sources: Vec<Option<Named>> = (0..count)
-            .map(|i| self.by_slot.get(&(from + i)).cloned())
+            .map(|i| self.by_slot.named(&(from + i)))
             .collect();
         let mut effects = Vec::new();
         let mut named = Vec::new();
@@ -4710,6 +4861,21 @@ pub(crate) fn repoint_mask_enabled() -> bool {
 /// none.
 static KEY_SHARD_LOCKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Wave 27A: the reverse-map shards' [`SlotMap::stats`] summed (and
+/// zeroed), and the entries they hold now. One lock of each shard.
+pub(crate) fn take_w27a_rev_stats() -> ([u64; W27A_REV_STATS], u64) {
+    let mut out = [0u64; W27A_REV_STATS];
+    let mut held = 0u64;
+    for s in rev_shards() {
+        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+        for (o, v) in out.iter_mut().zip(g.by_slot.stats.iter_mut()) {
+            *o += std::mem::take(v);
+        }
+        held += g.by_slot.len() as u64;
+    }
+    (out, held)
+}
+
 /// [`KEY_SHARD_LOCKS`] taken (and zeroed): (calls, shards locked, retries,
 /// calls with no shard).
 pub(crate) fn take_key_shard_locks() -> [u64; 4] {
@@ -4807,7 +4973,7 @@ fn rev() -> RevAll {
                 .extend(g.slots_of(k));
         }
         for (slot, n) in g.by_slot.iter() {
-            all.by_slot.insert(slot, n.clone());
+            all.by_slot.insert(slot, n);
         }
     }
     all
@@ -5008,8 +5174,7 @@ fn copy_sharded_into(
             .as_deref()
             .expect("source shard locked")
             .by_slot
-            .get(&src)
-            .cloned()
+            .named(&src)
     }));
     for (i, source) in s.sources.drain(..).enumerate() {
         let dst = to + i as u32;
@@ -5841,16 +6006,16 @@ fn name_texture_slot(
         Some(key) => {
             if rev.set(
                 slot,
-                Named {
+                Named::new(
                     key,
-                    view: view.clone(),
+                    view.clone(),
                     unordered,
                     texture_id,
-                    image: match filled {
+                    match filled {
                         Fill::Image(i) => Some(i),
                         _ => None,
                     },
-                },
+                ),
             ) {
                 named = Some((key, texture_id));
             }
@@ -5955,13 +6120,14 @@ pub(crate) fn prepare_views(
         };
         for rev in shards.iter().flatten() {
             for slot in rev.slots_of(&key) {
-                if let Some(n) = rev.by_slot.get(&slot) {
+                if let Some(n) = rev.by_slot.named(&slot) {
                     // An unordered view of a depth texture names its twin's
                     // image, which a swap does not change.
                     if n.unordered && twinned {
                         continue;
                     }
-                    wanted.push((n.view.clone(), n.unordered));
+                    let unordered = n.unordered;
+                    wanted.push((n.view, unordered));
                 }
             }
         }
@@ -6281,7 +6447,7 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
             ent.id = t.id();
         }
         for slot in slots {
-            let Some(n) = rev.by_slot.get(&slot).cloned() else {
+            let Some(n) = rev.by_slot.named(&slot) else {
                 continue;
             };
             let mut o = None;
@@ -6301,14 +6467,13 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
             old.extend(o);
             rev.set(
                 slot,
-                Named {
-                    texture_id: t.id(),
-                    image: match filled {
+                n.showing(
+                    t.id(),
+                    match filled {
                         Fill::Image(i) => Some(i),
                         _ => None,
                     },
-                    ..n
-                },
+                ),
             );
             match filled {
                 Fill::Image(_) => count_tex(T_VIEWS, 1),
@@ -7167,8 +7332,9 @@ fn drop_dead_images(
         let Some(rev) = shards[rev_shard_of(dst)].as_deref_mut() else {
             continue;
         };
-        if let Some(n) = rev.by_slot.get(&dst).filter(|n| n.image.is_some()).cloned() {
-            rev.set(dst, Named { image: None, ..n });
+        if let Some(n) = rev.by_slot.named(&dst).filter(|n| n.image.is_some()) {
+            let id = n.texture_id;
+            rev.set(dst, n.showing(id, None));
         }
     }
 }
@@ -8745,12 +8911,129 @@ mod tests {
     /// A reverse-map entry for the tests: texture `key`, written at `id`,
     /// showing image `image` (none: a null).
     fn named(key: usize, id: u64, image: Option<u64>, unordered: bool) -> Named {
-        Named {
-            key: TexKey::Resource(key),
-            view: View::Shader(key, None),
+        Named::new(
+            TexKey::Resource(key),
+            View::Shader(key, None),
             unordered,
-            texture_id: id,
-            image: image.map(vk::Image::from_raw),
+            id,
+            image.map(vk::Image::from_raw),
+        )
+    }
+
+    // Wave 27A: the reverse map with its entries split (hot parts and views
+    // apart) answers exactly as with whole entries, through any mix of
+    // writes, same-key rewrites, removes, copies (overlapping runs too),
+    // re-points (another texture, another image), retires (image gone, key
+    // kept) and key drops.
+    #[test]
+    fn vk_cpu_w27a_split_rev_matches_whole_entries() {
+        let mut whole = Rev {
+            by_slot: SlotMap::with_mode(0, false),
+            ..Rev::default()
+        };
+        let mut split = Rev {
+            by_slot: SlotMap::with_mode(0, true),
+            ..Rev::default()
+        };
+        const SLOTS: u32 = 300;
+        let keys: Vec<TexKey> = (0..10usize)
+            .map(TexKey::Resource)
+            .chain((0..4u64).map(|a| TexKey::Placed {
+                address: 0x1000 * (a + 1),
+                desc: [a as u32; 14],
+            }))
+            .collect();
+        let mut x = 0x0bad_5eed_1234_5678u64;
+        let mut next = |n: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for step in 0..30_000u32 {
+            let key = keys[next(keys.len() as u64) as usize];
+            match next(12) {
+                0..=5 => {
+                    let slot = next(u64::from(SLOTS)) as u32;
+                    let v = next(3) as u32;
+                    let view = View::Shader(next(4) as usize, Some([v; 10]));
+                    let id = next(4);
+                    let image = (next(3) != 0).then(|| vk::Image::from_raw(1 + next(6)));
+                    let n = Named::new(key, view, next(2) == 0, id, image);
+                    assert_eq!(
+                        whole.set(slot, n.clone()),
+                        split.set(slot, n),
+                        "set at {step}"
+                    );
+                }
+                6 | 7 => {
+                    let slot = next(u64::from(SLOTS)) as u32;
+                    assert_eq!(whole.remove(slot), split.remove(slot), "remove at {step}");
+                }
+                8 => {
+                    let count = 1 + next(8) as u32;
+                    let from = next(u64::from(SLOTS - count)) as u32;
+                    let to = next(u64::from(SLOTS - count)) as u32;
+                    assert_eq!(
+                        whole.copy(to, from, count),
+                        split.copy(to, from, count),
+                        "copy at {step}"
+                    );
+                }
+                9 => {
+                    // A re-point: every slot of the key onto another
+                    // texture's image (the record decoded again).
+                    let (id, image) = (5 + next(3), Some(vk::Image::from_raw(10 + next(3))));
+                    for rev in [&mut whole, &mut split] {
+                        for slot in rev.slots_of(&key) {
+                            let n = rev.by_slot.named(&slot).expect("slot of the key");
+                            rev.set(slot, n.showing(id, image));
+                        }
+                    }
+                }
+                10 => {
+                    // A retire: the slots showing an image show none.
+                    for rev in [&mut whole, &mut split] {
+                        for slot in rev.slots_of(&key) {
+                            if let Some(n) = rev.by_slot.named(&slot).filter(|n| n.image.is_some())
+                            {
+                                let id = n.texture_id;
+                                rev.set(slot, n.showing(id, None));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let mut a = whole.drop_key_slots(&key);
+                    let mut b = split.drop_key_slots(&key);
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    assert_eq!(a, b, "drop at {step}");
+                }
+            }
+            assert_eq!(whole.by_slot.len(), split.by_slot.len(), "len at {step}");
+            if step % 50 == 0 {
+                for s in 0..SLOTS {
+                    assert_eq!(
+                        whole.by_slot.named(&s),
+                        split.by_slot.named(&s),
+                        "slot {s} at {step}"
+                    );
+                    assert_eq!(whole.by_slot.get(&s), split.by_slot.get(&s));
+                }
+                for k in &keys {
+                    assert_eq!(whole.slots_of(k), split.slots_of(k), "{k:?} at {step}");
+                    assert_eq!(whole.has_pending(k), split.has_pending(k));
+                }
+                let ids: Vec<(TexKey, u64)> = keys.iter().map(|&k| (k, 0)).collect();
+                assert_eq!(whole.counts(&ids), split.counts(&ids));
+            }
+        }
+        assert!(split.by_slot.stats[3] > 0, "same views were kept in place");
+        // Leave the process's key counts as they were.
+        for k in &keys {
+            whole.drop_key(k);
+            split.drop_key(k);
         }
     }
 
@@ -8760,8 +9043,9 @@ mod tests {
     // once), with and without the page-aligned key.
     #[test]
     fn vk_cpu_slot_map_matches_a_map() {
-        for shift in [0u8, REV_SHARDS.trailing_zeros() as u8] {
-            let mut m = SlotMap::with_shift(shift);
+        let paged = REV_SHARDS.trailing_zeros() as u8;
+        for (shift, split) in [(0u8, false), (0, true), (paged, false), (paged, true)] {
+            let mut m = SlotMap::with_mode(shift, split);
             let mut model: HashMap<u32, u64> = HashMap::new();
             let mut x = 0x1234_5678u64;
             for step in 0..20_000u64 {
@@ -8781,9 +9065,8 @@ mod tests {
                     let got = m.remove(&slot).map(|n| n.texture_id);
                     assert_eq!(got, model.remove(&slot), "remove {slot} at {step}");
                 } else {
-                    let got = m
-                        .insert(slot, named(slot as usize, step, None, false))
-                        .map(|n| n.texture_id);
+                    let got = m.get(&slot).map(|n| n.texture_id);
+                    m.insert(slot, named(slot as usize, step, None, false));
                     assert_eq!(got, model.insert(slot, step), "insert {slot} at {step}");
                 }
                 assert_eq!(m.len(), model.len());
@@ -9240,16 +9523,11 @@ mod tests {
                 if let Some(mut held) = lock_key_shards(bucket) {
                     for rev in held.iter_mut().flatten() {
                         for slot in rev.slots_of(&key) {
-                            let Some(n) = rev.by_slot.get(&slot).cloned() else {
+                            let Some(n) = rev.by_slot.named(&slot) else {
                                 continue;
                             };
-                            rev.set(
-                                slot,
-                                Named {
-                                    image: Some(vk::Image::from_raw(round)),
-                                    ..n
-                                },
-                            );
+                            let id = n.texture_id;
+                            rev.set(slot, n.showing(id, Some(vk::Image::from_raw(round))));
                         }
                     }
                 }
@@ -10404,13 +10682,13 @@ mod tests {
         let (image_a, image_c) = (image_of(a), image_of(c));
         assert_ne!(image_a, image_c);
         // A slot of `a` that waits for its texture: a null in the map.
-        let waiting = Named {
-            key: key_a,
-            view: View::Shader(a as usize, Some(srv_2d())),
-            unordered: false,
-            texture_id: 0,
-            image: None,
-        };
+        let waiting = Named::new(
+            key_a,
+            View::Shader(a as usize, Some(srv_2d())),
+            false,
+            0,
+            None,
+        );
         assert!(b.heap.write_null(22, NullKind::SampledImage).is_ok());
         rev().set(22, waiting);
         flush_prelude(b);
@@ -10615,13 +10893,13 @@ mod tests {
             // drops slot 10, the index keeps it.
             rev().set(
                 11,
-                Named {
+                Named::new(
                     key,
-                    view: View::Shader(resource as usize, Some(srv_2d())),
-                    unordered: false,
-                    texture_id: id + 1_000_000,
-                    image: None,
-                },
+                    View::Shader(resource as usize, Some(srv_2d())),
+                    false,
+                    id + 1_000_000,
+                    None,
+                ),
             );
             assert!(!rev().by_slot.contains_key(&10));
             assert_eq!(

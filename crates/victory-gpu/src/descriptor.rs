@@ -1164,6 +1164,41 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                     ),
                     "vk sync_heaps_vk take/threads (10 s totals)"
                 );
+                // Wave 27A: pin counter RMWs (nodes with the tiling, pages
+                // without) and the reverse map's entry traffic.
+                let pin = victory_mem::pin_tree::take_pin_stats();
+                let (rs, held) = crate::vkdesc::take_w27a_rev_stats();
+                tracing::info!(
+                    pin_tree = u8::from(victory_mem::pin_tree::pin_tree_switch()),
+                    hot_rev = u8::from(crate::vkdesc::hot_rev_enabled()),
+                    pins = %format_args!(
+                        "pins={} unpins={} pin_pages={} unpin_pages={} rmws={} rmws_per_call={:.1} pages_per_call={:.1}",
+                        pin[0],
+                        pin[1],
+                        pin[2],
+                        pin[3],
+                        pin[4],
+                        pin[4] as f64 / (pin[0] + pin[1]).max(1) as f64,
+                        (pin[2] + pin[3]) as f64 / (pin[0] + pin[1]).max(1) as f64
+                    ),
+                    rev = %format_args!(
+                        "{}={} {}={} {}={} {}={} held={}",
+                        crate::vkdesc::W27A_REV_STAT_NAMES[0],
+                        rs[0],
+                        crate::vkdesc::W27A_REV_STAT_NAMES[1],
+                        rs[1],
+                        crate::vkdesc::W27A_REV_STAT_NAMES[2],
+                        rs[2],
+                        crate::vkdesc::W27A_REV_STAT_NAMES[3],
+                        rs[3],
+                        held
+                    ),
+                    sync_mcyc = %format_args!(
+                        "{:.0}",
+                        (ps[PS_CYC] + ps[PS_CYC + 1] + ps[PS_CYC + 2]) as f64 / 1e6
+                    ),
+                    "vk w27a sync (10 s)"
+                );
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
