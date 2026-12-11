@@ -137,16 +137,73 @@ fn a_texture_named_while_unlinked_is_relinked() {
 /// A slot named it between the two passes and a fresh texture of the key was
 /// made meanwhile: the key's slots are re-pointed at the fresh one and the old
 /// one goes.
+///
+/// vk-fix-slot-audit (runs 1846-1850): the fresh texture's views are made
+/// (or found) first and the re-point waits for a pass after everything
+/// submitted by then is done: a list in flight that reads these slots may
+/// have been submitted before the fresh views took their texture-header
+/// indices, and would read an index's old header (a destroyed image).
+/// Fails on the code before: it re-pointed at the second pass.
 #[test]
 fn a_texture_named_while_unlinked_with_a_fresh_one_is_repointed() {
     let (t, card, old, _new) = superseded_pair();
+    card.prepare_makes.store(2, Relaxed);
     t.retire_pass(&*card, vec![old.clone()]);
     let fresh = make(&t, 1);
     assert!(!Arc::ptr_eq(&fresh, &old));
     *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    card.set_epoch(7);
+    t.retire_pass(&*card, Vec::new());
+    let repoints = |card: &FakeCard| {
+        card.log()
+            .iter()
+            .filter(|op| matches!(op, Op::Repoint { .. }))
+            .count()
+    };
+    let fresh_image = fresh.texture().image.as_raw();
+    assert_eq!(
+        card.prepares
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| (p.0, p.1))
+            .collect::<Vec<_>>(),
+        vec![(fresh_image, 2)],
+        "the fresh texture's views"
+    );
+    let c = t.retire_counts();
+    assert_eq!((c[2], c[5], c[6]), (0, 1, 0), "waits in limbo: {c:?}");
+    assert_eq!(repoints(&card), 0);
+    // Lists submitted up to e(7) still run: nothing again.
+    *card.reached_to.lock().unwrap() = e(6);
+    t.retire_pass(&*card, Vec::new());
+    assert_eq!((t.retire_counts()[2], repoints(&card)), (0, 0));
+    // Done: re-pointed (the views there already), and the old one goes.
+    *card.reached_to.lock().unwrap() = e(7);
     t.retire_pass(&*card, Vec::new());
     let c = t.retire_counts();
-    assert_eq!((c[2], c[6]), (1, 1), "repointed, ready: {c:?}");
+    assert_eq!(
+        (c[2], c[5], c[6]),
+        (1, 0, 1),
+        "repointed, limbo, ready: {c:?}"
+    );
+    assert_eq!(repoints(&card), 1);
+    assert!(Arc::ptr_eq(&t.lookup(&key(1)).unwrap(), &fresh));
+}
+
+/// With the fresh texture's views all made before (none made now), the
+/// re-point still waits one pass: they may be newer than a list in flight.
+#[test]
+fn a_fresh_texture_whose_views_exist_is_repointed_a_pass_later() {
+    let (t, card, old, _new) = superseded_pair();
+    t.retire_pass(&*card, vec![old.clone()]);
+    let fresh = make(&t, 1);
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    t.retire_pass(&*card, Vec::new());
+    assert_eq!(t.retire_counts()[2], 0);
+    *card.reached_to.lock().unwrap() = *card.epoch.lock().unwrap();
+    t.retire_pass(&*card, Vec::new());
+    assert_eq!(t.retire_counts()[2], 1);
     assert!(Arc::ptr_eq(&t.lookup(&key(1)).unwrap(), &fresh));
 }
 

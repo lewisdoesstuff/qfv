@@ -113,6 +113,9 @@ mod eager_super;
 // vk-tex-super-and-res-opt: clobbered subresources of superseded textures
 // (`tests/clobber.rs`).
 mod clobber;
+// vk-w16b: the mips worker's re-points wait for their views' gate
+// (`tests/views_first.rs`).
+mod views_first;
 
 // ---- descriptions (the decode tests' helpers) ----
 
@@ -387,6 +390,13 @@ struct FakeCard {
     narrows: Mutex<Vec<Vec<tex::Narrow>>>,
     /// vk-tex-hook-opt: the uploads each `emit_uploads` call was given.
     emits: Mutex<Vec<usize>>,
+    // ---- vk-fix-slot-audit ----
+    /// Views `prepare_views` makes the first time it is asked about an image
+    /// (later calls for it: 0, as the view cache has them); 0: none ever.
+    prepare_makes: AtomicU64,
+    /// Every `prepare_views` call: the image, what it answered, and the
+    /// length of `log` at the time (kept apart: the exact-log tests).
+    prepares: Mutex<Vec<(u64, usize, usize)>>,
 }
 
 impl FakeCard {
@@ -485,6 +495,8 @@ impl FakeCard {
             stripe_count: AtomicU64::new(0),
             narrows: Mutex::new(Vec::new()),
             emits: Mutex::new(Vec::new()),
+            prepare_makes: AtomicU64::new(0),
+            prepares: Mutex::new(Vec::new()),
         }
     }
 
@@ -1074,6 +1086,27 @@ impl TexCard for FakeCard {
             let mut ep = self.epoch.lock().unwrap();
             *ep = e(ep.0[0] + 1);
         }
+    }
+
+    fn prepare_views(
+        &self,
+        _key: TexKey,
+        image: vk::Image,
+        _desc: &tex::TextureDesc,
+        _first_level: u32,
+        _twinned: bool,
+    ) -> usize {
+        self.probe(false);
+        let image = image.as_raw();
+        let at = self.log.lock().unwrap().len();
+        let mut p = self.prepares.lock().unwrap();
+        let made = if p.iter().any(|(i, _, _)| *i == image) {
+            0
+        } else {
+            self.prepare_makes.load(Relaxed) as usize
+        };
+        p.push((image, made, at));
+        made
     }
 
     fn retire_replaced(&self, old: tex::Texture, last: GpuEpoch) {

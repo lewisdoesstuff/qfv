@@ -159,6 +159,147 @@ fn phase_two_waits_for_e_copy() {
     assert_eq!(card.violations.load(Relaxed), 0);
 }
 
+/// vk-fix-slot-audit (runs 1846-1850, DEVICE_LOST at 94-107 s with
+/// `VICTORY_VK_ARENA_KEEP_EMPTY=0`): a view made now can take a
+/// texture-header index a destroyed view had, and a list submitted before the
+/// view was made can still read the index's old header, naming an image in a
+/// freed arena block. So the new image's views are made first, and the
+/// re-point (which writes them into slots lists in flight read) waits until
+/// everything submitted by then is done. Fails on the code before: it
+/// re-pointed in the same step as the copy was reached, making the views
+/// inside the re-point.
+#[test]
+fn a_swap_makes_its_views_first_and_repoints_once_lists_in_flight_are_done() {
+    let (t, card) = setup();
+    card.prepare_makes.store(3, Relaxed);
+    // `submitted()` when the views are made: the gate.
+    card.set_epoch(15);
+    let a = partial(&t, &card, 1, 2);
+    let old = image_of(&a);
+    used(&t, &card, &a, 100);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.finished), (1, 0), "{r:?}");
+    let new = begins(&card).last().expect("a phase 1").3;
+    assert!(
+        card.prepares.lock().unwrap().is_empty(),
+        "no view before the copy"
+    );
+    // The copy is reached: the views are made, the re-point waits.
+    *card.reached_to.lock().unwrap() = e(10);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.finished, 0, "{r:?}");
+    assert_eq!(
+        card.prepares
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| (p.0, p.1))
+            .collect::<Vec<_>>(),
+        vec![(new, 3)],
+        "the NEW image's views, made once"
+    );
+    let no_repoint = |card: &FakeCard| {
+        !card
+            .log()
+            .iter()
+            .any(|op| matches!(op, Op::Repoint { .. } | Op::RetireReplaced { .. }))
+    };
+    assert!(no_repoint(&card), "{:?}", card.log());
+    assert_eq!(image_of(&a), old, "lists still name the old image");
+    assert_eq!(t.pending_swaps(), 1);
+    // A list submitted before the views (up to e(15)) is still in flight:
+    // nothing, however often the step runs, and the views are not asked for
+    // again.
+    *card.reached_to.lock().unwrap() = e(14);
+    for _ in 0..3 {
+        let r = t.residency_step(BIG);
+        assert_eq!(r.finished, 0, "{r:?}");
+    }
+    assert!(no_repoint(&card), "{:?}", card.log());
+    assert_eq!(card.prepares.lock().unwrap().len(), 1);
+    // Done: phase 2, the views already there (asked again, none made).
+    *card.reached_to.lock().unwrap() = e(15);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.finished, 1, "{r:?}");
+    assert_eq!(image_of(&a), new);
+    let log = card.log();
+    let repoint = pos(&log, "Repoint", |op| matches!(op, Op::Repoint { .. }));
+    let p = card.prepares.lock().unwrap().clone();
+    assert_eq!(
+        p.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(),
+        vec![(new, 3), (new, 0)]
+    );
+    assert!(
+        p.iter().all(|&(_, _, at)| at <= repoint),
+        "views before the re-point: {p:?} {log:?}"
+    );
+    assert_eq!(*card.retired_images.lock().unwrap(), vec![(old, e(15))]);
+    assert_eq!(t.pending_swaps(), 0);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// vk-fix-slot-audit (run 1851: swaps gated, still a loss at 225 s): an
+/// adopt (a slot showed the texture other slots of its key waited for) is
+/// queued, its views made, and the re-point of the waiting slots waits until
+/// everything submitted by then is done. Fails on the code before: `vkdesc`
+/// re-pointed inside the slot write. (The only test that queues an adopt: the
+/// queue is global.)
+#[test]
+fn an_adopt_repoints_once_lists_in_flight_are_done() {
+    let (t, card) = setup();
+    let a = make(&t, 7);
+    let image = image_of(&a);
+    card.set_epoch(7);
+    assert!(crate::vk_tex::queue_adopt(key(7), &a));
+    assert!(crate::vk_tex::queue_adopt(key(7), &a), "queued once a key");
+    let repoints = |card: &FakeCard| {
+        card.log()
+            .into_iter()
+            .filter(|op| matches!(op, Op::Repoint { .. }))
+            .collect::<Vec<_>>()
+    };
+    t.adopt_step();
+    assert_eq!(
+        card.prepares
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>(),
+        vec![image],
+        "the texture's views, made (or found) first"
+    );
+    assert!(repoints(&card).is_empty());
+    *card.reached_to.lock().unwrap() = e(6);
+    t.adopt_step();
+    assert!(repoints(&card).is_empty(), "lists up to e(7) still run");
+    *card.reached_to.lock().unwrap() = e(7);
+    t.adopt_step();
+    assert_eq!(repoints(&card), vec![Op::Repoint { key: key(7), image }]);
+    t.adopt_step();
+    assert_eq!(repoints(&card).len(), 1, "once");
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// A swap whose key no slot names (no view made) re-points at once, as
+/// before: the gate is only for views made now.
+#[test]
+fn a_swap_that_makes_no_view_repoints_when_its_copy_is_reached() {
+    let (t, card) = setup();
+    card.set_epoch(15);
+    let a = partial(&t, &card, 1, 2);
+    let (_old, new) = grow_once(&t, &card, &a);
+    assert_eq!(
+        card.prepares
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| (p.0, p.1))
+            .collect::<Vec<_>>(),
+        vec![(new, 0)]
+    );
+}
+
 #[test]
 fn the_repoint_comes_before_the_old_images_retire_and_retire_is_at_last() {
     let (t, card) = setup();

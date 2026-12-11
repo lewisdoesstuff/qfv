@@ -5550,8 +5550,8 @@ fn texture_view_fast(
         let res = match look(view_words(view).as_ref(), unordered, &tex.desc)
             .and_then(|l| resident(l, tex.first_level))
         {
-            Ok(l) => match b.views.get(&b.dev, &l.view_desc(tex.image), 0) {
-                Ok((_, bytes)) => Ok((tex.image, bytes)),
+            Ok(l) => match b.views.get_made(&b.dev, &l.view_desc(tex.image), 0) {
+                Ok((_, bytes, made)) => Ok((tex.image, bytes, made)),
                 Err(e) => {
                     refused(&e);
                     Err(())
@@ -5587,7 +5587,19 @@ fn texture_view_fast(
             {
                 let kind = image_kind(unordered);
                 match res {
-                    Ok((img, bytes)) => {
+                    Ok((img, bytes, made)) => {
+                        // vk-w16b: the title rewrote a slot that showed this
+                        // key's texture with a view made just now (counted;
+                        // our own re-points wait for their views' gate).
+                        if *made
+                            && let Some(s) = &source
+                            && rev
+                                .by_slot
+                                .get(&slot)
+                                .is_some_and(|n| n.key == s.key && n.image.is_some())
+                        {
+                            SYNC_FRESH_LIVE.fetch_add(1, Relaxed);
+                        }
                         b.views.note_slot(*img, slot, kind);
                         let written = {
                             let _defer = image_defer();
@@ -5753,8 +5765,12 @@ fn finish_texture_slot(
     {
         bindless::texture_filled(k, t);
     }
+    // vk-fix-slot-audit: queued and re-pointed once lists in flight that
+    // read the waiting slots are done (`vk_tex::queue_adopt`); at once when
+    // that is off.
     if s.adopt
         && let (Some(k), Some(t)) = (key, texture)
+        && !crate::vk_tex::queue_adopt(k, t)
     {
         repoint(k, t);
     }
@@ -5762,6 +5778,88 @@ fn finish_texture_slot(
         prune_shard(rev_shard_of(slot));
     }
 }
+
+/// vk-fix-slot-audit (runs 1846-1850, house-pan device losses): makes, ahead
+/// of a [`repoint`] of `key` onto `image` (`desc`, finest level held
+/// `first_level`), every view that repoint will write into the slots naming
+/// the key now. Returns how many it made now (0: each was made before, or no
+/// slot names the key).
+///
+/// Why: on NVIDIA an image descriptor is an index into the driver's texture
+/// header pool, and an index is reused once its view is destroyed. A view
+/// made *after* a list was submitted is not seen by that list: when the list
+/// reads a slot that a re-point has just given the new view's index, it may
+/// read the index's previous header, that of a view destroyed long ago,
+/// which names an image whose arena block may be freed by then (1850: the
+/// indices of a block's images, destroyed 30-57 s before, reused by one
+/// burst of swaps' new views 1-3 s before the loss; the faulting address in
+/// one of those images). A re-point that waits until everything submitted
+/// before its views were made has finished writes only views every list in
+/// flight can see (`vk_tex`'s `finish_swaps`).
+pub(crate) fn prepare_views(
+    key: TexKey,
+    image: vk::Image,
+    desc: &tex::TextureDesc,
+    first_level: u32,
+    twinned: bool,
+) -> usize {
+    let Some(b) = active() else { return 0 };
+    let mut wanted: Vec<(View, bool)> = Vec::new();
+    {
+        let Some(shards) = lock_key_shards(key_ref_bucket(&key)) else {
+            return 0;
+        };
+        for rev in shards.iter().flatten() {
+            for slot in rev.slots_of(&key) {
+                if let Some(n) = rev.by_slot.get(&slot) {
+                    // An unordered view of a depth texture names its twin's
+                    // image, which a swap does not change.
+                    if n.unordered && twinned {
+                        continue;
+                    }
+                    wanted.push((n.view.clone(), n.unordered));
+                }
+            }
+        }
+    }
+    let mut descs: Vec<ViewDesc> = wanted
+        .iter()
+        .filter_map(|(v, unordered)| {
+            look(view_words(v).as_ref(), *unordered, desc)
+                .and_then(|l| resident(l, first_level))
+                .ok()
+                .map(|l| l.view_desc(image))
+        })
+        .collect();
+    descs.sort_unstable_by_key(|d| {
+        use std::hash::{Hash, Hasher};
+        let mut h = victory_mem::fxhash::FxHasher::default();
+        d.hash(&mut h);
+        h.finish()
+    });
+    descs.dedup();
+    let mut made = 0;
+    for d in &descs {
+        if let Ok((_, _, true)) = b.views.get_made(&b.dev, d, 0) {
+            made += 1;
+        }
+    }
+    if made > 0 {
+        PREPARED_VIEWS.fetch_add(made as u64, Relaxed);
+    }
+    made
+}
+
+/// Views [`prepare_views`] made ahead of a re-point.
+pub(crate) static PREPARED_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// vk-w16b (diagnostic): title view writes (the sync) into a slot that
+/// already showed the same key's texture, with a view the write made just
+/// now: the title's own in-place rewrites (e.g. a streamed texture's mip
+/// range, `vk_tex::mips::front::rewrite_view`). Not gated (the title's
+/// order stands); what is left of the hazard [`prepare_views`] closes for
+/// our re-points.
+pub(crate) static SYNC_FRESH_LIVE: AtomicU64 = AtomicU64::new(0);
 
 /// The texture of `key` is now `t` (WP-20b's grow and shrink: the same
 /// texture on another image; also a texture made after slots named it): every
@@ -10094,8 +10192,26 @@ mod tests {
         repoint(TexKey::Resource(0xdead_0000), &texture_c);
         assert_eq!((tex_counts(), rev().by_slot.len()), (counted, mapped));
         assert_eq!(rev().by_slot[&20].image, Some(image_a));
+        // vk-fix-slot-audit: the views the re-point writes are made first
+        // (the UAV of slot 21: c's own slot 30 made the SRV one), once; the
+        // re-point then makes none.
+        let cur = texture_c.texture();
+        let made = prepare_views(key_a, cur.image, &cur.desc, cur.first_level, false);
+        assert_eq!(made, 1, "the storage view of c's image");
+        assert_eq!(
+            prepare_views(key_a, cur.image, &cur.desc, cur.first_level, false),
+            0,
+            "made already"
+        );
+        drop(cur);
+        let views_before = b.views.counts().0;
         // The slots of `a` go to the image of `c`.
         repoint(key_a, &texture_c);
+        assert_eq!(
+            b.views.counts().0,
+            views_before,
+            "no view made by the re-point"
+        );
         let counted_after = tex_counts();
         assert_eq!(counted_after.repoints, counted.repoints + 1);
         assert_eq!(counted_after.repointed_slots, counted.repointed_slots + 3);

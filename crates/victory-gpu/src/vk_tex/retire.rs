@@ -63,6 +63,9 @@ pub(super) struct Retire {
     repointed: AtomicU64,
     dropped: AtomicU64,
     deferred: AtomicU64,
+    /// vk-w16b: re-points to a fresh texture held back until the lists in
+    /// flight when its views were made are done (of `deferred`).
+    gated: AtomicU64,
 }
 
 /// One unlinked texture: its upload backlog and when it went into limbo.
@@ -74,6 +77,11 @@ struct State {
     limbo: Vec<Limbo>,
     /// Checked: to drop at the title entries.
     ready: Vec<Arc<VkTexture>>,
+    /// vk-fix-slot-audit: limbo textures whose slots go to a fresh texture
+    /// of their key, by id: `submitted()` read after the fresh texture's
+    /// views for those slots were made (`TexCard::prepare_views`); the
+    /// re-point waits for it.
+    gates: HashMap<TextureId, GpuEpoch>,
 }
 
 /// `VICTORY_VK_TEX_RETIRE_SUPERSEDED=1` (read once; off by default).
@@ -263,6 +271,9 @@ impl Textures {
         let mut ready = Vec::with_capacity(limbo.len());
         let mut back: Vec<Limbo> = Vec::new();
         let again = std::time::Instant::now();
+        let mut gates = std::mem::take(&mut lock(&self.retire.state).gates);
+        // Limbo textures whose re-point waits for views made now.
+        let mut gate_now: Vec<TextureId> = Vec::new();
         for (n, (a, backlog, _)) in limbo.into_iter().enumerate() {
             // Not known (a card that cannot say): as named.
             let named = slots.get(n).is_none_or(|&s| s > 0);
@@ -282,6 +293,48 @@ impl Textures {
                 }
                 Some(Some(f)) => {
                     if named {
+                        // vk-fix-slot-audit: the fresh texture's views may
+                        // be newer than lists in flight that read these
+                        // slots: made (if missing) now, and the re-point
+                        // waits until what was submitted before is done.
+                        let id = a.texture_id();
+                        let gated = super::swap_views_first_on()
+                            && match gates.get(&id) {
+                                Some(&g) if !card.reached(g) => true,
+                                Some(_) => {
+                                    let cur = f.texture();
+                                    card.prepare_views(
+                                        key,
+                                        cur.image,
+                                        &cur.desc,
+                                        cur.first_level,
+                                        f.twin().is_some(),
+                                    ) > 0
+                                        && {
+                                            gate_now.push(id);
+                                            true
+                                        }
+                                }
+                                None => {
+                                    let cur = f.texture();
+                                    card.prepare_views(
+                                        key,
+                                        cur.image,
+                                        &cur.desc,
+                                        cur.first_level,
+                                        f.twin().is_some(),
+                                    );
+                                    gate_now.push(id);
+                                    true
+                                }
+                            };
+                        if gated {
+                            self.retire.deferred.fetch_add(1, Relaxed);
+                            self.retire.gated.fetch_add(1, Relaxed);
+                            back.push((a, backlog, again));
+                            continue;
+                        }
+                        gates.remove(&id);
                         card.repoint(key, &f);
                         self.retire.repointed.fetch_add(1, Relaxed);
                     }
@@ -311,9 +364,24 @@ impl Textures {
                 }
             }
         }
+        if !gate_now.is_empty() {
+            let g = card.submitted();
+            for id in gate_now {
+                gates.insert(id, g);
+            }
+        }
         let mut s = lock(&self.retire.state);
         s.ready.extend(ready);
         s.limbo.extend(back);
+        // Only textures still waiting keep a gate: those put back now and
+        // those this check did not reach (a limbo tick takes only the ones
+        // due; the rest stay in `limbo` with their gates).
+        if !gates.is_empty() {
+            let waiting: HashSet<TextureId> =
+                s.limbo.iter().map(|(a, ..)| a.texture_id()).collect();
+            gates.retain(|id, _| waiting.contains(id));
+        }
+        s.gates.extend(gates);
         true
     }
 
@@ -429,6 +497,11 @@ impl Textures {
         } else {
             drop(gone);
         }
+    }
+
+    /// vk-w16b: re-points to a fresh texture held back for their views' gate.
+    pub(super) fn retire_gated(&self) -> u64 {
+        self.retire.gated.load(Relaxed)
     }
 
     /// (unlinked, relinked, repointed, dropped, deferred, in limbo, ready).
