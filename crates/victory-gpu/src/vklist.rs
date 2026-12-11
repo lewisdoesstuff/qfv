@@ -3547,8 +3547,8 @@ fn say_snap(s: &Snap, name: &str) {
 }
 
 /// The fault note (once): the watched shaders' calls, then the calls the
-/// breadcrumbs name.
-fn register_fault_note() {
+/// breadcrumbs name, then (vk-w24a) the descriptor graveyard's scan.
+pub(crate) fn register_fault_note() {
     static NOTE: std::sync::Once = std::sync::Once::new();
     NOTE.call_once(|| {
         victory_vk::sync::set_fault_note(Box::new(|| {
@@ -3557,6 +3557,12 @@ fn register_fault_note() {
                 s.push_str(&watched_note());
             }
             s.push_str(&crumb_calls_note());
+            // vk-w24a: the descriptor graveyard's scan (VICTORY_VK_W24A_GRAVE=1).
+            if victory_vk::desc::grave::on()
+                && let Some(b) = crate::backend::vk_if_made()
+            {
+                s.push_str(&victory_vk::desc::grave::scan(&b.heap, &b.views));
+            }
             s
         }));
     });

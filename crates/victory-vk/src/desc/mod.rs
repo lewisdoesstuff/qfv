@@ -18,6 +18,7 @@
 pub mod accel_refresh_spv;
 pub mod cache;
 pub mod gpu;
+pub mod grave;
 pub mod heap;
 #[cfg(test)]
 mod test_shaders;

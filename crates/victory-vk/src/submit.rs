@@ -1204,6 +1204,18 @@ struct Shared {
     /// batch each release seals into its prelude (`Submitter::set_gpu_desc`).
     /// Its lock is taken under `st` and holds nothing else.
     gpu_desc: std::sync::OnceLock<Arc<crate::desc::gpu::GpuDesc>>,
+    /// vk-w24a (`VICTORY_VK_W24A_FIX`): the heaps, a layout over their
+    /// sets and the no-op program over it, bound and dispatched at the end
+    /// of every release's prelude (`Submitter::set_header_carrier`,
+    /// `desc::tic_flush::carrier_on`).
+    header_carrier: std::sync::OnceLock<(
+        crate::desc::HeapAddrs,
+        vk::PipelineLayout,
+        Option<vk::Pipeline>,
+    )>,
+    /// vk-w24a: per queue, `desc::cache::VIEWS_MADE` at its last prelude
+    /// flush (`u64::MAX`: none yet).
+    carrier_seen: [AtomicU64; 3],
     /// Per queue: title items held there (holdback FIFO non-empty), stored
     /// under `st` after every pump; `SubmitHandle::held` reads it lock-free.
     held_now: [AtomicBool; 3],
@@ -1969,6 +1981,22 @@ impl Shared {
         // what they read (its own timeline, on the background queue; a
         // value Vulkan has: inserted after its submit, so no cycle).
         let decoded_wait = crate::produced::take_upload_wait();
+        // vk-w24a: the texture-header flush for this batch's lists (a bind
+        // and a no-op dispatch, so the driver validates it), recorded last
+        // (after every view their sync made) and run before them on this
+        // queue (`desc::tic_flush::carrier_on`). None when no view was made
+        // since this queue's last one: that one ran before this batch.
+        if let (Some(&(addrs, layout, noop)), Some(dbuf)) =
+            (self.header_carrier.get(), dev.dbuf.as_ref())
+            && crate::desc::tic_flush::carrier_on()
+        {
+            let made = crate::desc::cache::VIEWS_MADE.load(Ordering::SeqCst);
+            if self.carrier_seen[qi].swap(made, Ordering::Relaxed) != made {
+                crate::desc::tic_flush::record_carrier(dbuf, d, pre, &addrs, layout, noop);
+            } else {
+                crate::desc::tic_flush::note_carrier_skipped();
+            }
+        }
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
@@ -2662,6 +2690,8 @@ impl Submitter {
                 hook
             },
             gpu_desc: std::sync::OnceLock::new(),
+            header_carrier: std::sync::OnceLock::new(),
+            carrier_seen: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             held_now: Default::default(),
             sent_now: Default::default(),
             done: Default::default(),
@@ -3081,6 +3111,20 @@ impl Submitter {
     /// `false` if already set).
     pub fn set_gpu_desc(&self, g: Arc<crate::desc::gpu::GpuDesc>) -> bool {
         self.sh.gpu_desc.set(g).is_ok()
+    }
+
+    /// vk-w24a: the heaps every later release's prelude binds, and the
+    /// no-op program it dispatches after (once; `false` if already set).
+    /// `layout` is over the heaps' sets 0 and 1, `noop` over `layout`
+    /// (`desc::tic_flush::carrier_pipeline`); they and the heaps outlive the
+    /// submitter's work.
+    pub fn set_header_carrier(
+        &self,
+        addrs: crate::desc::HeapAddrs,
+        layout: vk::PipelineLayout,
+        noop: Option<vk::Pipeline>,
+    ) -> bool {
+        self.sh.header_carrier.set((addrs, layout, noop)).is_ok()
     }
 
     /// Title items held on `queue` now.
@@ -3954,6 +3998,113 @@ mod tests {
             "a second hook is refused"
         );
         r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-w24a: with the heaps handed over, every release's prelude ends with
+    /// their bind and a no-op dispatch (the texture-header flush before the
+    /// batch's lists), and the batch runs clean (VVL); a second set is
+    /// refused.
+    #[test]
+    fn vk_gpu_w24a_each_release_prelude_binds_and_dispatches() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        if dev.dbuf.is_none() {
+            eprintln!("skipped: no VK_EXT_descriptor_buffer");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vk-w24a-carrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let heap = crate::desc::Heap::new(dev, 1024).unwrap();
+        let samplers = crate::desc::SamplerHeap::new(dev, 16, &dir).unwrap();
+        let layouts = crate::shader::pipeline::Layouts::new(
+            dev,
+            heap.set_layout,
+            samplers.set_layout,
+            heap.root_views.set_layout,
+        );
+        let layout = layouts.for_push_bytes(&dev.device, 0).unwrap();
+        // The heap's own set-up (its packers' self-check with made-up
+        // addresses) is not what this test checks: its messages go here.
+        let _ = crate::device::take_messages();
+        let addrs = heap.addrs(&samplers);
+        let noop = crate::desc::tic_flush::carrier_pipeline(dev, addrs.resource, layout);
+        if dev.props.vendor_id == 0x10de
+            || std::env::var("VICTORY_VK_TIC_FLUSH").as_deref() == Ok("1")
+        {
+            assert!(
+                noop.is_some(),
+                "the no-op program is made where the flush is"
+            );
+            assert_eq!(
+                crate::desc::tic_flush::carrier_pipeline(dev, addrs.resource, layout),
+                noop,
+                "made once a layout"
+            );
+        }
+        let no_pipe = crate::desc::tic_flush::CARRIER_NO_PIPE.load(Ordering::Relaxed);
+        let r = rig(k);
+        assert!(r.s.set_header_carrier(addrs, layout, noop));
+        assert!(
+            !r.s.set_header_carrier(addrs, layout, noop),
+            "a second carrier is refused"
+        );
+        let f = r.slab.take(0).unwrap();
+        let before = crate::desc::tic_flush::CARRIER_FLUSHES.load(Ordering::Relaxed);
+        let mut epochs = Vec::new();
+        for (i, q) in [QueueKind::Graphics, QueueKind::Compute, QueueKind::Graphics]
+            .into_iter()
+            .enumerate()
+        {
+            // A view made since the queue's last flush (as the sync's are).
+            crate::desc::cache::VIEWS_MADE.fetch_add(1, Ordering::SeqCst);
+            let e = r.s.signal_title_fence(dev, q, &f, i as u64 + 1).unwrap();
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+            epochs.push(e);
+        }
+        assert_eq!((f.value(), epochs.len()), (3, 3));
+        let flushed = crate::desc::tic_flush::CARRIER_FLUSHES.load(Ordering::Relaxed) - before;
+        if crate::desc::tic_flush::carrier_on() {
+            assert!(flushed >= 3, "one prelude flush a release: {flushed}");
+        } else {
+            assert_eq!(flushed, 0, "VICTORY_VK_W24A_FIX=0: none");
+        }
+        if noop.is_some() {
+            assert_eq!(
+                crate::desc::tic_flush::CARRIER_NO_PIPE.load(Ordering::Relaxed),
+                no_pipe,
+                "every flush dispatched"
+            );
+        }
+        // No view made since: the next release on the queue needs none (a
+        // test beside this one may make views: then it flushes).
+        let seen = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let (fl, sk) = (
+            seen(&crate::desc::tic_flush::CARRIER_FLUSHES),
+            seen(&crate::desc::tic_flush::CARRIER_SKIPPED),
+        );
+        let last =
+            r.s.signal_title_fence(dev, QueueKind::Graphics, &f, 4)
+                .unwrap();
+        assert!(r.h.wait_epoch(last, 5 * SECOND).unwrap());
+        assert_eq!(f.value(), 4);
+        if crate::desc::tic_flush::carrier_on() {
+            assert!(
+                seen(&crate::desc::tic_flush::CARRIER_FLUSHES)
+                    + seen(&crate::desc::tic_flush::CARRIER_SKIPPED)
+                    > fl + sk,
+                "the release's prelude flushed or skipped"
+            );
+        }
+        r.slab.give_back(f, last, r.s.retire());
+        r.end(dev);
+        layouts.destroy(dev);
+        heap.destroy(dev);
+        samplers.destroy(dev);
+        let _ = std::fs::remove_dir_all(&dir);
         k.vvl_check().unwrap();
     }
 

@@ -230,7 +230,9 @@ impl History {
 static HISTORY: Mutex<Option<History>> = Mutex::new(None);
 static START: OnceLock<Instant> = OnceLock::new();
 
-fn now_ms() -> u64 {
+/// Milliseconds since the first report (the clock of every time it
+/// prints; vk-w24a's graveyard uses it too).
+pub fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 

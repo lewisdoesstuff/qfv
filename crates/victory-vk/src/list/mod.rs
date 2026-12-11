@@ -1334,6 +1334,9 @@ fn destroy_views(dev: &crate::device::Device, views: Vec<vk::ImageView>) {
         // SAFETY: made by a recording (`Recorder::own_view`) whose list has
         // run; nothing else holds it.
         unsafe { dev.device.destroy_image_view(v, None) };
+        if crate::desc::grave::on() {
+            crate::desc::grave::destroyed(v);
+        }
     }
 }
 

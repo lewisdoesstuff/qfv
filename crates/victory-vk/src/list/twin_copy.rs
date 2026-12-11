@@ -337,6 +337,9 @@ impl Recorder {
         // recorded and run (the caller holds it).
         match unsafe { self.dev.create_image_view(&ci, None) } {
             Ok(v) => {
+                if crate::desc::grave::on() {
+                    crate::desc::grave::twin_made(v, image);
+                }
                 arena.views.push(v);
                 Some(v)
             }
