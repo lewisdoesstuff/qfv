@@ -5569,6 +5569,8 @@ fn texture_view_fast(
     let mut old = None;
     // The image and descriptor written on the pre-resolved path.
     let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes)> = None;
+    // vk-w16b: the write was left for a gated re-point (see below).
+    let mut deferred = false;
     let (filled, slot_named) = {
         let mut rev = rev_slot(slot);
         // vk-repoint-res-cut: the key's bucket is held in this shard before
@@ -5587,10 +5589,37 @@ fn texture_view_fast(
             {
                 let kind = image_kind(unordered);
                 match res {
+                    // vk-w16b (run 2066: ~250 a second, after the mips
+                    // worker's re-points were gated): the title rewrote a slot
+                    // that shows a view of this same image (the same key and
+                    // kind: a streamed texture's mip range, `rewrite_view`)
+                    // with a view made just now. Lists in flight may read the
+                    // slot, and a view made after they were submitted can be
+                    // read through its texture-header index's previous header
+                    // ([`prepare_views`]). The slot keeps the view it shows
+                    // (alive while the image is: the same image, noted under
+                    // it), the reverse map takes the new record, and the key
+                    // is re-pointed once the lists in flight are done
+                    // (`vk_tex::queue_adopt`): a lag of a frame or so, of a
+                    // view of the same image.
+                    Ok((img, _, true))
+                        if crate::vk_tex::swap_views_first_on()
+                            && source.as_ref().is_some_and(|s| {
+                                rev.by_slot.get(&slot).is_some_and(|n| {
+                                    n.key == s.key
+                                        && n.unordered == unordered
+                                        && n.image == Some(*img)
+                                })
+                            }) =>
+                    {
+                        deferred = true;
+                        SYNC_FRESH_DEFERRED.fetch_add(1, Relaxed);
+                        Fill::Image(*img)
+                    }
                     Ok((img, bytes, made)) => {
                         // vk-w16b: the title rewrote a slot that showed this
-                        // key's texture with a view made just now (counted;
-                        // our own re-points wait for their views' gate).
+                        // key's texture (another image of it) with a view made
+                        // just now: counted, not gated.
                         if *made
                             && let Some(s) = &source
                             && rev
@@ -5649,6 +5678,13 @@ fn texture_view_fast(
         slot_named,
         old,
     );
+    // vk-w16b: the deferred write lands with the key's gated re-point.
+    if deferred
+        && let (Some(s), Some(t)) = (source.as_ref(), texture.as_ref())
+        && !crate::vk_tex::queue_adopt(s.key, t)
+    {
+        repoint(s.key, t);
+    }
     st(S_TV_FINISH, ts);
     if let (Some(out), Some((image, bytes)), Some(t), Some(s), false) =
         (out, wrote, texture.as_deref(), source.as_ref(), twinned)
@@ -5860,6 +5896,11 @@ pub(crate) static PREPARED_VIEWS: AtomicU64 = AtomicU64::new(0);
 /// order stands); what is left of the hazard [`prepare_views`] closes for
 /// our re-points.
 pub(crate) static SYNC_FRESH_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// vk-w16b: title view writes of a view made just now into a slot that shows
+/// a view of the same image, left for the key's gated re-point (the slot
+/// keeps its view until the lists in flight are done).
+pub(crate) static SYNC_FRESH_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// The texture of `key` is now `t` (WP-20b's grow and shrink: the same
 /// texture on another image; also a texture made after slots named it): every

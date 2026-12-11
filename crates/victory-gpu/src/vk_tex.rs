@@ -8152,6 +8152,7 @@ fn log_audit(t: &Textures, reason: &str) {
         mips_late_views = mips::MIPS_LATE_VIEWS.load(Relaxed),
         mips_gate_timeouts = mips::MIPS_GATE_TIMEOUTS.load(Relaxed),
         title_fresh_live = crate::vkdesc::SYNC_FRESH_LIVE.load(Relaxed),
+        title_fresh_deferred = crate::vkdesc::SYNC_FRESH_DEFERRED.load(Relaxed),
         repoints = tc.repoints,
         repointed_slots = tc.repointed_slots,
         "vk re-points, views first (VICTORY_VK_SWAP_VIEWS_FIRST)"
