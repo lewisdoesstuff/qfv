@@ -145,6 +145,15 @@ pub fn xma_tables() -> bool {
     toggled!("VICTORY_XMA_TABLES", on)
 }
 
+/// Wave 18B (`VICTORY_VK_W18B_OPT`, on; `=0`: f09d38d7d's behaviour; flips
+/// by bench lap with `VICTORY_BENCH_AB=VICTORY_VK_W18B_OPT`): the ECL
+/// coalescer flushes parked lists when the card has run dry
+/// (`vkq::coalesce`), and victory-hle's DirectStorage workers decode at most
+/// `VICTORY_DSTORAGE_ACTIVE_MAX` requests at once.
+pub fn w18b_opt() -> bool {
+    toggled!("VICTORY_VK_W18B_OPT", on)
+}
+
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {

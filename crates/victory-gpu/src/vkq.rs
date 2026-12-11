@@ -1114,6 +1114,11 @@ mod coalesce {
             kick_flushes = KICK_FLUSHES.load(Ordering::Relaxed),
             // F1: page calls that left flushes on the pipe (since the start).
             pages_behind_pipe = PAGES_BEHIND.load(Ordering::Relaxed),
+            // Wave 18B: dry-card flushes at the park and by the breaker
+            // (since the start; `w18b` = the switch now).
+            w18b = crate::w18b_opt(),
+            w18b_dry_park = W18B_DRY_PARK.load(Ordering::Relaxed),
+            w18b_dry_tick = W18B_DRY_TICK.load(Ordering::Relaxed),
             ecl_tids,
             flush_tids,
             "ecl_coalesce: ExecuteCommandLists calls parked and flushed (10 s; park_ms per frame)"
@@ -1134,9 +1139,17 @@ mod coalesce {
             .name("vk-ecl-stall".into())
             .spawn(move || {
                 loop {
+                    // Wave 18B: with lists parked, a short poll for a dry
+                    // card (the first park wakes this one from its tick).
+                    let dry_poll = crate::w18b_opt();
+                    let wait = if dry_poll && PENDING.load(Ordering::Acquire) > 0 {
+                        W18B_DRY_POLL.min(tick)
+                    } else {
+                        tick
+                    };
                     // Woken early by a kick (`unpark`; a kick that comes
                     // before this park makes it return at once).
-                    std::thread::park_timeout(tick);
+                    std::thread::park_timeout(wait);
                     let kicked = KICKED.swap(false, Ordering::AcqRel);
                     let n = PENDING.load(Ordering::Acquire);
                     let (reason, limit) = if kicked {
@@ -1144,7 +1157,19 @@ mod coalesce {
                     } else {
                         (FlushReason::Stall, stall)
                     };
-                    if n == 0 || clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) < limit {
+                    if n == 0 {
+                        continue;
+                    }
+                    let aged = clock().saturating_sub(SINCE_NS.load(Ordering::Acquire)) >= limit;
+                    // Wave 18B: a lock-free look first (graphics or compute
+                    // dry, the pipe empty); the batches' own queues are
+                    // looked at again under `CO`.
+                    let dry = !aged
+                        && dry_poll
+                        && backend().is_some_and(|b| {
+                            starving(b, QueueKind::Graphics) || starving(b, QueueKind::Compute)
+                        });
+                    if !aged && !dry {
                         continue;
                     }
                     // A title thread holding `CO` is flushing or parking:
@@ -1159,9 +1184,21 @@ mod coalesce {
                         continue;
                     }
                     let c = co(&mut g);
-                    for f in c.core.flush_if_older(reason, limit, clock()) {
+                    let flushes = if aged {
+                        c.core.flush_if_older(reason, limit, clock())
+                    } else if backend().is_some_and(|b| {
+                        (0..3).any(|qi| {
+                            c.core.pending_calls_on(qi) > 0 && starving(b, kind_of(qi))
+                        })
+                    }) {
+                        W18B_DRY_TICK.fetch_add(1, Ordering::Relaxed);
+                        c.core.flush(FlushReason::Idle)
+                    } else {
+                        Vec::new()
+                    };
+                    for f in flushes {
                         static SAID: AtomicU64 = AtomicU64::new(0);
-                        if !kicked && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                        if aged && !kicked && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                             tracing::warn!(
                                 lists = f.lists,
                                 queue = f.qi,
@@ -1169,7 +1206,7 @@ mod coalesce {
                                 "vk: parked ExecuteCommandLists flushed by the stall breaker                                  (no title call flushed them; said 8 times)"
                             );
                         }
-                        if kicked {
+                        if aged && kicked {
                             KICK_FLUSHES.fetch_add(1, Ordering::Relaxed);
                         }
                         run(&mut c.flush_tids, f, Push::Block);
@@ -1184,6 +1221,44 @@ mod coalesce {
 
     /// The breaker's thread, once it runs.
     static BREAKER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+    // ---- Wave 18B: flush when the card has run dry ----------------------
+    //
+    // Run 2072 (house-fast, async compute): the card had nothing of ours
+    // queued 6-8 ms a frame while the pure card time was ~30 ms. A parked
+    // batch goes at the next ECL past the age limit, a fence poll past it
+    // (kick), a present or wait, or the 20 ms stall breaker; nothing looked
+    // at the card. With `crate::w18b_opt` (lap-flippable; off: the code
+    // above as it was), a batch also goes when nothing feeds its queue:
+    // the queue's timeline has reached all that was handed to Vulkan and no
+    // flush job is queued or running on `vk-pipe-submit`. Checked at the
+    // park (the call's own batch flushes at once, `Idle`) and by the
+    // breaker every [`W18B_DRY_POLL`] while anything is parked (all
+    // batches go, oldest first, `Idle`). Coalescing is unchanged while the
+    // card has work: a dry card gains nothing from a fuller batch.
+
+    /// The backend the parked calls were made against (set at the first).
+    static BACKEND: std::sync::atomic::AtomicPtr<Backend> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    /// The breaker's poll for a dry card while lists are parked.
+    const W18B_DRY_POLL: Duration = Duration::from_millis(1);
+    /// Calls whose batch flushed at the park on a dry card, and breaker
+    /// polls that flushed for one (since the start).
+    pub(super) static W18B_DRY_PARK: AtomicU64 = AtomicU64::new(0);
+    pub(super) static W18B_DRY_TICK: AtomicU64 = AtomicU64::new(0);
+
+    fn backend() -> Option<&'static Backend> {
+        let p = BACKEND.load(Ordering::Acquire);
+        // SAFETY: only ever a `&'static Backend` ([`execute`]).
+        (!p.is_null()).then(|| unsafe { &*p })
+    }
+
+    /// Nothing feeds `kind`'s queue: no flush job is queued or running on
+    /// the pipe (none without it) and the queue has completed everything
+    /// handed to Vulkan (nothing held in the submitter's line).
+    fn starving(b: &Backend, kind: QueueKind) -> bool {
+        pipe::q().is_none_or(|p| p.heavy_out() == 0) && b.submit.handle().queue_idle(kind)
+    }
     /// A fence poll asked the breaker for an age flush ([`kick`]).
     static KICKED: AtomicBool = AtomicBool::new(false);
     /// Kicks given and flushes the breaker ran for them (cumulative).
@@ -1235,13 +1310,24 @@ mod coalesce {
             .iter()
             .any(|e| e.rec().segments.iter().any(|s| !s.writes.is_empty()));
         let n = recs.len();
+        let w18b = crate::w18b_opt();
+        if w18b && BACKEND.load(Ordering::Relaxed).is_null() {
+            BACKEND.store(std::ptr::from_ref(b).cast_mut(), Ordering::Release);
+        }
         let force = match kind {
             // The transfer queue never holds title work (submit's rule):
             // nothing parks there.
             QueueKind::Transfer => Some(FlushReason::Direct),
             _ if env().idle && b.submit.handle().queue_idle(kind) => Some(FlushReason::Idle),
+            // Wave 18B: nothing feeds the queue now; parking would only
+            // leave the card idle longer.
+            _ if w18b && starving(b, kind) => {
+                W18B_DRY_PARK.fetch_add(1, Ordering::Relaxed);
+                Some(FlushReason::Idle)
+            }
             _ => None,
         };
+        let was_empty = PENDING.load(Ordering::Acquire) == 0;
         let pend = Pend {
             b,
             recs,
@@ -1260,6 +1346,15 @@ mod coalesce {
         publish(c);
         drop(g);
         start_breaker();
+        // Wave 18B: the first parked batch moves the breaker from its tick
+        // to the dry-card poll.
+        if w18b
+            && was_empty
+            && PENDING.load(Ordering::Acquire) > 0
+            && let Some(t) = BREAKER_THREAD.get()
+        {
+            t.unpark();
+        }
     }
 
     /// A queue `Signal` of `fence` (`f`) on `kind`: whether it parked

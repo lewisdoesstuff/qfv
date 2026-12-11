@@ -390,6 +390,33 @@ struct Lanes {
     /// for the next free worker to unpack and complete (before it starts
     /// another read).
     gpu_done: VecDeque<GpuDecode>,
+    /// Wave 18B: workers between a start and their relock after the read
+    /// (counted whatever the switch; [`active_max`] reads it).
+    active: usize,
+    /// Starts a worker left to the running ones at [`active_max`] (since
+    /// the last 10 s line).
+    capped: u64,
+}
+
+/// Wave 18B (`victory_gpu::w18b_opt`, lap-flippable): at most
+/// `VICTORY_DSTORAGE_ACTIVE_MAX` workers (default 4; `0`: no bound) read and
+/// decode at once; `None` with the switch off. Run 2072 (house-fast): 12
+/// workers below normal priority burst to ~3 workers of wall time a 10 s
+/// (zlib 1.23, BCPack 0.87, notices 0.72; most of it preempted), on a
+/// processor the title's render threads already keep ~90% busy: the bursts
+/// share cores with them through SMT whatever the priority. A worker past
+/// the bound waits; the running ones take the next reads as they finish, so
+/// requests still go in the scheduler's order. A worker unpacking a card
+/// decode (`gpu_done`) is not bounded.
+fn active_max() -> Option<usize> {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_ACTIVE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+    });
+    (max > 0 && victory_gpu::w18b_opt()).then_some(max)
 }
 
 /// A queue's requests in the scheduler.
@@ -463,6 +490,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     info: Default::default(),
                     workers: 0,
                     gpu_done: VecDeque::new(),
+                    active: 0,
+                    capped: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -705,13 +734,19 @@ fn work(scheduler: &'static Scheduler) {
             lanes = scheduler.complete(&decode.job, result, written, decode.started);
             continue;
         }
-        let Some(job) = lanes.start() else {
+        // Wave 18B: past the bound, the running workers take the reads.
+        let bounded = active_max().is_some_and(|max| lanes.active >= max);
+        if bounded {
+            lanes.capped += 1;
+        }
+        let Some(job) = (if bounded { None } else { lanes.start() }) else {
             lanes = scheduler
                 .work
                 .wait(lanes)
                 .unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        lanes.active += 1;
         drop(lanes);
         let started = std::time::Instant::now();
         let cpu = prof::thread_cpu();
@@ -737,6 +772,7 @@ fn work(scheduler: &'static Scheduler) {
                         early: false,
                     });
                     lanes = scheduler.lock();
+                    lanes.active -= 1;
                     continue;
                 }
                 // No batcher thread: decoded here after all.
@@ -759,6 +795,7 @@ fn work(scheduler: &'static Scheduler) {
         prof::add_cpu(cpu, prof::thread_cpu());
         walls_request(&job.request, &result, started);
         lanes = scheduler.complete(&job, result, written, started);
+        lanes.active -= 1;
     }
 }
 
@@ -1703,15 +1740,23 @@ impl Lanes {
             } else {
                 String::new()
             };
+            // Wave 18B: the bound now (0: none) and the starts it left to
+            // the running workers.
+            let bound = format!(
+                " active_max={} capped={}",
+                active_max().unwrap_or(0),
+                std::mem::take(&mut self.capped)
+            );
             tracing::info!(
-                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}",
+                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}",
                 info_elapsed.as_secs_f64(),
                 self.info.0,
                 self.info.1 as f64 / 1e6,
                 prof::info_line(info_elapsed),
                 inflate,
                 batch,
-                gpu
+                gpu,
+                bound
             );
             self.info = Default::default();
         }
@@ -3009,6 +3054,42 @@ mod tests {
         void(queue, 0x40);
     }
 
+    /// Wave 18B: with more reads than the bound on how many workers run at
+    /// once (`active_max`, on by default), the running workers take every
+    /// read and the status lands after all of them; every worker is let go.
+    #[test]
+    fn many_reads_complete_with_the_workers_bounded() {
+        let plain = pattern(200_000);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        const N: usize = 40;
+        let mut outs: Vec<Vec<u8>> = (0..N).map(|_| vec![0u8; plain.len()]).collect();
+        for out in &mut outs {
+            let r = request(
+                ZLIB,
+                out.as_mut_ptr().cast(),
+                plain.len(),
+                file,
+                0,
+                packed.len(),
+            );
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(outs.iter().all(|o| *o == plain));
+        if let Some(s) = scheduler() {
+            let lanes = s.lock();
+            assert!(lanes.active <= lanes.workers);
+            if let Some(max) = active_max() {
+                assert!(lanes.active <= max);
+            }
+        }
+        void(queue, 0x40);
+    }
+
     #[test]
     fn memory_sources_inflate_too() {
         let plain = pattern(70_000);
@@ -3105,6 +3186,8 @@ mod tests {
             info: Default::default(),
             workers: 4,
             gpu_done: VecDeque::new(),
+            active: 0,
+            capped: 0,
         }
     }
 
