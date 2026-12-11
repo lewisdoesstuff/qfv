@@ -119,6 +119,41 @@ const BLAS_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
 /// (RT trace itself is only ~1.3% of GPU time vs 17% for BLAS/TLAS builds).
 const BLAS_STATIC_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
     vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD;
+/// Wave 19A (`VICTORY_VK_W19A_OPT` bit 4): non-refitted BLASes built
+/// `PREFER_FAST_TRACE` instead ([`set_static_fast_trace`]): they are built
+/// once (300-900 a 10 s) and traced by every ray-tracing pass of every frame.
+const BLAS_STATIC_TRACE_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
+    vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
+
+static STATIC_FAST_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wave 19A: non-refitted BLASes built from now on use `PREFER_FAST_TRACE`
+/// (`on`) or `PREFER_FAST_BUILD` (off, the default). Read once per job: a
+/// job's size query and build use the same flags; a structure already built
+/// keeps its own (an in-place rebuild into it is taken only when its storage
+/// holds the new build's size).
+pub fn set_static_fast_trace(on: bool) {
+    STATIC_FAST_TRACE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wave 19A: static BLASes built `PREFER_FAST_TRACE` (a 10 s log line's).
+pub static STATIC_TRACE_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The flags of a non-refitted BLAS built now (see [`set_static_fast_trace`]).
+fn blas_static_flags() -> vk::BuildAccelerationStructureFlagsKHR {
+    if STATIC_FAST_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        BLAS_STATIC_TRACE_FLAGS
+    } else {
+        BLAS_STATIC_FLAGS
+    }
+}
+
+/// Counts `n` static BLAS builds made with `flags`.
+fn count_static(flags: vk::BuildAccelerationStructureFlagsKHR, n: usize) {
+    if flags == BLAS_STATIC_TRACE_FLAGS {
+        STATIC_TRACE_BUILDS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 /// Build flags of a BLAS the title refits ([`BlasJob::updatable`]): the
 /// static ones plus `ALLOW_UPDATE`.
 const BLAS_UPDATABLE_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
@@ -1155,7 +1190,9 @@ pub fn build_blas_static(
     scratch: &mut BuildScratch,
     geometry: &[Geometry],
 ) -> Result<Accel> {
-    build_blas_flags(dev, cb, scratch, geometry, BLAS_STATIC_FLAGS)
+    let flags = blas_static_flags();
+    count_static(flags, 1);
+    build_blas_flags(dev, cb, scratch, geometry, flags)
 }
 
 /// Records a batch of non-updatable BLAS builds in a single
@@ -1170,13 +1207,15 @@ pub fn build_blas_static_batch(
     if batch.is_empty() {
         return Ok(Vec::new());
     }
+    let static_flags = blas_static_flags();
+    count_static(static_flags, batch.len());
     if batch.len() == 1 {
         return Ok(vec![build_blas_flags(
             dev,
             cb,
             scratch,
             &batch[0],
-            BLAS_STATIC_FLAGS,
+            static_flags,
         )?]);
     }
     let f = accel_fns(dev)?;
@@ -1191,7 +1230,7 @@ pub fn build_blas_static_batch(
         let (geoms, counts) = triangle_geometries(geometry);
         let job = Job {
             ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
-            flags: BLAS_STATIC_FLAGS,
+            flags: static_flags,
             mode: vk::BuildAccelerationStructureModeKHR::BUILD,
             geoms: &geoms,
             counts: &counts,
@@ -1238,7 +1277,7 @@ pub fn build_blas_static_batch(
         .map(|(geoms, _, accel, at)| {
             vk::AccelerationStructureBuildGeometryInfoKHR::default()
                 .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                .flags(BLAS_STATIC_FLAGS)
+                .flags(static_flags)
                 .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                 .geometries(geoms)
                 .dst_acceleration_structure(accel.handle)
@@ -1435,12 +1474,15 @@ pub fn build_blas_jobs_with(
         }
         Err(e)
     };
+    // Wave 19A: read once for the batch (each job's sizes and build agree).
+    let static_flags = blas_static_flags();
     for j in jobs {
         let (geoms, counts) = triangle_geometries(j.geometry);
         let flags = if j.updatable {
             BLAS_UPDATABLE_FLAGS
         } else {
-            BLAS_STATIC_FLAGS
+            count_static(static_flags, 1);
+            static_flags
         };
         // `into` once per batch (the first job naming it).
         let into = j.into.filter(|a| {
@@ -1764,6 +1806,21 @@ pub fn blas_sizes(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
 /// The sizes of a non-updatable BLAS over `geometry` (`build_blas_static`).
 pub fn blas_sizes_static(dev: &Device, geometry: &[Geometry]) -> Result<Sizes> {
     blas_sizes_flags(dev, geometry, BLAS_STATIC_FLAGS)
+}
+
+/// Wave 19A: the sizes of a non-refitted BLAS over `geometry` built with
+/// `fast_trace` (`PREFER_FAST_TRACE`) or not (as [`blas_sizes_static`]).
+pub fn blas_sizes_static_as(
+    dev: &Device,
+    geometry: &[Geometry],
+    fast_trace: bool,
+) -> Result<Sizes> {
+    let flags = if fast_trace {
+        BLAS_STATIC_TRACE_FLAGS
+    } else {
+        BLAS_STATIC_FLAGS
+    };
+    blas_sizes_flags(dev, geometry, flags)
 }
 
 fn blas_sizes_flags(

@@ -233,6 +233,31 @@ pub(crate) fn log_copy_sites() {
         w16a = u8::from(crate::vkrt::w16a_opt()),
         "vk copy sites (10 s; W16A audit): twins i2b+b2i each, trips i2b+b2i each, readbacks i2b, uploads b2i"
     );
+    log_w19a();
+}
+
+/// Wave 19A's 10 s line (beside the copy sites').
+fn log_w19a() {
+    use victory_vk::list::{FAST_CLEAR_COUNTS as F, FC_COLOR, FC_DEFERRED, FC_DEPTH, FC_FLUSHED};
+    let f: [u64; 4] = std::array::from_fn(|i| {
+        F[[FC_COLOR, FC_DEPTH, FC_FLUSHED, FC_DEFERRED][i]].swap(0, Relaxed)
+    });
+    let r: [u64; 2] = std::array::from_fn(|i| crate::vklist::copies::W19A_R1Z2[i].swap(0, Relaxed));
+    let d: [u64; 3] =
+        std::array::from_fn(|i| victory_vk::list::twin_copy::D2D_COUNTS[i].swap(0, Relaxed));
+    let blas = victory_vk::rt::STATIC_TRACE_BUILDS.swap(0, Relaxed);
+    tracing::info!(
+        fast_clear_color = f[0],
+        fast_clear_depth = f[1],
+        clear_flushed = f[2],
+        r1z2_direct = r[0],
+        r1z2_mb = %format_args!("{:.0}", r[1] as f64 / (1024.0 * 1024.0)),
+        r1z2_refused = d[2],
+        static_blas_fast_trace = blas,
+        clears_deferred = f[3],
+        bits = crate::vkrt::w19a_bits(),
+        "vk w19a (10 s)"
+    );
 }
 
 pub(crate) struct Twin {
