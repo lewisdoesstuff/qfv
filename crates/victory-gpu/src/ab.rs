@@ -101,6 +101,11 @@ fn sync_switches() {
     if let Some(b) = *CLAIMS.get_or_init(|| bit("VICTORY_VK_MEM_CLAIMS_OPT")) {
         victory_mem::engine::set_claims_opt(on(b));
     }
+    // Wave 15B: victory-mem's dense page tables.
+    static DENSE: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *DENSE.get_or_init(|| bit("VICTORY_VK_MEM_DENSE_OPT")) {
+        victory_mem::engine::set_dense_opt(on(b));
+    }
 }
 
 /// The switches that are on now, a bit each.

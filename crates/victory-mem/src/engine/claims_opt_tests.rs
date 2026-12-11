@@ -6,6 +6,7 @@
 use super::*;
 use crate::guard::{GuardOp, Protect};
 use crate::own::Owner;
+use crate::own::slots::force_dense_here;
 use crate::{ArenaId, Class, Home, Kind};
 use std::sync::Mutex as StdMutex;
 
@@ -397,6 +398,13 @@ fn without_a_protector_every_page_takes_the_full_claim() {
 /// waits for the newest claim it can see, and at rest every page's owner and
 /// protection agree (card-owned: no-access; CPU-owned: write-guarded).
 fn race(opt: bool) {
+    race_with(opt, false);
+}
+
+/// [`race`]; `flip`: every thread flips its own view of
+/// `VICTORY_VK_MEM_DENSE_OPT` as it goes (Wave 15B), so the ownership
+/// table changes form under the racing claims and fetches.
+fn race_with(opt: bool, flip: bool) {
     const PAGES: u32 = 16;
     let (e, _, fetches) = engine(POOL);
     let e = Arc::new(e);
@@ -409,6 +417,9 @@ fn race(opt: bool) {
             std::thread::spawn(move || {
                 let mut i = t;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if flip {
+                        force_dense_here(Some(i % 5 < 2));
+                    }
                     let _ = e.on_touch(pg(i % PAGES), 0x40, i % 3 == 0);
                     i = i.wrapping_add(7);
                 }
@@ -419,6 +430,9 @@ fn race(opt: bool) {
     const CLAIMS: u64 = 4_000;
     for k in 1..=CLAIMS {
         let ep = GpuEpoch([k, 0, 0]);
+        if flip {
+            force_dense_here(Some(k % 3 != 0));
+        }
         if opt {
             e.claim_runs_opt(&runs, Some(&pages), ep, &[]);
         } else {
@@ -428,6 +442,10 @@ fn race(opt: bool) {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for r in readers {
         r.join().unwrap();
+    }
+    if flip {
+        e.guards.check_no_access_mirror();
+        force_dense_here(None);
     }
     let last = GpuEpoch([CLAIMS, 0, 0]);
     for p in 0..PAGES {
@@ -458,40 +476,210 @@ fn old_claims_racing_fetches_leave_owner_and_protection_agreeing() {
 }
 
 /// Offline cost of a steady re-claim (`cargo test ... -- --ignored
-/// bench_steady_claim --nocapture`): 16,384 card-owned pages, claims of
-/// 1,280 of them (run 2044's average), old claim against the page claim.
+/// bench_steady_claim --nocapture`): `BENCH_PAGES` (16,384) card-owned
+/// pages, claims of 1,280 of them (run 2044's average): the old claim, the
+/// page claim over the hash maps (f281021b9) and over the dense tables
+/// (Wave 15B). `BENCH_THRASH=<MB>` sweeps that many MB through the caches
+/// before each claim (the game's L2/L3 pressure; the sweep is not timed).
 #[test]
 #[ignore]
 fn bench_steady_claim() {
-    const PAGES: u32 = 16_384;
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let pages_n = env("BENCH_PAGES", 16_384) as u32;
+    let thrash_mb = env("BENCH_THRASH", 0) as usize;
     const CLAIM: u32 = 1_280;
     const CALLS: u64 = 2_000;
+    let mut sweep = vec![0u64; thrash_mb * (1 << 20) / 8];
     let mut out = Vec::new();
-    for opt in [false, true] {
-        let (e, _, _) = engine(POOL);
-        back_pages(&e, PAGES, PAGES);
-        let all: Vec<PhysRange> = (0..PAGES).map(whole).collect();
+    for (opt, dense) in [(false, false), (true, false), (true, true)] {
+        force_dense_here(Some(dense));
+        let (e, _, _) = engine(Range::new(A, u64::from(pages_n) * PAGE));
+        back_pages(&e, pages_n, pages_n);
+        let all: Vec<PhysRange> = (0..pages_n).map(whole).collect();
         e.claim_runs_old(&all, E1, &[]);
         // Claims as the resolver makes them: address order, a few pages
         // apart, one run a page.
-        let runs: Vec<PhysRange> = (0..CLAIM).map(|i| whole((i * 12 + 5) % PAGES)).collect();
-        let t = std::time::Instant::now();
+        let runs: Vec<PhysRange> = (0..CLAIM).map(|i| whole((i * 12 + 5) % pages_n)).collect();
+        let mut ns = 0u128;
         for k in 0..CALLS {
+            for (j, w) in sweep.iter_mut().enumerate().step_by(8) {
+                *w = w.wrapping_add(j as u64 ^ k);
+            }
             let ep = GpuEpoch([2 + k, 0, 0]);
+            let t = std::time::Instant::now();
             if opt {
                 let pages = claim_pages(&runs);
                 e.claim_runs_opt(&runs, Some(&pages), ep, &[]);
             } else {
                 e.claim_runs_old(&runs, ep, &[]);
             }
+            ns += t.elapsed().as_nanos();
         }
-        let per = t.elapsed().as_nanos() as f64 / CALLS as f64;
+        let per = ns as f64 / CALLS as f64;
         out.push(per);
         eprintln!(
-            "steady claim of {CLAIM} pages (opt={opt}): {:.1} us a call, {:.0} ns a page",
+            "steady claim of {CLAIM} of {pages_n} pages (opt={opt} dense={dense} thrash={thrash_mb}MB): {:.1} us a call, {:.0} ns a page; owners {:?} mirror {:?}",
             per / 1e3,
-            per / f64::from(CLAIM)
+            per / f64::from(CLAIM),
+            e.owners.dense_state(),
+            e.guards.nox_state()
         );
     }
-    eprintln!("page claim / old claim: {:.2}", out[1] / out[0]);
+    force_dense_here(None);
+    std::hint::black_box(&sweep);
+    eprintln!(
+        "page claim / old claim: {:.2}; dense / map page claim: {:.2}",
+        out[1] / out[0],
+        out[2] / out[1]
+    );
+}
+
+// ---- Wave 15B (`VICTORY_VK_MEM_DENSE_OPT`) ---------------------------------
+
+/// Runs `f` with this thread's dense switch at `on`, then gives it back.
+fn dense_here<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    force_dense_here(Some(on));
+    let r = f();
+    force_dense_here(None);
+    r
+}
+
+/// The scene's claims, a steady re-claim, a fetch and another claim end in
+/// the same state, with the same protection changes, in either form.
+#[test]
+fn w15b_dense_and_map_forms_claim_alike() {
+    let based = [pg(6)];
+    let go = |dense: bool| {
+        dense_here(dense, || {
+            let (e, ops) = scene();
+            let u1 = e.claim_runs_opt(&claim(), None, E5, &based);
+            let s1 = seen(&e, N);
+            let o1 = ops.take();
+            let pages = claim_pages(&claim());
+            let u2 = e.claim_runs_opt(&claim(), Some(&pages), GpuEpoch([9, 3, 1]), &based);
+            let s2 = seen(&e, N);
+            let o2 = ops.take();
+            let _ = e.on_touch(pg(1), 0x10, false);
+            let _ = e.on_touch(pg(5), 0x10, true);
+            let u3 = e.claim_runs_opt(&claim(), None, GpuEpoch([11, 3, 1]), &based);
+            let u4 = e.claim_runs_old(&claim(), GpuEpoch([12, 3, 1]), &based);
+            e.guards.check_no_access_mirror();
+            (
+                (u1, u2, u3, u4),
+                (s1, o1, s2, o2),
+                seen(&e, N),
+                ops.take(),
+                e.owners.counters(),
+                e.guards.counters(),
+                e.owners.dense_state().0,
+            )
+        })
+    };
+    let (map, dense) = (go(false), go(true));
+    assert!(!map.6 && dense.6, "each ran in its own form");
+    assert_eq!(map.0, dense.0);
+    assert_eq!(map.1, dense.1);
+    assert_eq!(map.2, dense.2);
+    assert_eq!(map.3, dense.3);
+    assert_eq!(map.4, dense.4);
+    assert_eq!(map.5, dense.5);
+}
+
+/// The A/B flips the switch between releases: the table changes form at
+/// its next lock and every later call goes on from the same state as a run
+/// that never flipped.
+#[test]
+fn w15b_a_flip_between_calls_changes_nothing() {
+    let based = [pg(6)];
+    let (r, r_ops) = dense_here(false, scene);
+    let (f, f_ops) = dense_here(true, scene);
+    let eps = [
+        E5,
+        GpuEpoch([7, 2, 0]),
+        GpuEpoch([8, 9, 1]),
+        GpuEpoch([9, 9, 9]),
+        GpuEpoch([10, 9, 9]),
+    ];
+    for (k, ep) in eps.iter().enumerate() {
+        let touch = pg(k as u32 % 4);
+        dense_here(false, || {
+            r.claim_runs_opt(&claim(), None, *ep, &based);
+            let _ = r.on_touch(touch, 0x20, k % 2 == 0);
+        });
+        dense_here(k % 2 == 1, || {
+            f.claim_runs_opt(&claim(), None, *ep, &based);
+        });
+        dense_here(k % 2 == 0, || {
+            let _ = f.on_touch(touch, 0x20, k % 2 == 0);
+        });
+        let sr = dense_here(false, || seen(&r, N));
+        let sf = dense_here(k % 3 == 0, || seen(&f, N));
+        assert_eq!(sr, sf, "step {k}");
+        assert_eq!(r_ops.take(), f_ops.take(), "step {k}");
+    }
+    dense_here(true, || f.guards.check_no_access_mirror());
+    assert_eq!(
+        dense_here(false, || r.owners.counters()),
+        dense_here(true, || f.owners.counters())
+    );
+    // A section freed in either form forgets the same pages.
+    dense_here(false, || r.owners.drop_section(SectionId(1)));
+    dense_here(true, || f.owners.drop_section(SectionId(1)));
+    assert_eq!(
+        dense_here(false, || seen(&r, N)).owners,
+        dense_here(true, || seen(&f, N)).owners
+    );
+    assert_eq!(dense_here(true, || f.owners.counters()).gpu_owned, 0);
+}
+
+/// The card path's moves out of no-access (a fetch, a forget, a page backed
+/// again) keep the dense mirror exact without a rebuild.
+#[test]
+fn w15b_the_no_access_mirror_follows_without_a_rebuild() {
+    dense_here(true, || {
+        let (e, ops, _) = engine(POOL);
+        back_pages(&e, 8, 8);
+        let all: Vec<PhysPage> = (0..8).map(pg).collect();
+        let runs: Vec<PhysRange> = (0..8).map(whole).collect();
+        e.claim_runs_opt(&runs, None, E1, &[]);
+        assert!(e.guards.nox_in_sync());
+        e.guards.check_no_access_mirror();
+        assert_eq!(
+            e.guards.no_access_many(&[pg(0), pg(7), pg(9)]),
+            vec![true, true, false]
+        );
+        let _ = e.on_touch(pg(2), 0x10, false); // fetched: write-guarded
+        e.guards.forget(&[pg(3)]);
+        let _ = e.guards.after_push(&[pg(4)], &[]); // backed again
+        assert!(e.guards.nox_in_sync(), "the hooked moves need no rebuild");
+        e.guards.check_no_access_mirror();
+        assert_eq!(
+            e.guards.no_access_many(&all),
+            vec![true, true, false, false, false, true, true, true]
+        );
+        // The next claim takes 2, 3 and 4 the full way: all no-access again.
+        e.claim_runs_opt(&runs, None, E5, &[]);
+        assert!(e.guards.nox_in_sync());
+        assert!(e.guards.no_access_many(&all).iter().all(|b| *b));
+        assert_eq!(e.owners.owner(pg(3)), Owner::Gpu(E1.max(&E5)));
+        ops.take();
+        let (pages, bytes) = (e.guards.nox_state().1, e.guards.nox_state().0);
+        assert_eq!(pages, 8);
+        assert!(bytes < 4096, "a chunk, not a page table: {bytes} B");
+    });
+}
+
+#[test]
+fn w15b_dense_claims_racing_fetches_with_forms_flipping() {
+    race_with(true, true);
+}
+
+#[test]
+fn w15b_old_claims_racing_fetches_with_forms_flipping() {
+    race_with(false, true);
 }

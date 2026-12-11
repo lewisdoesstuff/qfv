@@ -225,6 +225,9 @@ pub struct GuardCounters {
     pub same_value_drops: u64,
     /// Pages guarded now (any protection other than Open).
     pub guarded_pages: u64,
+    /// Moves into or out of no-access, all time (Wave 15B: the dense
+    /// mirror's check, `GuardPages`).
+    pub no_access_moves: u64,
     /// Of `write_faults`, the ones on a unit in a CPU watch or texture guard
     /// (main 12-03, run 1197: which guard the ~4,000 faults a frame are).
     pub watched_write_faults: u64,
@@ -574,8 +577,116 @@ impl PageGuard {
     }
 }
 
+/// Wave 15B (`VICTORY_VK_MEM_DENSE_OPT`): the page map, with a dense mirror
+/// of which pages are no-access ([`GuardTable::no_access_many`], the claim's
+/// look: a linear walk instead of a probe into ~330-byte entries a page).
+///
+/// The map is read and changed through `Deref`/`DerefMut` as before. The
+/// mirror stays exact by construction plus a check:
+/// - a page enters `NoAccess` only in [`GuardTable::claimed`], which sets
+///   its bit ([`GuardPages::nox_entered`]);
+/// - the card-path exits (`finish_fetch`, `after_push`'s backed pages) clear
+///   it ([`GuardPages::nox_left`]); a removal clears it (`remove` here takes
+///   over the map's);
+/// - every move into or out of `NoAccess` goes through `set_protect`, which
+///   counts it in [`GuardCounters::no_access_moves`]; the mirror counts the
+///   moves it followed (`synced`). Any other exit (a watch giving up a
+///   claimed page, or code added later) leaves the two apart, and the next
+///   look rebuilds the mirror from the map before it answers.
+#[derive(Default)]
+struct GuardPages {
+    map: HashMap<PhysPage, PageGuard>,
+    nox: crate::own::slots::PageSlots<bool>,
+    /// The `no_access_moves` the mirror has followed.
+    synced: u64,
+}
+
+impl std::ops::Deref for GuardPages {
+    type Target = HashMap<PhysPage, PageGuard>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for GuardPages {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+/// Mirror rebuilds since the last [`take_nox_rebuilds`] (Wave 15B).
+static NOX_REBUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes and zeroes the no-access mirror's rebuild count (Wave 15B: a
+/// rebuild is a move into or out of no-access the mirror did not follow).
+pub fn take_nox_rebuilds() -> u64 {
+    NOX_REBUILDS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl GuardPages {
+    /// The map's `remove`, with the page's mirror bit cleared.
+    fn remove(&mut self, page: &PhysPage) -> Option<PageGuard> {
+        let g = self.map.remove(page)?;
+        self.nox.set(*page, false);
+        Some(g)
+    }
+
+    /// `page` became no-access (`set_protect` counted the move).
+    fn nox_entered(&mut self, page: PhysPage) {
+        self.nox.set(page, true);
+        self.synced += 1;
+    }
+
+    /// `page` stopped being no-access (`set_protect` counted the move).
+    fn nox_left(&mut self, page: PhysPage) {
+        self.nox.set(page, false);
+        self.synced += 1;
+    }
+
+    /// Rebuilds the mirror if a move went by it (`moves`: the counters'
+    /// `no_access_moves`).
+    fn sync_nox(&mut self, moves: u64) {
+        if self.synced == moves {
+            return;
+        }
+        NOX_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut keys: Vec<PhysPage> = self
+            .map
+            .iter()
+            .filter(|(_, g)| g.protect == Protect::NoAccess)
+            .map(|(p, _)| *p)
+            .collect();
+        keys.sort_unstable();
+        let mut nox = crate::own::slots::PageSlots::default();
+        nox.update_many(&keys, |_, b| *b = true);
+        self.nox = nox;
+        self.synced = moves;
+    }
+
+    /// Tests: the mirror is the map's no-access pages exactly (after
+    /// [`sync_nox`](GuardPages::sync_nox)).
+    #[cfg(test)]
+    fn check_nox(&self) {
+        let mut want: Vec<PhysPage> = self
+            .map
+            .iter()
+            .filter(|(_, g)| g.protect == Protect::NoAccess)
+            .map(|(p, _)| *p)
+            .collect();
+        want.sort_unstable();
+        let mut got = Vec::new();
+        self.nox.for_each(|p, b| {
+            if b {
+                got.push(p);
+            }
+        });
+        got.sort_unstable();
+        assert_eq!(got, want, "the no-access mirror is the map's");
+    }
+}
+
 struct Inner {
-    pages: HashMap<PhysPage, PageGuard>,
+    pages: GuardPages,
     /// Pages with at least one hot unit (may hold stale ones; cleaned by
     /// `after_push`).
     hot_pages: HashSet<PhysPage>,
@@ -614,6 +725,9 @@ fn set_protect(c: &mut GuardCounters, g: &mut PageGuard, to: Protect) {
         (true, false) => c.guarded_pages += 1,
         (false, true) => c.guarded_pages -= 1,
         _ => {}
+    }
+    if (g.protect == Protect::NoAccess) != (to == Protect::NoAccess) {
+        c.no_access_moves += 1;
     }
     g.protect = to;
 }
@@ -1086,7 +1200,7 @@ impl GuardTable {
         let watch = watch::WatchSet::with_open(std::sync::Arc::clone(&open));
         GuardTable {
             inner: Mutex::new(Inner {
-                pages: HashMap::default(),
+                pages: GuardPages::default(),
                 hot_pages: HashSet::default(),
                 sub: 0,
                 frame: None,
@@ -1350,6 +1464,7 @@ impl GuardTable {
             end_final(c, g, ALL, EndWhy::Fetch);
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
+            table.nox_left(page);
             // The card's bytes are the page's now: a CPU watch over it hears
             // of them (B2).
             watch.fetched(page);
@@ -1433,6 +1548,9 @@ impl GuardTable {
             }
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
+            if protect == Protect::NoAccess {
+                pages.nox_left(p);
+            }
             raw.push((p, ALL));
         }
 
@@ -1527,11 +1645,7 @@ impl GuardTable {
                     // store faults and ends the generation before its
                     // bytes land. Never re-armed after: final units are
                     // left out of the re-arm below.
-                    let arm_now = if arm_finals {
-                        now_final & !g.armed
-                    } else {
-                        0
-                    };
+                    let arm_now = if arm_finals { now_final & !g.armed } else { 0 };
                     if arm_now != 0 {
                         g.armed |= arm_now;
                         g.rest &= !arm_now;
@@ -1689,6 +1803,7 @@ impl GuardTable {
             // what the card holds.
             g.hashed = 0;
             set_protect(c, g, Protect::NoAccess);
+            table.nox_entered(page);
             ops.push(GuardOp {
                 page,
                 units: ALL,
@@ -1936,11 +2051,55 @@ impl GuardTable {
         })
     }
 
+    /// Wave 15B: bytes the no-access mirror holds, and its pages.
+    pub fn nox_state(&self) -> (usize, usize) {
+        let inner = self.lock();
+        (inner.pages.nox.bytes(), inner.pages.nox.len())
+    }
+
+    /// Tests: whether the mirror followed every move so far (no rebuild
+    /// due).
+    #[cfg(test)]
+    pub(crate) fn nox_in_sync(&self) -> bool {
+        let inner = self.lock();
+        inner.pages.synced == inner.c.no_access_moves
+    }
+
+    /// Tests: the no-access mirror (brought up to date) is the map's.
+    #[cfg(test)]
+    pub(crate) fn check_no_access_mirror(&self) {
+        let mut inner = self.lock();
+        let Inner {
+            pages: table, c, ..
+        } = &mut *inner;
+        table.sync_nox(c.no_access_moves);
+        table.check_nox();
+    }
+
     /// Wave 14A (`VICTORY_VK_MEM_CLAIMS_OPT`): whether each of `pages` is
     /// no-access now (claimed, so a claim again changes nothing here:
     /// [`claimed`](GuardTable::claimed) passes such a page over), in one hold
     /// of the table's lock.
+    ///
+    /// Wave 15B ([`dense_opt_on`](crate::own::slots::dense_opt_on)): from
+    /// the dense mirror (`GuardPages`), one walk in page order.
     pub fn no_access_many(&self, pages: &[PhysPage]) -> Vec<bool> {
+        if crate::own::slots::dense_opt_on() {
+            let mut inner = self.lock();
+            let Inner {
+                pages: table, c, ..
+            } = &mut *inner;
+            table.sync_nox(c.no_access_moves);
+            // Tests check the mirror at every look (not the benches' big
+            // tables).
+            #[cfg(test)]
+            if table.map.len() <= 4096 {
+                table.check_nox();
+            }
+            let mut out = vec![false; pages.len()];
+            table.nox.get_many(pages, |i, b| out[i] = b);
+            return out;
+        }
         let inner = self.lock();
         pages
             .iter()
@@ -2603,6 +2762,47 @@ mod tests {
         }
         assert_eq!(g.counters().hot_units, 0);
         assert_eq!(g.protection(pg(1)), Protect::WriteGuard);
+    }
+
+    /// Wave 15B: a move out of no-access the mirror did not follow (as a
+    /// watch giving up a claimed page, `watch.rs`) is caught by the move
+    /// count, and the next look rebuilds the mirror before it answers.
+    #[test]
+    fn w15b_an_unfollowed_move_rebuilds_the_mirror() {
+        crate::own::slots::force_dense_here(Some(true));
+        let g = GuardTable::new();
+        g.after_push(&[pg(1), pg(2), pg(3)], &[]);
+        g.claimed(&[pg(1), pg(2)]);
+        assert!(g.nox_in_sync());
+        assert_eq!(
+            g.no_access_many(&[pg(1), pg(2), pg(3)]),
+            vec![true, true, false]
+        );
+        {
+            let mut inner = g.lock();
+            let Inner { pages, c, .. } = &mut *inner;
+            let pgd = pages.get_mut(&pg(2)).unwrap();
+            set_protect(c, pgd, Protect::WriteGuard);
+        }
+        assert!(!g.nox_in_sync());
+        assert_eq!(
+            g.no_access_many(&[pg(1), pg(2), pg(3)]),
+            vec![true, false, false]
+        );
+        assert!(g.nox_in_sync());
+        g.check_no_access_mirror();
+        // A page forgotten while no-access leaves no bit behind.
+        g.forget(&[pg(1)]);
+        assert!(g.nox_in_sync());
+        assert_eq!(g.no_access_many(&[pg(1)]), vec![false]);
+        g.check_no_access_mirror();
+        // The map form answers the same.
+        crate::own::slots::force_dense_here(Some(false));
+        assert_eq!(
+            g.no_access_many(&[pg(1), pg(2), pg(3)]),
+            vec![false, false, false]
+        );
+        crate::own::slots::force_dense_here(None);
     }
 
     #[test]

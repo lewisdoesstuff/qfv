@@ -129,14 +129,77 @@ pub struct OwnCounters {
     pub writes_while_fetching: u64,
 }
 
-/// Everything behind the table's one mutex. The map holds only non-CPU
-/// pages (absent = CPU-owned), so the common case costs nothing; `by_section`
-/// indexes the same pages per section so `drop_section` is O(pages of the
-/// section). `set`/`clear` are the only writers of both.
-#[derive(Default)]
+pub(crate) mod slots;
+
+use slots::{PageSlots, Slot, dense_opt_on};
+
+impl Slot for Owner {
+    const EMPTY: Owner = Owner::Cpu;
+}
+
+/// Where the non-CPU pages live. Both hold only non-CPU pages (absent =
+/// CPU-owned), so the common case costs nothing.
+enum Store {
+    /// f281021b9 (`VICTORY_VK_MEM_DENSE_OPT=0`): a map, and `by_section`
+    /// indexing the same pages per section so `drop_section` is O(pages of
+    /// the section). `State::set`/`State::clear` are the only writers of
+    /// both (and `drop_section`).
+    Hash {
+        owners: HashMap<PhysPage, Owner>,
+        by_section: HashMap<SectionId, HashSet<u32>>,
+    },
+    /// Wave 15B: a slot a page, chunked per section ([`PageSlots`]): the
+    /// claim's and the card base's batches walk it in page order.
+    Dense(PageSlots<Owner>),
+}
+
+impl Store {
+    fn new(dense: bool) -> Store {
+        if dense {
+            Store::Dense(PageSlots::default())
+        } else {
+            Store::Hash {
+                owners: HashMap::default(),
+                by_section: HashMap::default(),
+            }
+        }
+    }
+
+    fn is_dense(&self) -> bool {
+        matches!(self, Store::Dense(_))
+    }
+
+    /// The same pages in the other form (a flip of the switch).
+    fn convert(&mut self, dense: bool) {
+        if self.is_dense() == dense {
+            return;
+        }
+        let mut to = Store::new(dense);
+        match (&*self, &mut to) {
+            (Store::Hash { owners, .. }, Store::Dense(slots)) => {
+                let mut pages: Vec<(PhysPage, Owner)> =
+                    owners.iter().map(|(p, o)| (*p, *o)).collect();
+                pages.sort_unstable_by_key(|(p, _)| *p);
+                let keys: Vec<PhysPage> = pages.iter().map(|(p, _)| *p).collect();
+                slots.update_many(&keys, |i, o| *o = pages[i].1);
+            }
+            (Store::Dense(slots), Store::Hash { owners, by_section }) => {
+                slots.for_each(|p, o| {
+                    owners.insert(p, o);
+                    by_section.entry(p.section).or_default().insert(p.page);
+                });
+            }
+            _ => unreachable!("convert between the two forms"),
+        }
+        *self = to;
+    }
+}
+
+/// Everything behind the table's one mutex. `set`/`clear` are the only
+/// writers of single pages; the batches (`note_gpu_write_pages`,
+/// `renew_gpu_claims`) move non-CPU pages only.
 struct State {
-    owners: HashMap<PhysPage, Owner>,
-    by_section: HashMap<SectionId, HashSet<u32>>,
+    store: Store,
     /// Refused inexact CPU runs per card-owned page (offset, len), handed to
     /// the page's next copy-back as [`CopyBackPlan::keep`].
     keep: HashMap<PhysPage, Vec<(u32, u32)>>,
@@ -146,36 +209,62 @@ struct State {
 }
 
 impl State {
+    fn new() -> State {
+        State {
+            store: Store::new(dense_opt_on()),
+            keep: HashMap::default(),
+            fetched: 0,
+            refused: 0,
+            writes_while_fetching: 0,
+        }
+    }
+
+    #[inline]
     fn owner(&self, page: PhysPage) -> Owner {
-        self.owners.get(&page).copied().unwrap_or(Owner::Cpu)
+        match &self.store {
+            Store::Hash { owners, .. } => owners.get(&page).copied().unwrap_or(Owner::Cpu),
+            Store::Dense(slots) => slots.get(page),
+        }
     }
 
     fn set(&mut self, page: PhysPage, o: Owner) {
         if o == Owner::Cpu {
             self.clear(page);
         } else {
-            self.owners.insert(page, o);
-            self.by_section
-                .entry(page.section)
-                .or_default()
-                .insert(page.page);
+            match &mut self.store {
+                Store::Hash { owners, by_section } => {
+                    owners.insert(page, o);
+                    by_section
+                        .entry(page.section)
+                        .or_default()
+                        .insert(page.page);
+                }
+                Store::Dense(slots) => {
+                    slots.set(page, o);
+                }
+            }
         }
     }
 
     /// The page becomes CPU-owned. Whether it was card-owned before.
     fn clear(&mut self, page: PhysPage) -> bool {
         self.keep.remove(&page);
-        if self.owners.remove(&page).is_none() {
-            return false;
+        match &mut self.store {
+            Store::Hash { owners, by_section } => {
+                if owners.remove(&page).is_none() {
+                    return false;
+                }
+                let now_empty = by_section.get_mut(&page.section).is_some_and(|set| {
+                    set.remove(&page.page);
+                    set.is_empty()
+                });
+                if now_empty {
+                    by_section.remove(&page.section);
+                }
+                true
+            }
+            Store::Dense(slots) => slots.set(page, Owner::Cpu) != Owner::Cpu,
         }
-        let now_empty = self.by_section.get_mut(&page.section).is_some_and(|set| {
-            set.remove(&page.page);
-            set.is_empty()
-        });
-        if now_empty {
-            self.by_section.remove(&page.section);
-        }
-        true
     }
 }
 
@@ -217,15 +306,32 @@ pub struct OwnershipTable {
 impl OwnershipTable {
     pub fn new() -> OwnershipTable {
         OwnershipTable {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State::new()),
             fetched: Condvar::new(),
         }
     }
 
     /// The state stays consistent between statements, so a panic elsewhere
     /// (a failing test thread) must not make every later call panic too.
+    /// After a flip of [`dense_opt_on`] the pages move to the other form
+    /// here (once a flip: ~50k pages, a few ms).
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let dense = dense_opt_on();
+        if st.store.is_dense() != dense {
+            st.store.convert(dense);
+        }
+        st
+    }
+
+    /// Wave 15B: whether the pages are in the dense form now, and the bytes
+    /// that form holds (0 in the map form).
+    pub fn dense_state(&self) -> (bool, usize) {
+        let st = self.lock();
+        match &st.store {
+            Store::Dense(slots) => (true, slots.bytes()),
+            Store::Hash { .. } => (false, 0),
+        }
     }
 
     pub fn owner(&self, page: PhysPage) -> Owner {
@@ -247,7 +353,16 @@ impl OwnershipTable {
             return;
         }
         let st = self.lock();
-        pages.retain(|p| matches!(st.owner(*p), Owner::Cpu));
+        match &st.store {
+            Store::Dense(slots) => {
+                // Wave 15B: one walk of the slots in page order.
+                let mut cpu = vec![false; pages.len()];
+                slots.get_many(pages, |i, o| cpu[i] = o == Owner::Cpu);
+                let mut k = cpu.iter();
+                pages.retain(|_| *k.next().unwrap_or(&false));
+            }
+            Store::Hash { .. } => pages.retain(|p| matches!(st.owner(*p), Owner::Cpu)),
+        }
     }
 
     /// Wave 15: returns `page` followed by up to `max_pages - 1` contiguous
@@ -315,8 +430,22 @@ impl OwnershipTable {
     /// pages.
     pub fn note_gpu_write_pages(&self, pages: &[PhysPage], epoch: GpuEpoch) {
         let mut st = self.lock();
+        if let Store::Dense(slots) = &mut st.store {
+            // Wave 15B: one walk of the slots (no `by_section` to keep).
+            slots.update_many(pages, |_, o| {
+                let claim = match *o {
+                    Owner::Cpu => epoch,
+                    Owner::Gpu(old) | Owner::Mixed(old) | Owner::Fetching(old) => old.max(&epoch),
+                };
+                *o = Owner::Gpu(claim);
+            });
+            return;
+        }
         for &p in pages {
-            match st.owners.get_mut(&p) {
+            let Store::Hash { owners, .. } = &mut st.store else {
+                unreachable!("the map form");
+            };
+            match owners.get_mut(&p) {
                 Some(o) => {
                     let claim = match *o {
                         Owner::Cpu => epoch,
@@ -350,12 +479,29 @@ impl OwnershipTable {
         debug_assert_eq!(pages.len(), steady.len());
         let mut rest = Vec::new();
         let mut st = self.lock();
-        for (&p, &s) in pages.iter().zip(steady) {
-            if s && let Some(Owner::Gpu(old)) = st.owners.get_mut(&p) {
-                *old = old.max(&epoch);
-                continue;
+        match &mut st.store {
+            Store::Dense(slots) => {
+                // Wave 15B: one walk of the slots in page order. A page
+                // that is not exactly `Gpu`, or not steady, is left as it is.
+                slots.update_many(pages, |i, o| {
+                    if steady[i]
+                        && let Owner::Gpu(old) = o
+                    {
+                        *old = old.max(&epoch);
+                    } else {
+                        rest.push(pages[i]);
+                    }
+                });
             }
-            rest.push(p);
+            Store::Hash { owners, .. } => {
+                for (&p, &s) in pages.iter().zip(steady) {
+                    if s && let Some(Owner::Gpu(old)) = owners.get_mut(&p) {
+                        *old = old.max(&epoch);
+                        continue;
+                    }
+                    rest.push(p);
+                }
+            }
         }
         rest
     }
@@ -562,10 +708,15 @@ impl OwnershipTable {
     pub fn drop_section(&self, s: SectionId) {
         {
             let mut st = self.lock();
-            if let Some(pages) = st.by_section.remove(&s) {
-                for page in pages {
-                    st.owners.remove(&PhysPage { section: s, page });
+            match &mut st.store {
+                Store::Hash { owners, by_section } => {
+                    if let Some(pages) = by_section.remove(&s) {
+                        for page in pages {
+                            owners.remove(&PhysPage { section: s, page });
+                        }
+                    }
                 }
+                Store::Dense(slots) => slots.drop_section(s, |_, _| {}),
             }
         }
         self.fetched.notify_all();
@@ -582,13 +733,15 @@ impl OwnershipTable {
             writes_while_fetching: st.writes_while_fetching,
             ..OwnCounters::default()
         };
-        for o in st.owners.values() {
-            match o {
-                Owner::Cpu => {}
-                Owner::Gpu(_) => c.gpu_owned += 1,
-                Owner::Mixed(_) => c.mixed += 1,
-                Owner::Fetching(_) => c.fetching += 1,
-            }
+        let mut count = |o: Owner| match o {
+            Owner::Cpu => {}
+            Owner::Gpu(_) => c.gpu_owned += 1,
+            Owner::Mixed(_) => c.mixed += 1,
+            Owner::Fetching(_) => c.fetching += 1,
+        };
+        match &st.store {
+            Store::Hash { owners, .. } => owners.values().for_each(|o| count(*o)),
+            Store::Dense(slots) => slots.for_each(|_, o| count(o)),
         }
         c
     }

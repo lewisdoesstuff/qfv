@@ -776,6 +776,12 @@ fn claims_opt_env() -> bool {
 /// 0: the environment decides; 1: off; 2: on.
 static CLAIMS_OPT_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Wave 15B (`VICTORY_VK_MEM_DENSE_OPT`, on unless `0`): the ownership
+/// table's dense page slots and the guard table's dense no-access mirror,
+/// for the claim's steady re-claim and the card base's CPU-owned look
+/// (`own/slots.rs`). Flips at run time like [`set_claims_opt`].
+pub use crate::own::slots::{dense_opt_on, set_dense_opt};
+
 /// Sets [`claims_opt_on`] (the in-run A/B).
 pub fn set_claims_opt(on: bool) {
     CLAIMS_OPT_SET.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);

@@ -831,6 +831,52 @@ fn take_rel_sub_report() -> String {
         + &super::sparse::take_flush_report()
         + "] "
         + &take_w14a_report()
+        + " "
+        + &take_w15b_report()
+}
+
+/// Wave 15B (`VICTORY_VK_MEM_DENSE_OPT`), by the switch's state at each call
+/// (a 10 s window may hold both sides of an A/B): ns of `[after's claim on,
+/// off, before's card base on, off]`, and `after` claims on and off.
+static W15B_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static W15B_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The dense tables' heap, sampled every [`W15B_MEM_EVERY`] claims:
+/// `[ownership slots bytes (0: map form), no-access mirror bytes, its pages]`.
+static W15B_MEM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const W15B_MEM_EVERY: u64 = 512;
+
+fn w15b_sample_mem(engine: &victory_mem::Engine, calls: u64) {
+    if calls % W15B_MEM_EVERY != 0 {
+        return;
+    }
+    let (_, own_b) = engine.owners.dense_state();
+    let (nox_b, nox_n) = engine.guards.nox_state();
+    W15B_MEM[0].store(own_b as u64, Ordering::Relaxed);
+    W15B_MEM[1].store(nox_b as u64, Ordering::Relaxed);
+    W15B_MEM[2].store(nox_n as u64, Ordering::Relaxed);
+}
+
+/// `w15b[on=<switch now> claims=<on ms>/<off ms> calls=<on>/<off>
+/// cbase=<on ms>/<off ms> mem=<ownership KB>/<mirror KB>/<mirror pages>
+/// rebuilds=<mirror rebuilds>]`.
+fn take_w15b_report() -> String {
+    let n: [u64; 4] = std::array::from_fn(|i| W15B_NS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2] = std::array::from_fn(|i| W15B_CALLS[i].swap(0, Ordering::Relaxed));
+    let m: [u64; 3] = std::array::from_fn(|i| W15B_MEM[i].load(Ordering::Relaxed));
+    format!(
+        "w15b[on={} claims={:.0}/{:.0}ms calls={}/{} cbase={:.0}/{:.0}ms mem={}/{}KB/{} rebuilds={}]",
+        u8::from(victory_mem::engine::dense_opt_on()),
+        n[0] as f64 / 1e6,
+        n[1] as f64 / 1e6,
+        c[0],
+        c[1],
+        n[2] as f64 / 1e6,
+        n[3] as f64 / 1e6,
+        m[0] / 1024,
+        m[1] / 1024,
+        m[2],
+        victory_mem::guard::take_nox_rebuilds()
+    )
 }
 
 /// `VICTORY_VK_HASH_SPLIT_BYTES` (default on): the release's parallel hash
@@ -2041,6 +2087,7 @@ impl MemRelease {
         // Not with `VICTORY_VK_NO_CLAIMS=1` (Neon 12-04: run 1302 made a
         // card base every submission for pages that never became card-owned).
         let t_cbase = std::time::Instant::now();
+        let dense_opt = victory_mem::engine::dense_opt_on();
         // Wave 14A: the claim's pages once, for the card base here and the
         // claim in `after`.
         let claims_opt = victory_mem::engine::claims_opt_on();
@@ -2068,6 +2115,7 @@ impl MemRelease {
         let cbase_ns = t_cbase.elapsed().as_nanos() as u64;
         REL_SUB_NS[12].fetch_add(cbase_ns, Ordering::Relaxed);
         W14A_NS[2 + usize::from(!claims_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
+        W15B_NS[2 + usize::from(!dense_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
         REL_SUB_NS[7].fetch_add(t_post.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         Ok(Prepared {
@@ -2231,6 +2279,7 @@ impl MemRelease {
         // M2: [claims, cardbase, staging commit, closures] ns.
         let t0 = std::time::Instant::now();
         let claims_opt = victory_mem::engine::claims_opt_on();
+        let dense_opt = victory_mem::engine::dense_opt_on();
         let mut base_ns = 0u64;
         // `VICTORY_VK_NO_CLAIMS=1` (diagnostic, main 12-03, run 1180): no
         // GPU write is claimed, so nothing is ever copied back over the
@@ -2269,11 +2318,13 @@ impl MemRelease {
         let t1 = std::time::Instant::now();
         {
             let k = usize::from(!claims_opt);
-            W14A_NS[k].fetch_add(
-                ns_between(t0, t1).saturating_sub(base_ns),
-                Ordering::Relaxed,
-            );
+            let claim_ns = ns_between(t0, t1).saturating_sub(base_ns);
+            W14A_NS[k].fetch_add(claim_ns, Ordering::Relaxed);
             W14A_CALLS[k].fetch_add(1, Ordering::Relaxed);
+            let d = usize::from(!dense_opt);
+            W15B_NS[d].fetch_add(claim_ns, Ordering::Relaxed);
+            let calls = W15B_CALLS[d].fetch_add(1, Ordering::Relaxed) + 1;
+            w15b_sample_mem(&self.engine, calls);
         }
         if let Some(b) = p.base.clone().filter(|b| b.recorded()) {
             let engine = self.engine.clone();
