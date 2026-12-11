@@ -1733,9 +1733,11 @@ impl Lanes {
             // libdeflate's streams it refused and short ones, since start.
             let inflate = if inflate_fast() {
                 format!(
-                    " libdeflate: retried={} short={}",
+                    " libdeflate: retried={} short={} large_stages={} grown={}",
                     INFLATE_RETRIED.load(Ordering::Relaxed),
-                    INFLATE_SHORT.load(Ordering::Relaxed)
+                    INFLATE_SHORT.load(Ordering::Relaxed),
+                    STAGE_LARGE.swap(0, Ordering::Relaxed),
+                    STAGE_POOL_GROWN.swap(0, Ordering::Relaxed)
                 )
             } else {
                 String::new()
@@ -2435,11 +2437,47 @@ fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESUL
             }
             stage_in(&mut scratch[..bytes])
         })
+    } else if large_stage_pooled(bytes) {
+        // Wave 20B: a kept buffer instead of a zeroed allocation (fresh
+        // pages, each faulted in and zeroed by the kernel) per request.
+        let mut scratch = STAGE_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+        if scratch.len() < bytes {
+            STAGE_POOL_GROWN.fetch_add(1, Ordering::Relaxed);
+            scratch.resize(bytes, 0);
+        }
+        let staged = stage_in(&mut scratch[..bytes]);
+        let mut pool = STAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < STAGE_POOL_BUFFERS {
+            pool.push(scratch);
+        }
+        staged
     } else {
         stage_in(&mut vec![0u8; bytes])
     };
     prof::add(phase, started.elapsed(), bytes);
     staged.or_else(|_| inflate(source, out))
+}
+
+/// Wave 20B (`VICTORY_W20B_BGCPU_OPT`): staging buffers for destinations
+/// over [`STAGE_KEPT_BYTES`] and up to this size, kept between requests,
+/// at most [`STAGE_POOL_BUFFERS`] of them (~64 MB at most).
+const STAGE_POOL_MAX_BYTES: usize = 16 << 20;
+const STAGE_POOL_BUFFERS: usize = 4;
+static STAGE_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Large stagings that had to grow a buffer (a zeroed allocation's cost).
+static STAGE_POOL_GROWN: AtomicU64 = AtomicU64::new(0);
+/// Large stagings, pooled or not.
+static STAGE_LARGE: AtomicU64 = AtomicU64::new(0);
+
+/// A staging over [`STAGE_KEPT_BYTES`] (counted): whether it takes a
+/// pooled buffer.
+fn large_stage_pooled(bytes: usize) -> bool {
+    STAGE_LARGE.fetch_add(1, Ordering::Relaxed);
+    bytes <= STAGE_POOL_MAX_BYTES && victory_gpu::w20b_bgcpu_opt()
 }
 
 /// `VICTORY_INFLATE_STAGE` ([`inflate_to_destination`]): on unless `0`.

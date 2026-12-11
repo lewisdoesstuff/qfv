@@ -810,6 +810,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "twox-hash",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
