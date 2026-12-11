@@ -8984,7 +8984,11 @@ mod tests {
                     // A re-point: every slot of the key onto another
                     // texture's image (the record decoded again).
                     let (id, image) = (5 + next(3), Some(vk::Image::from_raw(10 + next(3))));
+                    // As `repoint`: the key's texture first, then its slots.
                     for rev in [&mut whole, &mut split] {
+                        if let Some(ent) = rev.by_key.get_mut(&key) {
+                            ent.id = id;
+                        }
                         for slot in rev.slots_of(&key) {
                             let n = rev.by_slot.named(&slot).expect("slot of the key");
                             rev.set(slot, n.showing(id, image));
