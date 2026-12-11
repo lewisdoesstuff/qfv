@@ -1323,7 +1323,11 @@ pub(crate) fn sync_page_fast(
     // vk-desc-micro-opt: the record `pf_ahead` slots on, if it changed, has
     // its XLAT-2 entry and its entry's `LIVE` word prefetched (both random
     // reads of tables far past L2; the metas above are sequential).
-    let pf_ahead = if xlat2 && ab & AB_PF == 0 { sync_pf_ahead() } else { 0 };
+    let pf_ahead = if xlat2 && ab & AB_PF == 0 {
+        sync_pf_ahead()
+    } else {
+        0
+    };
     let pf_end = indices.end;
     if cyc_on {
         m.page[m.variant][2] = tsc().wrapping_sub(page_t0);
@@ -2026,14 +2030,7 @@ fn sync_pf_ahead() -> u64 {
 /// prefetched. Hints only: nothing is read into the program but the record
 /// and its `seen`.
 #[inline(always)]
-fn prefetch_ahead(
-    t: &Table,
-    page_bytes: &[u8],
-    from: usize,
-    handle: u64,
-    index: u64,
-    tex: bool,
-) {
+fn prefetch_ahead(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index: u64, tex: bool) {
     let Some(off) = (handle as usize).checked_sub(from) else {
         return;
     };
@@ -3000,7 +2997,8 @@ pub(crate) fn sync_cyc_line() -> Option<String> {
 
 /// The record counts the cycle meter saw (its own: [`CHG_PATH_COUNTS`]
 /// counts with the meter off too).
-static CYC_PATH_N: [[AtomicU64; N_PATHS]; 2] = [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
+static CYC_PATH_N: [[AtomicU64; N_PATHS]; 2] =
+    [const { [const { AtomicU64::new(0) }; N_PATHS] }; 2];
 
 std::thread_local! {
     static SYNC_METERS: std::cell::Cell<(SyncMeters, u64)> =
@@ -7437,8 +7435,14 @@ mod tests {
             assert!(xlat_ok_before(before, true), "{before:#x}");
         }
         for flag in [HAS_REC, HAS_ACCEL] {
-            assert!(!xlat_ok_before(code(NullKind::Storage) | flag, true), "{flag:#x}");
-            assert!(!xlat_ok_before(code(NullKind::SampledImage) | flag, true), "{flag:#x}");
+            assert!(
+                !xlat_ok_before(code(NullKind::Storage) | flag, true),
+                "{flag:#x}"
+            );
+            assert!(
+                !xlat_ok_before(code(NullKind::SampledImage) | flag, true),
+                "{flag:#x}"
+            );
         }
         for before in [
             code(NullKind::Storage) | HAS_TITLE,
@@ -8462,7 +8466,8 @@ mod tests {
             let mut want: Vec<(u32, u64)> = model.iter().map(|(&s, &i)| (s, i)).collect();
             want.sort_unstable();
             assert_eq!(seen, want);
-            let mut owned: Vec<(u32, u64)> = m.into_iter().map(|(s, n)| (s, n.texture_id)).collect();
+            let mut owned: Vec<(u32, u64)> =
+                m.into_iter().map(|(s, n)| (s, n.texture_id)).collect();
             owned.sort_unstable();
             assert_eq!(owned, want);
         }
