@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{GAME_EXE, Settings};
 
-/// The validated Vulkan profile (runs 1837/1839): every switch the launcher
+/// The validated Vulkan profile (runs 2077/2082/2087/2089, after wave 20): every switch the launcher
 /// sets that the user does not choose in the window. One table, so a switch
 /// that becomes victory's own default is one line to delete.
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
@@ -17,7 +17,7 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_DIRECT_SPIRV", "1"),
     ("VICTORY_VK_BDA_RECORDS", "0"),
     ("VICTORY_VK_CBV_SSBO", "1"),
-    ("VICTORY_VK_GPU_DETILE", "1"),
+    ("VICTORY_VK_GPU_DETILE", "0"),
     ("VICTORY_VK_RESIDENCY", "1"),
     ("VICTORY_VK_RES_SHRINK_FRAMES", "20"),
     ("VICTORY_VK_BREADCRUMBS", "0"),
@@ -30,11 +30,11 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_PRESENT_THREAD", "1"),
     ("VICTORY_VK_CLASS_C", "1"),
     ("VICTORY_VK_MEM_PRIO", "1"),
-    ("VICTORY_VK_RES_HIGH", "82"),
-    ("VICTORY_VK_RES_LOW", "72"),
+    ("VICTORY_VK_RES_HIGH", "90"),
+    ("VICTORY_VK_RES_LOW", "84"),
     ("VICTORY_VK_DEDICATED_MIN_MB", "4"),
     ("VICTORY_VK_SMALL_BLOCK_MB", "4"),
-    ("VICTORY_VK_ARENA_KEEP_EMPTY", "1"),
+    ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "1200"),
     ("VICTORY_VK_ALIAS_TARGETS", "1"),
     ("VICTORY_VK_ALIAS_TAKEOVER", "1"),
@@ -80,9 +80,13 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_APU_ASYNC", "1"),
     ("VICTORY_VK_ADDR_REPORT", "1"),
     ("VICTORY_VK_RT_TLAS_BATCH", "1"),
-    ("VICTORY_LATE_WAIT", "3"),
-    ("VICTORY_WIDE_BACK", "1"),
-    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_VK_QUEUE_MODE", "async_compute"),
+    ("VICTORY_VK_PRESENT_DEDICATED_QUEUE", "1"),
+    ("VICTORY_VK_KEPT_MIPS_MB", "1536"),
+    ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
+    ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
+    ("VICTORY_VK_RES_BEGIN_CAP", "1"),
+    ("VICTORY_BORDERLESS", "1"),
     ("VICTORY_VK_PIPE_HANG_DUMP", "0"),
 ];
 
@@ -301,6 +305,34 @@ mod tests {
             assert!(!keys.contains(&own), "{own}");
         }
         assert_eq!(get_default("VICTORY_BACKEND"), Some("vk"));
+    }
+
+    /// The post-wave-20 profile (runs 2077/2082/2087/2089), and the
+    /// D3D12-only switches gone from it.
+    #[test]
+    fn defaults_are_the_post_wave_20_profile() {
+        for (k, v) in [
+            ("VICTORY_VK_GPU_DETILE", "0"),
+            ("VICTORY_VK_RES_HIGH", "90"),
+            ("VICTORY_VK_RES_LOW", "84"),
+            ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
+            ("VICTORY_VK_QUEUE_MODE", "async_compute"),
+            ("VICTORY_VK_PRESENT_DEDICATED_QUEUE", "1"),
+            ("VICTORY_VK_KEPT_MIPS_MB", "1536"),
+            ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
+            ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
+            ("VICTORY_VK_RES_BEGIN_CAP", "1"),
+            ("VICTORY_BORDERLESS", "1"),
+        ] {
+            assert_eq!(get_default(k), Some(v), "{k}");
+        }
+        for gone in [
+            "VICTORY_LATE_WAIT",
+            "VICTORY_WIDE_BACK",
+            "VICTORY_TEXTURE_NO_WAIT",
+        ] {
+            assert_eq!(get_default(gone), None, "{gone}");
+        }
     }
 
     fn get_default(key: &str) -> Option<&'static str> {
