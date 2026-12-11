@@ -204,7 +204,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, RwLock, Weak};
 use std::time::Duration;
@@ -783,13 +783,33 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// Takes no submitter lock (`wait_epoch(e, 0)`).
     fn reached(&self, e: GpuEpoch) -> bool;
 
+    /// vk-fix-slot-audit: `vkdesc::prepare_views` for a swap of `key`'s
+    /// texture onto `new`: makes now every view [`Self::repoint`] would write
+    /// into the slots naming the key, and returns how many it made (0: each
+    /// existed). Phase 2 re-points only once everything submitted before
+    /// those views were made has finished (`Pending::views_gate`): a list in
+    /// flight reads a slot a re-point wrote, and a view made after the list
+    /// was submitted is not one it can read (NVIDIA: the index's previous
+    /// texture header, which may name a freed image; runs 1846-1850).
+    fn prepare_views(
+        &self,
+        key: TexKey,
+        image: vk::Image,
+        desc: &tex::TextureDesc,
+        first_level: u32,
+        twinned: bool,
+    ) -> usize;
+
     /// `vkdesc::repoint(key, t)`: every heap slot that names the texture
     /// `key` is re-decoded against `t.texture()` (the new image: the swap
     /// has been made), the views taken through the view cache (new views for
     /// the new image, never the old image's); a key it does not know (a
     /// released texture) is a no-op. Runs on a title thread, no `st`; the
     /// slots it writes are the title's, so a list in flight that reads one
-    /// sees the old or the new descriptor (both valid until `last`).
+    /// sees the old or the new descriptor: the old image is valid until
+    /// `last`, the new one's views only for lists submitted after they were
+    /// made (vk-fix-slot-audit: [`Self::prepare_views`] first, and the
+    /// re-point once those lists are done).
     fn repoint(&self, key: TexKey, t: &VkTexture);
 
     /// Phase 2's end and release-while-pending: `old` was replaced (or is a
@@ -1181,6 +1201,16 @@ impl TexCard for BackendTexCard {
     }
     fn reached(&self, e: GpuEpoch) -> bool {
         self.backend.submit.handle().reached(e)
+    }
+    fn prepare_views(
+        &self,
+        key: TexKey,
+        image: vk::Image,
+        desc: &tex::TextureDesc,
+        first_level: u32,
+        twinned: bool,
+    ) -> usize {
+        crate::vkdesc::prepare_views(key, image, desc, first_level, twinned)
     }
     fn repoint(&self, key: TexKey, t: &VkTexture) {
         // Every slot that names the key is decoded again against
@@ -2837,6 +2867,15 @@ pub(crate) struct Textures {
     class_c_refresh: class_c_refresh::Refresh,
     /// vk-tex-sup-reup-opt: superseded at creation (`vk_tex/eager_super.rs`).
     eager: eager_super::Index,
+    /// vk-fix-slot-audit: alias-private moves whose new image's views were
+    /// made and whose re-point waits for the gate read after them
+    /// ([`Textures::alias_private_step`]): the texture, its new image, the
+    /// gate, and the image the texture held when the move was made.
+    private_wait: Mutex<Vec<(TextureId, tex::Texture, GpuEpoch, vk::Image)>>,
+    /// vk-fix-slot-audit: adopts whose views were made (or found), each
+    /// with the image they are of and the gate read after
+    /// ([`Textures::adopt_step`]).
+    adopt_wait: Mutex<Vec<(TexKey, Weak<VkTexture>, vk::Image, GpuEpoch)>>,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -3588,6 +3627,10 @@ struct Pending {
     new: Option<tex::Texture>,
     /// The copy item's epoch: phase 2 waits for it.
     e_copy: GpuEpoch,
+    /// vk-fix-slot-audit: `submitted()` read after phase 2 made the new
+    /// image's views ([`TexCard::prepare_views`]); the re-point waits for it
+    /// (`None`: not made yet).
+    views_gate: Option<GpuEpoch>,
     /// The finest level the new image holds (the policy's resident level
     /// once phase 2 is done).
     to: u32,
@@ -3603,6 +3646,62 @@ struct Pending {
     window: BTreeSet<u32>,
     /// What phase 1 itself returned as not done (the new image lacks them).
     not_done: Vec<u32>,
+}
+
+/// [`Textures::swap_views`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapViews {
+    /// Re-point now.
+    Ready,
+    /// The gate is not reached yet.
+    Wait,
+    /// Views were made now: the gate is read after them.
+    Made,
+}
+
+/// vk-fix-slot-audit: swaps whose re-point waited for their views' gate.
+pub(crate) static SWAP_VIEWS_GATED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_VK_SWAP_VIEWS_FIRST` (on; `=0` off, the escape hatch): a swap's
+/// new image gets its views before its re-point, and the re-point waits until
+/// everything submitted before they were made is done
+/// ([`TexCard::prepare_views`]; runs 1846-1850's device losses).
+pub(crate) fn swap_views_first_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_SWAP_VIEWS_FIRST").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// vk-fix-slot-audit (run 1851: the swaps gated, still a loss at 225 s): an
+/// adopt (`vkdesc::finish_texture_slot`: a slot showed the texture of a key
+/// other slots waited for, as nulls) re-points every slot of the key at
+/// once, writing the texture's views (made just now by the sync, a view
+/// cache hit or not) into slots lists in flight read. Queued here instead
+/// and re-pointed by [`Textures::adopt_step`] once everything submitted
+/// after its views were made is done; the waiting slots stay null until.
+static ADOPT_QUEUE: Mutex<Vec<(TexKey, Weak<VkTexture>)>> = Mutex::new(Vec::new());
+/// Adopts queued, gated (a gate read for them), re-pointed.
+pub(crate) static ADOPTS_QUEUED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ADOPTS_GATED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ADOPTS_REPOINTED: AtomicU64 = AtomicU64::new(0);
+/// Something is queued or waiting: [`Textures::adopt_step`] has work.
+static ADOPT_ANY: AtomicBool = AtomicBool::new(false);
+
+/// `vkdesc`'s adopt: queues the re-point of `key` onto `t` (see
+/// [`ADOPT_QUEUE`]). False when off (`VICTORY_VK_SWAP_VIEWS_FIRST=0`): the
+/// caller re-points at once, as before.
+pub(crate) fn queue_adopt(key: TexKey, t: &Arc<VkTexture>) -> bool {
+    if !swap_views_first_on() {
+        return false;
+    }
+    let mut q = ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !q.iter().any(|(k, _)| *k == key) {
+        q.push((key, Arc::downgrade(t)));
+        ADOPTS_QUEUED.fetch_add(1, Relaxed);
+    }
+    ADOPT_ANY.store(true, Release);
+    true
 }
 
 #[derive(Default)]
@@ -4249,17 +4348,32 @@ impl Textures {
     /// here name the new image; one recorded before reads the old once more.
     /// Up to `VICTORY_VK_ALIAS_PRIVATE_MB` in all; past it, counted. A title
     /// entry point, no backend lock held.
+    ///
+    /// vk-fix-slot-audit: the new image's views are made before the
+    /// re-point and the re-point waits for the gate read after them (as a
+    /// residency swap's, [`Self::swap_views`]): the move is parked in
+    /// `private_wait` and finished by a later call.
     pub(crate) fn alias_private_step(&self) {
         use crate::vk_alias_own as own;
         let ids = own::take_private();
-        if ids.is_empty() {
+        let parked = !lock(&self.private_wait).is_empty();
+        if ids.is_empty() && !parked {
             return;
         }
         let Some(card) = self.card.get() else {
             return;
         };
         let card: &dyn TexCard = &**card;
+        if parked {
+            self.private_finish_parked(card);
+        }
         for id in ids {
+            if lock(&self.private_wait)
+                .iter()
+                .any(|(w, _, _, _)| w.0 == id)
+            {
+                continue;
+            }
             let Some(vk) = self.by_id(TextureId(id)) else {
                 continue;
             };
@@ -4288,14 +4402,80 @@ impl Textures {
                     continue;
                 }
             };
+            let was = cur.image;
             drop(cur);
+            // The bytes count from here: a parked move holds its image.
+            own::PRIVATE_NOW[own::PRIV_BYTES].fetch_add(bytes, Relaxed);
+            if swap_views_first_on()
+                && card.prepare_views(
+                    vk.key(),
+                    new.image,
+                    &new.desc,
+                    new.first_level,
+                    vk.twin().is_some(),
+                ) > 0
+            {
+                let gate = card.submitted();
+                SWAP_VIEWS_GATED.fetch_add(1, Relaxed);
+                lock(&self.private_wait).push((TextureId(id), new, gate, was));
+                continue;
+            }
+            Self::private_finish(card, id, &vk, new);
+        }
+    }
+
+    /// The parked alias-private moves whose gate is reached: each is
+    /// finished, or parked again when its views needed making once more
+    /// (a slot gained one meanwhile), or its new image retired when the
+    /// texture went or no longer holds the image the move was made for.
+    fn private_finish_parked(&self, card: &dyn TexCard) {
+        use crate::vk_alias_own as own;
+        let due: Vec<_> = {
+            let mut w = lock(&self.private_wait);
+            let (due, keep): (Vec<_>, Vec<_>) =
+                w.drain(..).partition(|(_, _, g, _)| card.reached(*g));
+            *w = keep;
+            due
+        };
+        let mut again = Vec::new();
+        for (id, new, _, was) in due {
+            let vk = self.by_id(id).filter(|vk| vk.texture().image == was);
+            let Some(vk) = vk else {
+                own::PRIVATE_NOW[own::PRIV_BYTES].fetch_sub(new.place.size, Relaxed);
+                card.retire_replaced(new, card.submitted());
+                continue;
+            };
+            if card.prepare_views(
+                vk.key(),
+                new.image,
+                &new.desc,
+                new.first_level,
+                vk.twin().is_some(),
+            ) > 0
+            {
+                again.push((id, new, was));
+                continue;
+            }
+            Self::private_finish(card, id.0, &vk, new);
+        }
+        if !again.is_empty() {
+            let gate = card.submitted();
+            lock(&self.private_wait).extend(again.into_iter().map(|(i, n, w)| (i, n, gate, w)));
+        }
+    }
+
+    /// An alias-private move's swap, re-point and `last` (its new image's
+    /// views made before a gate the card has passed, or the switch off).
+    fn private_finish(card: &dyn TexCard, id: u32, vk: &Arc<VkTexture>, new: tex::Texture) {
+        use crate::vk_alias_own as own;
+        let bytes = new.place.size;
+        {
             let old = vk.swap_image(new);
-            card.repoint(vk.key(), &vk);
+            card.repoint(vk.key(), vk);
             // After the re-point: a list submitted before it read the old image.
             let last = card.submitted();
             old.replace_at(last);
             let n = own::PRIVATE_NOW[own::PRIV_MOVED].fetch_add(1, Relaxed) + 1;
-            own::PRIVATE_NOW[own::PRIV_BYTES].fetch_add(bytes, Relaxed);
             if n <= 64 {
                 tracing::info!(
                     texture = id,
@@ -4308,6 +4488,74 @@ impl Textures {
             }
             drop(old);
         }
+    }
+
+    /// vk-fix-slot-audit: the adopts [`queue_adopt`] queued get their views
+    /// made (or found) and a gate read after; a waiting one whose gate the
+    /// card has reached is re-pointed, or gated again when its texture's
+    /// image changed meanwhile, or dropped when the texture went (its slots
+    /// stay waiting for the next). A key queued again while waiting starts over (its new
+    /// slot's view may be newer than the gate). A title entry point, no
+    /// backend lock held.
+    pub(crate) fn adopt_step(&self) {
+        if !ADOPT_ANY.load(Acquire) {
+            return;
+        }
+        let Some(card) = self.card.get() else {
+            return;
+        };
+        let card: &dyn TexCard = &**card;
+        let queued = std::mem::take(&mut *ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+        let due: Vec<_> = {
+            let mut w = lock(&self.adopt_wait);
+            w.retain(|(k, ..)| !queued.iter().any(|(q, _)| q == k));
+            let (due, keep): (Vec<_>, Vec<_>) = w.drain(..).partition(|(.., g)| card.reached(*g));
+            *w = keep;
+            due
+        };
+        // The texture's image and how many views were made now.
+        let prepare = |key: TexKey, t: &Arc<VkTexture>| -> (vk::Image, usize) {
+            let cur = t.texture();
+            let made = card.prepare_views(
+                key,
+                cur.image,
+                &cur.desc,
+                cur.first_level,
+                t.twin().is_some(),
+            );
+            (cur.image, made)
+        };
+        let mut gate_now: Vec<(TexKey, Weak<VkTexture>, vk::Image)> = Vec::new();
+        for (key, weak) in queued {
+            let Some(t) = weak.upgrade() else {
+                continue;
+            };
+            let (image, _) = prepare(key, &t);
+            gate_now.push((key, weak, image));
+        }
+        for (key, weak, image, _) in due {
+            let Some(t) = weak.upgrade() else {
+                continue;
+            };
+            // vk-w16b: a slot that named the key since the gate was read may
+            // need a view made now: gated again, as an image change is.
+            let (now, made) = prepare(key, &t);
+            if now != image || made > 0 {
+                gate_now.push((key, weak, now));
+                continue;
+            }
+            card.repoint(key, &t);
+            ADOPTS_REPOINTED.fetch_add(1, Relaxed);
+        }
+        if !gate_now.is_empty() {
+            let g = card.submitted();
+            ADOPTS_GATED.fetch_add(gate_now.len() as u64, Relaxed);
+            lock(&self.adopt_wait).extend(gate_now.into_iter().map(|(k, w, i)| (k, w, i, g)));
+        }
+        let q = ADOPT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let any = !q.is_empty() || !lock(&self.adopt_wait).is_empty();
+        ADOPT_ANY.store(any, Release);
+        drop(q);
     }
 
     /// The release hook's lookup: the live texture with this engine id.
@@ -6298,6 +6546,8 @@ impl Textures {
         // vk-residency-batch: the re-points first, then one `submitted()`
         // (the submitter's lock) for all of them ([`Self::finish_swaps`]).
         let mut reached = Vec::new();
+        // vk-fix-slot-audit: swaps whose views were made this step.
+        let mut gate: Vec<TextureId> = Vec::new();
         // vk-audit-spike-killer: an epoch at or past one the card has not
         // reached is not reached either; it is not asked (each `reached`
         // that says no reads the three timeline semaphores from the driver,
@@ -6316,6 +6566,16 @@ impl Textures {
                 }
                 continue;
             }
+            // vk-fix-slot-audit: the new image's views are made first, and
+            // the re-point waits until the lists in flight then are done.
+            match self.swap_views(card, id) {
+                SwapViews::Ready => {}
+                SwapViews::Wait => continue,
+                SwapViews::Made => {
+                    gate.push(id);
+                    continue;
+                }
+            }
             if resid_batch_on() {
                 reached.push(id);
             } else if self.finish_swap(card, id) {
@@ -6324,6 +6584,16 @@ impl Textures {
             done += 1;
         }
         rep.finished += self.finish_swaps(card, &reached);
+        // One `submitted()` (the submitter's lock) for every swap whose views
+        // were made this step: read after they were made.
+        if !gate.is_empty() {
+            let g = card.submitted();
+            let mut r = lock(&self.resid);
+            for p in r.pending.iter_mut().filter(|p| gate.contains(&p.id)) {
+                p.views_gate = Some(g);
+            }
+            SWAP_VIEWS_GATED.fetch_add(gate.len() as u64, Relaxed);
+        }
         let ts1 = std::time::Instant::now();
 
         // 1b. Presence (WP-M17): what the title mapped and unmapped since the
@@ -6814,6 +7084,7 @@ impl Textures {
                 seq0,
                 new: None,
                 e_copy: GpuEpoch::default(),
+                views_gate: None,
                 to,
                 freed,
                 grow: to < from,
@@ -6942,6 +7213,43 @@ impl Textures {
                 tracing::warn!(texture = id.0, error = %e, "vk texture residency: phase 1 failed");
                 Started::Failed
             }
+        }
+    }
+
+    /// vk-fix-slot-audit: whether swap `id` (its copy reached) may re-point
+    /// now. Its new image's views are made first ([`TexCard::prepare_views`],
+    /// no lock of ours held): `Made` when that made any (the caller reads
+    /// the gate, `submitted()`, after), `Wait` while the gate is not reached,
+    /// `Ready` when every view the re-point writes was made before a gate
+    /// the card has passed (or none is needed: no slot names the key, or the
+    /// texture went, which `finish_swaps` handles).
+    fn swap_views(&self, card: &dyn TexCard, id: TextureId) -> SwapViews {
+        if !swap_views_first_on() {
+            return SwapViews::Ready;
+        }
+        let Some(vk) = self.by_id(id) else {
+            return SwapViews::Ready;
+        };
+        let (gate, new) = {
+            let r = lock(&self.resid);
+            let Some(p) = r.pending.iter().find(|p| p.id == id) else {
+                return SwapViews::Ready;
+            };
+            let Some(n) = p.new.as_ref() else {
+                return SwapViews::Ready;
+            };
+            (p.views_gate, (n.image, n.desc.clone(), n.first_level))
+        };
+        if let Some(g) = gate
+            && !card.reached(g)
+        {
+            return SwapViews::Wait;
+        }
+        let twinned = vk.twin().is_some();
+        if card.prepare_views(vk.key(), new.0, &new.1, new.2, twinned) > 0 {
+            SwapViews::Made
+        } else {
+            SwapViews::Ready
         }
     }
 
@@ -7359,6 +7667,11 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
         // `alias_private_step`'s re-point does.
         if mutate && !global().eager.worker.load(Relaxed) {
             global().eager_decide_step();
+        }
+        // vk-fix-slot-audit: queued adopts re-point once their views' gate
+        // is reached.
+        if mutate {
+            global().adopt_step();
         }
         let t1 = std::time::Instant::now();
         if mutate && residency_on() {
@@ -7819,6 +8132,30 @@ fn log_audit(t: &Textures, reason: &str) {
         super_named = c.super_named,
         skips = %res_skip::books(),
         "vk texture residency books"
+    );
+    // vk-fix-slot-audit: re-points whose views were made first and gated.
+    let tc = crate::vkdesc::tex_counts();
+    tracing::info!(
+        reason,
+        on = swap_views_first_on(),
+        views_made_first = crate::vkdesc::PREPARED_VIEWS.load(Relaxed),
+        swaps_gated = SWAP_VIEWS_GATED.load(Relaxed),
+        adopts_queued = ADOPTS_QUEUED.load(Relaxed),
+        adopts_gated = ADOPTS_GATED.load(Relaxed),
+        adopts_repointed = ADOPTS_REPOINTED.load(Relaxed),
+        adopts_waiting = lock(&t.adopt_wait).len(),
+        private_waiting = lock(&t.private_wait).len(),
+        retire_gated = t.retire_gated(),
+        mips_jobs_gated = mips::MIPS_VIEWS_GATED.load(Relaxed),
+        mips_views_made = mips::MIPS_VIEWS_MADE.load(Relaxed),
+        mips_gate_waits = mips::MIPS_GATE_WAITS.load(Relaxed),
+        mips_late_views = mips::MIPS_LATE_VIEWS.load(Relaxed),
+        mips_gate_timeouts = mips::MIPS_GATE_TIMEOUTS.load(Relaxed),
+        title_fresh_live = crate::vkdesc::SYNC_FRESH_LIVE.load(Relaxed),
+        title_fresh_deferred = crate::vkdesc::SYNC_FRESH_DEFERRED.load(Relaxed),
+        repoints = tc.repoints,
+        repointed_slots = tc.repointed_slots,
+        "vk re-points, views first (VICTORY_VK_SWAP_VIEWS_FIRST)"
     );
 }
 

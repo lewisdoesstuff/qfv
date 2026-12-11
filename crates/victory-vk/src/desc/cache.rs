@@ -563,6 +563,21 @@ impl ViewCache {
         key: &ViewDesc,
         frame: u32,
     ) -> Result<(vk::ImageView, DescBytes)> {
+        self.get_made(dev, key, frame).map(|(v, b, _)| (v, b))
+    }
+
+    /// [`Self::get`], and whether this call made the view (`true`) or found
+    /// it made already. vk-fix-slot-audit: a view made after a list was
+    /// submitted is not one that list can read through a heap slot (on
+    /// NVIDIA its texture-header index may still show the list the index's
+    /// previous header): a re-point of slots that lists in flight read makes
+    /// its views first and writes them once those lists are done.
+    pub fn get_made(
+        &self,
+        dev: &Device,
+        key: &ViewDesc,
+        frame: u32,
+    ) -> Result<(vk::ImageView, DescBytes, bool)> {
         if key.twin {
             return Err(Error::Unsupported("halves twin views (none needed, U3)"));
         }
@@ -576,8 +591,8 @@ impl ViewCache {
                 (e.view, e.bytes)
             })
         };
-        if let Some(r) = hit {
-            return Ok(r);
+        if let Some((v, b)) = hit {
+            return Ok((v, b, false));
         }
 
         // A miss: make the view outside any lock, then insert it. If another
@@ -599,7 +614,8 @@ impl ViewCache {
             drop(s);
             // SAFETY: ours, never handed out; the kept view stays.
             unsafe { dev.device.destroy_image_view(view, None) };
-            return Ok(kept);
+            // Made just now by another thread: as new as ours.
+            return Ok((kept.0, kept.1, true));
         }
         s.views.insert(
             *key,
@@ -610,7 +626,7 @@ impl ViewCache {
             },
         );
         s.by_image.entry(key.image).or_default().push(*key);
-        Ok((view, bytes))
+        Ok((view, bytes, true))
     }
 
     /// Notes that heap `slot` now names a view of `image`, read as `kind`
@@ -1715,6 +1731,38 @@ mod tests {
         cache.destroy(dev);
         free_image(dev, a);
         free_image(dev, b);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-fix-slot-audit: `get_made` says whether the call made the view
+    /// (what a swap's `prepare_views` counts to gate its re-point); a hit,
+    /// and `get`, return the same view and bytes.
+    #[test]
+    fn vk_gpu_get_made_says_whether_the_call_made_the_view() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let a = image(dev);
+        let cache = ViewCache::new();
+        let retire = Retire::new();
+        let (v1, d1, made) = cache.get_made(dev, &key(a.0), 1).unwrap();
+        assert!(made, "a miss makes the view");
+        let (v2, d2, made) = cache.get_made(dev, &key(a.0), 2).unwrap();
+        assert!(!made, "a hit");
+        assert_eq!((v1, d1), (v2, d2));
+        assert_eq!(cache.get(dev, &key(a.0), 3).unwrap(), (v1, d1));
+        let storage = ViewDesc {
+            storage: true,
+            ..key(a.0)
+        };
+        assert!(cache.get_made(dev, &storage, 3).unwrap().2, "another key");
+        // Forgotten (the image retired): a view of the same key is made again.
+        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        retire.run_all();
+        assert!(cache.get_made(dev, &key(a.0), 4).unwrap().2);
+        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        retire.run_all();
+        cache.destroy(dev);
+        free_image(dev, a);
         k.vvl_check().unwrap();
     }
 
