@@ -697,7 +697,9 @@ impl ImageArena {
         }
         self.draining.retain(|&d| d as usize != bi);
         // `VICTORY_VK_ARENA_KEEP_EMPTY=1` (diagnostic, main 12-04, runs
-        // 1319/1320 device lost with the drain): empty blocks stay.
+        // 1319/1320 device lost with the drain): empty blocks stay. Off by
+        // default: the drain is safe after waves 16B and 20A (runs
+        // 2072..2089).
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *KEEP.get_or_init(|| std::env::var("VICTORY_VK_ARENA_KEEP_EMPTY").as_deref() == Ok("1"))
         {

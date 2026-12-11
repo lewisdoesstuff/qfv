@@ -55,14 +55,12 @@ pub(crate) struct ShrinkWait {
     pub to: u32,
 }
 
-/// `VICTORY_VK_RES_SHRINK_FRAMES`, if set to a positive number.
+/// `VICTORY_VK_RES_SHRINK_FRAMES` if set to a positive number; unset is 20,
+/// the production profile's value (runs 2072..2089); `0` or text: the
+/// presence step's own default.
 pub(crate) fn shrink_frames_from_env() -> Option<u32> {
-    std::env::var("VICTORY_VK_RES_SHRINK_FRAMES")
-        .ok()?
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|&n| n > 0)
+    let v = std::env::var("VICTORY_VK_RES_SHRINK_FRAMES").unwrap_or_else(|_| "20".into());
+    v.trim().parse::<u32>().ok().filter(|&n| n > 0)
 }
 
 /// How a try at a grow went.

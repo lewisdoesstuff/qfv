@@ -1418,7 +1418,7 @@ impl CompilePool {
             unsafe { sh.device.destroy_pipeline(*lib, None) };
         }
         // Periodic LRU eviction of cold evictable (compute + monolithic gfx)
-        // pipelines (`VICTORY_VK_PIPE_EVICT_FRAMES`, default 1800; 0 disables).
+        // pipelines (`VICTORY_VK_PIPE_EVICT_FRAMES`, default 1200, runs 2072..2089; 0 disables).
         // Evicted handles go into `retire_fast` and are destroyed `retire_frames`
         // later; if needed again, `get()` recreates them from `VkPipelineCache`.
         static EVICT_FRAMES: OnceLock<u64> = OnceLock::new();
@@ -1426,7 +1426,7 @@ impl CompilePool {
             std::env::var("VICTORY_VK_PIPE_EVICT_FRAMES")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(1800)
+                .unwrap_or(1200)
         });
         let mut newly_evicted = 0u64;
         if evict_frames > 0 && frame > 0 && frame % 60 == 0 {

@@ -31,10 +31,11 @@ pub struct Watermarks {
 }
 
 impl Watermarks {
-    /// 92 % and 85 % (on the 16 GB card's ~15.1 GB budget: ~13.9 and ~12.8 GB).
+    /// 90 % and 84 % (on the 16 GB card's ~15.1 GB budget: ~13.6 and ~12.7 GB),
+    /// the production profile of runs 2072..2089 (was 92 and 85).
     pub const DEFAULT: Watermarks = Watermarks {
-        high: 0.92,
-        low: 0.85,
+        high: 0.90,
+        low: 0.84,
     };
 
     /// The lines from `VICTORY_VK_RES_HIGH` and `VICTORY_VK_RES_LOW` (percent
@@ -204,16 +205,16 @@ mod tests {
     #[test]
     fn headroom_has_pressure_above_high_and_room_below_low() {
         let w = Watermarks::DEFAULT;
-        // 1000 budget: low line 850, high line 920.
+        // 1000 budget: low line 840, high line 900.
         assert_eq!(
             heap(1000, 800).headroom(&w),
             Headroom {
                 pressure: 0,
-                room: 50
+                room: 40
             }
         );
         // Between the lines: no pressure, no room (a grow waits).
-        for usage in [850, 851, 900, 920] {
+        for usage in [840, 841, 880, 900] {
             assert_eq!(
                 heap(1000, usage).headroom(&w),
                 Headroom {
@@ -225,15 +226,15 @@ mod tests {
         }
         // Above high: free down to the low line.
         assert_eq!(
-            heap(1000, 921).headroom(&w),
+            heap(1000, 901).headroom(&w),
             Headroom {
-                pressure: 71,
+                pressure: 61,
                 room: 0
             }
         );
-        assert_eq!(heap(1000, 1000).headroom(&w).pressure, 150);
+        assert_eq!(heap(1000, 1000).headroom(&w).pressure, 160);
         // Over the whole budget is the same, no overflow.
-        assert_eq!(heap(1000, 5000).headroom(&w).pressure, 4150);
+        assert_eq!(heap(1000, 5000).headroom(&w).pressure, 4160);
         // No budget figure: never act on it, grow freely.
         assert_eq!(
             heap(0, 123).headroom(&w),
@@ -248,13 +249,13 @@ mod tests {
     fn the_lines_follow_the_budget_of_the_card() {
         let w = Watermarks::DEFAULT;
         let gb = 1u64 << 30;
-        // The 5070 Ti: a ~15.1 GB budget. Pressure only above ~13.9 GB.
+        // The 5070 Ti: a ~15.1 GB budget. Pressure only above ~13.6 GB.
         let b = 15 * gb + gb / 10;
         assert_eq!(heap(b, 13 * gb).headroom(&w).pressure, 0);
         assert!(heap(b, 14 * gb).headroom(&w).pressure > 0);
         let h = heap(b, 14 * gb).headroom(&w);
-        // It frees down to the low line, ~12.8 GB: about 1.2 GB.
-        assert!(h.pressure > gb && h.pressure < gb * 13 / 10, "{h:?}");
+        // It frees down to the low line, ~12.7 GB: about 1.3 GB.
+        assert!(h.pressure > gb && h.pressure < gb * 14 / 10, "{h:?}");
     }
 
     #[test]
@@ -273,13 +274,13 @@ mod tests {
             Watermarks::from_percent(Some("97"), None),
             Watermarks {
                 high: 0.97,
-                low: 0.85
+                low: 0.84
             }
         );
         assert_eq!(
             Watermarks::from_percent(None, Some("70")),
             Watermarks {
-                high: 0.92,
+                high: 0.90,
                 low: 0.70
             }
         );

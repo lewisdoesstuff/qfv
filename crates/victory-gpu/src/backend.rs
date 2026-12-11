@@ -1,6 +1,8 @@
 //! The host backend seam: `VICTORY_BACKEND=d3d12|vk`, read once, at the
 //! first use of the host device (the title's `D3D12XboxCreateDevice` path:
-//! [`crate::host::host`]). Unset or anything else: D3D12, exactly as before.
+//! [`crate::host::host`]). Unset or anything else: Vulkan in a build with the
+//! `vk` feature (the default build), D3D12 without it; `d3d12` asks for the
+//! D3D12 host.
 //!
 //! `vk` makes victory-vk's backend instead. Until the frontend is wired to
 //! it (the integration step after the work packages,
@@ -16,18 +18,28 @@ pub(crate) enum Backend {
     Vk,
 }
 
+/// What `VICTORY_BACKEND` unset means: Vulkan in a build with the `vk`
+/// feature (Stage 0 cleanup), D3D12 without it. `VICTORY_BACKEND=d3d12` still
+/// selects the D3D12 host.
+pub(crate) const DEFAULT: Backend = if cfg!(feature = "vk") {
+    Backend::Vk
+} else {
+    Backend::D3d12
+};
+
 /// The backend, read from `VICTORY_BACKEND` once.
 pub(crate) fn selected() -> Backend {
     static SELECTED: OnceLock<Backend> = OnceLock::new();
     *SELECTED.get_or_init(|| match std::env::var("VICTORY_BACKEND").as_deref() {
         Ok("vk") => Backend::Vk,
-        Ok("d3d12") | Err(_) => Backend::D3d12,
+        Ok("d3d12") => Backend::D3d12,
+        Err(_) => DEFAULT,
         Ok(other) => {
             tracing::warn!(
                 value = other,
-                "VICTORY_BACKEND: not d3d12 or vk; using d3d12"
+                "VICTORY_BACKEND: not d3d12 or vk; using the default"
             );
-            Backend::D3d12
+            DEFAULT
         }
     })
 }
@@ -209,11 +221,17 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn unset_is_d3d12() {
+    fn unset_is_the_build_default() {
         // The process-wide choice is read once; in the test process the
         // variable is not set (gpu-test.sh / the CPU set never set it).
+        // Vulkan with the `vk` feature (on by default), else D3D12.
         if std::env::var_os("VICTORY_BACKEND").is_none() {
-            assert_eq!(super::selected(), super::Backend::D3d12);
+            let want = if cfg!(feature = "vk") {
+                super::Backend::Vk
+            } else {
+                super::Backend::D3d12
+            };
+            assert_eq!(super::selected(), want);
         }
     }
 }

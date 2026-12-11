@@ -60,11 +60,14 @@ pub enum Mode {
 
 impl Mode {
     /// `VICTORY_VK_QUEUE_MODE` (`legacy`, `single_gr`, `single_all`,
-    /// `async_compute`); an unknown value is said once and gives the default.
+    /// `async_compute`); unset is `async_compute` (Stage 0 cleanup, runs
+    /// 2072..2089; falls back to the single modes on a card without the
+    /// queue family, see [`Plan::new`]); an unknown value is said once and
+    /// gives `single_gr`.
     pub fn from_env() -> Mode {
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            let v = std::env::var("VICTORY_VK_QUEUE_MODE").unwrap_or_default();
+            let v = std::env::var("VICTORY_VK_QUEUE_MODE").unwrap_or_else(|_| "async_compute".into());
             Mode::parse(&v).unwrap_or_else(|| {
                 eprintln!("victory-vk: VICTORY_VK_QUEUE_MODE={v:?} unknown; single_gr");
                 Mode::SingleGr
@@ -363,8 +366,9 @@ impl Queues {
                 instance.get_physical_device_properties(pdev).device_type,
             )
         };
+        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` turns it off.
         let present_own =
-            std::env::var("VICTORY_VK_PRESENT_DEDICATED_QUEUE").is_ok_and(|v| v == "1");
+            std::env::var("VICTORY_VK_PRESENT_DEDICATED_QUEUE").map_or(true, |v| v != "0");
         Plan::new(
             &families,
             kind == vk::PhysicalDeviceType::CPU,

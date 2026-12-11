@@ -3,7 +3,7 @@
 //! `VICTORY_FIT_MONITOR` keeps a framed window inside the monitor.
 //!
 //! Used by both window procedures that can get the keys: our flip window
-//! (`host::window`, the one vk presents to) and the title's own window
+//! (`window::window`, the one vk presents to) and the title's own window
 //! (victory-hle `lifecycle`, D3D12's swap chain window).
 //!
 //! Alt+Enter is derived from Project Luna, `crates/victory-hle/src/modules/

@@ -113,8 +113,12 @@ fn wait_budget() -> Duration {
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs)
     })
-    .unwrap_or(WAIT_BUDGET)
+    // Unset: 8 s, the production profile's value (runs 2072..2089).
+    .unwrap_or(PROFILE_WAIT_BUDGET)
 }
+
+/// [`wait_budget`] when `VICTORY_VK_WAIT_BUDGET_S` is unset.
+const PROFILE_WAIT_BUDGET: Duration = Duration::from_secs(8);
 
 fn ticket_limit() -> Duration {
     TICKET_LIMIT.max(wait_budget())
@@ -5742,12 +5746,13 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
 /// `VICTORY_VK_GFX_WAIT_MS=n` (main 12-03, run 1182): a draw waits at most
 /// n ms for its pipeline, then is skipped (a missing draw for a frame); a
 /// dispatch keeps the thread's budget (its output may be read by the title).
+/// Unset: 50 ms, the production profile's value (runs 2072..2089); a
+/// non-number is no limit.
 fn gfx_wait_limit() -> Option<Duration> {
     static L: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *L.get_or_init(|| {
         std::env::var("VICTORY_VK_GFX_WAIT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(Some(50), |v| v.parse::<u64>().ok())
             .map(Duration::from_millis)
     })
 }

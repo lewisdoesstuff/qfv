@@ -16,7 +16,7 @@
 //! rests in `GENERAL`, as every image does; the flip's item keeps the
 //! `Arc<VkTexture>` until it has run.
 //!
-//! The window is made at the first flip (`host::window`: the D3D12 presenter's
+//! The window is made at the first flip (`window::window`, once the D3D12 presenter's
 //! own, at the source's size) and handed to `Backend::attach_window` with the
 //! D3D12 presenter's vsync choice (`Present(0, 0)`: off).
 //!
@@ -209,7 +209,7 @@ fn make_window(width: u32, height: u32) -> Option<(isize, isize)> {
     if HIDDEN.load(Relaxed) {
         return tests::hidden_window(width, height);
     }
-    match crate::host::window(width, height) {
+    match crate::window::window(width, height) {
         Ok(hwnd) => Some((hwnd.0 as isize, module())),
         Err(e) => {
             tracing::warn!(error = %e, "vk: no window for the flip");

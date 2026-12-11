@@ -84,10 +84,11 @@ struct State {
     gates: HashMap<TextureId, GpuEpoch>,
 }
 
-/// `VICTORY_VK_TEX_RETIRE_SUPERSEDED=1` (read once; off by default).
+/// `VICTORY_VK_TEX_RETIRE_SUPERSEDED` (read once; on by default since the
+/// Stage 0 cleanup, runs 2072..2089; `=0` off).
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").map_or(true, |v| v != "0"))
 }
 
 /// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`
@@ -153,15 +154,16 @@ fn max_per_pass() -> usize {
     })
 }
 
-/// `VICTORY_VK_TEX_RETIRE_DROPS` (default 64, was 8): textures dropped per
-/// title entry (run 1957 retired ~1.8k a second with 128).
+/// `VICTORY_VK_TEX_RETIRE_DROPS` (default 128, was 64, was 8): textures
+/// dropped per title entry (run 1957 retired ~1.8k a second with 128; the
+/// production profile of runs 2072..2089 sets 128).
 pub(super) fn drops_per_entry() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_VK_TEX_RETIRE_DROPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(64)
+            .unwrap_or(128)
     })
 }
 

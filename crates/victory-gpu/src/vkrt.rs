@@ -69,9 +69,13 @@ pub(crate) fn tlas_capacity(count: u32) -> u32 {
     count.max(256).checked_next_power_of_two().unwrap_or(count)
 }
 
-/// `VICTORY_VK_HW_RT=1` (off by default) with the Vulkan backend selected:
-/// the title's structure builder is ours and the structures are built on the
-/// card's RT cores. Read once.
+/// The Vulkan backend selected and not `VICTORY_VK_HW_RT=0` (on by default
+/// since the Stage 0 cleanup, runs 2072..2089; the launcher sets it from its
+/// ray-tracing choice): the title's structure builder is ours and the
+/// structures are built on the card's RT cores. Read once.
+/// `victory-shader`'s `emit::hw_rt` reads the same two variables itself, so
+/// `victory` exports the defaults into the environment at start-up
+/// (`apps/victory`, `vk_env`).
 pub fn requested() -> bool {
     #[cfg(feature = "vk")]
     {
@@ -79,7 +83,7 @@ pub fn requested() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             crate::backend::selected() == crate::backend::Backend::Vk
-                && std::env::var_os("VICTORY_VK_HW_RT").is_some_and(|v| v == "1")
+                && std::env::var_os("VICTORY_VK_HW_RT").is_none_or(|v| v != "0")
         })
     }
     #[cfg(not(feature = "vk"))]
@@ -949,21 +953,21 @@ mod host {
         crate::toggled!("VICTORY_VK_RT_REMAP_CACHE", on)
     }
 
-    /// `VICTORY_VK_RT_INPLACE=1` (default off): a full BLAS rebuild at an
+    /// `VICTORY_VK_RT_INPLACE` (default on, runs 2072..2089; `=0` off): a full BLAS rebuild at an
     /// address that holds a BLAS of the same shape (and is no copy's) writes
     /// that structure in place (as the console does) instead of making a new
     /// one and retiring the old: no create/destroy, no grace queue, the
     /// address and the TLAS remap table stay.
     fn inplace_on() -> bool {
-        crate::toggled!("VICTORY_VK_RT_INPLACE")
+        crate::toggled!("VICTORY_VK_RT_INPLACE", on)
     }
 
-    /// `VICTORY_VK_RT_REFIT=1` (default off): the title's `ALLOW_UPDATE`
+    /// `VICTORY_VK_RT_REFIT` (default on, runs 2072..2089; `=0` off): the title's `ALLOW_UPDATE`
     /// BLASes are built updatable and its `PERFORM_UPDATE` requests are
     /// refits (`UPDATE` mode) of their source, in place when the source is
     /// the destination, instead of full builds.
     fn refit_on() -> bool {
-        crate::toggled!("VICTORY_VK_RT_REFIT")
+        crate::toggled!("VICTORY_VK_RT_REFIT", on)
     }
 
     /// `VICTORY_VK_RT_TLAS_BATCH` (default on; `=0` one TLAS at a time):

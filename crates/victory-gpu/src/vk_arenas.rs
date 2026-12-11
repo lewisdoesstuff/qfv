@@ -777,7 +777,8 @@ impl Arenas {
             return;
         }
         let end = at + len;
-        let ring_vram_on = std::env::var("VICTORY_VK_RING_VRAM").is_ok_and(|v| v == "1");
+        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` is the A/B.
+        let ring_vram_on = std::env::var("VICTORY_VK_RING_VRAM").map_or(true, |v| v != "0");
         if ring_vram_on {
             let card = self.lock().card.clone();
             if let Some(card) = card {
@@ -1695,7 +1696,8 @@ pub fn on_committed(at: usize, len: usize) {
 }
 
 /// WP-M24: `VICTORY_VK_CLASS_C` from its text: only `1` places class C on the
-/// card; unset, `0` and anything else leave it class A.
+/// card; `0` and anything else leave it class A. (Unset is `1` in
+/// [`class_c_on`], the production profile, runs 2072..2089.)
 pub(crate) fn parse_class_c(text: Option<&str>) -> bool {
     text.is_some_and(|v| v.trim() == "1")
 }
@@ -1703,7 +1705,10 @@ pub(crate) fn parse_class_c(text: Option<&str>) -> bool {
 /// WP-M24: `VICTORY_VK_CLASS_C`, read once.
 pub(crate) fn class_c_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_class_c(std::env::var("VICTORY_VK_CLASS_C").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_CLASS_C").unwrap_or_else(|_| "1".into());
+        parse_class_c(Some(&v))
+    })
 }
 
 /// Call site (vram_home.rs `reserve`): [`Arenas::reserve_class_c`] on the

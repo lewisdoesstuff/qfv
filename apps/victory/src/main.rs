@@ -12,6 +12,7 @@ mod replay;
 mod run;
 mod shader;
 mod translate;
+mod vk_env;
 #[cfg(windows)]
 mod warm;
 
@@ -318,6 +319,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    // The commands that run the title (and `warm`, which warms what a run
+    // asks for) take the Vulkan backend by default, see `vk_env`.
+    if matches!(
+        cli.command,
+        Command::Run { .. } | Command::Replay { .. } | Command::Warm { .. }
+    ) {
+        vk_env::export_defaults();
+    }
     match cli.command {
         Command::Inspect {
             file,

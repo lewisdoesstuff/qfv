@@ -55,7 +55,7 @@ impl BudgetFeed {
     }
 
     /// The watermarks from `VICTORY_VK_RES_HIGH` and `VICTORY_VK_RES_LOW`
-    /// (percent of the budget; a bad pair is the defaults, 92 and 85).
+    /// (percent of the budget; a bad pair is the defaults, 90 and 84).
     pub(crate) fn marks_from_env() -> Watermarks {
         let get = |k: &str| std::env::var(k).ok();
         let (high, low) = (get("VICTORY_VK_RES_HIGH"), get("VICTORY_VK_RES_LOW"));

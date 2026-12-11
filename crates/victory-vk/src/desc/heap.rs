@@ -953,14 +953,15 @@ pub fn texel_array() -> bool {
 }
 
 /// Whether the heap's constant buffers are storage-buffer descriptors, read
-/// by shaders as SSBOs (dxil-spirv's bindless CBV SSBO emulation), on with
-/// `VICTORY_VK_CBV_SSBO=1`. The console takes a constant buffer on 16 bytes;
+/// by shaders as SSBOs (dxil-spirv's bindless CBV SSBO emulation). On by
+/// default (Stage 0 cleanup, runs 2072..2089); `VICTORY_VK_CBV_SSBO=0` is the
+/// A/B. The console takes a constant buffer on 16 bytes;
 /// a uniform-buffer descriptor needs minUniformBufferOffsetAlignment (64 on
 /// NVIDIA), and VVL (run 1170) named heap CBVs on 32. A storage descriptor
 /// needs 16.
 pub fn cbv_ssbo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_CBV_SSBO").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CBV_SSBO").map_or(true, |v| v != "0"))
 }
 
 /// The two texel types of the texel array's mutable list.
@@ -2615,7 +2616,7 @@ impl Heap {
         let why = if self.stride != SLOT_BYTES {
             Some("the heap's stride is not 16 bytes")
         } else if !cbv_ssbo() {
-            Some("needs VICTORY_VK_CBV_SSBO=1 (constant buffers as storage descriptors)")
+            Some("needs VICTORY_VK_CBV_SSBO on (constant buffers as storage descriptors)")
         } else if self.fast_storage.is_none() {
             Some("no verified storage descriptor packing (VICTORY_VK_FAST_BUF_DESC)")
         } else if !crate::submit::prep_wait_on() {

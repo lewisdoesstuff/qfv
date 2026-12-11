@@ -68,7 +68,12 @@ impl Mode {
 /// The mode of this process (read once).
 pub fn mode() -> Mode {
     static M: OnceLock<Mode> = OnceLock::new();
-    *M.get_or_init(|| Mode::parse(std::env::var("VICTORY_VK_RV_RING").ok().as_deref()))
+    // Unset is `global` (the production profile, runs 2072..2089); `arena` is
+    // the old per-arena ring.
+    *M.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_RV_RING").unwrap_or_else(|_| "global".into());
+        Mode::parse(Some(&v))
+    })
 }
 
 /// Default ring and chunk sizes.
