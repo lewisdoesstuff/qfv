@@ -147,7 +147,7 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         if s.fps_overlay { "1" } else { "0" },
     );
     // The stats overlay starts shown (its default, level 3) unless the box is
-    // off; F10 shows or hides it in the game either way.
+    // off; F8 shows or hides it in the game either way.
     if !s.fps_overlay {
         set(&mut env, "VICTORY_STATS", "0");
     }
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(
             get(&env, "VICTORY_STATS"),
             Some("0"),
-            "overlay off: the game starts with it hidden (F10 shows it)"
+            "overlay off: the game starts with it hidden (F8 shows it)"
         );
         assert_eq!(get(&env, "VICTORY_VK_COMPILE_THREADS"), Some("10"));
         // On (the default): left unset, the overlay's own default of level 3.

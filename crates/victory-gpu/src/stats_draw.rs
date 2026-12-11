@@ -1,4 +1,4 @@
-//! The stats overlay (`VICTORY_STATS`, F10 in the game) drawn onto the back
+//! The stats overlay (`VICTORY_STATS`, F8 in the game) drawn onto the back
 //! buffer: a dark card (or, at level 1, a pill) with the frame rate, the
 //! frame times and a frame-time graph, in a corner of the picture. Drawn on
 //! the CPU into a buffer, copied onto the swap chain's image after the
@@ -88,7 +88,7 @@ impl Corner {
     }
 }
 
-/// What the switches say (the level is not here: F10 changes it, `stats::level`).
+/// What the switches say (the level is not here: F8 changes it, `stats::level`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Config {
     /// `VICTORY_STATS_SCALE`: pixels a dot; by default from the frame's height.
@@ -113,7 +113,7 @@ impl Config {
     }
 }
 
-/// Whether the overlay is on: shown now (F10; it starts as `VICTORY_STATS`
+/// Whether the overlay is on: shown now (F8; it starts as `VICTORY_STATS`
 /// says, shown unless `=0`). In a diagnostics build
 /// `VICTORY_AB=<s>,VICTORY_STATS` flips it in a run, to measure what the
 /// overlay costs by the frame times of the same scene.
@@ -823,7 +823,7 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                     put(c, l, y, 0, &line.text, tone);
                 }
             }
-            Hint => put(c, l, y, 0, "F10 HIDE  SHIFT+F10 DETAIL", colour::HINT),
+            Hint => put(c, l, y, 0, "F8 HIDE  SHIFT+F8 DETAIL", colour::HINT),
         }
     }
 }
@@ -937,7 +937,7 @@ impl Overlay {
     /// at every present while the stats are on, drawn or not (a diagnostics
     /// A/B has phases without the overlay, and the sampler's numbers must
     /// not stop in them). `shown` is `stats::shown_generation`: when the
-    /// overlay has been shown again after being hidden (F10) the time since
+    /// overlay has been shown again after being hidden (F8) the time since
     /// the frame before is not a frame, and the frames before the hiding are
     /// not shown.
     pub(crate) fn note(&mut self, source: &Source, shown: u32) {
@@ -1682,7 +1682,7 @@ mod tests {
         let p1 = place(&mut overlay, 1, 2);
         assert_ne!(overlay.version(), v3);
         assert!(p1.height < p3.height && p1.size < p3.size);
-        // Shift+F10 back to 3: the card as it was, as a new version.
+        // Shift+F8 back to 3: the card as it was, as a new version.
         let again = place(&mut overlay, 3, 2);
         assert_eq!(again, p3);
         assert_ne!(overlay.version(), v3);

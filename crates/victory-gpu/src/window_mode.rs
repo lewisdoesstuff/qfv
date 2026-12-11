@@ -15,10 +15,9 @@
 //! fit-to-monitor idea is Luna's `fit_monitor_enabled` / `fit_dimensions`
 //! (`crates/victory-gpu/src/host.rs`), GPL-3.0; no code from it.
 //!
-//! F10 toggles the stats overlay in game, and Shift+F10 steps its detail
-//! ([`osd_key`]); the system sends F10 as `WM_SYSKEYDOWN` (it is the menu
-//! bar's key), so it is read here, from the same messages as Alt+Enter, and
-//! consumed so the window never enters menu mode.
+//! F8 toggles the stats overlay in game, and Shift+F8 steps its detail
+//! ([`osd_key`]); handled here alongside Alt+Enter so it does not conflict
+//! with F10's mouse-look release in `victory-hle`.
 //!
 //! The swapchain follows the window: on Windows the surface's current
 //! extent is the client size, and `Backend::present` re-makes the swapchain
@@ -32,12 +31,11 @@ const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCHAR: u32 = 0x0106;
 const VK_RETURN: usize = 0x0D;
-/// `WM_KEYDOWN`, `WM_KEYUP` and `VK_F10`: F10 with no Alt held comes as the
-/// `SYS` messages too (the system binds it to the menu bar), and as the plain
-/// ones when something has already taken the menu from the window.
+/// `WM_KEYDOWN`, `WM_KEYUP` and `VK_F8` (also catches `SYS` variants when Alt
+/// is held).
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
-const VK_F10: usize = 0x79;
+const VK_F8: usize = 0x77;
 /// `lparam` bits of a key message: Alt held (29), key already down (30).
 const ALT_HELD: isize = 1 << 29;
 const REPEAT: isize = 1 << 30;
@@ -71,26 +69,24 @@ pub fn alt_enter(message: u32, wparam: usize, lparam: isize) -> AltEnter {
     }
 }
 
-/// What a window procedure does with F10 ([`osd_key`]).
+/// What a window procedure does with F8 ([`osd_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OsdKey {
-    /// Not F10: handle it as usual.
+    /// Not F8: handle it as usual.
     Pass,
-    /// F10 pressed (not a repeat): show or hide the stats overlay, and return 0.
+    /// F8 pressed (not a repeat): show or hide the stats overlay, and return 0.
     Toggle,
-    /// Shift+F10 pressed (not a repeat): the overlay's next level of detail,
+    /// Shift+F8 pressed (not a repeat): the overlay's next level of detail,
     /// and return 0.
     Detail,
-    /// The rest of F10 (repeat, key up): return 0, so the system does not
-    /// enter menu mode (or send a context menu for Shift+F10) and the title
-    /// stalls in its modal loop.
+    /// The rest of F8 (repeat, key up): return 0, so the title never sees it.
     Swallow,
 }
 
-/// F10 as a window procedure sees it: `shift` is whether Shift is held
-/// (a query of the key state, made by the caller for an F10 press only).
+/// F8 as a window procedure sees it: `shift` is whether Shift is held
+/// (a query of the key state, made by the caller for an F8 press only).
 pub fn osd_key(message: u32, wparam: usize, lparam: isize, shift: bool) -> OsdKey {
-    if wparam != VK_F10 {
+    if wparam != VK_F8 {
         return OsdKey::Pass;
     }
     match message {
@@ -346,12 +342,12 @@ mod os {
     }
 
     /// For a window procedure of ours, before its own handling: Alt+Enter
-    /// (toggles a top-level window), F10 and Shift+F10 (the stats overlay)
+    /// (toggles a top-level window), F8 and Shift+F8 (the stats overlay)
     /// and the hidden cursor. `Some(result)` when the message was handled
     /// here.
     pub fn handle(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
-        // F10 first: only a key message of F10 costs the key-state query.
-        let key = if wparam == VK_F10
+        // F8 first: only a key message of F8 costs the key-state query.
+        let key = if wparam == VK_F8
             && matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
         {
             osd_key(message, wparam, lparam, shift_held())
@@ -449,30 +445,29 @@ mod tests {
     }
 
     #[test]
-    fn f10_toggles_once_shift_f10_steps_the_detail_and_the_rest_is_swallowed() {
-        // F10 is a system key: WM_SYSKEYDOWN, with or without Alt.
-        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F10, 0, false), OsdKey::Toggle);
-        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F10, ALT_HELD, false), OsdKey::Toggle);
-        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F10, 0, true), OsdKey::Detail);
-        // The plain messages too (a window the system's menu handling skips).
-        assert_eq!(osd_key(WM_KEYDOWN, VK_F10, 0, false), OsdKey::Toggle);
-        assert_eq!(osd_key(WM_KEYDOWN, VK_F10, 0, true), OsdKey::Detail);
+    fn f8_toggles_once_shift_f8_steps_the_detail_and_the_rest_is_swallowed() {
+        // Plain messages and SYS variants (when Alt is held).
+        assert_eq!(osd_key(WM_KEYDOWN, VK_F8, 0, false), OsdKey::Toggle);
+        assert_eq!(osd_key(WM_KEYDOWN, VK_F8, 0, true), OsdKey::Detail);
+        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, 0, false), OsdKey::Toggle);
+        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, ALT_HELD, false), OsdKey::Toggle);
+        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, 0, true), OsdKey::Detail);
         // Key repeat does nothing but is consumed, either way.
         for shift in [false, true] {
-            assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F10, REPEAT, shift), OsdKey::Swallow);
-            assert_eq!(osd_key(WM_KEYDOWN, VK_F10, REPEAT | 1, shift), OsdKey::Swallow);
-            // The release is consumed: it would put the window in menu mode.
-            assert_eq!(osd_key(WM_SYSKEYUP, VK_F10, 0, shift), OsdKey::Swallow);
-            assert_eq!(osd_key(WM_KEYUP, VK_F10, 0, shift), OsdKey::Swallow);
+            assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, REPEAT, shift), OsdKey::Swallow);
+            assert_eq!(osd_key(WM_KEYDOWN, VK_F8, REPEAT | 1, shift), OsdKey::Swallow);
+            assert_eq!(osd_key(WM_SYSKEYUP, VK_F8, 0, shift), OsdKey::Swallow);
+            assert_eq!(osd_key(WM_KEYUP, VK_F8, 0, shift), OsdKey::Swallow);
         }
-        // Other keys and other messages about F10 are left alone.
-        assert_eq!(osd_key(WM_SYSKEYDOWN, 0x78, 0, false), OsdKey::Pass); // F9
-        assert_eq!(osd_key(WM_SYSKEYDOWN, 0x7A, 0, false), OsdKey::Pass); // F11
+        // Other keys (including F10, used for mouse look) and other messages are left alone.
+        assert_eq!(osd_key(WM_KEYDOWN, 0x76, 0, false), OsdKey::Pass); // F7
+        assert_eq!(osd_key(WM_KEYDOWN, 0x78, 0, false), OsdKey::Pass); // F9
+        assert_eq!(osd_key(WM_SYSKEYDOWN, 0x79, 0, false), OsdKey::Pass); // F10
         assert_eq!(osd_key(WM_SYSKEYDOWN, VK_RETURN, ALT_HELD, false), OsdKey::Pass);
-        assert_eq!(osd_key(WM_SYSCHAR, VK_F10, 0, false), OsdKey::Pass);
-        assert_eq!(osd_key(0x0020, VK_F10, 0, false), OsdKey::Pass); // WM_SETCURSOR
-        // Alt+Enter is not touched by F10's rules, nor F10 by Alt+Enter's.
-        assert_eq!(alt_enter(WM_SYSKEYDOWN, VK_F10, ALT_HELD), AltEnter::Pass);
+        assert_eq!(osd_key(WM_SYSCHAR, VK_F8, 0, false), OsdKey::Pass);
+        assert_eq!(osd_key(0x0020, VK_F8, 0, false), OsdKey::Pass); // WM_SETCURSOR
+        // Alt+Enter is not touched by F8's rules, nor F8 by Alt+Enter's.
+        assert_eq!(alt_enter(WM_SYSKEYDOWN, VK_F8, ALT_HELD), AltEnter::Pass);
     }
 
     #[test]

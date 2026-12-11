@@ -22,8 +22,8 @@
 //! `VICTORY_STATS` (where the overlay starts): unset (or empty) 3, the
 //! default; `0` hidden; 1 a pill with the frame rate and the frame time; 2 a
 //! card with the frame-time graph, CPU, GPU, RAM and VRAM; 3 adds the PC's free
-//! RAM and draws a frame. In the game **F10** shows or hides it (back at the
-//! level it had; level 3 if it started hidden) and **Shift+F10** steps the
+//! RAM and draws a frame. In the game **F8** shows or hides it (back at the
+//! level it had; level 3 if it started hidden) and **Shift+F8** steps the
 //! level 1, 2, 3, 1 (`Osd`, `hotkey`; the keys are read by
 //! `window_mode`). Hidden, nothing is drawn or noted and the sampler's thread
 //! sleeps (it starts at the first visible present, never before).
@@ -43,7 +43,7 @@ pub(crate) fn startup_level() -> u8 {
 }
 
 /// The level the overlay shows now: 0 (hidden), 1, 2 or 3. Starts as
-/// [`startup_level`]; F10 and Shift+F10 change it. An atomic load.
+/// [`startup_level`]; F8 and Shift+F8 change it. An atomic load.
 pub(crate) fn level() -> u8 {
     OSD.get(startup_level).level
 }
@@ -68,13 +68,13 @@ pub(crate) fn parse_level(v: Option<&str>) -> u8 {
 /// A press of the overlay's keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Press {
-    /// F10: hidden to shown, shown to hidden.
+    /// F8: hidden to shown, shown to hidden.
     Toggle,
-    /// Shift+F10: the next level of detail, 1, 2, 3, 1 (nothing while hidden).
+    /// Shift+F8: the next level of detail, 1, 2, 3, 1 (nothing while hidden).
     Detail,
 }
 
-/// What the overlay shows: the level now (0 hidden) and the level F10 brings
+/// What the overlay shows: the level now (0 hidden) and the level F8 brings
 /// back (the last one shown; 3 if it started hidden).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Osd {
@@ -180,7 +180,7 @@ impl OsdCell {
 
 static OSD: OsdCell = OsdCell::new();
 
-/// F10 or Shift+F10, from the window's thread. A level that was 0 at the
+/// F8 or Shift+F8, from the window's thread. A level that was 0 at the
 /// start gets its sampler here (the thread starts once, at the first time
 /// the overlay is visible).
 pub(crate) fn hotkey(press: Press) {
@@ -370,7 +370,7 @@ pub(crate) fn start() {
                 let mut hidden = false;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(250));
-                    // Hidden (F10): no system calls, and the rates start
+                    // Hidden (F8): no system calls, and the rates start
                     // again from the first look after.
                     if level() == 0 {
                         hidden = true;
@@ -1135,20 +1135,20 @@ mod tests {
     }
 
     #[test]
-    fn f10_shows_and_hides_at_the_level_it_had_and_shift_f10_steps_the_detail() {
+    fn f8_shows_and_hides_at_the_level_it_had_and_shift_f8_steps_the_detail() {
         let on = |l| Osd::from_startup(l);
-        // Started visible: F10 hides, F10 again is back at that level.
+        // Started visible: F8 hides, F8 again is back at that level.
         for level in 1..=3 {
             let hidden = on(level).pressed(Press::Toggle);
             assert_eq!(hidden.level, 0, "{level}");
             assert_eq!(hidden.pressed(Press::Toggle).level, level);
         }
-        // Started hidden (VICTORY_STATS=0): F10 turns it on at the full level.
+        // Started hidden (VICTORY_STATS=0): F8 turns it on at the full level.
         assert_eq!(on(0).level, 0);
         assert_eq!(on(0).pressed(Press::Toggle).level, 3);
         // More than 3 is 3.
         assert_eq!(on(9).level, 3);
-        // Shift+F10 cycles 1, 2, 3, 1 ...
+        // Shift+F8 cycles 1, 2, 3, 1 ...
         let mut o = on(1);
         let mut seen = Vec::new();
         for _ in 0..7 {
@@ -1159,7 +1159,7 @@ mod tests {
         // ... and does nothing while hidden (it does not turn it on).
         let hidden = on(2).pressed(Press::Toggle);
         assert_eq!(hidden.pressed(Press::Detail), hidden);
-        // The level picked by Shift+F10 is what F10 brings back.
+        // The level picked by Shift+F8 is what F8 brings back.
         let picked = on(3).pressed(Press::Detail); // 1
         assert_eq!(picked.level, 1);
         assert_eq!(picked.pressed(Press::Toggle).pressed(Press::Toggle).level, 1);
@@ -1196,7 +1196,7 @@ mod tests {
         assert_eq!(cell.get(start(2)).level, 0, "the first answer stays");
         assert_eq!(asked.get(), 1);
         assert_eq!(cell.shown(), 0);
-        // F10: on at 3; counted.
+        // F8: on at 3; counted.
         let (old, new) = cell.press(Press::Toggle, start(0));
         assert_eq!((old.level, new.level), (0, 3));
         assert_eq!(cell.shown(), 1);

@@ -914,7 +914,7 @@ fn vk_overlay() -> MutexGuard<'static, Option<VkOverlay>> {
 }
 
 /// Starts the stats sampler (once; only a present with the overlay shown gets
-/// here, so a run with `VICTORY_STATS=0` has none until F10) and notes this
+/// here, so a run with `VICTORY_STATS=0` has none until F8) and notes this
 /// present's frame length into the overlay's ring (`stats::SOURCE`).
 fn vk_overlay_note() {
     crate::stats::start();
@@ -925,7 +925,7 @@ fn vk_overlay_note() {
 }
 
 /// The stats overlay for this flip, drawn on the CPU into a ring buffer no
-/// flight reads (`stats_draw::enabled`: hidden with `VICTORY_STATS=0` or F10,
+/// flight reads (`stats_draw::enabled`: hidden with `VICTORY_STATS=0` or F8,
 /// when nothing here runs). None if it is off, the swapchain is not
 /// B8G8R8A8 (the overlay's bytes), or no buffer is free. `extent` is the source's size, which the swapchain has
 /// (`Backend::present` drops an overlay that does not fit the image).
