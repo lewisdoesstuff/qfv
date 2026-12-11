@@ -411,6 +411,28 @@ impl Backend {
                 }
             }
         }
+        // vk-w24a (`VICTORY_VK_W24A_TIC_HOLD`): image memory waits for its
+        // views' texture headers to be reused (NVIDIA 4-byte descriptors).
+        crate::desc::tic_hold::enable(
+            dev.props.vendor_id,
+            heap.image_array_words().map_or(0, |(s, _)| s as usize),
+        );
+        // vk-w24a (`VICTORY_VK_W24A_FIX`): every release's prelude ends with
+        // a bind of the heaps and a no-op dispatch (the texture-header flush
+        // for its lists). Only where the header flush is wanted (NVIDIA).
+        if crate::desc::tic_flush::carrier_on() && dev.dbuf.is_some() {
+            match layouts.for_push_bytes(&dev.device, 0) {
+                Ok(layout) => {
+                    let addrs = heap.addrs(&samplers);
+                    let noop =
+                        crate::desc::tic_flush::carrier_pipeline(&dev, addrs.resource, layout);
+                    if noop.is_some() {
+                        submit.set_header_carrier(addrs, layout, noop);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "vk w24a: no layout for the prelude flush"),
+            }
+        }
         Ok(Backend {
             dev,
             engine,

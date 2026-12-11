@@ -8728,6 +8728,10 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
     // WP-M21: the first device loss logs the host-memory and texture-source
     // lines (victory-vk's `sync::set_loss_hook`).
     crate::vk_hostmem::install_loss_hook();
+    // vk-w24a: the fault note carries the graveyard's scan.
+    if victory_vk::desc::grave::on() {
+        crate::vklist::register_fault_note();
+    }
     if !backend.set_release_hook(t.release_hook()) {
         tracing::warn!("vk_tex: the release hook was already set; textures will not re-upload");
     }

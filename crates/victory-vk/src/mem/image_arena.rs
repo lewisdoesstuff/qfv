@@ -282,7 +282,18 @@ impl ImageArena {
         let mut i = 0;
         while i < self.quarantine.len() {
             let q = &mut self.quarantine[i];
-            if q.stamp.passed(now, frames_now, wait, frames) {
+            // vk-w24a: past its time, memory an image's stale texture header
+            // may still name stays (`desc::tic_hold`).
+            let keep = || {
+                crate::desc::tic_hold::on()
+                    && match q.held {
+                        Held::Memory(m, bytes) => {
+                            crate::desc::tic_hold::keep(vk::Handle::as_raw(m), bytes)
+                        }
+                        Held::Image(img) => crate::desc::tic_hold::keep(vk::Handle::as_raw(img), 0),
+                    }
+            };
+            if q.stamp.passed(now, frames_now, wait, frames) && !keep() {
                 let q = self.quarantine.swap_remove(i);
                 if let Held::Memory(_, bytes) = q.held {
                     self.driver_bytes -= bytes;
@@ -315,6 +326,17 @@ impl ImageArena {
     /// as a block's memory is (run 1887: a header of its view read the
     /// address after a load stall, once a buffer that took it was freed).
     pub fn retire_image(&mut self, dev: &ash::Device, image: vk::Image, place: ImagePlace) {
+        // vk-w24a: the memory the image lived in is held past its
+        // quarantine while its views' texture headers may still be served
+        // (`desc::tic_hold`; its views are destroyed before this).
+        if crate::desc::tic_hold::on() {
+            let key = if place.block == ALIAS_BLOCK {
+                vk::Handle::as_raw(image)
+            } else {
+                vk::Handle::as_raw(place.memory)
+            };
+            crate::desc::tic_hold::lived_in(key, image);
+        }
         if place.block == ALIAS_BLOCK && quarantine_ms() > 0 && grace::quarantine_frames() > 0 {
             self.hold(Held::Image(image));
         } else {

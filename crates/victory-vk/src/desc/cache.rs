@@ -118,6 +118,8 @@ struct Entry {
     stamp: AtomicU32,
     /// vk-w20a: the view's birth serial ([`ViewCache::serial_now`]).
     serial: u64,
+    /// vk-w24a: when it was made (ms, [`super::grave`]; 0 when that is off).
+    born_ms: u64,
 }
 
 /// `VICTORY_VK_W23A_FIX` (default on; `=0`: as 010d7ac21): a view of an
@@ -154,6 +156,11 @@ pub static W23A_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// vk-w23a: views of a dying image cached anyway (`VICTORY_VK_W23A_FIX=0`):
 /// orphans no retire takes.
 pub static W23A_ORPHANS: AtomicU64 = AtomicU64::new(0);
+/// vk-w23a: image views made by every [`ViewCache`] so far (each a possible
+/// reuse of a texture-header index), counted before the view's descriptor
+/// is handed out. A batch prelude skips its header flush when none was made
+/// since its queue's last one (`desc::tic_flush::carrier_on`).
+pub static VIEWS_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_VK_W20A_TIC_SAFE` (default on; `=0`: as 55c2d2507): a view is
 /// *young* from its birth until every list submitted before it was made has
@@ -788,6 +795,8 @@ impl ViewCache {
         // A miss: make the view outside any lock, then insert it. If another
         // thread made the same key first, keep its view and destroy ours.
         let view = make_view(dev, key)?;
+        // vk-w23a: counted before its descriptor can reach any slot.
+        VIEWS_MADE.fetch_add(1, Ordering::SeqCst);
         let bytes = match descriptor_bytes(dev, view, key.storage) {
             Ok(b) => b,
             Err(e) => {
@@ -804,6 +813,12 @@ impl ViewCache {
             drop(s);
             // SAFETY: ours, never handed out; the kept view stays.
             unsafe { dev.device.destroy_image_view(view, None) };
+            if super::grave::on() {
+                super::grave::dropped(view, key.image, super::grave::word8(&bytes));
+            }
+            if super::tic_hold::on() {
+                super::tic_hold::made_and_destroyed(key.image, super::grave::word8(&bytes));
+            }
             // Made just now by another thread: as new as ours.
             return Ok(Born {
                 view: kept.0,
@@ -819,6 +834,12 @@ impl ViewCache {
                 drop(s);
                 // SAFETY: ours, never handed out.
                 unsafe { dev.device.destroy_image_view(view, None) };
+                if super::grave::on() {
+                    super::grave::dropped(view, key.image, super::grave::word8(&bytes));
+                }
+                if super::tic_hold::on() {
+                    super::tic_hold::made_and_destroyed(key.image, super::grave::word8(&bytes));
+                }
                 W23A_REFUSED.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::Unsupported(
                     "a view of an image on its way out (vk-w23a)",
@@ -831,6 +852,9 @@ impl ViewCache {
         // made: a gate that read `serial_now` before this is not one this
         // view may rely on (it reads as young, the safe side).
         let serial = self.births.fetch_add(1, Ordering::SeqCst) + 1;
+        if super::tic_hold::on() {
+            super::tic_hold::born(super::grave::word8(&bytes));
+        }
         s.views.insert(
             *key,
             Entry {
@@ -838,6 +862,7 @@ impl ViewCache {
                 bytes,
                 stamp: AtomicU32::new(frame),
                 serial,
+                born_ms: super::grave::born_now(),
             },
         );
         s.by_image.entry(key.image).or_default().push(*key);
@@ -969,6 +994,20 @@ impl ViewCache {
 
     /// Diagnostic (`VICTORY_VK_SLOT_AUDIT`): every cached view's image and
     /// descriptor bytes, one shard's read lock at a time.
+    /// vk-w24a: every live view with its handle, birth serial and birth
+    /// time ([`super::grave::scan`]).
+    pub fn for_each_view_full(
+        &self,
+        mut f: impl FnMut(vk::Image, vk::ImageView, &DescBytes, u64, u64),
+    ) {
+        for shard in self.shards.iter() {
+            let s = shard.read().unwrap_or_else(|e| e.into_inner());
+            for (k, e) in s.views.iter() {
+                f(k.image, e.view, &e.bytes, e.serial, e.born_ms);
+            }
+        }
+    }
+
     pub fn for_each_view(&self, mut f: impl FnMut(vk::Image, &DescBytes)) {
         for shard in self.shards.iter() {
             let s = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -1080,6 +1119,19 @@ impl ViewCache {
             if let Some(e) = s.views.remove(&k) {
                 if slot_audit_on() {
                     graveyard_note(&e.bytes, image);
+                }
+                if super::grave::on() {
+                    super::grave::retired(
+                        super::grave::Kind::Cache,
+                        e.view,
+                        image,
+                        super::grave::word8(&e.bytes),
+                        e.serial,
+                        e.born_ms,
+                    );
+                }
+                if super::tic_hold::on() {
+                    super::tic_hold::leaving(e.view, image, Some(super::grave::word8(&e.bytes)));
                 }
                 out.push(e.view);
             }
@@ -1195,6 +1247,23 @@ impl ViewCache {
             let mut removed_keys: Vec<ViewDesc> = Vec::new();
             s.views.retain(|k, e| {
                 if pred(k, e) {
+                    if super::grave::on() {
+                        super::grave::retired(
+                            super::grave::Kind::Ring,
+                            e.view,
+                            k.image,
+                            super::grave::word8(&e.bytes),
+                            e.serial,
+                            e.born_ms,
+                        );
+                    }
+                    if super::tic_hold::on() {
+                        super::tic_hold::leaving(
+                            e.view,
+                            k.image,
+                            Some(super::grave::word8(&e.bytes)),
+                        );
+                    }
                     out.push((k.image, e.view));
                     removed_keys.push(*k);
                     false
@@ -1276,6 +1345,12 @@ impl ViewCache {
                     // passed on every queue, so the card no longer uses
                     // the view; the device outlives the cache.
                     unsafe { d.destroy_image_view(v, None) };
+                    if super::grave::on() {
+                        super::grave::destroyed(v);
+                    }
+                    if super::tic_hold::on() {
+                        super::tic_hold::destroyed(v);
+                    }
                 }),
             );
         }
