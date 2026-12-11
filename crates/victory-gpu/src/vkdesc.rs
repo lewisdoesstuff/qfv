@@ -1133,11 +1133,6 @@ pub(crate) fn mirror(heap: &Heap, index: u32, handle: u64) {
     mirror_words(heap, index, crate::descriptor::record_words(handle));
 }
 
-/// [`mirror`] by handle (`HostHeap::mirror_title`'s way in).
-pub(crate) fn mirror_handle(handle: u64) {
-    crate::descriptor::mirror(handle);
-}
-
 /// [`mirror`] for a record read from a page copy (the sync, H08).
 pub(crate) fn mirror_words(heap: &Heap, index: u32, words: [u32; 3]) {
     mirror_words_with_snap(heap, index, words, None);

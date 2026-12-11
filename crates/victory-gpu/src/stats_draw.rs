@@ -19,10 +19,13 @@
 
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::stats::{self, COLS, Line, Snap, Source};
+
+/// Bytes a row of the box's buffer is padded to (the old `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`;
+/// the vk presenter keeps the layout).
+const PITCH_ALIGN: usize = 256;
 
 /// Dots of padding round the box.
 pub(crate) const PAD: u32 = 2;
@@ -244,7 +247,7 @@ impl Shape {
             key: (level | if ab { 0x80 } else { 0 }, layout.scale, format.0),
             layout,
             bpp,
-            pitch: row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize),
+            pitch: row_bytes.next_multiple_of(PITCH_ALIGN),
             pal,
             bg_row,
             grid_row,

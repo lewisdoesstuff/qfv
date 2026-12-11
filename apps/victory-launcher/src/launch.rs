@@ -11,7 +11,6 @@ use crate::config::{GAME_EXE, Settings};
 /// sets that the user does not choose in the window. One table, so a switch
 /// that becomes victory's own default is one line to delete.
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
-    ("VICTORY_BACKEND", "vk"),
     ("VICTORY_SHADER_LOOP_LIMIT", "1048576"),
     ("VICTORY_VK_RING_VRAM", "1"),
     ("VICTORY_VK_BDA_RECORDS", "0"),
@@ -42,7 +41,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_CB_TRANSFER", "1"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
     ("VICTORY_VK_PREFETCH_HOT", "1"),
-    ("VICTORY_VK_SYNC_THREAD", "0"),
     ("VICTORY_VK_ASYNC_SUBMIT", "0"),
     ("VICTORY_VK_SYNC_THREADS", "6"),
     ("VICTORY_VK_SWAPCHAIN_IMAGES", "3"),
@@ -85,7 +83,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
     ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
     ("VICTORY_VK_RES_BEGIN_CAP", "1"),
-    ("VICTORY_BORDERLESS", "1"),
     ("VICTORY_VK_PIPE_HANG_DUMP", "0"),
 ];
 
@@ -303,7 +300,15 @@ mod tests {
         ] {
             assert!(!keys.contains(&own), "{own}");
         }
-        assert_eq!(get_default("VICTORY_BACKEND"), Some("vk"));
+        // The exe exports the backend itself (`apps/victory`'s `vk_env`), and borderless
+        // is the window's default (`=0` turns it off): neither is a profile line.
+        for gone in [
+            "VICTORY_BACKEND",
+            "VICTORY_BORDERLESS",
+            "VICTORY_VK_SYNC_THREAD",
+        ] {
+            assert_eq!(get_default(gone), None, "{gone}");
+        }
     }
 
     /// The post-wave-20 profile (runs 2077/2082/2087/2089), and the
@@ -321,7 +326,6 @@ mod tests {
             ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
             ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
             ("VICTORY_VK_RES_BEGIN_CAP", "1"),
-            ("VICTORY_BORDERLESS", "1"),
         ] {
             assert_eq!(get_default(k), Some(v), "{k}");
         }
@@ -353,7 +357,6 @@ mod tests {
             ..Settings::default()
         };
         let env = environment(&s, 12);
-        assert_eq!(get(&env, "VICTORY_BACKEND"), Some("vk"));
         assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("2560x1440"));
         assert_eq!(get(&env, "VICTORY_FPS"), Some("120"));
         assert_eq!(get(&env, "VICTORY_VK_PRESENT_MODE"), Some("fifo"));
