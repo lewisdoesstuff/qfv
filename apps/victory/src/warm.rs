@@ -29,6 +29,22 @@ pub struct Options {
     pub promote_only: bool,
     /// Compile the recorded vk pipelines instead (`--vk`).
     pub vk: bool,
+    /// With `vk`: the pipeline list to compile (a preset, `.txt` or
+    /// `.txt.gz`) instead of the runs' record.
+    pub list: Option<PathBuf>,
+}
+
+/// Prints one line and flushes it: a launcher reading our piped stdout
+/// must see each progress line as it is written. Rust's stdout is line
+/// buffered today even into a pipe, but that is not promised (rust-lang
+/// issue 60673 proposes block buffering off a console), so say it.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, $($t)*);
+        let _ = out.flush();
+    }};
 }
 
 pub fn run(o: Options) -> Result<()> {
@@ -65,34 +81,7 @@ pub fn run(o: Options) -> Result<()> {
     println!("translator   {}", victory_shader::TRANSLATOR_FINGERPRINT);
 
     if o.vk {
-        // SAFETY: set before any thread of ours reads the environment (the
-        // backend is chosen on its first use, below).
-        unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
-        if std::env::var_os("VICTORY_VK_MONOLITHIC").is_none() {
-            // SAFETY: as above; monolithic warm avoids GPL library retention
-            // in VRAM and makes all warmed graphics pipelines LRU-evictable.
-            unsafe { std::env::set_var("VICTORY_VK_MONOLITHIC", "1") };
-        }
-        if let Some(j) = o.jobs {
-            // SAFETY: as above.
-            unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", j.to_string()) };
-        } else if std::env::var_os("VICTORY_VK_COMPILE_THREADS").is_none() {
-            let n = std::thread::available_parallelism().map_or(8, |n| n.get());
-            // SAFETY: as above.
-            unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", n.to_string()) };
-        }
-        let started = std::time::Instant::now();
-        let said = victory_gpu::pipeline::warm_vk(&|done, total, busy| {
-            let elapsed = started.elapsed().as_secs_f64();
-            let rate = done as f64 / elapsed.max(0.001);
-            let left = total.saturating_sub(done) as f64 / rate.max(1e-9);
-            println!(
-                "vk warm      {done}/{total} asked or made, pool busy {busy} ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
-            );
-        })
-        .context("victory warm --vk")?;
-        println!("vk warm      {said}");
-        return Ok(());
+        return run_vk(&o, &cfg, &dir);
     }
 
     let mut plan = warm::plan().context("reading the early list and records")?;
@@ -219,6 +208,209 @@ pub fn run(o: Options) -> Result<()> {
     Ok(())
 }
 
+/// `victory warm --vk`: the list (`--list`, or the runs' record), any
+/// containers it names that the cache lacks taken from the shader archive,
+/// then every pipeline compiled into the driver's blob.
+fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
+    use victory_gpu::pipeline::vk_list;
+    let list = o
+        .list
+        .clone()
+        .unwrap_or_else(|| dir.join("vk").join(vk_list::RECORD_FILE));
+    let text = vk_list::read(&list).with_context(|| format!("reading {}", list.display()))?;
+    let containers = dir.join(vk_list::CONTAINERS);
+    std::fs::create_dir_all(&containers)
+        .with_context(|| format!("creating {}", containers.display()))?;
+    let wanted = vk_list::missing(&text, &containers);
+    say!(
+        "vk list      {}: {} records, {} shaders, {} not in {}",
+        list.display(),
+        vk_list::records(&text).count(),
+        vk_list::hashes(&text).len(),
+        wanted.len(),
+        containers.display()
+    );
+    if !wanted.is_empty() {
+        let sources = shader_sources(o, cfg);
+        if sources.is_empty() {
+            say!(
+                "vk archive   none found (set the game folder, or --rpf): {} shaders stay missing",
+                wanted.len()
+            );
+        }
+        let jobs = o.jobs.unwrap_or_else(cores);
+        let mut wanted = wanted;
+        for file in sources {
+            if wanted.is_empty() {
+                break;
+            }
+            say!("vk archive   reading {}", file.display());
+            let started = std::time::Instant::now();
+            let found = fill_containers(&file, &wanted, &containers, jobs)?;
+            say!(
+                "vk archive   {} of {} shaders found in {} and saved to {} ({:.1} s)",
+                found.len(),
+                wanted.len(),
+                file.display(),
+                containers.display(),
+                started.elapsed().as_secs_f64()
+            );
+            wanted.retain(|h| !found.contains(h));
+        }
+        if !wanted.is_empty() {
+            say!(
+                "vk archive   {} shaders found nowhere: their pipelines are skipped",
+                wanted.len()
+            );
+        }
+    }
+    let check = vk_list::check(&text, &containers);
+    say!(
+        "vk check     {} records: {} compute, {} graphics; {} unreadable, {} without a shader",
+        check.records,
+        check.compute,
+        check.graphics,
+        check.unreadable,
+        check.without_container
+    );
+    if o.dry_run {
+        return Ok(());
+    }
+    // SAFETY: set before any thread of ours reads the environment (the
+    // backend is chosen on its first use, below).
+    unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
+    if std::env::var_os("VICTORY_VK_MONOLITHIC").is_none() {
+        // SAFETY: as above; monolithic warm avoids GPL library retention
+        // in VRAM and makes all warmed graphics pipelines LRU-evictable.
+        unsafe { std::env::set_var("VICTORY_VK_MONOLITHIC", "1") };
+    }
+    if let Some(j) = o.jobs {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", j.to_string()) };
+    } else if std::env::var_os("VICTORY_VK_COMPILE_THREADS").is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", cores().to_string()) };
+    }
+    let started = std::time::Instant::now();
+    let said = victory_gpu::pipeline::warm_vk(&text, &|done, total, busy| {
+        let elapsed = started.elapsed().as_secs_f64();
+        let rate = done as f64 / elapsed.max(0.001);
+        let left = total.saturating_sub(done) as f64 / rate.max(1e-9);
+        say!(
+            "vk warm      {done}/{total} asked or made, pool busy {busy} ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
+        );
+    })
+    .context("victory warm --vk")?;
+    say!("vk warm      {said}");
+    Ok(())
+}
+
+/// Where `victory warm --vk` looks for shaders its list names and the cache
+/// lacks, in order: `--rpf` (default `shaders.rpf` in the game folder),
+/// then the game folder's own programs (`*.exe`, `*.dll`: the title and
+/// its libraries carry a few shaders of their own, e.g. the BVH builder's
+/// compute shaders), small next to the archive. None with `--no-rpf`.
+fn shader_sources(o: &Options, cfg: &victory_core::Config) -> Vec<PathBuf> {
+    if o.no_rpf {
+        return Vec::new();
+    }
+    let game = cfg.game_dir.as_deref();
+    let mut out: Vec<PathBuf> = o
+        .rpf
+        .clone()
+        .or_else(|| game.map(|d| d.join("shaders.rpf")))
+        .into_iter()
+        .collect();
+    if let Some(dir) = game
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut programs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"))
+            })
+            .filter(|p| {
+                p.metadata()
+                    .is_ok_and(|m| m.len() <= crate::shader::MAX_FILE)
+            })
+            .collect();
+        programs.sort();
+        out.extend(programs);
+    }
+    out.retain(|p| p.is_file());
+    out
+}
+
+/// Saves into `dir` (as `<hash>.cdxil`) every container of `rpf` whose hash
+/// is in `wanted`; their hashes.
+fn fill_containers(
+    rpf: &Path,
+    wanted: &std::collections::BTreeSet<String>,
+    dir: &Path,
+    jobs: usize,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut saved = std::collections::BTreeSet::new();
+    let mut failed = None;
+    scan_rpf(rpf, jobs, &mut |bytes| {
+        let hash = warm::container_hash(bytes);
+        if wanted.contains(&hash) && !saved.contains(&hash) {
+            match save_atomically(&dir.join(format!("{hash}.cdxil")), bytes) {
+                Ok(()) => {
+                    saved.insert(hash);
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+    })?;
+    if let Some(e) = failed {
+        return Err(e).with_context(|| format!("saving shaders into {}", dir.display()));
+    }
+    Ok(saved)
+}
+
+/// Writes `bytes` to `path` through a temporary file beside it, so a
+/// cancelled warm never leaves half a container.
+fn save_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Calls `each` with every whole shader container in `rpf` (unpacked on
+/// `jobs` threads, handed over on this one).
+fn scan_rpf(rpf: &Path, jobs: usize, each: &mut dyn FnMut(&[u8])) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let data = std::fs::read(rpf).with_context(|| format!("reading {}", rpf.display()))?;
+    let sources = crate::shader::sources(&data);
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+    std::thread::scope(|s| {
+        for _ in 0..jobs.clamp(1, sources.len().max(1)) {
+            let tx = tx.clone();
+            let (sources, next) = (&sources, &next);
+            s.spawn(move || {
+                while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(bytes) = source.bytes() else {
+                        continue;
+                    };
+                    if tx.send(whole_container(&bytes).to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for bytes in rx {
+            each(&bytes);
+        }
+    });
+    Ok(())
+}
+
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
@@ -269,34 +461,15 @@ fn report(made: &[warm::Made]) {
 /// Adds to `plan` the compute pipelines of `rpf`'s containers whose keys
 /// it lists without a record; how many.
 fn find_compute(rpf: &Path, plan: &mut warm::Plan, jobs: usize) -> Result<usize> {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let data = std::fs::read(rpf).with_context(|| format!("reading {}", rpf.display()))?;
-    let sources = crate::shader::sources(&data);
     let wanted = plan.unrecorded.clone();
-    let next = AtomicUsize::new(0);
-    let found = Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..jobs.clamp(1, sources.len().max(1)) {
-            s.spawn(|| {
-                while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Some(bytes) = source.bytes() else {
-                        continue;
-                    };
-                    let bytes = whole_container(&bytes);
-                    let key = warm::compute_key(&warm::container_hash(bytes));
-                    if wanted.contains(&key) {
-                        found
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(bytes.to_vec());
-                    }
-                }
-            });
+    let mut found = Vec::new();
+    scan_rpf(rpf, jobs, &mut |bytes| {
+        if wanted.contains(&warm::compute_key(&warm::container_hash(bytes))) {
+            found.push(bytes.to_vec());
         }
-    });
+    })?;
     let mut n = 0;
-    for container in found.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    for container in found {
         n += usize::from(plan.add_compute(&container));
     }
     Ok(n)
@@ -372,6 +545,7 @@ pub fn running_games() -> Vec<String> {
             let lower = name.to_ascii_lowercase();
             if entry.th32ProcessID != me
                 && (lower.ends_with("-diag.exe") || lower.starts_with("victory"))
+                && !lower.starts_with("victory-launcher")
             {
                 out.push(format!("{name} ({})", entry.th32ProcessID));
             }

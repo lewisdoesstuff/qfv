@@ -211,6 +211,13 @@ enum Command {
         /// into the vk driver's blob instead of the D3D12 library.
         #[arg(long)]
         vk: bool,
+        /// With --vk: the pipeline list to compile instead of the runs'
+        /// record (vk/vk-warm.txt), e.g. a preset (`.txt` or `.txt.gz`).
+        /// Shader containers it names that the cache lacks are taken from
+        /// the shader archive (--rpf, default shaders.rpf in the game
+        /// folder), then from the game folder's own .exe and .dll files.
+        #[arg(long, value_name = "FILE", requires = "vk")]
+        list: Option<PathBuf>,
     },
     /// The host pipeline library on disk: its files, moving the old
     /// single file into shards, and timing saves.
@@ -437,6 +444,7 @@ fn main() -> Result<()> {
             save_minutes,
             force,
             vk,
+            list,
         } => warm::run(warm::Options {
             out,
             rpf,
@@ -450,6 +458,7 @@ fn main() -> Result<()> {
             force,
             promote_only: false,
             vk,
+            list,
         }),
         #[cfg(not(windows))]
         Command::Warm { .. } => anyhow::bail!("victory warm needs Windows (host D3D12)"),
