@@ -120,6 +120,8 @@ mod lod_tests;
 mod lower;
 #[cfg(all(test, windows))]
 mod mesh_count_tests;
+#[cfg(test)]
+mod nan_scrub_tests;
 // T3.4 P4: per-program overrides (`VICTORY_SHADER_OVERRIDES`).
 pub(crate) mod overrides;
 mod own_bits;
@@ -495,6 +497,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_WATERFALL_LOCAL",
     "VICTORY_SHADER_F16_NATIVE",
     "VICTORY_VK_ROBUST_NARROW",
+    // Wave 19C (`w19c`): default on; `=0` translates as before.
+    "VICTORY_SHADER_W19C_OPT",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -613,7 +617,12 @@ pub fn translation_settings() -> String {
         shader::view_heap_limit(),
         shader_opt(),
         opt_key()
-    ) + &match shader::memory_view_limit() {
+    ) + &match w19c::opt() {
+        // Wave 19C: on by default, so unset keys apart from before too; `=0` adds
+        // nothing here (only its `TRANSLATION_SWITCHES` entry).
+        0 => String::new(),
+        bits => format!(" w19c-opt={bits}"),
+    } + &match shader::memory_view_limit() {
         // vk's memory path (vk-lead 12-03): only when set, so the D3D12
         // host's keys are unchanged.
         0 => String::new(),
@@ -624,6 +633,9 @@ pub fn translation_settings() -> String {
         (true, true) => " hw-rt=1",
         (true, false) => " hw-rt=1 hw-rt-lift=0",
     } + &overrides::settings_key()
+        // Wave 13B: only when on (unset and `=0` keep every key), so not in
+        // `TRANSLATION_SWITCHES`, which would key `=0` too.
+        + lower::nan_scrub::settings_key()
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -656,6 +668,59 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+}
+
+/// Wave 19C (`VICTORY_SHADER_W19C_OPT`): clean-ups of the vk path, each a bit.
+/// - unset: [`w19c::DEFAULT`] (the waterfall collapse only);
+/// - `0`: none (the translation as before, byte for byte);
+/// - a number (decimal or `0x` hex): those bits, for A/B.
+///
+/// It is in [`TRANSLATION_SWITCHES`] and the direct emitter's `options_key`.
+pub mod w19c {
+    /// The vk backend tells the translator the card's vendor
+    /// (`set_host_nvidia`, `victory-gpu/src/backend.rs`), as the D3D12 host
+    /// always has: on NVIDIA, [`super::lower`]'s `host_float` default forms
+    /// (bare FMax/FMin) then apply to vk too. Opt-in only: run 2084 (this bit
+    /// with WATERFALL) lit the house black with blocky holes, run 2085
+    /// (WATERFALL alone) was clean. The bare forms are bit-exact in an
+    /// isolated card test under Vulkan, but the modules declare no
+    /// SignedZeroInfNanPreserve, so the driver may take -0 for +0 inside a
+    /// whole program; the spelled-out forms pin the sign with integer tests.
+    pub const HOST: u32 = 1;
+    /// `bitcode::opt`: a waterfall self-loop whose work does not change
+    /// between its passes runs once ([`super::bitcode::opt`]).
+    pub const WATERFALL: u32 = 2;
+    /// Every bit.
+    pub const ALL: u32 = HOST | WATERFALL;
+    /// With the switch unset (HOST picture-broken under vk, see [`HOST`]).
+    pub const DEFAULT: u32 = WATERFALL;
+
+    #[cfg(test)]
+    thread_local! {
+        /// Tests: these bits, whatever the switch says.
+        pub(crate) static TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The bits `VICTORY_SHADER_W19C_OPT` turns on.
+    pub fn opt() -> u32 {
+        #[cfg(test)]
+        if let Some(bits) = TEST.get() {
+            return bits;
+        }
+        static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BITS.get_or_init(|| parse(std::env::var("VICTORY_SHADER_W19C_OPT").ok().as_deref()))
+    }
+
+    /// The switch's value; [`DEFAULT`] when it is unset or unreadable. Pure, for testing.
+    pub(crate) fn parse(value: Option<&str>) -> u32 {
+        value
+            .map(str::trim)
+            .and_then(|v| match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            })
+            .map_or(DEFAULT, |n| n & ALL)
+    }
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1913,6 +1978,8 @@ mod tests {
             "VICTORY_HW_RT_LIFT",
             // T3.4 P4: ` overrides=<hash of the file>` (`overrides::settings_key`).
             "VICTORY_SHADER_OVERRIDES",
+            // Wave 13B: ` nan-scrub=1` when on (`lower::nan_scrub::settings_key`).
+            "VICTORY_SHADER_NAN_SCRUB",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[

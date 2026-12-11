@@ -38,6 +38,10 @@ use super::{
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_RECORDS, SLOT_STRIDES};
 
+// Wave 19C: waterfall self-loops whose work is the same in every pass run once.
+#[path = "collapse.rs"]
+mod collapse;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -229,6 +233,10 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit WATERFALL).
+                    if crate::emit::w19c::opt() & crate::emit::w19c::WATERFALL != 0 {
+                        changed |= self.collapse_waterfalls();
+                    }
                 }
                 if !changed {
                     break;

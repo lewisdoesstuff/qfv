@@ -575,8 +575,14 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         ctx.w
             .patch_fn_body_word(word_idx, block_end_labels[pred_blk]);
     }
-    // T3.4 P3: every bounded root-view access is a clamped load.
-    if options::robust_narrow() && ctx.narrow_clamped > 0 && !ctx.narrow_unclamped {
+    // T3.4 P3: every bounded root-view access is a clamped load, and the program has no other
+    // storage buffer. Wave 19C: the host drops robustness for every storage buffer of the
+    // stage, so a heap SSBO (raw and structured views, and constant buffers read as storage
+    // buffers, `cbv_ssbo`) would read garbage past a view's end instead of zero: run 2051 lost
+    // the house's geometry so. (Uniform buffers, images and texel buffers are never robust.)
+    let other_ssbo =
+        ctx.heap_ssbo_var.is_some() || ctx.bounded_vars.contains_key(&resources::HEAP_WIDE_VAR);
+    if options::robust_narrow() && ctx.narrow_clamped > 0 && !ctx.narrow_unclamped && !other_ssbo {
         ctx.w.source_extension(options::NARROW_MARKER);
     }
 

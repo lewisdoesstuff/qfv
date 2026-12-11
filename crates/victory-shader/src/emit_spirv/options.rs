@@ -57,6 +57,11 @@ pub fn options_key() -> String {
         k.push_str(" robust-narrow=1");
     }
     k.push_str(&crate::emit::overrides::settings_key());
+    // Wave 19C (`emit::w19c`): on by default; `=0` keeps every key.
+    match crate::emit::w19c::opt() {
+        0 => {}
+        bits => k.push_str(&format!(" w19c-opt={bits}")),
+    }
     k
 }
 
