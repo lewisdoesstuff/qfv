@@ -106,6 +106,14 @@ fn sync_switches() {
     if let Some(b) = *DENSE.get_or_init(|| bit("VICTORY_VK_MEM_DENSE_OPT")) {
         victory_mem::engine::set_dense_opt(on(b));
     }
+    // Wave 22A: victory-vk's arena resets (read per reset).
+    #[cfg(feature = "vk")]
+    {
+        static W22A: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(b) = *W22A.get_or_init(|| bit("VICTORY_VK_W22A_OPT")) {
+            victory_vk::list::w22a::set_on(on(b));
+        }
+    }
 }
 
 /// The switches that are on now, a bit each.

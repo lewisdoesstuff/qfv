@@ -41,6 +41,7 @@ pub mod rv_ring;
 #[cfg(test)]
 mod test_shaders;
 pub mod twin_copy;
+pub mod w22a;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -1393,6 +1394,9 @@ struct Resets {
     /// `VICTORY_VK_CMD_POOL` (T1.3).
     mode: CmdPoolMode,
     release_resets: AtomicU64,
+    /// Wave 22A: resets that kept the pool's memory where `mode` would
+    /// have released it.
+    kept_resets: AtomicU64,
     /// Resets by the thread and by checkouts (the 10 s line).
     by_thread: AtomicU64,
     by_checkout: AtomicU64,
@@ -1424,6 +1428,25 @@ impl Resets {
                 a.reuses = a.reuses.wrapping_add(1);
                 a.used > 4 || a.recorded > 4096 || a.reuses % 64 == 0
             }
+        };
+        // Wave 22A (`VICTORY_VK_W22A_OPT` ARENA, run 2098): the release
+        // resets were ~4.4 ms a frame of this thread and every recording
+        // into a released pool allocates again. Keep the memory, except
+        // after a large recording (more than two command buffers, or many
+        // calls) and on every `ARENA_RELEASE_EVERY`th reuse, so what a pool
+        // holds stays bounded by its recent recordings (2098: VRAM and
+        // commit unchanged).
+        let release = if release && self.mode != CmdPoolMode::Trim && w22a::opt() & w22a::ARENA != 0
+        {
+            a.reuses = a.reuses.wrapping_add(1);
+            let keep =
+                a.used <= 2 && a.recorded <= 4096 && a.reuses % w22a::ARENA_RELEASE_EVERY != 0;
+            if keep {
+                self.kept_resets.fetch_add(1, Ordering::Relaxed);
+            }
+            !keep
+        } else {
+            release
         };
         let flags = if release {
             self.release_resets.fetch_add(1, Ordering::Relaxed);
@@ -1603,6 +1626,7 @@ impl CmdArenaPool {
                     stop: std::sync::atomic::AtomicBool::new(false),
                     mode: CmdPoolMode::from_env(),
                     release_resets: AtomicU64::new(0),
+                    kept_resets: AtomicU64::new(0),
                     by_thread: AtomicU64::new(0),
                     by_checkout: AtomicU64::new(0),
                     device: dev.device.clone(),
@@ -1948,6 +1972,7 @@ impl CmdArenaPool {
             dirty = lock(&rs.dirty).len(),
             destroyed = self.destroyed.load(Ordering::Relaxed),
             release_resets = rs.release_resets.swap(0, Ordering::Relaxed),
+            w22a_kept_resets = rs.kept_resets.swap(0, Ordering::Relaxed),
             resets_thread = rs.by_thread.swap(0, Ordering::Relaxed),
             resets_checkout = rs.by_checkout.swap(0, Ordering::Relaxed),
             trips = %format_args!(
@@ -5786,6 +5811,39 @@ mod tests {
 
     // Wave 19A: whole-target clears as the next pass's load op.
     mod fast_clear_tests;
+
+    /// Wave 22A (`ARENA`): a reused arena's pool is reset keeping its
+    /// memory (the default `release` mode would release it), and the
+    /// recordings into it run.
+    #[test]
+    fn vk_gpu_w22a_reused_arenas_keep_their_memory() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "w22a-arena");
+        let _ = k.vvl_check();
+        let cs = counter_pipeline(&w);
+        let cnt = args_buffer(dev);
+        let rs = &w.arenas.resets.resets;
+        let kept = rs.kept_resets.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            let mut r = w.recorder(dev);
+            r.set_pipeline(&cs);
+            r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
+            r.dispatch(1, 1, 1);
+            w.run(dev, r.finish().unwrap());
+        }
+        assert_eq!(cnt.words()[0], 4);
+        if rs.mode == CmdPoolMode::Release && w22a::opt() & w22a::ARENA != 0 {
+            // Four recordings, at least two on a reset (reused) arena.
+            assert!(
+                rs.kept_resets.load(Ordering::Relaxed) >= kept + 2,
+                "reused arenas kept their memory"
+            );
+        }
+        dev.free(&cnt);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
 
     #[test]
     fn vk_cpu_a_range_named_again_by_the_next_call_is_kept_once() {
