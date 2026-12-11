@@ -138,16 +138,16 @@ fn gpu_vk_a_slot_written_before_a_grow_names_the_new_image_after_it() {
         let f = fill(b, SLOT, &view, false, Some(vt.as_ref()), &mut old);
         rev.set(
             SLOT,
-            Named {
+            Named::new(
                 key,
-                view: view.clone(),
-                unordered: false,
-                texture_id: vt.id(),
-                image: match f {
+                view.clone(),
+                false,
+                vt.id(),
+                match f {
                     Fill::Image(i) => Some(i),
                     _ => None,
                 },
-            },
+            ),
         );
         f
     };

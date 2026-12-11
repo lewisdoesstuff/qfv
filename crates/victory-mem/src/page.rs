@@ -87,7 +87,7 @@ use crate::{PAGE, PhysPage, PhysRange, Range, SectionId};
 /// Implement only for types whose all-zero bytes are a valid value and which
 /// are not zero-sized.
 #[cfg(not(loom))]
-unsafe trait ZeroValid {}
+pub(crate) unsafe trait ZeroValid {}
 // SAFETY: an atomic integer has the layout of its integer; 0 is a valid one.
 #[cfg(not(loom))]
 unsafe impl ZeroValid for AtomicU64 {}
@@ -98,7 +98,7 @@ unsafe impl ZeroValid for AtomicU32 {}
 /// Under loom the atomics are loom's (zeroed bytes are not one of them):
 /// the arrays are built element by element, and the models are tiny.
 #[cfg(loom)]
-trait ZeroValid {
+pub(crate) trait ZeroValid {
     fn zero() -> Self;
 }
 #[cfg(loom)]
@@ -114,10 +114,10 @@ impl ZeroValid for AtomicU32 {
     }
 }
 #[cfg(loom)]
-struct ZeroedArray<T: ZeroValid>(Box<[T]>);
+pub(crate) struct ZeroedArray<T: ZeroValid>(Box<[T]>);
 #[cfg(loom)]
 impl<T: ZeroValid> ZeroedArray<T> {
-    fn new(len: usize) -> ZeroedArray<T> {
+    pub(crate) fn new(len: usize) -> ZeroedArray<T> {
         ZeroedArray((0..len).map(|_| T::zero()).collect())
     }
 }
@@ -133,14 +133,14 @@ impl<T: ZeroValid> Deref for ZeroedArray<T> {
 /// constructor runs, so the OS maps zero pages lazily and an untouched page
 /// of the table costs no memory (the 14 MiB map of a 112 GiB window).
 #[cfg(not(loom))]
-struct ZeroedArray<T: ZeroValid> {
+pub(crate) struct ZeroedArray<T: ZeroValid> {
     ptr: NonNull<T>,
     len: usize,
 }
 
 #[cfg(not(loom))]
 impl<T: ZeroValid> ZeroedArray<T> {
-    fn new(len: usize) -> ZeroedArray<T> {
+    pub(crate) fn new(len: usize) -> ZeroedArray<T> {
         assert!(len > 0, "empty page table array");
         let layout = Layout::array::<T>(len).expect("page table array too large");
         // SAFETY: `layout` has a non-zero size (`len > 0`, `T` is not zero-sized).
@@ -467,7 +467,8 @@ pub struct PageCounters {
 ///   without its name.
 /// - `cold` scans every backed page (O(backed pages)): it is called under
 ///   memory pressure, not per frame.
-/// - `unpin` and `pin` over a range do one atomic per virtual page.
+/// - `unpin` and `pin` over a range do one atomic per virtual page, or (Wave
+///   27A, [`crate::pin_tree`]) one per node of its power-of-two tiling.
 pub struct PageTable {
     window: Range,
     /// `n` words, [`encode`]d physical pages; 0 = unmapped.
@@ -493,9 +494,12 @@ pub struct PageTable {
     /// `n` bits: a name of the page was skipped for its done bit this frame
     /// (what a slot change must name again).
     skipped: ZeroedArray<AtomicU64>,
-    /// Pin counts per virtual page.
+    /// Pin counts per virtual page (with `pin_up`: the level-0 nodes).
     pins: ZeroedArray<AtomicU32>,
-    /// Virtual pages with a pin count above 0.
+    /// Wave 27A: the pin counts of levels 1.. of the node tiling (`None`:
+    /// per-page counts only, as before).
+    pin_up: Option<crate::pin_tree::PinLevels>,
+    /// Virtual pages with a pin count above 0 (kept without `pin_up` only).
     pinned_pages: Padded<AtomicU64>,
     /// Names that fell (partly) outside the window.
     outside: Padded<AtomicU64>,
@@ -846,6 +850,12 @@ impl PageTable {
     /// A table for the virtual `window` (both ends 64 KiB aligned; the
     /// sparse pool's title range). Panics on an unaligned or empty window.
     pub fn new(window: Range) -> PageTable {
+        Self::with_pin_tree(window, crate::pin_tree::pin_tree_switch())
+    }
+
+    /// [`new`](PageTable::new) with Wave 27A's pin tiling on or off
+    /// (`VICTORY_VK_W27A_PIN`); fixed for the table's life.
+    pub fn with_pin_tree(window: Range, tree: bool) -> PageTable {
         assert!(
             !window.is_empty() && window.start % PAGE == 0 && window.end % PAGE == 0,
             "page table window must be 64 KiB aligned and non-empty: {window:?}"
@@ -862,6 +872,7 @@ impl PageTable {
             skipped: ZeroedArray::new(words),
             summary: ZeroedArray::new(words.div_ceil(64)),
             pins: ZeroedArray::new(n),
+            pin_up: tree.then(|| crate::pin_tree::PinLevels::new(n)),
             pinned_pages: Padded(AtomicU64::new(0)),
             outside: Padded(AtomicU64::new(0)),
             parked_now: Padded(AtomicU64::new(0)),
@@ -1053,7 +1064,7 @@ impl PageTable {
             inner.unpark(b);
         }
         self.note_parked(&inner);
-        if self.pins[i].load(Ordering::Acquire) > 0 {
+        if self.pinned_at(i) {
             self.set_named(i, i + 1, true);
         }
         old
@@ -1186,6 +1197,13 @@ impl PageTable {
         };
         // Count first, name second (see the implementation notes). The pages
         // newly pinned go to the shared counter in one add.
+        if let Some(up) = &self.pin_up {
+            let nodes = up.pin(&self.pins, i0, i1);
+            crate::pin_tree::note(false, (i1 - i0) as u64, nodes);
+            self.set_named(i0, i1, true);
+            return;
+        }
+        crate::pin_tree::note(false, (i1 - i0) as u64, (i1 - i0) as u64);
         let mut first = 0u64;
         for pin in &self.pins[i0..i1] {
             if pin.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -1204,6 +1222,17 @@ impl PageTable {
         let Some((i0, i1)) = self.span(range) else {
             return;
         };
+        if let Some(up) = &self.pin_up {
+            let (nodes, under) = up.unpin(&self.pins, i0, i1);
+            crate::pin_tree::note(true, (i1 - i0) as u64, nodes);
+            if let Some(i) = under
+                && cfg!(debug_assertions)
+            {
+                panic!("unpin below 0 at {:#x}", self.va_of(i));
+            }
+            return;
+        }
+        crate::pin_tree::note(true, (i1 - i0) as u64, (i1 - i0) as u64);
         let mut last = 0u64;
         for (k, pin) in self.pins[i0..i1].iter().enumerate() {
             match pin.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)) {
@@ -1223,8 +1252,21 @@ impl PageTable {
 
     /// Whether the virtual page holding `va` is pinned.
     pub fn pinned(&self, va: u64) -> bool {
-        self.index(va)
-            .is_some_and(|i| self.pins[i].load(Ordering::Acquire) > 0)
+        self.index(va).is_some_and(|i| self.pinned_at(i))
+    }
+
+    /// Whether virtual page `i` is pinned.
+    #[inline]
+    fn pinned_at(&self, i: usize) -> bool {
+        match &self.pin_up {
+            Some(up) => up.pinned(&self.pins, i),
+            None => self.pins[i].load(Ordering::Acquire) > 0,
+        }
+    }
+
+    /// Whether this table counts pins by node (Wave 27A).
+    pub fn pin_tree(&self) -> bool {
+        self.pin_up.is_some()
     }
 
     // ---- submission sequence ---------------------------------------------
@@ -1921,7 +1963,10 @@ impl PageTable {
             parking_full: inner.park_full,
             mapped: inner.mapped,
             backed: inner.backed.len() as u64,
-            pinned: self.pinned_pages.load(Ordering::Relaxed),
+            pinned: match &self.pin_up {
+                Some(up) => up.count_pinned(&self.pins, self.pins.len()),
+                None => self.pinned_pages.load(Ordering::Relaxed),
+            },
             outside: self.outside.load(Ordering::Relaxed),
         }
     }
