@@ -162,12 +162,15 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
             heap_slots: victory_vk::desc::HOST_VIEW_SLOTS,
             sampler_slots: 4096,
             // `VICTORY_VK_COMPILE_THREADS=n` (main 12-03, run 1181: title
-            // threads waited ~1.1 s per pipeline at the world load).
+            // threads waited ~1.1 s per pipeline at the world load). Default
+            // scales to available parallelism (10 on a 12-thread CPU).
             compile_threads: std::env::var("VICTORY_VK_COMPILE_THREADS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 0)
-                .unwrap_or(4),
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(8, |n| n.get().saturating_sub(2).max(4))
+                }),
             // Beside the D3D12 pipeline library, never in %TEMP%.
             cache_dir: crate::pipeline::library::dir()
                 .map(|d| d.join("vk"))

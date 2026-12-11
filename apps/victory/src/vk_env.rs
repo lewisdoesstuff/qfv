@@ -56,6 +56,16 @@ pub fn export_defaults() {
         // any thread of ours reads or writes the environment.
         unsafe { std::env::set_var(k, v) };
     }
+    // Under Vulkan, disable D3D12-only CLWB write-back recording/dirty tracking
+    // by default (saves ~98k hook calls/s, runs 2050..2094).
+    if cfg!(feature = "vk") && matches!(backend.as_deref(), None | Some("vk")) {
+        for k in ["VICTORY_CLWB_RECORD", "VICTORY_CLWB_DIRTY"] {
+            if get(k).is_none() {
+                // SAFETY: same single-threaded startup window as above.
+                unsafe { std::env::set_var(k, "0") };
+            }
+        }
+    }
 }
 
 #[cfg(test)]
