@@ -785,8 +785,13 @@ pub(crate) fn w17a_opt() -> bool {
     crate::toggled!("VICTORY_VK_W17A_OPT", on)
 }
 
-/// Wave 19A's parts, all of them by default.
+/// Wave 19A's parts.
 pub(crate) const W19A_ALL: u32 = W19A_FAST_CLEAR | W19A_R1Z2_DIRECT | W19A_STATIC_TRACE;
+/// Wave 19A's parts on by default: bits 1 and 2 (run 2082: moving p50
+/// -2.4 ms, p99 -9.2). Bit 4 is opt-in (`=7`): with it on too, run 2081
+/// read +1.4 ms p50 (its BLASes are rebuilt ~80 a second, and a
+/// `PREFER_FAST_TRACE` build costs more).
+pub(crate) const W19A_DEFAULT: u32 = W19A_FAST_CLEAR | W19A_R1Z2_DIRECT;
 /// Wave 19A: whole-target clears deferred into the next pass's load op.
 pub(crate) const W19A_FAST_CLEAR: u32 = 1;
 /// Wave 19A: r1z2 depth planes copied by a depth-writing draw, no buffer.
@@ -796,8 +801,8 @@ pub(crate) const W19A_STATIC_TRACE: u32 = 4;
 
 /// `VICTORY_VK_W19A_OPT` (Wave 19A; on unless `0`, lap-flippable with
 /// `VICTORY_BENCH_AB` / `VICTORY_AB`): a bit mask of the parts on. Unset (or
-/// not a number): [`W19A_ALL`]; a number: those bits (`=5`: bits 1 and 4;
-/// `=1`: the fast clears alone). `=0`: as 60b9c0b8a. Read at each use
+/// not a number): [`W19A_DEFAULT`] (bits 1 and 2); a number: those bits
+/// (`=7`: all three; `=1`: the fast clears alone). `=0`: as 60b9c0b8a. Read at each use
 /// (clears, copies, structure builds); an A/B flips the whole mask between
 /// laps (on: the mask, off: 0).
 pub(crate) fn w19a_bits() -> u32 {
@@ -810,7 +815,7 @@ pub(crate) fn w19a_bits() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&m| m != 0)
-            .map_or(W19A_ALL, |m| m & W19A_ALL);
+            .map_or(W19A_DEFAULT, |m| m & W19A_ALL);
         tracing::info!(
             mask,
             "vk VICTORY_VK_W19A_OPT parts (1 fast clear, 2 r1z2 direct, 4 static BLAS fast trace)"
