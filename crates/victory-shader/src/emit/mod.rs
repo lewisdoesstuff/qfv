@@ -184,6 +184,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{host_nvidia, set_host_max_wave, set_host_nvidia};
+
+/// Whether this thread's lowering writes `host_float`'s bare FMax/FMin forms (`lower.rs`,
+/// `MAX_MIN` or `MED3`): the direct SPIR-V emitter then declares float controls
+/// (`emit_spirv::options::module_float_controls`, Wave 21A).
+pub(crate) fn bare_max_min() -> bool {
+    lower::host_float() & (lower::host_float::MAX_MIN | lower::host_float::MED3) != 0
+}
 pub use record_map::{
     RECORD_BUFFERS_DUMP_AT, RECORD_BUFFERS_DUMPS, RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT,
     RECORD_BUFFERS_VERIFY_AT, RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES,
@@ -680,12 +687,15 @@ pub mod w19c {
     /// The vk backend tells the translator the card's vendor
     /// (`set_host_nvidia`, `victory-gpu/src/backend.rs`), as the D3D12 host
     /// always has: on NVIDIA, [`super::lower`]'s `host_float` default forms
-    /// (bare FMax/FMin) then apply to vk too. Opt-in only: run 2084 (this bit
-    /// with WATERFALL) lit the house black with blocky holes, run 2085
-    /// (WATERFALL alone) was clean. The bare forms are bit-exact in an
-    /// isolated card test under Vulkan, but the modules declare no
-    /// SignedZeroInfNanPreserve, so the driver may take -0 for +0 inside a
-    /// whole program; the spelled-out forms pin the sign with integer tests.
+    /// (bare FMax/FMin) then apply to vk too. Opt-in: run 2084 (this bit with
+    /// WATERFALL) lit the house black with blocky holes, run 2085 (WATERFALL
+    /// alone) was clean. Wave 21A: W19C's card test ran through dxil-spirv,
+    /// not the direct emitter. On the direct path the forms match the
+    /// spelled-out ones on the card in every unit case but a denormal a
+    /// min/max passes to a store. The bit now applies only where the device
+    /// keeps signed zeros, infinities and NaNs on request; the modules declare
+    /// `SignedZeroInfNanPreserve 32`, and `DenormFlushToZero 32` where the
+    /// device has it (`emit_spirv::options::module_float_controls`).
     pub const HOST: u32 = 1;
     /// `bitcode::opt`: a waterfall self-loop whose work does not change
     /// between its passes runs once ([`super::bitcode::opt`]).

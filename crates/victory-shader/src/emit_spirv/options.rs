@@ -62,7 +62,81 @@ pub fn options_key() -> String {
         0 => {}
         bits => k.push_str(&format!(" w19c-opt={bits}")),
     }
+    // Wave 21A: only when a module declares float controls, so every other key stays.
+    if module_float_controls() != 0 {
+        k.push_str(&format!(" fctrl={}", module_float_controls()));
+    }
     k
+}
+
+/// Float-control bit (Wave 21A): `SignedZeroInfNanPreserve 32`.
+pub const PRESERVE_F32: u32 = 2;
+/// Float-control bit (Wave 21A): `DenormFlushToZero 32`, as the console's float mode (192:
+/// f32 denormals flushed on input and output; `valu_tests::host_denormals_probe`).
+pub const FTZ_F32: u32 = 0x20;
+
+static DEVICE_FLOAT_CONTROLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Wave 21A: the float controls the vk host's device honours ([`PRESERVE_F32`]:
+/// `shaderSignedZeroInfNanPreserveFloat32`; [`FTZ_F32`]: `shaderDenormFlushToZeroFloat32` with
+/// a denormal mode settable for 32 bits alone). Unset: none.
+pub fn set_float_controls(bits: u32) {
+    DEVICE_FLOAT_CONTROLS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_float_controls`].
+pub fn device_float_controls() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FLOAT_CONTROLS.get() {
+        return bits;
+    }
+    DEVICE_FLOAT_CONTROLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`device_float_controls`] on this thread, whatever the host said.
+    pub(crate) static TEST_FLOAT_CONTROLS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SHADER_W21A_FCTRL`: which float controls the bare forms may declare (a mask of
+/// [`PRESERVE_F32`] and [`FTZ_F32`], for A/B); unset: both.
+fn wanted_float_controls() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_W21A_FCTRL")
+            .ok()
+            .and_then(|v| {
+                let v = v.trim();
+                match v.strip_prefix("0x") {
+                    Some(h) => u32::from_str_radix(h, 16).ok(),
+                    None => v.parse().ok(),
+                }
+            })
+            .unwrap_or(PRESERVE_F32 | FTZ_F32)
+            & (PRESERVE_F32 | FTZ_F32)
+    })
+}
+
+/// Wave 21A: the float controls every module declares where the lowering writes
+/// `host_float`'s bare FMax/FMin forms (`MAX_MIN`, `MED3`; vk sets them only with
+/// `w19c::HOST`): those the device honours, of [`wanted_float_controls`]. Without them Vulkan
+/// lets the driver assume no NaN, infinity or signed zero, and keep or flush f32 denormals as
+/// it likes, where the spelled-out forms pinned the console's results with integer tests (run
+/// 2084, bare forms without float controls, lit the house black; on the card, the forms differ
+/// only in a denormal a min/max passes to a store:
+/// `valu_tests::gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path`). 0
+/// otherwise, as before.
+pub fn module_float_controls() -> u32 {
+    if crate::emit::bare_max_min() {
+        #[cfg(test)]
+        if TEST_FLOAT_CONTROLS.get().is_some() {
+            return device_float_controls();
+        }
+        device_float_controls() & wanted_float_controls()
+    } else {
+        0
+    }
 }
 
 /// Whether native f16 may be on for some program (the switch, or any override).

@@ -77,8 +77,11 @@ pub fn on_vk_engine(f: EngineHook) {
 fn set_host_wave(b: &victory_vk::backend::Backend) {
     use ash::vk;
     let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
-    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
-    // SAFETY: a plain query of the backend's physical device; `v13` outlives it.
+    let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default()
+        .push_next(&mut v13)
+        .push_next(&mut v12);
+    // SAFETY: a plain query of the backend's physical device; `v13` and `v12` outlive it.
     unsafe {
         b.dev
             .instance
@@ -87,17 +90,35 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     let vendor = p2.properties.vendor_id;
     let lanes = v13.max_subgroup_size;
     victory_shader::emit::set_host_max_wave(lanes);
-    // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit HOST, opt-in: run 2084 broke the
-    // picture with it, `w19c::HOST`): the card's
-    // vendor, as the D3D12 host says it (`host.rs`). On NVIDIA the
+    // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit HOST, opt-in, `w19c::HOST`): the
+    // card's vendor, as the D3D12 host says it (`host.rs`). On NVIDIA the
     // translator's `host_float` default forms then apply under vk too (bare
     // FMax/FMin, which NVIDIA orders -0 below +0 as the console does). Unset
     // or without the bit: never said, as before (the spelled-out forms).
+    // Wave 21A: only where the device keeps signed zeros, infinities and NaNs
+    // on request (Vulkan 1.2 float controls); the direct emitter then declares
+    // SignedZeroInfNanPreserve 32 in those modules, and DenormFlushToZero 32
+    // (the console's mode) where the device has it too. Run 2084 had the bare
+    // forms without float controls and lit the house black; no unit case on
+    // the card has reproduced why (Wave 21A notes).
     if victory_shader::emit::w19c::opt() & victory_shader::emit::w19c::HOST != 0 {
-        victory_shader::emit::set_host_nvidia(vendor == 0x10DE);
+        use victory_shader::emit_spirv::options::{FTZ_F32, PRESERVE_F32};
+        let preserve32 = v12.shader_signed_zero_inf_nan_preserve_float32 != 0;
+        let ftz32 = v12.shader_denorm_flush_to_zero_float32 != 0
+            && v12.denorm_behavior_independence != vk::ShaderFloatControlsIndependence::NONE;
+        let bits = if preserve32 { PRESERVE_F32 } else { 0 } | if ftz32 { FTZ_F32 } else { 0 };
+        victory_shader::emit_spirv::options::set_float_controls(bits);
+        // FTZ only where the device has it (run 2090: the RTX 5070 Ti does
+        // not; it flushes f32 denormals at arithmetic anyway, as the card test
+        // shows), so it is not required for the bare forms.
+        victory_shader::emit::set_host_nvidia(vendor == 0x10DE && preserve32);
         tracing::info!(
             vendor = format_args!("{vendor:#x}"),
-            "vk: the translator's host vendor"
+            preserve32,
+            ftz32,
+            ftz_float32 = v12.shader_denorm_flush_to_zero_float32,
+            denorm_independence = ?v12.denorm_behavior_independence,
+            "vk: the translator's host vendor (bare FMax/FMin only with float controls)"
         );
     }
     #[cfg(windows)]

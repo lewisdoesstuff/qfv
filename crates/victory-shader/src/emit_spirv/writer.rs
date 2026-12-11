@@ -59,6 +59,11 @@ pub mod spv {
     /// `DrawParameters` (core in SPIR-V 1.3): `BaseInstance` / `BaseVertex` / `DrawIndex`.
     pub const CAP_DRAW_PARAMETERS: u32 = 4427;
     pub const CAP_SUBGROUP_SIZE_CONTROL: u32 = 4421; // Vulkan 1.3 / SPIR-V 1.6 (no cap needed, ExecutionMode)
+    /// Float controls (core in SPIR-V 1.4, Vulkan 1.2): with
+    /// [`MODE_SIGNED_ZERO_INF_NAN_PRESERVE`], the driver keeps signed zeros, infinities and NaNs.
+    pub const CAP_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+    /// Float controls: with [`MODE_DENORM_FLUSH_TO_ZERO`], denormals flush to zero.
+    pub const CAP_DENORM_FLUSH_TO_ZERO: u32 = 4465;
     pub const CAP_INT16: u32 = 22;
     pub const CAP_INT8: u32 = 39;
     pub const CAP_FLOAT16: u32 = 9;
@@ -119,6 +124,10 @@ pub mod spv {
     pub const MODE_OUTPUT_LINE_STRIP: u32 = 28;
     pub const MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
     pub const MODE_SUBGROUP_SIZE: u32 = 35;
+    /// Operand: the float width (32).
+    pub const MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
+    /// Operand: the float width (32).
+    pub const MODE_DENORM_FLUSH_TO_ZERO: u32 = 4460;
     pub const MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
     pub const MODE_OUTPUT_LINES_EXT: u32 = 5269;
     pub const MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;

@@ -100,6 +100,45 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    lower_cs(&cs_native(body, threads, lds_bytes), true)
+}
+
+/// [`build_valu_cs`]'s program as the direct SPIR-V emitter (`emit_spirv`, the vk game's
+/// path with `VICTORY_VK_DIRECT_SPIRV=1`) writes it, for [`root_layout`]'s bindings: the
+/// host shader (its user data), the words and the wave size the program asks for.
+///
+/// [`root_layout`]: super::test_host::root_layout
+fn build_valu_spirv(body: &[u32]) -> (HostShader, Vec<u32>, u32) {
+    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind};
+    use victory_vk::shader::dxil::RootViewKind;
+    let native = cs_native(body, 1, 0);
+    let host = lower_cs(&native, false);
+    let root = super::test_host::root_layout(&host);
+    let layout = SpirvLayout {
+        user_data_words: root.user_data_words,
+        root_views: root
+            .root_views
+            .iter()
+            .map(|&(r, k)| {
+                let k = match k {
+                    RootViewKind::Cbv => SpirvRootViewKind::Cbv,
+                    RootViewKind::Srv => SpirvRootViewKind::Srv,
+                    RootViewKind::Uav => SpirvRootViewKind::Uav,
+                };
+                (r, k)
+            })
+            .collect(),
+        push_base: root.push_base,
+        bounded: root.bounded,
+        ..SpirvLayout::default()
+    };
+    let (_, out) = crate::emit_spirv::capture_for_test(&layout, || lower_cs(&native, false));
+    let (words, wave) = out.unwrap_or_else(|e| panic!("direct SPIR-V: {e}"));
+    (host, words, wave.unwrap_or(0))
+}
+
+/// [`build_cs`]'s console program.
+fn cs_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -114,7 +153,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let native = NativeProgram {
+    NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 8,
@@ -151,15 +190,19 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             threads: [threads, 1, 1],
         }),
         code,
-    };
+    }
+}
 
+/// Lowers [`cs_native`]'s program; `validate`: checks the DXIL with the validator where
+/// there is one (not under SPIR-V capture, which writes none).
+fn lower_cs(native: &NativeProgram, validate: bool) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
+        native,
         p: &p,
         st: &st,
         io: &io,
@@ -186,7 +229,10 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         half_views: lowered.half_views,
     };
 
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+    if validate
+        && let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
         let mut copy = shader.dxil.clone();
         let ours = copy[4..20].to_vec();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -1916,6 +1962,228 @@ fn gpu_host_float_forms_give_the_spelled_out_bits() {
         "{} cases differ:\n{}",
         wrong.len(),
         wrong.join("\n")
+    );
+}
+
+/// Wave 21A. [`gpu_host_float_forms_give_the_spelled_out_bits`] runs DXIL through
+/// dxil-spirv under Vulkan (the test kit's `compute`), but the vk game writes its SPIR-V
+/// with the direct emitter (`VICTORY_VK_DIRECT_SPIRV=1`, `emit_spirv`). This runs each
+/// `host_float` form, alone and inside the expressions a driver rewrites (a minimum then a
+/// maximum, the reciprocal, root or logarithm of a maximum, chains of them), as the direct
+/// emitter writes it, on the card: the spelled-out form (bits 0) against the bare forms,
+/// with each of the modules' float controls (`options::module_float_controls`:
+/// `SignedZeroInfNanPreserve 32`, `DenormFlushToZero 32`). With both, every case must give
+/// the spelled-out bits; each arm's differences are printed (`W21A-<arm>`). Without
+/// `DenormFlushToZero`, NVIDIA keeps f32 denormals in some min/max chains (RTX 5070 Ti and
+/// RTX 3070 Ti, 12-11: `max(min(1e-40, 1), 0)` gives 1e-40, the console 0), as in run 2084.
+#[test]
+fn gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path() {
+    use super::lower::host_float::{MAX_MIN, MED3};
+    use crate::emit_spirv::options::{FTZ_F32, PRESERVE_F32, TEST_FLOAT_CONTROLS};
+    use victory_vk::testkit::{Kit, TestView};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    const ZERO: u16 = 128;
+    const MAX: u16 = 0x110;
+    const MIN: u16 = 0x10F;
+    const MUL: u16 = 0x108;
+    const SUB: u16 = 0x104;
+    const RCP: u16 = 0x1AA;
+    const RSQ: u16 = 0x1AE;
+    const SQRT: u16 = 0x1B3;
+    const LOG: u16 = 0x1A7;
+    let Some(kit) = Kit::for_test() else {
+        eprintln!("no Vulkan device (set VICTORY_GPU_LOCK=1); skipped");
+        return;
+    };
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let (t, u) = (vgpr(5), vgpr(6));
+    // -0 as a source: +0 negated.
+    let max_neg_zero = |d: u8, x: u16| vop3_mod(MAX, d, x, ZERO, 0, 0, 0b010, 0, false);
+    let cat = |parts: &[[u32; 2]]| parts.concat();
+    let bodies: Vec<(&str, Vec<u32>)> = vec![
+        ("max", cat(&[vop3(MAX, 0, a, b, 0)])),
+        ("min", cat(&[vop3(MIN, 0, a, b, 0)])),
+        ("max3", cat(&[vop3(0x154, 0, a, b, c)])),
+        ("min3", cat(&[vop3(0x151, 0, a, b, c)])),
+        ("max by 0", cat(&[vop3(MAX, 0, a, ZERO, 0)])),
+        ("max by -0", cat(&[max_neg_zero(0, a)])),
+        (
+            "min of -a and b",
+            cat(&[vop3_mod(MIN, 0, a, b, 0, 0, 1, 0, false)]),
+        ),
+        ("max of -a and a", cat(&[vop3_mod(MAX, 0, a, a, 0, 0, 1, 0, false)])),
+        ("med3 0 1", cat(&[vop3(0x157, 0, a, ZERO, ONE)])),
+        ("med3 1 -1", cat(&[vop3(0x157, 0, ONE, MINUS_ONE, a)])),
+        // Chains a driver may fuse (to a saturate, a clamp, one min/max).
+        ("max(min(a,1),0)", cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 0, t, ZERO, 0)])),
+        ("min(max(a,0),1)", cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(MIN, 0, t, ONE, 0)])),
+        ("max(max(a,b),c)", cat(&[vop3(MAX, 5, a, b, 0), vop3(MAX, 0, t, c, 0)])),
+        ("min(max(a,b),c)", cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 0, t, c, 0)])),
+        ("max(a*b,0)", cat(&[vop3(MUL, 5, a, b, 0), vop3(MAX, 0, t, ZERO, 0)])),
+        ("max(a*b,-0)", cat(&[vop3(MUL, 5, a, b, 0), max_neg_zero(0, t)])),
+        // A chain's result in arithmetic: a denormal the chain kept meets the multiply (the
+        // console's float mode flushes it there; `DenormFlushToZero 32` must too).
+        (
+            "max(min(a,1),0)*b",
+            cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 5, t, ZERO, 0), vop3(MUL, 0, t, b, 0)]),
+        ),
+        (
+            "min(max(a,b),c)*b",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 5, t, c, 0), vop3(MUL, 0, t, b, 0)]),
+        ),
+        (
+            "max(min(a,1),0)+b",
+            cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 5, t, ZERO, 0), vop3(0x103, 0, t, b, 0)]),
+        ),
+        (
+            "max(a,b)-min(a,b)",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 6, a, b, 0), vop3(SUB, 0, t, u, 0)]),
+        ),
+        // A zero's sign decides these (1/±0 = ±inf, sqrt(-0) = -0).
+        ("rcp(max(a,b))", cat(&[vop3(MAX, 5, a, b, 0), vop3(RCP, 0, t, 0, 0)])),
+        ("rcp(min(a,b))", cat(&[vop3(MIN, 5, a, b, 0), vop3(RCP, 0, t, 0, 0)])),
+        ("rcp(max(a,0))", cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(RCP, 0, t, 0, 0)])),
+        ("rcp(max(a,-0))", cat(&[max_neg_zero(5, a), vop3(RCP, 0, t, 0, 0)])),
+        ("rsq(max(a,b))", cat(&[vop3(MAX, 5, a, b, 0), vop3(RSQ, 0, t, 0, 0)])),
+        ("sqrt(max(a,0))", cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(SQRT, 0, t, 0, 0)])),
+        ("log(max(a,b))", cat(&[vop3(MAX, 5, a, b, 0), vop3(LOG, 0, t, 0, 0)])),
+        (
+            "rcp(max(max(max(a,b),c),-0))",
+            cat(&[
+                vop3(MAX, 5, a, b, 0),
+                vop3(MAX, 5, t, c, 0),
+                max_neg_zero(5, t),
+                vop3(RCP, 0, t, 0, 0),
+            ]),
+        ),
+        (
+            "rcp(min(max(a,0),1)*b)",
+            cat(&[
+                vop3(MAX, 5, a, ZERO, 0),
+                vop3(MIN, 5, t, ONE, 0),
+                vop3(MUL, 5, t, b, 0),
+                vop3(RCP, 0, t, 0, 0),
+            ]),
+        ),
+        (
+            "rcp(med3(a,0,1)*b)",
+            cat(&[
+                vop3(0x157, 5, a, ZERO, ONE),
+                vop3(MUL, 5, t, b, 0),
+                vop3(RCP, 0, t, 0, 0),
+            ]),
+        ),
+    ];
+    let numbers = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.3,
+        -2.5e-7,
+        3e38,
+        -3e38,
+        1e-30,
+        -1e-30,
+        1e-40,
+        -1e-40,
+        1e-20,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // The float controls a module declares, as `options` bits.
+    let declared = |words: &[u32]| {
+        let mode = |m: u32| words.windows(3).any(|w| w[0] == (4 << 16 | 16) && w[2] == m);
+        (if mode(4461) { PRESERVE_F32 } else { 0 }) | if mode(4460) { FTZ_F32 } else { 0 }
+    };
+    let run = |bits: u32, controls: u32, body: &[u32]| -> (Vec<u32>, u32) {
+        lower::TEST_HOST_FLOAT.set(Some(bits));
+        TEST_FLOAT_CONTROLS.set(Some(controls));
+        let (host, words, wave) = build_valu_spirv(body);
+        lower::TEST_HOST_FLOAT.set(None);
+        TEST_FLOAT_CONTROLS.set(None);
+        let declares = declared(&words);
+        let prog = kit
+            .compute_waved(&words, &super::test_host::root_layout(&host), wave)
+            .unwrap_or_else(|e| panic!("direct SPIR-V pipeline: {e}"));
+        let out = cases
+            .iter()
+            .map(|inputs| {
+                let mut ud = vec![0u32; host.user_data_dwords().max(1) as usize];
+                for x in &host.user_data {
+                    ud[x.index as usize] = match (x.root, x.slot) {
+                        (RootType::Constants, 0) => inputs[x.dword as usize],
+                        (RootType::Table, 1) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                kit.dispatch(&prog, &[TestView::RawUav(1)], &[], &ud, [1, 1, 1])
+                    .unwrap_or_else(|e| panic!("dispatch: {e}"))[0][0]
+            })
+            .collect();
+        kit.vvl_check().expect("Vulkan validation error");
+        (out, declares)
+    };
+    // A zero against a denormal of its sign: the bare chain stored a denormal that a min/max or
+    // select passed through (Vulkan lets those keep one even under `DenormFlushToZero`); the
+    // next float operation of a flushing module takes it as that zero. Counted apart.
+    let stored_denormal = |w: u32, i: u32| {
+        let (sw, si) = (w & 0x8000_0000, i & 0x8000_0000);
+        let den = |b: u32| b & 0x7F80_0000 == 0;
+        sw == si && den(w) && den(i)
+    };
+    let differ = |name: &str, arm: &str, was: &[u32], is: &[u32], into: &mut Vec<String>| {
+        for (case, (&w, &i)) in cases.iter().zip(was.iter().zip(is)) {
+            let (x, y) = (f32::from_bits(w), f32::from_bits(i));
+            if !(w == i || x.is_nan() && y.is_nan()) {
+                let kind = if stored_denormal(w, i) { "stored-denormal" } else { "REAL" };
+                into.push(format!(
+                    "{arm} {kind} {name} of {:?}: {x} ({w:#x}), now {y} ({i:#x})",
+                    case.map(f32::from_bits)
+                ));
+            }
+        }
+    };
+    let both = PRESERVE_F32 | FTZ_F32;
+    let arms = [
+        ("W21A-NONE", 0),
+        ("W21A-SZINP", PRESERVE_F32),
+        ("W21A-FTZ", FTZ_F32),
+        ("W21A-BOTH", both),
+    ];
+    let mut diffs: Vec<Vec<String>> = vec![Vec::new(); arms.len()];
+    for (name, body) in &bodies {
+        let (spelled, m0) = run(0, both, body);
+        assert_eq!(m0, 0, "{name}: the spelled-out form declares no float controls");
+        for (i, &(arm, controls)) in arms.iter().enumerate() {
+            let (bare, m) = run(MAX_MIN | MED3, controls, body);
+            assert_eq!(m, controls, "{name}: {arm} declares its float controls");
+            differ(name, arm, &spelled, &bare, &mut diffs[i]);
+        }
+    }
+    for ((arm, _), d) in arms.iter().zip(&diffs) {
+        let real = d.iter().filter(|l| l.contains(" REAL ")).count();
+        eprintln!(
+            "{arm}: {} cases differ ({real} real, {} stored denormals)\n{}",
+            d.len(),
+            d.len() - real,
+            d.join("\n")
+        );
+    }
+    let real = diffs[3].iter().filter(|l| l.contains(" REAL ")).count();
+    assert_eq!(
+        real, 0,
+        "cases differ with SignedZeroInfNanPreserve and DenormFlushToZero 32"
     );
 }
 
