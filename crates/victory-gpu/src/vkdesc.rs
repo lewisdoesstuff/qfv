@@ -5610,7 +5610,13 @@ fn texture_view_fast(
                                         && n.unordered == unordered
                                         && n.image == Some(*img)
                                 })
-                            }) =>
+                            })
+                            // The view index still lists the slot under the
+                            // image: no retire has taken it (the map keeps a
+                            // retired image's entry, and a later image can
+                            // have its handle), so the slot holds a live view
+                            // of it, not a retire's null.
+                            && b.views.slot_image(slot) == Some((*img, kind)) =>
                     {
                         deferred = true;
                         SYNC_FRESH_DEFERRED.fetch_add(1, Relaxed);
