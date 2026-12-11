@@ -6565,12 +6565,13 @@ mod tests {
 
     #[test]
     fn vk_cpu_a_title_threads_waits_stay_within_its_budget() {
-        // vk-lead 12-02 (run 1119): a thread may wait WAIT_BUDGET per WAIT_WINDOW in all, at
-        // most TICKET_LIMIT at once; a new window gives the budget back.
+        // vk-lead 12-02 (run 1119): a thread may wait wait_budget() per WAIT_WINDOW in all;
+        // a new window gives the budget back.
         let t0 = Instant::now();
+        let budget = wait_budget();
         let mut b = WaitBudget::new(t0);
-        assert_eq!(b.allowed(t0), WAIT_BUDGET);
-        b.spend(Duration::from_millis(2500));
+        assert_eq!(b.allowed(t0), budget);
+        b.spend(budget - Duration::from_millis(500));
         assert_eq!(
             b.allowed(t0 + Duration::from_secs(3)),
             Duration::from_millis(500)
@@ -6581,9 +6582,9 @@ mod tests {
             Duration::ZERO,
             "spent"
         );
-        assert_eq!(b.allowed(t0 + WAIT_WINDOW), WAIT_BUDGET, "a new window");
+        assert_eq!(b.allowed(t0 + WAIT_WINDOW), budget, "a new window");
         assert!(
-            WAIT_BUDGET * 3 < Duration::from_secs(30),
+            budget * 3 < Duration::from_secs(30),
             "far inside the title's watchdog"
         );
     }
