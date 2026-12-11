@@ -442,15 +442,9 @@ pub(crate) fn presented() {
         }
         s.since = Some(std::time::Instant::now());
         let frames = s.frames.max(1) as f64;
-        // Hot pages grouped by their 64 MiB section, now.
-        let mut sections: [HashSet<(usize, u64)>; CLASSES] = Default::default();
-        for (&p, h) in &s.history {
-            if (h.0 & 0xf).count_ones() >= 3
-                && let Some((section, offset)) = crate::inplace::section_of(p * PAGE)
-            {
-                sections[usize::from(h.2)].insert((section, offset >> 26));
-            }
-        }
+        // Hot pages grouped by their 64 MiB section (the in-place sections
+        // are gone with the D3D12 host: none are held).
+        let sections: [HashSet<(usize, u64)>; CLASSES] = Default::default();
         let mut once = [0u64; CLASSES];
         for h in s.history.values() {
             if h.1 == 1 {

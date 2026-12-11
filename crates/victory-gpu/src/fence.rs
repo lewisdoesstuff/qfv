@@ -159,22 +159,6 @@ pub(crate) extern "system" fn set_event_on_completion(
         fence.value.load(Ordering::Acquire),
     );
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            // `VICTORY_ECL_ASYNC`: the signal may be behind submissions
-            // not given to their queues' lines yet.
-            crate::queue::before_cpu_wait();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
-        }
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
         tracing::warn!(value, "blocking fence wait not implemented");
@@ -191,8 +175,6 @@ pub(crate) fn set(this: This, value: u64) {
     debug_assert!(fence.vk.is_none(), "fence::set reached with a vk fence");
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    #[cfg(windows)]
-    crate::signal_times::set(this as usize, value);
     #[cfg(all(windows, feature = "diagnostics"))]
     pace::reached(this, &fence.asked, value);
     waiters.retain(|&(wanted, event)| {
@@ -209,9 +191,6 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
         return vk.cpu_signal(value);
     }
     set(this, value);
-    // A queue may have waited for it: what it held runs now.
-    #[cfg(windows)]
-    crate::queue::release_held(false);
     S_OK
 }
 

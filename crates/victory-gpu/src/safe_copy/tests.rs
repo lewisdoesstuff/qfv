@@ -340,7 +340,7 @@ fn title_copies_read_around_a_missing_page() {
     // SAFETY: the middle page of our reservation.
     unsafe { VirtualFree((r.at + K4) as *mut _, K4, MEM_DECOMMIT) };
     let mut dst = vec![0xeeu8; 3 * K4];
-    crate::host::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, 3 * K4, false);
+    crate::title_mem::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, 3 * K4, false);
     assert_eq!(dst[5], pattern(5));
     assert!(dst[K4..2 * K4].iter().all(|&b| b == 0));
     assert_eq!(dst[2 * K4 + 5], pattern(2 * K4 + 5));
@@ -478,17 +478,17 @@ fn long_reads_and_reads_into_holes_take_the_kernel_s_way() {
     // SAFETY: a page of our reservation.
     unsafe { VirtualFree(hole as *mut _, K4, MEM_DECOMMIT) };
     let mut dst = vec![0xeeu8; pages * K4];
-    crate::host::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, pages * K4, false);
+    crate::title_mem::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, pages * K4, false);
     assert_eq!(dst[17], pattern(17));
     assert!(dst[most()..most() + K4].iter().all(|&b| b == 0));
     assert_eq!(dst[most() + K4 + 5], pattern(most() + K4 + 5));
     assert_eq!(dst[pages * K4 - 1], pattern(pages * K4 - 1));
     let mut small = vec![0u8; 2 * K4];
-    assert!(!crate::host::read_into(
+    assert!(!crate::title_mem::read_into(
         (hole - K4) as *const u8,
         &mut small
     ));
-    assert!(crate::host::read_into(
+    assert!(crate::title_mem::read_into(
         (hole - 2 * K4) as *const u8,
         &mut small
     ));

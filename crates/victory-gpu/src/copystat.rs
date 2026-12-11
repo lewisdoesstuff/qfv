@@ -675,19 +675,6 @@ fn memory_map() -> bool {
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // Home memory (`crate::vram_home`) is the card's: counted as there,
-    // and not asked (address 0 answers not there).
-    let mut home = vec![false; asked.len()];
-    for (a, h) in asked.iter_mut().zip(home.iter_mut()) {
-        if crate::vram_home::inside(a[0], 1) {
-            *h = true;
-            a[0] = 0;
-        }
-    }
-    crate::vram_home::asked(
-        asked.first().map_or(0, |a| a[0]),
-        crate::vram_home::Ask::WorkingSet,
-    );
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
     let ok = unsafe {
@@ -698,9 +685,9 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         )
     } != 0;
     if ok {
-        for ((a, &(kind, bytes)), &h) in asked.iter().zip(stands.iter()).zip(home.iter()) {
+        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
-            if h || a[1] & 1 != 0 {
+            if a[1] & 1 != 0 {
                 present[kind] += bytes;
             }
         }
@@ -752,33 +739,9 @@ fn log_memory_map() {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // Home memory (`crate::vram_home`): answered without the walk of
-        // its 2.2 GB of pages.
-        if let Some(
-            [
-                base,
-                allocation,
-                allocation_protect,
-                region,
-                state,
-                protect,
-                kind,
-            ],
-        ) = crate::vram_home::query(at)
-        {
-            m.BaseAddress = base as *mut _;
-            m.AllocationBase = allocation as *mut _;
-            m.AllocationProtect = allocation_protect as u32;
-            m.RegionSize = region;
-            m.State = state as u32;
-            m.Protect = protect as u32;
-            m.Type = kind as u32;
-        } else {
-            crate::vram_home::asked(at, crate::vram_home::Ask::Query);
-            // SAFETY: a valid out pointer of the right size.
-            if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-                break;
-            }
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+            break;
         }
         if m.State != MEM_FREE {
             regions.push((
@@ -906,34 +869,14 @@ fn log_memory_map() {
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
-/// holds by kind (alive now), then the host buffers made since the start.
+/// allocated itself.
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
-    let copies = crate::shadow::memory();
-    let staged = crate::texture::memory();
-    let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
-    let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
-    let windows = crate::shadow::windows();
-    let stagings = crate::texture::let_go();
-    let census = crate::resource::census();
-    let kinds: Vec<u64> = crate::resource::KINDS
-        .iter()
-        .map(|k| k.load(Relaxed))
-        .collect();
-    let card = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default();
-    crate::vram_meter::line(card[1], card[3]);
-    // Everything the system says of the two memory groups, beside the
-    // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
-        h.log_video_memory("with the memory line");
-    }
     // What else holds memory: the map, on a thread of its own, with every
-    // sixth line; and what the shader table and the pipeline library keep.
+    // sixth line.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
@@ -947,144 +890,16 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
-    let kept = crate::pipeline::kept();
-    tracing::info!(
-        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
-        kept[0],
-        mb(kept[1]),
-        kept[2],
-        mb(kept[3]),
-        mb(kept[4]),
-        mb(kept[5]),
-    );
-    tracing::info!(
-        "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
-         host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
-         fills: {} alive {:.0} MB ({} of them placed), {} let go {:.0} MB and {} made again \
-         {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
-         room: {}; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory \
-         shared with it in use",
-        census[2],
-        mb(census[3]),
-        census[0],
-        mb(census[1]),
-        census[4],
-        mb(census[5]),
-        census[6],
-        kinds[2],
-        mb(kinds[3]),
-        kinds[4],
-        mb(kinds[5]),
-        kinds[6],
-        crate::draw::HEAP_TEXTURES_FULL.load(Relaxed),
-        mb(card[1]),
-        mb(card[0]),
-        mb(card[3]),
-    );
-    {
-        let aged: Vec<u64> = crate::resource::SWEPT_BY_AGE
-            .iter()
-            .map(|a| a.load(Relaxed))
-            .collect();
-        if aged[0] > 0 {
-            tracing::info!(
-                "sweep to a target (VICTORY_SWEEP_TARGET): {} passes over the target, {} copies let go oldest first {:.0} MB, since the start",
-                aged[0],
-                aged[1],
-                mb(aged[2]),
-            );
-        }
-    }
-    let targets = crate::resource::targets_census();
-    tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
-        targets[0],
-        mb(targets[1]),
-        targets[10],
-        mb(targets[11]),
-        targets[2],
-        mb(targets[3]),
-        targets[4],
-        mb(targets[5]),
-        targets[6],
-        mb(targets[7]),
-        targets[8],
-        mb(targets[9]),
-    );
-    tracing::info!(
-        "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
-         {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
-        windows[0],
-        mb(windows[1]),
-        stagings[0],
-        mb(stagings[1]),
-        mb(windows[2]),
-    );
+    let own: Vec<u64> = OWN.iter().map(|o| o.load(Relaxed)).collect();
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
-         left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
-         outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
-         textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
-         {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
-         {:.0} MB, {} card buffers {:.0} MB",
+         left to commit); our own allocations: {:.0} MB in {} blocks (under 4 KiB {:.0} MB in {}, \
+         to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {}); our own blocks \
+         of 32 MB and more, in MB: {}",
         mb(private),
         mb(working),
         mb(free),
         mb(left),
-        copies[0],
-        mb(copies[1]),
-        copies[2],
-        mb(copies[3]),
-        copies[4],
-        mb(copies[5]),
-        staged[0],
-        mb(staged[1]),
-        staged[2],
-        textures[0],
-        mb(textures[1]),
-        crate::resource::placed_textures(),
-        made[0],
-        mb(made[1]),
-        made[2],
-        mb(made[3]),
-        made[4],
-        mb(made[5]),
-    );
-    tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
-        crate::resource::placed_filler_twins()
-    );
-    // What the line above leaves open: what is alive of the buffers "made
-    // so far", what the windows hold and what holds them, and what our own
-    // code has allocated.
-    let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
-    let window = crate::shadow::window_use();
-    let views = crate::descriptor::views_kept();
-    let own: Vec<u64> = OWN.iter().map(|o| o.load(Relaxed)).collect();
-    tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
-        alive[0],
-        alive[1],
-        mb(alive[2]),
-        alive[3],
-        mb(alive[4]),
-        alive[5],
-        alive[6],
-        mb(alive[7]),
-        window[7] >> 10,
-        mb(window[0]),
-        window[1],
-        mb(window[2]),
-        window[3],
-        mb(window[4]),
-        window[5],
-        mb(window[6]),
-        crate::draw::HEAP_VIEWS_ELSEWHERE.load(Relaxed),
-        views[0],
-        views[1],
-        mb(views[2]),
         mb(own[..4].iter().sum()),
         own[4..].iter().sum::<u64>(),
         mb(own[0]),
@@ -1095,44 +910,7 @@ fn log_memory() {
         own[6],
         mb(own[3]),
         own[7],
-    );
-    // Round 2: what the view table still holds and what goes around it,
-    // what host lists cost, the card's share that is the layer's own or
-    // the title's no more, and which big blocks are ours.
-    let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
-    tracing::info!(
-        "memory, more: views named whole in their records since the start: {} constant buffer \
-         views, {} views of placed memory; of the view table's entries {} are constant buffer \
-         views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
-         placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
-         them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
-        views[6],
-        views[7],
-        views[3],
-        views[4],
-        views[5],
-        lists[0],
-        lists[1],
-        lists[2] as i64 as f64 / (1 << 20) as f64,
-        mb(census[7]),
-        mb(census[8]),
-        mb(census[9]),
-        mb(kept[6]),
         big_blocks(),
-    );
-    // Round 3: whether windows hold the same memory more than once (they
-    // can, once they are cut finer than 4 MiB), and how many host lists
-    // the title made and never used.
-    tracing::info!(
-        "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
-        mb(copies[3]),
-        mb(crate::shadow::window_cover()),
-        lists[3],
     );
 }
 
@@ -1462,24 +1240,6 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesOnce as usize],
         c[C::TableBuffersLeft as usize],
     );
-    {
-        use crate::descriptor::host::DYNAMIC_HELD;
-        let held = DYNAMIC_HELD[0].swap(0, std::sync::atomic::Ordering::Relaxed);
-        let size = DYNAMIC_HELD[1].load(std::sync::atomic::Ordering::Relaxed);
-        tracing::info!("dynamic view slots: at most {held} of {size} held since the last line");
-    }
-    {
-        let read = crate::shadow::COPY_MERGE[0].swap(0, std::sync::atomic::Ordering::Relaxed);
-        let stored = crate::shadow::COPY_MERGE[1].swap(0, std::sync::atomic::Ordering::Relaxed);
-        if read > 0 {
-            tracing::info!(
-                "refreshes compared in place (VICTORY_COPY_MERGE) per frame: {:.1} MB read, {:.1} MB of it stored ({:.0}%)",
-                read as f64 / 1048576.0 / frames,
-                stored as f64 / 1048576.0 / frames,
-                100.0 * stored as f64 / read as f64
-            );
-        }
-    }
     let [together, written, mapped, unguarded] =
         [0, 1, 2, 3].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1670,13 +1430,8 @@ pub(crate) fn log(frames: f64) {
         c[C::WatchKnownView as usize],
         crate::watch::AHEAD_VIEWS.swap(0, Relaxed) as f64 / frames,
     );
-    crate::owner::line(frames);
     crate::watch::lazy_line(frames);
-    crate::texture::turn_hashes_line(frames);
     crate::descriptor::view_at_line(frames);
-    crate::texture::mapped_line(frames);
-    crate::readable_once::texture_line(frames);
-    crate::texback::pool_line(frames);
     crate::watch::fault_waits::line(frames);
     tracing::info!(
         "  stale pages an asking copied, per frame: {:.1} MB of pages taken whole; pages only partly in the range (copied in          part, left stale): {:.0} the first time since written, {:.1} MB, and {:.1} MB again since (#3289's case); refreshes          widened to whole pages by {:.1} MB (VICTORY_REFRESH_WHOLE_PAGES)",
@@ -1686,7 +1441,6 @@ pub(crate) fn log(frames: f64) {
         c[C::TakenPartAgainBytes as usize] / 1e6,
         c[C::WidenedBytes as usize] / 1e6,
     );
-    crate::draw::window_line(frames);
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
@@ -1739,7 +1493,6 @@ pub(crate) fn log(frames: f64) {
         c[C::CardMergeNs as usize] / 1e6,
         c[C::CardKernelNs as usize] / 1e6,
     );
-    crate::texture_survey::log(frames);
     tracing::info!(
         "  refreshes per frame found current by a copy's memo (VICTORY_REFRESH_FAST): {:.0} ranges, {:.1} MB;          {:.0} write-watch askings left out for guarded view memory",
         c[C::MemoHits as usize],
@@ -1808,16 +1561,9 @@ pub(crate) fn log(frames: f64) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // Home memory (`crate::vram_home`): its kind, unasked (a question
-        // there walks the arena's 2.2 GB of pages).
-        let kind = if let Some(q) = crate::vram_home::query(src as usize) {
-            q[6] as u32
-        } else {
-            crate::vram_home::asked(src, crate::vram_home::Ask::Query);
-            // SAFETY: a valid out pointer of the right size.
-            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-            info.Type
-        };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+        let kind = info.Type;
         tracing::info!(
             "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,

@@ -646,14 +646,7 @@ unsafe extern "system" fn on_guard(info: *mut EXCEPTION_POINTERS) -> i32 {
     if pend.source == 2 && ours.is_none() && write {
         // SAFETY: the caller's.
         let c = unsafe { &*(*info).ContextRecord };
-        let near = |v: u64| (v as usize).abs_diff(at) < 1 << 20;
-        let from = [
-            c.Rsi, c.Rdx, c.R8, c.Rcx, c.R9, c.Rax, c.Rbx, c.R10, c.R11, c.Rdi,
-        ]
-        .into_iter()
-        .find(|&v| v > 0xffff && !near(v) && crate::hints::pattern_of(v as usize) != 0)
-        .map_or(usize::MAX, |v| crate::hints::pattern_of(v as usize));
-        *p.heap_from.entry(from).or_default() += 1;
+        *p.heap_from.entry(usize::MAX).or_default() += 1;
         *p.heap_sites.entry(c.Rip as usize).or_default() += 1;
     }
     add(p, end, &pend);
@@ -719,18 +712,7 @@ pub(crate) fn frame() {
     if heap {
         sample_heap();
     }
-    // By the title's hint (`crate::hints`' census), outside the probe's and
-    // the guards' locks.
-    for (unit, source, end, bytes) in ended {
-        let kind = match end {
-            None => 0,
-            Some(End::TitleRead) => 1,
-            Some(End::TitleWrite) => 2,
-            Some(End::OursRead) => 3,
-            Some(_) => 4,
-        };
-        crate::hints::probed(unit, source, kind, u64::from(bytes));
-    }
+    drop(ended);
     if let Some((window, total, sites)) = line {
         tracing::info!("{window}");
         tracing::info!("{total}");

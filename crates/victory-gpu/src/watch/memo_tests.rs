@@ -60,7 +60,7 @@ impl Copy {
             if *at == 0 || write > *at {
                 let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
                 let off = a - self.start;
-                assert!(crate::host::read_into(
+                assert!(crate::title_mem::read_into(
                     a as *const u8,
                     &mut self.data[off..off + b - a]
                 ));
@@ -76,7 +76,10 @@ impl Copy {
 
     fn equals_title(&self) -> bool {
         let mut title = vec![0u8; self.data.len()];
-        assert!(crate::host::read_into(self.start as *const u8, &mut title));
+        assert!(crate::title_mem::read_into(
+            self.start as *const u8,
+            &mut title
+        ));
         title == self.data
     }
 }
@@ -179,7 +182,7 @@ fn serial_our_writes_told_to_the_journal_end_the_memo() {
     assert_eq!(c.skipped, 1);
     // A title buffer copy at submission, through the kernel's copy.
     let bytes = [7u8; 100];
-    crate::host::copy_mapped((p + PAGE + 50) as *mut u8, bytes.as_ptr(), 100, true);
+    crate::title_mem::copy_mapped((p + PAGE + 50) as *mut u8, bytes.as_ptr(), 100, true);
     wrote(p + PAGE + 50, 100);
     assert!(!c.memo.unwrap().holds(p, end));
     assert!(c.memo.unwrap().holds(p, p + PAGE));
@@ -224,7 +227,7 @@ fn serial_view_memory_is_taken_again_after_a_fault_or_a_remapping() {
     c.refresh(from, to, true);
     assert_eq!(c.skipped, 2);
     let mut title = vec![0u8; to - from];
-    assert!(crate::host::read_into(from as *const u8, &mut title));
+    assert!(crate::title_mem::read_into(from as *const u8, &mut title));
     assert_eq!(&c.data[100..4 * BLOCK - 100], &title[..]);
     title_memory_remapped(v, 4 * BLOCK);
     // SAFETY: our view, which no other test uses.
@@ -347,118 +350,10 @@ fn serial_known_views_answer_as_known_view() {
     title_memory_remapped(v, 2 * BLOCK);
 }
 
-impl Copy {
-    /// R1 slice 2's refresh (`Shadow::r1_update`): only the runs marked
-    /// written (`crate::r1dirty`) are asked and their stale pages taken;
-    /// blocks the asking left open and edge pages are marked again.
-    /// Returns the runs asked.
-    fn r1_refresh(&mut self, from: usize, to: usize) -> usize {
-        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
-        let runs = crate::r1dirty::take(first, last);
-        let base = self.start / PAGE;
-        for &(a, b) in &runs {
-            let (ra, rb) = ((a * PAGE).max(from), (b * PAGE).min(to));
-            let (now, written, _) = writes_memo(ra, rb, true).expect("watched or a view");
-            for page in a..b {
-                let write = written.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
-                let at = &mut self.copied[page - base];
-                if *at == 0 || write > *at {
-                    let (x, y) = ((page * PAGE).max(ra), ((page + 1) * PAGE).min(rb));
-                    let off = x - self.start;
-                    assert!(crate::host::read_into(
-                        x as *const u8,
-                        &mut self.data[off..off + y - x]
-                    ));
-                    if x == page * PAGE && y == (page + 1) * PAGE {
-                        *at = now;
-                    }
-                }
-            }
-            for page in a..b {
-                if block_open(page) == Some(true) {
-                    crate::r1dirty::mark(page);
-                }
-            }
-        }
-        if first * PAGE < from {
-            crate::r1dirty::mark(first);
-        }
-        if last * PAGE > to {
-            crate::r1dirty::mark(last - 1);
-        }
-        runs.len()
-    }
-}
-
-/// R1 slice 2 over guarded view memory: a copy entering R1 is marked whole
-/// and takes everything once; with nothing written nothing is asked; a
-/// title write opens a block (the fault marks it), the drain takes it and
-/// guards it again, so a write landing between drains faults and is taken
-/// too; new bytes under the address with no write through it (another
-/// view of the same pages, as the title's page-mapping copies make) are
-/// taken once the runtime's remap notice marks them. Range edges inside a
-/// block are looked at again.
-#[test]
-fn serial_r1_drain_takes_guarded_writes_and_remaps() {
-    let _one = one_at_a_time();
-    let (v, section) = views(4);
-    let end = v + 4 * BLOCK;
-    let (from, to) = (v + 100, end - 100);
-    let mut c = Copy::new(v, 4 * BLOCK);
-    crate::r1dirty::mark_range(v / PAGE, end / PAGE);
-    assert!(c.r1_refresh(from, to) > 0);
-    // Edge pages only partly taken: looked at again, nothing else.
-    let again = c.r1_refresh(from, to);
-    assert!(again <= 2, "only the edges again: {again} runs");
-    assert!(c.r1_refresh(from, to) <= 2, "at most the edges, each time");
-    assert_eq!(&c.data[100..4 * BLOCK - 100], &title(from, to)[..]);
-    // A title write: the fault marks it; the drain takes it.
-    assert_eq!(
-        block_open((v + 2 * BLOCK) / PAGE),
-        Some(false),
-        "guarded by the first drain"
-    );
-    poke(v + 2 * BLOCK + 3, 0x11);
-    c.r1_refresh(from, to);
-    assert_eq!(c.data[2 * BLOCK + 3], 0x11);
-    // Guarded again: the next write faults and is taken at the next drain.
-    assert_eq!(
-        block_open((v + 2 * BLOCK) / PAGE),
-        Some(false),
-        "guarded again"
-    );
-    poke(v + 2 * BLOCK + 4, 0x12);
-    c.r1_refresh(from, to);
-    assert_eq!(c.data[2 * BLOCK + 4], 0x12);
-    // New bytes under block 1 with no write through the view (another
-    // view of its pages; whether that view's write faults depends on the
-    // aliases the guards know), taken once the runtime tells of it.
-    // SAFETY: a second view of the same section, ours.
-    let alias = unsafe {
-        let a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * BLOCK).Value as usize;
-        assert_ne!(a, 0);
-        ((a + BLOCK + 7) as *mut u8).write_volatile(0x33);
-        a
-    };
-    title_memory_remapped(v + BLOCK, BLOCK);
-    c.r1_refresh(from, to);
-    assert_eq!(c.data[BLOCK + 7], 0x33, "taken after the remap notice");
-    assert_eq!(&c.data[100..4 * BLOCK - 100], &title(from, to)[..]);
-    title_memory_remapped(v, 4 * BLOCK);
-    // SAFETY: our views, which no other test uses.
-    unsafe {
-        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v as *mut _ });
-        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-            Value: alias as *mut _,
-        });
-        windows_sys::Win32::Foundation::CloseHandle(section);
-    }
-}
-
 /// Title memory `[from, to)` now.
 fn title(from: usize, to: usize) -> Vec<u8> {
     let mut t = vec![0u8; to - from];
-    assert!(crate::host::read_into(from as *const u8, &mut t));
+    assert!(crate::title_mem::read_into(from as *const u8, &mut t));
     t
 }
 
@@ -537,16 +432,9 @@ fn serial_write_watched_ranges_join_the_standing_asking() {
     assert_eq!(ahead_join(q, qend), 1, "no asking stands");
     ask_once(&[(p, p + 2 * PAGE)]);
     assert!(!ahead_covers(q, qend));
-    let _ = crate::r1dirty::take(q / PAGE, qend / PAGE);
     poke(q + PAGE + 3, 9);
     assert_eq!(ahead_join(q, qend), 0);
     assert!(ahead_covers(q, qend));
-    let runs = crate::r1dirty::take(q / PAGE, qend / PAGE);
-    assert!(
-        runs.iter()
-            .any(|&(a, b)| a <= written_page && written_page < b),
-        "the write was marked: {runs:?}"
-    );
     let (_, written) = asked(q, qend).expect("the journal answers it");
     assert!(written.iter().any(|w| w.0 == written_page));
     assert_eq!(ahead_join(q, qend), 0, "covered: nothing asked again");

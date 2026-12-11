@@ -179,69 +179,29 @@ pub fn ab_switched(switch: &str) -> Option<bool> {
 mod aftermath_hash;
 #[cfg(windows)]
 mod ambient;
+mod arg_repeats;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod backreads;
+mod barrier_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
 #[cfg(windows)]
 mod bytes;
 #[cfg(windows)]
-mod c4push;
-mod c4read;
-mod hints;
-mod hot_count;
-pub use hints::{title_memory_alloc_hint, title_memory_physical_hint, title_memory_within_hint};
-mod arg_repeats;
-mod barrier_census;
-#[cfg(windows)]
-mod c4table;
-#[cfg(windows)]
 mod capture;
-#[cfg(windows)]
-mod card_awake;
-#[cfg(all(windows, test))]
-mod card_compare_tests;
-#[cfg(windows)]
-mod card_scatter;
-#[cfg(all(windows, test))]
-mod card_scatter_tests;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod card_time;
-#[cfg(windows)]
-mod cardmeter;
-#[cfg(all(windows, test))]
-mod cast_probe_tests;
-#[cfg(windows)]
-mod cbv_in_place;
-#[cfg(windows)]
-mod clamp_ring;
-#[cfg(windows)]
-pub mod classhooks;
 pub mod console;
-#[cfg(windows)]
-mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
 mod cpu_groups;
-mod draw_quick;
 mod ei_runs;
 #[cfg(feature = "mimalloc")]
 mod heap;
 /// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
 pub mod heap_feed;
-#[cfg(windows)]
-mod home_consts;
-#[cfg(windows)]
-mod home_copies;
+mod hot_count;
 #[cfg(windows)]
 mod placement;
-mod r1dirty;
-#[cfg(windows)]
-pub mod samestores;
-#[cfg(windows)]
-#[allow(dead_code)]
-mod squeeze;
 mod t2bind;
 #[cfg(all(windows, test))]
 mod test_child;
@@ -519,21 +479,15 @@ pub mod writeback;
 // measurement).
 #[cfg(windows)]
 pub mod limiter;
+// The title's no-op flag stores, left out (VICTORY_SKIP_SAME_STORES).
+#[cfg(windows)]
+pub mod samestores;
 #[cfg(windows)]
 pub use vram_home::{
-    class_c as vram_home_class_c, query as vram_home_query, reserve as vram_home_reserve,
-    ring_home_pretend, ring_inside as ring_home_inside, ring_on as ring_home_on,
-    ring_place as ring_home_place, ring_place_bar as ring_home_place_bar,
-    ring_place_cached as ring_home_place_cached,
+    class_c as vram_home_class_c, reserve as vram_home_reserve, ring_home_pretend,
+    ring_inside as ring_home_inside, ring_on as ring_home_on, ring_place as ring_home_place,
+    ring_place_bar as ring_home_place_bar, ring_place_cached as ring_home_place_cached,
 };
-#[cfg(feature = "diagnostics")]
-mod r1probe;
-mod record_roots;
-#[cfg(windows)]
-mod record_textures;
-mod record_windows;
-#[cfg(all(windows, test))]
-mod slot_rewrite_tests;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side
 /// allocates through mimalloc (per-thread caches) instead of the process
 /// heap it shares with the title and the drivers, unless `VICTORY_ALLOC=system`.
@@ -545,31 +499,15 @@ static HEAP: heap::Chosen = heap::Chosen;
 /// `VICTORY_ALLOC_PROFILE=N`: a sampled heap profile (reaudit 12-01).
 #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
 mod alloc_profile;
-#[cfg(windows)]
-mod desc_cache;
 pub mod descriptor;
 // vk-sync-page-fast: the descriptor sync's fork-join (late workers skip).
 pub mod device;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
-mod draw_log;
-#[cfg(all(windows, test))]
-mod draw_log_tests;
-#[cfg(windows)]
 mod drvwatch;
 pub mod dxgi;
-#[cfg(windows)]
-mod ecl_async;
-/// Stage 2b's entries by content (logic only; not wired yet).
-#[cfg(windows)]
-#[allow(dead_code)]
-mod entries2b;
 pub mod fence;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod fetch_rate;
-#[cfg(windows)]
-mod fill_marks;
 #[cfg(all(windows, feature = "vk"))]
 mod sync_join;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
@@ -579,6 +517,8 @@ mod fpsbox;
 mod frame_line;
 #[cfg(windows)]
 mod title_buffers;
+#[cfg(windows)]
+mod title_mem;
 // `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
 pub mod frame;
 /// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.
@@ -590,71 +530,23 @@ mod front_cache;
 /// Frame capture (`VICTORY_TRACE_OUT`) and `victory replay`.
 pub mod trace;
 // `VICTORY_REPLAY_CACHE`: the replay's per-table caches.
-mod replay_cache;
-// A list's recorded calls in one buffer (`VICTORY_FRONT_CACHE` P3).
-#[cfg(windows)]
-mod call_arena;
 #[cfg(windows)]
 mod cpu_split;
 mod gating_priority;
 mod gpu_class;
-// Host copies of targets share the card's memory as the title's pages do
-// (`VICTORY_ALIAS_TARGETS`, aliasing stage 2).
-#[cfg(windows)]
-mod alias_targets;
-#[cfg(windows)]
-mod hang_marks;
-#[cfg(windows)]
-mod hang_ring;
-#[cfg(windows)]
-mod heap_async;
 mod heap_spans;
-#[cfg(windows)]
-mod heap_worker;
-#[cfg(windows)]
-mod host;
-#[cfg(windows)]
-mod indirect;
-#[cfg(windows)]
-mod indirect_hoist;
-#[cfg(windows)]
-mod indirect_split;
-#[cfg(windows)]
-mod inplace;
-#[cfg(windows)]
-mod known_writes;
-#[cfg(windows)]
-mod signal_times;
-mod thread_list;
-// Stage 3's S3.2: known writers push (off; needs S3.1's side).
-#[cfg(windows)]
-mod large_tables;
 pub mod list;
-#[cfg(windows)]
-pub(crate) mod list_defer;
-mod lod_staging;
-#[cfg(windows)]
-mod memory;
+pub mod object;
 #[cfg(windows)]
 mod port_cbv;
-#[cfg(windows)]
-mod push;
+mod replay_cache;
 #[cfg(windows)]
 mod res_meter;
-#[cfg(windows)]
-mod staging_prefill;
 #[cfg(windows)]
 mod stats;
 #[cfg(windows)]
 mod stats_draw;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod upload_watch;
-// S4's card side: the owners' card buffers, the fetch, the hooks.
-#[cfg(windows)]
-mod lazy_back;
-#[cfg(windows)]
-mod merge_mask;
-pub mod object;
+mod thread_list;
 // S4, lazy copy-back by ownership (inplace/S4.md), behind
 // VICTORY_LAZY_BACK.
 mod alloc_free;
@@ -662,10 +554,6 @@ mod alloc_free;
 mod hang;
 #[cfg(windows)]
 mod memory_second;
-#[cfg(windows)]
-mod once_per_list;
-#[cfg(windows)]
-mod owner;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
@@ -677,16 +565,8 @@ mod primitive;
 mod profile;
 pub mod query;
 pub mod queue;
-#[cfg(windows)]
-mod queue2;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod read_diag;
-#[cfg(windows)]
-mod readable_once;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod readback_probe;
-#[cfg(windows)]
-mod record_locks;
 #[cfg(windows)]
 mod release_later;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -694,28 +574,14 @@ mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod renderdoc;
 pub mod resource;
-#[cfg(windows)]
-mod reuse_count;
 pub mod root;
-#[cfg(windows)]
-mod s31;
 #[cfg(windows)]
 mod safe_copy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
-mod send_list;
-#[cfg(windows)]
-mod sent_notes;
-#[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
-mod shadow;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod shot;
 pub mod signature;
-#[cfg(windows)]
-mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
 mod switches;
@@ -742,53 +608,20 @@ mod vkpipe;
 // Step 5c/d/e/f (`VICTORY_VK_HW_RT=1`): the title's ray-tracing structure
 // builder on the Vulkan RT cores. Always built: `victory-hle`'s `xboxbvh`
 // forwards to it; without the `vk` feature (or backend) it does nothing.
-pub mod vkrt;
-// `VICTORY_T2_CENSUS` (diagnostics): T2's census of tables, kinds and writers.
-#[cfg(all(windows, feature = "diagnostics"))]
-mod t2census;
-// `VICTORY_EI_DIAG` (diagnostics): indirect commands' ranges at recording and release.
-#[cfg(windows)]
-mod buffer_pool;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ei_diag;
 #[cfg(windows)]
 mod page_cache;
 #[cfg(windows)]
-mod tex_by_write;
-#[cfg(windows)]
 mod texback;
-#[cfg(windows)]
-mod texheap;
-#[cfg(windows)]
-mod texture;
-#[cfg(windows)]
-mod texture_present;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod texture_survey;
-#[cfg(windows)]
-mod tiles;
-#[cfg(windows)]
-mod under_wide;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod vram_meter;
+pub mod vkrt;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod write_sites;
 
 #[cfg(windows)]
-pub use c4table::{BITS as C4_TABLE_BITS, on as c4_table_on, over_cap as c4_table_over_cap};
-#[cfg(windows)]
-pub use host::on_failure;
-#[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
-#[cfg(windows)]
-pub use known_writes::{
-    known_writes_on, layout_copy as texture_layout_copied, title_alias_unmapped,
-    title_page_unmapped,
-};
-#[cfg(windows)]
 pub use resource::set_physical_pages_of;
+#[cfg(windows)]
+pub use title_mem::{title_memory_freeing, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,

@@ -187,15 +187,8 @@ pub(super) fn guard(chunk: usize) -> bool {
         VirtualQuery,
     };
     let at = chunk << SHIFT;
-    // Home memory (`crate::vram_home`): a question to Windows there takes
-    // 4.4 ms (the run of its pages is 2.2 GB long), and it is never
-    // plain read-write memory.
-    if crate::vram_home::touches(at, CHUNK) {
-        return false;
-    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let answered = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0;
     let whole = answered
@@ -216,10 +209,7 @@ pub(super) fn guard(chunk: usize) -> bool {
         let mut old = 0;
         // SAFETY: committed read-write title memory, made read-only; a write
         // faults into [`on_fault`].
-        unsafe {
-            crate::vram_home::asked_range(at, CHUNK, crate::vram_home::Ask::Protect);
-            VirtualProtect(at as *const _, CHUNK, PAGE_READONLY, &mut old) != 0
-        }
+        unsafe { VirtualProtect(at as *const _, CHUNK, PAGE_READONLY, &mut old) != 0 }
     };
     if guarded {
         set.insert(chunk);

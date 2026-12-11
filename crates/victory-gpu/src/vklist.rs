@@ -202,8 +202,7 @@ pub(crate) enum Skip {
     /// The pipeline is not made yet and the title thread has used its wait
     /// budget ([`WaitBudget`]).
     NotReady,
-    /// A stage of the title's ray-tracing structure builder, which is off
-    /// (as D3D12's `draw.rs` dispatch: `pipeline::builder_runs`).
+    /// A stage of the title's ray-tracing structure builder, which is off.
     Builder,
 }
 
@@ -2115,7 +2114,7 @@ impl Side {
         // through root views with no size, computed from structures nothing
         // built, onto the title's neighbouring objects. D3D12 drops them
         // unless `VICTORY_BVH_BUILDER=1` (D3D12 run 98); so does vk.
-        if crate::pipeline::is_builder(this) && !crate::pipeline::builder_runs() {
+        if crate::pipeline::is_builder(this) {
             skip(
                 Skip::Builder,
                 "a stage of the ray-tracing structure builder, which is off",

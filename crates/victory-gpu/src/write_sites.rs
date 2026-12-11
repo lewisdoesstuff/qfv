@@ -315,7 +315,6 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     (n != 0).then_some(info)
@@ -326,7 +325,6 @@ fn protect(at: usize, len: usize, to: u32) -> bool {
     // SAFETY: title memory a sample holds; only its protection changes.
     unsafe {
         {
-            crate::vram_home::asked_range(at, len, crate::vram_home::Ask::Protect);
             windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old)
                 != 0
         }
@@ -483,7 +481,7 @@ fn begin_sample(ranges: &[(usize, usize)], frame: u64) {
     let wanted: Vec<(usize, usize)> = ranges
         .iter()
         .map(|&(a, e)| (a & !0xfff, e.next_multiple_of(0x1000)))
-        .filter(|&(a, e)| a < e && crate::inplace::cover(a, e - a) == crate::inplace::Cover::None)
+        .filter(|&(a, e)| a < e)
         .collect();
     for &(a, e) in &wanted {
         s.runs.insert(
@@ -499,9 +497,6 @@ fn begin_sample(ranges: &[(usize, usize)], frame: u64) {
     let mut bytes = 0;
     for (a, e) in wanted {
         let mut old = 0;
-        if crate::vram_home::touches(a, e - a) {
-            continue;
-        }
         // SAFETY: title memory; only its protection changes.
         let done = unsafe { VirtualProtect(a as *const _, e - a, PAGE_READONLY, &mut old) } != 0;
         if !done {
@@ -648,7 +643,6 @@ fn unseen_pages(agg: &Agg) -> Vec<(usize, usize)> {
         .iter()
         .filter(|(p, c)| c[0] > 0 && !seen(p))
         .map(|(p, c)| (*p, c[0]))
-        .filter(|&(p, _)| crate::inplace::cover(p * PAGE, PAGE) == crate::inplace::Cover::None)
         .collect();
     pages.sort_by_key(|&(p, b)| (std::cmp::Reverse(b), p));
     let most = (env_num("VICTORY_WRITE_SITES_MB", 512) << 20) as usize / PAGE;
@@ -656,10 +650,7 @@ fn unseen_pages(agg: &Agg) -> Vec<(usize, usize)> {
     // (`crate::tex_by_write`), outside memory held in place.
     let preferred: Vec<usize> = {
         let p = PREFERRED.lock().unwrap_or_else(|e| e.into_inner());
-        p.0.iter()
-            .copied()
-            .filter(|&p| crate::inplace::cover(p * PAGE, PAGE) == crate::inplace::Cover::None)
-            .collect()
+        p.0.iter().copied().collect()
     };
     let mut taken: Vec<usize> = preferred
         .iter()
@@ -1204,16 +1195,9 @@ fn worker(rx: std::sync::mpsc::Receiver<Taken>, back: std::sync::mpsc::Sender<Ve
 /// Views are known from the runtime's table, without asking Windows (a
 /// query costs a millisecond in the title's big blocks).
 fn classify(at: usize) -> (Class, Option<(u64, u64)>) {
-    let memory = if crate::inplace::cover(at, 1) == crate::inplace::Cover::None {
-        1
-    } else {
-        0
-    };
-    if let Some(range) = crate::shadow::extent(at as u64) {
+    let memory = 1;
+    if let Some(range) = crate::title_buffers::extent(at as u64) {
         return (Class { kind: 0, memory }, Some(range));
-    }
-    if let Some(range) = crate::shadow::window_at(at as u64) {
-        return (Class { kind: 1, memory }, Some(range));
     }
     (Class { kind: 2, memory }, None)
 }

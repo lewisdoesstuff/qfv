@@ -160,7 +160,6 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
-        crate::fpsbox::set(fps);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -177,10 +176,6 @@ impl Meter {
         tracing::info!("{}", crate::queue::cross_line(frames));
         crate::gpu_class::apply();
         crate::watch::free_line(frames);
-        crate::push::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::upload_watch::line(frames);
-        crate::list::lazy_line(frames);
         crate::barrier_census::line(frames);
         crate::ei_runs::line(frames);
         crate::arg_repeats::line(frames);
@@ -194,10 +189,9 @@ impl Meter {
         #[cfg(feature = "vk")]
         vk_card_idle_sync();
         card_clock_line(frames, ms);
+        crate::plaincopy::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::backreads::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::fetch_rate::line(frames);
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             crate::writeback::line(self.logged.elapsed().as_secs_f64());
             self.logged = std::time::Instant::now();
@@ -207,7 +201,6 @@ impl Meter {
                     crate::drvwatch::errors()
                 );
             }
-            crate::resource::tex_budget_line();
             // `VICTORY_HEAP_PRIORITY`'s A/B: whether the title's threads lose
             // processor time.
             {

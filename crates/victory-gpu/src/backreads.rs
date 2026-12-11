@@ -275,17 +275,11 @@ fn valid(seen: &Seen) -> Option<(u32, u32)> {
     let pages = ((seen.to - seen.from) / KERNEL_PAGE).min(16);
     let mut touched = [false; 16];
     for &base in &seen.shown {
-        // Home memory (`crate::vram_home`): the card's pages, never in the
-        // working set; not asked.
-        if crate::vram_home::touches(base + seen.from, pages * KERNEL_PAGE) {
-            continue;
-        }
         // SAFETY: plain data.
         let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 16] = unsafe { std::mem::zeroed() };
         for (i, entry) in info[..pages].iter_mut().enumerate() {
             entry.VirtualAddress = (base + seen.from + i * KERNEL_PAGE) as *mut _;
         }
-        crate::vram_home::asked(base + seen.from, crate::vram_home::Ask::WorkingSet);
         // SAFETY: `pages` entries of the size given; our own process. The
         // call reads page table state and touches no page.
         let asked = unsafe {
@@ -322,7 +316,6 @@ fn trim(shown: &[usize], from: usize, to: usize) -> bool {
         return false;
     };
     for &base in shown {
-        crate::vram_home::asked_range(base + from, to - from, crate::vram_home::Ask::Other);
         // SAFETY: only the working set changes. Unlocking pages that are
         // not locked fails, as expected, and takes them out of it; an
         // address with nothing mapped fails and does nothing. Each range

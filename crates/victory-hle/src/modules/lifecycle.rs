@@ -312,9 +312,6 @@ fn end() {
     // WP-M21: under vk, the host-memory and texture-source lines once more.
     #[cfg(windows)]
     victory_gpu::log_vk_memory_at_exit();
-    // Compiled host pipelines kept for the next run.
-    #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
     #[cfg(victory_pgo)]
     write_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.

@@ -479,9 +479,7 @@ pub(crate) fn video_memory() -> [u64; 4] {
         let (used, budget, shared) = crate::vklist::flip::vram_bytes();
         return [budget, used, 0, shared];
     }
-    crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default()
+    [0; 4]
 }
 
 /// Colours of a line of text, as indices into the overlay's palette.

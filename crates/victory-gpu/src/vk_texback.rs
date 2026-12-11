@@ -208,7 +208,7 @@ pub(crate) fn totals() -> Totals {
 /// Executes that carry readbacks: nothing while none are made).
 fn line() {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = crate::host::now_ms();
+    let now = crate::title_mem::now_ms();
     let last = LAST.load(Relaxed);
     if now.saturating_sub(last) < 10_000
         || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
