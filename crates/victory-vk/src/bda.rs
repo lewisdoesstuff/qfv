@@ -69,7 +69,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static HEADER_ADDR: AtomicU64 = AtomicU64::new(0);
 
 /// Turns the mode on (once, before `Backend::new`: the frontend checks its
-/// prerequisites, `VICTORY_VK_DIRECT_SPIRV=1` and `VICTORY_RECORD_BUFFERS=1`).
+/// prerequisite, `VICTORY_RECORD_BUFFERS=1`).
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Relaxed);
 }

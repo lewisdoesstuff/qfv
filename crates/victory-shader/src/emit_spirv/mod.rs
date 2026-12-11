@@ -1,6 +1,7 @@
 //! Direct `victory-shader` (`bitcode::Module`) -> SPIR-V 1.6 emitter (Stage 4A).
 //!
-//! Bypasses DXIL container serialization and `dxil-spirv` by translating the
+//! The vk backend's only shader route (it bypasses DXIL container serialization
+//! and `dxil-spirv`, which is gone) by translating the
 //! already-lowered, already-optimized SSA `bitcode::Module` directly into
 //! SPIR-V 1.6 matching `victory-vk`'s descriptor/push-constant ABI:
 //! - Set 0 binding 0 (`HEAP_SET`): mutable descriptor array (SSBOs, UBOs, images, texel buffers)

@@ -40,16 +40,18 @@ use victory_shader::{Container, FourCC};
 use victory_vk::backend::Backend;
 use victory_vk::desc::SamplerDesc;
 use victory_vk::shader::cache::Key;
-use victory_vk::shader::dxil::{Library, RootLayout, Spirv, Stage, Target};
+use victory_vk::shader::layout::{RootLayout, Spirv, Stage, Target};
 use victory_vk::shader::pipeline::{
     Blend, DepthStencil, GraphicsKey, Layouts, Raster, StencilFace, Ticket, VertexAttr,
 };
 
 use crate::pipeline::{Shader, Translated};
 
-/// The converter's revision as the translation cache keys it (with the root
-/// layout and target, which key themselves): change it with dxil-spirv or
-/// the options `Library::convert_full` sets.
+/// The head of the translation cache's revision string (with the root layout
+/// and target, which key themselves). It names the converter dxil-spirv had
+/// when the cache was first filled and is **kept verbatim** after the route
+/// went: changing a character misses every cached SPIR-V. Bump the emitter's
+/// own revision (`direct-spv-vN` in [`revision`]) for a change of output.
 pub(crate) const CONVERTER_REV: &str = "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1";
 
 /// The console's own primitive topology types (`pipeline/host.rs`).
@@ -751,58 +753,30 @@ fn static_samplers(
         .collect()
 }
 
-/// Stage 4A: direct `victory-shader` -> SPIR-V 1.6 emission, bypassing DXIL
-/// serialization and `dxil-spirv`, with automatic fallback on unsupported ops.
-/// On by default (Stage 0 cleanup, runs 2072..2089: `direct_fallback=0`);
-/// `VICTORY_VK_DIRECT_SPIRV=0` (or anything but `1`/`true`/`yes`/`on`) turns it off.
-fn direct_spirv_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        match std::env::var("VICTORY_VK_DIRECT_SPIRV")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            None => true,
-            Some(v) => matches!(v, "1" | "true" | "yes" | "on"),
-        }
-    })
-}
-
 /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): heap buffer and CBV
 /// accesses decode the 32-byte descriptor records on the card (64-bit BDA,
 /// the page table `victory-vk::bda` keeps), and `vkdesc` skips their CPU
-/// descriptor-set writes. Needs the direct SPIR-V path and inline buffer
-/// records; without them the switch is off (said once).
+/// descriptor-set writes. Needs inline buffer records; the direct SPIR-V
+/// emitter, the only route, decodes them.
 pub(crate) fn bda_records_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = matches!(
+        matches!(
             std::env::var("VICTORY_VK_BDA_RECORDS")
                 .ok()
                 .as_deref()
                 .map(str::trim),
             Some("1" | "true" | "yes" | "on")
-        );
-        if !asked {
-            return false;
-        }
-        let ok = direct_spirv_on();
-        if !ok {
-            tracing::warn!(
-                "vk: VICTORY_VK_BDA_RECORDS=1 needs VICTORY_VK_DIRECT_SPIRV=1: BDA records stay off"
-            );
-        }
-        ok
+        )
     })
 }
 
+/// Stage 4A: how many programs the direct emitter has made (the progress line).
 static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
-static DIRECT_SPIRV_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvLayout {
     use victory_shader::emit_spirv::{SpirvLayout, SpirvRootViewKind};
-    use victory_vk::shader::dxil::RootViewKind;
+    use victory_vk::shader::layout::RootViewKind;
     SpirvLayout {
         user_data_words: root.user_data_words,
         root_views: root
@@ -836,23 +810,79 @@ fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvL
     }
 }
 
-/// DXIL to SPIR-V for one stage: deduplicated in memory by `Key` (Wave 47:
-/// reclaims ~3+ GiB of duplicate `Spirv` bytecode across pipelines sharing the
-/// same shader stage), else from the translation cache, else converted and
-/// stored. The `Key` is the program's hash.
-fn convert(
-    b: &Backend,
-    dxil: &[u8],
-    stage: Stage,
-    root: &RootLayout,
-) -> Result<(Arc<Spirv>, [u8; 32]), Why> {
-    convert_with_container(b, None, dxil, stage, root)
+#[cfg(test)]
+mod test_spirv;
+
+/// What a stage's SPIR-V is made from.
+enum Source<'a> {
+    /// A title program: its console container, which the direct emitter reads,
+    /// and its host DXIL, which only keys the translation cache (the key is
+    /// the one the dxil-spirv route used, so the warm cache stays valid).
+    Title { container: &'a [u8], dxil: &'a [u8] },
+    /// The rectangle stage of the vertex shader's and, if there is one, the
+    /// pixel shader's host DXIL (`victory_shader::emit::rect_list_gs_spirv`).
+    Rect { vs: &'a [u8], ps: Option<&'a [u8]> },
 }
 
-fn convert_with_container(
+/// The program bytes the translation-cache key of a rectangle stage hashes:
+/// the stage is made from those two programs and nothing else.
+fn rect_key_program(vs: &[u8], ps: Option<&[u8]>) -> Vec<u8> {
+    let mut out = b"rect-list-gs-spv/1".to_vec();
+    out.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+    out.extend_from_slice(vs);
+    match ps {
+        Some(ps) => {
+            out.push(1);
+            out.extend_from_slice(&(ps.len() as u64).to_le_bytes());
+            out.extend_from_slice(ps);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+/// The `option` part of the revision the dxil-spirv route keyed its
+/// translations with (`VICTORY_VK_DXS_EXTRA`'s default: invariant position,
+/// 32-bit SSBO offsets, conservative vectorisation). Kept as it was so the
+/// SPIR-V cache made by the direct emitter (`C:/victory-cache/vk-w21a-fctrl`
+/// and its kin) still hits; the emitter has these behaviours built in.
+const LEGACY_OPTIONS_KEY: &str = "extra=19,52,56";
+
+/// The translation cache's revision string: [`CONVERTER_REV`], the legacy
+/// options key, then the direct emitter's own revision (and the BDA records
+/// mode's, which changes the program).
+fn revision(bda: bool) -> &'static str {
+    static REV: OnceLock<String> = OnceLock::new();
+    static REV_BDA: OnceLock<String> = OnceLock::new();
+    if bda {
+        REV_BDA.get_or_init(|| {
+            format!(
+                "{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12 bda-rec-v2{}",
+                // T3.4 P2/P3/P4 (empty with them off)
+                victory_shader::emit_spirv::options::options_key()
+            )
+        })
+    } else {
+        REV.get_or_init(|| {
+            format!(
+                "{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12{}",
+                // T3.4 P2/P3/P4 (empty with them off)
+                victory_shader::emit_spirv::options::options_key()
+            )
+        })
+    }
+}
+
+/// SPIR-V for one stage from the direct emitter (`victory-shader`'s
+/// `emit_spirv`; the only route since stage 1 of the 12-11 cleanup removed
+/// dxil-spirv): deduplicated in memory by `Key` (Wave 47: reclaims ~3+ GiB of
+/// duplicate `Spirv` bytecode across pipelines sharing the same shader
+/// stage), else from the translation cache, else made and stored. The `Key`
+/// is the program's hash. A program the emitter cannot make is refused, with
+/// the reason in words.
+fn convert(
     b: &Backend,
-    container: Option<&[u8]>,
-    dxil: &[u8],
+    source: Source<'_>,
     stage: Stage,
     root: &RootLayout,
 ) -> Result<(Arc<Spirv>, [u8; 32]), Why> {
@@ -861,51 +891,13 @@ fn convert_with_container(
     // The device facts of M0 (the target's defaults); vk-lead owns the
     // device-derived target (none in the backend yet).
     let target = TARGET.get_or_init(Target::default);
-    let direct = direct_spirv_on() && container.is_some();
-    let bda = bda_records_on();
-    // Synthesized stages with no console container (such as `rect_list_gs`)
-    // never read descriptor-heap buffers/CBVs, so dxil-spirv is safe for them
-    // even when BDA records mode skips heap buffer descriptors.
-    if bda && !direct && container.is_some() {
-        // The descriptor-set path no longer has the heap's buffers and CBVs
-        // (`vkdesc` skips them): only the direct emitter decodes records.
-        return Err(format!(
-            "{stage:?}: BDA records (VICTORY_VK_BDA_RECORDS) need the direct SPIR-V path, \
-             and this program has no container"
-        ));
-    }
-    static REV: OnceLock<String> = OnceLock::new();
-    static REV_DIRECT: OnceLock<String> = OnceLock::new();
-    static REV_BDA: OnceLock<String> = OnceLock::new();
-    let rev = if bda {
-        REV_BDA.get_or_init(|| {
-            format!(
-                "{CONVERTER_REV} {} direct-spv-v12 bda-rec-v2{}",
-                victory_vk::shader::dxil::extra_options_key(),
-                // T3.4 P2/P3/P4 (empty with them off)
-                victory_shader::emit_spirv::options::options_key()
-            )
-        })
-    } else if direct {
-        REV_DIRECT.get_or_init(|| {
-            format!(
-                "{CONVERTER_REV} {} direct-spv-v12{}",
-                victory_vk::shader::dxil::extra_options_key(),
-                // T3.4 P2/P3/P4 (empty with them off)
-                victory_shader::emit_spirv::options::options_key()
-            )
-        })
-    } else {
-        REV.get_or_init(|| {
-            format!(
-                "{CONVERTER_REV} {}",
-                victory_vk::shader::dxil::extra_options_key()
-            )
-        })
-    };
+    let rev = revision(bda_records_on());
     static INTERN: LazyLock<Mutex<HashMap<[u8; 32], Weak<Spirv>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    let key = Key::new(dxil, stage, root, target, rev);
+    let key = match &source {
+        Source::Title { dxil, .. } => Key::new(dxil, stage, root, target, rev),
+        Source::Rect { vs, ps } => Key::new(&rect_key_program(vs, *ps), stage, root, target, rev),
+    };
     if let Some(hit) = INTERN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -917,47 +909,42 @@ fn convert_with_container(
     let s = if let Some(s) = b.cache.get(&key) {
         s
     } else {
-        let mut direct_out = None;
-        if let Some(bytes) = container.filter(|_| direct) {
-            let layout = root_to_spirv_layout(root);
-            match victory_shader::emit_spirv::translate_spirv(bytes, &layout) {
-                Ok((words, wave_size)) => {
-                    let ok = DIRECT_SPIRV_OK.fetch_add(1, Ordering::Relaxed) + 1;
-                    if ok == 1 || ok.is_multiple_of(200) {
-                        let fb = DIRECT_SPIRV_FALLBACK.load(Ordering::Relaxed);
-                        tracing::info!(
-                            direct_ok = ok,
-                            direct_fallback = fb,
-                            "vk: direct SPIR-V progress"
-                        );
-                    }
-                    direct_out = Some(Spirv {
-                        words,
-                        wave_size: wave_size.unwrap_or(0),
-                    });
-                }
-                Err(e) => {
-                    let fb = DIRECT_SPIRV_FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
-                    if bda {
-                        // dxil-spirv would read the heap's buffer descriptors,
-                        // which BDA mode never writes: refuse the pipeline.
-                        tracing::warn!(?stage, fallback = fb, err = %e, "vk: direct SPIR-V failed in BDA mode: pipeline refused");
-                        return Err(format!(
-                            "{stage:?}: direct SPIR-V failed in BDA records mode: {e}"
-                        ));
-                    }
-                    if fb <= 25 {
-                        tracing::info!(?stage, fallback = fb, err = %e, "vk: direct SPIR-V fallback to dxil-spirv");
-                    }
-                }
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        let layout = root_to_spirv_layout(root);
+        // Tests only: a fixture program (dxc DXIL under a stand-in container).
+        #[cfg(test)]
+        let fixture = match &source {
+            Source::Title { dxil, .. } => test_spirv::get(dxil, stage, root, target),
+            Source::Rect { .. } => None,
+        };
+        #[cfg(not(test))]
+        let fixture: Option<(Vec<u32>, Option<u32>)> = None;
+        let made = match (fixture, source) {
+            (Some(f), _) => Ok(f),
+            (None, Source::Title { container, .. }) => {
+                victory_shader::emit_spirv::translate_spirv(container, &layout)
             }
+            (None, Source::Rect { vs, ps }) => {
+                victory_shader::emit::rect_list_gs_spirv(vs, ps, &layout)
+            }
+        };
+        let (words, wave_size) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 25 {
+                    tracing::warn!(?stage, failed = n, err = %e, "vk: direct SPIR-V failed: pipeline refused");
+                }
+                return Err(format!("{stage:?} does not convert: {e}"));
+            }
+        };
+        let ok = DIRECT_SPIRV_OK.fetch_add(1, Ordering::Relaxed) + 1;
+        if ok == 1 || ok.is_multiple_of(200) {
+            tracing::info!(direct_ok = ok, "vk: direct SPIR-V progress");
         }
-        let s = if let Some(s) = direct_out {
-            s
-        } else {
-            let lib = Library::shared().map_err(|e| format!("no dxil-spirv: {e}"))?;
-            lib.convert_full(dxil, stage, root, target)
-                .map_err(|e| format!("{stage:?} does not convert: {e}"))?
+        let s = Spirv {
+            words,
+            wave_size: wave_size.unwrap_or(0),
         };
         if let Err(e) = b.cache.put(&key, &s) {
             tracing::debug!(error = %e, "vk: translation not cached");
@@ -996,8 +983,11 @@ fn prepare(
     );
     root.push_base = base;
     root.static_samplers = static_samplers(b, host)?;
-    let (spirv, hash) =
-        convert_with_container(b, Some(&shader.container), &host.dxil, stage, &root)?;
+    let source = Source::Title {
+        container: &shader.container,
+        dxil: &host.dxil,
+    };
+    let (spirv, hash) = convert(b, source, stage, &root)?;
     // T3.4: names the program for `VICTORY_VK_PIPE_STATS_FILTER`.
     if victory_vk::shader::pipeline::stats::on() {
         let name = shader.program_name();
@@ -1122,8 +1112,6 @@ impl GraphicsPso {
                 .iter()
                 .position(|p| p.stage == Stage::Pixel)
                 .map(|i| &self.translated[i].host.dxil[..]);
-            let dxil = victory_shader::emit::rect_list_gs(&vs.host.dxil, ps)
-                .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
             let base = self
                 .stages
                 .iter()
@@ -1133,7 +1121,13 @@ impl GraphicsPso {
                 .next_multiple_of(8);
             let mut root = RootLayout::for_title(&[], &[], &[], 0, true);
             root.push_base = base;
-            let (spirv, hash) = convert(b, &dxil, Stage::Geometry, &root)?;
+            // Built straight to SPIR-V; a stage that cannot be made says why.
+            let source = Source::Rect {
+                vs: &vs.host.dxil,
+                ps,
+            };
+            let (spirv, hash) = convert(b, source, Stage::Geometry, &root)
+                .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
             Ok(Prepared {
                 stage: Stage::Geometry,
                 spirv,
@@ -1209,7 +1203,7 @@ mod tests {
 
     use victory_shader::emit::{HostShader, UserData};
     use victory_shader::{HwStage, RootType};
-    use victory_vk::shader::dxil::RootViewKind;
+    use victory_vk::shader::layout::RootViewKind;
     use victory_vk::shader::pipeline::{Pipeline, StagePush};
 
     use super::*;
@@ -1218,6 +1212,36 @@ mod tests {
         Bytecode, ComputeHead, GraphicsHead, PIPELINE_IIDS, StreamDesc, create_compute,
         create_graphics, create_stream, d3d12_description, prime_translation, vk_of,
     };
+
+    // Stage 1 of the 12-11 cleanup: the translation cache keys made while dxil-spirv was a
+    // route (`C:/victory-cache/vk-w21a-fctrl` and its kin) must still hit, so the revision
+    // string is what the direct route built then, character for character.
+    #[test]
+    fn vk_cpu_the_cache_revision_is_the_one_the_warm_cache_was_made_with() {
+        let options = victory_shader::emit_spirv::options::options_key();
+        assert_eq!(
+            revision(false),
+            format!(
+                "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1 extra=19,52,56 direct-spv-v12{options}"
+            )
+        );
+        assert_eq!(
+            revision(true),
+            format!(
+                "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1 extra=19,52,56 direct-spv-v12 bda-rec-v2{options}"
+            )
+        );
+    }
+
+    // The rectangle stage's key hashes its two programs, each length-prefixed, and nothing
+    // that a title program's key could equal.
+    #[test]
+    fn vk_cpu_a_rectangle_stage_key_program_follows_its_inputs() {
+        let a = rect_key_program(b"vs", Some(b"ps"));
+        assert_ne!(a, rect_key_program(b"vs", None));
+        assert_ne!(a, rect_key_program(b"vsp", Some(b"s")));
+        assert!(a.starts_with(b"rect-list-gs-spv/1"));
+    }
 
     // --- fixtures ----------------------------------------------------------------------------
 
@@ -1236,7 +1260,7 @@ mod tests {
     //       { return float4(asfloat(ud.x), 0.5, 0.0, 1.0); }
     //
     // The user data is the b0 of space 0 and the root UAV the u0 of space 1: the binding model
-    // of `victory_vk::shader::dxil`.
+    // of `victory_vk::shader::layout`.
     /// 3056 bytes.
     const CS_DXIL: &str = "\
         445842434567a6a41924b315c8add7571c69b7dd01000000f00b0000070000003c0000004c0000005c0000006c000000\

@@ -1,9 +1,10 @@
-//! vk_shader: DXIL -> SPIR-V ([`dxil`]), reflection ([`reflect`]), the
+//! vk_shader: the binding model and its types ([`layout`]; the SPIR-V comes
+//! from victory-shader's direct emitter), reflection ([`reflect`]), the
 //! translation cache ([`cache`]), pipelines and the compile pool
 //! ([`pipeline`]).
 
 pub mod cache;
-pub mod dxil;
+pub mod layout;
 pub mod pipeline;
 pub mod reflect;
 #[cfg(test)]

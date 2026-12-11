@@ -6,7 +6,7 @@
 //!
 //! Both host paths lower through here (`translate`, and `emit_spirv::translate_spirv`, which
 //! runs the same lowering and writes its module as SPIR-V), so one switch covers DXIL and the
-//! direct SPIR-V path (`VICTORY_VK_DIRECT_SPIRV=1`). With the switch off nothing is emitted
+//! direct SPIR-V path (the vk backend's only one). With the switch off nothing is emitted
 //! and [`settings_key`] is empty: the translation and the cache keys are those of a build
 //! without it (unset and `=0` alike). On, [`settings_key`] goes into
 //! [`crate::emit::translation_settings`], which the host's shader cache keys on

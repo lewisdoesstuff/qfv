@@ -10,7 +10,7 @@
 /// #extension GL_KHR_shader_subgroup_basic : require
 /// layout(local_size_x = 64) in;
 /// layout(buffer_reference, std430) buffer Out { uint w[]; };
-/// // dxil-spirv's push block: one root UAV address, then two user-data words.
+/// // the binding model's push block: one root UAV address, then two user-data words.
 /// layout(push_constant) uniform P { uint64_t out_addr; uint a; uint b; } p;
 /// void main() {
 ///     Out o = Out(p.out_addr);

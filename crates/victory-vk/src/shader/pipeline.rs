@@ -4,7 +4,7 @@
 //! the compile pool that makes them off the title's threads.
 //!
 //! Layout is the same for every program (the binding model of
-//! [`super::dxil`]): set 0 the heap, set 1 the sampler heap (static
+//! [`super::layout`]): set 0 the heap, set 1 the sampler heap (static
 //! samplers are entries of it). The push block holds, for each stage, that
 //! stage's root views (u64 each) then its user data, at the stage's
 //! `RootLayout::push_base` (review D2: VS/MS, GS and PS each have their
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use ash::vk::{self, Handle};
 
 use super::cache::Cache;
-use super::dxil::{RootLayout, Spirv, Stage};
+use super::layout::{RootLayout, Spirv, Stage};
 use crate::device::Device;
 use crate::error::{Error, Result};
 
@@ -508,7 +508,7 @@ pub struct Pipeline {
     /// Bytes of the whole push block (the layout's size). The recorder
     /// pushes all of it each time: root view addresses and user data where
     /// [`StagePush`] says, **zeros everywhere else**. A stage's static base
-    /// word (`RootLayout::static_base_at`, dxil.rs) is one of those zeros.
+    /// word (`RootLayout::static_base_at`, layout.rs) is one of those zeros.
     pub push_bytes: u32,
     /// D3: any stage of the program reads a bounded root view, so the draw or
     /// dispatch runs with robustBufferAccess2 (`robustness(true)` on that
@@ -541,7 +541,7 @@ impl Layouts {
     /// samplers included) and set 2 (the bounded root views, D3): pass
     /// `heap.set_layout`, `samplers.set_layout` and
     /// `heap.root_views.set_layout`. No layout is made until asked for.
-    /// Owner: vk-lead (with the multi-stage remap, dxil.rs).
+    /// Owner: vk-lead (with the multi-stage remap, layout.rs).
     pub fn new(
         dev: &Device,
         heap: vk::DescriptorSetLayout,
@@ -2743,7 +2743,7 @@ mod hurry_tests {
 mod tests {
     use super::*;
     use crate::desc::{Heap, SamplerHeap};
-    use crate::shader::dxil::RootViewKind;
+    use crate::shader::layout::RootViewKind;
     use crate::shader::test_shaders::{POOL_ADD, TRI_FRAG, TRI_VERT};
     use crate::testkit::Kit;
 
@@ -2891,7 +2891,7 @@ mod tests {
 
     #[test]
     fn vk_gpu_compute_through_the_pool_runs_with_its_push_block() {
-        // The pool's compute pipeline runs a program in dxil-spirv's push layout
+        // The pool's compute pipeline runs a program in the binding model's push layout
         // (a root UAV address, two user words); wave 64 is refused on a card
         // whose subgroups are smaller, and made where they reach it.
         let Some(k) = Kit::for_test() else { return };

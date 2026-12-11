@@ -9,7 +9,7 @@
 /// #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 /// layout(local_size_x = 1) in;
 /// layout(buffer_reference, std430, buffer_reference_align = 4) buffer C { uint n; };
-/// // dxil-spirv's push block: one root UAV address. Each workgroup counts itself.
+/// // the binding model's push block: one root UAV address. Each workgroup counts itself.
 /// layout(push_constant) uniform P { uint64_t counter; } p;
 /// void main() {
 ///     atomicAdd(C(p.counter).n, 1u);

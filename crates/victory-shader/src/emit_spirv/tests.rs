@@ -1713,7 +1713,7 @@ fn emit_texture_sample() {
 
 #[test]
 fn vk_gpu_direct_spirv_runs_on_nvidia() {
-    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::shader::layout::{RootLayout, RootViewKind};
     use victory_vk::testkit::Kit;
 
     let Some(kit) = Kit::for_test() else {
@@ -1742,7 +1742,7 @@ fn vk_gpu_direct_spirv_runs_on_nvidia() {
 #[test]
 #[ignore]
 fn corpus_check_eaaf3a4f() {
-    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::shader::layout::{RootLayout, RootViewKind};
     use victory_vk::testkit::Kit;
 
     let hashes = [
@@ -1813,7 +1813,7 @@ fn corpus_check_eaaf3a4f() {
 #[ignore]
 fn corpus_sweep_200() {
     use std::collections::BTreeMap;
-    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::shader::layout::{RootLayout, RootViewKind};
     use victory_vk::testkit::Kit;
 
     let kit = Kit::for_test();
@@ -2504,7 +2504,7 @@ fn validator_requires_ray_query_capability_and_extension() {
 #[ignore]
 fn hot_shader_report() {
     use std::collections::BTreeMap;
-    use victory_vk::shader::dxil::{RootLayout, RootViewKind};
+    use victory_vk::shader::layout::{RootLayout, RootViewKind};
 
     let Ok(list) = std::env::var("VICTORY_HOT_CONTAINERS") else {
         return;

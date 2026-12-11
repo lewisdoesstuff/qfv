@@ -4,8 +4,9 @@
 //! (`VICTORY_SHADER_TEST_BACKEND=vk` in victory-shader's tests).
 //!
 //! This is the compute half of the backend's binding model, in small:
-//! - the program: DXIL -> dxil-spirv ([`crate::shader::dxil`]) -> compute
-//!   pipeline with descriptor-buffer set layouts;
+//! - the program: SPIR-V words that follow [`crate::shader::layout`]'s binding
+//!   model (from victory-shader's direct emitter, or assembled by the test)
+//!   -> compute pipeline with descriptor-buffer set layouts;
 //! - the view heap: one mutable descriptor array (set 0, binding 0) in a
 //!   host-visible descriptor buffer, written with `vkGetDescriptorEXT`;
 //! - root views: device addresses, then user data, in the push block.
@@ -15,7 +16,7 @@
 use ash::vk;
 
 use crate::device::{Buf, Device, Options};
-use crate::shader::dxil::{HEAP_SET, Library, RootLayout, Stage, Target};
+use crate::shader::layout::{HEAP_SET, RootLayout};
 use crate::shader::reflect;
 
 /// A view at a heap index.
@@ -78,8 +79,6 @@ pub struct Program {
 
 pub struct Kit {
     pub dev: Device,
-    lib: &'static Library,
-    target: Target,
     props: vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static>,
     /// The card's subgroup sizes (min, max).
     subgroups: (u32, u32),
@@ -177,7 +176,7 @@ impl Kit {
             .map_err(|e| format!("vkCreateShaderModule: {e:?}"))
     }
 
-    /// The card and dxil-spirv. Refuses outside gpu-test.sh.
+    /// The card. Refuses outside gpu-test.sh.
     pub fn new() -> Result<Kit, String> {
         if !std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1") {
             return Err(
@@ -185,7 +184,6 @@ impl Kit {
                     .into(),
             );
         }
-        let lib = Library::shared()?;
         let dev = Device::new(Options { heap: false })?;
         let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
@@ -201,8 +199,6 @@ impl Kit {
         let subgroups = (v13.min_subgroup_size, v13.max_subgroup_size);
         Ok(Kit {
             dev,
-            lib,
-            target: Target::default(),
             props,
             subgroups,
             lock: std::sync::Mutex::new(()),
@@ -225,15 +221,7 @@ impl Kit {
         .unwrap_or(16) as u64
     }
 
-    /// Translates `dxil` and makes its pipeline.
-    pub fn compute(&self, dxil: &[u8], root: &RootLayout) -> Result<Program, String> {
-        let s = self
-            .lib
-            .convert_full(dxil, Stage::Compute, root, &self.target)?;
-        self.compute_waved(&s.words, root, s.wave_size)
-    }
-
-    /// A pipeline from SPIR-V words that follow [`crate::shader::dxil`]'s binding model.
+    /// A pipeline from SPIR-V words that follow [`crate::shader::layout`]'s binding model.
     pub fn compute_spirv(&self, words: &[u32], root: &RootLayout) -> Result<Program, String> {
         self.compute_waved(words, root, 0)
     }

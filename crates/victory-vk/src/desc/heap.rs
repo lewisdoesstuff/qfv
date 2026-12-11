@@ -198,7 +198,7 @@ pub struct HeapAddrs {
 }
 
 /// The bounded root views' set layout (D3, main 12-02; set
-/// [`crate::shader::dxil::ROOT_VIEW_SET`]): `ROOT_VIEW_BINDINGS` storage
+/// [`crate::shader::layout::ROOT_VIEW_SET`]): `ROOT_VIEW_BINDINGS` storage
 /// buffers, binding `i` = root descriptor index `i`. What a recorder needs to
 /// write one set (`Copy`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,7 +206,7 @@ pub struct RootViewLayout {
     /// Bytes of one set (`vkGetDescriptorSetLayoutSizeEXT`).
     pub size: u64,
     /// Each binding's offset in a set.
-    pub offsets: [u64; crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+    pub offsets: [u64; crate::shader::layout::ROOT_VIEW_BINDINGS as usize],
     /// Bytes of a storage-buffer descriptor.
     pub desc_size: usize,
     /// `descriptorBufferOffsetAlignment`: a set's offset in its buffer.
@@ -251,7 +251,7 @@ pub struct RootViewSet {
 
 impl RootViewSet {
     pub fn new(dev: &Device) -> Result<RootViewSet> {
-        use crate::shader::dxil::ROOT_VIEW_BINDINGS;
+        use crate::shader::layout::ROOT_VIEW_BINDINGS;
         let d = &dev.device;
         let dbuf = dev
             .dbuf
@@ -953,7 +953,7 @@ pub fn texel_array() -> bool {
 }
 
 /// Whether the heap's constant buffers are storage-buffer descriptors, read
-/// by shaders as SSBOs (dxil-spirv's bindless CBV SSBO emulation). On by
+/// by shaders as SSBOs (the bindless CBV SSBO emulation). On by
 /// default (Stage 0 cleanup, runs 2072..2089); `VICTORY_VK_CBV_SSBO=0` is the
 /// A/B. The console takes a constant buffer on 16 bytes;
 /// a uniform-buffer descriptor needs minUniformBufferOffsetAlignment (64 on

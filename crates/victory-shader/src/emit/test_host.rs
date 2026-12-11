@@ -1,29 +1,33 @@
 //! The card the translator's compute suites (valu, wave64, compute pairs)
-//! run on, behind one interface: D3D12 through [`super::host`] (Windows, as
-//! before) or Vulkan through victory-vk's test kit (DXIL -> dxil-spirv), when
-//! `VICTORY_SHADER_TEST_BACKEND=vk` and always on Linux (t3's card). The
-//! types mirror `host::{Dispatch, Root, View, Stride}` without D3D12 ones, so
-//! the suites build on both platforms.
+//! run on: D3D12 through [`super::host`] (Windows). They ran on Vulkan too, by
+//! way of victory-vk's test kit and dxil-spirv (`VICTORY_SHADER_TEST_BACKEND=vk`,
+//! and always on Linux, t3's card); that route went with dxil-spirv (stage 1
+//! of the 12-11 cleanup), so `TestHost::new` now says no under Vulkan and the
+//! suites skip. Vulkan coverage of the lowered programs is the direct
+//! emitter's own suites (`emit_spirv::tests`, and `valu_tests`'
+//! `..._on_the_direct_path`), which run the SPIR-V on the test kit.
+//!
+//! The types mirror `host::{Dispatch, Root, View, Stride}` without D3D12 ones,
+//! so the suites build on both platforms.
 //!
 //! Card tests still run only through a GPU lock (`VICTORY_GPU_LOCK=1`:
 //! gpu-test.sh here, t3-gpu-test.sh on t3).
+// Off Windows nothing reads what the D3D12 dispatch reads (the suites skip there).
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use super::HostShader;
 
-/// A typed buffer format: DXGI code (for D3D12) and VkFormat (for Vulkan).
+/// A typed buffer format (a DXGI code, for D3D12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub dxgi: i32,
-    pub vk: i32,
 }
 
 impl Format {
-    pub const R16G16B16A16_UINT: Format = Format { dxgi: 12, vk: 95 };
-    pub const R16G16B16A16_FLOAT: Format = Format { dxgi: 10, vk: 97 };
-    pub const R16_UINT: Format = Format { dxgi: 57, vk: 74 };
-    pub const R32_UINT: Format = Format { dxgi: 42, vk: 98 };
-    pub const R32_FLOAT: Format = Format { dxgi: 41, vk: 100 };
-    pub const R32G32B32A32_FLOAT: Format = Format { dxgi: 2, vk: 109 };
+    pub const R16G16B16A16_UINT: Format = Format { dxgi: 12 };
+    pub const R16_UINT: Format = Format { dxgi: 57 };
+    pub const R32_UINT: Format = Format { dxgi: 42 };
+    pub const R32_FLOAT: Format = Format { dxgi: 41 };
 }
 
 #[derive(Clone, Copy)]
@@ -67,10 +71,13 @@ pub struct Dispatch<'a> {
     pub groups: [u32; 3],
 }
 
+/// The host the suites run on: D3D12 (Windows). Off Windows there is none
+/// (`new` says so, and no value of the type is made).
 pub enum TestHost {
     #[cfg(windows)]
     D3d(super::host::Host),
-    Vk(&'static victory_vk::testkit::Kit),
+    #[cfg(not(windows))]
+    Absent,
 }
 
 pub enum TestPipeline {
@@ -79,7 +86,8 @@ pub enum TestPipeline {
         windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
         windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
     ),
-    Vk(victory_vk::testkit::Program),
+    #[cfg(not(windows))]
+    Absent,
 }
 
 /// Placeholder second half of `compute_pipeline`'s pair (the suites destructure `(root, pso)`).
@@ -89,11 +97,11 @@ fn vulkan() -> bool {
     cfg!(not(windows)) || std::env::var("VICTORY_SHADER_TEST_BACKEND").is_ok_and(|v| v == "vk")
 }
 
-/// The root layout dxil-spirv translates `s` for: user data, then root views
-/// by (slot, kind), as `host::root_signature_for` orders them.
-pub fn root_layout(s: &HostShader) -> victory_vk::shader::dxil::RootLayout {
+/// The root layout of `s` for the direct emitter's tests: user data, then
+/// root views by (slot, kind), as `host::root_signature_for` orders them.
+pub fn root_layout(s: &HostShader) -> victory_vk::shader::layout::RootLayout {
     // Unbounded until WP-21 writes the set-2 descriptors (D3).
-    victory_vk::shader::dxil::RootLayout::for_title(
+    victory_vk::shader::layout::RootLayout::for_title(
         &s.root_cbvs,
         &s.root_srvs,
         &s.root_uavs,
@@ -103,33 +111,38 @@ pub fn root_layout(s: &HostShader) -> victory_vk::shader::dxil::RootLayout {
 }
 
 impl TestHost {
-    /// `warp`: D3D12's software adapter (none under Vulkan).
+    /// `warp`: D3D12's software adapter. `Err` under Vulkan (see the module
+    /// doc) and off Windows: the suites then skip.
     pub fn new(warp: bool) -> Result<TestHost, String> {
         if vulkan() {
-            if warp {
-                return Err("no WARP under Vulkan".into());
-            }
-            return victory_vk::testkit::Kit::shared()
-                .map(TestHost::Vk)
-                .inspect_err(|e| eprintln!("Vulkan test kit: {e}"));
+            let why = "no Vulkan host for the DXIL-lowered suites (dxil-spirv is gone): \
+                       the direct emitter's suites cover Vulkan"
+                .to_string();
+            eprintln!("test host: {why}");
+            return Err(why);
         }
         #[cfg(windows)]
         {
             super::host::Host::new(warp).map(TestHost::D3d)
         }
         #[cfg(not(windows))]
-        unreachable!()
+        {
+            let _ = warp;
+            Err("no D3D12 host off Windows".to_string())
+        }
     }
 
     pub fn compute_pipeline(&self, cs: &HostShader) -> Result<(TestPipeline, NoPso), String> {
-        match self {
-            #[cfg(windows)]
-            TestHost::D3d(h) => h
-                .compute_pipeline(cs)
-                .map(|(r, p)| (TestPipeline::D3d(r, p), NoPso)),
-            TestHost::Vk(k) => k
-                .compute(&cs.dxil, &root_layout(cs))
-                .map(|p| (TestPipeline::Vk(p), NoPso)),
+        #[cfg(windows)]
+        {
+            let TestHost::D3d(h) = self;
+            h.compute_pipeline(cs)
+                .map(|(r, p)| (TestPipeline::D3d(r, p), NoPso))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (self, cs);
+            Err("no D3D12 host off Windows".to_string())
         }
     }
 
@@ -139,74 +152,17 @@ impl TestHost {
         _pso: &NoPso,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
-        match (self, pipe) {
-            #[cfg(windows)]
-            (TestHost::D3d(h), TestPipeline::D3d(root, pso)) => d3d_dispatch(h, root, pso, d),
-            (TestHost::Vk(k), TestPipeline::Vk(p)) => vk_dispatch(k, p, d),
-            #[allow(unreachable_patterns)]
-            _ => Err("pipeline from another host".into()),
+        #[cfg(windows)]
+        {
+            let (TestHost::D3d(h), TestPipeline::D3d(root, pso)) = (self, pipe);
+            d3d_dispatch(h, root, pso, d)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (self, pipe, d);
+            Err("no D3D12 host off Windows".to_string())
         }
     }
-}
-
-fn vk_dispatch(
-    k: &victory_vk::testkit::Kit,
-    p: &victory_vk::testkit::Program,
-    d: &Dispatch,
-) -> Result<Vec<Vec<u32>>, String> {
-    use victory_vk::testkit::{BufferKind, TestView as V};
-    let fmt = |f: Format| ash_format(f.vk);
-    let views: Vec<V<'_>> = d
-        .views
-        .iter()
-        .map(|v| {
-            Ok(match *v {
-                View::Texture(w, h, t) => V::Texture(w, h, t),
-                View::RawUav(n) => V::RawUav(n),
-                View::RawUavPart(total, view) => V::RawUavPart { total, view },
-                View::TextureUav(w, h) => V::TextureUav(w, h),
-                View::UintTextureUav(w, h) => V::UintTextureUav(w, h),
-                View::HalfUav(n) => V::TypedUav {
-                    format: fmt(Format::R16G16B16A16_FLOAT),
-                    bytes: 8,
-                    elements: n,
-                },
-                View::HalfUintUav(n) => V::TypedUav {
-                    format: fmt(Format::R16G16B16A16_UINT),
-                    bytes: 8,
-                    elements: n,
-                },
-                View::Cbv(data) => V::Cbv(data),
-                View::Buffer { data, stride } => V::Buffer {
-                    data,
-                    kind: match stride {
-                        Stride::Raw => BufferKind::Raw,
-                        Stride::Structured(s) => BufferKind::Structured(s),
-                        Stride::Typed => BufferKind::Typed(fmt(Format::R32G32B32A32_FLOAT), 16),
-                        Stride::Format(f, b) => BufferKind::Typed(fmt(f), b),
-                    },
-                },
-                View::Cube(..) | View::CubeLevels(..) => {
-                    return Err("cube views are not in the Vulkan test kit yet".to_string());
-                }
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let mut user = Vec::new();
-    let mut root_views = Vec::new();
-    for (index, r) in &d.roots {
-        match r {
-            Root::Constants(c) if *index == 0 => user = c.clone(),
-            Root::View { data, .. } => root_views.push(data.clone()),
-            Root::Table { .. } => {}
-            Root::Constants(_) => return Err(format!("root constants at parameter {index}")),
-        }
-    }
-    k.dispatch(p, &views, &root_views, &user, d.groups)
-}
-
-fn ash_format(raw: i32) -> victory_vk::Format {
-    victory_vk::Format::from_raw(raw)
 }
 
 #[cfg(windows)]

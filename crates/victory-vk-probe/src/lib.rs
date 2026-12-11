@@ -1,7 +1,8 @@
 //! M0 go/no-go probes for a Vulkan backend on this PC's card
 //! (redesign/major-redesign-plan-2026-12-02.md §5 Stage 0 and §8; results in
 //! victory-notes/vk/M0-2026-12-02.md). No game, no title data in the repo:
-//! V0.2 reads SPIR-V that dxil-spirv made from the local shader cache
+//! V0.2 reads SPIR-V that was made from the local shader cache (by dxil-spirv then,
+//! by the direct emitter now)
 //! (`VK_PROBE_SPV_DIR`), outside the repository.
 //!
 //! Every probe is a `gpu_` test and opens the card, so it runs only through

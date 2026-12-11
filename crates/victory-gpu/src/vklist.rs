@@ -37,7 +37,7 @@ use victory_vk::addr::AddrTable;
 use victory_vk::backend::Backend;
 use victory_vk::desc::ViewDesc;
 use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorder};
-use victory_vk::shader::dxil::{RootLayout, RootViewKind, Stage};
+use victory_vk::shader::layout::{RootLayout, RootViewKind, Stage};
 use victory_vk::shader::pipeline::{Pipeline, Ticket};
 use victory_vk::submit::Executable;
 use victory_vk::submit::QueueKind;
@@ -6160,7 +6160,7 @@ mod tests {
     // The user data is the b0 of space 0, the root views the registers of space 1 by the title's
     // root slot (`table`: constants in slot 0, a table in slot 1, a UAV in slot 2; `bias`: an SRV
     // in slot 3 whose address bias is user data 0, a UAV in slot 2): the binding model of
-    // `victory_vk::shader::dxil`.
+    // `victory_vk::shader::layout`.
     /// 3504 bytes.
     const CS_TABLE: &str = "\
         445842433394c372457f1230c63e6b1b01d8958d01000000b00d0000070000003c0000004c0000005c0000006c000000\
