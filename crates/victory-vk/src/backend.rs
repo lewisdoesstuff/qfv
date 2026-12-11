@@ -56,9 +56,6 @@ pub struct Backend {
     /// Every card-handed address goes through it: the arena glue's
     /// unbound hook (lazy class A) and the miss counters (Q5).
     pub resolver: crate::addr::Resolver,
-    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): the record mirror, page
-    /// table and sinks the translated shaders decode records through.
-    pub bda: Option<crate::bda::BdaState>,
     pub heap: Heap,
     pub samplers: SamplerHeap,
     pub strides: StridesTable,
@@ -314,12 +311,6 @@ impl Backend {
         let dev =
             Arc::new(Device::new(crate::device::Options { heap: false }).map_err(Error::Other)?);
         log_vram(&dev, "after Device::new");
-        let bda = if crate::bda::enabled() {
-            Some(crate::bda::BdaState::new(&dev)?)
-        } else {
-            None
-        };
-        log_vram(&dev, "after BdaState::new");
         let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
         log_vram(&dev, "after SparsePool::new");
         let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
@@ -390,24 +381,19 @@ impl Backend {
         let waiter = engine.clone();
         submit.set_wait_read(Box::new(move |at, out| waiter.read_for_wait(at, out)));
         // B4 (`VICTORY_VK_GPU_DESC=1`): plain buffer descriptors written on
-        // the card, in each release's prelude. Not with BDA records (their
-        // slots carry a record the card path does not keep).
+        // the card, in each release's prelude.
         let mut heap = heap;
         if crate::desc::gpu::requested() {
-            if bda.is_some() {
-                eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 is off: BDA records are on");
-            } else {
-                match heap.enable_gpu_desc(&dev, submit.timeline_semaphores()) {
-                    Ok(true) => {
-                        if let Some(g) = heap.gpu_desc_shared() {
-                            submit.set_gpu_desc(g);
-                        }
+            match heap.enable_gpu_desc(&dev, submit.timeline_semaphores()) {
+                Ok(true) => {
+                    if let Some(g) = heap.gpu_desc_shared() {
+                        submit.set_gpu_desc(g);
                     }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "vk: VICTORY_VK_GPU_DESC=1 could not start");
-                        eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 could not start: {e}");
-                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "vk: VICTORY_VK_GPU_DESC=1 could not start");
+                    eprintln!("victory-vk: VICTORY_VK_GPU_DESC=1 could not start: {e}");
                 }
             }
         }
@@ -438,7 +424,6 @@ impl Backend {
             engine,
             addr: std::sync::RwLock::new(Arc::new(addr)),
             resolver: crate::addr::Resolver::default(),
-            bda,
             heap,
             samplers,
             strides,
@@ -477,10 +462,7 @@ impl Backend {
         let t = Arc::new(t);
         *w = t.clone();
         drop(w);
-        // Pages a removed arena of this id left behind point at the new object.
-        if let Some(bda) = &self.bda {
-            bda.arena_added(id, &t);
-        }
+        drop(t);
     }
 
     /// Forgets an arena's Vulkan object. The glue takes its homes out of the
@@ -493,9 +475,6 @@ impl Backend {
         *w = Arc::new(t);
         drop(w);
         if let Some(vk) = gone {
-            if let Some(bda) = &self.bda {
-                bda.arena_removed(id, vk.address, vk.address.saturating_add(vk.size));
-            }
             // B4: the card's page table forgets the object's pages at once.
             if let Some(g) = self.heap.gpu_desc() {
                 g.pages

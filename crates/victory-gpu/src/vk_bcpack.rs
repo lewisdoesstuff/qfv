@@ -261,7 +261,7 @@ pub fn bcpack_census_save() -> String {
             " ds_census_writes={writes} ds_census_reads={reads} ds_census_stray={stray} ds_census_allowed={allowed}"
         );
     }
-    { String::new() }
+    String::new()
 }
 
 /// The pool's figures since the last line, then the `produced` registry's
@@ -275,17 +275,14 @@ pub fn bcpack_produced_line() -> String {
         let mut line = imp::pool_line();
         if bcpack_gpu_direct() {
             let (c, bytes) = victory_vk::produced::counts();
-            let subs =
-                victory_vk::tex::GPU_DETILE_SLAB_SUBS.load(std::sync::atomic::Ordering::Relaxed);
             line += &format!(
-                " slab_in={} slab_refused={} slab_invalid={} slab_reclaimed={} slab_served={} slab_served_mb={:.0} slab_detiles={} slab_missed={} slab_waits={} slab_given_up={} slab_ready_leases={}",
+                " slab_in={} slab_refused={} slab_invalid={} slab_reclaimed={} slab_served={} slab_served_mb={:.0} slab_missed={} slab_waits={} slab_given_up={} slab_ready_leases={}",
                 c.inserted,
                 c.refused,
                 c.invalidated,
                 c.reclaimed,
                 c.served,
                 bytes as f64 / 1e6,
-                subs,
                 c.missed,
                 c.waited,
                 c.unclaimed,

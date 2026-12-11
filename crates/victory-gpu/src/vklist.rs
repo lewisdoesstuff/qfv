@@ -4939,16 +4939,8 @@ fn table_uav_texture(
 }
 
 /// The texback textures (`crate::vk_texback`) `shaders` name through table
-/// UAVs, into `back` (each once). Nothing to walk while no kind is wanted.
-fn back_uavs(
-    roots: &[Root],
-    shaders: &[Arc<crate::pipeline::Shader>],
-    back: &mut Vec<Arc<VkTexture>>,
-) {
-    back_uavs_opt(roots, shaders, back, false);
-}
-
-/// [`back_uavs`], walked as [`each_table_uav`] does with `opt`.
+/// UAVs, into `back` (each once), walked as [`each_table_uav`] does with
+/// `opt`. Nothing to walk while no kind is wanted.
 fn back_uavs_opt(
     roots: &[Root],
     shaders: &[Arc<crate::pipeline::Shader>],

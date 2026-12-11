@@ -68,19 +68,14 @@ fn buf_err(e: String) -> Error {
     Error::Other(e)
 }
 
-/// M9 (run 1662): whether the descriptor heaps (the resource heap, the
-/// sampler heap and the t255 strides table, ~67 MB that every shader reads)
-/// live in ReBAR card memory (`DEVICE_LOCAL | HOST_VISIBLE`) instead of
-/// system memory read over PCIe. On unless `VICTORY_VK_DESC_HEAP_VRAM=0`
-/// (the A/B); without ReBAR they stay in system memory either way.
-///
-/// The CPU only writes those mappings (write-combined writes are fast); its
-/// reads go to cached shadows (`Heap::shadow`, `StridesTable`'s), and the
-/// remaining mapping reads (`Heap::mapped_bytes`) are B4 diagnostics.
-pub fn desc_heap_vram() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_HEAP_VRAM").map_or(true, |v| v != "0"))
-}
+// M9 (run 1662): whether the descriptor heaps (the resource heap, the
+// sampler heap and the t255 strides table, ~67 MB that every shader reads)
+// live in ReBAR card memory (`DEVICE_LOCAL | HOST_VISIBLE`) instead of
+// system memory read over PCIe (always, when the card has ReBAR).
+//
+// The CPU only writes those mappings (write-combined writes are fast); its
+// reads go to cached shadows (`Heap::shadow`, `StridesTable`'s), and the
+// remaining mapping reads (`Heap::mapped_bytes`) are B4 diagnostics.
 
 /// The ReBAR flags (as `mem::bar`'s class C).
 const REBAR: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
@@ -100,8 +95,7 @@ fn rebar(dev: &Device) -> bool {
         .is_some_and(|t| dev.mem.memory_heaps[t.heap_index as usize].size > 256 << 20)
 }
 
-/// A descriptor heap's buffer: in ReBAR card memory when [`desc_heap_vram`]
-/// and the card has it (falling back on failure), else in `host` memory.
+/// A descriptor heap's buffer: in ReBAR card memory when the card has it (falling back on failure), else in `host` memory.
 /// The flag: whether it is card memory (counted as `vram` buffers; the
 /// caller gives it back to [`free_heap_buffer`]).
 #[track_caller]
@@ -112,13 +106,11 @@ fn heap_buffer(
     host: vk::MemoryPropertyFlags,
     what: &str,
 ) -> std::result::Result<(Buf, bool), String> {
-    let want = desc_heap_vram() && rebar(dev);
+    let want = rebar(dev);
     let mut why = if want {
         None
-    } else if desc_heap_vram() {
-        Some("no ReBAR".to_string())
     } else {
-        Some("VICTORY_VK_DESC_HEAP_VRAM=0".to_string())
+        Some("no ReBAR".to_string())
     };
     if want {
         match dev.buffer(size, usage, REBAR) {
@@ -960,8 +952,7 @@ pub fn texel_array() -> bool {
 /// NVIDIA), and VVL (run 1170) named heap CBVs on 32. A storage descriptor
 /// needs 16.
 pub fn cbv_ssbo() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_CBV_SSBO").map_or(true, |v| v != "0"))
+    true
 }
 
 /// The two texel types of the texel array's mutable list.
@@ -3097,7 +3088,7 @@ impl StridesTable {
         let bytes = crate::desc::view_table::strides_bytes();
         // M9: ReBAR when it can be; else system memory, HOST_CACHED if the
         // card has it (the CPU reads the shadow either way).
-        let (buf, vram) = if desc_heap_vram() && rebar(dev) {
+        let (buf, vram) = if rebar(dev) {
             heap_buffer(dev, bytes, usage, host, "strides table")
         } else {
             match dev.buffer(bytes, usage, host | vk::MemoryPropertyFlags::HOST_CACHED) {

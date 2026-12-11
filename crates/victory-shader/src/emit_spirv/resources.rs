@@ -15,7 +15,6 @@
 //! so no 8/16/64-bit storage capabilities are needed. Only 64-bit atomics use a separate
 //! `u64[]` view of the same binding.
 
-use super::bda_records::{self, BdaAtomic};
 use super::writer::{ImageTypeKey, spv};
 use super::{EmitCtx, HEAP_SET, HandleKind, ROOT_VIEW_SET, SpirvRootViewKind};
 use crate::emit::bitcode::{Const, Ty, TypeDef, V};
@@ -337,6 +336,21 @@ fn bda_ptr(ctx: &mut EmitCtx<'_>, addr: u32, wide: bool) -> u32 {
         .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
     let zero = ctx.w.const_u32(0);
     ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero])
+}
+
+/// `uvec4` (128-bit) load at device address `addr` with alignment `align` (4 or 16).
+fn load_uvec4_at(ctx: &mut EmitCtx<'_>, addr: u32, align: u32) -> u32 {
+    let blk_ptr_ty = ctx.ensure_bda_uvec4_ptr_ty();
+    let u32_ty = ctx.w.ty_u32();
+    let v4_ty = ctx.w.ty_vec(u32_ty, 4);
+    let leaf_ty = ctx.w.ty_ptr(spv::SC_PHYSICAL_STORAGE_BUFFER, v4_ty);
+    let blk = ctx
+        .w
+        .emit_res(spv::OP_CONVERT_U_TO_PTR, blk_ptr_ty, &[addr]);
+    let zero = ctx.w.const_u32(0);
+    let ptr = ctx.w.emit_res(spv::OP_ACCESS_CHAIN, leaf_ty, &[blk, zero]);
+    ctx.w
+        .emit_res(spv::OP_LOAD, v4_ty, &[ptr, spv::MEM_OP_ALIGNED, align])
 }
 
 /// `u32` load at `base_addr_u64 + byte_offset_u32` (4-byte aligned).
@@ -706,29 +720,13 @@ fn cbuffer_load_legacy(
                 }
             };
             let addr = bda_addr(ctx, base, row16);
-            let v = bda_records::load_uvec4_at(ctx, addr, 4);
+            let v = load_uvec4_at(ctx, addr, 4);
             let u32_ty = ctx.w.ty_u32();
             for (k, w) in words.iter_mut().enumerate() {
                 *w = ctx
                     .w
                     .emit_res(spv::OP_COMPOSITE_EXTRACT, u32_ty, &[v, k as u32]);
             }
-        }
-        // Stage 4A Phase 2: the CBV's record is decoded on the card and the
-        // row read through its address (no descriptor in the heap's set).
-        HandleKind::HeapView { index_spv, .. } if ctx.layout.bda_records => {
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            let off = match row_const {
-                Some(row) => ctx.w.const_u32(row.wrapping_mul(16)),
-                None => {
-                    let row = ctx.val(args[2])?;
-                    let u32_ty = ctx.w.ty_u32();
-                    let c16 = ctx.w.const_u32(16);
-                    ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[row, c16])
-                }
-            };
-            let row = bda_records::emit_bda_heap_load_dwords(ctx, &hdr, index_spv, off, 4, true);
-            words.copy_from_slice(&row);
         }
         HandleKind::HeapView {
             index_spv,
@@ -1047,27 +1045,6 @@ fn store_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32, value: u32) {
     }
 }
 
-/// Stage 4A Phase 2 (`layout.bda_records`): the heap slot (a `u32` id) of a raw,
-/// structured or constant buffer view, which the shader reads by decoding the
-/// slot's record and loading through its 64-bit address ([`bda_records`]), with
-/// no descriptor. `None` for anything else: a root view, a texture (kinds
-/// 1..=9) or a typed buffer (kind 10), which keep their descriptor paths.
-fn bda_heap_slot(ctx: &EmitCtx<'_>, handle: &HandleKind) -> Option<u32> {
-    if !ctx.layout.bda_records {
-        return None;
-    }
-    let HandleKind::HeapView {
-        index_spv, props, ..
-    } = handle
-    else {
-        return None;
-    };
-    match props.map(|p| p.0 & 0xFF) {
-        Some(kind) if (1..=KIND_TYPED_BUFFER).contains(&kind) => None,
-        _ => Some(*index_spv),
-    }
-}
-
 /// Props kind of a heap view (`None` props: an unannotated view is taken as raw).
 fn heap_kind(handle: &HandleKind) -> Option<(u32, bool)> {
     match handle {
@@ -1149,43 +1126,6 @@ fn buffer_load(
 
     let byte = byte_offset(ctx, &handle, args[2], args[3])?;
     let wpe = elem.words();
-    if let Some(slot) = bda_heap_slot(ctx, &handle) {
-        // Stage 4A Phase 2: the dwords through the slot's record, each exact
-        // (0 where out of range or unmapped), one record decode for all.
-        if mask != 0 {
-            let first_comp = mask.trailing_zeros();
-            let last_comp = 31 - mask.leading_zeros();
-            let span_comps = last_comp - first_comp + 1;
-            let start_byte = iadd_const(ctx, byte, first_comp * wpe * 4);
-            let mut word_mask = 0u32;
-            for c in first_comp..=last_comp {
-                if mask >> c & 1 != 0 {
-                    let rel = (c - first_comp) * wpe;
-                    for k in 0..wpe {
-                        word_mask |= 1u32 << (rel + k);
-                    }
-                }
-            }
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            let words = bda_records::emit_bda_heap_load_words_masked(
-                ctx,
-                &hdr,
-                slot,
-                start_byte,
-                span_comps * wpe,
-                word_mask,
-            );
-            for c in first_comp..=last_comp {
-                if mask >> c & 1 != 0 {
-                    let rel = ((c - first_comp) * wpe) as usize;
-                    let w = &words[rel..rel + wpe as usize];
-                    parts[c as usize] = pack_elem(ctx, elem, w);
-                }
-            }
-        }
-        parts[4] = ctx.w.const_u32(0);
-        return Ok(ctx.w.emit_res(spv::OP_COMPOSITE_CONSTRUCT, ret_spv, &parts));
-    }
     let access = begin_access(ctx, &handle, byte, false, fname)?;
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
@@ -1239,32 +1179,6 @@ fn buffer_store(ctx: &mut EmitCtx<'_>, fname: &str, args: &[V]) -> Result<(), St
 
     let byte = byte_offset(ctx, &handle, args[2], args[3])?;
     let wpe = elem.words();
-    if let Some(slot) = bda_heap_slot(ctx, &handle) {
-        // Stage 4A Phase 2: the dwords through the slot's record; the ones
-        // out of range or unmapped are dropped (they land on the sink page).
-        let mut dwords: Vec<(u32, u32)> = Vec::with_capacity(8);
-        for c in 0..4u32 {
-            if mask >> c & 1 == 0 {
-                continue;
-            }
-            let v = ctx.val(vals[c as usize])?;
-            for (k, w) in unpack_elem(ctx, elem, v).into_iter().enumerate() {
-                dwords.push((c * wpe + k as u32, w));
-            }
-        }
-        if !dwords.is_empty() {
-            let first = dwords.iter().map(|&(i, _)| i).min().unwrap_or(0);
-            let start_byte = iadd_const(ctx, byte, first * 4);
-            if first > 0 {
-                for (i, _) in &mut dwords {
-                    *i -= first;
-                }
-            }
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            bda_records::emit_bda_heap_store_words(ctx, &hdr, slot, start_byte, &dwords);
-        }
-        return Ok(());
-    }
     let access = begin_access(ctx, &handle, byte, false, fname)?;
     for c in 0..4u32 {
         if mask >> c & 1 == 0 {
@@ -1333,26 +1247,6 @@ fn buffer_atomic(
         (args[3], args[4])
     };
     let byte = byte_offset(ctx, &handle, c0, c1)?;
-    if let Some(slot) = bda_heap_slot(ctx, &handle) {
-        // Stage 4A Phase 2: the atomic through the slot's record; invalid
-        // ones run on the sink page and yield 0.
-        let id = if compare {
-            let cmp = ctx.val(args[5])?;
-            let new = ctx.val(args[6])?;
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            bda_records::emit_bda_heap_cmpxchg(ctx, &hdr, slot, byte, cmp, new, wide)
-        } else {
-            let code = ctx
-                .const_u32_val(args[2])
-                .ok_or_else(|| format!("`{fname}`: atomic op code is not constant"))?;
-            let op = BdaAtomic::from_dx(code)
-                .ok_or_else(|| format!("`{fname}`: unknown atomic op code {code}"))?;
-            let value = ctx.val(args[6])?;
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            bda_records::emit_bda_heap_atomic(ctx, &hdr, slot, byte, op, value, wide)
-        };
-        return Ok(Some(Some(id)));
-    }
     let access = begin_access(ctx, &handle, byte, wide, fname)?;
     // (P3: an atomic on a bounded view keeps its stage robust)
     if matches!(access, Access::Ssbo { bounded: true, .. }) {
@@ -1435,18 +1329,6 @@ fn buffer_get_dimensions(
             let dwords = ctx.w.emit_res(OP_ARRAY_LENGTH, u32_ty, &[var, 0]);
             let c4 = ctx.w.const_u32(4);
             ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[dwords, c4])
-        }
-        // Stage 4A Phase 2: the view's bytes are in its record (0 if it does
-        // not decode, as a null view's size is).
-        HandleKind::HeapView { index_spv, .. } if ctx.layout.bda_records => {
-            let hdr = bda_records::emit_load_bda_header(ctx)?;
-            let view = bda_records::emit_decode_heap_record(ctx, hdr.heap_base, index_spv, false);
-            if stride > 1 {
-                let sc = ctx.w.const_u32(stride);
-                ctx.w.emit_res(spv::OP_U_DIV, u32_ty, &[view.size, sc])
-            } else {
-                view.size
-            }
         }
         HandleKind::HeapView {
             index_spv,

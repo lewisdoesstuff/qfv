@@ -10,7 +10,6 @@
 //! - Push constants at `push_base`: `[u64 address; root_views][u32; user_data]` (+ optional 0 word)
 
 pub mod alu;
-pub mod bda_records;
 mod cfg;
 /// T3.4 P2/P3 switches and their cache key.
 pub mod options;
@@ -58,13 +57,11 @@ pub struct SpirvLayout {
     pub static_samplers: Vec<(u32, u32)>,
     /// Bitmask: bit `i` set => root view `i` (SRV/UAV) uses bounded SSBO at set 2 binding `i`.
     pub bounded: u32,
-    /// Stage 4A Phase 2: decode buffer/CBV records directly on GPU via 64-bit BDA.
-    pub bda_records: bool,
     /// Set 0 binding for sampled/storage textures (`IMAGE_BINDING = 2` when `image_array()` is on, else 0).
     pub image_binding: u32,
     /// Set 0 binding for typed texel buffers (`TEXEL_BINDING = 1` when `texel_array()` is on, else 0).
     pub texel_binding: u32,
-    /// When true (and `!bda_records`), heap CBVs are read as SSBOs (`VICTORY_VK_CBV_SSBO=1`).
+    /// When true heap CBVs are read as SSBOs (`VICTORY_VK_CBV_SSBO=1`).
     pub cbv_ssbo: bool,
     /// Non-zero clamp ceiling for resource-heap indices (`NULL_VIEW_SLOT = 1_245_184`).
     pub view_heap_limit: u32,
@@ -120,10 +117,6 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) cur_label: u32,
     /// Current `bitcode::Block` index being emitted (for dominator-scoped CSE).
     pub(crate) cur_blk: usize,
-    /// Dominator-tree Euler-tour timestamps from `StructuredCfg`.
-    pub(crate) dom_reached: Vec<bool>,
-    pub(crate) dom_tin: Vec<usize>,
-    pub(crate) dom_tout: Vec<usize>,
     /// Maps `bitcode::V` -> SPIR-V result ID.
     pub(crate) vals: HashMap<V, u32>,
     /// Maps `dx.types.Handle` SSA value -> `HandleKind`.
@@ -178,13 +171,6 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) bda_u64_ptr_ty: Option<u32>,
     /// PhysicalStorageBuffer pointer to `Block { uvec4 }`.
     pub(crate) bda_uvec4_ptr_ty: Option<u32>,
-    /// Stage 4A Phase 2: the BDA record header's `u64` ids, hoisted once into
-    /// `fn_prologue` (`bda_records::emit_load_bda_header`).
-    pub(crate) bda_hdr: Option<bda_records::BdaHeader>,
-    /// Dominator-scoped CSE for decoded BDA heap records keyed by `slot_u32` ID.
-    pub(crate) bda_decoded: HashMap<u32, Vec<(usize, bda_records::DecodedIds)>>,
-    /// Dominator-scoped CSE for BDA page-table lookups keyed by `page_u64` ID.
-    pub(crate) bda_pages: HashMap<u32, Vec<(usize, (u32, u32))>>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -312,11 +298,6 @@ impl<'a> EmitCtx<'a> {
         let base = self.layout.push_base / 4 + self.layout.root_views.len() as u32 * 2;
         let extra = u32::from(!self.layout.static_samplers.is_empty());
         let words = base + self.layout.user_data_words + extra;
-        if self.layout.bda_records {
-            // The header pointer (`u64`) sits after the stage's words, on an
-            // even word (the host's `RootLayout::push_bytes` counts the same).
-            return (bda_records::bda_header_push_word(self) + 2).clamp(1, 64);
-        }
         words.clamp(1, 64)
     }
 
@@ -337,18 +318,6 @@ impl<'a> EmitCtx<'a> {
         let var = self.w.global_var(ptr_ty, spv::SC_PUSH_CONSTANT, None);
         self.push_var = Some(var);
         var
-    }
-
-    /// True iff bitcode block `a` dominates bitcode block `b`.
-    #[inline]
-    pub(crate) fn dominates(&self, a: usize, b: usize) -> bool {
-        a == b
-            || (a < self.dom_reached.len()
-                && b < self.dom_reached.len()
-                && self.dom_reached[a]
-                && self.dom_reached[b]
-                && self.dom_tin[a] <= self.dom_tin[b]
-                && self.dom_tin[b] <= self.dom_tout[a])
     }
 
     /// Runs `f` with SPIR-V emission redirected to `main`'s entry-block prologue
@@ -466,9 +435,6 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         block_labels,
         cur_label: 0,
         cur_blk: sc.entry,
-        dom_reached: sc.dom_reached,
-        dom_tin: sc.dom_tin,
-        dom_tout: sc.dom_tout,
         vals: HashMap::new(),
         handles: HashMap::new(),
         globals: HashMap::new(),
@@ -495,9 +461,6 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         bda_u32_ptr_ty: None,
         bda_u64_ptr_ty: None,
         bda_uvec4_ptr_ty: None,
-        bda_hdr: None,
-        bda_decoded: HashMap::new(),
-        bda_pages: HashMap::new(),
     };
 
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).

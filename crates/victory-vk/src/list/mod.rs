@@ -147,16 +147,10 @@ const SRC_FULL: u8 = 4;
 /// The alias discard barriers themselves are never narrowed.
 #[inline]
 pub fn barrier_opt_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_VK_BARRIER_OPT").as_deref() != Ok("0");
-        tracing::info!(on, "vk VICTORY_VK_BARRIER_OPT (barrier narrowing)");
-        on
-    })
+    true
 }
 
-/// T2.6b deferred value writes, on when [`barrier_opt_on`] and not
-/// `VICTORY_VK_VALUE_DEFER=0`. A title `WriteValue32/64` stores "after the
+/// T2.6b deferred value writes (always on). A title `WriteValue32/64` stores "after the
 /// work before it": a later store is always allowed, so
 /// [`Recorder::write_value_buf`] queues the store instead of draining the
 /// card (`ALL_COMMANDS` pre-barrier, render pass broken) at every marker.
@@ -168,12 +162,7 @@ pub fn barrier_opt_on() -> bool {
 /// (`WriteBufferImmediate` needs `COPY_DEST` and a transition after).
 #[inline]
 pub fn value_defer_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = barrier_opt_on() && std::env::var("VICTORY_VK_VALUE_DEFER").as_deref() != Ok("0");
-        tracing::info!(on, "vk VICTORY_VK_VALUE_DEFER (deferred value writes)");
-        on
-    })
+    true
 }
 
 /// T2.6c, on unless `VICTORY_VK_BARRIER_NARROW=0` (run 1762: ~80 value
@@ -1420,13 +1409,10 @@ impl Resets {
         a.begun = None;
         // Main 12-03 (run 1194's driver report: 1.1-1.4 GB of command
         // memory in system memory, 118 MB on the card):
-        // `VICTORY_VK_CMD_RELEASE=1` gives the pool's memory back at each
-        // reset, to see whether NVIDIA's driver returns it.
-        static RELEASE: OnceLock<bool> = OnceLock::new();
+        // the pool's memory goes back at each reset (always, now: the
+        // profile's `VICTORY_VK_CMD_RELEASE=1`).
         let release = match self.mode {
-            CmdPoolMode::Default => *RELEASE
-                .get_or_init(|| std::env::var("VICTORY_VK_CMD_RELEASE").is_ok_and(|v| v == "1")),
-            CmdPoolMode::Release => true,
+            CmdPoolMode::Default | CmdPoolMode::Release => true,
             // T1.3: the memory goes back only after a big recording (its
             // buffers or calls) and on every 64th reuse; otherwise the
             // driver keeps it for the next recording.
@@ -2199,14 +2185,12 @@ fn hoist_mesh_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_HOIST_MESH").as_deref() != Ok("0"))
 }
 
-/// `VICTORY_VK_HOIST_RANGES=0`: every dispatch makes later indirect clamps
-/// inline (the old `may_write` rule); by default only declared GPU writes
-/// that touch the call's args or count pages (and writers that can't be
-/// resolved) do.
+/// Only declared GPU writes that touch the call's args or count pages (and
+/// writers that can't be resolved) make later indirect clamps inline (the
+/// old `may_write` rule made every dispatch do): always on.
 #[inline]
 fn hoist_ranges_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_HOIST_RANGES").as_deref() != Ok("0"))
+    true
 }
 
 /// A 1024-bit Bloom filter over the 64 KiB title pages the list has declared
@@ -3678,12 +3662,6 @@ impl Recorder {
             let user = base + views * 8;
             for (i, w) in part.words[..words].iter().enumerate() {
                 block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
-            }
-            // Stage 4A Phase 2: the record header's device address.
-            if let Some(at) = sp.header_offset()
-                && at + 8 <= size
-            {
-                block[at..at + 8].copy_from_slice(&crate::bda::header_address().to_le_bytes());
             }
         }
         // SAFETY: recording; `p.layout` has one `ALL` range of at least

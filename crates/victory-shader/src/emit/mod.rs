@@ -1987,6 +1987,8 @@ mod tests {
             "VICTORY_SHADER_OVERRIDES",
             // Wave 13B: ` nan-scrub=1` when on (`lower::nan_scrub::settings_key`).
             "VICTORY_SHADER_NAN_SCRUB",
+            // Wave 21A: ` fctrl=<mask>` when not the default (`emit_spirv::options_key`).
+            "VICTORY_SHADER_W21A_FCTRL",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[

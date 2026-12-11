@@ -11,81 +11,39 @@ use crate::config::{GAME_EXE, Settings};
 /// sets that the user does not choose in the window. One table, so a switch
 /// that becomes victory's own default is one line to delete.
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
-    ("VICTORY_BACKEND", "vk"),
     ("VICTORY_SHADER_LOOP_LIMIT", "1048576"),
-    ("VICTORY_VK_RING_VRAM", "1"),
-    ("VICTORY_VK_BDA_RECORDS", "0"),
-    ("VICTORY_VK_CBV_SSBO", "1"),
-    ("VICTORY_VK_GPU_DETILE", "0"),
-    ("VICTORY_VK_RESIDENCY", "1"),
     ("VICTORY_VK_RES_SHRINK_FRAMES", "20"),
     ("VICTORY_VK_BREADCRUMBS", "0"),
-    ("VICTORY_VK_TEX_STALE", "1"),
     ("VICTORY_VK_EXIT_ON_LOST", "1"),
     ("VICTORY_VK_WAIT_BUDGET_S", "8"),
     ("VICTORY_VK_GFX_WAIT_MS", "50"),
-    ("VICTORY_VK_CMD_RELEASE", "1"),
     ("VICTORY_VK_CMD_POOL", "release"),
-    ("VICTORY_VK_PRESENT_THREAD", "1"),
     ("VICTORY_VK_CLASS_C", "1"),
-    ("VICTORY_VK_MEM_PRIO", "1"),
     ("VICTORY_VK_RES_HIGH", "90"),
     ("VICTORY_VK_RES_LOW", "84"),
     ("VICTORY_VK_DEDICATED_MIN_MB", "4"),
     ("VICTORY_VK_SMALL_BLOCK_MB", "4"),
     ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "1200"),
-    ("VICTORY_VK_ALIAS_TARGETS", "1"),
-    ("VICTORY_VK_ALIAS_TAKEOVER", "1"),
-    ("VICTORY_VK_ALIAS_READERS_PRIVATE", "0"),
     ("VICTORY_VK_ALIAS_EXCLUDE_HDR", "10"),
-    ("VICTORY_VK_CB_TRANSFER", "1"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
-    ("VICTORY_VK_PREFETCH_HOT", "1"),
-    ("VICTORY_VK_SYNC_THREAD", "0"),
-    ("VICTORY_VK_ASYNC_SUBMIT", "0"),
     ("VICTORY_VK_SYNC_THREADS", "6"),
     ("VICTORY_VK_SWAPCHAIN_IMAGES", "3"),
-    ("VICTORY_VK_TEX_SHRINK_SUPERSEDED", "1"),
-    ("VICTORY_VK_DIRECT_INDIRECT_DISPATCH", "1"),
-    ("VICTORY_VK_HOIST_RANGES", "1"),
     ("VICTORY_CLWB_RECORD", "0"),
     ("VICTORY_CLWB_DIRTY", "0"),
-    ("VICTORY_VK_ECL_COALESCE", "1"),
-    ("VICTORY_VK_ECL_COALESCE_PERQ", "1"),
     ("VICTORY_VK_ECL_COALESCE_MAX", "8"),
     ("VICTORY_VK_ECL_COALESCE_MAX_LISTS", "128"),
     ("VICTORY_VK_ECL_COALESCE_AGE_US", "2000"),
     ("VICTORY_VK_ECL_COALESCE_WRITES", "hold"),
     ("VICTORY_VK_ECL_COALESCE_STALL_MS", "20"),
-    ("VICTORY_VK_DS_BATCH_NOTIFY", "1"),
-    ("VICTORY_VK_DS_PLAIN_VIEW", "1"),
-    ("VICTORY_VK_GPU_BCPACK", "0"),
-    ("VICTORY_VK_TEX_RETIRE_SUPERSEDED", "1"),
-    ("VICTORY_VK_ACTIVE_GROW_PCT", "0"),
-    ("VICTORY_VK_FINAL_CHUNKS", "1"),
-    ("VICTORY_VK_RT_INPLACE", "1"),
-    ("VICTORY_VK_RT_REFIT", "1"),
     ("VICTORY_VK_MAGENTA_WATCH", "0"),
-    ("VICTORY_VK_XLAT2", "1"),
-    ("VICTORY_VK_XLAT2_TEX", "1"),
-    ("VICTORY_VK_BARRIER_OPT", "1"),
-    ("VICTORY_VK_VALUE_DEFER", "1"),
-    ("VICTORY_VK_PIPE_SUBMIT", "1"),
-    ("VICTORY_VK_PIPE_PRESENT", "1"),
-    ("VICTORY_VK_DESC_HEAP_VRAM", "1"),
     ("VICTORY_WAVE_SELECTIVE_SKIPS", "1"),
     ("VICTORY_VK_RV_RING", "global"),
-    ("VICTORY_APU_ASYNC", "1"),
     ("VICTORY_VK_ADDR_REPORT", "1"),
-    ("VICTORY_VK_RT_TLAS_BATCH", "1"),
     ("VICTORY_VK_QUEUE_MODE", "async_compute"),
-    ("VICTORY_VK_PRESENT_DEDICATED_QUEUE", "1"),
     ("VICTORY_VK_KEPT_MIPS_MB", "1536"),
     ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
     ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
-    ("VICTORY_VK_RES_BEGIN_CAP", "1"),
-    ("VICTORY_BORDERLESS", "1"),
     ("VICTORY_VK_PIPE_HANG_DUMP", "0"),
 ];
 
@@ -303,7 +261,15 @@ mod tests {
         ] {
             assert!(!keys.contains(&own), "{own}");
         }
-        assert_eq!(get_default("VICTORY_BACKEND"), Some("vk"));
+        // The exe exports the backend itself (`apps/victory`'s `vk_env`), and borderless
+        // is the window's default (`=0` turns it off): neither is a profile line.
+        for gone in [
+            "VICTORY_BACKEND",
+            "VICTORY_BORDERLESS",
+            "VICTORY_VK_SYNC_THREAD",
+        ] {
+            assert_eq!(get_default(gone), None, "{gone}");
+        }
     }
 
     /// The post-wave-20 profile (runs 2077/2082/2087/2089), and the
@@ -311,17 +277,13 @@ mod tests {
     #[test]
     fn defaults_are_the_post_wave_20_profile() {
         for (k, v) in [
-            ("VICTORY_VK_GPU_DETILE", "0"),
             ("VICTORY_VK_RES_HIGH", "90"),
             ("VICTORY_VK_RES_LOW", "84"),
             ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),
             ("VICTORY_VK_QUEUE_MODE", "async_compute"),
-            ("VICTORY_VK_PRESENT_DEDICATED_QUEUE", "1"),
             ("VICTORY_VK_KEPT_MIPS_MB", "1536"),
             ("VICTORY_VK_TEX_RETIRE_FRAMES", "12"),
             ("VICTORY_VK_TEX_RETIRE_DROPS", "128"),
-            ("VICTORY_VK_RES_BEGIN_CAP", "1"),
-            ("VICTORY_BORDERLESS", "1"),
         ] {
             assert_eq!(get_default(k), Some(v), "{k}");
         }
@@ -329,6 +291,49 @@ mod tests {
             "VICTORY_LATE_WAIT",
             "VICTORY_WIDE_BACK",
             "VICTORY_TEXTURE_NO_WAIT",
+        ] {
+            assert_eq!(get_default(gone), None, "{gone}");
+        }
+    }
+
+    /// Cleanup Stage 3: the proven always-on switches are victory's own
+    /// behaviour now (their env reads are gone), so none is a profile line.
+    #[test]
+    fn baked_in_switches_are_not_profile_lines() {
+        for gone in [
+            "VICTORY_VK_RING_VRAM",
+            "VICTORY_VK_CBV_SSBO",
+            "VICTORY_VK_RESIDENCY",
+            "VICTORY_VK_TEX_STALE",
+            "VICTORY_VK_CMD_RELEASE",
+            "VICTORY_VK_PRESENT_THREAD",
+            "VICTORY_VK_MEM_PRIO",
+            "VICTORY_VK_ALIAS_TARGETS",
+            "VICTORY_VK_ALIAS_TAKEOVER",
+            "VICTORY_VK_CB_TRANSFER",
+            "VICTORY_VK_PREFETCH_HOT",
+            "VICTORY_VK_TEX_SHRINK_SUPERSEDED",
+            "VICTORY_VK_DIRECT_INDIRECT_DISPATCH",
+            "VICTORY_VK_HOIST_RANGES",
+            "VICTORY_VK_ECL_COALESCE",
+            "VICTORY_VK_ECL_COALESCE_PERQ",
+            "VICTORY_VK_DS_BATCH_NOTIFY",
+            "VICTORY_VK_DS_PLAIN_VIEW",
+            "VICTORY_VK_TEX_RETIRE_SUPERSEDED",
+            "VICTORY_VK_FINAL_CHUNKS",
+            "VICTORY_VK_RT_INPLACE",
+            "VICTORY_VK_RT_REFIT",
+            "VICTORY_VK_XLAT2",
+            "VICTORY_VK_XLAT2_TEX",
+            "VICTORY_VK_BARRIER_OPT",
+            "VICTORY_VK_VALUE_DEFER",
+            "VICTORY_VK_PIPE_SUBMIT",
+            "VICTORY_VK_PIPE_PRESENT",
+            "VICTORY_VK_DESC_HEAP_VRAM",
+            "VICTORY_VK_RT_TLAS_BATCH",
+            "VICTORY_VK_PRESENT_DEDICATED_QUEUE",
+            "VICTORY_VK_RES_BEGIN_CAP",
+            "VICTORY_APU_ASYNC",
         ] {
             assert_eq!(get_default(gone), None, "{gone}");
         }
@@ -353,7 +358,6 @@ mod tests {
             ..Settings::default()
         };
         let env = environment(&s, 12);
-        assert_eq!(get(&env, "VICTORY_BACKEND"), Some("vk"));
         assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("2560x1440"));
         assert_eq!(get(&env, "VICTORY_FPS"), Some("120"));
         assert_eq!(get(&env, "VICTORY_VK_PRESENT_MODE"), Some("fifo"));

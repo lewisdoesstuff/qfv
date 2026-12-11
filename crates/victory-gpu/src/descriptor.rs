@@ -285,13 +285,6 @@ fn vk_sync_bg_threads() -> usize {
     {
         static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *N.get_or_init(|| {
-            if std::env::var("VICTORY_VK_SYNC_THREAD").as_deref() == Ok("0")
-                && std::env::var("VICTORY_VK_SYNC_BG_THREADS").is_err()
-            {
-                // Note: golden env has `VICTORY_VK_SYNC_THREAD=0` from pre-Wave-45;
-                // use `VICTORY_VK_SYNC_BG_THREADS=0` to disable Wave 45 bg sync.
-                return 2;
-            }
             std::env::var("VICTORY_VK_SYNC_BG_THREADS")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())

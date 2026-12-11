@@ -1453,7 +1453,6 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
         push_base: 0,
         static_samplers: Vec::new(),
         bounded: if bounded { 0b11 } else { 0 },
-        bda_records: false,
         ..Default::default()
     };
     compile(&mut s, &layout)
@@ -1784,7 +1783,6 @@ fn corpus_check_eaaf3a4f() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
-            bda_records: true,
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
@@ -1866,7 +1864,6 @@ fn corpus_sweep_200() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
-            bda_records: true,
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
@@ -2545,7 +2542,6 @@ fn hot_shader_report() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
-            bda_records: false,
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,

@@ -579,16 +579,11 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     fn supports_batch_upload(&self) -> bool {
         false
     }
-    /// Whether GPU detiling is enabled and ready on `rec`'s device.
-    fn gpu_detile_ready(&self, _rec: &Rec<'_>) -> bool {
-        false
-    }
     /// Phase 1 of a batched upload: CPU/staging prep without touching `cb`.
     fn prepare_upload(
         &self,
         _t: &tex::Texture,
         _subresources: &[u32],
-        _use_gpu_detile: bool,
         _hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         Err("batched upload not supported on this card".into())
@@ -1043,26 +1038,15 @@ impl TexCard for BackendTexCard {
     fn supports_batch_upload(&self) -> bool {
         true
     }
-    fn gpu_detile_ready(&self, rec: &Rec<'_>) -> bool {
-        rec.device.is_some_and(tex::gpu_detile_ready)
-    }
     fn prepare_upload(
         &self,
         t: &tex::Texture,
         subresources: &[u32],
-        use_gpu_detile: bool,
         hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         let b = self.backend;
-        tex::prepare_upload_ring_planned(
-            &b.staging,
-            &b.engine,
-            use_gpu_detile,
-            t,
-            subresources,
-            hash,
-        )
-        .map_err(|e| e.to_string())
+        tex::prepare_upload_ring_planned(&b.staging, &b.engine, t, subresources, hash)
+            .map_err(|e| e.to_string())
     }
     fn emit_uploads(
         &self,
@@ -2870,10 +2854,6 @@ pub(crate) struct Textures {
     /// vk-tex-super-and-res-opt (`clobber`): the rule on whatever its switch
     /// says (the tests set it).
     clobber_force: AtomicBool,
-    /// VRAM-neutral credit (bytes, capped at 8 MiB) earned by cold-texture
-    /// evictions in phase 3 and spent by actively-drawn foreground grows in
-    /// phase 2 when `room == 0`.
-    evict_credit: AtomicU64,
     /// The audit runs in full (overlap clusters, unmapped levels):
     /// [`budget_verbose`] at `new`, always in unit tests (they read those
     /// figures); else the lean pass ([`audit::analyse_lean`]).
@@ -3924,10 +3904,6 @@ impl Textures {
         // must read what its own writes left, and a pooled image's tiles can
         // be taken over (and discarded) by another target meanwhile.
         let alias_keys: Option<Vec<(usize, usize)>> = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let on = *ON.get_or_init(|| {
-                std::env::var("VICTORY_VK_ALIAS_TARGETS").map_or(true, |v| v != "0")
-            });
             // Not a depth texture shaders also write (main 12-07, as D3D12's
             // `resource.rs` keeps `flags & 6 == 6` off its pool): its colour
             // twin (`twin.rs`) is copied back into it whole after each such
@@ -3946,7 +3922,7 @@ impl Textures {
                 && td.mips == 1
                 && td.layers == 1
                 && td.samples == vk::SampleCountFlags::TYPE_1;
-            let fp = if on && target_like && shape_ok && address != 0 && address % (64 << 10) == 0 {
+            let fp = if target_like && shape_ok && address != 0 && address % (64 << 10) == 0 {
                 victory_decode::texture::footprint(desc).map_or(0, |a| a.size)
             } else {
                 0
@@ -4808,19 +4784,14 @@ impl Textures {
 
     /// `class_c_refresh`: the sampled class C textures used lately, once a
     /// frame (the first release hook call of it), each over its whole
-    /// source. Textures gone from the table leave the set here. Read on the
-    /// card when the GPU detile is ready; else (the BAR read on the CPU) at
-    /// most every `CPU_INTERVAL` frames a texture.
-    fn class_c_refresh_due(&self, card: &dyn TexCard, rec: &Rec<'_>) -> Vec<(TextureId, Range)> {
+    /// source. Textures gone from the table leave the set here. The BAR is read
+    /// on the CPU, at most every `CPU_INTERVAL` frames a texture.
+    fn class_c_refresh_due(&self, card: &dyn TexCard) -> Vec<(TextureId, Range)> {
         if !class_c_refresh::on() {
             return Vec::new();
         }
         let frame = crate::frame::current() as u32;
-        let interval = if card.gpu_detile_ready(rec) {
-            1
-        } else {
-            class_c_refresh::CPU_INTERVAL
-        };
+        let interval = class_c_refresh::CPU_INTERVAL;
         let mut due = self.class_c_refresh.due(frame, interval, |ids| {
             residency_on().then(|| card.policy().last_uses(ids))
         });
@@ -4911,7 +4882,7 @@ impl Textures {
         // the lowest id still waiting, it is the first tried next time.
         // The sampled class C textures in use, once a frame
         // (`class_c_refresh`: the UI glyph cache), as dirty in full.
-        let class_c = self.class_c_refresh_due(&**card, rec);
+        let class_c = self.class_c_refresh_due(&**card);
         let mut fresh: HashMap<TextureId, Vec<Range>> = HashMap::new();
         let mut fresh_order: Vec<TextureId> = Vec::new();
         for &(id, range) in dirty.iter().chain(class_c.iter()) {
@@ -5556,18 +5527,16 @@ impl Textures {
             return false;
         };
         let outcome = match b.plan() {
-            Some(plan) => {
-                match card.prepare_upload(&b.cur, &b.subs, card.gpu_detile_ready(rec), Some(plan)) {
-                    Ok(mut prepared) => {
-                        let o = VisitOutcome::of(&mut prepared, b.mode);
-                        card.emit_uploads(rec, &[prepared], uploads);
-                        Ok(o)
-                    }
-                    Err(_) => card
-                        .record_upload(rec, &b.cur, &b.subs, uploads)
-                        .map(VisitOutcome::plain),
+            Some(plan) => match card.prepare_upload(&b.cur, &b.subs, Some(plan)) {
+                Ok(mut prepared) => {
+                    let o = VisitOutcome::of(&mut prepared, b.mode);
+                    card.emit_uploads(rec, &[prepared], uploads);
+                    Ok(o)
                 }
-            }
+                Err(_) => card
+                    .record_upload(rec, &b.cur, &b.subs, uploads)
+                    .map(VisitOutcome::plain),
+            },
             None => card
                 .record_upload(rec, &b.cur, &b.subs, uploads)
                 .map(VisitOutcome::plain),
@@ -6085,7 +6054,6 @@ impl Textures {
             Retry(BatchItem),
         }
         let n = items.len();
-        let use_gpu_detile = card.gpu_detile_ready(rec);
         let threads = n.min(tex_par_threads());
         // Largest first (the source bytes asked, as far as the walk can
         // tell before the turn: what `pending` had and the marks).
@@ -6140,7 +6108,7 @@ impl Textures {
                 Begun::Back(id, s) => return Out::Back(id, s),
                 Begun::Item(b) => b,
             };
-            let res = card.prepare_upload(&b.cur, &b.subs, use_gpu_detile, b.plan());
+            let res = card.prepare_upload(&b.cur, &b.subs, b.plan());
             let t2 = std::time::Instant::now();
             TEX_HOOK_STATS
                 .prep_cpu_ns
@@ -6306,7 +6274,6 @@ impl Textures {
         back: &mut BTreeMap<TextureId, BTreeSet<u32>>,
     ) -> bool {
         let n = batch.len();
-        let use_gpu_detile = card.gpu_detile_ready(rec);
         let threads = n.min(tex_par_threads());
         let slots: Vec<Mutex<Option<Result<tex::PreparedUpload, String>>>> =
             (0..n).map(|_| Mutex::new(None)).collect();
@@ -6326,7 +6293,7 @@ impl Textures {
                     break;
                 };
                 let b = &batch[i];
-                let res = card.prepare_upload(&b.cur, &b.subs, use_gpu_detile, b.plan());
+                let res = card.prepare_upload(&b.cur, &b.subs, b.plan());
                 if matches!(&res, Ok(p) if p.ring_full) {
                     ring_full.store(true, Relaxed);
                 }
@@ -6633,36 +6600,9 @@ impl Textures {
         };
 
         // 2. Grow: the recorder's candidates, through the policy.
-        // VRAM-neutral active-draw grow (`VICTORY_VK_ACTIVE_GROW_PCT`, default
-        // 88%, 0 disables): when `room == 0` (usage >= RES_LOW), actively-drawn
-        // foreground textures (player clothing, nearby trees) may only spend
-        // from `evict_credit` (bytes already freed by cold-texture shrinks in
-        // phase 3, capped at 8 MiB, at most 2 MiB/step) while usage < ceiling.
-        // This guarantees active grows can never burst or creep VRAM upward.
-        let (mut active_room, using_credit) = {
-            static ACTIVE_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let pct = *ACTIVE_PCT.get_or_init(|| {
-                std::env::var("VICTORY_VK_ACTIVE_GROW_PCT")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|p| p.min(98))
-                    // 0 (off): the production profile, runs 2072..2089.
-                    .unwrap_or(0)
-            });
-            if room > 0 || pct == 0 {
-                (room, false)
-            } else {
-                let rd = card.reading();
-                let cap = (rd.budget.device_budget as f64 * (pct as f64 / 100.0)).round() as u64;
-                if rd.budget.device_budget == 0 || rd.budget.device_usage >= cap {
-                    (0, false)
-                } else {
-                    let credit = self.evict_credit.load(Relaxed).min(2 << 20);
-                    (credit, credit > 0)
-                }
-            }
-        };
-        let spent_before_p2 = spent;
+        // (The VRAM-neutral active-draw grow, `VICTORY_VK_ACTIVE_GROW_PCT`, was off in every
+        // production run 2072..2089 and is gone: with `room == 0` nothing grows here.)
+        let mut active_room = room;
         if may(done) && active_room > 0 {
             let cands: Vec<TextureId> = std::mem::take(&mut lock(&self.resid).grow);
             if !cands.is_empty() {
@@ -6725,15 +6665,6 @@ impl Textures {
                 }
             }
         }
-        if using_credit {
-            let used = spent.saturating_sub(spent_before_p2);
-            if used > 0 {
-                let _ = self
-                    .evict_credit
-                    .fetch_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(used)));
-            }
-        }
-
         let ts4 = std::time::Instant::now();
         // 3a. Presence shrinks (WP-M17): the title unmapped the levels and
         // they stayed unmapped for the hysteresis. No pressure needed.
@@ -6870,12 +6801,6 @@ impl Textures {
                             started = true;
                             left = left.saturating_sub(freed);
                             lock(&calm::CALM).started(freed);
-                            if freed > 0 {
-                                const MAX_EVICT_CREDIT: u64 = 8 << 20;
-                                let _ = self.evict_credit.fetch_update(Relaxed, Relaxed, |c| {
-                                    Some(c.saturating_add(freed).min(MAX_EVICT_CREDIT))
-                                });
-                            }
                         }
                         Started::Failed => {
                             rep.failed += 1;
@@ -7985,9 +7910,8 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
 }
 
 /// Frame pacing (12-10, run 1879): the swaps one residency step may begin
-/// in its pressure and superseded phases (`VICTORY_VK_RES_BEGIN_CAP`, on by
-/// default since the Stage 0 cleanup, runs 2072..2089; `=0` off;
-/// `VICTORY_VK_RES_BEGIN_MAX`, default 6). The swaps a step queues
+/// in its pressure and superseded phases (always capped since the Stage 0
+/// cleanup, runs 2072..2089; `VICTORY_VK_RES_BEGIN_MAX`, default 6). The swaps a step queues
 /// are begun together at its end (`flush_swaps`, on the title's submission
 /// path) and the step's time limit is read only before each item, so a
 /// pressure step (32 items every 4 ms) that took 32 superseded shrinks spent
@@ -7996,9 +7920,6 @@ fn pressure_budget(t: &Textures) -> Option<StepBudget> {
 /// shrinks at house-still; they are not urgent, and title entries run many
 /// steps a frame.
 fn begin_cap() -> usize {
-    if !crate::toggled!("VICTORY_VK_RES_BEGIN_CAP", on) {
-        return usize::MAX;
-    }
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_VK_RES_BEGIN_MAX")
@@ -8470,15 +8391,13 @@ pub(crate) fn initial_marks_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_INITIAL_MARK").map_or(true, |v| v != "0"))
 }
 
-/// `VICTORY_VK_TEX_STALE` (WP-M28, on by default since the Stage 0 cleanup,
-/// runs 2072..2089; `=0` off; read once): a superseded
+/// WP-M28 (always on since the Stage 0 cleanup, runs 2072..2089): a superseded
 /// texture no heap slot names goes stale when the release hook finds it dirty
 /// (its source is not guarded again, its dirty subresources are dropped), and
 /// uploads in full when a slot names it again ([`on_named`]). Each table copies
 /// the answer when it is made (`Textures::stale_on`), so a test can set its own.
 pub(crate) fn stale_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_STALE").map_or(true, |v| v != "0"))
+    true
 }
 
 /// WP-M28: heap slot writes (vkdesc, after its reverse-map lock is let go)
@@ -8514,12 +8433,11 @@ pub(crate) fn budget_verbose() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_BUDGET_VERBOSE").is_ok_and(|v| v == "1"))
 }
 
-/// `VICTORY_VK_TEX_SHRINK_SUPERSEDED` (main 12-03; on by default since the
-/// Stage 0 cleanup, runs 2072..2089; `=0` off): superseded, sampled-only
-/// textures no heap slot names are shrunk to their coarsest level.
+/// Superseded, sampled-only textures no heap slot names are shrunk to their
+/// coarsest level (main 12-03; always on since the Stage 0 cleanup, runs
+/// 2072..2089).
 pub(crate) fn super_shrink_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_SHRINK_SUPERSEDED").map_or(true, |v| v != "0"))
+    true
 }
 
 /// Frames since a superseded texture was last named before it is shrunk
@@ -8537,12 +8455,9 @@ fn super_shrink_frames() -> u32 {
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
 /// texture is made at the levels the title has mapped, the step follows the
 /// title's maps and unmaps, and the device-local budget drives the pressure
-/// shrink (WP-M17). On by default (Stage 0 cleanup, runs 2072..2089);
-/// `VICTORY_VK_RESIDENCY=0`: every texture holds every level from create and
-/// nothing swaps.
+/// shrink (WP-M17). Always on (Stage 0 cleanup, runs 2072..2089).
 pub(crate) fn residency_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").map_or(true, |v| v != "0"))
+    true
 }
 
 /// Lock-free filter of the texture ids whose image does not hold every level

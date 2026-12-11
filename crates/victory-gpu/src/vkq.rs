@@ -294,17 +294,6 @@ pub(crate) fn signal(q: &QueueVk, fence: This, value: u64) -> HRESULT {
     if coalesce::signal_behind_pipe(q.b, q.kind, fence, f, value) {
         return S_OK;
     }
-    #[cfg(windows)]
-    if async_submit_on() {
-        crate::object::add_ref(fence);
-        let _ = submit_tx().send(VkSubmitJob::Signal {
-            b: q.b,
-            kind: q.kind,
-            fence: fence as usize,
-            value,
-        });
-        return S_OK;
-    }
     match q
         .b
         .submit
@@ -337,16 +326,6 @@ pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
     if coalesce::wait_behind_pipe(q.b, q.kind, fence, f, value) {
         return S_OK;
     }
-    #[cfg(windows)]
-    if async_submit_on() {
-        let _ = submit_tx().send(VkSubmitJob::Wait {
-            b: q.b,
-            kind: q.kind,
-            slot: f.slot,
-            value,
-        });
-        return S_OK;
-    }
     match q.b.submit.wait_title_fence(q.kind, &f.slot, value) {
         Ok(()) => S_OK,
         Err(e) => {
@@ -354,58 +333,6 @@ pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
             E_FAIL
         }
     }
-}
-
-/// Wave 20B: dedicated `vk-submit` thread (`VICTORY_VK_ASYNC_SUBMIT=1`, so
-/// `ExecuteCommandLists`, `Signal`, `Wait`, and `Present` run off title
-/// threads in strict FIFO order). OFF by default since the Stage 0 cleanup:
-/// every run 2072..2089 set `=0`, and ECL coalescing and the submit pipe
-/// (both on by default) are ignored while it is on. Off in unit tests.
-#[cfg(windows)]
-pub(crate) fn async_submit_on() -> bool {
-    #[cfg(test)]
-    {
-        false
-    }
-    #[cfg(not(test))]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = std::env::var("VICTORY_VK_ASYNC_SUBMIT").is_ok_and(|v| v != "0");
-            if on {
-                tracing::info!("vk: async submit thread enabled (VICTORY_VK_ASYNC_SUBMIT=1)");
-            }
-            on
-        })
-    }
-}
-
-#[cfg(windows)]
-enum VkSubmitJob {
-    Execute {
-        b: &'static Backend,
-        kind: QueueKind,
-        recs: Vec<victory_vk::submit::Executable>,
-        holds: Vec<std::sync::Arc<crate::vklist::ListKeep>>,
-        frame: u32,
-    },
-    Signal {
-        b: &'static Backend,
-        kind: QueueKind,
-        fence: usize,
-        value: u64,
-    },
-    Wait {
-        b: &'static Backend,
-        kind: QueueKind,
-        slot: FenceSlot,
-        value: u64,
-    },
-    Present {
-        graphics: bool,
-        frame: u64,
-        resource: Option<usize>,
-    },
 }
 
 #[cfg(windows)]
@@ -416,118 +343,6 @@ fn com_release(this: This) {
         let release: extern "system" fn(This) -> u32 = std::ptr::read(vtable.add(0x10).cast());
         release(this);
     }
-}
-
-#[cfg(windows)]
-fn submit_tx() -> &'static mpsc::SyncSender<VkSubmitJob> {
-    static TX: std::sync::OnceLock<mpsc::SyncSender<VkSubmitJob>> = std::sync::OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<VkSubmitJob>(64);
-        let _ = std::thread::Builder::new()
-            .name("vk-submit".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        VkSubmitJob::Execute {
-                            b,
-                            kind,
-                            recs,
-                            holds,
-                            frame,
-                        } => {
-                            let t_entry = Instant::now();
-                            crate::vk_tex::title_entry();
-                            if crate::vk_tex::active() {
-                                crate::vk_heap::harvest_writes();
-                            }
-                            let entry_ns = t_entry.elapsed().as_nanos() as u64;
-                            let t_sync = Instant::now();
-                            crate::descriptor::sync_heaps();
-                            let sync_ns = t_sync.elapsed().as_nanos() as u64;
-                            let t_submit = Instant::now();
-                            crate::vklist::execute_taken(b, kind, recs, holds, frame);
-                            crate::vram_home::clear_vk_ring_ww_cache();
-                            let submit_ns = t_submit.elapsed().as_nanos() as u64;
-                            crate::queue::record_vk_ecl(entry_ns, sync_ns, submit_ns);
-                        }
-                        VkSubmitJob::Signal {
-                            b,
-                            kind,
-                            fence,
-                            value,
-                        } => {
-                            let ptr = fence as This;
-                            if let Ok(f) = fence_of(ptr, "Signal (async)") {
-                                match b.submit.signal_title_fence(&b.dev, kind, &f.slot, value) {
-                                    Ok(epoch) => f.signalled_at(epoch),
-                                    Err(e) => {
-                                        tracing::error!(error = %e, value, "vk: async queue Signal failed");
-                                    }
-                                }
-                            }
-                            com_release(ptr);
-                        }
-                        VkSubmitJob::Wait {
-                            b,
-                            kind,
-                            slot,
-                            value,
-                        } => {
-                            if let Err(e) = b.submit.wait_title_fence(kind, &slot, value) {
-                                tracing::error!(error = %e, value, "vk: async queue Wait failed");
-                            }
-                        }
-                        VkSubmitJob::Present {
-                            graphics,
-                            frame,
-                            resource,
-                        } => {
-                            crate::vklist::flip::present(
-                                graphics,
-                                frame,
-                                resource.map(|r| r as This),
-                            );
-                            if let Some(r) = resource {
-                                com_release(r as This);
-                            }
-                        }
-                    }
-                }
-            });
-        tx
-    })
-}
-
-/// Wave 20B: enqueue a `ExecuteCommandLists` onto `vk-submit` after taking the
-/// closed recordings synchronously on the title thread.
-#[cfg(windows)]
-pub(crate) fn enqueue_execute(q: &QueueVk, count: u32, lists: *const This) {
-    if !execute(count, lists) || lists.is_null() {
-        return;
-    }
-    // SAFETY: the title passes `count` lists.
-    let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-    let (recs, holds) = crate::vklist::take_for_execute(lists);
-    let _ = submit_tx().send(VkSubmitJob::Execute {
-        b: q.b,
-        kind: q.kind,
-        recs,
-        holds,
-        frame: crate::frame::current() as u32,
-    });
-}
-
-/// Wave 20B: enqueue a `Present` onto `vk-submit` (AddRef'ing `resource` if any).
-#[cfg(windows)]
-pub(crate) fn enqueue_present(graphics: bool, frame: u64, resource: Option<This>) {
-    if let Some(r) = resource {
-        crate::object::add_ref(r);
-    }
-    let _ = submit_tx().send(VkSubmitJob::Present {
-        graphics,
-        frame,
-        resource: resource.map(|r| r as usize),
-    });
 }
 
 /// `CopyPageMappingsBatchX` on this queue (P2c): counted, and counted as
@@ -762,7 +577,6 @@ mod coalesce {
     }
 
     struct Env {
-        on: bool,
         cfg: CoalesceConfig,
         stall_ns: u64,
         idle: bool,
@@ -781,15 +595,6 @@ mod coalesce {
     fn env() -> &'static Env {
         static ENV: OnceLock<Env> = OnceLock::new();
         ENV.get_or_init(|| {
-            // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-            let mut on = std::env::var("VICTORY_VK_ECL_COALESCE").as_deref() != Ok("0");
-            if on && super::async_submit_on() {
-                tracing::warn!(
-                    "vk: VICTORY_VK_ECL_COALESCE=1 is ignored with the async submit thread \
-                     on (set VICTORY_VK_ASYNC_SUBMIT=0)"
-                );
-                on = false;
-            }
             let stall_ms = env_u64("VICTORY_VK_ECL_COALESCE_STALL_MS", 20);
             // Without the stall breaker nothing bounds a spin on a parked
             // write: writes flush at their call then, whatever was asked.
@@ -805,26 +610,23 @@ mod coalesce {
                 park_signals: std::env::var("VICTORY_VK_ECL_COALESCE_SIGNALS").as_deref()
                     != Ok("0"),
                 // T1.5: one batch per queue (no `diff_q` flushes).
-                per_queue: std::env::var("VICTORY_VK_ECL_COALESCE_PERQ").as_deref() != Ok("0"),
+                per_queue: true,
             };
             let idle = std::env::var("VICTORY_VK_ECL_COALESCE_IDLE").as_deref() == Ok("1");
             let sig_poll_ns = env_u64("VICTORY_VK_ECL_COALESCE_SIG_POLL_US", 0) * 1000;
-            if on {
-                tracing::info!(
-                    max_calls = cfg.max_calls,
-                    max_lists = cfg.max_lists,
-                    max_age_us = cfg.max_age_ns / 1000,
-                    hold_writes,
-                    park_signals = cfg.park_signals,
-                    per_queue = cfg.per_queue,
-                    sig_poll_us = sig_poll_ns / 1000,
-                    stall_ms,
-                    idle,
-                    "vk: ExecuteCommandLists coalescing on (VICTORY_VK_ECL_COALESCE=1)"
-                );
-            }
+            tracing::info!(
+                max_calls = cfg.max_calls,
+                max_lists = cfg.max_lists,
+                max_age_us = cfg.max_age_ns / 1000,
+                hold_writes,
+                park_signals = cfg.park_signals,
+                per_queue = cfg.per_queue,
+                sig_poll_us = sig_poll_ns / 1000,
+                stall_ms,
+                idle,
+                "vk: ExecuteCommandLists coalescing on"
+            );
             Env {
-                on,
                 cfg,
                 stall_ns: stall_ms * 1_000_000,
                 idle,
@@ -834,7 +636,7 @@ mod coalesce {
     }
 
     pub(super) fn on() -> bool {
-        env().on
+        true
     }
 
     /// T2.3 v2 phase B is on (see `pipe::present_on`).
@@ -1593,8 +1395,8 @@ mod coalesce {
         pub(super) fn q() -> Option<&'static PipeQueue> {
             static Q: OnceLock<Option<PipeQueue>> = OnceLock::new();
             Q.get_or_init(|| {
-                // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-                if !super::on() || std::env::var("VICTORY_VK_PIPE_SUBMIT").as_deref() == Ok("0") {
+                // On (Stage 0 cleanup, runs 2072..2089).
+                if !super::on() {
                     return None;
                 }
                 let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
@@ -1613,9 +1415,8 @@ mod coalesce {
                         tracing::info!(
                             depth,
                             hang_ms,
-                            present = present_env(),
                             lock_rank = victory_vk::lockrank::checking(),
-                            "vk: pipelined submit v2 on (VICTORY_VK_PIPE_SUBMIT=1): coalesced \
+                            "vk: pipelined submit v2 on: coalesced \
                              flushes are submitted on vk-pipe-submit; queue and CPU waits do \
                              not drain"
                         );
@@ -1630,25 +1431,13 @@ mod coalesce {
             .as_ref()
         }
 
-        fn present_env() -> bool {
-            static ON: OnceLock<bool> = OnceLock::new();
-            // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-            *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_PRESENT").as_deref() != Ok("0"))
-        }
-
-        /// Phase B (`VICTORY_VK_PIPE_PRESENT=1`): needs the pipe
-        /// (`VICTORY_VK_PIPE_SUBMIT=1` with coalescing on).
+        /// Phase B (always on since the Stage 0 cleanup, runs 2072..2089):
+        /// needs the pipe.
         pub(super) fn present_on() -> bool {
-            if !present_env() {
-                return false;
-            }
             if q().is_none() {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        "vk: VICTORY_VK_PIPE_PRESENT=1 is ignored without the pipe \
-                         (VICTORY_VK_PIPE_SUBMIT=1, VICTORY_VK_ECL_COALESCE=1)"
-                    );
+                    tracing::warn!("vk: the pipelined present is ignored without the pipe");
                 }
                 return false;
             }
@@ -2161,7 +1950,7 @@ mod coalesce {
 }
 
 /// B1: whether `ExecuteCommandLists` calls are coalesced
-/// (`VICTORY_VK_ECL_COALESCE=1` and the async submit thread off).
+/// (`VICTORY_VK_ECL_COALESCE`, on unless `=0`).
 #[cfg(windows)]
 pub(crate) fn coalesce_on() -> bool {
     coalesce::on()

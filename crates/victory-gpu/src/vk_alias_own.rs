@@ -85,10 +85,9 @@ use std::sync::{Mutex, RwLock};
 
 use ash::vk;
 
-/// Takeover discards on (`VICTORY_VK_ALIAS_TAKEOVER`, on; `=0` off).
+/// Takeover discards (always on).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_TAKEOVER").map_or(true, |v| v != "0"))
+    true
 }
 
 /// A growable bitset over image slots.

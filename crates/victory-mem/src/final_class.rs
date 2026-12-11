@@ -34,11 +34,9 @@ use std::collections::HashMap;
 
 use crate::{PhysPage, PhysRange};
 
-/// `VICTORY_VK_FINAL_CHUNKS`: on by default (Stage 0 cleanup, runs
-/// 2072..2089); `=0` (or empty) off.
+/// Final-chunk class: always on (Stage 0 cleanup, runs 2072..2089).
 pub fn final_chunks_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VK_FINAL_CHUNKS").is_none() || flag("VICTORY_VK_FINAL_CHUNKS"))
+    true
 }
 
 /// [`final_chunks_on`], or a test build (where the class's guard-table

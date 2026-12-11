@@ -515,12 +515,9 @@ fn direct_indirect_draws() -> bool {
 
 #[inline]
 fn direct_indirect_dispatch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default (runs 1800..2094 all ran =1 with zero TDRs; bare run 2097
-    // proved =0 adds +341k clamp barriers/10s and +17.0 ms/f GPU overhead).
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_VK_DIRECT_INDIRECT_DISPATCH").map_or(true, |v| v.trim() != "0")
-    })
+    // Always on (runs 1800..2094 all ran it with zero TDRs; bare run 2097
+    // proved it off adds +341k clamp barriers/10s and +17.0 ms/f GPU overhead).
+    true
 }
 
 /// One indirect call, resolved (a draw or dispatch the recorder makes once the
