@@ -501,6 +501,17 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
 
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).
     stages::setup_stage(&mut ctx)?;
+    // Wave 21A: float controls where the lowering wrote bare FMax/FMin
+    // (`options::module_float_controls`).
+    let fctrl = options::module_float_controls();
+    if fctrl & options::PRESERVE_F32 != 0 {
+        ctx.w.capability(spv::CAP_SIGNED_ZERO_INF_NAN_PRESERVE);
+        ctx.w.exec_mode(spv::MODE_SIGNED_ZERO_INF_NAN_PRESERVE, &[32]);
+    }
+    if fctrl & options::FTZ_F32 != 0 {
+        ctx.w.capability(spv::CAP_DENORM_FLUSH_TO_ZERO);
+        ctx.w.exec_mode(spv::MODE_DENORM_FLUSH_TO_ZERO, &[32]);
+    }
     emit_globals(&mut ctx)?;
 
     // 2. Pre-allocate SPIR-V IDs for all Phi instructions in emitted blocks.
@@ -667,6 +678,24 @@ pub(crate) fn maybe_capture_spirv(shader: &mut Shader) -> bool {
         *out = Some(res);
         true
     })
+}
+
+/// Tests: runs `f` (a lowering, as `emit::lower::lower`) with this thread's capture on, as
+/// [`translate_spirv`] does, and gives `f`'s result and the SPIR-V it captured.
+#[cfg(test)]
+pub(crate) fn capture_for_test<R>(
+    layout: &SpirvLayout,
+    f: impl FnOnce() -> R,
+) -> (R, Result<(Vec<u32>, Option<u32>), String>) {
+    SPIRV_HOOK.with(|slot| *slot.borrow_mut() = Some((layout.clone(), None)));
+    let r = f();
+    let out = SPIRV_HOOK.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .and_then(|(_, out)| out)
+            .unwrap_or_else(|| Err("the lowering did not capture SPIR-V".into()))
+    });
+    (r, out)
 }
 
 /// Whether this thread is lowering for [`translate_spirv`] (its module is never written as
