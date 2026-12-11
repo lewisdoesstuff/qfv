@@ -670,8 +670,8 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
-/// Wave 19C (`VICTORY_SHADER_W19C_OPT`): exact clean-ups of the vk path, each a bit.
-/// - unset: every bit ([`w19c::ALL`]);
+/// Wave 19C (`VICTORY_SHADER_W19C_OPT`): clean-ups of the vk path, each a bit.
+/// - unset: [`w19c::DEFAULT`] (the waterfall collapse only);
 /// - `0`: none (the translation as before, byte for byte);
 /// - a number (decimal or `0x` hex): those bits, for A/B.
 ///
@@ -680,13 +680,20 @@ pub mod w19c {
     /// The vk backend tells the translator the card's vendor
     /// (`set_host_nvidia`, `victory-gpu/src/backend.rs`), as the D3D12 host
     /// always has: on NVIDIA, [`super::lower`]'s `host_float` default forms
-    /// (bare FMax/FMin and med3 between constants) then apply to vk too.
+    /// (bare FMax/FMin) then apply to vk too. Opt-in only: run 2084 (this bit
+    /// with WATERFALL) lit the house black with blocky holes, run 2085
+    /// (WATERFALL alone) was clean. The bare forms are bit-exact in an
+    /// isolated card test under Vulkan, but the modules declare no
+    /// SignedZeroInfNanPreserve, so the driver may take -0 for +0 inside a
+    /// whole program; the spelled-out forms pin the sign with integer tests.
     pub const HOST: u32 = 1;
     /// `bitcode::opt`: a waterfall self-loop whose work does not change
     /// between its passes runs once ([`super::bitcode::opt`]).
     pub const WATERFALL: u32 = 2;
     /// Every bit.
     pub const ALL: u32 = HOST | WATERFALL;
+    /// With the switch unset (HOST picture-broken under vk, see [`HOST`]).
+    pub const DEFAULT: u32 = WATERFALL;
 
     #[cfg(test)]
     thread_local! {
@@ -704,7 +711,7 @@ pub mod w19c {
         *BITS.get_or_init(|| parse(std::env::var("VICTORY_SHADER_W19C_OPT").ok().as_deref()))
     }
 
-    /// The switch's value; every bit when it is unset or unreadable. Pure, for testing.
+    /// The switch's value; [`DEFAULT`] when it is unset or unreadable. Pure, for testing.
     pub(crate) fn parse(value: Option<&str>) -> u32 {
         value
             .map(str::trim)
@@ -712,7 +719,7 @@ pub mod w19c {
                 Some(hex) => u32::from_str_radix(hex, 16).ok(),
                 None => v.parse().ok(),
             })
-            .map_or(ALL, |n| n & ALL)
+            .map_or(DEFAULT, |n| n & ALL)
     }
 }
 

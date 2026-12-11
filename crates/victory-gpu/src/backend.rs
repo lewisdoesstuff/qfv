@@ -87,11 +87,12 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
     let vendor = p2.properties.vendor_id;
     let lanes = v13.max_subgroup_size;
     victory_shader::emit::set_host_max_wave(lanes);
-    // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit HOST, default on): the card's
+    // Wave 19C (`VICTORY_SHADER_W19C_OPT` bit HOST, opt-in: run 2084 broke the
+    // picture with it, `w19c::HOST`): the card's
     // vendor, as the D3D12 host says it (`host.rs`). On NVIDIA the
     // translator's `host_float` default forms then apply under vk too (bare
-    // FMax/FMin, which NVIDIA orders -0 below +0 as the console does). `=0`:
-    // never said, as before (the spelled-out forms).
+    // FMax/FMin, which NVIDIA orders -0 below +0 as the console does). Unset
+    // or without the bit: never said, as before (the spelled-out forms).
     if victory_shader::emit::w19c::opt() & victory_shader::emit::w19c::HOST != 0 {
         victory_shader::emit::set_host_nvidia(vendor == 0x10DE);
         tracing::info!(
