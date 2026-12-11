@@ -19,23 +19,40 @@
 //! Not the frame budget (`budget.rs`): its span timers cost 10 to 25 ms a
 //! frame, and it is a diagnostics build's.
 //!
-//! `VICTORY_STATS`: unset (or empty) 3, the default; `0` off; 1 the frame
-//! rate, the frame times and their graph; 2 adds CPU, GPU, RAM and VRAM; 3
-//! adds the PC's free RAM and draws a frame. While it is off
-//! `VICTORY_FPS_COUNTER` is as before (the small frame-rate box); while it
-//! is on that box is not drawn (the two would overlap).
+//! `VICTORY_STATS` (where the overlay starts): unset (or empty) 3, the
+//! default; `0` hidden; 1 a pill with the frame rate and the frame time; 2 a
+//! card with the frame-time graph, CPU, GPU, RAM and VRAM; 3 adds the PC's free
+//! RAM and draws a frame. In the game **F10** shows or hides it (back at the
+//! level it had; level 3 if it started hidden) and **Shift+F10** steps the
+//! level 1, 2, 3, 1 (`Osd`, `hotkey`; the keys are read by
+//! `window_mode`). Hidden, nothing is drawn or noted and the sampler's thread
+//! sleeps (it starts at the first visible present, never before).
 //! The overlay's own cost is in the log (`stats overlay:` lines), not on screen.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 
 /// The level when `VICTORY_STATS` is not set.
 pub(crate) const DEFAULT_LEVEL: u8 = 3;
 
-/// The level `VICTORY_STATS` asks for: 0 (off), 1, 2 or 3 (unset: 3).
-pub(crate) fn level() -> u8 {
+/// The level `VICTORY_STATS` asks for at the start: 0 (hidden), 1, 2 or 3
+/// (unset: 3).
+pub(crate) fn startup_level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| parse_level(std::env::var("VICTORY_STATS").ok().as_deref()))
+}
+
+/// The level the overlay shows now: 0 (hidden), 1, 2 or 3. Starts as
+/// [`startup_level`]; F10 and Shift+F10 change it. An atomic load.
+pub(crate) fn level() -> u8 {
+    OSD.get(startup_level).level
+}
+
+/// How many times the overlay has been shown again after being hidden:
+/// whoever keeps frame times drops what it noted before the hidden time
+/// when this moves.
+pub(crate) fn shown_generation() -> u32 {
+    OSD.shown()
 }
 
 /// A level from the switch's text: unset or empty 3 (the default), numbers
@@ -45,6 +62,134 @@ pub(crate) fn parse_level(v: Option<&str>) -> u8 {
         None | Some("") => DEFAULT_LEVEL,
         Some("0" | "off" | "false" | "no") => 0,
         Some(s) => s.parse::<u8>().map_or(DEFAULT_LEVEL, |n| n.min(3)),
+    }
+}
+
+/// A press of the overlay's keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// F10: hidden to shown, shown to hidden.
+    Toggle,
+    /// Shift+F10: the next level of detail, 1, 2, 3, 1 (nothing while hidden).
+    Detail,
+}
+
+/// What the overlay shows: the level now (0 hidden) and the level F10 brings
+/// back (the last one shown; 3 if it started hidden).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Osd {
+    pub(crate) level: u8,
+    back: u8,
+}
+
+impl Osd {
+    pub(crate) fn from_startup(level: u8) -> Osd {
+        let level = level.min(3);
+        Osd {
+            level,
+            back: if level > 0 { level } else { DEFAULT_LEVEL },
+        }
+    }
+
+    pub(crate) fn pressed(self, press: Press) -> Osd {
+        match (press, self.level) {
+            (Press::Toggle, 0) => Osd {
+                level: self.back,
+                back: self.back,
+            },
+            (Press::Toggle, level) => Osd { level: 0, back: level },
+            (Press::Detail, 0) => self,
+            (Press::Detail, level) => {
+                let next = level % 3 + 1;
+                Osd {
+                    level: next,
+                    back: next,
+                }
+            }
+        }
+    }
+
+    fn pack(self) -> u8 {
+        self.level | self.back << 2
+    }
+
+    fn unpack(v: u8) -> Osd {
+        Osd {
+            level: v & 3,
+            back: v >> 2 & 3,
+        }
+    }
+}
+
+/// An [`Osd`] that the window's thread changes and the presenting thread
+/// reads: one atomic, no lock.
+pub(crate) struct OsdCell {
+    v: AtomicU8,
+    shown: AtomicU32,
+}
+
+impl OsdCell {
+    const UNSET: u8 = 0xFF;
+
+    pub(crate) const fn new() -> Self {
+        OsdCell {
+            v: AtomicU8::new(Self::UNSET),
+            shown: AtomicU32::new(0),
+        }
+    }
+
+    /// The state; made from `startup` (the level the run began at) the first time.
+    pub(crate) fn get(&self, startup: impl FnOnce() -> u8) -> Osd {
+        let v = self.v.load(Relaxed);
+        if v != Self::UNSET {
+            return Osd::unpack(v);
+        }
+        let first = Osd::from_startup(startup());
+        match self
+            .v
+            .compare_exchange(Self::UNSET, first.pack(), Relaxed, Relaxed)
+        {
+            Ok(_) => first,
+            Err(now) => Osd::unpack(now),
+        }
+    }
+
+    /// Applies `press`: the state before and after.
+    pub(crate) fn press(&self, press: Press, startup: impl FnOnce() -> u8) -> (Osd, Osd) {
+        self.get(startup);
+        loop {
+            let seen = self.v.load(Relaxed);
+            let (old, new) = (Osd::unpack(seen), Osd::unpack(seen).pressed(press));
+            if self
+                .v
+                .compare_exchange(seen, new.pack(), Relaxed, Relaxed)
+                .is_ok()
+            {
+                if old.level == 0 && new.level > 0 {
+                    self.shown.fetch_add(1, Release);
+                }
+                return (old, new);
+            }
+        }
+    }
+
+    pub(crate) fn shown(&self) -> u32 {
+        self.shown.load(Acquire)
+    }
+}
+
+static OSD: OsdCell = OsdCell::new();
+
+/// F10 or Shift+F10, from the window's thread. A level that was 0 at the
+/// start gets its sampler here (the thread starts once, at the first time
+/// the overlay is visible).
+pub(crate) fn hotkey(press: Press) {
+    let (old, new) = OSD.press(press, startup_level);
+    if new.level > 0 {
+        start();
+    }
+    if old != new {
+        tracing::info!(from = old.level, to = new.level, "OSD hotkey: {press:?}");
     }
 }
 
@@ -81,9 +226,17 @@ impl FrameRing {
     /// The newest `out.len()` lengths (fewer if fewer were noted), oldest
     /// first, at the end of `out`'s used part: how many were copied. At
     /// most `RING - 16`, so that the writer does not run into what is read.
+    #[cfg(test)]
     pub(crate) fn last(&self, out: &mut [u32]) -> usize {
+        self.last_since(out, 0)
+    }
+
+    /// As [`FrameRing::last`], of the frames noted after the `since`th only
+    /// (the count [`FrameRing::count`] gave then).
+    pub(crate) fn last_since(&self, out: &mut [u32], since: u64) -> usize {
         let head = self.head.load(Acquire);
-        let n = (out.len().min(RING - 16) as u64).min(head) as usize;
+        let fresh = head.saturating_sub(since);
+        let n = (out.len().min(RING - 16) as u64).min(fresh) as usize;
         for (i, slot) in out[..n].iter_mut().enumerate() {
             *slot = self.us[(head - n as u64 + i as u64) as usize % RING].load(Relaxed);
         }
@@ -184,6 +337,9 @@ pub(crate) struct Source {
     /// made into.
     pub(crate) overlay_text_ns: AtomicU64,
     pub(crate) overlay_text_writes: AtomicU64,
+    /// Frames noted before this count are from before the overlay was last
+    /// hidden: not shown, not in its numbers.
+    pub(crate) fresh_from: AtomicU64,
 }
 
 impl Source {
@@ -195,6 +351,7 @@ impl Source {
             overlay_frames: AtomicU64::new(0),
             overlay_text_ns: AtomicU64::new(0),
             overlay_text_writes: AtomicU64::new(0),
+            fresh_from: AtomicU64::new(0),
         }
     }
 }
@@ -210,8 +367,18 @@ pub(crate) fn start() {
             .name("victory-stats".into())
             .spawn(|| {
                 let mut history = History::default();
+                let mut hidden = false;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(250));
+                    // Hidden (F10): no system calls, and the rates start
+                    // again from the first look after.
+                    if level() == 0 {
+                        hidden = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut hidden) {
+                        history = History::default();
+                    }
                     sample(&SOURCE, &mut history);
                 }
             });
@@ -405,7 +572,9 @@ fn sample(source: &Source, history: &mut History) {
     // The frames of the last WINDOW_S seconds (or the ring's, if they are
     // so short that it holds fewer).
     let mut lengths = [0u32; RING - 16];
-    let n = source.ring.last(&mut lengths);
+    let n = source
+        .ring
+        .last_since(&mut lengths, source.fresh_from.load(Relaxed));
     let (usual, p99, max, graph_max) = recent(&mut lengths[..n], WINDOW_S * 1_000_000);
     // SAFETY: plain data the call fills in, and our own process.
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
@@ -482,22 +651,27 @@ pub(crate) fn video_memory() -> [u64; 4] {
     [0; 4]
 }
 
-/// Colours of a line of text, as indices into the overlay's palette.
-pub(crate) const YELLOW: u8 = 1;
-pub(crate) const WHITE: u8 = 2;
-pub(crate) const DIM: u8 = 3;
-pub(crate) const AMBER: u8 = 5;
-pub(crate) const RED: u8 = 6;
+/// How a line of the overlay's A/B status reads (the card colours it).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    /// Nothing to say yet.
+    #[default]
+    Dim,
+    /// A switch is on.
+    On,
+    /// None is.
+    Off,
+}
 
-/// A line of text and its colour.
+/// A line of text and its tone.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub(crate) struct Line {
     pub(crate) text: String,
-    pub(crate) colour: u8,
+    pub(crate) tone: Tone,
 }
 
-/// Most columns a line of text may have.
-pub(crate) const COLS: u32 = 36;
+/// Most columns a line of text may have: the card's width in characters.
+pub(crate) const COLS: u32 = 32;
 
 /// Where an `VICTORY_AB` run is, for the overlay's two lines about it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -548,29 +722,13 @@ pub(crate) fn ab_slot(enabled: bool) -> AbSlot<'static> {
     AbSlot::Off
 }
 
-/// Colours of the A/B lines: the switches on, and off.
-pub(crate) const AB_ON: u8 = 4;
-pub(crate) const AB_OFF: u8 = AMBER;
-
-/// How many lines of text `level` has, the graph's scale line included, and
-/// two more for an A/B run's status (`ab`).
-pub(crate) fn line_count(level: u8, ab: bool) -> u32 {
-    let base = match level {
-        0 => return 0,
-        1 => 3,
-        2 => 8,
-        _ => 9,
-    };
-    base + if ab { AB_LINES } else { 0 }
-}
-
 /// A size in MB as GB with a decimal.
-fn gb(mb: f64) -> String {
+pub(crate) fn gb(mb: f64) -> String {
     format!("{:.1}", mb / 1024.0)
 }
 
 /// A scale in microseconds as ms, whole where it is.
-fn ms_label(us: f64) -> String {
+pub(crate) fn ms_label(us: f64) -> String {
     let ms = us / 1e3;
     if (ms - ms.round()).abs() < 0.05 {
         format!("{ms:.0}")
@@ -579,11 +737,11 @@ fn ms_label(us: f64) -> String {
     }
 }
 
-/// Where the second column of a line of two begins, in characters.
-pub(crate) const COL2: usize = 20;
-
-/// The window the 99th percentile and the longest frame are taken over.
-pub(crate) const WINDOW_S: u64 = 10;
+/// A packed size (`width * 65536 + height`) as `(width, height)`.
+pub(crate) fn unpack(v: f64) -> (u32, u32) {
+    let v = v as u32;
+    (v >> 16, v & 0xffff)
+}
 
 /// Lines being filled in, one after another.
 struct Fill<'a> {
@@ -593,67 +751,35 @@ struct Fill<'a> {
 
 impl Fill<'_> {
     /// A line of one cell.
-    fn one(&mut self, colour: u8, args: std::fmt::Arguments) {
+    fn one(&mut self, tone: Tone, args: std::fmt::Arguments) {
         let line = &mut self.out[self.at];
-        line.colour = colour;
+        line.tone = tone;
         let _ = line.text.write_fmt(args);
         self.at += 1;
-    }
-
-    /// A line of two cells: the second begins at [`COL2`] in every line.
-    fn two(&mut self, colour: u8, left: std::fmt::Arguments, right: std::fmt::Arguments) {
-        let line = &mut self.out[self.at];
-        line.colour = colour;
-        let _ = line.text.write_fmt(left);
-        let pad = COL2.saturating_sub(line.text.chars().count()).max(1);
-        line.text.extend(std::iter::repeat_n(' ', pad));
-        let _ = line.text.write_fmt(right);
-        self.at += 1;
-    }
-}
-
-/// A packed size (`width * 65536 + height`) as `(width, height)`.
-fn unpack(v: f64) -> (u32, u32) {
-    let v = v as u32;
-    (v >> 16, v & 0xffff)
-}
-
-/// `RES 1920X1080 TO 3840X2160`: the frame's internal render resolution (the
-/// title scales it dynamically) and the presented one; one size alone when
-/// they are the same or only one is known; `RES --` when neither is.
-fn res_line(f: &mut Fill, inside: f64, out: f64) {
-    let ((iw, ih), (ow, oh)) = (unpack(inside), unpack(out));
-    match (iw != 0, ow != 0) {
-        (true, true) if (iw, ih) != (ow, oh) => {
-            f.one(WHITE, format_args!("RES {iw}X{ih} TO {ow}X{oh}"))
-        }
-        (true, _) => f.one(WHITE, format_args!("RES {iw}X{ih}")),
-        (false, true) => f.one(WHITE, format_args!("RES {ow}X{oh}")),
-        (false, false) => f.one(DIM, format_args!("RES --")),
     }
 }
 
 /// The two lines about an A/B run: `A/B PHASE 7 CYCLE 2  12 S LEFT` (or
 /// `SETTLING` in the first second, whose frames are not counted), and which
 /// switches are on: `ON: NAME` or `OFF: NAME` for one, `ON: A B` for more
-/// (`ON: NONE` with all off). Green while a switch is on, amber when none.
+/// (`ON: NONE` with all off). On while a switch is, off when none.
 fn ab_lines(f: &mut Fill, ab: AbSlot) {
     match ab {
         AbSlot::Off => {}
         AbSlot::Waiting => {
-            f.one(DIM, format_args!("A/B WAITING FOR THE FIRST PHASE"));
-            f.one(DIM, format_args!(""));
+            f.one(Tone::Dim, format_args!("A/B WAITING FOR THE FIRST PHASE"));
+            f.one(Tone::Dim, format_args!(""));
         }
         AbSlot::Phase(v) => {
-            let colour = if v.bits != 0 { AB_ON } else { AB_OFF };
+            let tone = if v.bits != 0 { Tone::On } else { Tone::Off };
             if v.settling {
                 f.one(
-                    colour,
+                    tone,
                     format_args!("A/B PHASE {} CYCLE {}  SETTLING", v.phase, v.cycle + 1),
                 );
             } else {
                 f.one(
-                    colour,
+                    tone,
                     format_args!(
                         "A/B PHASE {} CYCLE {}  {:.0} S LEFT",
                         v.phase,
@@ -689,97 +815,28 @@ fn ab_lines(f: &mut Fill, ab: AbSlot) {
             if let Some((i, _)) = text.char_indices().nth(COLS as usize) {
                 text.truncate(i);
             }
-            f.out[at].colour = colour;
+            f.out[at].tone = tone;
             f.at += 1;
         }
     }
 }
 
-/// The overlay's text for `level`, into `out` (its strings are reused).
-/// Capitals only: the font has no others. Lines of two cells put the
-/// second at column [`COL2`]. The last line is the graph's.
-pub(crate) fn lines(s: &Snap, level: u8, ab: AbSlot, out: &mut Vec<Line>) {
-    let g = |f: F| s[f as usize];
-    let n = line_count(level, ab != AbSlot::Off) as usize;
+/// The overlay's lines about an A/B run into `out` (its strings are reused):
+/// [`AB_LINES`] of them, or none without a run.
+pub(crate) fn ab_text(ab: AbSlot, out: &mut Vec<Line>) {
+    let n = if ab == AbSlot::Off { 0 } else { AB_LINES as usize };
     out.resize_with(n, Line::default);
     for line in out.iter_mut() {
         line.text.clear();
-        line.colour = WHITE;
+        line.tone = Tone::Dim;
     }
     let mut f = Fill { out, at: 0 };
-    if g(F::Ms) > 0.0 {
-        f.one(
-            YELLOW,
-            format_args!("{:.1} FPS  {:.1} MS", g(F::Fps), g(F::Ms)),
-        );
-    } else {
-        f.one(YELLOW, format_args!("-- FPS"));
-    }
-    f.two(
-        WHITE,
-        format_args!("P99 ({WINDOW_S}S) {:.1} MS", g(F::P99Ms)),
-        format_args!("MAX {:.1} MS", g(F::MaxMs)),
-    );
-    if level >= 2 {
-        f.two(
-            WHITE,
-            format_args!("CPU {:.1} CORES", g(F::Cores)),
-            format_args!("PREP {:.1} MS", g(F::PrepMs)),
-        );
-        f.two(
-            WHITE,
-            format_args!("GPU {:.0}% BUSY", g(F::GpuBusy)),
-            format_args!("WAIT {:.1} MS", g(F::WaitMs)),
-        );
-        f.two(
-            WHITE,
-            format_args!("RAM {} GB", gb(g(F::RamMb))),
-            format_args!("COMMIT {} GB", gb(g(F::CommitMb))),
-        );
-        // The card's memory near its budget is what lost the device in
-        // runs 277 and 279 (90 and 92 hundredths of it).
-        let full = if g(F::VramBudgetMb) > 0.0 {
-            g(F::VramUsedMb) / g(F::VramBudgetMb)
-        } else {
-            0.0
-        };
-        f.two(
-            match full {
-                f if f >= 0.95 => RED,
-                f if f >= 0.85 => AMBER,
-                _ => WHITE,
-            },
-            format_args!(
-                "VRAM {} / {} GB",
-                gb(g(F::VramUsedMb)),
-                gb(g(F::VramBudgetMb))
-            ),
-            format_args!("SHARED {} GB", gb(g(F::SharedMb))),
-        );
-        res_line(&mut f, g(F::ResIn), g(F::ResOut));
-    }
-    if level >= 3 {
-        f.two(
-            WHITE,
-            format_args!("PC FREE {} GB", gb(g(F::FreeMb))),
-            format_args!("DRAWS {:.0}", g(F::Draws)),
-        );
-    }
     ab_lines(&mut f, ab);
-    // The line across the graph is the 33.3 ms target where the scale covers it.
-    if g(F::GraphMaxUs) >= 33_300.0 {
-        f.one(
-            DIM,
-            format_args!("GRAPH 0 TO {} MS  LINE 33.3 MS", ms_label(g(F::GraphMaxUs))),
-        );
-    } else {
-        f.one(
-            DIM,
-            format_args!("GRAPH 0 TO {} MS", ms_label(g(F::GraphMaxUs))),
-        );
-    }
     debug_assert_eq!(f.at, n);
 }
+
+/// The window the 99th percentile and the longest frame are taken over.
+pub(crate) const WINDOW_S: u64 = 10;
 
 #[cfg(test)]
 mod tests {
@@ -975,57 +1032,6 @@ mod tests {
         s
     }
 
-    #[test]
-    fn the_text_has_each_level_s_lines_and_fits_the_columns() {
-        let mut out = Vec::new();
-        lines(&snap(), 1, AbSlot::Off, &mut out);
-        let text: Vec<&str> = out.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(
-            text,
-            [
-                "12.3 FPS  81.0 MS",
-                "P99 (10S) 140.0 MS  MAX 201.3 MS",
-                "GRAPH 0 TO 200 MS  LINE 33.3 MS"
-            ]
-        );
-        lines(&snap(), 2, AbSlot::Off, &mut out);
-        let text: Vec<&str> = out.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(
-            text,
-            [
-                "12.3 FPS  81.0 MS",
-                "P99 (10S) 140.0 MS  MAX 201.3 MS",
-                "CPU 3.4 CORES       PREP 52.1 MS",
-                "GPU 74% BUSY        WAIT 30.2 MS",
-                "RAM 22.1 GB         COMMIT 28.0 GB",
-                "VRAM 9.8 / 11.0 GB  SHARED 1.2 GB",
-                "RES 1920X1080 TO 3840X2160",
-                "GRAPH 0 TO 200 MS  LINE 33.3 MS",
-            ]
-        );
-        lines(&snap(), 3, AbSlot::Off, &mut out);
-        assert_eq!(out.len(), line_count(3, false) as usize);
-        assert_eq!(out[7].text, "PC FREE 3.1 GB      DRAWS 4200");
-        assert!(
-            out.iter().all(|l| !l.text.contains("OVERLAY")),
-            "the overlay's own cost is in the log, not on screen"
-        );
-        for level in 1..=3 {
-            lines(&snap(), level, AbSlot::Off, &mut out);
-            assert_eq!(out.len(), line_count(level, false) as usize);
-            for l in &out {
-                assert!(l.text.chars().count() as u32 <= COLS, "{:?}", l.text);
-                assert!(
-                    l.text
-                        .chars()
-                        .all(|c| c == ' ' || c != ' ' && crate::fpsbox::glyph(c) != [0; 7]),
-                    "a character the font lacks in {:?}",
-                    l.text
-                );
-            }
-        }
-    }
-
     fn view<'a>(names: &'a [String], bits: u32, left_s: f64, settling: bool) -> AbSlot<'a> {
         AbSlot::Phase(AbView {
             phase: 7,
@@ -1035,137 +1041,6 @@ mod tests {
             left_s,
             settling,
         })
-    }
-
-    #[test]
-    fn an_ab_run_adds_two_lines_that_say_where_it_is() {
-        let one = vec!["VICTORY_HEAP_WORKER".to_string()];
-        let mut out = Vec::new();
-        // No VICTORY_AB: nothing added.
-        lines(&snap(), 1, AbSlot::Off, &mut out);
-        assert_eq!(out.len(), line_count(1, false) as usize);
-        // On, 11.2 s left in the phase: whole seconds, rounded up.
-        lines(&snap(), 1, view(&one, 1, 11.2, false), &mut out);
-        assert_eq!(out.len(), line_count(1, true) as usize);
-        assert_eq!(out.len(), line_count(1, false) as usize + 2);
-        let ab: Vec<(&str, u8)> = out[2..4]
-            .iter()
-            .map(|l| (l.text.as_str(), l.colour))
-            .collect();
-        assert_eq!(
-            ab,
-            [
-                ("A/B PHASE 7 CYCLE 2  12 S LEFT", AB_ON),
-                ("ON: VICTORY_HEAP_WORKER", AB_ON)
-            ]
-        );
-        // The graph's line stays last.
-        assert!(out.last().unwrap().text.starts_with("GRAPH"));
-        // Off: another colour, and the switch named as off.
-        lines(&snap(), 1, view(&one, 0, 3.0, false), &mut out);
-        assert_eq!(out[2].text, "A/B PHASE 7 CYCLE 2  3 S LEFT");
-        assert_eq!(out[3].text, "OFF: VICTORY_HEAP_WORKER");
-        assert_eq!((out[2].colour, out[3].colour), (AB_OFF, AB_OFF));
-        assert_ne!(AB_ON, AB_OFF);
-        // The first second of a phase is marked as not counted.
-        lines(&snap(), 1, view(&one, 1, 19.5, true), &mut out);
-        assert_eq!(out[2].text, "A/B PHASE 7 CYCLE 2  SETTLING");
-        // Two or more switches: the ones that are on (bit 1 is the second).
-        let two = vec!["VICTORY_A".to_string(), "VICTORY_B+VICTORY_C".to_string()];
-        lines(&snap(), 2, view(&two, 2, 5.0, false), &mut out);
-        assert_eq!(out[8].text, "ON: VICTORY_B+VICTORY_C");
-        lines(&snap(), 2, view(&two, 3, 5.0, false), &mut out);
-        assert_eq!(out[8].text, "ON: VICTORY_A VICTORY_B+VICTORY_C");
-        lines(&snap(), 2, view(&two, 0, 5.0, false), &mut out);
-        assert_eq!((out[8].text.as_str(), out[8].colour), ("ON: NONE", AB_OFF));
-        // A line too long for the box is cut at its width, and every character
-        // of it is in the font.
-        let long = vec!["VICTORY_A_VERY_LONG_SWITCH_NAME_INDEED_SO_LONG".to_string()];
-        lines(&snap(), 3, view(&long, 1, 5.0, false), &mut out);
-        assert_eq!(out[9].text.chars().count() as u32, COLS);
-        for l in &out {
-            assert!(
-                l.text
-                    .chars()
-                    .all(|c| c == ' ' || crate::fpsbox::glyph(c) != [0; 7]),
-                "{:?}",
-                l.text
-            );
-        }
-        // Lowercase names are shown as capitals.
-        let lower = vec!["victory_x".to_string()];
-        lines(&snap(), 1, view(&lower, 1, 5.0, false), &mut out);
-        assert_eq!(out[3].text, "ON: VICTORY_X");
-        // Before the first present: two lines that say so.
-        lines(&snap(), 1, AbSlot::Waiting, &mut out);
-        assert_eq!(out.len(), line_count(1, true) as usize);
-        assert_eq!(out[2].text, "A/B WAITING FOR THE FIRST PHASE");
-        // None of it without a diagnostics build or without VICTORY_AB.
-        assert!(!ab_enabled() || cfg!(feature = "diagnostics"));
-        assert_eq!(ab_slot(false), AbSlot::Off);
-    }
-
-    #[test]
-    fn the_second_column_begins_at_the_same_place_in_every_line_of_two() {
-        let mut out = Vec::new();
-        for level in 2..=3 {
-            lines(&snap(), level, AbSlot::Off, &mut out);
-            // Every line from the third on but the graph's and RES is a line of two cells.
-            for l in out[2..out.len() - 1]
-                .iter()
-                .filter(|l| !l.text.starts_with("RES"))
-            {
-                let second = l.text.char_indices().find(|&(i, c)| i >= COL2 && c != ' ');
-                let (at, _) = second.unwrap();
-                assert_eq!(at, COL2, "{:?}", l.text);
-                assert_eq!(l.text.as_bytes()[COL2 - 1], b' ', "{:?}", l.text);
-            }
-        }
-        // The P99 line as well, with the widest first cell and the widest second.
-        let mut s = snap();
-        s[F::P99Ms as usize] = 9999.9;
-        s[F::MaxMs as usize] = 99999.9;
-        lines(&s, 1, AbSlot::Off, &mut out);
-        assert_eq!(out[1].text, "P99 (10S) 9999.9 MS MAX 99999.9 MS");
-        // A first cell longer than the column still gets a space before the second.
-        s[F::VramUsedMb as usize] = 100.0 * 1024.0;
-        s[F::VramBudgetMb as usize] = 100.0 * 1024.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(out[5].text, "VRAM 100.0 / 100.0 GB SHARED 1.2 GB");
-    }
-
-    #[test]
-    fn the_resolution_line_says_what_is_known() {
-        let mut out = Vec::new();
-        let res = |out: &Vec<Line>| out[5 + 1].text.clone();
-        let mut s = snap();
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(res(&out), "RES 1920X1080 TO 3840X2160");
-        s[F::ResIn as usize] = s[F::ResOut as usize];
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(res(&out), "RES 3840X2160", "native: one size");
-        s[F::ResIn as usize] = 0.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(res(&out), "RES 3840X2160", "no scene found: the output");
-        s[F::ResOut as usize] = 0.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(res(&out), "RES --");
-        assert_eq!(out[6].colour, DIM);
-    }
-
-    #[test]
-    fn the_line_across_the_graph_is_named_only_when_the_scale_holds_it() {
-        let mut out = Vec::new();
-        let mut s = snap();
-        s[F::GraphMaxUs as usize] = 100_000.0;
-        lines(&s, 1, AbSlot::Off, &mut out);
-        assert_eq!(out[2].text, "GRAPH 0 TO 100 MS  LINE 33.3 MS");
-        s[F::GraphMaxUs as usize] = 33_300.0;
-        lines(&s, 1, AbSlot::Off, &mut out);
-        assert_eq!(out[2].text, "GRAPH 0 TO 33.3 MS  LINE 33.3 MS");
-        s[F::GraphMaxUs as usize] = 20_000.0;
-        lines(&s, 1, AbSlot::Off, &mut out);
-        assert_eq!(out[2].text, "GRAPH 0 TO 20 MS");
     }
 
     #[test]
@@ -1236,54 +1111,6 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_numbers_still_fit_and_the_font_has_what_they_use() {
-        let mut s = snap();
-        s[F::Fps as usize] = 999.9;
-        s[F::Ms as usize] = 9999.9;
-        s[F::P99Ms as usize] = 9999.9;
-        s[F::MaxMs as usize] = 99999.9;
-        s[F::Cores as usize] = 12.0;
-        s[F::PrepMs as usize] = 9999.9;
-        s[F::WaitMs as usize] = 9999.9;
-        s[F::RamMb as usize] = 100.0 * 1024.0;
-        s[F::CommitMb as usize] = 100.0 * 1024.0;
-        s[F::VramUsedMb as usize] = 16.0 * 1024.0;
-        s[F::VramBudgetMb as usize] = 16.0 * 1024.0;
-        s[F::SharedMb as usize] = 99.0 * 1024.0;
-        let mut out = Vec::new();
-        lines(&s, 3, AbSlot::Off, &mut out);
-        for l in &out {
-            assert!(l.text.chars().count() as u32 <= COLS, "{:?}", l.text);
-        }
-    }
-
-    #[test]
-    fn the_card_s_memory_line_warns_near_the_budget() {
-        let mut s = snap();
-        let mut out = Vec::new();
-        s[F::VramUsedMb as usize] = 0.8 * 11.0 * 1024.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(out[5].colour, WHITE, "8 tenths of the budget");
-        s[F::VramUsedMb as usize] = 0.9 * 11.0 * 1024.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(out[5].colour, AMBER);
-        s[F::VramUsedMb as usize] = 0.96 * 11.0 * 1024.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(out[5].colour, RED);
-        s[F::VramBudgetMb as usize] = 0.0;
-        lines(&s, 2, AbSlot::Off, &mut out);
-        assert_eq!(out[5].colour, WHITE, "no budget known");
-    }
-
-    #[test]
-    fn before_the_first_frames_the_text_says_so() {
-        let mut out = Vec::new();
-        lines(&[0.0; FIELDS], 1, AbSlot::Off, &mut out);
-        assert_eq!(out[0].text, "-- FPS");
-        assert_eq!(out[2].text, "GRAPH 0 TO 0 MS");
-    }
-
-    #[test]
     fn the_snapshot_is_published_whole_and_counted() {
         let cell = SnapCell::new();
         assert_eq!(cell.generation(), 0);
@@ -1305,5 +1132,197 @@ mod tests {
         for c in ('A'..='Z').chain("0123456789.%/:-".chars()) {
             assert!(crate::fpsbox::glyph(c).iter().all(|&r| r < 32), "{c}");
         }
+    }
+
+    #[test]
+    fn f10_shows_and_hides_at_the_level_it_had_and_shift_f10_steps_the_detail() {
+        let on = |l| Osd::from_startup(l);
+        // Started visible: F10 hides, F10 again is back at that level.
+        for level in 1..=3 {
+            let hidden = on(level).pressed(Press::Toggle);
+            assert_eq!(hidden.level, 0, "{level}");
+            assert_eq!(hidden.pressed(Press::Toggle).level, level);
+        }
+        // Started hidden (VICTORY_STATS=0): F10 turns it on at the full level.
+        assert_eq!(on(0).level, 0);
+        assert_eq!(on(0).pressed(Press::Toggle).level, 3);
+        // More than 3 is 3.
+        assert_eq!(on(9).level, 3);
+        // Shift+F10 cycles 1, 2, 3, 1 ...
+        let mut o = on(1);
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            o = o.pressed(Press::Detail);
+            seen.push(o.level);
+        }
+        assert_eq!(seen, [2, 3, 1, 2, 3, 1, 2]);
+        // ... and does nothing while hidden (it does not turn it on).
+        let hidden = on(2).pressed(Press::Toggle);
+        assert_eq!(hidden.pressed(Press::Detail), hidden);
+        // The level picked by Shift+F10 is what F10 brings back.
+        let picked = on(3).pressed(Press::Detail); // 1
+        assert_eq!(picked.level, 1);
+        assert_eq!(picked.pressed(Press::Toggle).pressed(Press::Toggle).level, 1);
+        // A hidden start, shown, stepped, hidden, shown: the stepped level.
+        let o = on(0)
+            .pressed(Press::Toggle)
+            .pressed(Press::Detail)
+            .pressed(Press::Toggle)
+            .pressed(Press::Toggle);
+        assert_eq!(o.level, 1);
+        // Packed into a byte and back, every state.
+        for level in 0..=3 {
+            for back in 1..=3 {
+                let o = Osd { level, back };
+                assert_eq!(Osd::unpack(o.pack()), o);
+                assert_ne!(o.pack(), OsdCell::UNSET);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cell_starts_from_the_switch_once_and_counts_each_time_it_is_shown_again() {
+        let cell = OsdCell::new();
+        // The startup level is asked for once, whatever happens after.
+        let asked = std::cell::Cell::new(0);
+        let counter = &asked;
+        let start = |l: u8| {
+            move || {
+                counter.set(counter.get() + 1);
+                l
+            }
+        };
+        assert_eq!(cell.get(start(0)).level, 0);
+        assert_eq!(cell.get(start(2)).level, 0, "the first answer stays");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(cell.shown(), 0);
+        // F10: on at 3; counted.
+        let (old, new) = cell.press(Press::Toggle, start(0));
+        assert_eq!((old.level, new.level), (0, 3));
+        assert_eq!(cell.shown(), 1);
+        // Detail and hide are not "shown again".
+        cell.press(Press::Detail, start(0));
+        assert_eq!(cell.get(start(0)).level, 1);
+        assert_eq!(cell.shown(), 1);
+        assert_eq!(cell.press(Press::Toggle, start(0)).1.level, 0);
+        assert_eq!(cell.press(Press::Detail, start(0)).1.level, 0);
+        assert_eq!(cell.shown(), 1);
+        assert_eq!(cell.press(Press::Toggle, start(0)).1.level, 1);
+        assert_eq!(cell.shown(), 2);
+        assert_eq!(asked.get(), 1);
+        // A press before anyone asked reads the startup level itself.
+        let fresh = OsdCell::new();
+        assert_eq!(fresh.press(Press::Toggle, start(2)).0.level, 2);
+        assert_eq!(fresh.get(start(0)).level, 0);
+        // Hammered from two threads: every state stays a valid one.
+        let cell = std::sync::Arc::new(OsdCell::new());
+        let threads: Vec<_> = (0..2)
+            .map(|i| {
+                let cell = cell.clone();
+                std::thread::spawn(move || {
+                    for n in 0..5_000 {
+                        let p = if (n + i) % 3 == 0 { Press::Detail } else { Press::Toggle };
+                        let (old, new) = cell.press(p, || 3);
+                        assert!(old.level <= 3 && new.level <= 3);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(cell.get(|| 3).level <= 3);
+    }
+
+    #[test]
+    fn frames_before_the_overlay_was_hidden_are_not_handed_out() {
+        let ring = FrameRing::new();
+        for us in 1..=10 {
+            ring.push(us);
+        }
+        let mut out = [0u32; 8];
+        // Everything after the 6th frame: the 4 newest.
+        assert_eq!(ring.last_since(&mut out, 6), 4);
+        assert_eq!(out[..4], [7, 8, 9, 10]);
+        // Nothing after the last, or after one that is not yet: nothing.
+        assert_eq!(ring.last_since(&mut out, 10), 0);
+        assert_eq!(ring.last_since(&mut out, 99), 0);
+        // Since 0 is all of them (as `last`).
+        assert_eq!(ring.last_since(&mut out, 0), 8);
+        assert_eq!(ring.last(&mut out), 8);
+    }
+
+    #[test]
+    fn an_ab_run_has_two_lines_that_say_where_it_is() {
+        let one = vec!["VICTORY_HEAP_WORKER".to_string()];
+        let mut out = Vec::new();
+        // No VICTORY_AB: no lines.
+        ab_text(AbSlot::Off, &mut out);
+        assert!(out.is_empty());
+        // On, 11.2 s left in the phase: whole seconds, rounded up.
+        ab_text(view(&one, 1, 11.2, false), &mut out);
+        let ab: Vec<(&str, Tone)> = out.iter().map(|l| (l.text.as_str(), l.tone)).collect();
+        assert_eq!(
+            ab,
+            [
+                ("A/B PHASE 7 CYCLE 2  12 S LEFT", Tone::On),
+                ("ON: VICTORY_HEAP_WORKER", Tone::On)
+            ]
+        );
+        assert_eq!(out.len(), AB_LINES as usize);
+        // Off: another tone, and the switch named as off.
+        ab_text(view(&one, 0, 3.0, false), &mut out);
+        assert_eq!(out[0].text, "A/B PHASE 7 CYCLE 2  3 S LEFT");
+        assert_eq!(out[1].text, "OFF: VICTORY_HEAP_WORKER");
+        assert_eq!((out[0].tone, out[1].tone), (Tone::Off, Tone::Off));
+        // The first second of a phase is marked as not counted.
+        ab_text(view(&one, 1, 19.5, true), &mut out);
+        assert_eq!(out[0].text, "A/B PHASE 7 CYCLE 2  SETTLING");
+        // Two or more switches: the ones that are on (bit 1 is the second).
+        let two = vec!["VICTORY_A".to_string(), "VICTORY_B+VICTORY_C".to_string()];
+        ab_text(view(&two, 2, 5.0, false), &mut out);
+        assert_eq!(out[1].text, "ON: VICTORY_B+VICTORY_C");
+        ab_text(view(&two, 3, 5.0, false), &mut out);
+        // Cut at the card's 32 columns.
+        assert_eq!(out[1].text, "ON: VICTORY_A VICTORY_B+VICTORY_");
+        ab_text(view(&two, 0, 5.0, false), &mut out);
+        assert_eq!((out[1].text.as_str(), out[1].tone), ("ON: NONE", Tone::Off));
+        // A line too long for the card is cut at its width, and every
+        // character of it is in the font.
+        let long = vec!["VICTORY_A_VERY_LONG_SWITCH_NAME_INDEED_SO_LONG".to_string()];
+        ab_text(view(&long, 1, 5.0, false), &mut out);
+        assert_eq!(out[1].text.chars().count() as u32, COLS);
+        for l in &out {
+            assert!(
+                l.text
+                    .chars()
+                    .all(|c| c == ' ' || crate::fpsbox::glyph(c) != [0; 7]),
+                "{:?}",
+                l.text
+            );
+        }
+        // Lowercase names are shown as capitals.
+        let lower = vec!["victory_x".to_string()];
+        ab_text(view(&lower, 1, 5.0, false), &mut out);
+        assert_eq!(out[1].text, "ON: VICTORY_X");
+        // Before the first present: two lines that say so.
+        ab_text(AbSlot::Waiting, &mut out);
+        assert_eq!(out.len(), AB_LINES as usize);
+        assert_eq!(out[0].text, "A/B WAITING FOR THE FIRST PHASE");
+        assert!(out[0].text.len() as u32 <= COLS);
+        // None of it without a diagnostics build or without VICTORY_AB.
+        assert!(!ab_enabled() || cfg!(feature = "diagnostics"));
+        assert_eq!(ab_slot(false), AbSlot::Off);
+    }
+
+    #[test]
+    fn the_small_formats_are_what_the_card_prints() {
+        assert_eq!(gb(22.1 * 1024.0), "22.1");
+        assert_eq!(gb(0.0), "0.0");
+        assert_eq!(ms_label(200_000.0), "200");
+        assert_eq!(ms_label(33_300.0), "33.3");
+        assert_eq!(ms_label(16_700.0), "16.7");
+        assert_eq!(unpack(f64::from(1920u32 << 16 | 1080)), (1920, 1080));
+        assert_eq!(unpack(0.0), (0, 0));
     }
 }

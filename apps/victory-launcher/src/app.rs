@@ -797,7 +797,7 @@ impl App {
                 ui,
                 accent,
                 "FPS overlay",
-                "Frame rate counter in the corner",
+                "Frame rate and stats card in the corner (F10 toggles in-game)",
                 &mut s.fps_overlay,
             );
         });

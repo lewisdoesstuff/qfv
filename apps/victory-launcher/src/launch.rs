@@ -146,6 +146,11 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         "VICTORY_FPS_COUNTER",
         if s.fps_overlay { "1" } else { "0" },
     );
+    // The stats overlay starts shown (its default, level 3) unless the box is
+    // off; F10 shows or hides it in the game either way.
+    if !s.fps_overlay {
+        set(&mut env, "VICTORY_STATS", "0");
+    }
     let threads = match s.compile_threads {
         0 => auto_compile_threads(cores),
         n => n,
@@ -286,6 +291,7 @@ mod tests {
             "VICTORY_VK_HW_RT",
             "VICTORY_AMBIENT",
             "VICTORY_FPS_COUNTER",
+            "VICTORY_STATS",
             "VICTORY_VK_COMPILE_THREADS",
         ] {
             assert!(!keys.contains(&own), "{own}");
@@ -393,7 +399,17 @@ mod tests {
         assert_eq!(get(&env, "VICTORY_VK_HW_RT"), Some("1"));
         assert_eq!(get(&env, "VICTORY_AMBIENT"), Some("0"));
         assert_eq!(get(&env, "VICTORY_FPS_COUNTER"), Some("0"));
+        assert_eq!(
+            get(&env, "VICTORY_STATS"),
+            Some("0"),
+            "overlay off: the game starts with it hidden (F10 shows it)"
+        );
         assert_eq!(get(&env, "VICTORY_VK_COMPILE_THREADS"), Some("10"));
+        // On (the default): left unset, the overlay's own default of level 3.
+        let on = environment(&Settings::default(), 12);
+        assert!(Settings::default().fps_overlay);
+        assert_eq!(get(&on, "VICTORY_FPS_COUNTER"), Some("1"));
+        assert_eq!(get(&on, "VICTORY_STATS"), None);
         assert_eq!(
             get(&env, "VICTORY_CACHE_DIR"),
             None,

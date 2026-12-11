@@ -145,6 +145,10 @@ pub struct FlipOverlay {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// The box's cut corners: pixels left out at each end of its first rows
+    /// and, mirrored, its last (all 0: a plain rectangle). What is left out
+    /// is not copied, so the picture shows there.
+    pub inset: [u8; crate::device::present::CORNER_ROWS],
 }
 
 /// A host-visible buffer for flip overlays ([`Backend::overlay_buffer`]).
@@ -796,6 +800,7 @@ impl Backend {
                 y: ov.y,
                 width: ov.width,
                 height: ov.height,
+                inset: ov.inset,
             }),
             watch: watch.as_ref().map(|(_, w, _)| *w),
         };

@@ -184,9 +184,11 @@ extern "system" fn window_proc(
         return 0;
     }
     // Alt+Enter toggles borderless full screen (the title never sees it;
-    // D3D12's own exclusive switch is off, `DXGI_MWA_NO_ALT_ENTER`), and
-    // mouse look hides the cursor over the client area
-    // (`victory_gpu::window_mode`, derived from Project Luna, GPL-3.0).
+    // D3D12's own exclusive switch is off, `DXGI_MWA_NO_ALT_ENTER`), F10 and
+    // Shift+F10 show, hide and step the stats overlay (consumed here too, so
+    // the system's menu key never reaches the window), and mouse look hides
+    // the cursor over the client area (`victory_gpu::window_mode`, derived
+    // from Project Luna, GPL-3.0).
     if let Some(r) = victory_gpu::window_mode::handle(hwnd as isize, message, wparam, lparam) {
         return r;
     }

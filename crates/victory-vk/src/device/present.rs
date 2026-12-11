@@ -71,6 +71,77 @@ pub struct OverlayCopy {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// The box's cut corners: pixels left out at each end of its first
+    /// rows (and, mirrored, its last), see [`overlay_bands`]. All 0: a plain
+    /// rectangle.
+    pub inset: [u8; CORNER_ROWS],
+}
+
+/// Rows at each end of an overlay box whose ends may be cut ([`OverlayCopy::inset`]).
+pub const CORNER_ROWS: usize = 8;
+
+/// Most bands [`overlay_bands`] gives: every corner row alone, top and
+/// bottom, and the middle.
+pub const MAX_BANDS: usize = 2 * CORNER_ROWS + 1;
+
+/// A run of rows of an overlay box that is copied as one rectangle: from row
+/// `row`, `rows` of them, with `inset` pixels left out at each end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Band {
+    pub row: u32,
+    pub rows: u32,
+    pub inset: u32,
+}
+
+/// The rectangles an overlay box of `width` by `height` is copied in so that
+/// its corners are cut as `inset` says (`inset[i]` pixels off each end of row
+/// `i` and of row `height - 1 - i`; rows past the last non-zero entry are
+/// whole). Runs of rows with the same inset are one band. Returns the bands
+/// and how many there are; they are in row order, never overlap, and cover
+/// every row. A box too narrow for its insets, or too short to have both
+/// ends, is copied whole.
+pub fn overlay_bands(width: u32, height: u32, inset: &[u8; CORNER_ROWS]) -> ([Band; MAX_BANDS], usize) {
+    let mut bands = [Band::default(); MAX_BANDS];
+    let whole = |bands: &mut [Band; MAX_BANDS]| {
+        bands[0] = Band {
+            row: 0,
+            rows: height,
+            inset: 0,
+        };
+        (*bands, 1)
+    };
+    // Rows with a cut at the top: leading non-zero entries, on a box at
+    // least twice that tall, and no inset wider than half the box.
+    let cut = inset.iter().take_while(|&&i| i > 0).count() as u32;
+    if cut == 0
+        || height < 2 * cut + 1
+        || inset[..cut as usize]
+            .iter()
+            .any(|&i| 2 * u32::from(i) >= width)
+    {
+        return whole(&mut bands);
+    }
+    let mut n = 0;
+    let mut push = |bands: &mut [Band; MAX_BANDS], row: u32, rows: u32, inset: u32| {
+        // Merge with the band before it when the inset is the same.
+        if n > 0 {
+            let last: &mut Band = &mut bands[n - 1];
+            if last.inset == inset {
+                last.rows += rows;
+                return;
+            }
+        }
+        bands[n] = Band { row, rows, inset };
+        n += 1;
+    };
+    for i in 0..cut {
+        push(&mut bands, i, 1, u32::from(inset[i as usize]));
+    }
+    push(&mut bands, cut, height - 2 * cut, 0);
+    for i in (0..cut).rev() {
+        push(&mut bands, height - 1 - i, 1, u32::from(inset[i as usize]));
+    }
+    (bands, n)
 }
 
 /// What [`Swapchain::acquire_within`] got.
@@ -194,28 +265,36 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
             .buffer(ov.buffer)
             .offset(0)
             .size(vk::WHOLE_SIZE)];
-        let region = [vk::BufferImageCopy2::default()
-            .buffer_offset(ov.offset)
-            // Texels a row (4 bytes each); 0 would mean tight, which the
-            // box's pitch is not.
-            .buffer_row_length(ov.pitch / 4)
-            .buffer_image_height(0)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D {
-                x: ov.x as i32,
-                y: ov.y as i32,
-                z: 0,
-            })
-            .image_extent(vk::Extent3D {
-                width: ov.width,
-                height: ov.height,
-                depth: 1,
-            })];
-        (ov.buffer, to_copy, box_in, region)
+        // One copy region per band: a box with cut corners is a few
+        // rectangles (the middle and a strip per corner row run).
+        let (bands, n) = overlay_bands(ov.width, ov.height, &ov.inset);
+        let mut region = [vk::BufferImageCopy2::default(); MAX_BANDS];
+        for (r, b) in region.iter_mut().zip(&bands[..n]) {
+            *r = vk::BufferImageCopy2::default()
+                .buffer_offset(
+                    ov.offset + u64::from(b.row) * u64::from(ov.pitch) + u64::from(b.inset) * 4,
+                )
+                // Texels a row (4 bytes each); 0 would mean tight, which the
+                // box's pitch is not.
+                .buffer_row_length(ov.pitch / 4)
+                .buffer_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D {
+                    x: (ov.x + b.inset) as i32,
+                    y: (ov.y + b.row) as i32,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: ov.width - 2 * b.inset,
+                    height: b.rows,
+                    depth: 1,
+                });
+        }
+        (ov.buffer, to_copy, box_in, region, n)
     });
     // The magenta watch reads the source (in `GENERAL`) before the blit.
     if let Some(w) = op.watch.as_ref() {
@@ -233,7 +312,7 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
                 .image_memory_barriers(&to_dst),
         );
         d.cmd_blit_image2(cb, &blit);
-        if let Some((buffer, to_copy, box_in, region)) = overlay.as_ref() {
+        if let Some((buffer, to_copy, box_in, region, n)) = overlay.as_ref() {
             d.cmd_pipeline_barrier2(
                 cb,
                 &vk::DependencyInfo::default()
@@ -244,7 +323,7 @@ pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
                 .src_buffer(*buffer)
                 .dst_image(op.dst)
                 .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .regions(region);
+                .regions(&region[..*n]);
             d.cmd_copy_buffer_to_image2(cb, &info);
         }
         d.cmd_pipeline_barrier2(
@@ -688,6 +767,52 @@ fn free_sems(dev: &Device, sems: &[vk::Semaphore]) {
 mod tests {
     use super::*;
     use crate::testkit::Kit;
+
+    /// The rows each band covers, as (first row, rows, inset), checked to
+    /// cover `height` rows in order with no gap or overlap.
+    fn covered(width: u32, height: u32, inset: &[u8; CORNER_ROWS]) -> Vec<(u32, u32, u32)> {
+        let (bands, n) = overlay_bands(width, height, inset);
+        assert!((1..=MAX_BANDS).contains(&n));
+        let mut next = 0;
+        for b in &bands[..n] {
+            assert_eq!(b.row, next, "{bands:?}");
+            assert!(b.rows > 0 && width > 2 * b.inset);
+            next += b.rows;
+        }
+        assert_eq!(next, height);
+        bands[..n].iter().map(|b| (b.row, b.rows, b.inset)).collect()
+    }
+
+    #[test]
+    fn a_box_with_cut_corners_is_a_few_rectangles_that_cover_every_row_once() {
+        let none = [0u8; CORNER_ROWS];
+        assert_eq!(covered(100, 40, &none), [(0, 40, 0)], "square: one copy");
+        // Insets 4, 2, 1, 1 (a radius of 6): rows 3 and 4 are one band.
+        let six = [4, 2, 1, 1, 0, 0, 0, 0];
+        assert_eq!(
+            covered(100, 40, &six),
+            [
+                (0, 1, 4),
+                (1, 1, 2),
+                (2, 2, 1),
+                (4, 32, 0),
+                (36, 2, 1),
+                (38, 1, 2),
+                (39, 1, 4)
+            ]
+        );
+        // The most: eight different insets.
+        let all = [8, 7, 6, 5, 4, 3, 2, 1];
+        let bands = covered(100, 40, &all);
+        assert_eq!(bands.len(), MAX_BANDS);
+        assert_eq!(bands[8], (8, 24, 0));
+        // Too short to have both ends, or too narrow: whole.
+        assert_eq!(covered(100, 8, &all), [(0, 8, 0)]);
+        assert_eq!(covered(10, 40, &all), [(0, 40, 0)]);
+        // Twice the cut rows plus one is the least that is cut.
+        assert_eq!(covered(100, 17, &all).len(), MAX_BANDS);
+        assert_eq!(covered(100, 16, &all), [(0, 16, 0)]);
+    }
 
     #[test]
     fn the_extent_follows_the_window() {

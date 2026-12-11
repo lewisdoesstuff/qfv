@@ -890,13 +890,21 @@ fn flat(t: &VkTexture) -> bool {
 /// others in the air.
 const OVERLAY_RING: usize = 3;
 
-/// The stats overlay under Vulkan: the box (`stats_draw`, drawn on the CPU)
+/// A buffer of the overlay's ring and the version of the card
+/// (`stats_draw::Overlay::version`) it holds, None if it is new: a buffer
+/// that holds the current one is only given the graph's rows.
+struct OverlaySlot {
+    buf: Arc<OverlayBuf>,
+    held: Option<u32>,
+}
+
+/// The stats overlay under Vulkan: the card (`stats_draw`, drawn on the CPU)
 /// and the ring of buffers it is written into. Only the presenting thread
 /// takes it.
 #[derive(Default)]
 struct VkOverlay {
     overlay: crate::stats_draw::Overlay,
-    ring: Vec<Arc<OverlayBuf>>,
+    ring: Vec<OverlaySlot>,
 }
 
 static VK_OVERLAY: Mutex<Option<VkOverlay>> = Mutex::new(None);
@@ -905,26 +913,27 @@ fn vk_overlay() -> MutexGuard<'static, Option<VkOverlay>> {
     VK_OVERLAY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Starts the stats sampler (once) and notes this present's frame length
-/// into the overlay's ring (`stats::SOURCE`).
+/// Starts the stats sampler (once; only a present with the overlay shown gets
+/// here, so a run with `VICTORY_STATS=0` has none until F10) and notes this
+/// present's frame length into the overlay's ring (`stats::SOURCE`).
 fn vk_overlay_note() {
     crate::stats::start();
     vk_overlay()
         .get_or_insert_with(VkOverlay::default)
         .overlay
-        .note(&crate::stats::SOURCE);
+        .note(&crate::stats::SOURCE, crate::stats::shown_generation());
 }
 
 /// The stats overlay for this flip, drawn on the CPU into a ring buffer no
-/// flight reads (`stats_draw::enabled`: off with `VICTORY_STATS=0`). None if
-/// it is off, the swapchain is not B8G8R8A8 (the overlay's bytes), or no
-/// buffer is free. `extent` is the source's size, which the swapchain has
+/// flight reads (`stats_draw::enabled`: hidden with `VICTORY_STATS=0` or F10,
+/// when nothing here runs). None if it is off, the swapchain is not
+/// B8G8R8A8 (the overlay's bytes), or no buffer is free. `extent` is the source's size, which the swapchain has
 /// (`Backend::present` drops an overlay that does not fit the image).
 fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     if !crate::stats_draw::enabled() {
         return None;
     }
+    let level = crate::stats::level();
     if !matches!(
         b.swapchain_format()?,
         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
@@ -949,42 +958,43 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     }
     let mut guard = vk_overlay();
     let v = guard.get_or_insert_with(VkOverlay::default);
-    let frame = v.overlay.place(
-        &crate::stats::SOURCE,
-        &config,
-        (image.width, image.height, DXGI_FORMAT_B8G8R8A8_UNORM),
-        u64::MAX,
-    )?;
+    let frame = v
+        .overlay
+        .place(&crate::stats::SOURCE, &config, level, (image.width, image.height))?;
     let placed = frame.placed;
     let need = placed.size as u64;
     // A buffer no flip holds (the ring's own handle is the only one); made
     // or made again if the ring has none big enough.
-    let slot = match v.ring.iter().position(|o| Arc::strong_count(o) == 1) {
+    let new = |buf| OverlaySlot { buf, held: None };
+    let slot = match v.ring.iter().position(|o| Arc::strong_count(&o.buf) == 1) {
         Some(i) => {
-            if v.ring[i].size() < need {
-                v.ring[i] = b.overlay_buffer(need).ok()?;
+            if v.ring[i].buf.size() < need {
+                v.ring[i] = new(b.overlay_buffer(need).ok()?);
             }
             i
         }
         None if v.ring.len() < OVERLAY_RING => {
-            v.ring.push(b.overlay_buffer(need).ok()?);
+            v.ring.push(new(b.overlay_buffer(need).ok()?));
             v.ring.len() - 1
         }
         None => return None,
     };
-    let text_ns = v.ring[slot].with_bytes(|bytes| {
+    let held = v.ring[slot].held;
+    let text_ns = v.ring[slot].buf.with_bytes(|bytes| {
         v.overlay
-            .fill(&crate::stats::SOURCE, &mut bytes[..placed.size], None)
+            .fill(&crate::stats::SOURCE, &mut bytes[..placed.size], held)
     })?;
+    v.ring[slot].held = Some(v.overlay.version());
     crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
     Some(FlipOverlay {
-        buffer: v.ring[slot].clone(),
+        buffer: v.ring[slot].buf.clone(),
         offset: 0,
         pitch: placed.pitch as u32,
         x: placed.x,
         y: placed.y,
         width: placed.width,
         height: placed.height,
+        inset: placed.inset,
     })
 }
 
