@@ -6729,6 +6729,8 @@ impl Textures {
         // Frame pacing (12-10): pressure shrinks that free nothing the
         // budget sees pause (`calm`, `VICTORY_VK_RES_CALM=1`; off by default).
         let mut kept_trim_pressure: Option<u64> = (pressure == 0).then_some(0);
+        // W27B: whether a trim's pressure is acute (over 94% of the budget).
+        let mut kept_trim_acute = false;
         let calm_ok = pressure == 0 || !may(done) || calm_allows(card);
         if may(done) {
             if pressure == 0 {
@@ -6832,12 +6834,13 @@ impl Textures {
                 let evict_exhausted = picked && want > 0 && !started && q.is_empty();
                 if evict_exhausted || acute_budget {
                     kept_trim_pressure = Some(want);
+                    kept_trim_acute = acute_budget;
                 }
                 r.evict_queue = q;
             }
         }
         if let Some(p) = kept_trim_pressure {
-            mips::note_vram_pressure(p, card.now_ms());
+            mips::note_vram_pressure(p, card.now_ms(), kept_trim_acute);
         }
         let ts7 = std::time::Instant::now();
         // 4. Drain (main 12-04, run 1317): under pressure, the textures in

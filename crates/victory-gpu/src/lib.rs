@@ -164,6 +164,16 @@ pub fn w20b_bgcpu_opt() -> bool {
     toggled!("VICTORY_W20B_BGCPU_OPT", on)
 }
 
+/// Wave 27B (`VICTORY_VK_W27B_DS_OPT`, on; `=0`: c516f87a4's behaviour;
+/// flips by bench lap with `VICTORY_BENCH_AB=VICTORY_VK_W27B_DS_OPT`):
+/// DirectStorage's buffers over 1 MiB (sources, zlib intermediates, raw
+/// reads read beside) come from a shared pool instead of a zeroed
+/// allocation per request. The kept-mips trim of the same wave reads the
+/// variable once at start (`vk_tex::mips`), not by lap.
+pub fn w27b_ds_opt() -> bool {
+    toggled!("VICTORY_VK_W27B_DS_OPT", on)
+}
+
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {

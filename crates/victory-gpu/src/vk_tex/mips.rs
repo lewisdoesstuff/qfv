@@ -2505,6 +2505,63 @@ fn next_kept_cap_gentle(
     base.saturating_sub(KEPT_TRIM_GENTLE_STEP).max(floor)
 }
 
+/// Wave 27B (`VICTORY_VK_W27B_DS_OPT`, default on; `=0`: c516f87a4's trim):
+/// the kept side under pressure that is not acute. Runs 2106/2110/2116
+/// (house-pan, Series X): usage sat just over the high watermark (~13.55 of
+/// a 15.0 GB budget) for minutes, so the residency step's eviction ran dry
+/// again and again and each time trimmed the kept side; the gentle trim's
+/// "pressure held for 6 ticks in a row" counted triggers since the last tick
+/// with no pressure at all, which never came, so the cap reached 512 MiB and
+/// stayed there. Usage did not fall (residency grows took the bytes), but
+/// the title read its levels again: mip reads 0.2-0.45 -> 2.1-2.6 GB a 10 s,
+/// `dstorage` +27 thread-ms a frame, house-fast p50 +3-4 ms. Here: a trim
+/// while usage is under the acute line (94% of the budget) stops at
+/// [`W27B_HELD_FLOOR`] (never under the cap it found), which fits in the
+/// band between the high watermark and the acute line; acute pressure trims
+/// as before; and "in a row" means triggers less than [`W27B_ROW_GAP_MS`]
+/// apart. Read once at start, not by lap: the cap's state carries across
+/// laps.
+fn w27b_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_VK_W27B_DS_OPT").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "mips: W27B kept trim (non-acute pressure holds the kept cap at 1 GiB)"
+        );
+        on
+    })
+}
+
+/// The kept cap a non-acute trim stops at (bounded by `kept_cap()`).
+const W27B_HELD_FLOOR: u64 = 1024 << 20;
+/// Triggers further apart than this are not "in a row".
+const W27B_ROW_GAP_MS: u64 = 2 * KEPT_TRIM_INTERVAL_MS;
+/// The last trim trigger (ms, the card clock's), for [`W27B_ROW_GAP_MS`].
+static KEPT_TRIM_LAST_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+/// Since start: trims the held floor stopped short, and acute trims.
+static W27B_HELD: AtomicU64 = AtomicU64::new(0);
+static W27B_ACUTE: AtomicU64 = AtomicU64::new(0);
+
+/// [`next_kept_cap_gentle`] with Wave 27B's held floor: under pressure that
+/// is not `acute`, the cap does not go under `min(W27B_HELD_FLOOR, cur_cap)`.
+/// Returns the cap and whether the floor held it up.
+fn next_kept_cap_w27b(
+    cur_cap: u64,
+    max_cap: u64,
+    kept_bytes: u64,
+    pressure_bytes: u64,
+    pressured: u32,
+    acute: bool,
+) -> (u64, bool) {
+    let gentle = next_kept_cap_gentle(cur_cap, max_cap, kept_bytes, pressure_bytes, pressured);
+    if pressure_bytes == 0 || acute {
+        return (gentle, false);
+    }
+    let held = max_cap.min(W27B_HELD_FLOOR).min(cur_cap.min(max_cap));
+    (gentle.max(held), gentle < held)
+}
+
 fn next_kept_cap(cur_cap: u64, max_cap: u64, kept_bytes: u64, pressure_bytes: u64) -> u64 {
     let floor = max_cap.min(KEPT_TRIM_FLOOR_BYTES);
     if pressure_bytes > 0 {
@@ -2522,10 +2579,11 @@ fn next_kept_cap(cur_cap: u64, max_cap: u64, kept_bytes: u64, pressure_bytes: u6
 /// Called from `residency_step` with current VRAM pressure: sheds cold LRU kept
 /// textures when VRAM crosses `RES_HIGH` so `canal-fast` teleports don't stall
 /// in panic reclaim, then recovers back toward `kept_cap()` once pressure clears.
-pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64) {
+pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64, acute: bool) {
     if !auto_trim_on() {
         return;
     }
+    let w27b = w27b_trim_on();
     let last = KEPT_TRIM_LAST_MS.load(Relaxed);
     if last != 0 && now_ms.saturating_sub(last) < KEPT_TRIM_INTERVAL_MS {
         return;
@@ -2546,10 +2604,31 @@ pub(crate) fn note_vram_pressure(pressure_bytes: u64, now_ms: u64) {
         }
         return;
     }
+    // W27B: a trigger long after the last one starts a new row.
+    let last_trigger = KEPT_TRIM_LAST_TRIGGER_MS.swap(now_ms.max(1), Relaxed);
+    if w27b && last_trigger != 0 && now_ms.saturating_sub(last_trigger) > W27B_ROW_GAP_MS {
+        KEPT_TRIM_PRESSURED.store(0, Relaxed);
+    }
     let pressured = KEPT_TRIM_PRESSURED.fetch_add(1, Relaxed).saturating_add(1);
     let gentle = kept_trim_gentle_on();
+    if w27b && acute {
+        W27B_ACUTE.fetch_add(1, Relaxed);
+    }
     with_mips(|m| {
-        let next = if gentle {
+        let next = if w27b {
+            let (next, held) = next_kept_cap_w27b(
+                cur,
+                max_cap,
+                m.store.kept_bytes,
+                pressure_bytes,
+                pressured,
+                acute,
+            );
+            if held {
+                W27B_HELD.fetch_add(1, Relaxed);
+            }
+            next
+        } else if gentle {
             next_kept_cap_gentle(cur, max_cap, m.store.kept_bytes, pressure_bytes, pressured)
         } else {
             next_kept_cap(cur, max_cap, m.store.kept_bytes, pressure_bytes)
@@ -3031,7 +3110,7 @@ pub(crate) fn line() -> String {
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
          found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
          retries={} views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} \
-         pool_misses={} pooled_mb={} premises={:?}",
+         pool_misses={} pooled_mb={} premises={:?} w27b_trim={} w27b_held={} w27b_acute={}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
         HANDED_LOADED.load(Relaxed),
@@ -3061,6 +3140,9 @@ pub(crate) fn line() -> String {
         POOL_MISSES.load(Relaxed),
         pooled_bytes() >> 20,
         p,
+        u8::from(w27b_trim_on()),
+        W27B_HELD.load(Relaxed),
+        W27B_ACUTE.load(Relaxed),
     )
 }
 
@@ -3211,6 +3293,55 @@ mod tests {
         assert_eq!(
             next_kept_cap_gentle(small, small, small, 917 << 20, 1),
             small
+        );
+    }
+
+    // Wave 27B: pressure that is not acute never takes the kept cap under
+    // 1 GiB (nor under the cap it found), however long it holds; acute
+    // pressure trims as the gentle trim does; no pressure recovers as before.
+    #[test]
+    fn w27b_non_acute_pressure_holds_the_kept_cap_at_its_floor() {
+        let max: u64 = 1536 << 20;
+        let held = W27B_HELD_FLOOR;
+        // Runs 2110/2116: usage just over the high watermark for minutes,
+        // eviction dry: hundreds of triggers in a row.
+        let mut c = max;
+        let mut held_count = 0;
+        for tick in 1..400 {
+            let (next, h) = next_kept_cap_w27b(c, max, c, 950 << 20, tick, false);
+            held_count += u32::from(h);
+            assert!(next >= held, "tick {tick}: {} MiB", next >> 20);
+            assert!(next <= c, "a trim never raises the cap");
+            c = next;
+        }
+        assert_eq!(c, held);
+        assert!(held_count > 0);
+        // Gentle steps above the floor are unchanged.
+        assert_eq!(
+            next_kept_cap_w27b(max, max, max, 917 << 20, 1, false),
+            ((1536 - 128) << 20, false)
+        );
+        // A cap already under the floor (an acute trim before) stays put.
+        assert_eq!(
+            next_kept_cap_w27b(600 << 20, max, 600 << 20, 917 << 20, 9, false),
+            (600 << 20, true)
+        );
+        // Acute pressure: the gentle trim, down to 512 MiB once held.
+        let mut c = max;
+        for tick in 1..40 {
+            c = next_kept_cap_w27b(c, max, c, 950 << 20, tick, true).0;
+        }
+        assert_eq!(c, KEPT_TRIM_FLOOR_BYTES);
+        // No pressure: +64 MiB a tick.
+        assert_eq!(
+            next_kept_cap_w27b(held, max, 0, 0, 0, false),
+            (held + (64 << 20), false)
+        );
+        // A small VICTORY_VK_KEPT_MIPS_MB is its own floor.
+        let small: u64 = 256 << 20;
+        assert_eq!(
+            next_kept_cap_w27b(small, small, small, 917 << 20, 50, false),
+            (small, false)
         );
     }
 

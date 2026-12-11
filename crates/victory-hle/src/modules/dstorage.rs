@@ -33,6 +33,7 @@ use crate::{HleModule, hle_export};
 
 mod io;
 pub(crate) mod prof;
+mod w27b;
 use prof::{Dest, Phase};
 
 /// The factory interface the title asks for.
@@ -525,7 +526,20 @@ fn scheduler() -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+        // Wave 27B's line: a worker's wait for the lanes' lock, when it had
+        // to wait (tried first: an uncontended take costs no clock read).
+        match self.lanes.try_lock() {
+            Ok(lanes) => return lanes,
+            Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let started = std::time::Instant::now();
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        if prof::on_worker() {
+            w27b::add(w27b::C::LockNs, started.elapsed().as_nanos() as u64);
+            w27b::add(w27b::C::LockWaits, 1);
+        }
+        lanes
     }
 
     /// Moves queue `id`'s enqueued commands to the workers and wakes them,
@@ -1705,6 +1719,7 @@ impl Lanes {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
         }
+        w27b::request(job.request.options, u64::from(job.request.destination_size));
         // Every 10 s, at info: where the workers' time went (zlib against
         // BCPack against reads against the GPU side's notices) and where
         // the bytes went, in core-equivalents and MB.
@@ -1756,6 +1771,14 @@ impl Lanes {
                 batch,
                 gpu,
                 bound
+            );
+            // Wave 27B's line, over the same 10 s.
+            static W27B_FRAMES: AtomicU64 = AtomicU64::new(0);
+            let now = victory_gpu::queue::frames_presented();
+            let frames = now.saturating_sub(W27B_FRAMES.swap(now, Ordering::Relaxed));
+            tracing::info!(
+                "{}",
+                w27b::line(info_elapsed, frames, victory_gpu::w27b_ds_opt())
             );
             self.info = Default::default();
         }
@@ -2711,6 +2734,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     prof::add(Phase::Read, started.elapsed(), out.len());
+    w27b::add(w27b::C::ReadBytes, done as u64);
     result
 }
 
@@ -2805,6 +2829,9 @@ fn into_destination(
     let result = scatter(pages, offset, len, io::reused_prefix(&mut kept, len), fill);
     if kept.len() <= io::KEPT_BUFFER_BYTES {
         SCATTER.set(kept);
+    } else {
+        // Wave 27B: back to the shared pool (freed with the switch off).
+        io::give(kept);
     }
     result
 }
@@ -3382,6 +3409,120 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// Wave 27B: requests whose buffers are over 1 MiB (raw reads read
+    /// beside, zlib sources, zlib intermediates for BCPack), at odd offsets
+    /// and sizes and up to the file's end, many at once and in rounds so the
+    /// shared pool hands buffers of one size to requests of another (holding
+    /// what the last left): every byte is what the file and the streams say,
+    /// a read past the end fails alone, and nothing past a destination is
+    /// written.
+    #[test]
+    fn w27b_large_requests_are_bit_exact_at_odd_offsets_and_the_end() {
+        with_test_tables();
+        const MB: usize = 1 << 20;
+        let raw = pattern(5 * MB + 13);
+        let plain = mixed(3 * MB + 5, 27);
+        let noisy: Vec<u8> = {
+            let mut rng = Lcg(2027);
+            (0..(MB + MB / 2 + 3)).map(|_| rng.next() as u8).collect()
+        };
+        let packed = compress_zlib(&plain);
+        let packed_noisy = compress_zlib(&noisy);
+        assert!(packed_noisy.len() > MB, "a zlib source over 1 MiB");
+        let bc4 = compress_zlib(&BC4_STREAM);
+        let mut contents = raw.clone();
+        let at_plain = contents.len() as u64;
+        contents.extend_from_slice(&packed);
+        let at_noisy = contents.len() as u64;
+        contents.extend_from_slice(&packed_noisy);
+        let at_bc4 = contents.len() as u64;
+        contents.extend_from_slice(&bc4);
+        let total = contents.len();
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(2));
+
+        // (destination, expected bytes); each destination has 64 guard
+        // bytes after it that must stay as they were.
+        const GUARD: usize = 64;
+        let mut outs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut planned: Vec<(u64, usize, u64, usize, u32)> = Vec::new();
+        for round in 0..3usize {
+            let odd = 7 + round * 4093;
+            // Raw, unaligned, over 1 MiB.
+            planned.push((
+                0,
+                MB + MB / 2 + 3 + round,
+                odd as u64,
+                MB + MB / 2 + 3 + round,
+                0,
+            ));
+            outs.push((Vec::new(), raw[odd..odd + MB + MB / 2 + 3 + round].to_vec()));
+            // Raw, ending exactly at the raw region's end and at the file's.
+            planned.push((0, 2 * MB, (raw.len() - 2 * MB) as u64, 2 * MB, 0));
+            outs.push((Vec::new(), raw[raw.len() - 2 * MB..].to_vec()));
+            let tail = 2 * MB + round;
+            planned.push((0, tail, (total - tail) as u64, tail, 0));
+            outs.push((Vec::new(), contents[total - tail..].to_vec()));
+            // zlib into 3 MiB + 5, and a source over 1 MiB.
+            planned.push((ZLIB, plain.len(), at_plain, packed.len(), 0));
+            outs.push((Vec::new(), plain.clone()));
+            planned.push((ZLIB, noisy.len(), at_noisy, packed_noisy.len(), 0));
+            outs.push((Vec::new(), noisy.clone()));
+            // zlib then BCPack through a 2 MiB intermediate.
+            planned.push((
+                ZLIB | 4 << 1,
+                16,
+                at_bc4,
+                bc4.len(),
+                (2 * MB + round) as u32,
+            ));
+            outs.push((Vec::new(), bc4_blocks().to_vec()));
+        }
+        for (dest, want) in &mut outs {
+            *dest = vec![0xa5; want.len() + GUARD];
+        }
+        for ((options, dst_len, offset, src_len, inter), (dest, _)) in
+            planned.iter().zip(outs.iter_mut())
+        {
+            let mut r = request(
+                *options,
+                dest.as_mut_ptr().cast(),
+                *dst_len,
+                file,
+                *offset,
+                *src_len,
+            );
+            r.intermediate_size = *inter;
+            enqueue(queue, &r);
+        }
+        enqueue_status(queue, array, 0);
+        // A read past the end fails on its own, after the others.
+        let mut past = vec![0u8; 2 * MB];
+        enqueue(
+            queue,
+            &request(
+                0,
+                past.as_mut_ptr().cast(),
+                2 * MB,
+                file,
+                (total - MB) as u64,
+                2 * MB,
+            ),
+        );
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(wait(array, 1), END_OF_FILE);
+        for (i, (dest, want)) in outs.iter().enumerate() {
+            assert!(dest[..want.len()] == want[..], "request {i}: bytes differ");
+            assert!(
+                dest[want.len()..].iter().all(|&b| b == 0xa5),
+                "request {i}: written past its destination"
+            );
+        }
+        void(queue, 0x40);
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,

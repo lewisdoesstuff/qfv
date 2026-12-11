@@ -197,6 +197,7 @@ pub(crate) fn add(phase: Phase, time: Duration, bytes: usize) {
     NS10[i].fetch_add(time.as_nanos() as u64, Relaxed);
     CALLS[i].fetch_add(1, Relaxed);
     BYTES[i].fetch_add(bytes as u64, Relaxed);
+    super::w27b::phase(phase, time);
 }
 
 /// Runs `f` as `phase`.
@@ -251,8 +252,14 @@ pub(crate) fn thread_cpu() -> [u64; 2] {
 }
 
 pub(crate) fn add_cpu(before: [u64; 2], after: [u64; 2]) {
-    CPU[0].fetch_add(after[0].saturating_sub(before[0]), Relaxed);
-    CPU[1].fetch_add(after[1].saturating_sub(before[1]), Relaxed);
+    let (user, kernel) = (
+        after[0].saturating_sub(before[0]),
+        after[1].saturating_sub(before[1]),
+    );
+    CPU[0].fetch_add(user, Relaxed);
+    CPU[1].fetch_add(kernel, Relaxed);
+    super::w27b::add(super::w27b::C::CpuUserNs, user);
+    super::w27b::add(super::w27b::C::CpuKernelNs, kernel);
 }
 
 /// Counts a request by its destination (0 an address, 1 a page window, 2
