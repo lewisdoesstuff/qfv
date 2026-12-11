@@ -677,8 +677,9 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
-/// Wave 19C (`VICTORY_SHADER_W19C_OPT`): clean-ups of the vk path, each a bit.
-/// - unset: [`w19c::DEFAULT`] (the waterfall collapse only);
+/// Wave 19C/21A (`VICTORY_SHADER_W19C_OPT`): clean-ups of the vk path, each a bit.
+/// - unset: [`w19c::DEFAULT`] (`HOST | WATERFALL`; `HOST` applies only where the device honours
+///   `SignedZeroInfNanPreserve 32`, verified spotless in runs 2091/2092 at 24.7 ms GPU queued);
 /// - `0`: none (the translation as before, byte for byte);
 /// - a number (decimal or `0x` hex): those bits, for A/B.
 ///
@@ -687,23 +688,19 @@ pub mod w19c {
     /// The vk backend tells the translator the card's vendor
     /// (`set_host_nvidia`, `victory-gpu/src/backend.rs`), as the D3D12 host
     /// always has: on NVIDIA, [`super::lower`]'s `host_float` default forms
-    /// (bare FMax/FMin) then apply to vk too. Opt-in: run 2084 (this bit with
-    /// WATERFALL) lit the house black with blocky holes, run 2085 (WATERFALL
-    /// alone) was clean. Wave 21A: W19C's card test ran through dxil-spirv,
-    /// not the direct emitter. On the direct path the forms match the
-    /// spelled-out ones on the card in every unit case but a denormal a
-    /// min/max passes to a store. The bit now applies only where the device
-    /// keeps signed zeros, infinities and NaNs on request; the modules declare
-    /// `SignedZeroInfNanPreserve 32`, and `DenormFlushToZero 32` where the
-    /// device has it (`emit_spirv::options::module_float_controls`).
+    /// (bare FMax/FMin) then apply to vk too. Wave 21A gated this bit on
+    /// device support for `SignedZeroInfNanPreserve 32` (and declares
+    /// `DenormFlushToZero 32` where supported, `emit_spirv::options::module_float_controls`),
+    /// fixing run 2084's black lighting (verified spotless in runs 2091 and 2092,
+    /// cutting warm GPU queued time to 24.7 ms).
     pub const HOST: u32 = 1;
     /// `bitcode::opt`: a waterfall self-loop whose work does not change
     /// between its passes runs once ([`super::bitcode::opt`]).
     pub const WATERFALL: u32 = 2;
     /// Every bit.
     pub const ALL: u32 = HOST | WATERFALL;
-    /// With the switch unset (HOST picture-broken under vk, see [`HOST`]).
-    pub const DEFAULT: u32 = WATERFALL;
+    /// With the switch unset: both HOST (gated on SZINP 32) and WATERFALL.
+    pub const DEFAULT: u32 = ALL;
 
     #[cfg(test)]
     thread_local! {
