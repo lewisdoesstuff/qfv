@@ -522,6 +522,10 @@ struct PageGuard {
     /// Per unit: when ([`rest_now`]) a fault last opened it while it is open,
     /// or `after_push` last armed it while it is armed; 0: neither.
     stamp: [u32; N],
+    /// Wave 23B: units a sequential fault opened past the faulting one in
+    /// submission (frame) `hist_sub` (cleared when the history moves): a
+    /// stream of stores goes on across them ([`crate::w23b`]).
+    seq: u16,
 }
 
 impl PageGuard {
@@ -542,6 +546,7 @@ impl PageGuard {
             fin: FinalUnits::default(),
             rest: 0,
             stamp: [0; N],
+            seq: 0,
         }
     }
 
@@ -563,6 +568,7 @@ impl PageGuard {
             }
         }
         self.hist_sub = now;
+        self.seq = 0;
     }
 
     /// In how many of the last [`HOT_WINDOW`] submissions unit `u` faulted.
@@ -708,6 +714,9 @@ struct Inner {
     finalized: Vec<(PhysPage, u16)>,
     /// This table's keep-open rule, over [`keep_open_on`] (tests).
     keep_force: Option<bool>,
+    /// This table's [`crate::w23b::on`] rule for the sequential run-open
+    /// (tests; `None`: the process-wide switch, off in unit tests).
+    w23b_force: Option<bool>,
     /// This table's [`crate::finals::finals_armed`] rule (tests).
     armed_final_force: Option<bool>,
     /// How texture guards follow remaps ([`RemapModes`]).
@@ -810,6 +819,37 @@ pub(crate) fn unit_mask(offset: u32, len: u32) -> u16 {
     let first = offset / UNIT;
     let last = ((offset.saturating_add(len) - 1) / UNIT).min(UNITS - 1);
     (((1u32 << (last - first + 1)) - 1) << first) as u16
+}
+
+/// Wave 23B: the units a sequential write fault on unit `u` opens past it
+/// (`forward`: the units after it, else with `backward` the ones before it):
+/// the armed units next to `u`, up to [`crate::w23b::seq_units`], stopping
+/// at the first one that is open or that another rule keeps armed (a CPU
+/// watch's unit records its own faults, a hot unit's probe and a final
+/// unit's generation need theirs). Contiguous with `u`, so `u` and these are
+/// one run (the caller logs them as one).
+fn seq_extra(g: &PageGuard, u: u32, forward: bool, backward: bool) -> u16 {
+    if !forward && !backward {
+        return 0;
+    }
+    let cand =
+        g.armed & !g.watched & !g.hot & !g.probe & !g.fin.fin & !g.fin.pending & !g.fin.hooked;
+    let lim = crate::w23b::seq_units();
+    let mut extra = 0u16;
+    for k in 1..=lim {
+        let v = if forward {
+            u + k
+        } else if k <= u {
+            u - k
+        } else {
+            break;
+        };
+        if v >= UNITS || cand & (1 << v) == 0 {
+            break;
+        }
+        extra |= 1 << v;
+    }
+    extra
 }
 
 /// Calls `f(first_unit, count)` for every maximal run of set bits.
@@ -1209,6 +1249,7 @@ impl GuardTable {
                 watch,
                 finalized: Vec::new(),
                 keep_force: None,
+                w23b_force: None,
                 armed_final_force: None,
                 remap: remap_modes_env(),
                 rest_pages: HashSet::default(),
@@ -1223,6 +1264,12 @@ impl GuardTable {
     /// `VICTORY_VK_GUARD_REST_CARD_US` once). 0: off.
     pub fn set_card_rest_us(&self, us: u64) {
         self.lock().rest_ticks = (us.min(1_000_000) * 1000 / 1024) as u32;
+    }
+
+    /// This table's Wave 23B sequential run-open ([`crate::w23b`]), whatever
+    /// the process-wide switch is (tests).
+    pub fn force_w23b(&self, on: bool) {
+        self.lock().w23b_force = Some(on);
     }
 
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
@@ -1289,8 +1336,29 @@ impl GuardTable {
             c,
             watch,
             rest_ticks,
+            w23b_force,
             ..
         } = &mut *inner;
+        // Wave 23B: a store at the start of a page whose previous page's last
+        // unit faulted (or was run-opened) in this submission (frame)
+        // continues a stream (looked up only when on, before the page's own
+        // entry is borrowed).
+        let w23 = w23b_force.unwrap_or_else(|| !cfg!(test) && crate::w23b::on());
+        let prev_tail = w23
+            && write
+            && offset < UNIT
+            && page.page > 0
+            && pages
+                .get(&PhysPage {
+                    section: page.section,
+                    page: page.page - 1,
+                })
+                .is_some_and(|p| {
+                    p.card
+                        && p.protect == Protect::WriteGuard
+                        && p.hist_sub == *sub
+                        && (p.hist[0] | p.seq) & (1 << (UNITS - 1)) != 0
+                });
         let Some(g) = pages.get_mut(&page) else {
             c.not_ours += 1;
             return Hit::NotOurs;
@@ -1395,11 +1463,38 @@ impl GuardTable {
                 }
                 g.hist[0] |= bit;
                 c.write_faults += 1;
+                // Wave 23B (`crate::w23b`): sequential run-open, and its
+                // counters on both sides.
+                let max_run = Self::run_open_units();
+                {
+                    use crate::w23b::{
+                        F_OPENED, F_SEQ_NEXT, F_SEQ_PAGE, F_SEQ_PREV, F_WIDE_UNITS, F_WIDENED,
+                        FAULTS, add, side,
+                    };
+                    let k = &FAULTS[side(w23)];
+                    let u = offset / UNIT;
+                    let cur = g.hist[0] | g.seq;
+                    let seq_prev = u > 0 && cur & (1 << (u - 1)) != 0;
+                    let seq_next = u + 1 < UNITS && cur & (1 << (u + 1)) != 0;
+                    add(k, F_OPENED, 1);
+                    add(k, F_SEQ_PREV, u64::from(seq_prev));
+                    add(k, F_SEQ_NEXT, u64::from(seq_next));
+                    add(k, F_SEQ_PAGE, u64::from(prev_tail));
+                    if w23 && max_run <= 1 {
+                        let extra = seq_extra(g, u, seq_prev || prev_tail, seq_next);
+                        if extra != 0 {
+                            g.armed &= !extra;
+                            g.seq |= extra;
+                            op.units |= extra;
+                            add(k, F_WIDENED, 1);
+                            add(k, F_WIDE_UNITS, u64::from(extra.count_ones()));
+                        }
+                    }
+                }
                 // Wave 44: contiguous write-fault run-open (`VICTORY_VK_RUN_OPEN`,
                 // default 4 units = 16 KiB; 1 in unit tests). Opens up to N
                 // contiguous currently-armed units in one `VirtualProtect`,
                 // slashing sequential SEH write faults on Class B buffers.
-                let max_run = Self::run_open_units();
                 if max_run > 1 {
                     let u = offset / UNIT;
                     let mut extra = 0u16;

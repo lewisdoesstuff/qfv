@@ -80,6 +80,9 @@ mod loom_own;
 mod page_golden_tests;
 pub mod table;
 pub mod texidx;
+pub mod w23b;
+#[cfg(all(test, not(loom)))]
+mod w23b_tests;
 
 pub use budget::{Budget, Headroom, Watermarks};
 pub use copy::{CopyPlan, Refused};

@@ -1009,6 +1009,9 @@ fn mem_report(s: &State) {
         s.engine.guards.counters().final_armed,
         victory_mem::finals::finals_armed(),
     );
+    // Wave 23B (`VICTORY_VK_W23B_OPT`): the title's card-path write faults
+    // (sequential run-open), the write-log drain and the arm, by side.
+    tracing::info!("vk mem w23b (10 s): {}", victory_mem::w23b::report());
 }
 
 /// A new view starts read-write; if the page is guarded at its other views,

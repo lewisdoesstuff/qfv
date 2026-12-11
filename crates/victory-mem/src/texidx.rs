@@ -252,6 +252,65 @@ impl TextureIndex {
         out
     }
 
+    /// Wave 23B ([`crate::w23b`]): [`over_many`](Self::over_many), the same
+    /// answer in the same order, with the last 64 KiB region's bucket kept
+    /// between ranges (the drain's ranges are sorted and mostly a region
+    /// apiece, so neighbours share one: one map probe instead of one each).
+    pub fn over_many_sorted(&self, ranges: &[Range]) -> Vec<(TextureId, Range)> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let g = self.lock();
+        if g.buckets.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(TextureId, Range)> = Vec::new();
+        let mut multi: Vec<(TextureId, Range)> = Vec::new();
+        let mut last: Option<(u64, Option<&Vec<(TextureId, Range)>>)> = None;
+        for &range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            let r0 = range.start >> REGION_SHIFT;
+            let r1 = (range.end - 1) >> REGION_SHIFT;
+            if r0 == r1 {
+                let bucket = match last {
+                    Some((k, b)) if k == r0 => b,
+                    _ => {
+                        let b = g.buckets.get(&r0);
+                        last = Some((r0, b));
+                        b
+                    }
+                };
+                if let Some(v) = bucket {
+                    for &(id, ext) in v {
+                        if let Some(part) = ext.intersect(&range) {
+                            out.push((id, part));
+                        }
+                    }
+                }
+                continue;
+            }
+            multi.clear();
+            for r in r0..=r1 {
+                if let Some(v) = g.buckets.get(&r) {
+                    for &(id, ext) in v {
+                        if let Some(part) = ext.intersect(&range) {
+                            multi.push((id, part));
+                        }
+                    }
+                }
+            }
+            if multi.is_empty() {
+                continue;
+            }
+            multi.sort_unstable_by_key(|(id, _)| *id);
+            multi.dedup_by_key(|(id, _)| *id);
+            out.extend_from_slice(&multi);
+        }
+        out
+    }
+
     /// Texture `t`'s watched extent (`None`: not watched).
     pub fn extent(&self, t: TextureId) -> Option<Range> {
         self.lock().extents.get(&t).copied()

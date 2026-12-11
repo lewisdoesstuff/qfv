@@ -384,6 +384,35 @@ fn resolve(
     }
 }
 
+/// Wave 23B: [`sort_items`]'s order by one packed key (`section`, `page`,
+/// inexact after exact, `start`: an offset in a 64 KiB page, well under 63
+/// bits).
+fn sort_items_packed(items: &mut [Item]) {
+    items.sort_unstable_by_key(|i| {
+        (u128::from(i.page.section.0) << 96)
+            | (u128::from(i.page.page) << 64)
+            | (u128::from(!i.exact) << 63)
+            | u128::from(i.start)
+    });
+}
+
+/// Wave 23B's drain counters ([`crate::w23b::DRAIN`]): `n` = class B runs,
+/// page groups, texture ranges; `t` = start, taken, grouped (now: done).
+fn drain_counts(fast: bool, n: [usize; 3], t: [std::time::Instant; 3]) {
+    use crate::w23b::{
+        D_CALLS, D_GROUPS, D_RUNS, D_SORT_NS, D_TAKE_NS, D_TEX, D_TEX_NS, DRAIN, add, side,
+    };
+    let end = std::time::Instant::now();
+    let k = &DRAIN[side(fast)];
+    add(k, D_CALLS, 1);
+    add(k, D_RUNS, n[0] as u64);
+    add(k, D_GROUPS, n[1] as u64);
+    add(k, D_TEX, n[2] as u64);
+    add(k, D_TAKE_NS, (t[1] - t[0]).as_nanos() as u64);
+    add(k, D_SORT_NS, (t[2] - t[1]).as_nanos() as u64);
+    add(k, D_TEX_NS, (end - t[2]).as_nanos() as u64);
+}
+
 /// Pads its contents to their own cache lines (128 bytes: the spatial
 /// prefetcher pairs lines).
 #[repr(align(128))]
@@ -415,6 +444,23 @@ pub struct WriteLog {
     /// into a buffer in place of its entries, so a steady state reuses the
     /// capacity.
     drain: Mutex<Vec<Entry>>,
+    /// Wave 23B's drain scratch ([`crate::w23b`]; taken only under `drain`,
+    /// so never contended: a plain std mutex, out of loom's model).
+    scratch: std::sync::Mutex<Scratch>,
+}
+
+/// The fast drain's vectors, kept with their capacity between drains.
+#[derive(Default)]
+struct Scratch {
+    items: Vec<Item>,
+    tex: Vec<Range>,
+    groups: Vec<(u32, u32)>,
+    group_pages: Vec<PhysPage>,
+    need: Vec<bool>,
+    backed: Vec<bool>,
+    aliases: Vec<u64>,
+    alias_ends: Vec<u32>,
+    spans: Vec<Range>,
 }
 
 impl WriteLog {
@@ -424,6 +470,7 @@ impl WriteLog {
             seq: Padded(AtomicU64::new(0)),
             registry: Mutex::new(Vec::new()),
             drain: Mutex::new(Vec::new()),
+            scratch: std::sync::Mutex::new(Scratch::default()),
         }
     }
 
@@ -502,15 +549,31 @@ impl WriteLog {
         })
     }
 
-    /// Takes every write so far (see the module doc).
+    /// Takes every write so far (see the module doc). Wave 23B
+    /// ([`crate::w23b::on`]): the fast path, the same batch.
     pub fn drain(
         &self,
         ranges: &RangeTable,
         pages: &PageTable,
         textures: &TextureIndex,
     ) -> Drained {
+        self.drain_as(ranges, pages, textures, crate::w23b::on())
+    }
+
+    /// [`drain`](Self::drain) by the path asked for (`fast`: Wave 23B's).
+    pub fn drain_as(
+        &self,
+        ranges: &RangeTable,
+        pages: &PageTable,
+        textures: &TextureIndex,
+        fast: bool,
+    ) -> Drained {
+        if fast {
+            return self.drain_fast(ranges, pages, textures);
+        }
         // One drain at a time; the lock also holds the spare vector.
         let mut spare = relock(&self.drain);
+        let t0 = std::time::Instant::now();
         // Read first, then swap: a write numbered <= `upto` took its number
         // under its buffer lock, so the swap below waits for it and finds it.
         let upto = self.seq.0.load(Ordering::SeqCst);
@@ -541,6 +604,8 @@ impl WriteLog {
                 !gone
             });
         }
+        let t1 = std::time::Instant::now();
+        let n_items = items.len();
 
         sort_items(&mut items);
         let want_tex = !textures.is_empty();
@@ -602,6 +667,8 @@ impl WriteLog {
         for (arena, bytes) in written {
             ranges.note_written(arena, bytes);
         }
+        let t2 = std::time::Instant::now();
+        let (n_groups, n_tex) = (groups.len(), tex.len());
 
         let mut dirty_textures: Vec<(TextureId, Range)> = Vec::new();
         if want_tex {
@@ -621,6 +688,182 @@ impl WriteLog {
         }
 
         homeless.sort_by_key(|h| h.0); // stable: record order
+        drain_counts(false, [n_items, n_groups, n_tex], [t0, t1, t2]);
+        Drained {
+            pushes,
+            dirty_textures,
+            homeless: homeless.into_iter().map(|(_, r, p)| (r, p)).collect(),
+            upto,
+        }
+    }
+
+    /// Wave 23B's drain ([`crate::w23b`]): [`drain`](Self::drain)'s batch,
+    /// exactly, with
+    /// - the class B runs sorted by one packed key (the same order);
+    /// - each page's backing and aliases read into flat vectors under the
+    ///   page table's lock (no `Vec` a page);
+    /// - the arena of a page with none logged looked up once per home (the
+    ///   last home found is kept: neighbouring pages share one);
+    /// - a page with one run giving its span as is (no sort);
+    /// - the texture look-up keeping the last region's bucket;
+    /// - the scratch vectors kept with their capacity between drains.
+    fn drain_fast(
+        &self,
+        ranges: &RangeTable,
+        pages: &PageTable,
+        textures: &TextureIndex,
+    ) -> Drained {
+        let mut spare = relock(&self.drain);
+        let t0 = std::time::Instant::now();
+        // As `drain`: read first, then swap.
+        let upto = self.seq.0.load(Ordering::SeqCst);
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let Scratch {
+            items,
+            tex,
+            groups,
+            group_pages,
+            need,
+            backed,
+            aliases,
+            alias_ends,
+            spans,
+        } = &mut *sc;
+        items.clear();
+        tex.clear();
+        let mut homeless: Vec<(u64, Range, Producer)> = Vec::new();
+        {
+            let mut registry = relock(&self.registry);
+            registry.retain_mut(|buf| {
+                // As `drain` (the order of the two steps matters: loom).
+                let gone = Arc::get_mut(buf).is_some();
+                std::mem::swap(&mut *relock(&buf.entries), &mut *spare);
+                for e in spare.drain(..) {
+                    match e.body {
+                        Body::Phys(r, arena) => items.push(Item::new(r, e.producer, arena)),
+                        Body::Virt(r) => tex.push(r),
+                        Body::Homeless(r) => homeless.push((e.seq, r, e.producer)),
+                    }
+                }
+                !gone
+            });
+        }
+        let t1 = std::time::Instant::now();
+        let n_items = items.len();
+
+        sort_items_packed(items);
+        let want_tex = !textures.is_empty();
+        groups.clear();
+        group_pages.clear();
+        need.clear();
+        let mut i = 0;
+        while i < items.len() {
+            let page = items[i].page;
+            let mut j = i + 1;
+            while j < items.len() && items[j].page == page {
+                j += 1;
+            }
+            groups.push((i as u32, j as u32));
+            group_pages.push(page);
+            need.push(want_tex || items[i..j].iter().all(|it| it.arena.is_none()));
+            i = j;
+        }
+        pages.backed_and_aliases_flat(group_pages, need, backed, aliases, alias_ends);
+        let mut pushes: Vec<(PhysRange, bool)> = Vec::with_capacity(items.len());
+        let mut written: Vec<(ArenaId, u64)> = Vec::new();
+        // The last home found: (its range, its arena).
+        let mut home: Option<(Range, ArenaId)> = None;
+        let mut arena_of = |va: u64| -> Option<ArenaId> {
+            if let Some((r, a)) = home
+                && r.contains(va)
+            {
+                return Some(a);
+            }
+            let (r, h) = ranges.lookup(va)?;
+            home = Some((r, h.arena));
+            Some(h.arena)
+        };
+        let mut alias_start = 0usize;
+        for (k, &(lo, hi)) in groups.iter().enumerate() {
+            let group = &items[lo as usize..hi as usize];
+            let alias_end = alias_ends[k] as usize;
+            let list = &aliases[alias_start..alias_end];
+            alias_start = alias_end;
+            if backed[k] {
+                let first = pushes.len();
+                merge_group(group, &mut pushes);
+                let bytes: u64 = pushes[first..].iter().map(|(r, _)| u64::from(r.len)).sum();
+                let mut arena = group.iter().find_map(|it| it.arena);
+                if arena.is_none() {
+                    arena = list.iter().find_map(|&va| arena_of(va));
+                }
+                if let Some(a) = arena {
+                    match written.iter_mut().find(|(id, _)| *id == a) {
+                        Some((_, b)) => *b += bytes,
+                        None => written.push((a, bytes)),
+                    }
+                }
+            }
+            if want_tex && !list.is_empty() {
+                // As `drain`: the page's written bytes at every alias.
+                if let [it] = group {
+                    for &va in list {
+                        tex.push(Range {
+                            start: va + it.start,
+                            end: va + it.end,
+                        });
+                    }
+                } else {
+                    spans.clear();
+                    spans.extend(group.iter().map(|it| Range {
+                        start: it.start,
+                        end: it.end,
+                    }));
+                    union_ranges(spans);
+                    for &va in list {
+                        tex.extend(spans.iter().map(|s| Range {
+                            start: va + s.start,
+                            end: va + s.end,
+                        }));
+                    }
+                }
+            }
+        }
+        for (arena, bytes) in written {
+            ranges.note_written(arena, bytes);
+        }
+        let t2 = std::time::Instant::now();
+        let (n_groups, n_tex) = (groups.len(), tex.len());
+
+        let mut dirty_textures: Vec<(TextureId, Range)> = Vec::new();
+        if want_tex {
+            union_ranges(tex);
+            let mut found = textures.over_many_sorted(tex);
+            found.sort_unstable_by_key(|(id, r)| (*id, r.start, r.end));
+            for (id, r) in found {
+                match dirty_textures.last_mut() {
+                    Some((last_id, last)) if *last_id == id && r.start < last.end + TEXTURE_GAP => {
+                        last.end = last.end.max(r.end);
+                    }
+                    _ => dirty_textures.push((id, r)),
+                }
+            }
+        }
+        // Big batches give their memory back (a burst must not pin it).
+        const KEEP: usize = 1 << 16;
+        if items.capacity() > KEEP {
+            *items = Vec::new();
+        }
+        if tex.capacity() > 4 * KEEP {
+            *tex = Vec::new();
+        }
+        if aliases.capacity() > 4 * KEEP {
+            *aliases = Vec::new();
+        }
+        drop(sc);
+
+        homeless.sort_by_key(|h| h.0); // stable: record order
+        drain_counts(true, [n_items, n_groups, n_tex], [t0, t1, t2]);
         Drained {
             pushes,
             dirty_textures,

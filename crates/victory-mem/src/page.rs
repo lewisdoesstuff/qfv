@@ -1617,6 +1617,35 @@ impl PageTable {
             .collect()
     }
 
+    /// Wave 23B ([`crate::w23b`]): [`backed_and_aliases`](Self::backed_and_aliases)
+    /// into the caller's vectors, flat: `backed[i]` for `pages[i]`, and its
+    /// aliases (when `need_aliases[i]`, in the same order) at
+    /// `aliases[ends[i - 1]..ends[i]]` (from 0 for the first). No allocation
+    /// under the lock once the vectors have their capacity.
+    pub fn backed_and_aliases_flat(
+        &self,
+        pages: &[PhysPage],
+        need_aliases: &[bool],
+        backed: &mut Vec<bool>,
+        aliases: &mut Vec<u64>,
+        ends: &mut Vec<u32>,
+    ) {
+        backed.clear();
+        aliases.clear();
+        ends.clear();
+        backed.reserve(pages.len());
+        ends.reserve(pages.len());
+        aliases.reserve(pages.len() * 2);
+        let inner = self.lock();
+        for (p, &want) in pages.iter().zip(need_aliases.iter()) {
+            backed.push(inner.backed.contains_key(p));
+            if want && let Some(v) = inner.aliases.get(p) {
+                aliases.extend_from_slice(v.as_slice());
+            }
+            ends.push(aliases.len() as u32);
+        }
+    }
+
     /// Backed physical pages with no virtual page bound to their backing (as
     /// of the queued binds), ascending. Nothing can push to, fill or copy
     /// back from such a page: the sparse pool has no address for it (WP-M13).

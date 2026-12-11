@@ -1617,10 +1617,24 @@ impl Engine {
         let Some(protector) = self.protector.get() else {
             return;
         };
+        let t0 = std::time::Instant::now();
         let _p = self.lock_protect_pages(&backed);
+        let t1 = std::time::Instant::now();
         let (ops, hot) = self.guards.after_push(&backed, &plan.push.runs);
+        let t2 = std::time::Instant::now();
         protector.protect_as(Vp::Arm, &ops);
         drop(_p);
+        let t3 = std::time::Instant::now();
+        // Wave 23B's counters (`crate::w23b`): the arm's parts.
+        {
+            use crate::w23b::{A_CALLS, A_LOCK_NS, A_OPS, A_TABLE_NS, A_VP_NS, ARM, add, side};
+            let k = &ARM[side(crate::w23b::on())];
+            add(k, A_CALLS, 1);
+            add(k, A_OPS, ops.len() as u64);
+            add(k, A_LOCK_NS, (t1 - t0).as_nanos() as u64);
+            add(k, A_TABLE_NS, (t2 - t1).as_nanos() as u64);
+            add(k, A_VP_NS, (t3 - t2).as_nanos() as u64);
+        }
         locked(&self.carry).hot = hot;
     }
 
@@ -2389,7 +2403,14 @@ impl Engine {
                     len: count * UNIT,
                 };
                 self.log.record_phys(&[run], Producer::Guard);
+                let t_vp = std::time::Instant::now();
                 protector.protect_as(Vp::Fault, &[op]);
+                // Wave 23B's counters (`crate::w23b`): the fault's time and
+                // its protection's, by the side in force.
+                let end = std::time::Instant::now();
+                let k = &crate::w23b::FAULTS[crate::w23b::side(crate::w23b::on())];
+                crate::w23b::add(k, crate::w23b::F_VP_NS, (end - t_vp).as_nanos() as u64);
+                crate::w23b::add(k, crate::w23b::F_NS, (end - _t.start).as_nanos() as u64);
                 Touch::Opened(op)
             }
             Hit::Watched { op, push } => {
