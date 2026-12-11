@@ -239,6 +239,9 @@ impl<B: ChunkBuf> State<B> {
 struct Inner {
     st: Mutex<State<Buf>>,
     cap: u64,
+    /// The memory its chunks are made of (host-visible: the decoder writes
+    /// the blocks).
+    want: vk::MemoryPropertyFlags,
 }
 
 /// A decoded block: `len` bytes at the card address `address`, mapped at
@@ -282,11 +285,29 @@ pub struct DecodeArena {
 }
 
 impl DecodeArena {
+    /// Chunks of host memory (the builder reads them across the bus).
     pub fn new(cap: u64) -> DecodeArena {
+        Self::with_memory(
+            cap,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+    }
+
+    /// Wave 16A: chunks of card memory the host maps
+    /// ([`super::BAR_FLAGS`]): the decoder writes each block once, in
+    /// order, and never reads it; the builder reads it at the card memory's
+    /// speed, not across the bus at every build. Only where
+    /// [`super::bar_usable`].
+    pub fn in_bar(cap: u64) -> DecodeArena {
+        Self::with_memory(cap, super::BAR_FLAGS)
+    }
+
+    fn with_memory(cap: u64, want: vk::MemoryPropertyFlags) -> DecodeArena {
         DecodeArena {
             inner: Arc::new(Inner {
                 st: Mutex::new(State::new()),
                 cap,
+                want,
             }),
         }
     }
@@ -297,7 +318,7 @@ impl DecodeArena {
     pub fn alloc(&self, dev: &Device, len: u64) -> Option<DecodedBlock> {
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
             | vk::BufferUsageFlags::STORAGE_BUFFER;
-        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let want = self.inner.want;
         let mut st = self.inner.st.lock().unwrap_or_else(|e| e.into_inner());
         let t = st.alloc(
             len,

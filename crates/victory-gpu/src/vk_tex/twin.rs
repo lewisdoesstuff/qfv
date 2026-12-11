@@ -33,6 +33,45 @@ pub(crate) fn twins_on() -> bool {
 /// textures, UAV views of a depth texture that had no twin for their format.
 pub(crate) static TWIN_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Wave 16A audit: the recorder's image/buffer copies by site, per 10 s
+/// ([`log_copy_sites`], swapped to 0): the twins' copies (into, back, of
+/// them done with one barrier group, bytes through the buffer), the depth
+/// planes copied between formats through a buffer (`vklist::copies`, r1z2),
+/// and the title's footprint read-backs and uploads (`CopyTextureRegion`
+/// with a buffer side), each with its bytes.
+pub(crate) static COPY10: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) const C_TWIN_INTO: usize = 0;
+pub(crate) const C_TWIN_BACK: usize = 1;
+pub(crate) const C_TWIN_MERGED: usize = 2;
+pub(crate) const C_TWIN_BYTES: usize = 3;
+pub(crate) const C_TRIP: usize = 4;
+pub(crate) const C_TRIP_BYTES: usize = 5;
+pub(crate) const C_READBACK: usize = 6;
+pub(crate) const C_READBACK_BYTES: usize = 7;
+pub(crate) const C_UPLOAD: usize = 8;
+pub(crate) const C_UPLOAD_BYTES: usize = 9;
+
+/// The 10 s line of [`COPY10`] (called beside `vk RT: 10 s`): which sites
+/// make the recorder's `image to buffer` and `buffer to image` copies.
+pub(crate) fn log_copy_sites() {
+    let c: [u64; 10] = std::array::from_fn(|i| COPY10[i].swap(0, Relaxed));
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    tracing::info!(
+        twins = %format_args!(
+            "into={} back={} one_group={} {:.0}MB",
+            c[C_TWIN_INTO],
+            c[C_TWIN_BACK],
+            c[C_TWIN_MERGED],
+            mb(c[C_TWIN_BYTES])
+        ),
+        trips = %format_args!("{} {:.0}MB", c[C_TRIP], mb(c[C_TRIP_BYTES])),
+        readbacks = %format_args!("{} {:.0}MB", c[C_READBACK], mb(c[C_READBACK_BYTES])),
+        uploads = %format_args!("{} {:.0}MB", c[C_UPLOAD], mb(c[C_UPLOAD_BYTES])),
+        w16a = u8::from(crate::vkrt::w16a_opt()),
+        "vk copy sites (10 s; W16A audit): twins i2b+b2i each, trips i2b+b2i each, readbacks i2b, uploads b2i"
+    );
+}
+
 pub(crate) struct Twin {
     /// R8 (typeless) twin of the stencil plane, for a format with one.
     stencil: Option<Arc<TexImage>>,
@@ -228,6 +267,48 @@ impl Twin {
                 )
                 .image_extent(e)
         };
+        if sides.len() > 1 && sides.iter().all(|s| s.2 == s.3) && crate::vkrt::w16a_opt() {
+            // Wave 16A: every plane a same-size copy (D32S8: stencil and
+            // depth). Each plane gets its own place in the buffer, so the
+            // planes go out of the depth texture in one copy (a region per
+            // aspect) and back in one, with one barrier between the two
+            // halves and one before and after, instead of a round trip and a
+            // full barrier per plane (the planes reused the buffer's start).
+            let mut depth_regions = Vec::with_capacity(sides.len() * subs.len());
+            let mut twin_regions: Vec<(&TexImage, Vec<vk::BufferImageCopy2<'_>>)> =
+                Vec::with_capacity(sides.len());
+            let mut offset = 0u64;
+            for &(twin, aspect, twin_bytes, _) in &sides {
+                let mut regions = Vec::with_capacity(subs.len());
+                for &(layer, mip, e) in &subs {
+                    depth_regions.push(region(offset, aspect, layer, mip, e));
+                    regions.push(region(offset, vk::ImageAspectFlags::COLOR, layer, mip, e));
+                    // Depth and stencil copies want offsets in steps of 4.
+                    offset += (texels(&e) * u64::from(twin_bytes)).div_ceil(4) * 4;
+                }
+                twin_regions.push((twin, regions));
+            }
+            COPY10[C_TWIN_MERGED].fetch_add(1, Relaxed);
+            COPY10[C_TWIN_BYTES].fetch_add(offset, Relaxed);
+            rec.full_barrier();
+            if into_twin {
+                rec.copy_image_to_buffer(buffer, depth.image, &depth_regions);
+                copy_to_copy(rec);
+                for (twin, regions) in &twin_regions {
+                    rec.copy_buffer_to_image(twin.image, buffer, regions);
+                }
+            } else {
+                for (twin, regions) in &twin_regions {
+                    rec.copy_image_to_buffer(buffer, twin.image, regions);
+                }
+                copy_to_copy(rec);
+                rec.copy_buffer_to_image(depth.image, buffer, &depth_regions);
+            }
+            rec.full_barrier();
+            TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
+            COPY10[if into_twin { C_TWIN_INTO } else { C_TWIN_BACK }].fetch_add(1, Relaxed);
+            return;
+        }
         rec.full_barrier();
         for (twin, aspect, twin_bytes, depth_bytes) in sides {
             if twin_bytes != depth_bytes {
@@ -235,6 +316,7 @@ impl Twin {
                 // side after it; converted one subresource at a time.
                 for &(layer, mip, e) in &subs {
                     let n = texels(&e);
+                    COPY10[C_TWIN_BYTES].fetch_add(n * 6, Relaxed);
                     let full = (n * 2 + 4).div_ceil(256) * 256;
                     let pairs = u32::try_from(n.div_ceil(2)).unwrap_or(u32::MAX);
                     let half_r = [region(0, vk::ImageAspectFlags::COLOR, layer, mip, e)];
@@ -278,9 +360,11 @@ impl Twin {
                 copy_to_copy(rec);
                 rec.copy_buffer_to_image(depth.image, buffer, &depth_regions);
             }
+            COPY10[C_TWIN_BYTES].fetch_add(offset, Relaxed);
             rec.full_barrier();
         }
         TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
+        COPY10[if into_twin { C_TWIN_INTO } else { C_TWIN_BACK }].fetch_add(1, Relaxed);
     }
 }
 

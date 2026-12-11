@@ -263,6 +263,37 @@ impl<T> Kept<T> {
 /// [`ScratchStock`]'s lists).
 const K_SCRATCH: usize = 0;
 const K_INSTANCES: usize = 1;
+/// Wave 16A: build input only the card touches (`BuildScratch::stage_device`).
+const K_DEVICE: usize = 2;
+/// Wave 16A: build input the host writes and the card reads, in card memory
+/// the host maps (`BuildScratch::stage_bar`).
+const K_BAR: usize = 3;
+/// The kinds a [`ScratchStock`] keeps.
+const KINDS: usize = 4;
+
+/// Wave 16A: card memory the host maps (`BuildScratch::stage_bar`,
+/// `decoded::DecodeArena::in_bar`).
+pub const BAR_FLAGS: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
+        | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+
+/// Wave 16A: whether the card has [`BAR_FLAGS`] memory in a heap of at least
+/// 1 GiB (resizable BAR on; the small 256 MiB window without it is left to
+/// the driver). Read once. Without it [`BuildScratch::stage_bar`] and the
+/// BAR decode arena fall back to host staging; asking a memory type the card
+/// lacks of `Device::buffer` would fail at every call.
+pub fn bar_usable(dev: &Device) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(ty) = dev.memory_type(u32::MAX, BAR_FLAGS) else {
+            return false;
+        };
+        let heap = dev.mem.memory_types[ty as usize].heap_index as usize;
+        dev.mem.memory_heaps[heap].size >= 1 << 30
+    })
+}
 
 fn free_chunk(dev: &Device, c: &Buf) {
     CHUNK_STATS[CH_FREE].fetch_add(1, Ordering::Relaxed);
@@ -279,8 +310,8 @@ fn free_chunk(dev: &Device, c: &Buf) {
 /// Holds at most `cap` bytes of each kind; the least recently given back
 /// chunks go first ([`Kept`]).
 pub struct ScratchStock {
-    inner: Mutex<[Kept<Buf>; 2]>,
-    cap: [u64; 2],
+    inner: Mutex<[Kept<Buf>; KINDS]>,
+    cap: [u64; KINDS],
     /// The card's `minAccelerationStructureScratchOffsetAlignment` (at least
     /// 256), read once.
     align: u64,
@@ -288,11 +319,12 @@ pub struct ScratchStock {
 
 impl ScratchStock {
     /// A stock keeping at most `scratch_cap` bytes of builder scratch and
-    /// `instances_cap` bytes of host-visible staging.
+    /// `instances_cap` bytes of host-visible staging (and as much again of
+    /// each of Wave 16A's card-memory input pools).
     pub fn new(dev: &Device, scratch_cap: u64, instances_cap: u64) -> ScratchStock {
         ScratchStock {
-            inner: Mutex::new([Kept::new(), Kept::new()]),
-            cap: [scratch_cap, instances_cap],
+            inner: Mutex::new([Kept::new(), Kept::new(), Kept::new(), Kept::new()]),
+            cap: [scratch_cap, instances_cap, instances_cap, instances_cap],
             align: scratch_align(dev),
         }
     }
@@ -328,13 +360,14 @@ impl ScratchStock {
         }
     }
 
-    /// Bytes kept (scratch, instances) and the chunk count.
+    /// Bytes kept (card memory: scratch and Wave 16A's input pools; host
+    /// staging) and the chunk count.
     pub fn held(&self) -> (u64, u64, usize) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
-            g[K_SCRATCH].bytes(),
+            g[K_SCRATCH].bytes() + g[K_DEVICE].bytes() + g[K_BAR].bytes(),
             g[K_INSTANCES].bytes(),
-            g[K_SCRATCH].len() + g[K_INSTANCES].len(),
+            g.iter().map(Kept::len).sum(),
         )
     }
 
@@ -343,8 +376,10 @@ impl ScratchStock {
     pub fn destroy(&self, dev: &Device) {
         let all: Vec<Buf> = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut v: Vec<Buf> = g[K_SCRATCH].drain().collect();
-            v.extend(g[K_INSTANCES].drain());
+            let mut v: Vec<Buf> = Vec::new();
+            for k in g.iter_mut() {
+                v.extend(k.drain());
+            }
             v
         };
         for c in &all {
@@ -356,7 +391,7 @@ impl ScratchStock {
 impl Drop for ScratchStock {
     fn drop(&mut self) {
         let g = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        let n = g[0].len() + g[1].len();
+        let n: usize = g.iter().map(Kept::len).sum();
         if n > 0 {
             eprintln!("victory-vk: rt::ScratchStock dropped holding {n} chunks (call destroy)");
         }
@@ -422,6 +457,18 @@ impl Pool {
         align: u64,
         stock: Option<(&ScratchStock, usize)>,
     ) -> Result<(vk::DeviceAddress, *mut u8)> {
+        self.alloc_in(dev, size, align, stock)
+            .map(|(_, _, at, mapped)| (at, mapped))
+    }
+
+    /// [`Self::alloc`], and the chunk's buffer and the block's offset in it.
+    fn alloc_in(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        align: u64,
+        stock: Option<(&ScratchStock, usize)>,
+    ) -> Result<(vk::Buffer, u64, vk::DeviceAddress, *mut u8)> {
         let size = size.max(1);
         loop {
             let Some(c) = self.chunks.get(self.at) else {
@@ -457,7 +504,7 @@ impl Pool {
                     // SAFETY: inside the chunk's mapping (`start + size <= cap`).
                     unsafe { c.mapped.add(start as usize) }
                 };
-                return Ok((c.address + start, mapped));
+                return Ok((c.buffer, start, c.address + start, mapped));
             }
             self.at += 1;
             self.off = 0;
@@ -496,10 +543,21 @@ pub struct BuildScratch {
     align: u64,
     scratch: Pool,
     instances: Pool,
+    /// Wave 16A: build input only the card writes and reads (a TLAS's
+    /// remapped instance records), in card memory ([`Self::stage_device`]).
+    device: Pool,
+    /// Wave 16A: build input the host writes and the card reads, in card
+    /// memory the host maps write-combined ([`Self::stage_bar`]).
+    bar: Pool,
     /// Where new chunks come from first and [`recycle`](Self::recycle) puts
     /// them back.
     stock: Option<Arc<ScratchStock>>,
 }
+
+/// Wave 16A: blocks handed out by [`BuildScratch::stage_device`] and
+/// [`BuildScratch::stage_bar`] since the process began, and the times either
+/// fell back to host staging (no such memory, or none left).
+pub static INPUT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl BuildScratch {
     /// Allocates nothing yet; chunks come with the first builds and stay.
@@ -531,6 +589,84 @@ impl BuildScratch {
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 256 << 10,
             ),
+            device: Pool::new(
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                256 << 10,
+            ),
+            bar: Pool::new(
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                BAR_FLAGS,
+                256 << 10,
+            ),
+        }
+    }
+
+    /// Wave 16A: a block of `size` bytes like [`Self::stage`]'s, but in card
+    /// memory with no host mapping, for build input only the card writes and
+    /// reads (a TLAS's remapped instance records: the remap pass writes them,
+    /// the builder reads them, neither across the bus). Falls back to
+    /// [`Self::stage`] when no such block can be had.
+    pub fn stage_device(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        align: u64,
+    ) -> Result<vk::DeviceAddress> {
+        Ok(self.stage_device_in(dev, size, align)?.2)
+    }
+
+    /// [`Self::stage_device`], and the block's buffer and offset in it (the
+    /// tests fill it by a copy).
+    fn stage_device_in(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        align: u64,
+    ) -> Result<(vk::Buffer, u64, vk::DeviceAddress)> {
+        let stock = self.stock.as_deref().map(|s| (s, K_DEVICE));
+        match self.device.alloc_in(dev, size, align.max(16), stock) {
+            Ok((buf, off, at, _)) => {
+                INPUT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                Ok((buf, off, at))
+            }
+            Err(_) => {
+                INPUT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                let (at, _) = self.stage(dev, size, align)?;
+                Ok((vk::Buffer::null(), 0, at))
+            }
+        }
+    }
+
+    /// Wave 16A: a block of `size` bytes like [`Self::stage`]'s (mapped,
+    /// coherent), but in card memory the host maps (resizable BAR): the host
+    /// writes it once, in order, and never reads it; the card reads (and may
+    /// write) it at its own memory's speed. Falls back to [`Self::stage`]
+    /// when the card has no such memory or none is left. Not for blocks the
+    /// host reads back (write-combined: very slow host reads).
+    pub fn stage_bar(
+        &mut self,
+        dev: &Device,
+        size: u64,
+        align: u64,
+    ) -> Result<(vk::DeviceAddress, *mut u8)> {
+        if !bar_usable(dev) {
+            INPUT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return self.stage(dev, size, align);
+        }
+        let stock = self.stock.as_deref().map(|s| (s, K_BAR));
+        match self.bar.alloc(dev, size, align.max(16), stock) {
+            Ok((at, mapped)) if !mapped.is_null() => {
+                INPUT_STATS[1].fetch_add(1, Ordering::Relaxed);
+                Ok((at, mapped))
+            }
+            _ => {
+                INPUT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                self.stage(dev, size, align)
+            }
         }
     }
 
@@ -555,17 +691,25 @@ impl BuildScratch {
     pub fn reset(&mut self) {
         self.scratch.reset();
         self.instances.reset();
+        self.device.reset();
+        self.bar.reset();
     }
 
-    /// Bytes held (scratch, instance records).
+    /// Bytes held (card memory: scratch and Wave 16A's input pools; host
+    /// staging).
     pub fn bytes(&self) -> (u64, u64) {
-        (self.scratch.bytes(), self.instances.bytes())
+        (
+            self.scratch.bytes() + self.device.bytes() + self.bar.bytes(),
+            self.instances.bytes(),
+        )
     }
 
     /// Frees every chunk. Only after the card is done with them.
     pub fn destroy(mut self, dev: &Device) {
         self.scratch.destroy(dev);
         self.instances.destroy(dev);
+        self.device.destroy(dev);
+        self.bar.destroy(dev);
     }
 
     /// Whether it was made [`with_stock`](Self::with_stock).
@@ -581,6 +725,8 @@ impl BuildScratch {
             Some(s) => {
                 s.give(dev, K_SCRATCH, self.scratch.take_chunks());
                 s.give(dev, K_INSTANCES, self.instances.take_chunks());
+                s.give(dev, K_DEVICE, self.device.take_chunks());
+                s.give(dev, K_BAR, self.bar.take_chunks());
             }
             None => self.destroy(dev),
         }
@@ -594,7 +740,11 @@ impl BuildScratch {
 
 impl Drop for BuildScratch {
     fn drop(&mut self) {
-        if !self.scratch.chunks.is_empty() || !self.instances.chunks.is_empty() {
+        if !self.scratch.chunks.is_empty()
+            || !self.instances.chunks.is_empty()
+            || !self.device.chunks.is_empty()
+            || !self.bar.chunks.is_empty()
+        {
             eprintln!(
                 "victory-vk: rt::BuildScratch dropped holding {:?} bytes (call destroy)",
                 self.bytes()
@@ -2319,6 +2469,196 @@ mod tests {
         }
         dev.free(&out);
         dev.free(&vb);
+        k.vvl_check().unwrap();
+    }
+
+    /// Wave 16A: build input in card memory. The triangle's positions and
+    /// indices are written by the host into [`BuildScratch::stage_bar`]
+    /// blocks (resizable BAR); one TLAS reads its instance records from a
+    /// `stage_bar` block the host wrote, the other from a
+    /// [`BuildScratch::stage_device`] block the card filled by a copy (no
+    /// host mapping). Both answer the rays as the host-staged builds do. The
+    /// blocks come from a stock and go back to it.
+    #[test]
+    fn vk_gpu_card_memory_inputs_feed_the_builds() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            eprintln!("SKIPPED: no ray query on this card");
+            return;
+        }
+        if !bar_usable(dev) {
+            eprintln!("SKIPPED: no resizable-BAR memory on this card");
+            return;
+        }
+        let d = &dev.device;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let instances: Vec<Instance> = (0..3u32)
+            .map(|i| Instance {
+                transform: [
+                    [1.0, 0.0, 0.0, (i % 2) as f32 * 2.0],
+                    [0.0, 1.0, 0.0, (i / 2) as f32 * 2.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                custom_index: 100 + i,
+                contribution: 0,
+                mask: 0xff,
+                flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
+                blas: 0,
+            })
+            .collect();
+        let out_a = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        let out_b = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        let records_bytes = 3 * size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
+        let upload = dev
+            .buffer(records_bytes, vk::BufferUsageFlags::TRANSFER_SRC, host)
+            .unwrap();
+
+        let words = rayq_spv::RAYQ_COMP;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let module = dev.shader_module(&bytes).unwrap();
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<Push>() as u32)];
+        let mut rob = crate::shader::pipeline::robustness(false);
+        // SAFETY: valid create infos; `rob` and the module outlive the call.
+        let (layout, pipe) = unsafe {
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                    None,
+                )
+                .unwrap();
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main")
+                        .push_next(&mut rob),
+                )
+                .layout(layout)];
+            let pipe = d
+                .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
+                .map_err(|(_, e)| e)
+                .unwrap()[0];
+            (layout, pipe)
+        };
+        let stock = Arc::new(ScratchStock::new(dev, 64 << 20, 16 << 20));
+        let mut scratch = BuildScratch::with_stock(stock.clone());
+        let tlas_a = new_tlas(dev, 3).unwrap();
+        let tlas_b = new_tlas(dev, 3).unwrap();
+        let mut built = None;
+        dev.once(|cb| {
+            built = Some((|| -> Result<Accel> {
+                // The triangle (0,0,0) (1,0,0) (0,1,0), indexed, in card memory.
+                let (v_at, v_map) = scratch.stage_bar(dev, 36, 16)?;
+                let (i_at, i_map) = scratch.stage_bar(dev, 8, 16)?;
+                let v = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
+                let ix = [0u16, 1, 2, 0];
+                // SAFETY: 36 and 8 bytes of the blocks' mappings, written once.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), v_map, 36);
+                    std::ptr::copy_nonoverlapping(ix.as_ptr().cast::<u8>(), i_map, 8);
+                }
+                let geometry = [Geometry {
+                    vertices: v_at,
+                    vertex_stride: 12,
+                    vertex_format: vk::Format::R32G32B32_SFLOAT,
+                    max_vertex: 2,
+                    indices: Some((i_at, vk::IndexType::UINT16)),
+                    triangles: 1,
+                    opaque: true,
+                }];
+                let blas = build_blas(dev, cb, &mut scratch, &geometry)?;
+                barrier(dev, cb);
+                let records: Vec<vk::AccelerationStructureInstanceKHR> = instances
+                    .iter()
+                    .map(|i| {
+                        instance_record(&Instance {
+                            blas: blas.address,
+                            ..*i
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                // SAFETY: plain records, `records_bytes` of them.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        records.as_ptr().cast::<u8>(),
+                        records_bytes as usize,
+                    )
+                };
+                // A: the host writes the records into card memory.
+                let (a_at, a_map) = scratch.stage_bar(dev, records_bytes, 16)?;
+                // SAFETY: `records_bytes` of the block's mapping.
+                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), a_map, raw.len()) };
+                // B: the card copies them into memory the host never maps.
+                // SAFETY: `records_bytes` of the upload buffer's mapping.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), upload.mapped, raw.len());
+                }
+                let (b_buf, b_off, b_at) = scratch.stage_device_in(dev, records_bytes, 16)?;
+                assert_ne!(b_buf, vk::Buffer::null(), "a device-local block");
+                let region = [vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(b_off)
+                    .size(records_bytes)];
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+                // SAFETY: recording; both buffers live until the wait.
+                unsafe {
+                    d.cmd_copy_buffer(cb, upload.buffer, b_buf, &region);
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&mb),
+                    );
+                }
+                build_tlas_from_buffer(dev, cb, &mut scratch, &tlas_a, a_at, 3)?;
+                build_tlas_from_buffer(dev, cb, &mut scratch, &tlas_b, b_at, 3)?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas_a, &out_a);
+                trace(dev, cb, pipe, layout, &tlas_b, &out_b);
+                Ok(blas)
+            })());
+        })
+        .unwrap();
+        let blas = built.unwrap().unwrap();
+        let want = [(0, T10), (1, T10), (2, T10), MISS];
+        assert_eq!(results(&out_a), want, "records the host wrote into BAR");
+        assert_eq!(
+            results(&out_b),
+            want,
+            "records the card copied into device memory"
+        );
+        let (card_bytes, _) = scratch.bytes();
+        assert!(card_bytes > 0);
+        scratch.recycle(dev);
+        let (stock_card, _, stock_n) = stock.held();
+        assert!(
+            stock_card > 0 && stock_n > 0,
+            "the blocks went back to the stock"
+        );
+
+        destroy(dev, tlas_a);
+        destroy(dev, tlas_b);
+        destroy(dev, blas);
+        stock.destroy(dev);
+        // SAFETY: the card is idle (`once` waits).
+        unsafe {
+            d.destroy_pipeline(pipe, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_shader_module(module, None);
+        }
+        dev.free(&upload);
+        dev.free(&out_a);
+        dev.free(&out_b);
         k.vvl_check().unwrap();
     }
 

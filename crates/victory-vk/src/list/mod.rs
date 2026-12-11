@@ -4798,6 +4798,14 @@ impl Recorder {
     /// anywhere). The title's compute pipeline, push block and heap layout
     /// are taken as gone (`f` may bind a compute pipeline and push).
     /// `None`: the recording had failed, `f` did not run.
+    /// Wave 16A (audit): a mark of the work recorded so far (the command
+    /// buffers closed, the work in the open one). Two equal marks: nothing
+    /// that counts as work (a draw, dispatch, copy, clear, value write or
+    /// [`Self::external`] call) was recorded between them.
+    pub fn work_mark(&self) -> (usize, u32) {
+        (self.segments.len(), self.seg_work)
+    }
+
     pub fn external<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
         if self.fail.is_some() {
             return None;

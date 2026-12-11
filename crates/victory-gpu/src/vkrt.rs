@@ -726,7 +726,46 @@ pub(crate) const R_BLAS_SKIP: usize = 29;
 /// address whose content is not known (a geometry the card reads from title
 /// memory as it is), built.
 pub(crate) const R_SAME_UNKNOWN: usize = 30;
-const R_N: usize = 31;
+/// Wave 16A audit: the vertex buffers of the BLAS requests read from title
+/// memory as they are (not decoded), by the memory class of their home (A
+/// in PC memory, B section views on the card, C card memory; 3 = not
+/// resolved), and their bytes ([`vb_class_slot`]).
+pub(crate) const R_VB_CLASS: usize = 31;
+pub(crate) const R_VB_CLASS_B: usize = 35;
+/// Wave 16A audit: title structure calls (ops) recorded with nothing else
+/// recorded since the previous op in the same recording (no draw, dispatch,
+/// copy, clear or value write between): ops a deferred merge could fold
+/// into one build call.
+pub(crate) const R_OPS_ADJ: usize = 39;
+/// Wave 16A: `VirtualQuery` calls the per-batch memo answered
+/// (`decode::readable_len`).
+pub(crate) const R_VQ_MEMO: usize = 40;
+/// Wave 16A: decoded blocks made in card memory (`decode::DecodeCache`) and
+/// TLAS remap tables staged in card memory.
+pub(crate) const R_DECODE_BAR: usize = 41;
+pub(crate) const R_TABLE_BAR: usize = 42;
+const R_N: usize = 43;
+
+/// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
+/// not resolve).
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn vb_class_slot(class: Option<victory_mem::Class>) -> usize {
+    match class {
+        Some(victory_mem::Class::InPlace) => 0,
+        Some(victory_mem::Class::Section) => 1,
+        Some(victory_mem::Class::CardArena) => 2,
+        None => 3,
+    }
+}
+
+/// `VICTORY_VK_W16A_OPT` (Wave 16A; on unless `0`, lap-flippable with
+/// `VICTORY_BENCH_AB` / `VICTORY_AB`): the structure builds' inputs in card
+/// memory (TLAS instance records, remap tables, decoded indices and
+/// positions), the per-batch `VirtualQuery` memo, and fewer barriers in the
+/// depth twins' copies (`vk_tex::twin`). `=0`: as before (bf7e48980).
+pub(crate) fn w16a_opt() -> bool {
+    crate::toggled!("VICTORY_VK_W16A_OPT", on)
+}
 
 pub(crate) fn rt10(i: usize, n: u64) {
     RT10[i].fetch_add(n, Ordering::Relaxed);
@@ -738,6 +777,11 @@ pub fn log_10s() {
     #[cfg(all(windows, feature = "vk"))]
     if let Some(m) = host::manager() {
         m.log_10s();
+    }
+    // Wave 16A audit (any vk run): the recorder's copies by site.
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::backend::selected() == crate::backend::Backend::Vk {
+        crate::vk_tex::twin::log_copy_sites();
     }
 }
 
@@ -1126,6 +1170,9 @@ mod host {
         /// The kept decoded blocks this recording's builds read
         /// (`decode::DecodeCache`).
         decoded: Mutex<Vec<Arc<DecodedBlock>>>,
+        /// Wave 16A (audit): the recorder's `work_mark` after the last op
+        /// recorded ([`R_OPS_ADJ`]).
+        last_mark: Mutex<Option<(usize, u32)>>,
     }
 
     impl RtKeep {
@@ -1141,6 +1188,7 @@ mod host {
                 held_refs: Mutex::new(Vec::new()),
                 liveness_tables: Mutex::new(Vec::new()),
                 decoded: Mutex::new(Vec::new()),
+                last_mark: Mutex::new(None),
             }
         }
     }
@@ -1712,6 +1760,27 @@ mod host {
                     c[R_BLAS_SKIP], c[R_SAME_UNKNOWN]
                 ),
                 sizes = %format_args!("hit={} miss={}", sizes[0], sizes[1]),
+                w16a = %format_args!(
+                    "on={} vq_memo={} decode_bar={} table_bar={} inputs_total=dev:{}/bar:{}/host_fallback:{} ops_adjacent={}",
+                    u8::from(w16a_opt()),
+                    c[R_VQ_MEMO],
+                    c[R_DECODE_BAR],
+                    c[R_TABLE_BAR],
+                    rt::INPUT_STATS[0].load(Ordering::Relaxed),
+                    rt::INPUT_STATS[1].load(Ordering::Relaxed),
+                    rt::INPUT_STATS[2].load(Ordering::Relaxed),
+                    c[R_OPS_ADJ]
+                ),
+                direct_vb = %format_args!(
+                    "A_pc={}/{:.0}MB B_section={}/{:.0}MB C_card={}/{:.0}MB unresolved={}",
+                    c[R_VB_CLASS],
+                    mb(c[R_VB_CLASS_B]),
+                    c[R_VB_CLASS + 1],
+                    mb(c[R_VB_CLASS_B + 1]),
+                    c[R_VB_CLASS + 2],
+                    mb(c[R_VB_CLASS_B + 2]),
+                    c[R_VB_CLASS + 3]
+                ),
                 "vk RT: 10 s"
             );
         }
@@ -2046,6 +2115,8 @@ mod host {
             let refit = refit_on();
             let inplace = inplace_on();
             let skip_same = skip_same_on();
+            // Wave 16A: this batch's readability checks ask once a region.
+            let _memo = super::decode::MemoScope::begin(w16a_opt());
             let mut decoder = super::decode::Decoder {
                 dev: &self.b.dev,
                 scratch,
@@ -2075,9 +2146,24 @@ mod host {
                     .geometries
                     .iter()
                     .map(|g| {
+                        // Wave 16A audit: the vertex buffer read as it is.
+                        let direct_vb = match *g {
+                            OwnedGeometry::Triangles {
+                                vertex_buffer,
+                                vertex_format,
+                                ..
+                            } if vertex_format != TITLE_QUANT24_VFMT => vertex_buffer,
+                            _ => 0,
+                        };
                         let (r, token) =
                             resolve_geometry_ext(g, true, Some(&mut decoder), |addr, len| {
-                                let r = self.b.resolve(snap, addr, Some(len)).ok()?;
+                                let res = self.b.resolve(snap, addr, Some(len));
+                                if addr == direct_vb {
+                                    let slot = vb_class_slot(res.as_ref().ok().map(|r| r.class));
+                                    rt10(R_VB_CLASS + slot, 1);
+                                    rt10(R_VB_CLASS_B + slot, len);
+                                }
+                                let r = res.ok()?;
                                 named.push(Range::new(addr, len));
                                 Some(r.address)
                             });
@@ -2497,11 +2583,24 @@ mod host {
             let dev = &self.b.dev;
             let mut liveness_table: Option<(usize, usize)> = None;
             let sample_liveness = crate::frame::current() % 8 == 0;
+            let w16a = w16a_opt();
             let made = (|| -> Result<TlasStorage, String> {
-                let (table_va, table_at) = scratch
-                    .stage(dev, table.bytes(), 16)
-                    .map_err(|e| e.to_string())?;
-                let (dst_va, _) = scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?;
+                // Wave 16A: as `build_tlas_batch` (card memory for the table
+                // unless sampled for liveness, and for the remapped records).
+                let (table_va, table_at) = if w16a && !sample_liveness {
+                    rt10(R_TABLE_BAR, 1);
+                    scratch.stage_bar(dev, table.bytes(), 16)
+                } else {
+                    scratch.stage(dev, table.bytes(), 16)
+                }
+                .map_err(|e| e.to_string())?;
+                let dst_va = if w16a {
+                    scratch
+                        .stage_device(dev, bytes, 16)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?.0
+                };
                 // SAFETY: `table.bytes()` of host-visible coherent memory of
                 // the scratch, 16-aligned (`stage`); the card reads it after
                 // the submit.
@@ -2624,7 +2723,17 @@ mod host {
             };
             let dev = &self.b.dev;
             let sample_liveness = crate::frame::current() % 8 == 0;
-            let (table_va, table_at) = match scratch.stage(dev, table.bytes(), 16) {
+            // Wave 16A: the remap table in card memory (the remap pass
+            // probes it for every instance), except on the frames whose
+            // table the host reads back for liveness (write-combined).
+            let w16a = w16a_opt();
+            let staged = if w16a && !sample_liveness {
+                rt10(R_TABLE_BAR, 1);
+                scratch.stage_bar(dev, table.bytes(), 16)
+            } else {
+                scratch.stage(dev, table.bytes(), 16)
+            };
+            let (table_va, table_at) = match staged {
                 Ok(x) => x,
                 Err(e) => {
                     tracing::warn!(error = %e, n = ready.len(), "vk RT: a TLAS batch's remap table could not be placed");
@@ -2650,7 +2759,15 @@ mod host {
             for (b, src) in ready {
                 let bytes = u64::from(b.num_descs) * 64;
                 let made = (|| -> Result<(vk::DeviceAddress, TlasStorage), String> {
-                    let (dst_va, _) = scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?;
+                    // Wave 16A: the remapped records only the card touches
+                    // (the remap pass writes them, the builder reads them).
+                    let dst_va = if w16a {
+                        scratch
+                            .stage_device(dev, bytes, 16)
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        scratch.stage(dev, bytes, 16).map_err(|e| e.to_string())?.0
+                    };
                     let tlas = self.tlas_storage(b.dest_va, b.num_descs)?;
                     let one = rt::TlasFromBuffer {
                         storage: tlas.accel(),
@@ -3087,6 +3204,10 @@ mod host {
         let Some(m) = manager() else { return };
         let t0 = std::time::Instant::now();
         let keep = keep.get_or_insert_with(|| Arc::new(RtKeep::new(b)));
+        // Wave 16A audit: nothing recorded since the previous op.
+        if *keep.last_mark.lock().unwrap_or_else(|e| e.into_inner()) == Some(rec.work_mark()) {
+            rt10(R_OPS_ADJ, 1);
+        }
         let done = rec.external(|cb| m.execute_op(snap, cb, keep, op));
         rt10(R_OPS, 1);
         rt10(R_OPS_NS, t0.elapsed().as_nanos() as u64);
@@ -3114,6 +3235,7 @@ mod host {
                 r.offset,
             );
         }
+        *keep.last_mark.lock().unwrap_or_else(|e| e.into_inner()) = Some(rec.work_mark());
     }
 }
 

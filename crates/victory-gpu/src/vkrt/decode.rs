@@ -28,7 +28,10 @@ use victory_vk::device::Device;
 use victory_vk::rt::BuildScratch;
 use victory_vk::rt::decoded::{DecodeArena, DecodedBlock};
 
-use super::{R_DECODE, R_DECODE_FALLBACK, R_DECODE_HIT, R_DECODE_MISS, R_DECODE_NS, R_VQ, rt10};
+use super::{
+    R_DECODE, R_DECODE_BAR, R_DECODE_FALLBACK, R_DECODE_HIT, R_DECODE_MISS, R_DECODE_NS, R_VQ,
+    R_VQ_MEMO, rt10,
+};
 
 /// `VICTORY_VK_RT_DECODE_CACHE` (default on).
 pub(super) fn cache_on() -> bool {
@@ -85,7 +88,23 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     let mut total = 0u64;
     let mut cur = addr;
     let mut calls = 0u64;
+    let mut memo_hits = 0u64;
     while total < max_bytes {
+        // Wave 16A: a region this batch already asked about.
+        match memo_lookup(cur) {
+            Some(Some(region_end)) => {
+                memo_hits += 1;
+                let avail = (region_end - cur).min(max_bytes - total);
+                total += avail;
+                cur += avail;
+                continue;
+            }
+            Some(None) => {
+                memo_hits += 1;
+                break;
+            }
+            None => {}
+        }
         let mut mbi = MemBasicInfo::default();
         calls += 1;
         // SAFETY: plain VirtualQuery into stack struct.
@@ -96,15 +115,18 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
                 size_of::<MemBasicInfo>(),
             )
         };
-        if got == 0 || mbi.state != MEM_COMMIT {
+        if got == 0 {
             break;
         }
+        let region_start = mbi.base_address as u64;
+        let region_end = region_start.saturating_add(mbi.region_size as u64);
         let prot = mbi.protect;
-        if (prot & PAGE_NOACCESS) != 0 || (prot & PAGE_GUARD) != 0 {
-            break;
-        }
-        let region_end = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
-        if region_end <= cur {
+        let readable = mbi.state == MEM_COMMIT
+            && (prot & PAGE_NOACCESS) == 0
+            && (prot & PAGE_GUARD) == 0
+            && region_end > cur;
+        memo_note(region_start, region_end, readable);
+        if !readable {
             break;
         }
         let avail = (region_end - cur).min(max_bytes - total);
@@ -112,7 +134,74 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
         cur += avail;
     }
     rt10(R_VQ, calls);
+    if memo_hits > 0 {
+        rt10(R_VQ_MEMO, memo_hits);
+    }
     total
+}
+
+// Wave 16A (`VICTORY_VK_W16A_OPT`): the `VirtualQuery` answers of one BLAS
+// batch, by region (`[start, end)`, all pages alike, as `VirtualQuery` gives
+// them), so the batch's many sources in one region ask once. Kept only while
+// a [`MemoScope`] lives on this thread (one `build_blas_batch`'s decode
+// loop): an answer is used within the batch it was asked in, as the plain
+// check's is used right after it.
+thread_local! {
+    static MEMO: std::cell::RefCell<Option<Vec<(u64, u64, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// At most this many regions are remembered per batch (a short scan).
+const MEMO_CAP: usize = 64;
+
+/// `Some(Some(end))`: `at` is in a remembered readable region ending at
+/// `end`; `Some(None)`: in a remembered unreadable one; `None`: not known.
+fn memo_lookup(at: u64) -> Option<Option<u64>> {
+    MEMO.with(|m| {
+        let m = m.borrow();
+        let (_, end, ok) = m
+            .as_ref()?
+            .iter()
+            .find(|&&(s, e, _)| s <= at && at < e)
+            .copied()?;
+        Some(ok.then_some(end))
+    })
+}
+
+fn memo_note(start: u64, end: u64, readable: bool) {
+    if end <= start {
+        return;
+    }
+    MEMO.with(|m| {
+        if let Some(v) = m.borrow_mut().as_mut()
+            && v.len() < MEMO_CAP
+        {
+            v.push((start, end, readable));
+        }
+    });
+}
+
+/// The memo of one batch on this thread: on from [`MemoScope::begin`] until
+/// dropped.
+pub(super) struct MemoScope(bool);
+
+impl MemoScope {
+    /// `on`: remember the batch's answers (`VICTORY_VK_W16A_OPT`); off: as
+    /// before, every check asks.
+    pub(super) fn begin(on: bool) -> MemoScope {
+        if on {
+            MEMO.with(|m| *m.borrow_mut() = Some(Vec::with_capacity(16)));
+        }
+        MemoScope(on)
+    }
+}
+
+impl Drop for MemoScope {
+    fn drop(&mut self) {
+        if self.0 {
+            MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
 }
 
 pub(super) fn title_readable(addr: u64, len: u64) -> bool {
@@ -495,13 +584,29 @@ struct Kept {
     /// Triangles (an index buffer's).
     tris: u32,
     last: u64,
+    /// Decoded with Wave 16A's card memory asked for (the BAR arena; or the
+    /// host arena when it had no room): a lookup takes only blocks decoded
+    /// under the switch's present state, so each lap of an A/B reads its own
+    /// arena's blocks.
+    bar: bool,
 }
 
 /// Decoded sources by buffer, checked by their content hash.
 pub(super) struct DecodeCache {
     map: Mutex<HashMap<SrcKey, Kept>>,
     arena: DecodeArena,
+    /// Wave 16A (`VICTORY_VK_W16A_OPT`): blocks in card memory the host
+    /// maps, so the builds read their decoded input at the card memory's
+    /// speed instead of across the bus. A kept block of the other arena
+    /// than the switch now wants is decoded again (an exact A/B).
+    arena_bar: DecodeArena,
     tick: AtomicU64,
+}
+
+/// Whether new decoded blocks go to card memory (`VICTORY_VK_W16A_OPT`, and
+/// the card has resizable-BAR memory).
+fn want_bar(dev: &Device) -> bool {
+    super::w16a_opt() && victory_vk::rt::bar_usable(dev)
 }
 
 impl DecodeCache {
@@ -509,19 +614,22 @@ impl DecodeCache {
         DecodeCache {
             map: Mutex::new(HashMap::new()),
             arena: DecodeArena::new(cache_cap()),
+            arena_bar: DecodeArena::in_bar(cache_cap()),
             tick: AtomicU64::new(0),
         }
     }
 
-    fn get(&self, key: SrcKey, content: u128) -> Option<(Arc<DecodedBlock>, u32)> {
+    fn get(&self, key: SrcKey, content: u128, bar: bool) -> Option<(Arc<DecodedBlock>, u32)> {
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        let k = map.get_mut(&key).filter(|k| k.content == content)?;
+        let k = map
+            .get_mut(&key)
+            .filter(|k| k.content == content && k.bar == bar)?;
         k.last = tick;
         Some((k.block.clone(), k.tris))
     }
 
-    fn put(&self, key: SrcKey, content: u128, block: Arc<DecodedBlock>, tris: u32) {
+    fn put(&self, key: SrcKey, content: u128, block: Arc<DecodedBlock>, tris: u32, bar: bool) {
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         let old = self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(
             key,
@@ -530,6 +638,7 @@ impl DecodeCache {
                 block,
                 tris,
                 last: tick,
+                bar,
             },
         );
         // The old block goes back outside the lock (its recordings may
@@ -537,14 +646,24 @@ impl DecodeCache {
         drop(old);
     }
 
-    /// A block of `len` bytes: when the arena is full, the least recently
-    /// used quarter of the kept sources is let go first (their blocks go
-    /// back once no recording holds them).
-    fn alloc(&self, dev: &Device, len: u64) -> Option<DecodedBlock> {
-        if len > self.arena.cap() / 4 {
+    /// A block of `len` bytes in card memory if `bar` (else, or when that
+    /// arena has none, in host memory, as before).
+    fn alloc_in(&self, dev: &Device, len: u64, bar: bool) -> Option<DecodedBlock> {
+        if bar && let Some(b) = self.alloc_from(&self.arena_bar, dev, len) {
+            rt10(R_DECODE_BAR, 1);
+            return Some(b);
+        }
+        self.alloc_from(&self.arena, dev, len)
+    }
+
+    /// A block of `len` bytes of `arena`: when the arena is full, the least
+    /// recently used quarter of the kept sources is let go first (their
+    /// blocks go back once no recording holds them).
+    fn alloc_from(&self, arena: &DecodeArena, dev: &Device, len: u64) -> Option<DecodedBlock> {
+        if len > arena.cap() / 4 {
             return None;
         }
-        if let Some(b) = self.arena.alloc(dev, len) {
+        if let Some(b) = arena.alloc(dev, len) {
             return Some(b);
         }
         let dropped: Vec<Kept> = {
@@ -558,14 +677,16 @@ impl DecodeCache {
                 .collect()
         };
         drop(dropped);
-        self.arena.alloc(dev, len)
+        arena.alloc(dev, len)
     }
 
-    /// `(sources kept, bytes of chunks, bytes of blocks in use)`.
+    /// `(sources kept, bytes of chunks, bytes of blocks in use)`, both
+    /// arenas.
     pub(super) fn held(&self) -> (usize, u64, u64) {
         let n = self.map.lock().unwrap_or_else(|e| e.into_inner()).len();
         let (bytes, used, _) = self.arena.held();
-        (n, bytes, used)
+        let (bar_bytes, bar_used, _) = self.arena_bar.held();
+        (n, bytes + bar_bytes, used + bar_used)
     }
 }
 
@@ -608,7 +729,8 @@ impl Decoder<'_> {
             vcount,
             stride,
         };
-        if let Some((b, _)) = cache.get(key, content) {
+        let bar = want_bar(self.dev);
+        if let Some((b, _)) = cache.get(key, content, bar) {
             rt10(R_DECODE_HIT, 1);
             let at = b.address;
             self.blocks.push(b);
@@ -616,12 +738,12 @@ impl Decoder<'_> {
         }
         rt10(R_DECODE_MISS, 1);
         let bytes = u64::from(vcount) * 12;
-        let at = match cache.alloc(self.dev, bytes) {
+        let at = match cache.alloc_in(self.dev, bytes, bar) {
             Some(b) => {
                 // SAFETY: `q` readable; the block holds `bytes`.
                 unsafe { quant_into(&q, b.ptr().cast()) };
                 let b = Arc::new(b);
-                cache.put(key, content, b.clone(), 0);
+                cache.put(key, content, b.clone(), 0, bar);
                 let at = b.address;
                 self.blocks.push(b);
                 at
@@ -669,7 +791,8 @@ impl Decoder<'_> {
             vcount: vertex_count,
             flip,
         };
-        if let Some((b, tris)) = cache.get(key, content) {
+        let bar = want_bar(self.dev);
+        if let Some((b, tris)) = cache.get(key, content, bar) {
             rt10(R_DECODE_HIT, 1);
             let at = b.address;
             self.blocks.push(b);
@@ -677,12 +800,12 @@ impl Decoder<'_> {
         }
         rt10(R_DECODE_MISS, 1);
         let bytes = u64::from(l.tris) * 6;
-        let at = match cache.alloc(self.dev, bytes) {
+        let at = match cache.alloc_in(self.dev, bytes, bar) {
             Some(b) => {
                 // SAFETY: `l` readable; the block holds `bytes`.
                 unsafe { meshlet_into(&l, vertex_count, flip, b.ptr().cast()) };
                 let b = Arc::new(b);
-                cache.put(key, content, b.clone(), l.tris);
+                cache.put(key, content, b.clone(), l.tris, bar);
                 let at = b.address;
                 self.blocks.push(b);
                 at
@@ -702,6 +825,40 @@ impl Decoder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wave 16A: with a batch's memo on, the readability checks answer as
+    /// `VirtualQuery` does (a readable heap span, a part of it, an
+    /// unreadable low page), asking again answers the same from the memo,
+    /// and with the memo off nothing is remembered.
+    #[test]
+    fn the_batch_memo_answers_as_virtual_query_does() {
+        let buf = vec![0u8; 1 << 20];
+        let at = buf.as_ptr() as u64;
+        let ask = || {
+            (
+                readable_len(at, 1 << 20),
+                readable_len(at + 4096, 1000),
+                readable_len(0x1000, 64),
+            )
+        };
+        let plain = ask();
+        assert_eq!(plain.0, 1 << 20);
+        assert_eq!(plain.1, 1000);
+        assert_eq!(plain.2, 0);
+        {
+            let _m = MemoScope::begin(true);
+            let first = ask();
+            assert!(matches!(memo_lookup(at), Some(Some(end)) if end > at));
+            assert_eq!(memo_lookup(0x1000), Some(None));
+            let again = ask();
+            assert_eq!(first, plain);
+            assert_eq!(again, plain);
+        }
+        assert_eq!(memo_lookup(at), None, "the memo ends with its scope");
+        let _off = MemoScope::begin(false);
+        assert_eq!(ask(), plain);
+        assert_eq!(memo_lookup(at), None, "off: nothing remembered");
+    }
 
     /// A meshlet index buffer: `meshlets` records of `(base, count)`, the
     /// packed triangles, then `vis` vertex indices, in a heap buffer.

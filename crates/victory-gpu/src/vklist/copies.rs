@@ -1705,6 +1705,11 @@ impl Open<'_> {
             self.rec
                 .copy_buffer_to_image(d.image, piece.buffer, &[back]);
             count(K::TextureCopies, 1);
+            {
+                use crate::vk_tex::twin::{C_TRIP, C_TRIP_BYTES, COPY10};
+                COPY10[C_TRIP].fetch_add(1, Relaxed);
+                COPY10[C_TRIP_BYTES].fetch_add(len, Relaxed);
+            }
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::info!(
@@ -1814,6 +1819,11 @@ impl Open<'_> {
         self.rec.note_named_as(Range::new(start, len), "tex-upload");
         self.rec.copy_buffer_to_image(t.image, at.buffer, &[region]);
         count(K::Uploads, 1);
+        {
+            use crate::vk_tex::twin::{C_UPLOAD, C_UPLOAD_BYTES, COPY10};
+            COPY10[C_UPLOAD].fetch_add(1, Relaxed);
+            COPY10[C_UPLOAD_BYTES].fetch_add(len, Relaxed);
+        }
         Ok(())
     }
 
@@ -1852,6 +1862,11 @@ impl Open<'_> {
             .note_gpu_write_as(Range::new(start, len), "copy-region");
         self.rec.copy_image_to_buffer(at.buffer, t.image, &[region]);
         count(K::Readbacks, 1);
+        {
+            use crate::vk_tex::twin::{C_READBACK, C_READBACK_BYTES, COPY10};
+            COPY10[C_READBACK].fetch_add(1, Relaxed);
+            COPY10[C_READBACK_BYTES].fetch_add(len, Relaxed);
+        }
         Ok(())
     }
 
