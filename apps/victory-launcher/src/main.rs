@@ -5,11 +5,18 @@
 //! --list <preset>` to warm, `run <game> --execute` to play, both with the
 //! same switches. Settings live in `victory-launcher.toml` beside the exe;
 //! the paths are also written to `victory.toml` beside `victory.exe`.
+//!
+//! The Settings tab holds the graphics presets and switches. They reach the
+//! game two ways: environment variables (`VICTORY_UPSCALER`, `VICTORY_OUTPUT`,
+//! `VICTORY_RENDER_SCALE`, ...) and the game's own `settings.xml`, patched
+//! before a launch (`game_settings`).
 
 // No console window behind the launcher in a release build.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod game_settings;
+mod graphics;
 mod launch;
 mod preset;
 mod process;

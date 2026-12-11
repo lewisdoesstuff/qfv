@@ -340,6 +340,72 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool, accent: Color32) -> egui::Respon
     response
 }
 
+/// A rounded choice button (a preset): the accent outline and tint when
+/// `selected`.
+pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool, accent: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        TextStyle::Button.resolve(ui.style()),
+        color::TEXT,
+    );
+    let size = galley.size() + egui::vec2(32.0, 16.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (fill, stroke, text_color) = if selected {
+            (
+                accent.gamma_multiply(0.3),
+                Stroke::new(1.0, accent),
+                color::TEXT,
+            )
+        } else if response.hovered() {
+            (
+                color::CONTROL_HOVER,
+                Stroke::new(1.0, color::CONTROL_STROKE),
+                color::TEXT,
+            )
+        } else {
+            (
+                color::CONTROL,
+                Stroke::new(1.0, color::CONTROL_STROKE),
+                color::TEXT_SECONDARY,
+            )
+        };
+        let painter = ui.painter();
+        painter.rect(rect, size.y / 2.0, fill, stroke, egui::StrokeKind::Inside);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, text_color);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A page tab: semibold text, the accent underline under the open one.
+pub fn tab(ui: &mut egui::Ui, text: &str, selected: bool, accent: Color32) -> egui::Response {
+    let text_color = if selected {
+        color::TEXT
+    } else {
+        color::TEXT_SECONDARY
+    };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::new(15.0, strong()), text_color);
+    let size = galley.size() + egui::vec2(28.0, 18.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if !selected && response.hovered() {
+            painter.rect_filled(rect.shrink2(egui::vec2(0.0, 3.0)), 4.0, color::CONTROL);
+        }
+        painter.galley(rect.center() - galley.size() / 2.0, galley, text_color);
+        if selected {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 12.0, rect.bottom() - 3.0),
+                egui::pos2(rect.right() - 12.0, rect.bottom()),
+            );
+            painter.rect_filled(bar, 1.5, accent);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// A card: the layer fill, a hairline border, 8 px corners.
 pub fn card() -> egui::Frame {
     egui::Frame::new()
