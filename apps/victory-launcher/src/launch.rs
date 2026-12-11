@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{GAME_EXE, Settings};
+use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 
 /// The validated Vulkan profile (runs 2077/2082/2087/2089, after wave 20): every switch the launcher
 /// sets that the user does not choose in the window. One table, so a switch
@@ -94,7 +95,8 @@ fn set(env: &mut Vec<(String, String)>, key: &str, value: impl Into<String>) {
 }
 
 /// The environment `victory.exe` gets, in order: the Vulkan profile, the
-/// window's choices, the paths, then the user's overrides (which win).
+/// window's choices (display, graphics), the paths, then the user's
+/// overrides (which win).
 /// `cores`: logical processors, for the automatic compile threads.
 pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = vk_defaults()
@@ -103,6 +105,22 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         .collect();
     let (w, h) = s.display_size();
     set(&mut env, "VICTORY_DISPLAY_MODE", format!("{w}x{h}"));
+    // The title's own output size (`VICTORY_DISPLAY_MODE` changes nothing
+    // there): only for the sizes it has a display mode for.
+    if let Some((w, h)) = s.output_mode() {
+        set(&mut env, "VICTORY_OUTPUT", format!("{w}x{h}"));
+    }
+    // The title's own upscaler by default: FidelityFX, the Series S default,
+    // renders black.
+    set(&mut env, "VICTORY_UPSCALER", s.upscaler.env());
+    // Left unset at the title's own 2/3.
+    if s.render_scale_pct != DEFAULT_RENDER_SCALE_PCT {
+        set(
+            &mut env,
+            "VICTORY_RENDER_SCALE",
+            format!("{:.2}", s.render_scale()),
+        );
+    }
     set(&mut env, "VICTORY_FPS", s.fps.env());
     set(&mut env, "VICTORY_VK_PRESENT_MODE", s.present.env());
     set(
@@ -235,6 +253,7 @@ pub fn powershell_command(exe: &Path, args: &[String], env: &[(String, String)])
 mod tests {
     use super::*;
     use crate::config::{Console, FpsCap, PresentMode, Resolution};
+    use crate::graphics::{GraphicsPreset, Upscaler};
 
     fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
@@ -252,6 +271,9 @@ mod tests {
         // The window's own switches are not in the table.
         for own in [
             "VICTORY_DISPLAY_MODE",
+            "VICTORY_OUTPUT",
+            "VICTORY_UPSCALER",
+            "VICTORY_RENDER_SCALE",
             "VICTORY_FPS",
             "VICTORY_VK_PRESENT_MODE",
             "VICTORY_VK_HW_RT",
@@ -425,6 +447,162 @@ mod tests {
         let (_, errors) = parse_overrides(&s.extra_env);
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors[0].starts_with("line 6"));
+    }
+
+    #[test]
+    fn the_titles_own_upscaler_is_the_default() {
+        // Series S's FidelityFX default renders black: 6 unless asked.
+        let env = environment(&Settings::default(), 12);
+        assert_eq!(get(&env, "VICTORY_UPSCALER"), Some("6"));
+        for p in GraphicsPreset::ALL {
+            let mut s = Settings::default();
+            p.apply(&mut s);
+            assert_eq!(
+                get(&environment(&s, 12), "VICTORY_UPSCALER"),
+                Some("6"),
+                "{p:?}"
+            );
+        }
+        let s = Settings {
+            upscaler: Upscaler::FidelityFx,
+            ..Settings::default()
+        };
+        assert_eq!(get(&environment(&s, 12), "VICTORY_UPSCALER"), Some("7"));
+    }
+
+    #[test]
+    fn output_follows_the_titles_display_modes() {
+        for (res, out) in [
+            (Resolution::R720, "1280x720"),
+            (Resolution::R1080, "1920x1080"),
+            (Resolution::R1440, "2560x1440"),
+            (Resolution::R2160, "3840x2160"),
+        ] {
+            let s = Settings {
+                resolution: res,
+                ..Settings::default()
+            };
+            let env = environment(&s, 12);
+            assert_eq!(get(&env, "VICTORY_OUTPUT"), Some(out));
+            assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some(out), "as before");
+        }
+        // A size the title has no mode for: the display mode only.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 3440,
+            custom_height: 1440,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_OUTPUT"), None);
+        assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("3440x1440"));
+        // 1664x936 is one of its modes, though no menu entry.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 1664,
+            custom_height: 936,
+            ..Settings::default()
+        };
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_OUTPUT"),
+            Some("1664x936")
+        );
+        // Every size VICTORY_OUTPUT is given is one the loader accepts.
+        let accepted = [
+            "1280x720",
+            "1664x936",
+            "1920x1080",
+            "2560x1440",
+            "3840x2160",
+        ];
+        for (w, h) in crate::config::OUTPUT_MODES {
+            assert!(accepted.contains(&format!("{w}x{h}").as_str()));
+        }
+    }
+
+    #[test]
+    fn render_scale_is_set_only_off_the_titles_two_thirds() {
+        let env = environment(&Settings::default(), 12);
+        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), None);
+        for p in [
+            GraphicsPreset::Lowest,
+            GraphicsPreset::SeriesS,
+            GraphicsPreset::Medium,
+            GraphicsPreset::SeriesX,
+        ] {
+            let mut s = Settings::default();
+            p.apply(&mut s);
+            assert_eq!(
+                get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+                None,
+                "{p:?}"
+            );
+        }
+        let mut s = Settings::default();
+        GraphicsPreset::Ultra.apply(&mut s);
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("1.00")
+        );
+        s.render_scale_pct = 50;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.50")
+        );
+        s.render_scale_pct = 85;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.85")
+        );
+        // Kept in the loader's 0.5 to 1.0.
+        s.render_scale_pct = 10;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.50")
+        );
+        s.render_scale_pct = 400;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("1.00")
+        );
+    }
+
+    #[test]
+    fn the_presets_hardware_rt_and_ambient() {
+        for p in GraphicsPreset::ALL {
+            let mut s = Settings::default();
+            p.apply(&mut s);
+            let env = environment(&s, 12);
+            let rt = p != GraphicsPreset::Lowest;
+            assert_eq!(
+                get(&env, "VICTORY_VK_HW_RT"),
+                Some(if rt { "1" } else { "0" }),
+                "{p:?}"
+            );
+            assert_eq!(
+                get(&env, "VICTORY_AMBIENT"),
+                Some(if rt { "0" } else { "0.6" }),
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extras_still_win_over_the_graphics_switches() {
+        let s = Settings {
+            extra_env: "VICTORY_UPSCALER=7\nVICTORY_OUTPUT=1664x936\nVICTORY_RENDER_SCALE=0.75\n"
+                .into(),
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_UPSCALER"), Some("7"));
+        assert_eq!(get(&env, "VICTORY_OUTPUT"), Some("1664x936"));
+        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), Some("0.75"));
+        let mut keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "each key once");
     }
 
     #[test]

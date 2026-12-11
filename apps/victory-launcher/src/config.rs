@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::graphics::{
+    DEFAULT_RENDER_SCALE_PCT, Graphics, GraphicsPreset, RENDER_SCALE_PCT, Upscaler,
+};
+
 /// The settings file's name, beside the launcher.
 pub const FILE: &str = "victory-launcher.toml";
 
@@ -73,6 +77,16 @@ impl Resolution {
 /// The sizes `victory` accepts for `VICTORY_DISPLAY_MODE` (`dxgi.rs`).
 pub const WIDTHS: std::ops::RangeInclusive<u32> = 640..=7680;
 pub const HEIGHTS: std::ops::RangeInclusive<u32> = 360..=4320;
+
+/// The output sizes the title has a display mode for (`victory-loader`'s
+/// `resolution::MODES`): the only ones `VICTORY_OUTPUT` accepts.
+pub const OUTPUT_MODES: [(u32, u32); 5] = [
+    (1280, 720),
+    (1664, 936),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -181,6 +195,14 @@ pub struct Settings {
     pub fps: FpsCap,
     pub present: PresentMode,
     pub ray_tracing: bool,
+    /// The render size as a share of the output size, 50 to 100 per cent;
+    /// 67 is the title's own 2/3 (`VICTORY_RENDER_SCALE` is left unset).
+    pub render_scale_pct: u32,
+    /// `VICTORY_UPSCALER`.
+    pub upscaler: Upscaler,
+    /// Write the graphics switches to the game's `settings.xml` before a
+    /// launch (off: the file is left as it is).
+    pub apply_game_settings: bool,
     pub fps_overlay: bool,
     /// Vulkan compile threads; 0 = automatic.
     pub compile_threads: u32,
@@ -189,28 +211,38 @@ pub struct Settings {
     pub preset: Preset,
     /// The list for [`Preset::Custom`].
     pub custom_list: String,
+    /// The game's own graphics switches (`settings.xml`). Last: a TOML table.
+    pub graphics: Graphics,
 }
 
 impl Default for Settings {
+    /// The Series X preset ([`GraphicsPreset::SeriesX`]) and nothing else
+    /// chosen.
     fn default() -> Self {
-        Settings {
+        let mut s = Settings {
             game_dir: String::new(),
             cache_dir: String::new(),
             data_dir: String::new(),
             victory_exe: String::new(),
             console: Console::SeriesX,
-            resolution: Resolution::R1080,
+            resolution: Resolution::R2160,
             custom_width: 1920,
             custom_height: 1080,
             fps: FpsCap::Fps60,
             present: PresentMode::Immediate,
             ray_tracing: true,
+            render_scale_pct: DEFAULT_RENDER_SCALE_PCT,
+            upscaler: Upscaler::default(),
+            apply_game_settings: true,
             fps_overlay: true,
             compile_threads: 0,
             extra_env: String::new(),
             preset: Preset::IntroCanal,
             custom_list: String::new(),
-        }
+            graphics: Graphics::default(),
+        };
+        GraphicsPreset::SeriesX.apply(&mut s);
+        s
     }
 }
 
@@ -221,6 +253,50 @@ impl Settings {
             self.custom_width.clamp(*WIDTHS.start(), *WIDTHS.end()),
             self.custom_height.clamp(*HEIGHTS.start(), *HEIGHTS.end()),
         ))
+    }
+
+    /// `VICTORY_OUTPUT`'s size: the display size when the title has a
+    /// display mode for it.
+    pub fn output_mode(&self) -> Option<(u32, u32)> {
+        Some(self.display_size()).filter(|size| OUTPUT_MODES.contains(size))
+    }
+
+    /// The render scale, kept in the title's range (67 per cent is 2/3).
+    pub fn render_scale(&self) -> f64 {
+        let pct = self
+            .render_scale_pct
+            .clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end());
+        if pct == DEFAULT_RENDER_SCALE_PCT {
+            2.0 / 3.0
+        } else {
+            f64::from(pct) / 100.0
+        }
+    }
+
+    /// The size the game renders at, before upscaling to the display size.
+    pub fn internal_size(&self) -> (u32, u32) {
+        let (w, h) = self.display_size();
+        let scale = self.render_scale();
+        (
+            (f64::from(w) * scale).round() as u32,
+            (f64::from(h) * scale).round() as u32,
+        )
+    }
+
+    /// The graphics preset these settings hold (Custom when none).
+    pub fn graphics_preset(&self) -> GraphicsPreset {
+        GraphicsPreset::detect(self)
+    }
+
+    /// One line on the display and graphics choices ("Play" tab).
+    pub fn graphics_summary(&self) -> String {
+        let (w, h) = self.display_size();
+        let (iw, ih) = self.internal_size();
+        format!(
+            "{w} x {h} output, rendered at {iw} x {ih}  ·  {}  ·  ray tracing {}",
+            self.console.label(),
+            if self.ray_tracing { "on" } else { "off" }
+        )
     }
 
     /// Reads `path`; defaults if it is missing. An unreadable file is an
@@ -359,15 +435,147 @@ mod tests {
             fps: FpsCap::Unlimited,
             present: PresentMode::Mailbox,
             ray_tracing: false,
+            render_scale_pct: 80,
+            upscaler: Upscaler::FidelityFx,
+            apply_game_settings: false,
             fps_overlay: false,
             compile_threads: 7,
             extra_env: "VICTORY_X=1\n# note\nVICTORY_Y = two words\n".into(),
             preset: Preset::Custom,
             custom_list: r"C:\lists\mine.txt.gz".into(),
+            graphics: Graphics {
+                grass_lod: 0.85,
+                manual_mip_bias: -0.75,
+                water_reflection_res: crate::graphics::WaterReflectionRes::R1024,
+                map_msaa: true,
+                ..Graphics::default()
+            },
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), s);
         assert_eq!(s.display_size(), (3440, 1440));
+        assert_eq!(s.graphics_preset(), GraphicsPreset::Custom);
+        // The file reads as plain TOML: the switches are a `[graphics]` table.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let t: toml::Table = text.parse().unwrap();
+        assert_eq!(t["upscaler"].as_str(), Some("fidelity-fx"));
+        assert_eq!(t["graphics"]["grass_lod"].as_float(), Some(0.85));
+        assert_eq!(
+            t["graphics"]["water_reflection_res"].as_str(),
+            Some("1024x512")
+        );
+    }
+
+    /// A `victory-launcher.toml` written before the graphics settings (every
+    /// key then written, none of the new ones) still loads, keeps what it
+    /// says, and takes the new settings' defaults.
+    #[test]
+    fn an_old_settings_file_loads_with_the_new_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "# VIctory launcher settings (written by victory-launcher).\n\
+             game_dir = 'D:\\Games\\Title'\n\
+             cache_dir = ''\n\
+             data_dir = 'D:\\victory-data\\data'\n\
+             victory_exe = ''\n\
+             console = 'series-s'\n\
+             resolution = 'r1080'\n\
+             custom_width = 1920\n\
+             custom_height = 1080\n\
+             fps = 'fps60'\n\
+             present = 'immediate'\n\
+             ray_tracing = false\n\
+             fps_overlay = true\n\
+             compile_threads = 0\n\
+             extra_env = 'VICTORY_X=1'\n\
+             preset = 'intro-canal'\n\
+             custom_list = ''\n",
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        // What the file says.
+        assert_eq!(s.game_dir, r"D:\Games\Title");
+        assert_eq!(s.console, Console::SeriesS);
+        assert_eq!(s.resolution, Resolution::R1080);
+        assert!(!s.ray_tracing);
+        assert_eq!(s.extra_env, "VICTORY_X=1");
+        // What it never had.
+        assert_eq!(s.render_scale_pct, DEFAULT_RENDER_SCALE_PCT);
+        assert_eq!(s.upscaler, Upscaler::Title);
+        assert!(s.apply_game_settings);
+        assert_eq!(s.graphics, Graphics::default());
+        // 1080p with RT off matches no preset: shown as Custom, nothing lost.
+        assert_eq!(s.graphics_preset(), GraphicsPreset::Custom);
+        // Saving it keeps the choices and adds the new keys.
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), s);
+    }
+
+    #[test]
+    fn a_partial_graphics_table_keeps_the_rest_at_series_x() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, "[graphics]\ngrass_lod = 0.5\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.graphics.grass_lod, 0.5);
+        assert_eq!(s.graphics.lod_scale, Graphics::default().lod_scale,);
+        assert_eq!(s.graphics.vehicle_hd_count, 2);
+        std::fs::write(&path, "upscaler = \"dlss\"\n").unwrap();
+        assert!(Settings::load(&path).is_err());
+        std::fs::write(&path, "render_scale_pct = 80\n").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().render_scale_pct, 80);
+    }
+
+    #[test]
+    fn the_summary_names_the_sizes() {
+        let mut s = Settings::default();
+        assert_eq!(
+            s.graphics_summary(),
+            "3840 x 2160 output, rendered at 2560 x 1440  ·  Xbox Series X  ·  ray tracing on"
+        );
+        GraphicsPreset::Lowest.apply(&mut s);
+        assert_eq!(
+            s.graphics_summary(),
+            "1280 x 720 output, rendered at 853 x 480  ·  Xbox Series S  ·  ray tracing off"
+        );
+    }
+
+    #[test]
+    fn render_scale_and_output_mode() {
+        let s = Settings::default();
+        assert_eq!(s.render_scale(), 2.0 / 3.0);
+        assert_eq!(s.internal_size(), (2560, 1440));
+        assert_eq!(s.output_mode(), Some((3840, 2160)));
+        let s = Settings {
+            render_scale_pct: 50,
+            resolution: Resolution::R1080,
+            ..Settings::default()
+        };
+        assert_eq!(s.render_scale(), 0.5);
+        assert_eq!(s.internal_size(), (960, 540));
+        // Out of range: kept in it.
+        let s = Settings {
+            render_scale_pct: 300,
+            ..Settings::default()
+        };
+        assert_eq!(s.render_scale(), 1.0);
+        // A custom size the title has no mode for has no VICTORY_OUTPUT.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 3440,
+            custom_height: 1440,
+            ..Settings::default()
+        };
+        assert_eq!(s.output_mode(), None);
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 1664,
+            custom_height: 936,
+            ..Settings::default()
+        };
+        assert_eq!(s.output_mode(), Some((1664, 936)));
     }
 
     #[test]

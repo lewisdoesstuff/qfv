@@ -1,4 +1,5 @@
-//! The window: paths, options, shader warming, and the launch bar.
+//! The window: a Play tab (paths, shader warming, the launch bar) and a
+//! Settings tab (graphics presets and switches, advanced options).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, RichText};
 
 use crate::config::{self, FpsCap, PresentMode, Preset, Resolution, Settings};
+use crate::game_settings;
+use crate::graphics::{self, GraphicsPreset, Upscaler, WaterReflectionRes};
 use crate::launch;
 use crate::preset;
 use crate::process::{self, Output, Running};
@@ -30,12 +33,19 @@ struct Message {
     text: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Play,
+    Settings,
+}
+
 struct WarmJob {
     run: Running,
     state: progress::Warm,
 }
 
 pub struct App {
+    tab: Tab,
     s: Settings,
     saved: Settings,
     changed_at: Option<Instant>,
@@ -71,6 +81,7 @@ impl App {
             ),
         };
         App {
+            tab: Tab::Play,
             saved: s.clone(),
             s,
             changed_at: None,
@@ -239,6 +250,7 @@ impl App {
         let Some((exe, cwd)) = self.prepare() else {
             return;
         };
+        let xml_note = self.write_game_settings();
         let env = launch::environment(&self.s, self.cores);
         let args = launch::game_args(&self.s);
         let spec = process::Spec {
@@ -253,10 +265,19 @@ impl App {
             Ok(run) => {
                 self.log.clear();
                 self.log_title = "Game output".into();
-                self.say(
-                    Tone::Info,
-                    format!("Game started. Log: {}", run.log.display()),
-                );
+                match xml_note {
+                    Some(e) => self.say(
+                        Tone::Warning,
+                        format!(
+                            "Game started, but its settings.xml was not updated: {e}. Log: {}",
+                            run.log.display()
+                        ),
+                    ),
+                    None => self.say(
+                        Tone::Info,
+                        format!("Game started. Log: {}", run.log.display()),
+                    ),
+                }
                 self.game = Some(run);
             }
             Err(e) => self.say(
@@ -264,6 +285,19 @@ impl App {
                 format!("Could not start {}: {e}", exe.display()),
             ),
         }
+    }
+
+    /// Writes the graphics switches into the game's `settings.xml` (when the
+    /// Settings tab has that on). `Some(why)` if it could not be written: the
+    /// game still starts, with the file as it was.
+    fn write_game_settings(&self) -> Option<String> {
+        if !self.s.apply_game_settings {
+            return None;
+        }
+        let Some(dir) = launch::data_dir(&self.s) else {
+            return Some("the data folder is unknown".into());
+        };
+        game_settings::apply(&self.s, &dir).err()
     }
 
     fn push_log(&mut self, line: String) {
@@ -565,9 +599,98 @@ impl App {
         });
     }
 
-    fn graphics_card(&mut self, ui: &mut egui::Ui) {
-        self.section_title(ui, "Console & graphics");
+    /// A row with a switch on the right.
+    fn toggle_row(
+        ui: &mut egui::Ui,
+        accent: egui::Color32,
+        title: &str,
+        description: &str,
+        value: &mut bool,
+    ) {
+        Self::row(ui, title, description, |ui| {
+            theme::toggle(ui, value, accent);
+            ui.label(if *value { "On" } else { "Off" });
+        });
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let accent = self.theme.accent;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (tab, label) in [(Tab::Play, "Play"), (Tab::Settings, "Settings")] {
+                if theme::tab(ui, label, self.tab == tab, accent).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+        Self::divider(ui);
+        ui.add_space(2.0);
+    }
+
+    /// The Play tab's graphics line: the preset, what it comes to, and the
+    /// way to the Settings tab.
+    fn summary_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Graphics");
+        let accent = self.theme.accent;
+        let preset = self.s.graphics_preset();
+        let summary = self.s.graphics_summary();
+        let mut open = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                theme::pill(ui, preset.label(), true, accent);
+                ui.add(
+                    egui::Label::new(RichText::new(summary).color(color::TEXT_SECONDARY)).wrap(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Change in Settings").clicked() {
+                        open = true;
+                    }
+                });
+            });
+        });
+        if open {
+            self.tab = Tab::Settings;
+        }
+    }
+
+    fn preset_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Graphics preset");
+        let accent = self.theme.accent;
+        let current = self.s.graphics_preset();
+        let summary = self.s.graphics_summary();
+        let mut chosen = None;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for p in GraphicsPreset::ALL {
+                    if theme::pill(ui, p.label(), current == p, accent).clicked() {
+                        chosen = Some(p);
+                    }
+                }
+                // Not a choice: lit when the controls below match no preset.
+                ui.add_enabled_ui(current == GraphicsPreset::Custom, |ui| {
+                    theme::pill(
+                        ui,
+                        GraphicsPreset::Custom.label(),
+                        current == GraphicsPreset::Custom,
+                        accent,
+                    );
+                });
+            });
+            ui.label(RichText::new(current.blurb()).color(color::TEXT_SECONDARY));
+            ui.label(RichText::new(summary).small().color(color::TEXT_TERTIARY));
+        });
+        if let Some(p) = chosen {
+            p.apply(&mut self.s);
+        }
+    }
+
+    fn display_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Display");
+        let accent = self.theme.accent;
+        let (iw, ih) = self.s.internal_size();
         let s = &mut self.s;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -589,8 +712,8 @@ impl App {
             Self::divider(ui);
             Self::row(
                 ui,
-                "Resolution",
-                "The display mode reported to the game",
+                "Output resolution",
+                "The size the game outputs and the display mode reported to it",
                 |ui| {
                     if s.resolution == Resolution::Custom {
                         ui.add(
@@ -612,6 +735,38 @@ impl App {
                             for r in Resolution::ALL {
                                 ui.selectable_value(&mut s.resolution, r, r.label());
                             }
+                        });
+                },
+            );
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "Render scale",
+                &format!("Renders at {iw} x {ih}, then upscales to the output. 67% is the title's own 2/3."),
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut s.render_scale_pct, graphics::RENDER_SCALE_PCT)
+                            .suffix("%"),
+                    );
+                },
+            );
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "Upscaler",
+                "The title's built-in upscaler works on every console model. FidelityFX currently renders black.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("upscaling")
+                        .width(200.0)
+                        .selected_text(s.upscaler.label())
+                        .show_ui(ui, |ui| {
+                            for u in Upscaler::ALL {
+                                ui.selectable_value(&mut s.upscaler, u, u.label());
+                            }
+                            ui.add_enabled(
+                                false,
+                                egui::Button::selectable(false, "NVIDIA DLSS (coming soon)"),
+                            );
                         });
                 },
             );
@@ -638,38 +793,230 @@ impl App {
                     });
             });
             Self::divider(ui);
-            Self::row(
+            Self::toggle_row(
                 ui,
+                accent,
+                "FPS overlay",
+                "Frame rate counter in the corner",
+                &mut s.fps_overlay,
+            );
+        });
+    }
+
+    fn lighting_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Ray tracing & shadows");
+        let accent = self.theme.accent;
+        let s = &mut self.s;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::toggle_row(
+                ui,
+                accent,
                 "Ray tracing",
                 "Vulkan hardware RT. Off lights the scene with a flat ambient light instead.",
+                &mut s.ray_tracing,
+            );
+            if !s.ray_tracing {
+                ui.label(
+                    RichText::new("Ray tracing is off: the ray-traced shadow switches below apply only with it on.")
+                        .small()
+                        .color(color::CAUTION),
+                );
+            }
+            let g = &mut s.graphics;
+            Self::divider(ui);
+            Self::toggle_row(ui, accent, "Ray-traced dynamic shadows", "", &mut g.rt_dynamic_shadows);
+            Self::divider(ui);
+            Self::toggle_row(
+                ui,
+                accent,
+                "Ray-traced LOD light shadows",
+                "Shadows from distant lights",
+                &mut g.rt_lod_light_shadows,
+            );
+            Self::divider(ui);
+            Self::toggle_row(
+                ui,
+                accent,
+                "Alpha-tinted shadows",
+                "Coloured shadows through translucent surfaces",
+                &mut g.shadow_alpha_tinted_shadows,
+            );
+            Self::divider(ui);
+            Self::toggle_row(ui, accent, "Long shadows", "", &mut g.shadow_long_shadows);
+            Self::divider(ui);
+            Self::toggle_row(
+                ui,
+                accent,
+                "Particle shadows",
+                "Smoke, sparks and spray cast shadows",
+                &mut g.shadow_particle_shadows,
+            );
+            Self::divider(ui);
+            Self::row(ui, "Ambient occlusion samples", "", |ui| {
+                egui::ComboBox::from_id_salt("ssro")
+                    .width(200.0)
+                    .selected_text(match g.ssro_sample_count {
+                        0 => "Off".to_owned(),
+                        n => format!("{n} samples"),
+                    })
+                    .show_ui(ui, |ui| {
+                        for n in graphics::SSRO_SAMPLES {
+                            let label = if n == 0 { "Off".to_owned() } else { format!("{n} samples") };
+                            ui.selectable_value(&mut g.ssro_sample_count, n, label);
+                        }
+                    });
+            });
+        });
+    }
+
+    fn detail_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Detail");
+        let accent = self.theme.accent;
+        let g = &mut self.s.graphics;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::row(ui, "Grass detail", "", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut g.grass_lod, graphics::GRASS_LOD)
+                        .step_by(0.05)
+                        .fixed_decimals(2),
+                );
+            });
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "Level of detail scale",
+                "Higher keeps detailed models out to a greater distance",
                 |ui| {
-                    theme::toggle(ui, &mut s.ray_tracing, accent);
-                    ui.label(if s.ray_tracing { "On" } else { "Off" });
+                    ui.add(
+                        egui::Slider::new(&mut g.lod_scale, graphics::LOD_SCALE)
+                            .step_by(0.05)
+                            .fixed_decimals(2),
+                    );
                 },
             );
             Self::divider(ui);
-            Self::row(ui, "Upscaling", "", |ui| {
-                egui::ComboBox::from_id_salt("upscaling")
+            Self::toggle_row(
+                ui,
+                accent,
+                "Tree tessellation",
+                "",
+                &mut g.tree_tessellation_enabled,
+            );
+            Self::divider(ui);
+            Self::toggle_row(
+                ui,
+                accent,
+                "Damage models",
+                "Vehicles show damage",
+                &mut g.damage_models_enabled,
+            );
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "HD vehicles",
+                "How many vehicles are drawn at full detail",
+                |ui| {
+                    ui.add(egui::Slider::new(
+                        &mut g.vehicle_hd_count,
+                        graphics::VEHICLE_HD,
+                    ));
+                },
+            );
+            Self::divider(ui);
+            Self::row(ui, "Decoration resolution", "", |ui| {
+                egui::ComboBox::from_id_salt("decoration")
                     .width(200.0)
-                    .selected_text("Off (Native)")
+                    .selected_text(shift_label(g.decoration_resolution_shift))
                     .show_ui(ui, |ui| {
-                        let _ = ui.selectable_label(true, "Off (Native)");
-                        ui.add_enabled(
-                            false,
-                            egui::Button::selectable(false, "NVIDIA DLSS (coming soon)"),
-                        );
+                        for n in graphics::DECORATION_SHIFTS {
+                            ui.selectable_value(
+                                &mut g.decoration_resolution_shift,
+                                n,
+                                shift_label(n),
+                            );
+                        }
                     });
             });
             Self::divider(ui);
             Self::row(
                 ui,
-                "FPS overlay",
-                "Frame rate counter in the corner",
+                "Texture mip bias",
+                "Lower is sharper; negative values sharpen, positive blur",
                 |ui| {
-                    theme::toggle(ui, &mut s.fps_overlay, accent);
-                    ui.label(if s.fps_overlay { "On" } else { "Off" });
+                    ui.add(
+                        egui::Slider::new(&mut g.manual_mip_bias, graphics::MIP_BIAS)
+                            .step_by(0.25)
+                            .fixed_decimals(2),
+                    );
                 },
             );
+        });
+    }
+
+    fn effects_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Water & effects");
+        let accent = self.theme.accent;
+        let g = &mut self.s.graphics;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::toggle_row(
+                ui,
+                accent,
+                "Screen-space water reflections",
+                "",
+                &mut g.water_reflection_ssr,
+            );
+            Self::divider(ui);
+            Self::row(ui, "Water reflection resolution", "", |ui| {
+                egui::ComboBox::from_id_salt("water-res")
+                    .width(200.0)
+                    .selected_text(g.water_reflection_res.label())
+                    .show_ui(ui, |ui| {
+                        for r in WaterReflectionRes::ALL {
+                            ui.selectable_value(&mut g.water_reflection_res, r, r.label());
+                        }
+                    });
+            });
+            Self::divider(ui);
+            Self::toggle_row(
+                ui,
+                accent,
+                "Unclamped volumetrics resolution",
+                "Volumetric lighting at its full ray-march resolution",
+                &mut g.volumetrics_raymarch_resolution_unclamped,
+            );
+            Self::divider(ui);
+            Self::toggle_row(ui, accent, "Motion blur", "", &mut g.motion_blur);
+            Self::divider(ui);
+            Self::toggle_row(ui, accent, "Map anti-aliasing (MSAA)", "", &mut g.map_msaa);
+        });
+    }
+
+    /// Whether the launcher writes the switches into the game's file.
+    fn game_file_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Game settings file");
+        let accent = self.theme.accent;
+        let file = launch::data_dir(&self.s)
+            .map(|d| game_settings::path(&d))
+            .map(|p| p.display().to_string());
+        let s = &mut self.s;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::toggle_row(
+                ui,
+                accent,
+                "Apply graphics settings to settings.xml on launch",
+                "Writes the switches above into the game's settings.xml before each launch. Its other settings are kept. Off leaves the file as it is.",
+                &mut s.apply_game_settings,
+            );
+            if let Some(file) = file {
+                ui.add(
+                    egui::Label::new(RichText::new(file).small().monospace().color(color::TEXT_TERTIARY))
+                        .wrap(),
+                );
+            }
         });
     }
 
@@ -965,7 +1312,7 @@ impl App {
                     let (w, h) = self.s.display_size();
                     format!(
                         "{}  ·  {w} x {h}  ·  {} fps  ·  RT {}",
-                        self.s.console.label(),
+                        self.s.graphics_preset().label(),
                         self.s.fps.label(),
                         if self.s.ray_tracing { "on" } else { "off" }
                     )
@@ -1021,6 +1368,16 @@ enum PathField {
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {
     let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+}
+
+/// `decorationResolutionShift` as a size.
+fn shift_label(shift: u32) -> String {
+    match shift {
+        0 => "Full (0)".into(),
+        1 => "Half (1)".into(),
+        2 => "Quarter (2)".into(),
+        n => format!("Shift {n}"),
+    }
 }
 
 /// `5,173`-style thousands.
@@ -1083,12 +1440,25 @@ impl eframe::App for App {
                                 ui.set_max_width(width);
                                 self.header(ui);
                                 ui.add_space(8.0);
+                                self.tab_bar(ui);
                                 self.message_bar(ui);
-                                self.setup_card(ui);
-                                self.graphics_card(ui);
-                                self.shaders_card(ui, &ctx);
-                                self.advanced_card(ui, &ctx);
-                                self.output_card(ui);
+                                match self.tab {
+                                    Tab::Play => {
+                                        self.summary_card(ui);
+                                        self.setup_card(ui);
+                                        self.shaders_card(ui, &ctx);
+                                        self.output_card(ui);
+                                    }
+                                    Tab::Settings => {
+                                        self.preset_card(ui);
+                                        self.display_card(ui);
+                                        self.lighting_card(ui);
+                                        self.detail_card(ui);
+                                        self.effects_card(ui);
+                                        self.game_file_card(ui);
+                                        self.advanced_card(ui, &ctx);
+                                    }
+                                }
                                 ui.add_space(12.0);
                             });
                     });
@@ -1118,5 +1488,7 @@ mod tests {
         assert_eq!(group(12), "12");
         assert_eq!(clock(61), "1:01");
         assert_eq!(clock(3723), "1:02:03");
+        assert_eq!(shift_label(0), "Full (0)");
+        assert_eq!(shift_label(2), "Quarter (2)");
     }
 }
