@@ -6234,6 +6234,9 @@ pub(crate) fn w20a_log(reason: &str) {
         gates_waiting = pairs,
         views_born = serial,
         views_young = serial.saturating_sub(safe),
+        w23a_on = victory_vk::desc::cache::w23a_on(),
+        w23a_dying_refused = victory_vk::desc::cache::W23A_REFUSED.load(Relaxed),
+        w23a_orphans = victory_vk::desc::cache::W23A_ORPHANS.load(Relaxed),
         "vk w20a young views (VICTORY_VK_W20A_TIC_SAFE): never written over a live slot lists in flight read"
     );
 }

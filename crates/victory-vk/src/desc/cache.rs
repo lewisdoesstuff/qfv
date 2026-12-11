@@ -120,6 +120,41 @@ struct Entry {
     serial: u64,
 }
 
+/// `VICTORY_VK_W23A_FIX` (default on; `=0`: as 010d7ac21): a view of an
+/// image whose retire has begun is never cached.
+///
+/// Why (vk-w23a, 4K Series X `prologue`: exit 86 in 16-81 s, a read of a 4
+/// MiB image-arena block freed 5-10 s before, whose images went 10-15 s
+/// before; the slot audit clean): `ViewCache::forget_images_held` took an
+/// image's cached views *before* it held the image dying, and
+/// [`ViewCache::get_born`] never looked at the hold. A writer that read a
+/// texture's image just before a swap replaced it (`texture_view_fast`'s
+/// pre-resolve, a re-point's or the mips worker's `prepare_views`) and asked
+/// for its view after the take cached a new view of the old image, filed
+/// under its handle, that no retire would take again. The image was
+/// destroyed and its block freed; the view lived on, its texture header
+/// naming the freed block. The driver hands the handle value to a later
+/// image (a swap makes images of the same shape), and `get_born` of that
+/// image's view found the orphan: its descriptor went into live slots
+/// (a live view of the image their index names: no audit class sees it),
+/// and the card read the freed block.
+///
+/// Now the retire holds its images dying first, and a view of a dying image
+/// is refused (the caller writes the slot's null; a swap's writer goes on to
+/// the texture's current image). Counted: [`W23A_REFUSED`]; with the switch
+/// off, the views cached the old way: [`W23A_ORPHANS`].
+pub fn w23a_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_W23A_FIX").map_or(true, |v| v.trim() != "0"))
+}
+
+/// vk-w23a: views of a dying image refused ([`w23a_on`]).
+pub static W23A_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// vk-w23a: views of a dying image cached anyway (`VICTORY_VK_W23A_FIX=0`):
+/// orphans no retire takes.
+pub static W23A_ORPHANS: AtomicU64 = AtomicU64::new(0);
+
 /// `VICTORY_VK_W20A_TIC_SAFE` (default on; `=0`: as 55c2d2507): a view is
 /// *young* from its birth until every list submitted before it was made has
 /// finished ([`ViewCache::mark_safe`]); a young view is never written over a
@@ -777,6 +812,21 @@ impl ViewCache {
                 serial: kept.2,
             });
         }
+        // vk-w23a: under the shard's write lock, which the image's retire
+        // takes (`take_views`) after it holds the image dying.
+        if self.dying.is_dying(key.image) {
+            if w23a_on() {
+                drop(s);
+                // SAFETY: ours, never handed out.
+                unsafe { dev.device.destroy_image_view(view, None) };
+                W23A_REFUSED.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Unsupported(
+                    "a view of an image on its way out (vk-w23a)",
+                ));
+            }
+            // `=0`: cached as before, where no retire of the image takes it.
+            W23A_ORPHANS.fetch_add(1, Ordering::Relaxed);
+        }
         // vk-w20a: given under the shard's write lock, after the view was
         // made: a gate that read `serial_now` before this is not one this
         // view may rely on (it reads as young, the safe side).
@@ -982,12 +1032,21 @@ impl ViewCache {
         images: &[(vk::Image, victory_mem::GpuEpoch)],
         retire: &crate::submit::Retire,
     ) -> (Vec<(u32, NullKind)>, Vec<Tombstone>) {
+        // vk-w23a: the images are dying before their views are taken, so a
+        // view made of one after the take is refused ([`Self::get_born`]),
+        // never cached where no retire takes it again.
+        let early = w23a_on();
+        if early {
+            for &(image, _) in images {
+                self.dying.hold(image);
+            }
+        }
         let views: Vec<Vec<vk::ImageView>> = images
             .iter()
             .map(|&(image, _)| self.take_views(image))
             .collect();
         let mut list: Vec<vk::Image> = images.iter().map(|&(i, _)| i).collect();
-        let slots = self.take_slots(&mut list);
+        let slots = self.take_slots(&mut list, !early);
         // After the takes (as before the batch), before the caller's nulls.
         for (v, &(_, last)) in views.into_iter().zip(images) {
             self.retire_views(v, retire, last);
@@ -1072,7 +1131,7 @@ impl ViewCache {
         // One hold (and one lift) a distinct image.
         images.sort_unstable();
         images.dedup();
-        let slots = self.take_slots(&mut images.clone());
+        let slots = self.take_slots(&mut images.clone(), true);
         let tomb = Tombstone {
             dying: Arc::clone(&self.dying),
             images: TombImages::Many(images),
@@ -1162,14 +1221,18 @@ impl ViewCache {
     /// removing them from the index (`images` is sorted and deduplicated
     /// here). One lock of each index shard for the whole list (a shard that
     /// notes no image is let go at once).
-    fn take_slots(&self, images: &mut Vec<vk::Image>) -> Vec<(u32, NullKind)> {
+    /// `hold`: the images are held dying here (false: the caller held each
+    /// once already).
+    fn take_slots(&self, images: &mut Vec<vk::Image>, hold: bool) -> Vec<(u32, NullKind)> {
         if images.is_empty() {
             return Vec::new();
         }
         // Before any take: a checked note in a shard not taken yet sees
         // the hold (`Dying`).
-        for &img in images.iter() {
-            self.dying.hold(img);
+        if hold {
+            for &img in images.iter() {
+                self.dying.hold(img);
+            }
         }
         images.sort_unstable();
         images.dedup();
@@ -2005,6 +2068,69 @@ mod tests {
         cache.mark_safe(1);
         assert!(!cache.is_young(b2.serial) && cache.is_young(b3.serial));
         cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        retire.run_all();
+        cache.destroy(dev);
+        free_image(dev, a);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-w23a: once an image's retire has begun (its views taken, the
+    /// image held dying until its tombstone is lifted), a view of it is
+    /// refused, never cached where no later retire takes it (the prologue
+    /// device losses: such an orphan, found again under a reused handle,
+    /// named a freed block). With `VICTORY_VK_W23A_FIX=0` it is cached and
+    /// counted as an orphan. After the lift the handle is anyone's again.
+    #[test]
+    fn vk_gpu_w23a_a_dying_image_gets_no_new_view() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let a = image(dev);
+        let cache = ViewCache::new();
+        let retire = Retire::new();
+        let top = ViewDesc {
+            mips: 1,
+            ..key(a.0)
+        };
+        let before = cache.get_born(dev, &key(a.0), 0).unwrap();
+        assert!(before.made);
+        let (refused, orphans) = (
+            W23A_REFUSED.load(Ordering::Relaxed),
+            W23A_ORPHANS.load(Ordering::Relaxed),
+        );
+        let (slots, tomb) = cache.forget_image_held(a.0, &retire, GpuEpoch([1, 0, 0]));
+        assert!(slots.is_empty());
+        assert!(cache.image_descriptors(a.0).is_empty(), "its views taken");
+        // A writer that read the image before the retire asks for a view now.
+        let late = cache.get_born(dev, &top, 1);
+        let orphan = late.as_ref().ok().map(|b| b.view);
+        if w23a_on() {
+            assert!(late.is_err(), "a view of a dying image is refused");
+            assert!(W23A_REFUSED.load(Ordering::Relaxed) > refused);
+            assert!(
+                cache.image_descriptors(a.0).is_empty(),
+                "nothing cached under the dying image's handle"
+            );
+        } else {
+            assert!(late.is_ok_and(|b| b.made));
+            assert!(W23A_ORPHANS.load(Ordering::Relaxed) > orphans);
+            assert_eq!(cache.image_descriptors(a.0).len(), 1, "the orphan");
+        }
+        // The views go at `last`; the image is destroyed; the lift frees the
+        // handle for a new image.
+        retire.run_all();
+        tomb.lift();
+        let after = cache.get_born(dev, &top, 2).unwrap();
+        if w23a_on() {
+            assert!(after.made, "after the lift a view is made again");
+        } else {
+            // The bug: an image given the handle now would get the orphan,
+            // a view of the destroyed image.
+            assert!(
+                !after.made && Some(after.view) == orphan,
+                "the orphan found again"
+            );
+        }
+        cache.forget_image(a.0, &retire, GpuEpoch([2, 0, 0]));
         retire.run_all();
         cache.destroy(dev);
         free_image(dev, a);
