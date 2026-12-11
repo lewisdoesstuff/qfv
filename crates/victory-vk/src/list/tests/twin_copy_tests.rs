@@ -545,3 +545,177 @@ fn vk_gpu_twin_programs_round_trip_a_d24_plane_and_keep_its_stencil() {
     w.end(dev);
     k.vvl_check().unwrap();
 }
+
+/// Wave 19A: `depth_to_depth` (r1z2 bit 2) copies one depth plane into
+/// another of a format that stores depth alike, by a draw: D32S8 -> D32 and
+/// D32 -> D32S8 (layer 1, at offsets, odd sizes, 0, 1 and tiny values among
+/// them); every copied texel bit for bit, the texels outside the box and
+/// the destination's stencil plane untouched (VVL clean). (`vkCmdCopyImage`
+/// between the two formats copied the D32S8 texels raw on the 3070 Ti:
+/// probe 12-11. A D24S8 <-> X8_D24 pair was also bit-exact there, but the
+/// test helpers' `tex::image_aspect` has X8_D24 as colour: D32 only.)
+#[test]
+fn vk_gpu_w19a_depth_to_depth_copies_bit_exact_and_keeps_the_stencil() {
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let w = world(dev, "w19a-d2d");
+    let _ = k.vvl_check();
+    let r = w.recorder(dev);
+    let ok = r.twin_programs_ok(true);
+    w.run(dev, r.finish().unwrap());
+    if !ok {
+        eprintln!("SKIPPED (no push descriptors or no twin programs)");
+        w.end(dev);
+        return;
+    }
+    const TW: u32 = 37;
+    const TH: u32 = 19;
+    let n = (TW * TH) as usize;
+    let size = (TW, TH);
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    let bufs = || {
+        dev.buffer(
+            1 << 16,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            host(),
+        )
+        .unwrap()
+    };
+    let (src, dst) = (bufs(), bufs());
+    use vk::ImageAspectFlags as A;
+    let at = |words: usize| (words * 4) as u64;
+    // Words: depth A at 0, depth B at 2048, stencil at 4096, depth out at
+    // 8192, stencil out at 12288.
+    let (za, zb, st, out, st_out) = (0usize, 2048usize, 4096usize, 8192usize, 12288usize);
+    let z = |i: u32, k: f32| (i as f32 / (n as f32 + k)).to_bits();
+    let box_from = vk::Offset2D { x: 3, y: 2 };
+    let box_to = vk::Offset2D { x: 5, y: 1 };
+    let ext = vk::Extent2D {
+        width: 29,
+        height: 15,
+    };
+    let in_box = |x: u32, y: u32, o: vk::Offset2D| {
+        x >= o.x as u32
+            && y >= o.y as u32
+            && x < o.x as u32 + ext.width
+            && y < o.y as u32 + ext.height
+    };
+    for (pair, (sf, df, mask)) in [
+        (
+            vk::Format::D32_SFLOAT_S8_UINT,
+            vk::Format::D32_SFLOAT,
+            u32::MAX,
+        ),
+        (
+            vk::Format::D32_SFLOAT,
+            vk::Format::D32_SFLOAT_S8_UINT,
+            u32::MAX,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fmt_ok = |f| {
+            // SAFETY: a plain query of the device's physical device.
+            let p = unsafe {
+                dev.instance
+                    .get_physical_device_format_properties(dev.pdev, f)
+            };
+            p.optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        };
+        if !fmt_ok(sf) || !fmt_ok(df) {
+            eprintln!("pair {pair}: {sf:?} -> {df:?} SKIPPED (not a depth target here)");
+            continue;
+        }
+        let s = image(dev, sf, (TW, TH, 2), usage);
+        let d = image(dev, df, (TW, TH, 2), usage);
+        // D24: 24-bit values (the high byte zero); D32: floats in [0, 1],
+        // the edges and tiny (normal) values among them.
+        let a: Vec<u32> = (0..n as u32)
+            .map(|i| {
+                if mask == u32::MAX {
+                    match i % 97 {
+                        0 => 0,
+                        1 => 1.0f32.to_bits(),
+                        2 => 1.0e-30f32.to_bits(),
+                        3 => (1.0f32 - f32::EPSILON / 2.0).to_bits(),
+                        _ => z(i, 3.0),
+                    }
+                } else {
+                    (i.wrapping_mul(2_654_435_761) >> 8) & mask
+                }
+            })
+            .collect();
+        let b: Vec<u32> = (0..n as u32)
+            .map(|i| {
+                if mask == u32::MAX {
+                    z(n as u32 - i, 9.0)
+                } else {
+                    (i * 40_503 + 11) & mask
+                }
+            })
+            .collect();
+        let s8: Vec<u32> = (0..n as u32).map(|i| (i * 29 + 3) & 0xff).collect();
+        {
+            let wd = src.words();
+            wd[za..za + n].copy_from_slice(&a);
+            wd[zb..zb + n].copy_from_slice(&b);
+            wd[st..st + n.div_ceil(4)].copy_from_slice(&pack8(&s8));
+            dst.words()[..16384].fill(0);
+        }
+        let has_s = |f| f == vk::Format::D32_SFLOAT_S8_UINT || f == vk::Format::D24_UNORM_S8_UINT;
+        let mut r = w.recorder(dev);
+        r.copy_buffer_to_image(s.0, src.buffer, &[region(at(za), A::DEPTH, 1, size)]);
+        let mut fill = vec![region(at(zb), A::DEPTH, 1, size)];
+        if has_s(df) {
+            fill.push(region(at(st), A::STENCIL, 1, size));
+        }
+        r.copy_buffer_to_image(d.0, src.buffer, &fill);
+        r.full_barrier();
+        assert!(
+            r.depth_to_depth((s.0, sf, 0, 1), box_from, (d.0, df, 0, 1), box_to, ext),
+            "pair {pair}: recorded"
+        );
+        r.full_barrier();
+        let mut back = vec![region(at(out), A::DEPTH, 1, size)];
+        if has_s(df) {
+            back.push(region(at(st_out), A::STENCIL, 1, size));
+        }
+        r.copy_image_to_buffer(dst.buffer, d.0, &back);
+        w.run(dev, r.finish().unwrap());
+        let o = dst.words();
+        for y in 0..TH {
+            for x in 0..TW {
+                let i = (y * TW + x) as usize;
+                let want = if in_box(x, y, box_to) {
+                    let (sx, sy) = (
+                        x as i32 - box_to.x + box_from.x,
+                        y as i32 - box_to.y + box_from.y,
+                    );
+                    a[(sy as u32 * TW + sx as u32) as usize]
+                } else {
+                    b[i]
+                };
+                assert_eq!(
+                    o[out + i] & mask,
+                    want,
+                    "pair {pair} {sf:?} -> {df:?}: texel ({x},{y})"
+                );
+            }
+        }
+        if has_s(df) {
+            assert_eq!(
+                unpack8(&o[st_out..], n),
+                s8,
+                "pair {pair}: the stencil plane is untouched"
+            );
+        }
+        drop_image(dev, s);
+        drop_image(dev, d);
+    }
+    dev.free(&src);
+    dev.free(&dst);
+    w.end(dev);
+    k.vvl_check().unwrap();
+}

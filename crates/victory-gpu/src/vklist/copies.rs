@@ -48,6 +48,10 @@ use victory_vk::tex::Texture;
 use windows::Win32::Foundation::RECT;
 
 use super::{Phase, Side, TargetErr, TargetView, target_view};
+
+/// Wave 19A: r1z2 depth planes copied by `Recorder::depth_to_depth` (no
+/// buffer): `[copies, bytes]` (the `vk w19a (10 s)` line).
+pub(crate) static W19A_R1Z2: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 use crate::object::This;
 use crate::resource::PlacedFootprint;
 use crate::vk_tex::{TexImage, TexKey, VkTexture};
@@ -1686,6 +1690,43 @@ impl Open<'_> {
                 * u64::from(extent.height)
                 * u64::from(extent.depth)
                 * u64::from(texel);
+            // Wave 19A bit 2: a depth plane by one depth-writing draw, no
+            // buffer between (D32S8 <-> D32; the card can't `vkCmdCopyImage`
+            // between the two formats).
+            let d32 = |f| f == vk::Format::D32_SFLOAT || f == vk::Format::D32_SFLOAT_S8_UINT;
+            if crate::vkrt::w19a_bits() & crate::vkrt::W19A_R1Z2_DIRECT != 0
+                && aspect == vk::ImageAspectFlags::DEPTH
+                && texel == 4
+                && d32(s.format)
+                && d32(d.format)
+                && extent.depth == 1
+                && s.desc.samples == vk::SampleCountFlags::TYPE_1
+                && s.desc.usage.contains(vk::ImageUsageFlags::SAMPLED)
+                && d.desc
+                    .usage
+                    .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            {
+                let at = |c: [u32; 3]| -> Result<vk::Offset2D, Why> {
+                    let o = offset(c)?;
+                    Ok(vk::Offset2D { x: o.x, y: o.y })
+                };
+                let (from, to) = (at(corner)?, at(xyz)?);
+                if self.rec.depth_to_depth(
+                    (s.image, s.format, ss.level, base_layer(s, ss)),
+                    from,
+                    (d.image, d.format, ds.level, base_layer(d, ds)),
+                    to,
+                    vk::Extent2D {
+                        width: extent.width,
+                        height: extent.height,
+                    },
+                ) {
+                    count(K::TextureCopies, 1);
+                    W19A_R1Z2[0].fetch_add(1, Relaxed);
+                    W19A_R1Z2[1].fetch_add(len, Relaxed);
+                    return Ok(());
+                }
+            }
             // Device-local scratch of the recording (`VICTORY_VK_TRIP_VRAM`),
             // else host staging (system memory: the bus both ways).
             let vram = trip_vram_on().then(|| self.rec.trip_buffer(len)).flatten();
@@ -2031,7 +2072,11 @@ impl Open<'_> {
         let whole = rects.is_empty() || (cut.len() == 1 && covers(&cut[0], m.extent));
         super::alias_use(self.alias, self.rec, &m.snap, full_kind(&m, whole));
         crate::vk_texback::note(self.back, &m.tex);
-        self.rec.clear_color(&target, *color, &cut);
+        // Wave 19A bit 1: a whole-target clear may become the next pass's
+        // load op (the recorder checks the image's format against the view's).
+        let fast = crate::vkrt::w19a_bits() & crate::vkrt::W19A_FAST_CLEAR != 0;
+        self.rec
+            .clear_color_as(&target, *color, &cut, fast.then_some(m.snap.format));
         count(K::ColorClears, 1);
         Ok(())
     }
@@ -2078,7 +2123,10 @@ impl Open<'_> {
             && depth.is_some()
             && (stencil.is_some() || !has_stencil(m.aspect));
         super::alias_use(self.alias, self.rec, &m.snap, full_kind(&m, whole));
-        self.rec.clear_depth(&target, depth, stencil, &cut);
+        // Wave 19A bit 1: a whole-target clear may become the next pass's
+        // load op.
+        let fast = crate::vkrt::w19a_bits() & crate::vkrt::W19A_FAST_CLEAR != 0;
+        self.rec.clear_depth_as(&target, depth, stencil, &cut, fast);
         if let Some(tw) = m.tex.twin() {
             // Wave 17A: the cleared view's mip and layers alone.
             if self.w17a {

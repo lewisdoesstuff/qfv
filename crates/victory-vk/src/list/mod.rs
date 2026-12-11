@@ -2470,34 +2470,21 @@ fn clear_color_value(format: vk::Format, c: [f32; 4]) -> vk::ClearColorValue {
     }
 }
 
-/// Begins a dynamic render pass over `colors` and `depth` (`LOAD`, `STORE`,
-/// layout `GENERAL`); returns the render area and layer count.
-fn begin_rendering(
-    d: &ash::Device,
-    cb: vk::CommandBuffer,
+/// The render area and layer count of a pass over `colors` and `depth`
+/// (what [`begin_rendering`] begins).
+fn pass_geometry(
     colors: &[ColorTarget],
     depth: Option<&DepthTarget>,
     max_fb: (u32, u32),
 ) -> (vk::Rect2D, u32) {
-    let attach = |view: vk::ImageView| {
-        vk::RenderingAttachmentInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::GENERAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)
-    };
     let n = colors.len().min(MAX_TARGETS);
-    let mut ca = [vk::RenderingAttachmentInfo::default(); MAX_TARGETS];
     let (mut w, mut h, mut layers) = (u32::MAX, u32::MAX, u32::MAX);
-    for (slot, c) in ca.iter_mut().zip(&colors[..n]) {
-        *slot = attach(c.view);
+    for c in &colors[..n] {
         w = w.min(c.extent.width);
         h = h.min(c.extent.height);
         layers = layers.min(c.layers);
     }
-    let mut aspects = vk::ImageAspectFlags::empty();
     if let Some(t) = depth {
-        aspects = ds_aspects(t.format);
         w = w.min(t.extent.width);
         h = h.min(t.extent.height);
         layers = layers.min(t.layers);
@@ -2513,25 +2500,137 @@ fn begin_rendering(
             height: h,
         },
     };
-    let layers = layers.max(1);
-    let da = depth.map(|t| attach(t.view));
+    (area, layers.max(1))
+}
+
+/// Wave 19A: the load ops of a pass: per colour slot a clear value (`CLEAR`)
+/// or none (`LOAD`), and the depth/stencil aspects cleared (with their
+/// value). [`LoadOps::NONE`]: every attachment `LOAD`.
+#[derive(Clone, Copy)]
+struct LoadOps {
+    colors: [Option<vk::ClearColorValue>; MAX_TARGETS],
+    depth: Option<(vk::ImageAspectFlags, vk::ClearDepthStencilValue)>,
+}
+
+impl LoadOps {
+    const NONE: LoadOps = LoadOps {
+        colors: [None; MAX_TARGETS],
+        depth: None,
+    };
+}
+
+/// Begins a dynamic render pass over `colors` and `depth` (`LOAD`, or
+/// `CLEAR` where `loads` says; `STORE`, layout `GENERAL`); returns the
+/// render area and layer count.
+fn begin_rendering(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    colors: &[ColorTarget],
+    depth: Option<&DepthTarget>,
+    max_fb: (u32, u32),
+    loads: &LoadOps,
+) -> (vk::Rect2D, u32) {
+    let attach = |view: vk::ImageView, clear: Option<vk::ClearValue>| {
+        let a = vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        match clear {
+            Some(v) => a.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(v),
+            None => a.load_op(vk::AttachmentLoadOp::LOAD),
+        }
+    };
+    let n = colors.len().min(MAX_TARGETS);
+    let mut ca = [vk::RenderingAttachmentInfo::default(); MAX_TARGETS];
+    for ((slot, c), v) in ca.iter_mut().zip(&colors[..n]).zip(&loads.colors) {
+        *slot = attach(c.view, v.map(|color| vk::ClearValue { color }));
+    }
+    let (area, layers) = pass_geometry(colors, depth, max_fb);
+    let aspects = depth.map_or(vk::ImageAspectFlags::empty(), |t| ds_aspects(t.format));
+    let cleared = |aspect: vk::ImageAspectFlags| {
+        loads
+            .depth
+            .filter(|(a, _)| a.contains(aspect))
+            .map(|(_, depth_stencil)| vk::ClearValue { depth_stencil })
+    };
+    let da = depth.map(|t| attach(t.view, cleared(vk::ImageAspectFlags::DEPTH)));
+    let sa = depth.map(|t| attach(t.view, cleared(vk::ImageAspectFlags::STENCIL)));
     let mut info = vk::RenderingInfo::default()
         .render_area(area)
         .layer_count(layers)
         .color_attachments(&ca[..n]);
-    if let Some(da) = da.as_ref() {
-        if aspects.contains(vk::ImageAspectFlags::DEPTH) {
-            info = info.depth_attachment(da);
-        }
-        if aspects.contains(vk::ImageAspectFlags::STENCIL) {
-            info = info.stencil_attachment(da);
-        }
+    if let Some(da) = da.as_ref()
+        && aspects.contains(vk::ImageAspectFlags::DEPTH)
+    {
+        info = info.depth_attachment(da);
+    }
+    if let Some(sa) = sa.as_ref()
+        && aspects.contains(vk::ImageAspectFlags::STENCIL)
+    {
+        info = info.stencil_attachment(sa);
     }
     // SAFETY: `cb` is recording outside a render pass (the caller's
     // contract); the views are alive until the list has run (the title keeps
     // its targets alive).
     unsafe { d.cmd_begin_rendering(cb, &info) };
     (area, layers)
+}
+
+/// Wave 19A: [`FAST_CLEAR_COUNTS`]: whole-target colour clears that became a
+/// pass's `CLEAR` load op.
+pub const FC_COLOR: usize = 0;
+/// Wave 19A: depth/stencil clears that became a pass's `CLEAR` load op.
+pub const FC_DEPTH: usize = 1;
+/// Wave 19A: deferred clears recorded as clears after all (something else
+/// came first).
+pub const FC_FLUSHED: usize = 2;
+/// Wave 19A: whole-target clears deferred.
+pub const FC_DEFERRED: usize = 3;
+/// Wave 19A's counts (victory-gpu's `vk w19a (10 s)` line).
+pub static FAST_CLEAR_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Wave 19A: at most this many clears wait at once (more: all recorded).
+const MAX_PENDING_CLEARS: usize = 8;
+
+/// Wave 19A: what a deferred clear writes.
+#[derive(Clone, Copy)]
+enum ClearOf {
+    Color(vk::ClearColorValue),
+    /// The aspects cleared and their values.
+    Depth(vk::ImageAspectFlags, vk::ClearDepthStencilValue),
+}
+
+/// Wave 19A: a whole-view clear not yet recorded ([`Recorder::clear_color_as`],
+/// [`Recorder::clear_depth_as`]): every texel of `view` (its mip, its
+/// `layers` layers from `first_layer`), in the view's format. It becomes the
+/// `CLEAR` load op of the next pass that has `view` as an attachment over
+/// its whole extent and layers, or is recorded as a clear before anything
+/// else is recorded ([`Recorder::flush_clears`]).
+#[derive(Clone, Copy)]
+struct PendingClear {
+    view: vk::ImageView,
+    image: vk::Image,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    mip: u32,
+    first_layer: u32,
+    layers: u32,
+    what: ClearOf,
+    /// Recorded (when it must be) by a pass on the view alone with
+    /// `vkCmdClearAttachments` (the title cleared a bound target: the view's
+    /// format applies), else by `vkCmdClear*Image` (the image's format,
+    /// which is the view's: [`Recorder::clear_color_as`] checked).
+    in_pass: bool,
+}
+
+impl PendingClear {
+    /// Whether `self` and `o` write some texel in common.
+    fn overlaps(&self, o: &PendingClear) -> bool {
+        self.image == o.image
+            && self.mip == o.mip
+            && self.first_layer < o.first_layer + o.layers
+            && o.first_layer < self.first_layer + self.layers
+    }
 }
 
 /// Returns early from a recording method once an earlier call failed (the
@@ -2688,6 +2787,9 @@ pub struct Recorder {
     /// Wave 17B: `cb` is of the compute-only family (`async_compute`):
     /// graphics-only commands fail the list ([`Recorder::gfx_refused`]).
     compute_only: bool,
+    /// Wave 19A: whole-target clears not yet recorded, in title order (no
+    /// two overlap); only while no pass is open ([`PendingClear`]).
+    pending_clears: Vec<PendingClear>,
 }
 
 /// Wave 12B: `VICTORY_VK_RECORD_OPT` as read from the environment (on
@@ -2861,6 +2963,7 @@ impl Recorder {
             fail: None,
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
+            pending_clears: Vec::new(),
         });
         r.card_mark(card_time::OWN);
         Ok(r)
@@ -3012,6 +3115,9 @@ impl Recorder {
         ds: vk::PipelineStageFlags2,
         da: vk::AccessFlags2,
     ) {
+        // Wave 19A: a deferred clear comes before this barrier in title
+        // order (the barrier may order its writes for what follows).
+        self.flush_clears();
         self.pending_barrier = Some(match self.pending_barrier {
             Some((pss, psa, pds, pda)) => {
                 DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
@@ -3047,9 +3153,180 @@ impl Recorder {
     }
 
     /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass),
-    /// narrowed by [`StageTrack::emit`] under [`barrier_opt_on`].
+    /// narrowed by [`StageTrack::emit`] under [`barrier_opt_on`], then
+    /// records the deferred clears (Wave 19A; queued after that barrier):
+    /// every caller records a command after this.
     #[inline]
     fn emit_barrier(&mut self) {
+        if self.pending_clears.is_empty() {
+            self.emit_pending_barrier();
+        } else {
+            self.flush_clears();
+        }
+    }
+
+    /// Wave 19A: records the deferred clears ([`PendingClear`]) in title
+    /// order, after the barrier pending when the first was deferred (nothing
+    /// queued a barrier since: [`Self::queue_barrier`] flushes them first).
+    fn flush_clears(&mut self) {
+        if self.pending_clears.is_empty() {
+            return;
+        }
+        let clears = std::mem::take(&mut self.pending_clears);
+        debug_assert!(!self.pass_open, "a deferred clear with a pass open");
+        self.emit_pending_barrier();
+        FAST_CLEAR_COUNTS[FC_FLUSHED].fetch_add(clears.len() as u64, Ordering::Relaxed);
+        for p in &clears {
+            self.record_clear(p);
+        }
+    }
+
+    /// Wave 19A: records `p` outside a pass, as the clear it stands for
+    /// would have been recorded.
+    fn record_clear(&mut self, p: &PendingClear) {
+        let range = |aspect| {
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .base_mip_level(p.mip)
+                .level_count(1)
+                .base_array_layer(p.first_layer)
+                .layer_count(p.layers)
+        };
+        if !p.in_pass {
+            // SAFETY: recording outside a pass; the image rests in GENERAL
+            // and is held by the list.
+            unsafe {
+                match p.what {
+                    ClearOf::Color(value) => self.dev.cmd_clear_color_image(
+                        self.cb,
+                        p.image,
+                        vk::ImageLayout::GENERAL,
+                        &value,
+                        &[range(vk::ImageAspectFlags::COLOR)],
+                    ),
+                    ClearOf::Depth(aspect, value) => self.dev.cmd_clear_depth_stencil_image(
+                        self.cb,
+                        p.image,
+                        vk::ImageLayout::GENERAL,
+                        &value,
+                        &[range(aspect)],
+                    ),
+                }
+            }
+            return;
+        }
+        // A pass on the view alone, cleared whole by `vkCmdClearAttachments`.
+        self.stages.gfx = true;
+        let (att, area, layers) = match p.what {
+            ClearOf::Color(value) => {
+                let t = ColorTarget {
+                    view: p.view,
+                    image: p.image,
+                    format: p.format,
+                    extent: p.extent,
+                    layers: p.layers,
+                    mip: p.mip,
+                    first_layer: p.first_layer,
+                };
+                let (area, layers) = begin_rendering(
+                    &self.dev,
+                    self.cb,
+                    std::slice::from_ref(&t),
+                    None,
+                    self.max_fb,
+                    &LoadOps::NONE,
+                );
+                let att = vk::ClearAttachment::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .color_attachment(0)
+                    .clear_value(vk::ClearValue { color: value });
+                (att, area, layers)
+            }
+            ClearOf::Depth(aspect, value) => {
+                let t = DepthTarget {
+                    view: p.view,
+                    image: p.image,
+                    format: p.format,
+                    extent: p.extent,
+                    layers: p.layers,
+                    mip: p.mip,
+                    first_layer: p.first_layer,
+                    read_only: false,
+                };
+                let (area, layers) = begin_rendering(
+                    &self.dev,
+                    self.cb,
+                    &[],
+                    Some(&t),
+                    self.max_fb,
+                    &LoadOps::NONE,
+                );
+                let att = vk::ClearAttachment::default()
+                    .aspect_mask(aspect)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: value,
+                    });
+                (att, area, layers)
+            }
+        };
+        let r = Self::clear_rects(area, layers, &[]);
+        // SAFETY: recording inside the pass begun above, which ends here.
+        unsafe {
+            self.dev.cmd_clear_attachments(self.cb, &[att], &r);
+            self.dev.cmd_end_rendering(self.cb);
+        }
+    }
+
+    /// Wave 19A: defers `p` (a whole-view clear; no pass is open) unless a
+    /// waiting clear overlaps it in a way it can't be folded into: those are
+    /// recorded first. The same view cleared again: one clear (the later
+    /// value; the aspects of both for depth/stencil).
+    fn defer_clear(&mut self, p: PendingClear) {
+        debug_assert!(!self.pass_open);
+        FAST_CLEAR_COUNTS[FC_DEFERRED].fetch_add(1, Ordering::Relaxed);
+        if let Some(q) = self
+            .pending_clears
+            .iter_mut()
+            .find(|q| q.view == p.view && q.image == p.image)
+        {
+            let folded = match (q.what, p.what) {
+                (ClearOf::Color(_), ClearOf::Color(v)) => Some(ClearOf::Color(v)),
+                (ClearOf::Depth(a, old), ClearOf::Depth(b, new)) => Some(ClearOf::Depth(
+                    a | b,
+                    vk::ClearDepthStencilValue {
+                        depth: if b.contains(vk::ImageAspectFlags::DEPTH) {
+                            new.depth
+                        } else {
+                            old.depth
+                        },
+                        stencil: if b.contains(vk::ImageAspectFlags::STENCIL) {
+                            new.stencil
+                        } else {
+                            old.stencil
+                        },
+                    },
+                )),
+                _ => None,
+            };
+            if let Some(what) = folded {
+                // The same texels and format: the later clear's values win.
+                q.what = what;
+                q.in_pass |= p.in_pass;
+                return;
+            }
+        }
+        if self.pending_clears.len() >= MAX_PENDING_CLEARS
+            || self.pending_clears.iter().any(|q| q.overlaps(&p))
+        {
+            self.flush_clears();
+        }
+        self.pending_clears.push(p);
+    }
+
+    /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass),
+    /// narrowed by [`StageTrack::emit`] under [`barrier_opt_on`].
+    #[inline]
+    fn emit_pending_barrier(&mut self) {
         let Some(want) = self.pending_barrier.take() else {
             return;
         };
@@ -3094,10 +3371,14 @@ impl Recorder {
     }
 
     /// Begins the pass over the shadowed targets (`LOAD`) unless one is open.
+    /// Wave 19A: a deferred clear of one of its attachments' views, over the
+    /// pass's whole area and layers, is that attachment's `CLEAR` load op;
+    /// the other deferred clears are recorded before the pass.
     fn ensure_pass(&mut self) {
         if self.pass_open {
             return;
         }
+        let loads = self.take_load_clears();
         self.emit_barrier();
         self.stages.gfx = true;
         let (area, layers) = begin_rendering(
@@ -3106,6 +3387,7 @@ impl Recorder {
             &self.st.colors,
             self.st.depth.as_ref(),
             self.max_fb,
+            &loads,
         );
         PASS_COUNTERS[PC_PASSES].fetch_add(1, Ordering::Relaxed);
         self.pass_work = 0;
@@ -3113,6 +3395,63 @@ impl Recorder {
         self.pass_open = true;
         self.pass_area = area;
         self.pass_layers = layers;
+    }
+
+    /// Wave 19A: the deferred clears the pass about to begin over the
+    /// shadowed targets takes as load ops (removed from `pending_clears`).
+    fn take_load_clears(&mut self) -> LoadOps {
+        let mut loads = LoadOps::NONE;
+        if self.pending_clears.is_empty() {
+            return loads;
+        }
+        let (area, layers) = pass_geometry(&self.st.colors, self.st.depth.as_ref(), self.max_fb);
+        let whole = |p: &PendingClear| {
+            area.offset == vk::Offset2D::default() && area.extent == p.extent && layers == p.layers
+        };
+        let colors = &self.st.colors;
+        let depth = self.st.depth;
+        let mut i = 0;
+        while i < self.pending_clears.len() {
+            let p = self.pending_clears[i];
+            let taken = whole(&p)
+                && match p.what {
+                    ClearOf::Color(v) => {
+                        let at = |c: &ColorTarget| c.view == p.view && c.image == p.image;
+                        match colors.iter().position(at) {
+                            // Bound once (a view in two slots keeps its clear).
+                            Some(slot)
+                                if slot < MAX_TARGETS
+                                    && loads.colors[slot].is_none()
+                                    && colors.iter().filter(|c| at(c)).count() == 1 =>
+                            {
+                                loads.colors[slot] = Some(v);
+                                FAST_CLEAR_COUNTS[FC_COLOR].fetch_add(1, Ordering::Relaxed);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    ClearOf::Depth(aspect, v) => {
+                        let ok = depth.is_some_and(|d| {
+                            d.view == p.view
+                                && d.image == p.image
+                                && !d.read_only
+                                && ds_aspects(d.format).contains(aspect)
+                        }) && loads.depth.is_none();
+                        if ok {
+                            loads.depth = Some((aspect, v));
+                            FAST_CLEAR_COUNTS[FC_DEPTH].fetch_add(1, Ordering::Relaxed);
+                        }
+                        ok
+                    }
+                };
+            if taken {
+                self.pending_clears.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        loads
     }
 
     /// Records the failure of a call that made memory (the first one is kept;
@@ -4418,6 +4757,23 @@ impl Recorder {
     }
 
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
+        self.clear_color_as(target, rgba, rects, None);
+    }
+
+    /// Wave 19A: [`Self::clear_color`], and with `image_format` (the format
+    /// `target.image` was made with: `Some` asks for it) a whole-target
+    /// clear is deferred to the next pass's `CLEAR` load op on the view
+    /// ([`PendingClear`]) when that gives the same texels: not inside an
+    /// open pass, on a graphics list, and (unless it's a bound target, whose
+    /// clear goes by the view's format already) with the view's format the
+    /// image's.
+    pub fn clear_color_as(
+        &mut self,
+        target: &ColorTarget,
+        rgba: [f32; 4],
+        rects: &[vk::Rect2D],
+        image_format: Option<vk::Format>,
+    ) {
         live!(self);
         if !hoist_mesh_on() {
             self.may_write = true;
@@ -4432,6 +4788,38 @@ impl Recorder {
         // queue's (`vkCmdClearColorImage`).
         if (own.is_some() || !rects.is_empty()) && self.gfx_refused("clear_color(pass)") {
             return;
+        }
+        if let Some(image_format) = image_format
+            && rects.is_empty()
+            && !self.pass_open
+            && !self.compute_list
+        {
+            let pending = PendingClear {
+                view: target.view,
+                image: target.image,
+                format: target.format,
+                extent: target.extent,
+                mip: target.mip,
+                first_layer: target.first_layer,
+                layers: target.layers.max(1),
+                what: ClearOf::Color(value),
+                in_pass: own.is_some(),
+            };
+            let ok = if own.is_some() {
+                // Bound: the clear covers the pass's area and layers; only
+                // if those are the whole view.
+                let (area, layers) =
+                    pass_geometry(&self.st.colors, self.st.depth.as_ref(), self.max_fb);
+                area.offset == vk::Offset2D::default()
+                    && area.extent == target.extent
+                    && layers == pending.layers
+            } else {
+                image_format == target.format
+            };
+            if ok {
+                self.defer_clear(pending);
+                return;
+            }
         }
         if let Some(i) = own {
             // One of the pass's own targets: clear inside it.
@@ -4475,6 +4863,7 @@ impl Recorder {
             std::slice::from_ref(target),
             None,
             self.max_fb,
+            &LoadOps::NONE,
         );
         let att = [vk::ClearAttachment::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -4494,6 +4883,21 @@ impl Recorder {
         depth: Option<f32>,
         stencil: Option<u8>,
         rects: &[vk::Rect2D],
+    ) {
+        self.clear_depth_as(target, depth, stencil, rects, false);
+    }
+
+    /// Wave 19A: [`Self::clear_depth`], and with `defer` a whole-target clear
+    /// is deferred to the next pass's `CLEAR` load op on the view
+    /// ([`PendingClear`]): not inside an open pass, and for a bound target
+    /// only if the pass would cover the whole view.
+    pub fn clear_depth_as(
+        &mut self,
+        target: &DepthTarget,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+        rects: &[vk::Rect2D],
+        defer: bool,
     ) {
         live!(self);
         if self.gfx_refused("clear_depth") {
@@ -4522,7 +4926,32 @@ impl Recorder {
             depth: depth.unwrap_or(0.0),
             stencil: u32::from(stencil.unwrap_or(0)),
         };
-        if self.st.depth.is_some_and(|d| d.view == target.view) {
+        let bound = self.st.depth.is_some_and(|d| d.view == target.view);
+        if defer && rects.is_empty() && !self.pass_open {
+            let pending = PendingClear {
+                view: target.view,
+                image: target.image,
+                format: target.format,
+                extent: target.extent,
+                mip: target.mip,
+                first_layer: target.first_layer,
+                layers: target.layers.max(1),
+                what: ClearOf::Depth(aspect, value),
+                in_pass: bound,
+            };
+            let ok = !bound || {
+                let (area, layers) =
+                    pass_geometry(&self.st.colors, self.st.depth.as_ref(), self.max_fb);
+                area.offset == vk::Offset2D::default()
+                    && area.extent == target.extent
+                    && layers == pending.layers
+            };
+            if ok {
+                self.defer_clear(pending);
+                return;
+            }
+        }
+        if bound {
             self.ensure_pass();
             let att = [vk::ClearAttachment::default()
                 .aspect_mask(aspect)
@@ -4557,7 +4986,14 @@ impl Recorder {
             return;
         }
         self.stages.gfx = true;
-        let (area, layers) = begin_rendering(&self.dev, self.cb, &[], Some(target), self.max_fb);
+        let (area, layers) = begin_rendering(
+            &self.dev,
+            self.cb,
+            &[],
+            Some(target),
+            self.max_fb,
+            &LoadOps::NONE,
+        );
         let att = [vk::ClearAttachment::default()
             .aspect_mask(aspect)
             .clear_value(vk::ClearValue {
@@ -4739,7 +5175,12 @@ impl Recorder {
             return false;
         }
         let values_ok = textures_only || self.deferred_values.is_empty();
-        if barrier_opt_on() && values_ok && self.pending_barrier.is_none() && !self.pass_open {
+        if barrier_opt_on()
+            && values_ok
+            && self.pending_barrier.is_none()
+            && self.pending_clears.is_empty()
+            && !self.pass_open
+        {
             if Tracker::dependency(b).is_some() {
                 DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
             }
@@ -4765,6 +5206,8 @@ impl Recorder {
             return;
         }
         self.end_pass(PassEnd::Barrier);
+        // Wave 19A: clears deferred before the discard land before it.
+        self.flush_clears();
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let mut mem: [vk::MemoryBarrier2<'_>; 2] = [vk::MemoryBarrier2::default()
@@ -5338,6 +5781,9 @@ mod tests {
     // Wave 18A: the depth twins' copies with no buffer (maintenance8, the
     // D24 programs of `twin_copy`).
     mod twin_copy_tests;
+
+    // Wave 19A: whole-target clears as the next pass's load op.
+    mod fast_clear_tests;
 
     #[test]
     fn vk_cpu_a_range_named_again_by_the_next_call_is_kept_once() {

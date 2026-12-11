@@ -785,6 +785,40 @@ pub(crate) fn w17a_opt() -> bool {
     crate::toggled!("VICTORY_VK_W17A_OPT", on)
 }
 
+/// Wave 19A's parts, all of them by default.
+pub(crate) const W19A_ALL: u32 = W19A_FAST_CLEAR | W19A_R1Z2_DIRECT | W19A_STATIC_TRACE;
+/// Wave 19A: whole-target clears deferred into the next pass's load op.
+pub(crate) const W19A_FAST_CLEAR: u32 = 1;
+/// Wave 19A: r1z2 depth planes copied by a depth-writing draw, no buffer.
+pub(crate) const W19A_R1Z2_DIRECT: u32 = 2;
+/// Wave 19A: non-refitted BLASes built `PREFER_FAST_TRACE`.
+pub(crate) const W19A_STATIC_TRACE: u32 = 4;
+
+/// `VICTORY_VK_W19A_OPT` (Wave 19A; on unless `0`, lap-flippable with
+/// `VICTORY_BENCH_AB` / `VICTORY_AB`): a bit mask of the parts on. Unset (or
+/// not a number): [`W19A_ALL`]; a number: those bits (`=5`: bits 1 and 4;
+/// `=1`: the fast clears alone). `=0`: as 60b9c0b8a. Read at each use
+/// (clears, copies, structure builds); an A/B flips the whole mask between
+/// laps (on: the mask, off: 0).
+pub(crate) fn w19a_bits() -> u32 {
+    if !crate::toggled!("VICTORY_VK_W19A_OPT", on) {
+        return 0;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let mask = std::env::var("VICTORY_VK_W19A_OPT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&m| m != 0)
+            .map_or(W19A_ALL, |m| m & W19A_ALL);
+        tracing::info!(
+            mask,
+            "vk VICTORY_VK_W19A_OPT parts (1 fast clear, 2 r1z2 direct, 4 static BLAS fast trace)"
+        );
+        mask
+    })
+}
+
 /// Wave 17A: whether the builds `next` may join the pending batch
 /// `pending` (one `execute_op`, title order kept inside it): not after a
 /// TLAS build (the batch ends with its TLASes), and no destination or
@@ -2023,7 +2057,18 @@ mod host {
                 if geoms.is_empty() {
                     return;
                 }
-                rt::blas_sizes_static(&self.b.dev, &geoms)
+                if crate::vkrt::w19a_bits() & crate::vkrt::W19A_STATIC_TRACE != 0 {
+                    // Wave 19A: the larger of the two builds' sizes, so a
+                    // structure built either way fits what the title was told.
+                    let fast = rt::blas_sizes_static(&self.b.dev, &geoms);
+                    let trace = rt::blas_sizes_static_as(&self.b.dev, &geoms, true);
+                    match (fast, trace) {
+                        (Ok(a), Ok(b)) => Ok(if b.structure > a.structure { b } else { a }),
+                        (a, _) => a,
+                    }
+                } else {
+                    rt::blas_sizes_static(&self.b.dev, &geoms)
+                }
             };
             let Ok(sizes) = sizes else { return };
             // The title's scratch stays tiny: the host holds its own.
@@ -2051,6 +2096,10 @@ mod host {
             };
             match op {
                 VkRtOp::Build(builds) => {
+                    // Wave 19A bit 4: the flags of the static BLASes built now.
+                    rt::set_static_fast_trace(
+                        crate::vkrt::w19a_bits() & crate::vkrt::W19A_STATIC_TRACE != 0,
+                    );
                     let mut blas_dirty = false;
                     let mut i = 0;
                     while i < builds.len() {
