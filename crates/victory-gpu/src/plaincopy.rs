@@ -254,43 +254,6 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
     whole
 }
 
-/// With [`on`]: copies `len` bytes, fewer than [`LEAST`], of title memory
-/// at `from` into host memory at `to`, for a caller that is NOT asking
-/// whether the page is there but expects it to be (a list's fill of upload
-/// memory: constants the title recorded a draw with). False if it is off,
-/// if the source faulted lately, or if a source page was not there; the
-/// caller then copies through the kernel, as before.
-///
-/// Why: the floor of [`copy`] is there for the askings, which fail. The
-/// fills do not: 8,000 to 12,000 of them a frame went to the kernel's copy
-/// (run 279's lines, "of under 256 bytes"), about 400 ns each where the
-/// copy in place of 16 to 128 bytes is about 30 ns (timed on this
-/// processor, 2026-11-25, two million copies each).
-#[track_caller]
-pub(crate) fn copy_short(to: *mut u8, from: *const u8, len: usize) -> bool {
-    if !on() {
-        return false;
-    }
-    if faulted_lately(from as usize, len) {
-        COUNT[3].fetch_add(1, Relaxed);
-        return false;
-    }
-    let whole = guarded(to, from, len);
-    if whole {
-        COUNT[6].fetch_add(1, Relaxed);
-    } else {
-        COUNT[2].fetch_add(1, Relaxed);
-        note_fault(from as usize, len);
-    }
-    whole
-}
-
-/// The fewest bytes [`copy`] takes: what is shorter is [`copy_short`]'s,
-/// for callers that may use it.
-pub(crate) const fn least() -> usize {
-    LEAST
-}
-
 /// With the frame line: what [`copy`] did per frame over `frames`.
 pub(crate) fn line(frames: f64) {
     if !on() {

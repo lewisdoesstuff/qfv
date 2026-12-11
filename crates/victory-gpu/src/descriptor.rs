@@ -74,19 +74,6 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
-    /// The descriptors the title's heap holds.
-    #[cfg(windows)]
-    pub(crate) fn count(&self) -> u32 {
-        self.desc.count
-    }
-
-    /// The handle of descriptor `index` of this heap.
-    #[cfg(windows)]
-    pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
-    }
-
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -1593,20 +1580,6 @@ pub(crate) const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 /// victory-decode, shared with the Vulkan path.
 pub(crate) use victory_decode::view::View;
 
-/// Whether `view` reads buffer memory (constant buffers, buffer views of
-/// resources or of memory) or memory the title placed a texture in: such
-/// views get host slots only for draws.
-#[cfg(windows)]
-pub(crate) fn is_buffer(view: &View) -> bool {
-    match view {
-        View::Constant(..) | View::Placed(..) => true,
-        View::Shader(r, _) | View::Unordered(r, _, _) => {
-            crate::resource::buffer_bytes(*r as This).is_some()
-        }
-        View::Sampler(_) | View::ConsoleSampler(_) => false,
-    }
-}
-
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -2448,43 +2421,6 @@ fn placed_view(shape: &Shape, i: u32, generation: u32) -> View {
     View::Placed(unordered, resource, desc)
 }
 
-/// For the memory line: the distinct views kept ([`Views`]), those of them
-/// free for reuse, and the bytes the table and its index hold for them (an
-/// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes likewise); then the entries that are constant
-/// buffer views and views of placed memory (those that did not fit a
-/// record, or all of them with `VICTORY_VIEW_INLINE=0`), the shapes of
-/// placed views kept, and the views named whole in their records since the
-/// start: constant buffer views, views of placed memory.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn views_kept() -> [u64; 8] {
-    use std::sync::atomic::Ordering::Relaxed;
-    let views = views_read();
-    let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
-    let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
-        }
-    }
-    [
-        views.list.len() as u64,
-        views.free.len() as u64,
-        views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
-        constants,
-        placed,
-        views.shapes.len() as u64,
-        NAMED_WHOLE[0].load(Relaxed),
-        NAMED_WHOLE[1].load(Relaxed),
-    ]
-}
-
 /// Stores a record's words at descriptor slot `handle`. vk-eliminate-11mb-
 /// cpu-watch: into a CPU-watched heap past the watch (`record` mirrors the
 /// slot from these bytes itself, so the watch need not hear of them).
@@ -2775,25 +2711,6 @@ fn view_at_locked(i: u32, generation: u32) -> Option<View> {
     (*current == generation).then(|| view.clone())
 }
 
-/// Whether [`view_at`] would find a view (its resource alive), without
-/// making it.
-pub(crate) fn view_alive(i: u32, generation: u32) -> bool {
-    match generation >> KIND_SHIFT {
-        // `LIVE` holds the entry's generation while it holds a view (and
-        // no record names a free entry's next one).
-        0 if views_quick()
-            && let Some(live) = live(i) =>
-        {
-            live == generation
-        }
-        0 => views_read()
-            .list
-            .get(i as usize)
-            .is_some_and(|(_, current)| *current == generation),
-        _ => view_at(i, generation).is_some(),
-    }
-}
-
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
@@ -2824,19 +2741,6 @@ pub(crate) fn view_of_words(words: [u32; 3]) -> Option<View> {
 /// whose tag is [`VIEW_TAG`].
 pub(crate) fn record_key(words: [u32; 3]) -> u64 {
     u64::from(words[2]) << 32 | u64::from(words[1])
-}
-
-/// [`view`] with the view's [`record_key`], from the one read of the slot.
-pub(crate) fn view_keyed(handle: u64) -> Option<(u64, View)> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if words[0] != VIEW_TAG {
-        return None;
-    }
-    Some((record_key(words), view_at(words[1], words[2])?))
 }
 
 /// The constant buffer view record words `words` hold, if they hold one: as
@@ -2907,24 +2811,6 @@ pub(crate) fn record_still_names(words: [u32; 3]) -> bool {
         0 => live(i) == Some(generation),
         _ => false,
     }
-}
-
-/// The view recorded at `handle`, and what says which record that is
-/// (`host::HostHeap::publish`).
-#[cfg(windows)]
-pub(crate) fn view_and_key(handle: u64) -> Option<(View, u64)> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: as in `view`.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if tag != VIEW_TAG {
-        return None;
-    }
-    Some((
-        view_at(i, generation)?,
-        u64::from(generation) << 32 | u64::from(i),
-    ))
 }
 
 /// A description of `N` words, if the title passes one.

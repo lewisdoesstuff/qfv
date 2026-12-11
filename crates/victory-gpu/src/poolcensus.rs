@@ -161,31 +161,6 @@ fn in_heaps(heaps: &[(usize, usize)], p: usize) -> bool {
     heaps.iter().any(|&(a, n)| at + PAGE > a && at < a + n)
 }
 
-/// Shaders are declared to write `[at, at + len)`.
-pub(crate) fn gpu_wrote(at: usize, len: usize) {
-    if !on() || len == 0 {
-        return;
-    }
-    with(|s| {
-        for p in at / PAGE..(at + len).div_ceil(PAGE) {
-            s.gpu.insert(p);
-            s.named.insert(p);
-        }
-    });
-}
-
-/// A refresh asked for `[at, at + len)`: the card reads it.
-pub(crate) fn referenced(at: usize, len: usize) {
-    if !on() || len == 0 {
-        return;
-    }
-    with(|s| {
-        for p in at / PAGE..(at + len).div_ceil(PAGE) {
-            s.named.insert(p);
-        }
-    });
-}
-
 /// Our own write of `len` bytes at `at`: 0 DirectStorage through the
 /// section views, 1 copy-back.
 pub fn ours(kind: usize, at: usize, len: usize) {

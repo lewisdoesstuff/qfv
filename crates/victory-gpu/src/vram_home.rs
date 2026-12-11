@@ -704,39 +704,6 @@ pub fn ring_inside(at: usize, len: usize) -> bool {
     false
 }
 
-/// MOVNTDQA from `src` (16-aligned) into `dst`, `n` bytes (a multiple of 64).
-///
-/// # Safety
-/// `n` bytes readable at `src` and writable at `dst`.
-unsafe fn stream(src: usize, dst: usize, n: usize) {
-    if n == 0 {
-        return;
-    }
-    // SAFETY: the caller's.
-    unsafe {
-        std::arch::asm!(
-            "2:",
-            "movntdqa xmm0, [{s}]",
-            "movntdqa xmm1, [{s} + 16]",
-            "movntdqa xmm2, [{s} + 32]",
-            "movntdqa xmm3, [{s} + 48]",
-            "movdqu [{d}], xmm0",
-            "movdqu [{d} + 16], xmm1",
-            "movdqu [{d} + 32], xmm2",
-            "movdqu [{d} + 48], xmm3",
-            "add {s}, 64",
-            "add {d}, 64",
-            "cmp {s}, {e}",
-            "jb 2b",
-            s = inout(reg) src => _,
-            d = inout(reg) dst => _,
-            e = in(reg) src + n,
-            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
-            options(nostack),
-        );
-    }
-}
-
 thread_local! {
     static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }

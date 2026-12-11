@@ -323,16 +323,6 @@ impl Barrier {
     }
 }
 
-/// An unordered access barrier on every resource: earlier shader writes
-/// finish before later work reads or writes.
-const UAV_BARRIER: Barrier = Barrier {
-    kind: 2,
-    flags: 0,
-    first: std::ptr::null(),
-    second: 0,
-    last: 0,
-};
-
 /// Returns the console's barrier "actions" (none).
 pub(crate) extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(all(windows, feature = "vk"))]
@@ -361,11 +351,6 @@ pub(crate) extern "system" fn copy_buffer_region(
         side.copy_buffer_region(dst, dst_offset, src, src_offset, len);
     }
 }
-
-/// Copies left out because both sides were one host texture
-/// ([`copy_resource`], [`copy_texture_region`]), since the start.
-#[cfg(windows)]
-pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(all(windows, feature = "vk"))]
@@ -528,10 +513,6 @@ pub(crate) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _fl
     }
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
-
 /// `EndQuery`: [`query_mark`] on the D3D12 path; under vk it ends the query
 /// (an occlusion one) or writes the timestamp (P7).
 pub(crate) extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
@@ -605,17 +586,6 @@ pub(crate) extern "system" fn reset_x(
     _flags: u32,
 ) -> HRESULT {
     reset(this, allocator, pipeline)
-}
-
-/// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
-/// owns until it is reset, which the CPU writes and the GPU reads at the
-/// same address; null on failure. The title's BVH builder puts
-/// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-/// Tests: [`allocate_upload`].
-#[cfg(all(windows, test))]
-pub(crate) fn allocate_upload_for_test(this: This, size: u64, alignment: u64) -> *mut u8 {
-    allocate_upload(this, size, alignment)
 }
 
 pub(crate) extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
@@ -962,8 +932,6 @@ fn count_draw() {
         static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
     count_batched(&DRAWS, &HERE);
-    crate::barrier_census::command();
-    crate::ei_runs::other();
 }
 
 /// Adds one to `sum` through this thread's `here`, 64 at a time (T2.7:
@@ -1035,8 +1003,6 @@ fn count_dispatch() {
         static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
     count_batched(&DISPATCHES, &HERE);
-    crate::barrier_census::command();
-    crate::ei_runs::other();
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

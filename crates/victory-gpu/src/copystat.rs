@@ -216,16 +216,6 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
-/// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
-pub(crate) fn mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_MODE").as_deref() {
-        Ok("plain") => 1,
-        Ok("none") => 2,
-        _ => 0,
-    })
-}
-
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
@@ -233,19 +223,6 @@ static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
 static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
-
-/// `len` bytes at `src`, memory that is not watched, were copied whole in
-/// `us`.
-pub(crate) fn whole(src: usize, len: usize, us: u64) {
-    add(C::WholeUs, us);
-    let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0));
-    e.0 += 1;
-    e.1 += us;
-}
 
 /// The longest wait for the card since the last line: microseconds, and
 /// what ran (lists and pipelines).
@@ -259,42 +236,6 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
-
-/// A command took `ms` on the card (timing run). `op` is its note: the
-/// kind and size first, then the pipeline in brackets, then what it binds.
-pub(crate) fn command_took(op: &str, ms: f64) {
-    let us = (ms * 1e3) as u64;
-    let key = command_key(op);
-    {
-        let mut spread = COMMAND_SPREAD.lock().unwrap_or_else(|e| e.into_inner());
-        let word = key.split(' ').next().unwrap_or("").to_owned();
-        let at = SPREAD_US
-            .iter()
-            .position(|&top| us < top)
-            .unwrap_or(SPREAD_US.len());
-        let e = spread
-            .get_or_insert_with(HashMap::new)
-            .entry(word)
-            .or_insert([(0, 0); SPREAD_US.len() + 1]);
-        e[at].0 += 1;
-        e[at].1 += us;
-    }
-    if timing_samples() {
-        let mut samples = COMMAND_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
-        samples
-            .get_or_insert_with(HashMap::new)
-            .entry(key.clone())
-            .or_insert_with(|| (op.to_owned(), false));
-    }
-    let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by
-        .get_or_insert_with(HashMap::new)
-        .entry(key)
-        .or_insert((0, 0, 0));
-    e.0 += 1;
-    e.1 += us;
-    e.2 = e.2.max(us);
-}
 
 /// The upper bounds (microseconds) of the buckets the timing run sorts
 /// commands into by their time on the card, for each command's first word:
@@ -310,13 +251,6 @@ static COMMAND_SPREAD: Mutex<Option<HashMap<String, Spread>>> = Mutex::new(None)
 /// whether it was logged (`VICTORY_GPU_TIMING_SAMPLES=1`).
 static COMMAND_SAMPLES: Mutex<Option<HashMap<String, (String, bool)>>> = Mutex::new(None);
 
-/// Whether the timing run logs, once, one whole note of each of the kinds
-/// of command it lists (`VICTORY_GPU_TIMING_SAMPLES=1`).
-pub(crate) fn timing_samples() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMING_SAMPLES").is_some_and(|v| v == "1"))
-}
-
 /// The kinds of command the timing run lists by name in each line
 /// (`VICTORY_GPU_TIMING_TOP`; 40).
 fn timing_top() -> usize {
@@ -327,48 +261,6 @@ fn timing_top() -> usize {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(40)
     })
-}
-
-/// What a command's note is summed under: its pipeline (`[compute ...]`,
-/// `[mesh ..., pixel ...]`) with the command's first word, or without a
-/// pipeline its first two words.
-fn command_key(op: &str) -> String {
-    let head = op.split(" | ").next().unwrap_or(op);
-    let word = head.split(' ').next().unwrap_or("");
-    match (head.find('['), head.find(']')) {
-        (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
-        _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
-    }
-}
-
-/// The card was waited for `us` for a submission; `what` names it if it is
-/// the longest since the last line.
-pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
-    let (n, t) = match us {
-        0..2_000 => (C::CardUnder2, C::CardUnder2Us),
-        2_000..8_000 => (C::Card2To8, C::Card2To8Us),
-        8_000..32_000 => (C::Card8To32, C::Card8To32Us),
-        _ => (C::CardOver32, C::CardOver32Us),
-    };
-    add(n, 1);
-    add(t, us);
-    // Every submission is named (some forty a frame): the same lists run
-    // every frame, and the eight longest waits of a line were one list
-    // eight times.
-    let text = what();
-    {
-        let mut by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by
-            .get_or_insert_with(HashMap::new)
-            .entry(text.clone())
-            .or_insert((0, 0));
-        e.0 += 1;
-        e.1 += us;
-    }
-    let mut longest = LONGEST.lock().unwrap_or_else(|e| e.into_inner());
-    if us > longest.0 {
-        *longest = (us, text);
-    }
 }
 
 /// Whether an experiment on barriers is on (`VICTORY_BARRIER_TEST`): bit 0
@@ -390,30 +282,6 @@ pub(crate) fn barrier_test() -> u8 {
 /// Per range compared after a submission (start, length): times, and the
 /// bytes of it written back to the title.
 static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
-
-/// `len` bytes at `src` were compared after a submission and `written` of
-/// them put back into title memory.
-pub(crate) fn compared(src: usize, len: usize, written: usize) {
-    let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0));
-    e.0 += 1;
-    e.1 += written as u64;
-}
-
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0, 0, kind));
-    e.0 += 1;
-    e.1 += len as u64;
-    e.2 += us;
-}
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
 /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
@@ -554,36 +422,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
 #[global_allocator]
 static HEAP: Counting = Counting;
-
-#[cfg(test)]
-mod command_tests {
-    /// Commands are summed by pipeline and first word; those without a
-    /// pipeline by their first two words.
-    #[test]
-    fn commands_are_named_by_their_pipeline() {
-        use super::command_key;
-        assert_eq!(
-            command_key(
-                "dispatch 182x1x1 [compute 24f989b98dcb03f0] | 24f989b98dcb03f0: u4=0xa6b080 [heap 341380: x]"
-            ),
-            "dispatch [compute 24f989b98dcb03f0]"
-        );
-        assert_eq!(
-            command_key(
-                "indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] | t"
-            ),
-            "indirect [mesh 0750cb2d975c7563, pixel 085d374c5a795549]"
-        );
-        assert_eq!(
-            command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"),
-            "texture upload"
-        );
-        assert_eq!(
-            command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"),
-            "alias copy"
-        );
-    }
-}
 
 #[cfg(test)]
 mod own_tests {
@@ -927,7 +765,6 @@ fn now_us() -> u64 {
 /// ([`now_us`]), and whether a list call and a submission followed that
 /// present yet.
 static PRESENTED_AT: AtomicU64 = AtomicU64::new(0);
-static SUBMITTED_AT: AtomicU64 = AtomicU64::new(0);
 static RECORDED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SUBMITTED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -965,35 +802,8 @@ thread_local! {
     static UNSENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-fn thread_id() -> u32 {
-    // SAFETY: a plain query.
-    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
-}
-
 fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
-}
-
-/// This thread's processor time so far (user, kernel), in microseconds.
-fn thread_times() -> (u64, u64) {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own thread and four valid out pointers.
-    unsafe {
-        GetThreadTimes(
-            GetCurrentThread(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    (micros(user), micros(kernel))
 }
 
 /// The process's processor time so far (user, kernel), in microseconds.
@@ -1016,103 +826,6 @@ fn process_times() -> (u64, u64) {
         )
     };
     (micros(user), micros(kernel))
-}
-
-fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
-    let at = match all.iter().position(|s| s.0 == id) {
-        Some(at) => at,
-        None => {
-            all.push((id, Submitter::default()));
-            all.len() - 1
-        }
-    };
-    &mut all[at].1
-}
-
-/// A list call on this thread that began at `started` has returned.
-pub(crate) fn recorded(started: std::time::Instant) {
-    let ns = started.elapsed().as_nanos() as u64;
-    add(C::RecordCalls, 1);
-    add(C::RecordNs, ns);
-    crate::framelog::add(crate::framelog::T::RecordCalls, 1);
-    crate::framelog::add(crate::framelog::T::RecordNs, ns);
-    crate::framelog::here(crate::framelog::H::RecordNs, ns);
-    if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
-        let began = now_us().saturating_sub(ns / 1000);
-        add(
-            C::UntilRecordUs,
-            began.saturating_sub(PRESENTED_AT.load(Relaxed)),
-        );
-    }
-    OURS.with(|o| o.set(o.get() + ns));
-    let (unsent, calls) = UNSENT.with(|u| u.get());
-    let (unsent, calls) = (unsent + ns, calls + 1);
-    // By thread, a couple of milliseconds at a time.
-    if unsent < 2_000_000 {
-        UNSENT.with(|u| u.set((unsent, calls)));
-        return;
-    }
-    UNSENT.with(|u| u.set((0, 0)));
-    if crate::framelog::on() {
-        crate::framelog::add(crate::framelog::T::RecordLooks, 1);
-        if crate::framelog::on_slow_core() {
-            crate::framelog::add(crate::framelog::T::RecordSlow, 1);
-        }
-    }
-    let id = thread_id();
-    let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
-    match all.iter_mut().find(|r| r.0 == id) {
-        Some(r) => (r.1, r.2) = (r.1 + unsent, r.2 + calls),
-        None => all.push((id, unsent, calls)),
-    }
-}
-
-/// A submission is called on this thread (before it waits for the
-/// submission lock).
-pub(crate) fn submission_begins() {
-    let now = now_us();
-    if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
-        add(
-            C::UntilSubmitUs,
-            now.saturating_sub(PRESENTED_AT.load(Relaxed)),
-        );
-    }
-    let (user, kernel) = thread_times();
-    ENTERED.with(|e| e.set((user, kernel)));
-    let ours = OURS.with(|o| o.replace(0));
-    if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
-        let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
-        let s = submitter(&mut all, thread_id());
-        s.between += now.saturating_sub(left);
-        s.between_user += user.saturating_sub(u);
-        s.between_kernel += kernel.saturating_sub(k);
-        s.between_ours += ours;
-    }
-}
-
-/// The submission returns; it waited `lock` microseconds for the
-/// submission lock.
-pub(crate) fn submission_ends(lock: u64) {
-    let now = now_us();
-    SUBMITTED_AT.store(now, Relaxed);
-    let (user, kernel) = thread_times();
-    let (u, k) = ENTERED.with(|e| e.get());
-    LEFT.with(|l| l.set(Some((now, user, kernel))));
-    OURS.with(|o| o.set(0));
-    let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let s = submitter(&mut all, thread_id());
-    s.submissions += 1;
-    s.lock += lock;
-    s.inside_user += user.saturating_sub(u);
-    s.inside_kernel += kernel.saturating_sub(k);
-}
-
-/// The title calls its present (before our own copy to the window runs).
-pub(crate) fn present_begins() {
-    add(
-        C::TailUs,
-        now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)),
-    );
 }
 
 /// A frame was presented.

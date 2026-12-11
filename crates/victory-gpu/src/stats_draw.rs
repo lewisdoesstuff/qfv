@@ -34,8 +34,6 @@ pub(crate) const GRAPH_H: u32 = 24;
 pub(crate) const WIDTH_D: u32 = 2 * PAD + COLS * 6 - 1;
 /// Frames the graph shows: a dot a frame, across the text's width.
 pub(crate) const SAMPLES: usize = (COLS * 6 - 1) as usize;
-/// Buffers kept at most; a frame finding all in flight draws nothing.
-const MOST_SLOTS: usize = 16;
 
 /// Palette indices (the text ones are `stats`'s).
 const BG: u8 = 0;
@@ -428,29 +426,10 @@ pub(crate) struct Frame {
     text_ns: u64,
 }
 
-/// A buffer the card copies the box from.
-struct Slot {
-    buffer: ID3D12Resource,
-    data: *mut u8,
-    size: usize,
-    /// The submission this was last copied in (0: none, or waited for);
-    /// the buffer is written again once that one has finished.
-    flown: u64,
-    /// The snapshot (`SnapCell::generation`) whose text it holds.
-    generation: Option<u32>,
-}
-
-// SAFETY: a free-threaded D3D12 buffer and the pointer to its mapping, used
-// by the one thread that presents.
-unsafe impl Send for Slot {}
-
 /// The overlay's state: kept by the presenter, used by the thread that
 /// presents, so nothing here is locked.
 #[derive(Default)]
 pub(crate) struct Overlay {
-    slots: Vec<Slot>,
-    /// Buffers of another shape, let go once they have been read.
-    stale: Vec<Slot>,
     shape: Option<Shape>,
     /// The text: its lines, its dots, and what it was made from.
     lines: Vec<Line>,
@@ -487,9 +466,7 @@ impl Overlay {
     }
 
     /// Makes this frame's box: its shape and place in the frame, and the
-    /// text again for a new snapshot of the numbers. Drops the stale buffers
-    /// no flight reads (`finished`: the last submission the card finished;
-    /// `u64::MAX` when nothing is in the air). Writes nothing into a buffer:
+    /// text again for a new snapshot of the numbers. Writes nothing into a buffer:
     /// [`Overlay::fill`] does that, into `Frame::placed::size` bytes. None if
     /// the format is not ours or the box does not fit the frame.
     pub(crate) fn place(
@@ -497,7 +474,7 @@ impl Overlay {
         source: &Source,
         config: &Config,
         (width, height, format): (u32, u32, DXGI_FORMAT),
-        finished: u64,
+        _finished: u64,
     ) -> Option<Frame> {
         let began = Instant::now();
         let bpp = crate::fpsbox::pixel_bytes(format)?;
@@ -508,7 +485,6 @@ impl Overlay {
             .as_ref()
             .is_none_or(|s| s.key != (level | if config.ab { 0x80 } else { 0 }, scale, format.0))
         {
-            self.stale.append(&mut self.slots);
             self.shape = Some(Shape::with_ab(level, config.ab, scale, format, bpp));
             self.built = None;
             self.static_built = None;
@@ -523,7 +499,6 @@ impl Overlay {
                 0,
             );
         }
-        self.stale.retain(|s| s.flown > finished);
         let shape = self.shape.as_ref()?;
         let (x, y) = shape.layout.origin(config.corner, width, height)?;
         // The text, again for a new snapshot of the numbers.
@@ -619,94 +594,6 @@ impl Overlay {
             .overlay_text_ns
             .fetch_add(frame.text_ns + fill_text_ns, Relaxed);
         source.overlay_frames.fetch_add(1, Relaxed);
-    }
-
-    /// Notes the frame's length ([`Overlay::note`]) and records the overlay's
-    /// copy onto `back` (a frame of `width` by `height` pixels of `format`,
-    /// which `list` holds as a copy's destination). `make` makes a buffer of
-    /// a size, mapped; `finished` is the last submission the card finished.
-    /// Returns the buffer used: hand it to [`Overlay::sent`] with the
-    /// submission the list goes in. None if nothing was drawn (the format
-    /// is not ours, the frame too small, no buffer free).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw(
-        &mut self,
-        source: &Source,
-        config: &Config,
-        make: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, *mut u8)>,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        (width, height, format): (u32, u32, DXGI_FORMAT),
-        finished: u64,
-    ) -> Option<usize> {
-        let frame = self.place(source, config, (width, height, format), finished)?;
-        let placed = frame.placed;
-        // A buffer no flight in the air reads.
-        let index = match self.slots.iter().position(|s| s.flown <= finished) {
-            Some(i) => i,
-            None if self.slots.len() < MOST_SLOTS => {
-                let (buffer, data) = make(placed.size as u64)?;
-                self.slots.push(Slot {
-                    buffer,
-                    data,
-                    size: placed.size,
-                    flown: 0,
-                    generation: None,
-                });
-                self.slots.len() - 1
-            }
-            None => return None,
-        };
-        let (data, size, held) = {
-            let s = &self.slots[index];
-            (s.data, s.size, s.generation)
-        };
-        // SAFETY: the buffer's own mapped bytes, `size` of them; no flight in
-        // the air reads it (`flown <= finished`), and this is the only thread
-        // that writes it.
-        let out = unsafe { std::slice::from_raw_parts_mut(data, size) };
-        let text_ns = self.fill(source, out, held);
-        self.slots[index].generation = self.built;
-        let buffer = &self.slots[index].buffer;
-        // SAFETY: an open list; the back buffer is a copy's destination in it
-        // and the box lies inside it; our buffer holds `pitch * height` bytes
-        // and is kept until the copy has run (`flown`).
-        unsafe {
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: placed.width,
-                            Height: placed.height,
-                            Depth: 1,
-                            RowPitch: placed.pitch as u32,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
-            list.CopyTextureRegion(&to, placed.x, placed.y, 0, &from, None);
-        }
-        Overlay::count(source, &frame, text_ns);
-        Some(index)
-    }
-
-    /// The list that [`Overlay::draw`] recorded into went in submission
-    /// `flown` (0 if it ran and was waited for).
-    pub(crate) fn sent(&mut self, slot: usize, flown: u64) {
-        if let Some(s) = self.slots.get_mut(slot) {
-            s.flown = flown;
-        }
     }
 }
 

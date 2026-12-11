@@ -136,30 +136,6 @@ impl Stamps {
         self.piece(page)
             .map_or(0, |p| p[page % PIECE_BLOCKS].load(Ordering::Acquire))
     }
-
-    /// Whether no page of `first..first + taken.len()` was found written
-    /// after the asking `taken` holds for it.
-    pub(super) fn none_after(&self, first: usize, taken: &[u64]) -> bool {
-        let mut page = first;
-        let end = first + taken.len();
-        while page < end {
-            let stop = ((page / PIECE_BLOCKS + 1) * PIECE_BLOCKS).min(end);
-            if let Some(p) = self.piece(page) {
-                let from = page % PIECE_BLOCKS;
-                let stamps = &p[from..from + (stop - page)];
-                let mine = &taken[page - first..stop - first];
-                if stamps
-                    .iter()
-                    .zip(mine)
-                    .any(|(s, &t)| s.load(Ordering::Acquire) > t)
-                {
-                    return false;
-                }
-            }
-            page = stop;
-        }
-        true
-    }
 }
 
 /// A block set whose changes are mirrored in [`STATES`] (bit `BIT`).
@@ -270,32 +246,6 @@ pub(super) fn line() {
         tracing::info!(
             "page tracker: state bytes verified at {askings} askings ({blocks} blocks): {wrong} disagreed with the guards' sets"
         );
-    }
-}
-
-#[cfg(test)]
-mod stamp_tests {
-    use super::*;
-
-    #[test]
-    fn serial_stamps_answer_as_the_tree_would() {
-        // A page near the end of a piece and the next piece's first pages.
-        let base = 7 * PIECE_BLOCKS + PIECE_BLOCKS - 2;
-        let taken = [5u64, 5, 5, 5];
-        assert!(STAMPS.none_after(base, &taken), "never written");
-        STAMPS.raise(base + 1, 5);
-        assert!(
-            STAMPS.none_after(base, &taken),
-            "written at the asking taken"
-        );
-        STAMPS.raise(base + 2, 6);
-        assert!(
-            !STAMPS.none_after(base, &taken),
-            "written after, in the next piece"
-        );
-        assert!(STAMPS.none_after(base, &taken[..2]), "outside the range");
-        STAMPS.raise(base + 2, 3);
-        assert_eq!(STAMPS.get(base + 2), 6, "never lowered");
     }
 }
 

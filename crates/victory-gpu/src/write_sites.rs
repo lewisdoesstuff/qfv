@@ -566,30 +566,6 @@ fn end_sample() -> (u64, u64, u64, f64) {
 /// Bytes per 64 KiB page since the last drain: copied into host copies
 /// (preparing), compared after submissions (copying back).
 static COSTS: Mutex<Option<HashMap<usize, [u64; 2]>>> = Mutex::new(None);
-fn cost(from: usize, to: usize, which: usize) {
-    if !on() || from >= to {
-        return;
-    }
-    {
-        let mut c = COSTS.lock().unwrap_or_else(|e| e.into_inner());
-        let c = c.get_or_insert_with(HashMap::new);
-        for page in from / PAGE..to.div_ceil(PAGE) {
-            let bytes = ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
-            c.entry(page).or_default()[which] += bytes as u64;
-        }
-    }
-}
-
-/// Title memory `[from, to)` was copied into its host copy.
-pub(crate) fn copied(from: usize, to: usize) {
-    cost(from, to, 0);
-}
-
-/// Title memory `[from, to)` was compared after a submission (its copy's
-/// bytes against the snapshot).
-pub(crate) fn compared(from: usize, to: usize) {
-    cost(from, to, 1);
-}
 
 /// What to sample: the 64 KiB pages copied in `agg` that no title code
 /// was seen writing (no writer, or only kernel writes: ours), outside the
@@ -600,13 +576,6 @@ pub(crate) fn compared(from: usize, to: usize) {
 /// kept (address, frames) to be logged at the next present.
 static PREFERRED: Mutex<(BTreeSet<usize>, Vec<(usize, [usize; DEPTH])>)> =
     Mutex::new((BTreeSet::new(), Vec::new()));
-
-/// `[from, to)` is a texture changed by a writer the known-write feed does
-/// not know: its pages are sampled first.
-pub(crate) fn prefer(from: usize, to: usize) {
-    let mut p = PREFERRED.lock().unwrap_or_else(|e| e.into_inner());
-    p.0.extend(from / PAGE..to.div_ceil(PAGE));
-}
 
 /// Logs the faults kept on preferred pages since the last call (from
 /// [`frame`]), each with its instruction and callers.

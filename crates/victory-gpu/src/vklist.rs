@@ -6342,7 +6342,6 @@ mod tests {
             host: host_shader(dxil, user_data, srvs, uavs),
             used: Vec::new(),
             stores: true,
-            computed: Default::default(),
         }
     }
 
@@ -7145,7 +7144,6 @@ mod tests {
                 host,
                 used: Vec::new(),
                 stores: true,
-                computed: Default::default(),
             },
         );
         let pso = compute_pso(&container);
@@ -7756,7 +7754,6 @@ mod tests {
             },
             used: Vec::new(),
             stores: true,
-            computed: Default::default(),
         }
     }
 
@@ -8927,7 +8924,6 @@ mod tests {
                 host,
                 used: used_list.clone(),
                 stores: true,
-                computed: Default::default(),
             };
             let f = StageFacts::of(&t);
             assert_eq!(f.uses_memory, uses_memory(&t.host), "host {i}");

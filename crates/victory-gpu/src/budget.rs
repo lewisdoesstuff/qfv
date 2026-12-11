@@ -31,131 +31,20 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// The steps timed (span kinds). The order is the report's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub(crate) enum K {
-    // The submitting thread (`Host::submit`, `Host::settle`).
-    Submit = 1,
-    SubmitLock,
-    LateBlocked,
-    Sweep,
-    MakeWaiting,
-    AskOnce,
-    Deferred,
-    StepCopy,
-    StepRun,
-    StepGpuWrite,
-    StepTexture,
-    // Inside run_deferred's umbrella (cpath 11-28, 704: ~6 ms a frame had no
-    // span): refreshes noted into the batch, and the final flush.
-    StepRefresh,
-    DeferredFlush,
-    AskAhead,
-    Refresh,
-    Snapshots,
-    CardBefore,
-    Execute,
-    Declared,
-    SettleWait,
-    SettleBack,
-    SettleLand,
-    RelayWait,
-    Present,
-    // The recording threads (list calls).
-    Bind,
-    Tables,
-    HeapBuffers,
-    HeapTextures,
-    MemoryReady,
-    PipelineLookup,
-    RecordRefresh,
-    EnsureState,
-    Note,
-    ListClose,
-    ListReset,
-    // Inside Shadow::update on submit (C3-hybrid probe, cpath/C3-HYBRID.md).
-    ShadowPending,
-    ShadowLight,
-    ShadowMemo,
-    ShadowAsk,
-    ShadowStale,
-    ShadowWhole,
-    BatchBrought,
-    // Inside the heap sync (descriptor::sync_heaps, its thread).
-    SyncRead,
-    SyncCompare,
-    SyncMirror,
-    SyncCatchUp,
-    SyncPass,
-    // Inside HostHeap::mirror_locked, for the heap sync's records only.
-    MirSlotLock,
-    MirViewAt,
-    MirNull,
-    MirNoteBuffer,
-    MirWaiting,
-    MirMake,
-    MirKeep,
-    MirUnmake,
-    // Inside the title copy and fill steps (run_deferred).
-    CopyFlush,
-    CopyCurrent,
-    CopyHold,
-    CopyDiag,
-    CopyMove,
-    CopyWrote,
-    FillMove,
-    // Inside `submit`, what had no span (cpath, SUBMIT-BUDGET #4).
-    SubPrelude,
-    SubQueueOrder,
-    SubDiag,
-    SubDrop,
-    // Anywhere.
-    TexRefresh,
-    WideJob,
-    WideOwn,
-    WideTail,
-    // `card_before` and the relay's main-queue fetch, apart.
-    CardOrderLock,
-    CardWorkLock,
-    CardExecute,
-    RelayOrderHeld,
-    // Inside `submit` (`local/subspan`): `late_blocked`'s parts, and what
-    // had no span of its own.
-    LateReads,
-    FillAhead,
-    LateMerge,
-    SyncHeaps,
-    Preparing,
-    AskOnceSpans,
-    AfterExecute,
-    // Inside `stale_under_flights`'s merge (`Shadow::merge_under_writes`).
-    MergeAsk,
-    MergeCompare,
-    MergeNote,
     // Inside `watch::guard` (inplace, after cpath's 635: ~74 us a call).
-    GuardAll,
+    GuardAll = 1,
     GuardLock,
     GuardClean,
     GuardWalk,
     GuardProtect,
     GuardAliases,
-    // Inside `State::tables` (R2.4b sizing, cpath 11-28).
-    TabKey,
-    TabHit,
-    TabFill,
-    TabFillPlace,
-    TabFillReadable,
-    TabEntry,
-    TabRecord,
-    TabRecordPlace,
-    TabRecordReadable,
-    TabRecordKey,
-    TabRecordHit,
-    TabEntryViews,
     Kinds,
 }
 
@@ -163,108 +52,12 @@ const KINDS: usize = K::Kinds as usize;
 
 const NAMES: [&str; KINDS] = [
     "-",
-    "submit (all)",
-    "submit: waiting for the submission lock",
-    "submit: is a flight's write read? (late_blocked, stale_under_flights)",
-    "submit: sweep of idle objects",
-    "submit: slots waiting for textures (make_waiting)",
-    "submit: one write-watch asking (ask_once)",
-    "submit: the lists' steps (run_deferred, all)",
-    "step: title copies and fills",
-    "step: work run on title memory",
-    "step: ranges shaders write (snapshots)",
-    "step: texture staging refresh",
-    "step: refresh noted into the batch (batch.add)",
-    "submit: the lists' steps' final refresh flush (batch.flush, wide)",
-    "refresh: write-watch asking ahead",
-    "refresh: buffer copies brought up to date",
-    "submit: snapshots taken (take_snapshots)",
-    "submit: copies in the card's memory (card_before)",
-    "submit: ExecuteCommandLists and Signal",
-    "submit: declared writes",
-    "settle: waiting for the card",
-    "settle: copy-back (card_back, hand_back)",
-    "settle: landing (read-backs, bottom-of-pipe writes, fences)",
-    "relay: waiting",
-    "present (all)",
-    "record: bind (root signature, pipeline, user data, views)",
-    "record: descriptor tables",
-    "record: heap buffer views",
-    "record: heap textures",
-    "record: title memory by address",
-    "record: pipeline lookup",
-    "record: buffer refresh noted (Shadow::refresh)",
-    "record: resource states (barriers)",
-    "record: device-removed note (DRED marker)",
-    "record: list close",
-    "record: list reset",
-    "update: ranges shaders write, filtered (pending)",
-    "update: light check (journal: nothing_new + refresh_check)",
-    "update: memo check (current)",
-    "update: what was written asked (writes_memo)",
-    "update: stale pages stored (copy_stale: copy or merge)",
-    "update: whole range stored (not watched)",
-    "batch: copied ranges kept (brought)",
-    "heap sync: changed pages read (read_into)",
-    "heap sync: records compared with those last seen",
-    "heap sync: new records mirrored (host views made)",
-    "heap sync: the worker's catch-up (VICTORY_SYNC_THREAD)",
-    "heap sync: a pass of its thread (VICTORY_SYNC_THREAD)",
-    "sync mirror: the slot's lock waited for",
-    "sync mirror: the view looked up (key_of, view_at)",
-    "sync mirror: not a view, slot made null",
-    "sync mirror: buffer bookkeeping (note_buffer, stale slots found)",
-    "sync mirror: a texture waiting for its host copy (wait_for)",
-    "sync mirror: the host view made (make, null_for)",
-    "sync mirror: kind, kept resource and key noted",
-    "sync mirror: stale slots made null (unmake)",
-    "title copy: refreshes before it done (flush)",
-    "title copy: copies kept current cut (textures, bulk, current.retain)",
-    "copy or fill: held behind flights? (hold)",
-    "copy or fill: diagnostics only (fill_check, backreads)",
-    "title copy: bytes moved (copy_mapped)",
-    "title copy: the journal told (watch::wrote)",
-    "fill: bytes moved (copy_fill)",
-    "submit: preludes of the lists (clamps, states)",
-    "submit: after card_before, before ExecuteCommandLists",
-    "submit: diagnostics only (copystat submission begins/ends)",
-    "submit: the batch and lists let go",
-    "texture refresh (detiling)",
-    "wide job (helper threads)",
-    "wide: the caller's own share of the jobs (wide_run_own)",
-    "wide: the caller waiting for the helpers' last jobs (wide_run_own)",
-    "card_before: waiting for the queue order lock",
-    "card_before: waiting for the card work lock",
-    "card_before: ExecuteCommandLists of the sends",
-    "relay: queue order held for a main-queue fetch",
-    "late_blocked: the steps that read what flights write (blocked_by)",
-    "late_blocked: fills read ahead noted (fill_ahead::read_many)",
-    "late_blocked: title bytes merged under flights (stale_under_flights)",
-    "submit: descriptor heaps synced (sync_heaps)",
-    "submit: ranges shaders write counted (shadow::preparing)",
-    "submit: ranges for the one asking gathered",
-    "submit: after ExecuteCommandLists (flight noted, declared writes, copystat)",
-    "merge under flights: what the title wrote (watch::writes)",
-    "merge under flights: title memory read and compared",
-    "merge under flights: changed runs noted for the card",
     "guards: all of an asking (watch::guard)",
     "guards: waiting for the guards' lock",
     "guards: the range's clean blocks listed",
     "guards: the walk over the range's blocks (protect included)",
     "guards: made read-only again (VirtualProtect)",
     "guards: aliases of the blocks taken",
-    "tables: records read, hashed and looked up in the list's cache (fresh_tables)",
-    "tables: a list-cache hit's tail (constants again, views readable)",
-    "tables: made in dynamic slots (all of it)",
-    "tables, made: constants placed (placed)",
-    "tables, made: views made readable",
-    "tables: read at title slots without R2.4 (table_entry)",
-    "tables, R2.4: bound at title slots (record_table, all of it)",
-    "tables, R2.4: constants placed (placed)",
-    "tables, R2.4: views made readable",
-    "tables, R2.4: records read and hashed for the list's cache",
-    "tables, R2.4: a list-cache hit's tail (constants again, views readable)",
-    "tables: read at title slots through the record map (readable only)",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).
@@ -384,16 +177,6 @@ impl Drop for Span {
 /// The tag bit of a list call (its `list.rs` line below it).
 const LINE_TAG: u16 = 0x8000;
 
-/// A title list call that came through `list.rs` line `line`; timed until
-/// the guard is dropped.
-#[inline]
-pub(crate) fn list_call(line: u32) -> Option<Span> {
-    if !on() {
-        return None;
-    }
-    Some(begin(LINE_TAG | (line as u16 & !LINE_TAG)))
-}
-
 /// List-call time by line (nanoseconds, calls), all threads, since the
 /// last report.
 static LINES: Mutex<Option<HashMap<u16, (u64, u64)>>> = Mutex::new(None);
@@ -452,114 +235,14 @@ fn list_call_ended(line: u16, started: Instant, ns: u64) {
 // ---------------------------------------------------------------------------
 // The card's busy time (each fence value of our queue, in order).
 
-/// What a submission was: the title's lists sent ahead, our present's copy
-/// sent ahead, or a submission waited for at once.
-#[derive(Clone, Copy)]
-pub(crate) enum G {
-    Late = 0,
-    Own = 1,
-    Sync = 2,
-}
-
 /// Microseconds the card was busy by [`G`], submissions by [`G`], and the
 /// microseconds from a send to the card starting it (queued behind
 /// earlier work) summed.
 static CARD: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-struct Sent {
-    fence: Option<windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
-    line: std::collections::VecDeque<(u64, u64, G)>,
-}
-
-// SAFETY: a free-threaded fence behind a lock.
-unsafe impl Send for Sent {}
-
-static SENT: Mutex<Sent> = Mutex::new(Sent {
-    fence: None,
-    line: std::collections::VecDeque::new(),
-});
-static SENT_MOVED: Condvar = Condvar::new();
-
-/// Our queue was told to signal `fence` to `value` behind work of kind
-/// `what` (just after `ExecuteCommandLists`).
-pub(crate) fn card_sent(
-    fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
-    value: u64,
-    what: G,
-) {
-    if !on() {
-        return;
-    }
-    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-    if sent.fence.is_none() {
-        sent.fence = Some(fence.clone());
-        let _ = std::thread::Builder::new()
-            .name("victory-budget-card".into())
-            .spawn(card_watch);
-    }
-    sent.line.push_back((value, now_us(), what));
-    SENT_MOVED.notify_one();
-}
-
-fn card_watch() {
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        return;
-    };
-    let mut last_done = 0u64;
-    loop {
-        let (fence, (value, sent_at, what)) = {
-            let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(next) = sent.line.pop_front() {
-                    break (sent.fence.clone(), next);
-                }
-                sent = SENT_MOVED.wait(sent).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(fence) = fence else { continue };
-        // SAFETY: the queue's fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok()
-            {
-                WaitForSingleObject(event, 5000);
-            }
-        }
-        let done = now_us();
-        let start = sent_at.max(last_done);
-        CARD[what as usize].fetch_add(done.saturating_sub(start), Relaxed);
-        CARD[3 + what as usize].fetch_add(1, Relaxed);
-        CARD[6].fetch_add(start.saturating_sub(sent_at), Relaxed);
-        last_done = done;
-        if trace_on() {
-            push(Ev {
-                thread: CARD_THREAD,
-                kind: CARD_KIND + what as u16,
-                at: start,
-                us: done.saturating_sub(start) as u32,
-            });
-        }
-    }
-}
-
 thread_local! {
     /// The next submission on this thread is our present's copy.
     static OWN_NEXT: Cell<bool> = const { Cell::new(false) };
-}
-
-/// The next submission sent ahead on this thread is our present's copy.
-pub(crate) fn next_is_own() {
-    OWN_NEXT.with(|o| o.set(true));
-}
-
-/// What a submission sent ahead is: [`G::Own`] after [`next_is_own`].
-pub(crate) fn late_kind() -> G {
-    if OWN_NEXT.with(|o| o.replace(false)) {
-        G::Own
-    } else {
-        G::Late
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1787,13 +1470,13 @@ mod tests {
             });
             push(Ev {
                 thread: me,
-                kind: K::Submit as u16,
+                kind: K::GuardAll as u16,
                 at: now + f + 1_000,
                 us: 40_000,
             });
             push(Ev {
                 thread: me,
-                kind: K::SettleWait as u16,
+                kind: K::GuardLock as u16,
                 at: now + f + 20_000,
                 us: 15_000,
             });
@@ -1819,7 +1502,7 @@ mod tests {
             .path();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
-            text.contains("\"name\":\"settle: waiting for the card\""),
+            text.contains("\"name\":\"guards: waiting for the guards' lock\""),
             "{text}"
         );
         assert!(text.contains("\"ph\":\"i\""));

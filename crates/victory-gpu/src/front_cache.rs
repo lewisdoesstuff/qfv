@@ -24,23 +24,6 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_FRONT_CACHE", on)
 }
 
-/// `VICTORY_KEEP_COPY` (toggled!, on by default; `=0` off; reaudit 12-01,
-/// Neon's trace review #3): a scratch vector the caller keeps
-/// ([`Scratch::keep`]) is handed over as an exact-size copy, and the
-/// vector itself, with its room, goes back to the pool. Before, the vector
-/// itself was kept, so the pool's next take started from nothing and grew
-/// again. Run 1040 (in-run A/B at the house, 4 clean cycles): scratch made
-/// per take 14% -> under 0.1%, wall +0.1 +-0.3, process thread-ms +2.0
-/// +-2.8 (both null); landed under the submit-cuts rule (correct, not
-/// worse, picture clean).
-pub(crate) fn keep_copy() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_KEEP_COPY.with(Cell::get) {
-        return on;
-    }
-    crate::toggled!("VICTORY_KEEP_COPY", on)
-}
-
 #[cfg(test)]
 thread_local! {
     /// Tests: [`keep_copy`] as set here, on this thread.
@@ -57,8 +40,6 @@ pub(crate) const SHAPE_HIT: usize = 0;
 pub(crate) const SHAPE_MISS: usize = 1;
 pub(crate) const SLOT_HIT: usize = 2;
 pub(crate) const SLOT_MISS: usize = 3;
-pub(crate) const SCRATCH_REUSED: usize = 4;
-pub(crate) const SCRATCH_MADE: usize = 5;
 /// `descriptor::words_for`'s table entries: found in the thread's memo
 /// (`VICTORY_ENTRY_MEMO`), or looked up under the views' lock.
 pub(crate) const ENTRY_HIT: usize = 6;
@@ -201,11 +182,6 @@ pub(crate) fn heap_put(generation: u64, start: u64, end: u64, at: usize) {
     LAST_HEAP.with(|l| l.set((generation, start, end, at)));
 }
 
-/// P4: per-thread pools of scratch vectors, one pool a type; a call takes
-/// its own vector (nested or reentrant calls each take another) and gives
-/// it back emptied.
-pub(crate) type Pool<T> = std::thread::LocalKey<RefCell<Vec<Vec<T>>>>;
-
 thread_local! {
     /// `State::tables`: the tables made afresh.
     pub(crate) static FRESH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
@@ -220,94 +196,6 @@ thread_local! {
     /// into the call's used-resource list, never kept past the call.
     pub(crate) static USED: RefCell<Vec<Vec<*const victory_shader::UsedResource>>> =
         const { RefCell::new(Vec::new()) };
-}
-
-/// A scratch vector that goes back to its pool when dropped (with the
-/// switch on), on every way out of the code that took it.
-pub(crate) struct Scratch<T: 'static> {
-    v: Vec<T>,
-    pool: Option<&'static Pool<T>>,
-}
-
-/// A scratch vector from `pool` when `on`, else a new one as before.
-pub(crate) fn scratch<T>(on: bool, pool: &'static Pool<T>) -> Scratch<T> {
-    if on {
-        Scratch {
-            v: take(pool),
-            pool: Some(pool),
-        }
-    } else {
-        Scratch {
-            v: Vec::new(),
-            pool: None,
-        }
-    }
-}
-
-impl<T> Scratch<T> {
-    /// The vector itself, kept by the caller (an emptied one goes back);
-    /// with [`keep_copy`], from a pool, an exact-size copy, and the vector
-    /// with its room goes back.
-    pub(crate) fn keep(&mut self) -> Vec<T>
-    where
-        T: Clone,
-    {
-        if self.pool.is_some() && keep_copy() {
-            return self.v.as_slice().to_vec();
-        }
-        std::mem::take(&mut self.v)
-    }
-}
-
-impl<T> std::ops::Deref for Scratch<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Vec<T> {
-        &self.v
-    }
-}
-
-impl<T> std::ops::DerefMut for Scratch<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.v
-    }
-}
-
-impl<T> Drop for Scratch<T> {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool {
-            give(pool, std::mem::take(&mut self.v));
-        }
-    }
-}
-
-/// Takes a scratch vector from `pool` (empty, with room left from before
-/// when one was given back).
-pub(crate) fn take<T>(pool: &'static std::thread::LocalKey<RefCell<Vec<Vec<T>>>>) -> Vec<T> {
-    match pool.with(|p| p.borrow_mut().pop()) {
-        Some(v) => {
-            count(SCRATCH_REUSED);
-            v
-        }
-        None => {
-            count(SCRATCH_MADE);
-            Vec::new()
-        }
-    }
-}
-
-/// Gives `v` back to `pool`, emptied. A pool keeps at most 8 vectors, and
-/// none past 64 KiB, so one odd draw does not pin memory.
-pub(crate) fn give<T>(pool: &'static std::thread::LocalKey<RefCell<Vec<Vec<T>>>>, mut v: Vec<T>) {
-    if v.capacity() == 0 || v.capacity() * std::mem::size_of::<T>() > 64 << 10 {
-        return;
-    }
-    v.clear();
-    pool.with(|p| {
-        let mut p = p.borrow_mut();
-        if p.len() < 8 {
-            p.push(v);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -351,29 +239,6 @@ mod tests {
         assert_eq!(shape_hash(&a), shape_hash(&(false, [1; 14], [2; 14])));
     }
 
-    /// With `VICTORY_KEEP_COPY`, a kept scratch vector is a copy of the
-    /// same items, and the pool's next take has the room back; without it,
-    /// the vector itself is kept.
-    #[test]
-    fn a_kept_vector_is_copied_and_its_room_stays() {
-        for copy in [true, false] {
-            TEST_KEEP_COPY.with(|t| t.set(Some(copy)));
-            let kept = {
-                let mut s = scratch(true, &NUMBERS);
-                s.extend(0..100u32);
-                s.keep()
-            };
-            assert_eq!(kept, (0..100).collect::<Vec<_>>());
-            let again = scratch(true, &NUMBERS);
-            assert!(again.is_empty());
-            if copy {
-                assert_eq!(kept.capacity(), 100);
-                assert!(again.capacity() >= 100);
-            }
-        }
-        TEST_KEEP_COPY.with(|t| t.set(None));
-    }
-
     #[test]
     fn a_heap_is_forgotten_when_heaps_change() {
         let g = HEAPS_GENERATION.load(Relaxed);
@@ -382,25 +247,5 @@ mod tests {
         assert_eq!(heap_get(0x2000), None);
         HEAPS_GENERATION.fetch_add(1, Relaxed);
         assert_eq!(heap_get(0x1800), None);
-    }
-
-    #[test]
-    fn nested_takes_get_their_own_vectors() {
-        let mut outer = scratch(true, &NUMBERS);
-        outer.push(1);
-        {
-            let mut inner = scratch(true, &NUMBERS);
-            inner.push(2);
-            assert_eq!(*outer, [1]);
-        }
-        // The inner one came back emptied, with its room.
-        let again = scratch(true, &NUMBERS);
-        assert!(again.is_empty() && again.capacity() >= 1);
-        drop(again);
-        let kept = outer.keep();
-        assert_eq!(kept, [1]);
-        // Off: plain vectors, nothing pooled.
-        let off = scratch(false, &NUMBERS);
-        assert_eq!(off.capacity(), 0);
     }
 }

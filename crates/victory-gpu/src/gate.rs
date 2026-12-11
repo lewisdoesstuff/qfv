@@ -34,12 +34,6 @@ pub(crate) fn card(what: &str) {
     }
 }
 
-/// A site that makes a device on the software adapter.
-#[cfg(test)]
-pub(crate) fn warp(what: &str) {
-    eprintln!("GATE:warp:{what}");
-}
-
 #[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn card(_what: &str) {}

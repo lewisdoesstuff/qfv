@@ -115,8 +115,6 @@ enum End {
     TitleWrite,
     OursRead,
     OursWrite,
-    /// Written again by our copy-back, untouched.
-    CopyBack,
     /// Written by an announced kernel write, untouched.
     Kernel,
     /// `EXPIRE` presents untouched.
@@ -124,13 +122,12 @@ enum End {
     /// Remapped, or its guard gone with no fault seen.
     Lost,
 }
-const ENDS: usize = 8;
+const ENDS: usize = 7;
 const END_NAMES: [&str; ENDS] = [
     "read by the title",
     "written first by the title",
     "read by us",
     "written first by us",
-    "overwritten by the copy-back untouched",
     "overwritten by the kernel untouched",
     "untouched for 8 presents",
     "lost",
@@ -139,15 +136,6 @@ const END_NAMES: [&str; ENDS] = [
 /// Size classes of the buffer copy the bytes came back into.
 const CLASSES: usize = 4;
 const CLASS_NAMES: [&str; CLASSES] = ["< 256 KiB", "256 KiB-4 MiB", "4-64 MiB", ">= 64 MiB"];
-
-fn class(copy_len: u64) -> usize {
-    match copy_len {
-        n if n < 256 << 10 => 0,
-        n if n < 4 << 20 => 1,
-        n if n < 64 << 20 => 2,
-        _ => 3,
-    }
-}
 
 struct Pending {
     /// The unit's address, and where the sample came from: 0 our
@@ -287,22 +275,6 @@ fn end_untouched(p: &mut Probe, from: usize, to: usize, end: End) {
     }
 }
 
-/// Before our copy-back writes title memory `[at, at + len)` again: the
-/// units sampled there that nothing touched end as overwritten.
-pub(crate) fn overwriting(at: usize, len: usize) {
-    if !on() {
-        return;
-    }
-    crate::watch::guards_held(|| {
-        let mut g = probe();
-        if let Some(p) = g.as_mut()
-            && !p.pending.is_empty()
-        {
-            end_untouched(p, at, at + len, End::CopyBack);
-        }
-    });
-}
-
 /// A write through the kernel is announced at `[at, at + len)`: the units
 /// sampled there lose their guard first (the write would fail on it).
 pub(crate) fn kernel_writing(at: usize, len: usize) {
@@ -383,63 +355,6 @@ fn guard_again(at: usize, len: usize) {
 /// Sampled units given their guard back after the write watch changed
 /// their protection ([`reprotected`]).
 static REGUARDED: AtomicU64 = AtomicU64::new(0);
-
-/// Whether to sample `unit` (one in `every()`, spread over addresses and
-/// time).
-fn picked(unit: usize, present: u64) -> bool {
-    let h = ((unit / UNIT) as u64 ^ present.wrapping_mul(0x9e37_79b9))
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (h >> 40) % every() == 0
-}
-
-/// Our copy-back wrote title memory `[at, at + len)`, into a buffer copy of
-/// `copy_len` bytes: samples some of its units.
-pub(crate) fn copied_back(at: usize, len: usize, copy_len: u64) {
-    if level() == 3 {
-        return;
-    }
-    sample(at, len, copy_len, 0);
-}
-
-/// A refresh of ours took title memory `[at, at + len)` (CPU-written
-/// bytes) into a copy of `copy_len` bytes: samples some of its units, to
-/// see whether the title reads such memory (`VICTORY_READBACK_PROBE=2`;
-/// at 1 only copied-back bytes are sampled).
-pub(crate) fn refreshed(at: usize, len: usize, copy_len: u64) {
-    if refresh_too() {
-        sample(at, len, copy_len, 1);
-    }
-}
-
-/// Whether refreshes are sampled too (`VICTORY_READBACK_PROBE=2`).
-fn refresh_too() -> bool {
-    level() == 2
-}
-
-fn sample(at: usize, len: usize, copy_len: u64, source: u8) {
-    if !on() || len == 0 {
-        return;
-    }
-    install();
-    crate::watch::guards_held(|| {
-        let mut g = probe();
-        let p = g.get_or_insert_with(Probe::default);
-        if source == 0 {
-            for c in [&mut p.window, &mut p.total] {
-                c.copied += len as u64;
-            }
-        }
-        let end = at + len;
-        let mut u = at & !(UNIT - 1);
-        while u < end {
-            let bytes = (end.min(u + UNIT) - at.max(u)) as u32;
-            if picked(u, p.present) {
-                take(p, u, bytes, source, class(copy_len) as u8);
-            }
-            u += UNIT;
-        }
-    });
-}
 
 /// Units of the shader-visible descriptor heaps sampled at each present.
 const HEAP_PER_PRESENT: u64 = 32;
@@ -961,16 +876,6 @@ mod tests {
         // A write by our code.
         // SAFETY: as above.
         unsafe { std::ptr::write_volatile((base + UNIT + 8) as *mut u8, 7) };
-        // The copy-back writes the third again, untouched.
-        crate::watch::guards_held(|| {
-            let mut g = probe();
-            end_untouched(
-                g.as_mut().unwrap(),
-                base + 2 * UNIT,
-                base + 3 * UNIT,
-                End::CopyBack,
-            );
-        });
         let after = probe().as_ref().unwrap().total;
         assert_eq!(
             after.units[End::OursRead as usize] - before.units[End::OursRead as usize],
@@ -978,10 +883,6 @@ mod tests {
         );
         assert_eq!(
             after.units[End::OursWrite as usize] - before.units[End::OursWrite as usize],
-            1
-        );
-        assert_eq!(
-            after.units[End::CopyBack as usize] - before.units[End::CopyBack as usize],
             1
         );
         for u in [base, base + UNIT, base + 2 * UNIT] {
@@ -1056,14 +957,5 @@ mod tests {
             VirtualFree(data as *mut _, 0, MEM_RELEASE);
             VirtualFree(code as *mut _, 0, MEM_RELEASE);
         }
-    }
-
-    #[test]
-    fn classes_split_where_named() {
-        assert_eq!(class(0), 0);
-        assert_eq!(class((256 << 10) - 1), 0);
-        assert_eq!(class(256 << 10), 1);
-        assert_eq!(class(4 << 20), 2);
-        assert_eq!(class(64 << 20), 3);
     }
 }

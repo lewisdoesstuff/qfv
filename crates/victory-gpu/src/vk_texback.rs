@@ -175,35 +175,6 @@ fn count(k: K, n: u64) {
 /// Down-ring bytes the live [`Backs`] hold.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Tests: the all-time counts and what is held now.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Totals {
-    pub(crate) textures: u64,
-    pub(crate) landed: u64,
-    pub(crate) stale: u64,
-    pub(crate) released: u64,
-    pub(crate) superseded: u64,
-    pub(crate) failed: u64,
-    pub(crate) own_pages: u64,
-    pub(crate) held: u64,
-}
-
-#[cfg(test)]
-pub(crate) fn totals() -> Totals {
-    let a = |k: K| ALL[k as usize].load(Relaxed);
-    Totals {
-        textures: a(K::Textures),
-        landed: a(K::Landed),
-        stale: a(K::Stale),
-        released: a(K::Released),
-        superseded: a(K::Superseded),
-        failed: a(K::Failed),
-        own_pages: a(K::OwnPages),
-        held: HELD.load(Relaxed),
-    }
-}
-
 /// The `vk texback` line, at most every 10 s (from the landings and the
 /// Executes that carry readbacks: nothing while none are made).
 fn line() {

@@ -1582,27 +1582,6 @@ mod tests {
         d
     }
 
-    /// The value of the `nth` field `name` of a Debug text, without the type
-    /// of a D3D12 value (`BOOL(1)` is `1`).
-    fn d3d(text: &str, name: &str, nth: usize) -> &'static str {
-        let pattern = format!("{name}: ");
-        let at = text
-            .match_indices(&pattern)
-            .filter(|(i, _)| !text[..*i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-            .nth(nth)
-            .unwrap_or_else(|| panic!("no {name} #{nth} in {text}"))
-            .0
-            + pattern.len();
-        let rest = &text[at..];
-        let v = rest[..rest.find([',', '}']).expect("a field's end")].trim();
-        // (Leaked: a test's few short strings.)
-        let v = match (v.find('('), v.ends_with(')')) {
-            (Some(i), true) => &v[i + 1..v.len() - 1],
-            _ => v,
-        };
-        Box::leak(v.to_string().into_boxed_str())
-    }
-
     // --- PsoState to GraphicsKey, CPU ---------------------------------------------------------
 
     fn no_stages() -> Vec<(Stage, [u8; 32])> {
@@ -1730,17 +1709,6 @@ mod tests {
             (17, 4, words(&[1, 0])),
         ]);
         stream_of(&subs)
-    }
-
-    fn rich_elements() -> Vec<Element> {
-        let mut instance = element(b"COLOR\0", 0, 28, 1, 0);
-        instance.class = 1;
-        instance.rate = 4;
-        vec![
-            element(b"POSITION\0", 0, 6, 0, u32::MAX),
-            element(b"TEXCOORD\0", 1, 16, 0, u32::MAX),
-            instance,
-        ]
     }
 
     // P4, vk-lead 12-02: blending is per target when independent, else
@@ -2198,7 +2166,6 @@ mod tests {
             },
             used: Vec::new(),
             stores: true,
-            computed: Default::default(),
         }
     }
 

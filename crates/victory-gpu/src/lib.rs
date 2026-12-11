@@ -179,10 +179,6 @@ pub fn ab_switched(switch: &str) -> Option<bool> {
 mod aftermath_hash;
 #[cfg(windows)]
 mod ambient;
-mod arg_repeats;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod backreads;
-mod barrier_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
 #[cfg(windows)]
@@ -194,7 +190,6 @@ pub mod console;
 mod copystat;
 #[cfg(windows)]
 mod cpu_groups;
-mod ei_runs;
 #[cfg(feature = "mimalloc")]
 mod heap;
 /// The graphics-heap feed (`VICTORY_VK_HEAP_FEED`, `VICTORY_VK_HEAP_CHECK`).
@@ -202,7 +197,6 @@ pub mod heap_feed;
 mod hot_count;
 #[cfg(windows)]
 mod placement;
-mod t2bind;
 #[cfg(all(windows, test))]
 mod test_child;
 #[cfg(windows)]
@@ -504,8 +498,6 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
-#[cfg(windows)]
-mod drvwatch;
 pub mod dxgi;
 pub mod fence;
 #[cfg(all(windows, feature = "vk"))]
@@ -532,14 +524,9 @@ pub mod trace;
 // `VICTORY_REPLAY_CACHE`: the replay's per-table caches.
 #[cfg(windows)]
 mod cpu_split;
-mod gating_priority;
 mod gpu_class;
-mod heap_spans;
 pub mod list;
 pub mod object;
-#[cfg(windows)]
-mod port_cbv;
-mod replay_cache;
 #[cfg(windows)]
 mod res_meter;
 #[cfg(windows)]
@@ -559,31 +546,21 @@ pub mod pipeline;
 mod plaincopy;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod poolcensus;
-#[cfg(windows)]
-mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub mod query;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod readback_probe;
-#[cfg(windows)]
-mod release_later;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod renderdoc;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod safe_copy;
 #[cfg(windows)]
-mod sampler;
-#[cfg(windows)]
 pub mod shader_cache;
 pub mod signature;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod stale_diag;
 mod switches;
 #[cfg(all(windows, feature = "vk"))]
 mod vk_mempath;
@@ -602,16 +579,11 @@ mod vk_texback;
 mod vkq;
 // P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's
 // accessors are the seam the P5 recorder calls; until it does, only tests do.
+#[cfg(windows)]
+mod texback;
 #[cfg(feature = "vk")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vkpipe;
-// Step 5c/d/e/f (`VICTORY_VK_HW_RT=1`): the title's ray-tracing structure
-// builder on the Vulkan RT cores. Always built: `victory-hle`'s `xboxbvh`
-// forwards to it; without the `vk` feature (or backend) it does nothing.
-#[cfg(windows)]
-mod page_cache;
-#[cfg(windows)]
-mod texback;
 pub mod vkrt;
 #[cfg(windows)]
 mod watch;
@@ -621,7 +593,7 @@ mod write_sites;
 #[cfg(windows)]
 pub use resource::set_physical_pages_of;
 #[cfg(windows)]
-pub use title_mem::{title_memory_freeing, title_memory_view};
+pub use title_mem::title_memory_view;
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,

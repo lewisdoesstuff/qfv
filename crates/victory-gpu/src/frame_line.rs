@@ -173,34 +173,31 @@ impl Meter {
         let [back_ms, back_mb] =
             [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
+        // Over the same frames as the counts above.
+        #[cfg(feature = "diagnostics")]
+        let slow = crate::watch::slow_asks();
         tracing::info!("{}", crate::queue::cross_line(frames));
         crate::gpu_class::apply();
+        // The processor's time by thread group (release builds too).
+        crate::cpu_groups::line(frames);
         crate::watch::free_line(frames);
-        crate::barrier_census::line(frames);
-        crate::ei_runs::line(frames);
-        crate::arg_repeats::line(frames);
-        crate::t2bind::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::stale_diag::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::watch::lockmeter::line(frames);
-        crate::release_later::line(frames);
         crate::memory_second::line();
         #[cfg(feature = "vk")]
         vk_card_idle_sync();
         card_clock_line(frames, ms);
         crate::plaincopy::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::backreads::line(frames);
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             crate::writeback::line(self.logged.elapsed().as_secs_f64());
             self.logged = std::time::Instant::now();
-            if crate::drvwatch::errors() > 0 {
-                tracing::warn!(
-                    "errors the graphics driver reported to the system since the start: {} (the paths under suspicion are off)",
-                    crate::drvwatch::errors()
-                );
-            }
+            #[cfg(feature = "diagnostics")]
+            tracing::info!(
+                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
+                slow[0] as f64 / frames,
+                slow[1] as f64 / 1e3 / frames,
+                slow[2] as f64 / 1e3
+            );
             // `VICTORY_HEAP_PRIORITY`'s A/B: whether the title's threads lose
             // processor time.
             {
@@ -217,7 +214,7 @@ impl Meter {
                 let (ours, others, heap) = crate::cpu_split::per_frame(span);
                 tracing::info!(
                     "processor time per frame (VICTORY_HEAP_PRIORITY={}, VICTORY_HEAP_FIND_QUICK=0): ours {ours:.1} ms (of it the heap pass's thread {heap:.1}), not ours (the title's, the driver's) {others:.1} ms",
-                    u8::from(crate::gating_priority::heap_on()),
+                    0,
                 );
             }
             // The tools read this line (`framestats.py`, `measure.py`): its

@@ -9,8 +9,6 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use victory_formats::texture;
-
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -130,13 +128,8 @@ impl ResourceDesc {
     }
 }
 
-pub(crate) use victory_decode::format::{DEPTH_FORMATS, SRGB, family, pc_format};
+pub(crate) use victory_decode::format::pc_format;
 pub(crate) use victory_decode::texture::{BUFFER, element};
-
-/// A texture's layout in console memory ([`victory_decode::texture::layout`]).
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    victory_decode::texture::layout(&desc.plain())
-}
 
 /// Bytes and alignment a resource takes ([`victory_decode::texture::footprint`]).
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
@@ -172,40 +165,6 @@ pub(crate) struct PlacedFootprint {
     pub(crate) row_pitch: u32,
 }
 
-impl PlacedFootprint {
-    /// The bytes it spans in a buffer: every row pitched but the last
-    /// ([`victory_decode::texture::placed_bytes`]).
-    pub(crate) fn bytes(&self) -> Option<u64> {
-        victory_decode::texture::placed_bytes(
-            self.format,
-            self.width,
-            self.height,
-            self.depth,
-            self.row_pitch,
-        )
-    }
-
-    /// For a read back through a host buffer: this footprint at offset 0
-    /// with its rows pitched as the host wants them, then the sizes
-    /// ([`victory_decode::texture::host_rows`]).
-    pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
-        let (row_pitch, sizes) = victory_decode::texture::host_rows(
-            self.format,
-            self.width,
-            self.height,
-            self.depth,
-            self.row_pitch,
-        )?;
-        Some((
-            PlacedFootprint {
-                offset: 0,
-                row_pitch,
-                ..*self
-            },
-            sizes,
-        ))
-    }
-}
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
 
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
@@ -982,8 +941,6 @@ pub(crate) fn cast_on() -> bool {
 }
 
 #[cfg(windows)]
-const R32_UINT: u32 = 42;
-#[cfg(windows)]
 const RGB9E5: u32 = 67;
 
 /// Texture `this` as the title describes it, for the cast count's log.
@@ -1050,95 +1007,6 @@ pub(crate) fn physical_pages(start: u64, len: u64) -> Vec<(usize, usize)> {
         of(start as usize, len as usize, &mut pages);
     }
     pages
-}
-
-/// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len() as u64
-}
-
-/// [`host_resource`] with the description its record keeps.
-/// A title buffer of `bytes`, committed (tests).
-#[cfg(all(test, windows))]
-pub(crate) fn test_buffer(bytes: u64) -> This {
-    let desc = ResourceDesc {
-        dimension: 1,
-        alignment: 0,
-        width: bytes,
-        height: 1,
-        depth_or_array_size: 1,
-        mip_levels: 1,
-        format: 0,
-        sample_count: 1,
-        sample_quality: 0,
-        layout: 1,
-        flags: 0,
-    };
-    let properties = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 0,
-        visible_nodes: 0,
-    };
-    let null = std::ptr::null();
-    let mut out = null;
-    let hr = create_committed(
-        null,
-        &properties,
-        0,
-        &desc,
-        0,
-        null.cast(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
-    assert_eq!(hr, 0);
-    out
-}
-
-/// A title texture of `width` x `height` RGBA8 texels, committed (tests).
-#[cfg(all(test, windows))]
-pub(crate) fn test_texture(width: u64, height: u32) -> This {
-    let desc = ResourceDesc {
-        dimension: 3,
-        alignment: 0,
-        width,
-        height,
-        depth_or_array_size: 1,
-        mip_levels: 1,
-        format: 28,
-        sample_count: 1,
-        sample_quality: 0,
-        layout: 0,
-        flags: 0,
-    };
-    let properties = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 0,
-        visible_nodes: 0,
-    };
-    let null = std::ptr::null();
-    let mut out = null;
-    let hr = create_committed(
-        null,
-        &properties,
-        0,
-        &desc,
-        0,
-        null.cast(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
-    assert_eq!(hr, 0);
-    out
 }
 
 // SAFETY: the host texture is named only in queue calls, which any thread
@@ -1493,77 +1361,6 @@ static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>
 /// filler was left out of the key ([`texture_at`]).
 #[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// See [`PLACED_TWINS`].
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn placed_filler_twins() -> u64 {
-    PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Width, height and format of texture `this` (`None` for a buffer), for
-/// `crate::texback`'s kinds.
-#[cfg(windows)]
-pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
-    if this.is_null() {
-        return None;
-    }
-    let r = resource(this);
-    const TEXTURE_2D: u32 = 3;
-    (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1).then_some((
-        r.desc.width,
-        r.desc.height,
-        r.desc.format,
-    ))
-}
-
-/// Texture `this`'s console layout (one plane), where it lies in title
-/// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
-#[cfg(windows)]
-pub(crate) fn title_texture(
-    this: This,
-) -> Option<(victory_formats::texture::Layout, usize, usize)> {
-    if this.is_null() {
-        return None;
-    }
-    let r = resource(this);
-    if r.desc.dimension == BUFFER {
-        return None;
-    }
-    let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
-}
-
-/// The bytes of title memory a texture with the resource description
-/// `desc` (as words) takes where the title placed it; `None` for a buffer
-/// and for a description without a size.
-#[cfg(windows)]
-pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if d.dimension == BUFFER {
-        return None;
-    }
-    footprint(&d).map(|f| f.size)
-}
-
-/// The resource [`texture_at`] made for a texture placed at `address` with
-/// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map
-        .get(&(address, key))
-        .or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
-}
 
 #[cfg(windows)]
 thread_local! {
@@ -2022,70 +1819,6 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
-    }
-
-    #[test]
-    fn sizes_cover_every_mip() {
-        let size = |d: &ResourceDesc| footprint(d).map(|i| i.size);
-        assert_eq!(size(&buffer(256)), Some(KIB_64));
-        // Textures take their console layout and its alignment (4 KiB
-        // standard swizzle when the description leaves it to the library):
-        // 512x512 BC7 with 10 mips is 0x56000 bytes, 4 KiB aligned, as on
-        // the console.
-        let layout = |d: &ResourceDesc| texture_layout(d).unwrap().size;
-        let rgba = texture(256, 256, 28, 0);
-        assert_eq!(size(&rgba), Some(layout(&rgba).next_multiple_of(4096)));
-        let bc7 = footprint(&texture(512, 512, 98, 10));
-        let console = AllocationInfo {
-            size: 0x56000,
-            alignment: 0x1000,
-        };
-        assert_eq!(bc7, Some(console));
-        assert!(layout(&rgba) >= 4 * (256 * 256 * 4) / 3, "every mip");
-        // BC1 is 8 bytes per 4x4 block: 1024x1024, one mip = 512 KiB.
-        assert_eq!(size(&texture(1024, 1024, 71, 1)), Some(512 << 10));
-        assert_eq!(size(&texture(16, 16, 66, 1)), None, "1-bit format");
-        // Linear layout (1) and an explicit mode (64 KiB display, 0x10a).
-        let linear = ResourceDesc {
-            layout: 1,
-            ..texture(100, 60, 28, 1)
-        };
-        assert_eq!(
-            texture_layout(&linear).unwrap().planes[0]
-                .layout
-                .desc
-                .swizzle
-                .0,
-            0
-        );
-        let display = ResourceDesc {
-            layout: 0x10a,
-            ..texture(100, 60, 28, 1)
-        };
-        assert_eq!(
-            texture_layout(&display).unwrap().planes[0]
-                .layout
-                .desc
-                .swizzle
-                .0,
-            10
-        );
-
-        let mut info = AllocationInfo {
-            size: 0,
-            alignment: 0,
-        };
-        let descs = [buffer(100), texture(256, 256, 28, 0)];
-        allocation_info(&mut info, std::ptr::null(), 0, 2, descs.as_ptr());
-        assert_eq!(
-            info,
-            AllocationInfo {
-                size: KIB_64 + size(&descs[1]).unwrap(),
-                alignment: KIB_64
-            }
-        );
-        allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
-        assert_eq!(info.size, u64::MAX);
     }
 
     #[test]

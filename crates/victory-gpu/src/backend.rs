@@ -1,47 +1,38 @@
-//! The host backend seam: `VICTORY_BACKEND=d3d12|vk`, read once, at the
-//! first use of the host device (the title's `D3D12XboxCreateDevice` path:
-//! [`crate::host::host`]). Unset or anything else: Vulkan in a build with the
-//! `vk` feature (the default build), D3D12 without it; `d3d12` asks for the
-//! D3D12 host.
+//! The GPU backend seam. Vulkan (victory-vk) is the only backend; the
+//! D3D12 host this layer once ran the title's lists on is gone. [`selected`]
+//! says which one runs: [`Backend::Vk`] in a build with the `vk` feature (the
+//! default build), none without it (the title's lists then do not execute,
+//! as on a PC with no GPU backend).
 //!
-//! `vk` makes victory-vk's backend instead. Until the frontend is wired to
-//! it (the integration step after the work packages,
-//! victory-notes/vk/WORK-PACKAGES.md), a `vk` run has no D3D12 host: the
-//! title's lists do not execute, as on a PC without a D3D12 device.
+//! `VICTORY_BACKEND` is no longer a choice: `vk` (the launcher still sets
+//! it) and unset are the same, and `d3d12` only gets a warning.
 
 use std::sync::OnceLock;
 
-/// Which host backend this process runs.
+/// Which backend this process runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
-    D3d12,
     Vk,
+    /// Built without the `vk` feature.
+    #[cfg(not(feature = "vk"))]
+    None,
 }
 
-/// What `VICTORY_BACKEND` unset means: Vulkan in a build with the `vk`
-/// feature (Stage 0 cleanup), D3D12 without it. `VICTORY_BACKEND=d3d12` still
-/// selects the D3D12 host.
-pub(crate) const DEFAULT: Backend = if cfg!(feature = "vk") {
-    Backend::Vk
-} else {
-    Backend::D3d12
-};
-
-/// The backend, read from `VICTORY_BACKEND` once.
+/// The backend this build runs.
 pub(crate) fn selected() -> Backend {
-    static SELECTED: OnceLock<Backend> = OnceLock::new();
-    *SELECTED.get_or_init(|| match std::env::var("VICTORY_BACKEND").as_deref() {
-        Ok("vk") => Backend::Vk,
-        Ok("d3d12") => Backend::D3d12,
-        Err(_) => DEFAULT,
-        Ok(other) => {
+    // The D3D12 host was removed: say so once if a run asked for it.
+    static ASKED: OnceLock<()> = OnceLock::new();
+    ASKED.get_or_init(|| {
+        if std::env::var("VICTORY_BACKEND").as_deref() == Ok("d3d12") {
             tracing::warn!(
-                value = other,
-                "VICTORY_BACKEND: not d3d12 or vk; using the default"
+                "VICTORY_BACKEND=d3d12: the D3D12 host was removed; the Vulkan backend runs"
             );
-            DEFAULT
         }
-    })
+    });
+    #[cfg(feature = "vk")]
+    return Backend::Vk;
+    #[cfg(not(feature = "vk"))]
+    return Backend::None;
 }
 
 #[cfg(feature = "vk")]
@@ -58,7 +49,7 @@ pub(crate) fn vk_if_made() -> Option<&'static victory_vk::backend::Backend> {
 /// victory-hle's xmem registers at init, WP-M7). One registered after the
 /// backend exists is called at once; each is called once. Built with or
 /// without the `vk` feature, so victory-hle needs no feature of its own;
-/// without it (or with D3D12 selected) the hooks are never called.
+/// without it the hooks are never called.
 pub type EngineHook = fn(std::sync::Arc<victory_mem::Engine>);
 static ENGINE_HOOKS: std::sync::Mutex<Vec<EngineHook>> = std::sync::Mutex::new(Vec::new());
 /// Wave 26: fast-path flag so `backend::vk()` (called millions of times/sec
@@ -218,18 +209,13 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
 
 #[cfg(test)]
 mod tests {
+    /// Vulkan is the backend of a build with the `vk` feature (on by
+    /// default), whatever `VICTORY_BACKEND` says.
     #[test]
-    fn unset_is_the_build_default() {
-        // The process-wide choice is read once; in the test process the
-        // variable is not set (gpu-test.sh / the CPU set never set it).
-        // Vulkan with the `vk` feature (on by default), else D3D12.
-        if std::env::var_os("VICTORY_BACKEND").is_none() {
-            let want = if cfg!(feature = "vk") {
-                super::Backend::Vk
-            } else {
-                super::Backend::D3d12
-            };
-            assert_eq!(super::selected(), want);
-        }
+    fn vulkan_is_the_backend_of_the_default_build() {
+        #[cfg(feature = "vk")]
+        assert_eq!(super::selected(), super::Backend::Vk);
+        #[cfg(not(feature = "vk"))]
+        assert_eq!(super::selected(), super::Backend::None);
     }
 }

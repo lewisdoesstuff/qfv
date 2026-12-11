@@ -293,12 +293,6 @@ pub(crate) extern "system" fn signal(this: This, fence: This, value: u64) -> HRE
     let _ = this;
     crate::fence::signal(fence, value)
 }
-/// Tests: a queue's `Signal`, whatever its table's layout (newer layouts
-/// have it two slots later).
-#[cfg(test)]
-pub(crate) fn signal_for_test(this: This, fence: This, value: u64) -> HRESULT {
-    signal(this, fence, value)
-}
 
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's

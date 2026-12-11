@@ -99,76 +99,6 @@ pub(crate) fn poll_trigger(frame: u64) {
     }
 }
 
-/// With a capture folder, for the frames [`listed`]: `what` is added to
-/// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
-/// drop in the order recorded (the title records on several threads, so
-/// lines of different lists interleave; each names its list). The file
-/// says which pass writes which target, to find the pass whose output
-/// stays empty.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
-    op_listed(list, what);
-}
-
-/// [`op`] for the frames [`listed`] and the lines before the world.
-#[cfg(feature = "diagnostics")]
-fn op_listed(list: usize, what: impl FnOnce() -> String) {
-    use std::io::Write;
-    let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
-        // Before the world: the last lines are kept, and written out when
-        // it starts (`before-world-ops.txt`): what the title drew just
-        // before (the title shows a title card there, whose text
-        // did not show).
-        if world_on() && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
-            // At most 300 lines of a frame: the world's first frame alone
-            // (thousands of operations, recorded before it is known to be
-            // the world's) pushed everything before it out.
-            static IN_FRAME: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
-            {
-                let mut in_frame = IN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-                if in_frame.0 != frame {
-                    *in_frame = (frame, 0);
-                }
-                in_frame.1 += 1;
-                if in_frame.1 > 300 {
-                    return;
-                }
-            }
-            let what = what();
-            let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-            if ring.len() >= RING_LINES {
-                ring.pop_front();
-            }
-            ring.push_back(format!("frame {frame} list {list:#x} {what}"));
-        }
-        return;
-    }
-    let Some(folder) = folder() else {
-        return;
-    };
-    static FILE: std::sync::Mutex<Option<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(None);
-    let what = what();
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    if file.as_ref().is_none_or(|f| f.0 != frame) {
-        let Ok(made) = std::fs::File::create(folder.join(format!("frame-{frame}-ops.txt"))) else {
-            return;
-        };
-        *file = Some((frame, 0, made));
-    }
-    if let Some((_, n, f)) = file.as_mut() {
-        *n += 1;
-        let _ = writeln!(f, "{n} list {list:#x} {what}");
-    }
-}
-
-/// The last lines of [`op`] before the world.
-#[cfg(feature = "diagnostics")]
-static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-#[cfg(feature = "diagnostics")]
-const RING_LINES: usize = 6000;
-
 /// Whether `VICTORY_CAPTURE_WORLD` is set.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -177,13 +107,6 @@ fn world_on() -> bool {
 
 /// Whether a frame ran 500 draws or more (the world, as a rule).
 static BIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether a frame ran 500 draws or more: menus, movies and loading
-/// screens are over.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn world_begun() -> bool {
-    BIG.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// Every how many world frames a picture is saved with
 /// `VICTORY_CAPTURE_WORLD` (`VICTORY_CAPTURE_WORLD_EVERY`, 8 unless said).
@@ -392,24 +315,6 @@ pub(crate) fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: b
         Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
         Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
     }
-}
-
-/// A PNG of `w` by `h` 8-bit RGB pixels; `raw` is its rows, each after a
-/// filter byte 0 (for `crate::shot`, whose pictures have names and sizes
-/// of their own).
-pub(crate) fn png_rgb(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend(w.to_be_bytes());
-    header.extend(h.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-    chunk(&mut png, b"IHDR", &header);
-    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
-    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-    chunk(&mut png, b"IDAT", idat);
-    chunk(&mut png, b"IEND", &[]);
-    png
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
