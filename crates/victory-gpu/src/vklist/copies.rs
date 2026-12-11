@@ -855,10 +855,21 @@ struct Open<'a> {
     alias: &'a mut crate::vk_alias_own::InList<Arc<TexImage>>,
     /// The texback textures the recording writes (`crate::vk_texback`).
     back: &'a mut Vec<Arc<VkTexture>>,
+    /// Wave 17A ([`Side::w17a`]).
+    w17a: bool,
 }
 
 impl Side {
+    /// The open recording for a copy, clear or resolve: what the recording
+    /// deferred goes in first (Wave 17A, [`Side::flush_deferred`]).
     fn open(&mut self) -> Option<Open<'_>> {
+        self.flush_deferred();
+        self.open_raw()
+    }
+
+    /// [`Side::open`] without the flush: for barriers, which neither read
+    /// nor write what was deferred.
+    fn open_raw(&mut self) -> Option<Open<'_>> {
         let Side {
             b,
             snap,
@@ -867,6 +878,7 @@ impl Side {
             failed,
             alias,
             back,
+            w17a,
             ..
         } = self;
         if failed.is_some() {
@@ -884,12 +896,13 @@ impl Side {
             holds,
             alias,
             back,
+            w17a: *w17a,
         })
     }
 
     /// `ResourceBarrier` (L06).
     pub(crate) fn resource_barriers(&mut self, barriers: impl Iterator<Item = TitleBarrier>) {
-        if let Some(mut o) = self.open() {
+        if let Some(mut o) = self.open_raw() {
             o.barriers(barriers);
             log_now();
         }
@@ -903,9 +916,25 @@ impl Side {
         if groups == 0 {
             return;
         }
-        let Some(o) = self.open() else {
+        // Wave 17A: whole-texture discards (resource, first mip, mips,
+        // first slice, slices), told to the twins after the barrier.
+        let mut twin_discards: Vec<(usize, [u32; 4])> = Vec::new();
+        self.barrier_groups_in(groups, groups_ptr, &mut twin_discards);
+        for (res, range) in twin_discards {
+            self.twin_discarded(res, range);
+        }
+    }
+
+    fn barrier_groups_in(
+        &mut self,
+        groups: u32,
+        groups_ptr: *const u8,
+        twin_discards: &mut Vec<(usize, [u32; 4])>,
+    ) {
+        let Some(o) = self.open_raw() else {
             return;
         };
+        let w17a = o.w17a;
         if groups_ptr.is_null() {
             let n = groups.min(GROUPS_RECORDED) as usize;
             let each = [COARSE; GROUPS_RECORDED as usize];
@@ -1018,6 +1047,20 @@ impl Side {
                         alias_writes.push(res_ptr);
                     }
                     if res_ptr != 0 && (layout_before == -1 || (flags & 1) != 0) {
+                        if w17a {
+                            // D3D12_BARRIER_SUBRESOURCE_RANGE at +32: first
+                            // mip (or index), mips, first slice, slices.
+                            // SAFETY: inside the 64-byte texture barrier.
+                            let range = unsafe {
+                                [
+                                    *(elem.add(32) as *const u32),
+                                    *(elem.add(36) as *const u32),
+                                    *(elem.add(40) as *const u32),
+                                    *(elem.add(44) as *const u32),
+                                ]
+                            };
+                            twin_discards.push((res_ptr, range));
+                        }
                         if let Some((vk, img, aspect)) =
                             crate::vk_tex::global().aliased_target(res_ptr)
                         {
@@ -2037,7 +2080,12 @@ impl Open<'_> {
         super::alias_use(self.alias, self.rec, &m.snap, full_kind(&m, whole));
         self.rec.clear_depth(&target, depth, stencil, &cut);
         if let Some(tw) = m.tex.twin() {
-            tw.mark_stale();
+            // Wave 17A: the cleared view's mip and layers alone.
+            if self.w17a {
+                tw.mark_stale_mask(super::target_sub_mask(tw, &m));
+            } else {
+                tw.mark_stale();
+            }
         }
         count(K::DepthClears, 1);
         Ok(())

@@ -688,6 +688,9 @@ impl Side {
         if address == 0 {
             return;
         }
+        // Wave 17A: a value written after the work before it (another queue
+        // or the CPU may wait on it) comes after what the list deferred.
+        self.flush_deferred();
         let Some(Parts { b, snap, rec, .. }) = self.parts() else {
             return;
         };
@@ -719,6 +722,7 @@ impl Side {
         if address == 0 {
             return;
         }
+        self.flush_deferred();
         let Some(Parts { b, snap, rec, .. }) = self.parts() else {
             return;
         };
@@ -738,6 +742,8 @@ impl Side {
     /// `WaitValue` / `WaitValue64`: the segment ends here and the submitter holds
     /// the next until the memory value meets the comparison.
     pub(crate) fn wait_value(&mut self, address: u64, comparison: u32, reference: u64, wide: bool) {
+        // Wave 17A: the segment ends here; nothing deferred crosses it.
+        self.flush_deferred();
         let Some(Parts { b, snap, rec, .. }) = self.parts() else {
             return;
         };
