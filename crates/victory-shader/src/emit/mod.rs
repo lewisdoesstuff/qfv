@@ -497,6 +497,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_WATERFALL_LOCAL",
     "VICTORY_SHADER_F16_NATIVE",
     "VICTORY_VK_ROBUST_NARROW",
+    // Wave 19C (`w19c`): default on; `=0` translates as before.
+    "VICTORY_SHADER_W19C_OPT",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -615,7 +617,12 @@ pub fn translation_settings() -> String {
         shader::view_heap_limit(),
         shader_opt(),
         opt_key()
-    ) + &match shader::memory_view_limit() {
+    ) + &match w19c::opt() {
+        // Wave 19C: on by default, so unset keys apart from before too; `=0` adds
+        // nothing here (only its `TRANSLATION_SWITCHES` entry).
+        0 => String::new(),
+        bits => format!(" w19c-opt={bits}"),
+    } + &match shader::memory_view_limit() {
         // vk's memory path (vk-lead 12-03): only when set, so the D3D12
         // host's keys are unchanged.
         0 => String::new(),
@@ -661,6 +668,52 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+}
+
+/// Wave 19C (`VICTORY_SHADER_W19C_OPT`): exact clean-ups of the vk path, each a bit.
+/// - unset: every bit ([`w19c::ALL`]);
+/// - `0`: none (the translation as before, byte for byte);
+/// - a number (decimal or `0x` hex): those bits, for A/B.
+///
+/// It is in [`TRANSLATION_SWITCHES`] and the direct emitter's `options_key`.
+pub mod w19c {
+    /// The vk backend tells the translator the card's vendor
+    /// (`set_host_nvidia`, `victory-gpu/src/backend.rs`), as the D3D12 host
+    /// always has: on NVIDIA, [`super::lower`]'s `host_float` default forms
+    /// (bare FMax/FMin and med3 between constants) then apply to vk too.
+    pub const HOST: u32 = 1;
+    /// `bitcode::opt`: a waterfall self-loop whose work does not change
+    /// between its passes runs once ([`super::bitcode::opt`]).
+    pub const WATERFALL: u32 = 2;
+    /// Every bit.
+    pub const ALL: u32 = HOST | WATERFALL;
+
+    #[cfg(test)]
+    thread_local! {
+        /// Tests: these bits, whatever the switch says.
+        pub(crate) static TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The bits `VICTORY_SHADER_W19C_OPT` turns on.
+    pub fn opt() -> u32 {
+        #[cfg(test)]
+        if let Some(bits) = TEST.get() {
+            return bits;
+        }
+        static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BITS.get_or_init(|| parse(std::env::var("VICTORY_SHADER_W19C_OPT").ok().as_deref()))
+    }
+
+    /// The switch's value; every bit when it is unset or unreadable. Pure, for testing.
+    pub(crate) fn parse(value: Option<&str>) -> u32 {
+        value
+            .map(str::trim)
+            .and_then(|v| match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            })
+            .map_or(ALL, |n| n & ALL)
+    }
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

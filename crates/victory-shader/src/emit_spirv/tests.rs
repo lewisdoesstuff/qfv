@@ -2647,6 +2647,12 @@ fn source_extensions(words: &[u32]) -> Vec<String> {
 /// A compute program that loads one dword of bounded root SRV 0 (and, with `store`, writes
 /// it to bounded root UAV 1).
 fn bounded_load(store: bool) -> Vec<u32> {
+    bounded_load_with(store, false)
+}
+
+/// [`bounded_load`], with `heap` also a load of a raw view of the heap (a storage buffer
+/// that is not a bounded root view).
+fn bounded_load_with(store: bool, heap: bool) -> Vec<u32> {
     let mut s = Shader::new(false);
     s.threads = Some([32, 1, 1]);
     let e = s.entry;
@@ -2667,7 +2673,21 @@ fn bounded_load(store: bool) -> Vec<u32> {
         139,
         &[src, byte, undef_i, mask, align],
     );
-    let x = s.m.extract(e, load, 0);
+    let mut x = s.m.extract(e, load, 0);
+    if heap {
+        let slot = s.m.i32(0);
+        let h = s.heap_handle(e, slot, false, false, (11, 0));
+        let other = s.op(
+            e,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, undef_i, mask, align],
+        );
+        let y = s.m.extract(e, other, 0);
+        x = s.m.bin(e, Bin::Add, x, y);
+    }
     if store {
         let dst = s.root_uav_handle(1);
         s.op(
@@ -2699,6 +2719,7 @@ fn narrow_clamps_bounded_loads_and_marks_a_read_only_program() {
     super::options::TEST_NARROW.set(Some(true));
     let on = bounded_load(false);
     let stored = bounded_load(true);
+    let heap = bounded_load_with(false, true);
     super::options::TEST_NARROW.set(None);
     assert_eq!(source_extensions(&on), vec![super::options::NARROW_MARKER]);
     assert!(
@@ -2708,6 +2729,16 @@ fn narrow_clamps_bounded_loads_and_marks_a_read_only_program() {
     assert!(count_op(&on, OP_SELECT) >= 2, "index and value selected");
     // a store to a bounded view keeps the stage robust
     assert!(source_extensions(&stored).is_empty());
+    // Wave 19C: so does any other storage buffer (a heap view's read past its end would
+    // read garbage without robustness, as run 2051's house geometry did)
+    assert!(
+        count_op(&heap, OP_ARRAY_LENGTH) >= 1,
+        "the bounded load is still clamped"
+    );
+    assert!(
+        source_extensions(&heap).is_empty(),
+        "a heap storage buffer keeps the stage robust"
+    );
     // the same text as the pipeline looks for
     assert_eq!(
         super::options::NARROW_MARKER,

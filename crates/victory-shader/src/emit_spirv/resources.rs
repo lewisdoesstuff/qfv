@@ -53,7 +53,7 @@ const UBO_ROWS: u32 = 4096;
 /// Bookkeeping keys in `EmitCtx::bounded_vars` (real bindings are `0..32`).
 /// `binding + WIDE_VIEW` is the `u64[]` view of bounded binding `binding`.
 const WIDE_VIEW: u32 = 0x100;
-const HEAP_WIDE_VAR: u32 = 0xFFFF_0010;
+pub(crate) const HEAP_WIDE_VAR: u32 = 0xFFFF_0010;
 const MARK_STRIDE4: u32 = 0xFFFF_0001;
 const MARK_STRIDE8: u32 = 0xFFFF_0002;
 const MARK_STRIDE16: u32 = 0xFFFF_0003;
