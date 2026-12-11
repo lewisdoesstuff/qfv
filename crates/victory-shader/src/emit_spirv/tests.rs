@@ -673,7 +673,7 @@ fn validate_ray_query(insts: &[Inst], caps: &BTreeSet<u32>) -> Result<(), String
 
 /// Validates the structure of a SPIR-V module. `Ok(())` means it has no
 /// structural error; `Err` names the first one found, with its word offset.
-pub(super) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
+pub(crate) fn validate_spirv_structure(words: &[u32]) -> Result<(), String> {
     if words.len() < 5 {
         return Err(format!(
             "module is {} words; the header alone is 5",

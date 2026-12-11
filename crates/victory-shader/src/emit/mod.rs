@@ -336,6 +336,32 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`rq_miss_guard`], for its thread only.
+    pub(crate) static TEST_RQ_MISS_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Wave 25A (`VICTORY_SHADER_RQ_MISS_GUARD`, on unless `=0`): a lifted ray query
+/// (`lower/rayquery.rs`) reads its committed hit's `T`, barycentrics, front face and
+/// attributes only where `CommittedStatus` says a triangle was committed, and gives a
+/// miss the value the console's software loop leaves (the ray's `TMax`, the loop's
+/// initial value, or 0 for an attribute). `SPV_KHR_ray_query` leaves a committed
+/// getter with nothing committed undefined: on Blackwell it returned NaNs (white
+/// speckles and a spreading black cloud in the temporal GI, a green blotch, strobing
+/// light in `prologue`'s dark hallway). `=0` emits the program as before, byte for
+/// byte. Part of the translation: in [`TRANSLATION_SWITCHES`], and with [`hw_rt`]
+/// lifting, [`translation_settings`] names it when on (so a cache made before keeps
+/// none of the unguarded programs).
+pub fn rq_miss_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RQ_MISS_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_SHADER_RQ_MISS_GUARD").is_some_and(|v| v == "0"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`]
 /// ([`ray_queries`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -506,6 +532,9 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_VK_ROBUST_NARROW",
     // Wave 19C (`w19c`): default on; `=0` translates as before.
     "VICTORY_SHADER_W19C_OPT",
+    // Wave 25A (`lower/rayquery.rs`): committed ray-query getters only on a hit; on
+    // unless `=0` (also keyed by `rq-miss-guard=1` below when lifting).
+    "VICTORY_SHADER_RQ_MISS_GUARD",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -637,6 +666,9 @@ pub fn translation_settings() -> String {
     } + match (hw_rt(), hw_rt_lift()) {
         // Hardware ray tracing: only when on, so every other key is unchanged.
         (false, _) => "",
+        // Wave 25A: the guarded lifting keys apart from the unguarded one (on by
+        // default, so a warm cache's `hw-rt=1` programs are not served).
+        (true, true) if rq_miss_guard() => " hw-rt=1 rq-miss-guard=1",
         (true, true) => " hw-rt=1",
         (true, false) => " hw-rt=1 hw-rt-lift=0",
     } + &overrides::settings_key()

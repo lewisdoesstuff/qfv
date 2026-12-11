@@ -156,7 +156,13 @@ fn the_translation_key_names_hardware_ray_tracing_only_when_on() {
         let _g = HwRt::on(true);
         super::translation_settings()
     };
-    assert_eq!(on, off + " hw-rt=1");
+    // (Wave 25A's guard, on by default, names itself when lifting)
+    let guard = if super::rq_miss_guard() {
+        " rq-miss-guard=1"
+    } else {
+        ""
+    };
+    assert_eq!(on, off + " hw-rt=1" + guard);
     let unlifted = {
         let _g = HwRt::on(true);
         let old = super::TEST_HW_RT_LIFT.replace(Some(false));
@@ -534,4 +540,601 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         eprintln!("  {n:5} {why}");
     }
     assert_eq!(invalid, 0, "every lifted program validates");
+}
+
+// ---- Wave 25A: committed getters only on a hit (`emit::rq_miss_guard`) -----------------
+//
+// `SPV_KHR_ray_query` leaves `OpRayQueryGetIntersection{T,Barycentrics,FrontFace,..}KHR`
+// with `RayQueryCommittedIntersectionKHR` undefined while `CommittedStatus` is
+// `CommittedNothing`; on Blackwell the missed rays of `prologue`'s dark hallway read NaNs
+// there. With the guard, `emit_ray_query` reads them only behind a branch on
+// `CommittedStatus == COMMITTED_TRIANGLE_HIT` (`rayquery.rs`'s `committed_live_outs`,
+// `committed_so_far`, `committed_branch`). A synthetic traversal loop the analysis would
+// lift is out of reach here (as for the tests above), so these build a program as
+// `emit_ray_query` does, through the same functions, and read the SPIR-V the vk backend
+// gets.
+
+use super::bitcode::{Op, V};
+use super::lower::rayquery::{self as rq_emit, LiveOutKind};
+
+/// What a lifted query leaves, in the order [`miss_guard_shader`] stores them.
+const KINDS: [LiveOutKind; 6] = [
+    LiveOutKind::CommittedRayT,
+    LiveOutKind::CommittedHitSentinel,
+    LiveOutKind::CommittedBaryU,
+    LiveOutKind::CommittedBaryV,
+    LiveOutKind::CommittedFrontFace,
+    LiveOutKind::DeadZero,
+];
+
+/// A compute program as `emit_ray_query` makes one for a Template B loop with a
+/// non-opaque callback: lanes 0..16 trace (the active-mask guard, `merge` joining the
+/// others' initial values and whether the lane traced), the callback commits a candidate
+/// nearer than the committed-so-far `T`, the live-outs of [`KINDS`] after the loop, and
+/// a committed instance id and object-to-world element read after it; everything stored
+/// to `u0`. `guarded`: as with `VICTORY_SHADER_RQ_MISS_GUARD` on; else as before.
+fn miss_guard_shader(guarded: bool) -> Shader {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    let entry = s.entry;
+    let tlas = s.root_tlas_handle(SLOT_TLAS_BASE);
+    let uav = s.root_uav_handle(0);
+    let rq = s.allocate_ray_query(entry, 0);
+    let (i32t, i1t, f32t, void) = (s.t.i32, s.t.i1, s.t.f32, s.t.void);
+    let zero = s.m.i32(0);
+    let k_ff = s.m.i32(0xff);
+    let mask = s.m.i32(0xFF);
+    let f = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
+    let origin = [f(&mut s, 0.25), f(&mut s, 0.25), f(&mut s, -2.0)];
+    let dir = [f(&mut s, 0.0), f(&mut s, 0.0), f(&mut s, 1.0)];
+    let (tmin, tmax) = (f(&mut s, 0.001), f(&mut s, 100.0));
+    let tmax_i = s.m.i32(100.0f32.to_bits());
+    let k0 = s.m.i32(0);
+    let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+    let k16 = s.m.i32(16);
+    let active = s.m.cmp(entry, pred::IULT, tid, k16);
+    let [trace, head, check, cb_body, commit, latch, done, merge] =
+        std::array::from_fn(|_| s.m.new_block());
+    s.m.terminate(entry, Term::CondBr(active, trace, merge));
+    s.ray_query_trace_inline(trace, rq, tlas, zero, mask, origin, tmin, dir, tmax);
+    s.m.terminate(trace, Term::Br(head));
+    let more = s.ray_query_proceed(head, rq);
+    s.m.terminate(head, Term::CondBr(more, check, done));
+    let kind = s.ray_query_state_i32(check, rq, rq_op::CANDIDATE_TYPE);
+    let triangle = s.m.cmp(check, pred::EQ, kind, zero);
+    s.m.terminate(check, Term::CondBr(triangle, cb_body, latch));
+
+    // The callback's committed-so-far `T`, `u`, `v`, front face and hit sentinel.
+    let cand_t = s.ray_query_state_f32(cb_body, rq, rq_op::CANDIDATE_TRIANGLE_RAY_T);
+    let (cb_end, so_far) = if guarded {
+        let miss = [tmax_i, zero, zero, k_ff];
+        let (join, so_far) =
+            rq_emit::committed_so_far(&mut s, rq, cb_body, [true, true, true], true, miss);
+        let sent = so_far.sentinel.expect("a sentinel");
+        let [u, v, ff] = [so_far.u, so_far.v, so_far.ff].map(|x| x.expect("wanted"));
+        (join, [so_far.t, u, v, ff, sent])
+    } else {
+        // (as `emit_ray_query` reads them with the guard off)
+        let t = s.ray_query_state_f32(cb_body, rq, rq_op::COMMITTED_RAY_T);
+        let t = s.m.cast(cb_body, Cast::Bitcast, t, i32t);
+        let st = s.ray_query_state_i32(cb_body, rq, rq_op::COMMITTED_STATUS);
+        let k1 = s.m.i32(1);
+        let hit = s.m.cmp(cb_body, pred::EQ, st, k1);
+        let k8 = s.m.i32(8);
+        let sent = s.m.select(cb_body, hit, k8, zero);
+        let mut uv = [zero; 2];
+        for (c, x) in uv.iter_mut().enumerate() {
+            let b = rq_op::COMMITTED_TRIANGLE_BARYCENTRICS;
+            let w = s.ray_query_state_vec_f32(cb_body, rq, b, c as u8);
+            *x = s.m.cast(cb_body, Cast::Bitcast, w, i32t);
+        }
+        let ff = s.ray_query_state_i1(cb_body, rq, rq_op::COMMITTED_TRIANGLE_FRONT_FACE);
+        let k_fe = s.m.i32(0xfe);
+        let ff = s.m.select(cb_body, ff, k_fe, k_ff);
+        (cb_body, [t, uv[0], uv[1], ff, sent])
+    };
+    let (mask4, align) = (s.m.i8(15), s.m.i32(4));
+    let undef = s.m.undef(i32t);
+    let at32 = s.m.i32(32);
+    let store = |s: &mut Shader, b: usize, at: V, w: [V; 4]| {
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, at, undef, w[0], w[1], w[2], w[3], mask4, align],
+        );
+    };
+    store(
+        &mut s,
+        cb_end,
+        at32,
+        [so_far[1], so_far[2], so_far[3], so_far[4]],
+    );
+    let old_t = s.m.cast(cb_end, Cast::Bitcast, so_far[0], f32t);
+    let nearer = s.m.cmp(cb_end, pred::OLT, cand_t, old_t);
+    s.m.terminate(cb_end, Term::CondBr(nearer, commit, latch));
+    s.ray_query_commit_non_opaque(commit, rq);
+    s.m.terminate(commit, Term::Br(latch));
+    s.m.terminate(latch, Term::Br(head));
+
+    // The live-outs, joined at `merge` with the initial values of the lanes that did
+    // not trace.
+    let (rq_end, vals) = if guarded {
+        let miss = [Some(tmax_i), None, Some(zero), Some(zero), Some(k_ff), None];
+        rq_emit::committed_live_outs(&mut s, rq, done, &KINDS, &miss, &[])
+    } else {
+        let vals = rq_emit::committed_live_outs_unguarded(&mut s, rq, done, &KINDS, &[]);
+        (done, vals)
+    };
+    s.m.terminate(rq_end, Term::Br(merge));
+    let inits = [tmax_i, zero, zero, zero, k_ff, zero];
+    let merged: Vec<V> = vals
+        .iter()
+        .zip(inits)
+        .map(|(&v, init)| {
+            let phi = s.m.phi(merge, i32t);
+            s.m.set_phi(phi, vec![(v, rq_end), (init, entry)]);
+            phi
+        })
+        .collect();
+    let traced = s.m.phi(merge, i1t);
+    let (yes, no) = (s.m.bool(true), s.m.bool(false));
+    s.m.set_phi(traced, vec![(yes, rq_end), (no, entry)]);
+
+    // A committed attribute read after the loop.
+    let attrs = |s: &mut Shader, b: usize| {
+        let inst = s.ray_query_state_i32(b, rq, rq_op::COMMITTED_INSTANCE_ID);
+        let row = s.ray_query_state_matrix_f32(b, rq, rq_op::COMMITTED_OBJ_TO_WORLD_3X4, 0, 3);
+        let row = s.m.cast(b, Cast::Bitcast, row, i32t);
+        vec![inst, row]
+    };
+    let (end, words) = if guarded {
+        let (hit, join, miss_from) = rq_emit::committed_branch(&mut s, merge, rq, Some(traced));
+        let words = attrs(&mut s, hit);
+        (
+            join,
+            rq_emit::committed_join(&mut s, join, hit, &miss_from, words),
+        )
+    } else {
+        (merge, attrs(&mut s, merge))
+    };
+    let (at0, at16) = (s.m.i32(0), s.m.i32(16));
+    store(
+        &mut s,
+        end,
+        at0,
+        [merged[0], merged[1], merged[2], merged[3]],
+    );
+    store(
+        &mut s,
+        end,
+        at16,
+        [merged[4], merged[5], words[0], words[1]],
+    );
+    s.m.terminate(end, Term::Ret);
+    s
+}
+
+/// [`miss_guard_shader`] cleaned up as the lowering's are, written as SPIR-V by the vk
+/// backend's emitter.
+fn miss_guard_spirv(guarded: bool) -> Vec<u32> {
+    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind};
+    let mut s = miss_guard_shader(guarded);
+    s.clean_up();
+    let layout = SpirvLayout {
+        root_views: vec![
+            (u32::from(SLOT_TLAS_BASE), SpirvRootViewKind::Srv),
+            (0, SpirvRootViewKind::Uav),
+        ],
+        ..Default::default()
+    };
+    crate::emit_spirv::emit_shader(&mut s, &layout).expect("SPIR-V")
+}
+
+/// The committed hit getters of a SPIR-V module (`(opcode, label of its block)`) that a
+/// path from their function's entry reaches without taking the hit edge of a branch on
+/// `OpRayQueryGetIntersectionTypeKHR(committed) == 1` (or the miss edge of `!= 1`, or
+/// either through `OpLogicalNot`), and how many committed getters there are in all. The
+/// type getter itself (`CommittedStatus`) is defined whenever the query is initialized.
+fn unguarded_committed_getters(words: &[u32]) -> (Vec<(u16, u32)>, usize) {
+    use crate::emit_spirv::writer::spv;
+    use std::collections::{HashMap, HashSet};
+    const OP_I_NOT_EQUAL: u16 = 171;
+    const OP_RETURN_VALUE: u16 = 254;
+    let getters = [
+        spv::OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR,
+    ];
+    let mut insts = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let (count, op) = ((words[at] >> 16) as usize, words[at] as u16);
+        assert!(
+            count > 0 && at + count <= words.len(),
+            "word {at}: a word count"
+        );
+        insts.push((op, &words[at..at + count]));
+        at += count;
+    }
+    let constants: HashMap<u32, u32> = insts
+        .iter()
+        .filter(|(op, w)| *op == spv::OP_CONSTANT && w.len() == 4)
+        .map(|(_, w)| (w[2], w[3]))
+        .collect();
+    let is_one = |id: u32| constants.get(&id) == Some(&1);
+    let status: HashSet<u32> = insts
+        .iter()
+        .filter(|(op, w)| *op == spv::OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR && is_one(w[4]))
+        .map(|(_, w)| w[2])
+        .collect();
+    // Conditions true exactly on a committed triangle (`hit`) and exactly off one (`miss`).
+    let (mut hit, mut miss) = (HashSet::new(), HashSet::new());
+    for (op, w) in &insts {
+        let compares = |w: &[u32]| {
+            (status.contains(&w[3]) && is_one(w[4])) || (status.contains(&w[4]) && is_one(w[3]))
+        };
+        match *op {
+            spv::OP_I_EQUAL if compares(w) => {
+                hit.insert(w[2]);
+            }
+            OP_I_NOT_EQUAL if compares(w) => {
+                miss.insert(w[2]);
+            }
+            spv::OP_LOGICAL_NOT if hit.contains(&w[3]) => {
+                miss.insert(w[2]);
+            }
+            spv::OP_LOGICAL_NOT if miss.contains(&w[3]) => {
+                hit.insert(w[2]);
+            }
+            _ => {}
+        }
+    }
+    // Per function: blocks, their edges less the hit edges, and the committed getters.
+    let (mut bad, mut all) = (Vec::new(), 0);
+    let mut entry: Option<u32> = None;
+    let mut block = 0;
+    let mut edges: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut found: Vec<(u16, u32)> = Vec::new();
+    for (op, w) in &insts {
+        match *op {
+            spv::OP_LABEL => {
+                block = w[1];
+                entry.get_or_insert(block);
+                edges.entry(block).or_default();
+            }
+            spv::OP_BRANCH => edges.entry(block).or_default().push(w[1]),
+            spv::OP_BRANCH_CONDITIONAL => {
+                let e = edges.entry(block).or_default();
+                if !hit.contains(&w[1]) {
+                    e.push(w[2]);
+                }
+                if !miss.contains(&w[1]) {
+                    e.push(w[3]);
+                }
+            }
+            spv::OP_SWITCH => {
+                let e = edges.entry(block).or_default();
+                e.push(w[2]);
+                e.extend(w[3..].chunks(2).filter_map(|c| c.get(1).copied()));
+            }
+            op if getters.contains(&op) && is_one(w[4]) => {
+                all += 1;
+                found.push((op, block));
+            }
+            spv::OP_RETURN | OP_RETURN_VALUE | spv::OP_UNREACHABLE | spv::OP_KILL => {}
+            spv::OP_FUNCTION_END => {
+                let mut seen = HashSet::new();
+                let mut work: Vec<u32> = entry.take().into_iter().collect();
+                while let Some(b) = work.pop() {
+                    if seen.insert(b) {
+                        work.extend(edges.get(&b).into_iter().flatten().copied());
+                    }
+                }
+                bad.extend(found.drain(..).filter(|(_, b)| seen.contains(b)));
+                edges.clear();
+            }
+            _ => {}
+        }
+    }
+    (bad, all)
+}
+
+/// With the guard, no committed `T`, barycentric, front face or attribute getter runs
+/// unless `CommittedStatus` is a committed triangle, in the callback, after the loop and
+/// in the attribute read; and the module passes the SPIR-V structure checks. Without
+/// it (the program as before) the same reads are reachable on a miss: what the check
+/// is for.
+#[test]
+fn committed_getters_run_only_behind_a_committed_status_branch() {
+    use crate::emit_spirv::writer::spv;
+    let guarded = miss_guard_spirv(true);
+    crate::emit_spirv::tests::validate_spirv_structure(&guarded)
+        .expect("the guarded module is structurally valid SPIR-V");
+    let (bad, all) = unguarded_committed_getters(&guarded);
+    assert!(
+        bad.is_empty(),
+        "committed getters reachable on a miss: {bad:?}"
+    );
+    // T, u, v, front face in the callback and after the loop; instance id and the
+    // object-to-world element after it: none folded away.
+    assert_eq!(all, 10, "every committed read is still there");
+
+    let unguarded = miss_guard_spirv(false);
+    crate::emit_spirv::tests::validate_spirv_structure(&unguarded).expect("valid SPIR-V");
+    let (bad, all) = unguarded_committed_getters(&unguarded);
+    assert_eq!(all, 10);
+    let ops: std::collections::BTreeSet<u16> = bad.iter().map(|&(op, _)| op).collect();
+    for op in [
+        spv::OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+        // (DXIL's `CommittedInstanceID` is SPIR-V's `InstanceCustomIndex`)
+        spv::OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+        spv::OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+    ] {
+        assert!(
+            ops.contains(&op),
+            "unguarded, opcode {op} runs on a miss: {bad:?}"
+        );
+    }
+}
+
+/// The guarded program passes `dxil.dll` (the D3D12 host's form of the same lowering).
+#[test]
+fn the_guarded_ray_query_program_validates() {
+    let mut s = miss_guard_shader(true);
+    s.clean_up();
+    let mut dxil = s.finish();
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v
+            .validate(&mut dxil)
+            .expect("dxil.dll accepts the guarded RayQuery program"),
+        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
+    }
+}
+
+/// The incoming values of phi `v`.
+fn phi_incoming(s: &Shader, v: V) -> Vec<(V, usize)> {
+    let V::Inst(i) = v else {
+        panic!("{v:?} is not an instruction")
+    };
+    match &s.m.insts[i as usize].op {
+        Op::Phi(incoming) => incoming.clone(),
+        _ => panic!("{v:?} is not a phi"),
+    }
+}
+
+/// On a miss each live-out is what the software loop leaves: the ray's `TMax` for `T`,
+/// the loop's initial value for the barycentrics and front face; the sentinel is 0 and
+/// a dead value 0, with no join. The getters are in the block the status branch takes on
+/// a hit, and `done_blk` keeps none of them.
+#[test]
+fn a_miss_gives_the_software_loop_s_values() {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    let entry = s.entry;
+    let rq = s.allocate_ray_query(entry, 0);
+    let done = s.m.new_block();
+    s.m.terminate(entry, Term::Br(done));
+    let tmax_i = s.m.i32(100.0f32.to_bits());
+    let (u0, v0, ff0) = (s.m.i32(7), s.m.i32(9), s.m.i32(0xff));
+    let miss = [Some(tmax_i), None, Some(u0), Some(v0), Some(ff0), None];
+    let (join, vals) = rq_emit::committed_live_outs(&mut s, rq, done, &KINDS, &miss, &[]);
+    assert_ne!(join, done);
+    let Some(Term::CondBr(_, hit_blk, to_join)) = s.m.blocks[done].term.clone() else {
+        panic!("done_blk branches on the status")
+    };
+    assert_eq!(to_join, join, "a miss goes straight to the join");
+    for (k, want) in [(0, tmax_i), (2, u0), (3, v0), (4, ff0)] {
+        let incoming = phi_incoming(&s, vals[k]);
+        assert_eq!(incoming.len(), 2, "{:?}", KINDS[k]);
+        assert!(
+            incoming.contains(&(want, done)),
+            "{:?}: {incoming:?}",
+            KINDS[k]
+        );
+        assert!(
+            incoming.iter().any(|&(_, b)| b == hit_blk),
+            "{:?}",
+            KINDS[k]
+        );
+    }
+    assert_eq!(vals[5], s.m.i32(0), "dead: 0");
+    let V::Inst(sent) = vals[1] else { panic!() };
+    assert!(
+        matches!(s.m.insts[sent as usize].op, Op::Select(..)),
+        "the sentinel selects on the status, no getter"
+    );
+    // `done_blk` reads the status alone; the four getters are in `hit_blk`.
+    let calls = |s: &Shader, b: usize| {
+        s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(s.m.insts[i as usize].op, Op::Call(..)))
+            .count()
+    };
+    assert_eq!(calls(&s, done), 1, "CommittedStatus");
+    assert_eq!(calls(&s, hit_blk), 4, "T, u, v, front face");
+}
+
+/// A query that reads nothing committed (only dead values) is emitted as without the
+/// guard, byte for byte: no status read, no branch.
+#[test]
+fn a_query_reading_nothing_committed_is_unchanged_by_the_guard() {
+    let kinds = [LiveOutKind::DeadZero, LiveOutKind::IterOverflowZero];
+    let build = |guarded: bool| {
+        let mut s = ray_query_shader_prefix();
+        let (entry, done) = (s.entry, s.m.new_block());
+        let rq = s.allocate_ray_query(entry, 0);
+        s.m.terminate(entry, Term::Br(done));
+        let end = if guarded {
+            rq_emit::committed_live_outs(&mut s, rq, done, &kinds, &[None, None], &[]).0
+        } else {
+            rq_emit::committed_live_outs_unguarded(&mut s, rq, done, &kinds, &[]);
+            done
+        };
+        s.m.terminate(end, Term::Ret);
+        s.finish()
+    };
+    assert_eq!(build(true), build(false));
+}
+
+/// A compute program's start, for the tests that build their own.
+fn ray_query_shader_prefix() -> Shader {
+    let mut s = Shader::new(false);
+    s.threads = Some([32, 1, 1]);
+    s
+}
+
+/// `VICTORY_SHADER_RQ_MISS_GUARD=0`: the live-outs are read as before Wave 25A, byte for
+/// byte (the code below is `emit_ray_query`'s step 6 as it was, on a `Shader`); with the
+/// guard the program differs.
+#[test]
+fn without_the_guard_the_live_outs_are_the_old_code_byte_for_byte() {
+    /// `emit_ray_query`'s step 6 before Wave 25A (`self.as_int` being a bitcast in
+    /// `self.cur`, which was `done_blk`).
+    fn old(s: &mut Shader, rq: V, done_blk: usize, kinds: &[LiveOutKind], zero: V) -> Vec<V> {
+        let as_int = |s: &mut Shader, f: V| {
+            let i32t = s.t.i32;
+            s.m.cast(done_blk, Cast::Bitcast, f, i32t)
+        };
+        let mut cached_t: Option<V> = None;
+        let mut cached_sent: Option<V> = None;
+        let mut cached_u: Option<V> = None;
+        let mut cached_v: Option<V> = None;
+        let mut cached_ff: Option<V> = None;
+        let mut rq_live_vals = Vec::with_capacity(kinds.len());
+        for &kind in kinds {
+            let v = match kind {
+                LiveOutKind::CommittedRayT => *cached_t.get_or_insert_with(|| {
+                    let f = s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+                    as_int(s, f)
+                }),
+                LiveOutKind::CommittedHitSentinel => *cached_sent.get_or_insert_with(|| {
+                    let st_i = s.ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
+                    let k1 = s.m.i32(1);
+                    let hit = s.m.cmp(done_blk, pred::EQ, st_i, k1);
+                    let k8 = s.m.i32(8);
+                    s.m.select(done_blk, hit, k8, zero)
+                }),
+                LiveOutKind::CommittedBaryU => *cached_u.get_or_insert_with(|| {
+                    let f = s.ray_query_state_vec_f32(
+                        done_blk,
+                        rq,
+                        rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+                        0,
+                    );
+                    as_int(s, f)
+                }),
+                LiveOutKind::CommittedBaryV => *cached_v.get_or_insert_with(|| {
+                    let f = s.ray_query_state_vec_f32(
+                        done_blk,
+                        rq,
+                        rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+                        1,
+                    );
+                    as_int(s, f)
+                }),
+                LiveOutKind::CommittedFrontFace => *cached_ff.get_or_insert_with(|| {
+                    let ff =
+                        s.ray_query_state_i1(done_blk, rq, rq_op::COMMITTED_TRIANGLE_FRONT_FACE);
+                    let k_fe = s.m.i32(0xfe);
+                    let k_ff = s.m.i32(0xff);
+                    s.m.select(done_blk, ff, k_fe, k_ff)
+                }),
+                LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
+                LiveOutKind::Accumulator(_) => unreachable!("none here"),
+            };
+            rq_live_vals.push(v);
+        }
+        rq_live_vals
+    }
+    // Every kind, some twice (each getter is read once).
+    let kinds = [KINDS.as_slice(), &KINDS[..3]].concat();
+    let build = |how: u8| {
+        let mut s = ray_query_shader_prefix();
+        let entry = s.entry;
+        let uav = s.root_uav_handle(0);
+        let rq = s.allocate_ray_query(entry, 0);
+        let zero = s.m.i32(0);
+        let done = s.m.new_block();
+        s.m.terminate(entry, Term::Br(done));
+        let (end, vals) = match how {
+            0 => (done, old(&mut s, rq, done, &kinds, zero)),
+            1 => (
+                done,
+                rq_emit::committed_live_outs_unguarded(&mut s, rq, done, &kinds, &[]),
+            ),
+            _ => {
+                let tmax_i = s.m.i32(100.0f32.to_bits());
+                let miss: Vec<Option<V>> = kinds
+                    .iter()
+                    .map(|k| match k {
+                        LiveOutKind::CommittedRayT => Some(tmax_i),
+                        LiveOutKind::CommittedBaryU
+                        | LiveOutKind::CommittedBaryV
+                        | LiveOutKind::CommittedFrontFace => Some(zero),
+                        _ => None,
+                    })
+                    .collect();
+                rq_emit::committed_live_outs(&mut s, rq, done, &kinds, &miss, &[])
+            }
+        };
+        let (void, i32t) = (s.t.void, s.t.i32);
+        let (mask, align, undef) = (s.m.i8(15), s.m.i32(4), s.m.undef(i32t));
+        for (n, w) in vals.chunks(4).enumerate() {
+            let at = s.m.i32(16 * n as u32);
+            let mut args = vec![uav, at, undef];
+            args.extend((0..4).map(|k| w.get(k).copied().unwrap_or(zero)));
+            args.extend([mask, align]);
+            s.op(end, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+        }
+        s.m.terminate(end, Term::Ret);
+        s.finish()
+    };
+    let (old, unguarded, guarded) = (build(0), build(1), build(2));
+    assert_eq!(unguarded, old, "the switch off: the old code's module");
+    assert_ne!(guarded, old, "the switch on: the guarded module");
+}
+
+/// The guard keys the translation apart when the loops are lifted (so a cache made
+/// before serves none of the unguarded programs), and `=0` keys as before plus the
+/// switch's own entry; with hardware ray tracing off or unlifted nothing changes.
+#[test]
+fn the_translation_key_names_the_miss_guard_when_lifting() {
+    let key = |hw: bool, lift: bool, guard: bool| {
+        let _g = HwRt::on(hw);
+        let old_lift = super::TEST_HW_RT_LIFT.replace(Some(lift));
+        let old_guard = super::TEST_RQ_MISS_GUARD.replace(Some(guard));
+        let s = super::translation_settings();
+        super::TEST_HW_RT_LIFT.set(old_lift);
+        super::TEST_RQ_MISS_GUARD.set(old_guard);
+        s
+    };
+    let off = key(false, true, false);
+    assert_eq!(
+        key(false, true, true),
+        off,
+        "no hardware ray tracing: unchanged"
+    );
+    assert_eq!(key(true, true, false), off.clone() + " hw-rt=1");
+    assert_eq!(
+        key(true, true, true),
+        off.clone() + " hw-rt=1 rq-miss-guard=1"
+    );
+    assert_eq!(key(true, false, true), off + " hw-rt=1 hw-rt-lift=0");
+    // On by default.
+    assert!(super::rq_miss_guard() || std::env::var_os("VICTORY_SHADER_RQ_MISS_GUARD").is_some());
 }
