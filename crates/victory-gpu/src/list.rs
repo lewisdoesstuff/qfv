@@ -905,7 +905,7 @@ fn new_list(
         #[cfg(windows)]
         lazy: std::sync::atomic::AtomicBool::new(lazy),
         #[cfg(all(windows, feature = "vk"))]
-        vk: crate::vklist::new_side(pipeline).map(std::sync::Mutex::new),
+        vk: crate::vklist::new_side(pipeline, kind).map(std::sync::Mutex::new),
     });
     #[cfg(not(windows))]
     let _ = pipeline;

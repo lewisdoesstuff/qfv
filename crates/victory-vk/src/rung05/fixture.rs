@@ -792,9 +792,21 @@ impl Fixture {
 
     /// A recorder on the backend's device, arenas, value writer and heaps.
     pub fn recorder(&self) -> Box<Recorder> {
+        self.recorder_on(QueueKind::Graphics)
+    }
+
+    /// [`Self::recorder`] for a list executed on `queue` (Wave 17B: its
+    /// family's command buffers, `Recorder::begin_on`).
+    pub fn recorder_on(&self, queue: QueueKind) -> Box<Recorder> {
         let b = self.s.backend;
-        Recorder::begin(&b.dev, &b.arenas, &b.writer, b.heap.addrs(&b.samplers))
-            .expect("Recorder::begin")
+        Recorder::begin_on(
+            &b.dev,
+            &b.arenas,
+            &b.writer,
+            b.heap.addrs(&b.samplers),
+            queue,
+        )
+        .expect("Recorder::begin_on")
     }
 
     /// Finishes `rec` and submits it as one list on `queue`, in a new frame.

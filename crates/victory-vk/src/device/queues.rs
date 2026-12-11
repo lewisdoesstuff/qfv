@@ -17,12 +17,25 @@
 //!   well (one queue for everything; an A/B of the copy family).
 //! - `legacy`: three queues of family 0 (graphics, compute, transfer) and a
 //!   fourth for presents, as before 10D.
+//! - `async_compute` (Wave 17B): as `single_gr`, but the title's compute
+//!   timeline runs on queue 0 of the **compute-only family** (NVIDIA family
+//!   2, priority 1.0), which the card runs beside the GR engine (async
+//!   compute) instead of time-slicing it; the background queue moves to
+//!   queue 1 of that family (priority 0.0). What it takes (all of it only in
+//!   this mode, so `single_gr` stays the exact baseline):
+//!   - compute lists are recorded from command pools of that family
+//!     (`list::CmdArenaPool`, `Recorder::begin_on` with the list's queue);
+//!     the submitter's preludes and items on that timeline from scratch
+//!     pools of it (`submit::Lane::family`);
+//!   - every barrier and timestamp recorded on a command buffer of that
+//!     family loses its graphics-only stages and accesses ([`super::cq`],
+//!     one place for every recorder of such buffers, the frontend's own
+//!     RT builds included); graphics-only commands on a compute list fail
+//!     that list loudly (`Recorder::gfx_refused`);
+//!   - buffers and images are `CONCURRENT` over the families in use
+//!     ([`Queues::share_title`], [`Queues::share_images`]).
 //!
-//! Why not compute on the compute-only family (`async_families`): the
-//! title's compute lists are recorded from family-0 pools with barriers that
-//! name graphics stages (`sync.rs` maps D3D12 states to FRAGMENT_SHADER,
-//! DRAW_INDIRECT, ...), invalid on a compute-only queue; every title
-//! resource would need `CONCURRENT` too. Not done (10D report).
+//!   Without a compute-only family it is `single_gr`.
 //!
 //! In every mode the three *timelines* stay (graphics, compute, transfer;
 //! `submit`): only which `VkQueue` runs each changes. The submitter never
@@ -42,11 +55,12 @@ pub enum Mode {
     Legacy,
     SingleGr,
     SingleAll,
+    AsyncCompute,
 }
 
 impl Mode {
-    /// `VICTORY_VK_QUEUE_MODE` (`legacy`, `single_gr`, `single_all`); an
-    /// unknown value is said once and gives the default.
+    /// `VICTORY_VK_QUEUE_MODE` (`legacy`, `single_gr`, `single_all`,
+    /// `async_compute`); an unknown value is said once and gives the default.
     pub fn from_env() -> Mode {
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
@@ -64,6 +78,7 @@ impl Mode {
             "" | "single_gr" | "single" => Some(Mode::SingleGr),
             "single_all" => Some(Mode::SingleAll),
             "legacy" | "0" => Some(Mode::Legacy),
+            "async_compute" | "async" => Some(Mode::AsyncCompute),
             _ => None,
         }
     }
@@ -73,7 +88,34 @@ impl Mode {
             Mode::Legacy => "legacy",
             Mode::SingleGr => "single_gr",
             Mode::SingleAll => "single_all",
+            Mode::AsyncCompute => "async_compute",
         }
+    }
+}
+
+/// Up to three distinct queue families a resource is shared over
+/// (`CONCURRENT`), in a fixed order (graphics first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Families {
+    n: u8,
+    f: [u32; 3],
+}
+
+impl Families {
+    /// `fams` without repeats; `None` when that is one family (`EXCLUSIVE`).
+    pub fn of(fams: &[u32]) -> Option<Families> {
+        let mut out = Families { n: 0, f: [0; 3] };
+        for &x in fams {
+            if !out.as_slice().contains(&x) && (out.n as usize) < out.f.len() {
+                out.f[out.n as usize] = x;
+                out.n += 1;
+            }
+        }
+        (out.n >= 2).then_some(out)
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.f[..self.n as usize]
     }
 }
 
@@ -84,8 +126,13 @@ pub struct Queues {
     /// The graphics family (graphics + compute + transfer + sparse).
     pub family: u32,
     pub graphics: vk::Queue,
-    /// The title's compute timeline's queue (= `graphics` unless `legacy`).
+    /// The title's compute timeline's queue (= `graphics` in the single
+    /// modes; another family-0 queue in `legacy`; queue 0 of the
+    /// compute-only family in `async_compute`). Guarded by
+    /// `Device::compute_queue` when it is not the graphics queue's family.
     pub compute: vk::Queue,
+    /// Family of [`Queues::compute`] (= `family` unless `async_compute`).
+    pub compute_family: u32,
     /// The copy lane: sparse binds, and items that only copy buffers
     /// (`SubmitHandle::run_copy_item_ex`). Guarded by `Device::transfer_queue`.
     pub transfer: vk::Queue,
@@ -195,6 +242,19 @@ impl Plan {
                 count: count.min(3),
             });
         }
+        // Wave 17B: the title's compute timeline on queue 0 of the
+        // compute-only family; the background on its queue 1 (or, with one
+        // queue there, a family-0 queue at priority 0, else none). Without a
+        // compute-only family this is `single_gr`.
+        let mode = match (mode, bg_family) {
+            (Mode::AsyncCompute, None) => {
+                eprintln!(
+                    "victory-vk: VICTORY_VK_QUEUE_MODE=async_compute but no compute-only queue family; single_gr"
+                );
+                Mode::SingleGr
+            }
+            (m, _) => m,
+        };
         // The single modes: queue 0 of `family` for graphics, compute and
         // (unless dedicated) presents; then the extras family 0 has room for.
         let mut prio = vec![1.0f32];
@@ -204,7 +264,7 @@ impl Plan {
                 prio.len() as u32 - 1
             })
         };
-        let copy = if mode == Mode::SingleGr {
+        let copy = if matches!(mode, Mode::SingleGr | Mode::AsyncCompute) {
             copy_family(families, family)
         } else {
             None
@@ -217,12 +277,23 @@ impl Plan {
             }
             None => (family, 0),
         };
-        let background = match bg_family {
-            Some(bf) => {
+        let mut compute = (family, 0);
+        let background = match (mode, bg_family) {
+            (Mode::AsyncCompute, Some(bf)) => {
+                compute = (bf, 0);
+                if families[bf as usize].queue_count >= 2 {
+                    create.push((bf, vec![1.0f32, 0.0]));
+                    Some((bf, 1))
+                } else {
+                    create.push((bf, vec![1.0f32]));
+                    next(0.0, &mut prio).map(|i| (family, i))
+                }
+            }
+            (_, Some(bf)) => {
                 create.push((bf, vec![0.0f32]));
                 Some((bf, 0))
             }
-            None => next(0.0, &mut prio).map(|i| (family, i)),
+            (_, None) => next(0.0, &mut prio).map(|i| (family, i)),
         };
         let present = if present_own {
             next(1.0, &mut prio).map(|i| (family, i))
@@ -235,11 +306,11 @@ impl Plan {
             family,
             create,
             graphics: (family, 0),
-            compute: (family, 0),
+            compute,
             transfer,
             background,
             present,
-            count: 1,
+            count: if compute == (family, 0) { 1 } else { 2 },
         })
     }
 }
@@ -323,6 +394,7 @@ impl Queues {
             family: plan.family,
             graphics: q(plan.graphics),
             compute: q(plan.compute),
+            compute_family: plan.compute.0,
             transfer: q(plan.transfer),
             transfer_family: plan.transfer.0,
             count: plan.count,
@@ -340,8 +412,34 @@ impl Queues {
 
     /// The distinct families resources the copy lane touches are shared
     /// over (`CONCURRENT`), or `None` when that is one family (`EXCLUSIVE`).
-    pub fn share(&self) -> Option<[u32; 2]> {
-        (self.transfer_family != self.family).then_some([self.family, self.transfer_family])
+    /// With `async_compute` the compute family is among them too (title
+    /// compute work reads and writes those buffers).
+    pub fn share(&self) -> Option<Families> {
+        Families::of(&[self.family, self.transfer_family, self.compute_family])
+    }
+
+    /// Wave 17B: whether the title's compute timeline is on a family of its
+    /// own (`async_compute`).
+    pub fn compute_apart(&self) -> bool {
+        self.compute_family != self.family
+    }
+
+    /// Wave 17B: the families every other buffer is shared over: `None`
+    /// (`EXCLUSIVE`, as before) unless the compute timeline is on a family
+    /// of its own; then all the families in use (graphics, compute, copy).
+    pub fn share_title(&self) -> Option<Families> {
+        if self.compute_apart() {
+            self.share()
+        } else {
+            None
+        }
+    }
+
+    /// Wave 17B: the families images are shared over: graphics and compute
+    /// when compute has a family of its own (the copy lane copies buffers
+    /// only), else `None` (`EXCLUSIVE`).
+    pub fn share_images(&self) -> Option<Families> {
+        Families::of(&[self.family, self.compute_family])
     }
 }
 
@@ -349,7 +447,7 @@ impl Queues {
 mod tests {
     use ash::vk;
 
-    use super::{FLAGS, Mode, Plan};
+    use super::{FLAGS, Families, Mode, Plan};
     use crate::testkit::Kit;
 
     fn fam(flags: vk::QueueFlags, n: u32) -> vk::QueueFamilyProperties {
@@ -379,7 +477,73 @@ mod tests {
         assert_eq!(Mode::parse("single_gr"), Some(Mode::SingleGr));
         assert_eq!(Mode::parse("single_all"), Some(Mode::SingleAll));
         assert_eq!(Mode::parse("legacy"), Some(Mode::Legacy));
+        assert_eq!(Mode::parse("async_compute"), Some(Mode::AsyncCompute));
         assert_eq!(Mode::parse("async_families"), None);
+        for m in [
+            Mode::Legacy,
+            Mode::SingleGr,
+            Mode::SingleAll,
+            Mode::AsyncCompute,
+        ] {
+            assert_eq!(Mode::parse(m.name()), Some(m));
+        }
+    }
+
+    /// Wave 17B: compute on queue 0 of the compute-only family at full
+    /// priority, the background on its queue 1 at priority 0, the copy lane
+    /// as `single_gr`; still one family-0 queue (one GR context).
+    #[test]
+    fn vk_cpu_async_compute_on_nvidia_puts_compute_on_family_2() {
+        let p = Plan::new(&nvidia(), false, Mode::AsyncCompute, false).unwrap();
+        assert_eq!(p.mode, Mode::AsyncCompute);
+        assert_eq!(p.graphics, (0, 0));
+        assert_eq!(p.compute, (2, 0));
+        assert_eq!(p.transfer, (1, 0));
+        assert_eq!(p.background, Some((2, 1)));
+        assert_eq!(p.present, None);
+        assert_eq!(p.count, 2);
+        assert_eq!(
+            p.create,
+            vec![(0, vec![1.0]), (1, vec![1.0]), (2, vec![1.0, 0.0])]
+        );
+        let p = Plan::new(&nvidia(), false, Mode::AsyncCompute, true).unwrap();
+        assert_eq!(p.present, Some((0, 1)));
+        assert_eq!(p.create[0], (0, vec![1.0, 1.0]));
+    }
+
+    /// One queue in the compute-only family: the background falls back to a
+    /// family-0 queue at priority 0; no compute-only family: `single_gr`.
+    #[test]
+    fn vk_cpu_async_compute_fallbacks() {
+        use vk::QueueFlags as F;
+        let one = [
+            fam(FLAGS, 16),
+            fam(F::TRANSFER | F::SPARSE_BINDING, 2),
+            fam(F::COMPUTE | F::TRANSFER, 1),
+        ];
+        let p = Plan::new(&one, false, Mode::AsyncCompute, false).unwrap();
+        assert_eq!(p.compute, (2, 0));
+        assert_eq!(p.background, Some((0, 1)));
+        assert_eq!(
+            p.create,
+            vec![(0, vec![1.0, 0.0]), (1, vec![1.0]), (2, vec![1.0])]
+        );
+        let none = [fam(FLAGS, 16), fam(F::TRANSFER | F::SPARSE_BINDING, 2)];
+        let p = Plan::new(&none, false, Mode::AsyncCompute, false).unwrap();
+        assert_eq!(p.mode, Mode::SingleGr);
+        assert_eq!(
+            p,
+            Plan::new(&none, false, Mode::SingleGr, false).unwrap(),
+            "exactly single_gr"
+        );
+    }
+
+    #[test]
+    fn vk_cpu_families_are_distinct_and_ordered() {
+        assert_eq!(Families::of(&[0, 0, 0]), None);
+        assert_eq!(Families::of(&[0, 1, 0]).unwrap().as_slice(), &[0, 1]);
+        assert_eq!(Families::of(&[0, 1, 2]).unwrap().as_slice(), &[0, 1, 2]);
+        assert_eq!(Families::of(&[0, 2, 2]).unwrap().as_slice(), &[0, 2]);
     }
 
     #[test]
@@ -482,6 +646,17 @@ mod tests {
         } else if q.mode == super::Mode::Legacy {
             assert_eq!(q.count, 3);
             assert!(q.graphics != q.compute && q.compute != q.transfer && q.graphics != q.transfer);
+            if let Some(b) = q.background {
+                assert!(b != q.graphics && b != q.compute && b != q.transfer);
+            }
+        } else if q.mode == super::Mode::AsyncCompute {
+            let cflags = families[q.compute_family as usize].queue_flags;
+            assert!(q.compute_apart() && q.compute != q.graphics);
+            assert!(
+                cflags.contains(vk::QueueFlags::COMPUTE)
+                    && !cflags.contains(vk::QueueFlags::GRAPHICS),
+                "{cflags:?}"
+            );
             if let Some(b) = q.background {
                 assert!(b != q.graphics && b != q.compute && b != q.transfer);
             }

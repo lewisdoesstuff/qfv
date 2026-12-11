@@ -30,6 +30,7 @@
 //!
 //! Started from victory-vk-probe's context (local/vk-probe c4de01ffb).
 
+pub mod cq;
 pub mod present;
 pub mod queues;
 
@@ -532,6 +533,11 @@ pub struct Device {
     /// graphics queue (`Queues::transfer_is_graphics`) the submitter takes it
     /// after `gfx_queue` around every use of that queue too.
     pub transfer_queue: Mutex<()>,
+    /// Wave 17B: leaf lock around `queues.compute` when the compute timeline
+    /// has a queue of its own family (`async_compute`); the submitter's
+    /// compute lane takes it instead of `gfx_queue`. Taken after `gfx_queue`
+    /// and before `transfer_queue` when more than one is held (`with_idle`).
+    pub compute_queue: Mutex<()>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub exts: BTreeSet<String>,
@@ -909,6 +915,18 @@ impl Device {
         // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
             .map_err(|e| format!("device: {e}"))?;
+        // Wave 17B: barriers and timestamps on command buffers of the
+        // compute-only family lose their graphics-only stages (`cq`), before
+        // any pool is made or the device is cloned.
+        let device = if plan.compute.0 != plan.family {
+            eprintln!(
+                "victory-vk: async_compute: compute timeline on family {} (barrier guard on)",
+                plan.compute.0
+            );
+            cq::install(device, plan.compute.0)
+        } else {
+            device
+        };
         let queues = queues::Queues::get(&device, &plan);
         let queue = queues.graphics;
         let pci = vk::CommandPoolCreateInfo::default()
@@ -962,6 +980,7 @@ impl Device {
             queue,
             queues,
             transfer_queue: Mutex::new(()),
+            compute_queue: Mutex::new(()),
             props,
             mem,
             exts,
@@ -993,13 +1012,52 @@ impl Device {
     pub fn share_copy_lane<'a>(
         &self,
         info: vk::BufferCreateInfo<'a>,
-        families: &'a mut [u32; 2],
+        families: &'a mut [u32; 3],
     ) -> vk::BufferCreateInfo<'a> {
         match self.queues.share() {
             Some(f) => {
-                *families = f;
+                let n = f.as_slice().len();
+                families[..n].copy_from_slice(f.as_slice());
                 info.sharing_mode(vk::SharingMode::CONCURRENT)
-                    .queue_family_indices(&families[..])
+                    .queue_family_indices(&families[..n])
+            }
+            None => info,
+        }
+    }
+
+    /// Wave 17B: `info` (a buffer the copy lane does not copy) made
+    /// `CONCURRENT` over every family in use when the compute timeline has
+    /// a family of its own (`Queues::share_title`); unchanged otherwise.
+    pub fn share_buffer<'a>(
+        &self,
+        info: vk::BufferCreateInfo<'a>,
+        families: &'a mut [u32; 3],
+    ) -> vk::BufferCreateInfo<'a> {
+        match self.queues.share_title() {
+            Some(f) => {
+                let n = f.as_slice().len();
+                families[..n].copy_from_slice(f.as_slice());
+                info.sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(&families[..n])
+            }
+            None => info,
+        }
+    }
+
+    /// Wave 17B: `info` made `CONCURRENT` over the graphics and compute
+    /// families when they differ (`Queues::share_images`); unchanged
+    /// (`EXCLUSIVE`) otherwise.
+    pub fn share_image<'a>(
+        &self,
+        info: vk::ImageCreateInfo<'a>,
+        families: &'a mut [u32; 3],
+    ) -> vk::ImageCreateInfo<'a> {
+        match self.queues.share_images() {
+            Some(f) => {
+                let n = f.as_slice().len();
+                families[..n].copy_from_slice(f.as_slice());
+                info.sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(&families[..n])
             }
             None => info,
         }
@@ -1074,14 +1132,14 @@ impl Device {
         copy_lane: bool,
     ) -> Result<Buf, String> {
         let d = &self.device;
-        let mut share = [0u32; 2];
+        let mut share = [0u32; 3];
         let bci = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
         let bci = if copy_lane {
             self.share_copy_lane(bci, &mut share)
         } else {
-            bci
+            self.share_buffer(bci, &mut share)
         };
         // SAFETY: valid create info.
         let buffer = unsafe { d.create_buffer(&bci, None) }.map_err(|e| e.to_string())?;

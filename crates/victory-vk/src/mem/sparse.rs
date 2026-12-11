@@ -445,7 +445,7 @@ impl SparsePool {
         let usage = super::TITLE_BUFFER_USAGE;
         // Wave 10D: copy-backs copy the pool on the copy lane (`CONCURRENT`
         // when that is another family; `Device::share_copy_lane`).
-        let mut share = [0u32; 2];
+        let mut share = [0u32; 3];
         let bci = dev.share_copy_lane(
             vk::BufferCreateInfo::default()
                 .size(BUFFER_SIZE)

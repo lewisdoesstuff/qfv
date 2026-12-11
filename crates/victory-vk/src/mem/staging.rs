@@ -171,19 +171,20 @@ pub struct StagingRing {
     inner: Mutex<Inner>,
     /// Wave 10D: the families slabs are shared over (`CONCURRENT`) when the
     /// copy lane (copy-backs read and write the up and down slabs) is on
-    /// another family than graphics (`Queues::share`).
-    share: Option<[u32; 2]>,
+    /// another family than graphics (`Queues::share`; with `async_compute`
+    /// the compute family too).
+    share: Option<crate::device::queues::Families>,
 }
 
 /// `bci` `CONCURRENT` over `share` when given (Wave 10D).
 fn shared<'a>(
     bci: vk::BufferCreateInfo<'a>,
-    share: &'a Option<[u32; 2]>,
+    share: &'a Option<crate::device::queues::Families>,
 ) -> vk::BufferCreateInfo<'a> {
     match share {
         Some(f) => bci
             .sharing_mode(vk::SharingMode::CONCURRENT)
-            .queue_family_indices(&f[..]),
+            .queue_family_indices(f.as_slice()),
         None => bci,
     }
 }

@@ -335,9 +335,14 @@ impl Drop for Made<'_> {
 /// The arena's buffer (all of it, never split) and the ReBAR memory type
 /// (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, on the biggest heap).
 fn prepare(dev: &Device, len: u64) -> Result<(vk::Buffer, u32)> {
-    let bci = vk::BufferCreateInfo::default()
-        .size(len)
-        .usage(super::TITLE_BUFFER_USAGE);
+    // Wave 17B: shared with the compute family under `async_compute`.
+    let mut share = [0u32; 3];
+    let bci = dev.share_buffer(
+        vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(super::TITLE_BUFFER_USAGE),
+        &mut share,
+    );
     // SAFETY: valid create info; a fresh buffer.
     let buffer = unsafe { dev.device.create_buffer(&bci, None) }
         .map_err(|r| Error::vk("vkCreateBuffer", r))?;

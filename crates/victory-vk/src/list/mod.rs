@@ -898,6 +898,11 @@ const TS_PER_POOL: u32 = 64;
 /// Command memory for one recording (see the module notes).
 pub struct CmdArena {
     pub pool: vk::CommandPool,
+    /// The queue family `pool` was made for (Wave 17B: the compute-only
+    /// family for title compute lists under `async_compute`, else the
+    /// graphics family). A pool gives an arena of another family to the
+    /// pool of that family ([`CmdArenaPool::give_back`]).
+    pub family: u32,
     /// Every command buffer made from `pool`; the first `used` are handed out
     /// in the current recording (a pool reset returns them all).
     bufs: Vec<vk::CommandBuffer>,
@@ -1002,6 +1007,7 @@ impl CmdArena {
     pub(crate) fn detached() -> CmdArena {
         CmdArena {
             pool: vk::CommandPool::null(),
+            family: 0,
             bufs: Vec::new(),
             used: 0,
             ts_pools: Vec::new(),
@@ -1529,7 +1535,20 @@ pub struct CmdArenaPool {
     /// Idle device-local trip buffers ([`Recorder::trip_buffer`]): arenas
     /// borrow them while recording and give them back with themselves.
     trips: Mutex<Vec<crate::device::Buf>>,
+    /// The queue family of this pool's command pools.
+    family: u32,
+    /// Wave 17B (`async_compute`): the pool of the compute-only family the
+    /// title's compute lists record from ([`CmdArenaPool::for_queue`]),
+    /// made at its first use; `None` inside it.
+    compute: OnceLock<Arc<CmdArenaPool>>,
+    /// The global set-2 ring is the parent's (not destroyed by this pool).
+    rv_shared: bool,
 }
+
+/// Wave 17B: `[graphics-only commands on title compute lists (refused under
+/// async_compute, only counted otherwise), executions whose command
+/// buffers' family is not their queue's (skipped)]`.
+pub static ASYNC_COUNTERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Bytes of idle trip buffers the pool keeps (more are freed).
 const TRIP_IDLE_CAP: u64 = 192 << 20;
@@ -1540,8 +1559,19 @@ static TRIP_COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 impl CmdArenaPool {
     pub fn new(dev: &crate::device::Device) -> CmdArenaPool {
+        Self::new_for(dev, dev.family, None)
+    }
+
+    /// A pool of `family`'s command pools; `rv`: the parent's global set-2
+    /// ring to share (a sub-pool, [`CmdArenaPool::for_queue`]).
+    fn new_for(
+        dev: &crate::device::Device,
+        family: u32,
+        rv: Option<Arc<rv_ring::GlobalRing>>,
+    ) -> CmdArenaPool {
         let mesh = (dev.has("VK_EXT_mesh_shader") && dev.feats.mesh.mesh_shader == vk::TRUE)
             .then(|| ash::ext::mesh_shader::Device::new(&dev.instance, &dev.device));
+        let rv_shared = rv.is_some();
         CmdArenaPool {
             resets: ResetThread {
                 resets: Arc::new(Resets {
@@ -1571,9 +1601,41 @@ impl CmdArenaPool {
             report_ms: AtomicU64::new(0),
             mesh,
             clamp: OnceLock::new(),
-            rv_global: rv_ring::GlobalSlot::default(),
+            rv_global: match rv {
+                Some(r) => rv_ring::GlobalSlot::seeded(r),
+                None => rv_ring::GlobalSlot::default(),
+            },
             trips: Mutex::new(Vec::new()),
+            family,
+            compute: OnceLock::new(),
+            rv_shared,
         }
+    }
+
+    /// Wave 17B: the pool a list of the title's `queue` records from: the
+    /// compute-only family's sub-pool for `Compute` when the compute
+    /// timeline is on that family (`async_compute`), else this one.
+    pub fn for_queue(
+        self: &Arc<Self>,
+        dev: &crate::device::Device,
+        queue: crate::submit::QueueKind,
+    ) -> Arc<CmdArenaPool> {
+        let q = &dev.queues;
+        if queue != crate::submit::QueueKind::Compute
+            || !q.compute_apart()
+            || self.family == q.compute_family
+        {
+            return self.clone();
+        }
+        self.compute
+            .get_or_init(|| {
+                Arc::new(CmdArenaPool::new_for(
+                    dev,
+                    q.compute_family,
+                    self.rv_global(dev),
+                ))
+            })
+            .clone()
     }
 
     /// A device-local buffer of at least `len` bytes (`TRANSFER_SRC |
@@ -1748,13 +1810,14 @@ impl CmdArenaPool {
         }
         let ci = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-            .queue_family_index(dev.family);
+            .queue_family_index(self.family);
         // SAFETY: a valid create info; destroyed by `destroy`.
         let pool = unsafe { dev.device.create_command_pool(&ci, None) }
             .map_err(|r| Error::vk("vkCreateCommandPool", r))?;
         self.made.fetch_add(1, Ordering::Relaxed);
         Ok(CmdArena {
             pool,
+            family: self.family,
             bufs: Vec::new(),
             used: 0,
             ts_pools: Vec::new(),
@@ -1780,6 +1843,23 @@ impl CmdArenaPool {
     /// free list's cap (twice the most arenas out at once in the last
     /// 10-20 s, at least 16) is destroyed instead, at the next checkout.
     pub fn give_back(&self, mut a: CmdArena) {
+        // Wave 17B: an arena of the compute sub-pool goes back there; one of
+        // a family no pool here has is never reused (destroyed at the next
+        // checkout).
+        if a.family != self.family {
+            match self.compute.get() {
+                Some(sub) if sub.family == a.family => sub.give_back(a),
+                _ => {
+                    a.rv_return_chunks();
+                    a.begun = None;
+                    lock(&self.trips).append(&mut a.trips);
+                    lock(&self.doomed).push(a);
+                    self.doomed_n.fetch_add(1, Ordering::Relaxed);
+                    self.made.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
         // T3.2 A1: the card is done with the arena's list, so its chunks of
         // the global ring are free now, not when the arena is next used
         // (arenas waiting in the free list hold none).
@@ -1825,7 +1905,11 @@ impl CmdArenaPool {
         self.peak_last.store(peak, Ordering::Relaxed);
         let rs = &self.resets.resets;
         tracing::info!(
+            family = self.family,
             mode = ?rs.mode,
+            async_gfx_refused = ASYNC_COUNTERS[0].load(Ordering::Relaxed),
+            async_family_skips = ASYNC_COUNTERS[1].load(Ordering::Relaxed),
+            cq = %crate::device::cq::report(),
             made = self.made.load(Ordering::Relaxed),
             live,
             peak,
@@ -1874,14 +1958,24 @@ impl CmdArenaPool {
         let dirty = lock(&rs.dirty);
         let back = free.len() + dirty.len() + rs.inflight.load(Ordering::Relaxed);
         drop((free, dirty));
+        // Wave 17B: the compute sub-pool's arenas count too.
+        let (sub_made, sub_back) = self.compute.get().map_or((0, 0), |s| s.counts());
         (
-            self.made.load(Ordering::Relaxed) - self.destroyed.load(Ordering::Relaxed),
-            back + lock(&self.doomed).len(),
+            self.made.load(Ordering::Relaxed) - self.destroyed.load(Ordering::Relaxed) + sub_made,
+            back + lock(&self.doomed).len() + sub_back,
         )
     }
 
     /// Destroys every arena (after a device wait; all must be back).
-    pub fn destroy(self, dev: &crate::device::Device) {
+    pub fn destroy(mut self, dev: &crate::device::Device) {
+        // Wave 17B: the compute sub-pool first (it may share the global
+        // ring, which this pool destroys last).
+        if let Some(sub) = self.compute.take() {
+            match Arc::try_unwrap(sub) {
+                Ok(s) => s.destroy(dev),
+                Err(_) => tracing::warn!("vk: the compute arena pool is still held at destroy"),
+            }
+        }
         // The reset thread first: it may hold an arena (and calls the device).
         self.resets.stop();
         let rs = &self.resets.resets;
@@ -1903,8 +1997,11 @@ impl CmdArenaPool {
             dev.free(&b);
         }
         // Every arena is gone, so this is the last holder of the ring (the
-        // report's copy aside, which only reads counters).
-        if let Some(g) = self.rv_global.take() {
+        // report's copy aside, which only reads counters); a sub-pool's ring
+        // is its parent's.
+        if let Some(g) = self.rv_global.take()
+            && !self.rv_shared
+        {
             g.destroy(dev);
         }
     }
@@ -2555,6 +2652,12 @@ pub struct Recorder {
     heap_binds: [u32; 2],
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
+    /// Wave 17B: a list of the title's compute queue ([`Recorder::begin_on`]
+    /// with `Compute`).
+    compute_list: bool,
+    /// Wave 17B: `cb` is of the compute-only family (`async_compute`):
+    /// graphics-only commands fail the list ([`Recorder::gfx_refused`]).
+    compute_only: bool,
 }
 
 /// Wave 12B: `VICTORY_VK_RECORD_OPT` as read from the environment (on
@@ -2625,16 +2728,41 @@ fn begin_cb(d: &ash::Device, cb: vk::CommandBuffer) -> Result<()> {
 }
 
 impl Recorder {
+    /// A recording for the graphics queue (or one of the graphics family):
+    /// [`Recorder::begin_on`] with `Graphics`.
     pub fn begin(
         dev: &crate::device::Device,
         arenas: &std::sync::Arc<CmdArenaPool>,
         writer: &std::sync::Arc<ValueWriter>,
         heaps: crate::desc::HeapAddrs,
     ) -> Result<Box<Recorder>> {
+        Self::begin_on(
+            dev,
+            arenas,
+            writer,
+            heaps,
+            crate::submit::QueueKind::Graphics,
+        )
+    }
+
+    /// A recording to be executed on the title's `queue`: its command
+    /// buffers come from that queue's family (Wave 17B: the compute-only
+    /// family for `Compute` under `async_compute`,
+    /// [`CmdArenaPool::for_queue`]). Executing it on a queue of another
+    /// family is refused at submit.
+    pub fn begin_on(
+        dev: &crate::device::Device,
+        arenas: &std::sync::Arc<CmdArenaPool>,
+        writer: &std::sync::Arc<ValueWriter>,
+        heaps: crate::desc::HeapAddrs,
+        queue: crate::submit::QueueKind,
+    ) -> Result<Box<Recorder>> {
         let Some(dbuf) = dev.dbuf.clone() else {
             return Err(Error::Unsupported("VK_EXT_descriptor_buffer"));
         };
+        let arenas = &arenas.for_queue(dev, queue);
         let mut arena = arenas.checkout(dev)?;
+        let compute_only = arena.family != dev.family;
         // A reused arena's first command buffer was begun at its reset (the
         // pool's reset thread, `CmdArenaPool::give_back`).
         let started = match arena.begun.take() {
@@ -2701,9 +2829,58 @@ impl Recorder {
             record_opt: record_opt_default(),
             heap_binds: [0; 2],
             fail: None,
+            compute_list: queue == crate::submit::QueueKind::Compute,
+            compute_only,
         });
         r.card_mark(card_time::OWN);
         Ok(r)
+    }
+
+    /// Wave 17B: the family of this recording's command buffers.
+    pub fn family(&self) -> Option<u32> {
+        self.arena.as_ref().map(|a| a.family)
+    }
+
+    /// Wave 17B: a graphics-only command (`what`) on a list of the title's
+    /// compute queue. On a command buffer of the compute-only family
+    /// (`async_compute`) it is invalid: the list fails (said once per kind
+    /// of command) and the caller records nothing. On a graphics-family one
+    /// it is only counted (what `async_compute` would refuse). False: go on.
+    fn gfx_refused(&mut self, what: &'static str) -> bool {
+        if !self.compute_list || self.fail.is_some() {
+            return false;
+        }
+        ASYNC_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let first = {
+            let mut s = lock(&SAID);
+            let f = !s.contains(&what);
+            if f {
+                s.push(what);
+            }
+            f
+        };
+        if first {
+            tracing::warn!(
+                what,
+                refused = self.compute_only,
+                "vk: a graphics-only command on a title compute list (Wave 17B; said once per kind)"
+            );
+        }
+        if !self.compute_only {
+            return false;
+        }
+        self.failed(Error::Other(format!(
+            "{what} on a compute-family list (VICTORY_VK_QUEUE_MODE=async_compute)"
+        )));
+        true
+    }
+
+    /// [`Self::gfx_refused`] for copy regions naming a depth or stencil
+    /// aspect (a queue without `GRAPHICS` copies colour only).
+    fn gfx_aspect_refused(&mut self, what: &'static str, aspects: vk::ImageAspectFlags) -> bool {
+        aspects.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            && self.gfx_refused(what)
     }
 
     /// The frontend: the list names title range `r` (see the module notes).
@@ -3125,6 +3302,9 @@ impl Recorder {
     /// Everything a draw needs on the command buffer: the pass, pipeline,
     /// heaps, push block, dynamic state and vertex/index buffers.
     fn flush_graphics(&mut self, indexed: bool) -> bool {
+        if self.gfx_refused("draw") {
+            return false;
+        }
         let Some(p) = self.st.pipeline[GFX] else {
             debug_assert!(false, "a draw without a pipeline");
             return false;
@@ -4042,6 +4222,12 @@ impl Recorder {
 
     pub fn copy_image(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageCopy2<'_>]) {
         live!(self);
+        let aspects = regions.iter().fold(vk::ImageAspectFlags::empty(), |a, r| {
+            a | r.src_subresource.aspect_mask | r.dst_subresource.aspect_mask
+        });
+        if self.gfx_aspect_refused("copy_image(depth)", aspects) {
+            return;
+        }
         if !hoist_mesh_on() {
             self.may_write = true;
         }
@@ -4065,6 +4251,12 @@ impl Recorder {
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
         live!(self);
+        let aspects = regions.iter().fold(vk::ImageAspectFlags::empty(), |a, r| {
+            a | r.image_subresource.aspect_mask
+        });
+        if self.gfx_aspect_refused("copy_buffer_to_image(depth)", aspects) {
+            return;
+        }
         if !hoist_mesh_on() {
             self.may_write = true;
         }
@@ -4087,6 +4279,12 @@ impl Recorder {
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
         live!(self);
+        let aspects = regions.iter().fold(vk::ImageAspectFlags::empty(), |a, r| {
+            a | r.image_subresource.aspect_mask
+        });
+        if self.gfx_aspect_refused("copy_image_to_buffer(depth)", aspects) {
+            return;
+        }
         self.may_write = true;
         self.end_pass(PassEnd::Copy);
         self.flush_barrier();
@@ -4103,6 +4301,9 @@ impl Recorder {
     /// MSAA resolve (`ResolveSubresource`).
     pub fn resolve(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageResolve2<'_>]) {
         live!(self);
+        if self.gfx_refused("resolve") {
+            return;
+        }
         if !hoist_mesh_on() {
             self.may_write = true;
         }
@@ -4197,6 +4398,11 @@ impl Recorder {
         );
         let value = clear_color_value(target.format, rgba);
         let own = self.st.colors.iter().position(|c| c.view == target.view);
+        // Wave 17B: only a whole-image clear outside a pass is a compute
+        // queue's (`vkCmdClearColorImage`).
+        if (own.is_some() || !rects.is_empty()) && self.gfx_refused("clear_color(pass)") {
+            return;
+        }
         if let Some(i) = own {
             // One of the pass's own targets: clear inside it.
             self.ensure_pass();
@@ -4260,6 +4466,9 @@ impl Recorder {
         rects: &[vk::Rect2D],
     ) {
         live!(self);
+        if self.gfx_refused("clear_depth") {
+            return;
+        }
         if !hoist_mesh_on() {
             self.may_write = true;
         }
@@ -4956,6 +5165,10 @@ impl Recorder {
     /// vk-lead follow-up, not WP-09 (`debug_assert!` it doesn't happen).
     pub fn query_begin(&mut self, heap: &crate::query::QueryHeap, index: u32, precise: bool) {
         live!(self);
+        // Occlusion and pipeline-statistics queries are graphics-queue ones.
+        if heap.kind != crate::query::QueryKind::Timestamp && self.gfx_refused("query_begin") {
+            return;
+        }
         self.seg_work += 1;
         // The draws that follow are in the pass: begin the query in it too.
         if !self.st.colors.is_empty() || self.st.depth.is_some() {
