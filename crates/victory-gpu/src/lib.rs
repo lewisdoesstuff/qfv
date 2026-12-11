@@ -85,7 +85,7 @@ mod backend;
 /// (with or without the `vk` feature; never called without the vk backend).
 pub use backend::{EngineHook, on_vk_engine};
 #[cfg(windows)]
-pub use host::on_window_close;
+pub use window::on_window_close;
 /// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;
@@ -247,6 +247,9 @@ mod t2bind;
 mod test_child;
 #[cfg(windows)]
 mod vram_home;
+/// The window the presenters flip into (re-homed out of `host.rs`).
+#[cfg(windows)]
+mod window;
 // Kernel writes into title memory under vk: the engine hears of them (WP-M20e).
 #[cfg(windows)]
 mod kernel_writes;

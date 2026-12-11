@@ -40,11 +40,7 @@ pub fn missing(
 pub fn export_defaults() {
     let get = |k: &str| std::env::var(k).ok();
     let (backend, hw_rt) = (get("VICTORY_BACKEND"), get("VICTORY_VK_HW_RT"));
-    for (k, v) in missing(
-        cfg!(feature = "vk"),
-        backend.as_deref(),
-        hw_rt.as_deref(),
-    ) {
+    for (k, v) in missing(cfg!(feature = "vk"), backend.as_deref(), hw_rt.as_deref()) {
         // SAFETY: called at the start of `main`'s command dispatch, before
         // any thread of ours reads or writes the environment.
         unsafe { std::env::set_var(k, v) };
@@ -70,7 +66,10 @@ mod tests {
             missing(true, Some("vk"), None),
             vec![("VICTORY_VK_HW_RT", "1")]
         );
-        assert_eq!(missing(true, None, Some("0")), vec![("VICTORY_BACKEND", "vk")]);
+        assert_eq!(
+            missing(true, None, Some("0")),
+            vec![("VICTORY_BACKEND", "vk")]
+        );
         // D3D12 asked for: nothing is set, not even ray tracing.
         assert_eq!(missing(true, Some("d3d12"), None), vec![]);
     }
