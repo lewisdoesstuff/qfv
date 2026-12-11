@@ -117,10 +117,6 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) cur_label: u32,
     /// Current `bitcode::Block` index being emitted (for dominator-scoped CSE).
     pub(crate) cur_blk: usize,
-    /// Dominator-tree Euler-tour timestamps from `StructuredCfg`.
-    pub(crate) dom_reached: Vec<bool>,
-    pub(crate) dom_tin: Vec<usize>,
-    pub(crate) dom_tout: Vec<usize>,
     /// Maps `bitcode::V` -> SPIR-V result ID.
     pub(crate) vals: HashMap<V, u32>,
     /// Maps `dx.types.Handle` SSA value -> `HandleKind`.
@@ -324,18 +320,6 @@ impl<'a> EmitCtx<'a> {
         var
     }
 
-    /// True iff bitcode block `a` dominates bitcode block `b`.
-    #[inline]
-    pub(crate) fn dominates(&self, a: usize, b: usize) -> bool {
-        a == b
-            || (a < self.dom_reached.len()
-                && b < self.dom_reached.len()
-                && self.dom_reached[a]
-                && self.dom_reached[b]
-                && self.dom_tin[a] <= self.dom_tin[b]
-                && self.dom_tin[b] <= self.dom_tout[a])
-    }
-
     /// Runs `f` with SPIR-V emission redirected to `main`'s entry-block prologue
     /// (re-entrant; dominates the whole shader).
     pub(crate) fn in_prologue<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -451,9 +435,6 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         block_labels,
         cur_label: 0,
         cur_blk: sc.entry,
-        dom_reached: sc.dom_reached,
-        dom_tin: sc.dom_tin,
-        dom_tout: sc.dom_tout,
         vals: HashMap::new(),
         handles: HashMap::new(),
         globals: HashMap::new(),
