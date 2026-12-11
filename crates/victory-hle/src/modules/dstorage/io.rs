@@ -62,14 +62,63 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
-    /// Frees the buffers grown past [`KEPT_BUFFER_BYTES`].
+    /// Frees the buffers grown past [`KEPT_BUFFER_BYTES`] (with Wave 27B,
+    /// into the shared pool).
     fn release_large(&mut self) {
+        let pooled = pooled();
         for buffer in [&mut self.source, &mut self.intermediate] {
             if buffer.len() > KEPT_BUFFER_BYTES {
-                *buffer = Vec::new();
+                give_with(std::mem::take(buffer), pooled);
             }
         }
     }
+}
+
+/// Wave 27B (`victory_gpu::w27b_ds_opt`, lap-flippable): buffers over
+/// [`KEPT_BUFFER_BYTES`] and up to this size are kept between requests in a
+/// pool every worker shares, at most [`POOL_BUFFERS`] of them (64 MiB at
+/// most), instead of a zeroed allocation (fresh pages, each faulted in and
+/// zeroed by the kernel) and a free per request. A buffer handed out holds
+/// what an earlier request left, as a worker's kept buffer always has: every
+/// user fills the bytes it reads first.
+pub(super) const POOL_MAX_BYTES: usize = 16 << 20;
+pub(super) const POOL_BUFFERS: usize = 4;
+static POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+fn pooled() -> bool {
+    victory_gpu::w27b_ds_opt()
+}
+
+/// A pooled buffer of at least `len` bytes (the shortest that fits).
+fn pool_take(len: usize) -> Option<Vec<u8>> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let (i, _) = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.len() >= len)
+        .min_by_key(|(_, b)| b.len())?;
+    Some(pool.swap_remove(i))
+}
+
+/// `buffer` back to the pool when `pooled` and it fits; otherwise freed. A
+/// full pool keeps its longest buffers.
+pub(super) fn give_with(buffer: Vec<u8>, pooled: bool) {
+    if !pooled || buffer.len() <= KEPT_BUFFER_BYTES || buffer.len() > POOL_MAX_BYTES {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < POOL_BUFFERS {
+        pool.push(buffer);
+    } else if let Some(shortest) = pool.iter_mut().min_by_key(|b| b.len())
+        && shortest.len() < buffer.len()
+    {
+        *shortest = buffer;
+    }
+}
+
+/// [`give_with`] by the switch.
+pub(super) fn give(buffer: Vec<u8>) {
+    give_with(buffer, pooled());
 }
 
 thread_local! {
@@ -93,8 +142,35 @@ pub(super) fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
 /// `buffer`'s first `len` bytes, for the caller to fill: they hold what the
 /// last request left. A buffer too short is replaced by one of `len` bytes.
 pub(super) fn reused_prefix(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    reused_prefix_with(buffer, len, pooled())
+}
+
+/// [`reused_prefix`]; with `pooled` (Wave 27B), a buffer over
+/// [`KEPT_BUFFER_BYTES`] comes from the shared pool when one fits, and the
+/// one it replaces goes back to it.
+pub(super) fn reused_prefix_with(buffer: &mut Vec<u8>, len: usize, pooled: bool) -> &mut [u8] {
+    use super::w27b::{C, add};
     if buffer.len() < len {
-        *buffer = vec![0; len];
+        let taken = if pooled && len > KEPT_BUFFER_BYTES && len <= POOL_MAX_BYTES {
+            pool_take(len)
+        } else {
+            None
+        };
+        let old = match taken {
+            Some(b) => {
+                add(C::PoolHits, 1);
+                add(C::PoolHitBytes, len as u64);
+                std::mem::replace(buffer, b)
+            }
+            None => {
+                if len > KEPT_BUFFER_BYTES {
+                    add(C::LargeAllocs, 1);
+                    add(C::LargeAllocBytes, len as u64);
+                }
+                std::mem::replace(buffer, vec![0; len])
+            }
+        };
+        give_with(old, pooled);
     }
     &mut buffer[..len]
 }
@@ -237,6 +313,45 @@ mod tests {
         assert_eq!(read_at(handle, 100, &mut out), Ok(0));
         assert_eq!(read_at(handle, 4, &mut out), Ok(6));
         assert_eq!(&out[..6], b"456789");
+    }
+
+    /// Wave 27B: with the pool, a large buffer let go serves a later large
+    /// request of another size (the right length, its prefix only); the
+    /// pool holds at most `POOL_BUFFERS`, none small or over the bound.
+    #[test]
+    fn w27b_the_pool_hands_large_buffers_on_within_its_bounds() {
+        let mut a = Vec::new();
+        reused_prefix_with(&mut a, 3 << 20, true).fill(0x5a);
+        give_with(std::mem::take(&mut a), true);
+        let mut b = Vec::new();
+        let len = (2 << 20) + 7;
+        let got = reused_prefix_with(&mut b, len, true);
+        assert_eq!(got.len(), len);
+        got.fill(1);
+        assert!(b.len() >= len);
+        for i in 0..10 {
+            give_with(vec![1; KEPT_BUFFER_BYTES + 1 + i], true);
+        }
+        give_with(vec![1; POOL_MAX_BYTES + 1], true);
+        give_with(vec![1; KEPT_BUFFER_BYTES], true);
+        let pool = POOL.lock().unwrap();
+        assert!(pool.len() <= POOL_BUFFERS);
+        assert!(
+            pool.iter()
+                .all(|b| b.len() > KEPT_BUFFER_BYTES && b.len() <= POOL_MAX_BYTES)
+        );
+    }
+
+    /// Wave 27B off: nothing pooled, every large buffer a zeroed allocation,
+    /// as before.
+    #[test]
+    fn w27b_off_allocates_as_before() {
+        let mut a = vec![9u8; 10];
+        let got = reused_prefix_with(&mut a, KEPT_BUFFER_BYTES + 1, false);
+        assert!(got.iter().all(|&x| x == 0));
+        let before = POOL.lock().unwrap().len();
+        give_with(vec![7; 2 << 20], false);
+        assert!(POOL.lock().unwrap().len() <= before.max(POOL_BUFFERS));
     }
 
     #[test]
