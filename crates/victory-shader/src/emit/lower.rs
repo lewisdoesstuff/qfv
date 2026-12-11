@@ -444,6 +444,9 @@ struct Lower<'a> {
     rq_handles: HashMap<usize, V>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
     rq_merge_phis: HashMap<usize, V>,
+    /// Wave 25A (`rq_miss_guard`): per lifted query with an active-mask guard, whether the
+    /// lane traced it (an `i1` join after the loop).
+    rq_traced: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
 }
@@ -2095,6 +2098,7 @@ impl<'a> Lower<'a> {
             rq,
             rq_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
+            rq_traced: HashMap::new(),
         }
     }
 
