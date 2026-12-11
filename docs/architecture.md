@@ -23,7 +23,7 @@
                           ┌────────────────┴────────────────┐
                           ▼ d3d12 (default)                 ▼ vk
                      host D3D12                       victory-vk ◄─► victory-mem
-                     (inside victory-gpu)             (Vulkan via ash, dxil-spirv)
+                     (inside victory-gpu)             (Vulkan via ash)
 ```
 
 The title's GPU addresses are CPU addresses, because console memory is unified.
@@ -149,14 +149,11 @@ pass. `victory translate` runs every shader it finds (containers and `SGD5`
 files) through these stages and lists what they cannot handle yet.
 
 `victory_shader::emit` lowers the result to a DXIL module. The Direct3D 12 host
-uses it as it is. The Vulkan backend has two routes from there:
-
-1. DXIL goes through `dxil-spirv` (loaded as `dxil-spirv-c-shared.dll`) with a
-   root layout that `victory-vk` defines. This is the default.
-2. `victory_shader::emit_spirv` emits SPIR-V 1.6 directly from the lowered
-   module, skipping DXIL serialisation and `dxil-spirv`. It is opt-in
-   (`VICTORY_VK_DIRECT_SPIRV=1`) and falls back to the first route for
-   operations it does not support.
+uses it as it is. The Vulkan backend has one route from there:
+`victory_shader::emit_spirv` emits SPIR-V 1.6 directly from the lowered module,
+with the root layout that `victory-vk` defines, skipping DXIL serialisation. A
+program it cannot emit is refused, with the reason in the log. (A second route
+through `dxil-spirv` was removed once the direct one covered the title.)
 
 The translator's source fingerprint is part of every cache key, so a rebuilt
 translator never serves an old translation, and a rebuild that does not touch

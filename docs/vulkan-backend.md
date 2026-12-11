@@ -26,10 +26,6 @@ cargo build --release -p victory --features victory-gpu/vk
 $env:VICTORY_BACKEND = "vk"
 ```
 
-It needs `dxil-spirv-c-shared.dll` beside `victory.exe` (or at
-`VICTORY_DXIL_SPIRV`). Without it the backend starts, logs an error, and refuses
-every pipeline whose SPIR-V is not already cached.
-
 `victory warm --vk` compiles the pipelines that earlier Vulkan runs recorded
 (`vk/vk-warm.txt` beside the pipeline library) into the driver's pipeline cache
 with the title not running. This avoids compiling a few hundred pipelines at the
@@ -79,11 +75,10 @@ Direct3D 12 the same shaders read host copies instead.
   descriptor buffer, where title slot `i` is host slot `i`. A second heap holds
   samplers, static samplers included. Views are cached by content, and each
   image has a reverse index to the slots that name it.
-- **Translation.** DXIL becomes SPIR-V through `dxil-spirv`, with a binding
-  model of our own: set 0 is the heap, set 1 the sampler heap, set 2 bounded root
-  views, and a push block that carries each stage's root-view addresses and
-  user data. `victory-shader::emit_spirv` can emit the same ABI directly
-  (`VICTORY_VK_DIRECT_SPIRV=1`). With `VICTORY_VK_BDA_RECORDS=1`, shaders also
+- **Translation.** `victory-shader::emit_spirv` emits SPIR-V directly, with a
+  binding model of our own: set 0 is the heap, set 1 the sampler heap, set 2
+  bounded root views, and a push block that carries each stage's root-view
+  addresses and user data. With `VICTORY_VK_BDA_RECORDS=1`, shaders also
   decode buffer-view records on the card instead of the CPU writing descriptors.
 - **Cache.** SPIR-V results are cached on disk with a key over every input,
   including the converter revision. A torn or stale entry is never used.
@@ -133,8 +128,8 @@ structures, and the translated ray-query shaders trace against them. See
   card and refuse to run unless `VICTORY_GPU_LOCK` is set, so that a test never
   shares the card with a game run unintentionally.
 - `victory-vk-probe` holds probes for whether a card can do what the backend
-  needs. They need no title data. One of them reads SPIR-V that `dxil-spirv`
-  made from a local shader cache, through `VK_PROBE_SPV_DIR`, which lies outside
+  needs. They need no title data. One of them reads SPIR-V that was made
+  from a local shader cache, through `VK_PROBE_SPV_DIR`, which lies outside
   the repository.
 - `VICTORY_VK_VVL=1` turns on the Khronos validation layer for a run;
   `VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add synchronisation and
