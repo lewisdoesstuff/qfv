@@ -121,6 +121,12 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
             format!("{:.2}", s.render_scale()),
         );
     }
+    // Force minimum anisotropic filtering on linear mip-mapped samplers when
+    // enabled (the console build often ignores <anisotropicFiltering> in XML).
+    let af = s.graphics.anisotropic_filtering.level();
+    if af >= 2 {
+        set(&mut env, "VICTORY_VK_FORCE_AF", af.to_string());
+    }
     set(&mut env, "VICTORY_FPS", s.fps.env());
     set(&mut env, "VICTORY_VK_PRESENT_MODE", s.present.env());
     set(
@@ -274,6 +280,7 @@ mod tests {
             "VICTORY_OUTPUT",
             "VICTORY_UPSCALER",
             "VICTORY_RENDER_SCALE",
+            "VICTORY_VK_FORCE_AF",
             "VICTORY_FPS",
             "VICTORY_VK_PRESENT_MODE",
             "VICTORY_VK_HW_RT",

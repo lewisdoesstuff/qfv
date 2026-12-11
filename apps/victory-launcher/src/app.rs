@@ -942,6 +942,26 @@ impl App {
             Self::divider(ui);
             Self::row(
                 ui,
+                "Anisotropic filtering",
+                "Sharpens ground, road and wall textures viewed at shallow angles",
+                |ui| {
+                    egui::ComboBox::from_id_salt("anisotropic_filtering")
+                        .width(200.0)
+                        .selected_text(g.anisotropic_filtering.label())
+                        .show_ui(ui, |ui| {
+                            for af in graphics::AnisotropicFiltering::ALL {
+                                ui.selectable_value(
+                                    &mut g.anisotropic_filtering,
+                                    af,
+                                    af.label(),
+                                );
+                            }
+                        });
+                },
+            );
+            Self::divider(ui);
+            Self::row(
+                ui,
                 "Texture mip bias",
                 "Lower is sharper; negative values sharpen, positive blur",
                 |ui| {

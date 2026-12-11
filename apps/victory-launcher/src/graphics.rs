@@ -81,6 +81,51 @@ impl WaterReflectionRes {
     }
 }
 
+/// Anisotropic filtering level (`settings.xml` `<anisotropicFiltering>` and
+/// `VICTORY_VK_FORCE_AF` floor on linear mip-mapped samplers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnisotropicFiltering {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "2x")]
+    X2,
+    #[serde(rename = "4x")]
+    X4,
+    #[serde(rename = "8x")]
+    X8,
+    #[default]
+    #[serde(rename = "16x")]
+    X16,
+}
+
+impl AnisotropicFiltering {
+    pub const ALL: [AnisotropicFiltering; 5] = [
+        AnisotropicFiltering::Off,
+        AnisotropicFiltering::X2,
+        AnisotropicFiltering::X4,
+        AnisotropicFiltering::X8,
+        AnisotropicFiltering::X16,
+    ];
+    pub fn level(self) -> u32 {
+        match self {
+            AnisotropicFiltering::Off => 0,
+            AnisotropicFiltering::X2 => 2,
+            AnisotropicFiltering::X4 => 4,
+            AnisotropicFiltering::X8 => 8,
+            AnisotropicFiltering::X16 => 16,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AnisotropicFiltering::Off => "Off (title default)",
+            AnisotropicFiltering::X2 => "2x",
+            AnisotropicFiltering::X4 => "4x",
+            AnisotropicFiltering::X8 => "8x",
+            AnisotropicFiltering::X16 => "16x",
+        }
+    }
+}
+
 /// `decorationResolutionShift`'s range (0 full, 2 quarter).
 pub const DECORATION_SHIFTS: RangeInclusive<u32> = 0..=2;
 pub const SSRO_SAMPLES: [u32; 3] = [0, 2, 4];
@@ -112,6 +157,7 @@ pub struct Graphics {
     pub decoration_resolution_shift: u32,
     /// `manualMipBias`: negative sharpens textures.
     pub manual_mip_bias: f64,
+    pub anisotropic_filtering: AnisotropicFiltering,
     pub motion_blur: bool,
     pub map_msaa: bool,
 }
@@ -144,6 +190,7 @@ impl Graphics {
                 == other.volumetrics_raymarch_resolution_unclamped
             && self.decoration_resolution_shift == other.decoration_resolution_shift
             && near(self.manual_mip_bias, other.manual_mip_bias)
+            && self.anisotropic_filtering == other.anisotropic_filtering
             && self.motion_blur == other.motion_blur
             && self.map_msaa == other.map_msaa
     }
@@ -247,6 +294,7 @@ impl GraphicsPreset {
                     volumetrics_raymarch_resolution_unclamped: false,
                     decoration_resolution_shift: 2,
                     manual_mip_bias: -2.0,
+                    anisotropic_filtering: AnisotropicFiltering::Off,
                     motion_blur: false,
                     map_msaa: false,
                 },
@@ -274,6 +322,7 @@ impl GraphicsPreset {
                     volumetrics_raymarch_resolution_unclamped: false,
                     decoration_resolution_shift: 1,
                     manual_mip_bias: -1.5,
+                    anisotropic_filtering: AnisotropicFiltering::X4,
                     motion_blur: true,
                     map_msaa: false,
                 },
@@ -301,6 +350,7 @@ impl GraphicsPreset {
                     volumetrics_raymarch_resolution_unclamped: false,
                     decoration_resolution_shift: 0,
                     manual_mip_bias: -0.5,
+                    anisotropic_filtering: AnisotropicFiltering::X8,
                     motion_blur: true,
                     map_msaa: false,
                 },
@@ -328,6 +378,7 @@ impl GraphicsPreset {
                     volumetrics_raymarch_resolution_unclamped: false,
                     decoration_resolution_shift: 0,
                     manual_mip_bias: 0.0,
+                    anisotropic_filtering: AnisotropicFiltering::X16,
                     motion_blur: true,
                     map_msaa: false,
                 },
@@ -355,6 +406,7 @@ impl GraphicsPreset {
                     volumetrics_raymarch_resolution_unclamped: true,
                     decoration_resolution_shift: 0,
                     manual_mip_bias: 0.0,
+                    anisotropic_filtering: AnisotropicFiltering::X16,
                     motion_blur: false,
                     map_msaa: true,
                 },

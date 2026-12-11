@@ -56,6 +56,10 @@ pub fn entries(s: &Settings) -> Vec<(&'static str, String)> {
     let (wx, wy) = g.water_reflection_res.size();
     let mut out = vec![
         (
+            "graphics/anisotropicFiltering",
+            g.anisotropic_filtering.level().to_string(),
+        ),
+        (
             "advancedGraphics/damageModelsEnabled",
             flag(g.damage_models_enabled),
         ),
@@ -396,7 +400,7 @@ pub const TEMPLATE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <hdrBlackLevels value="50" />
     <hdrFilmicMode value="true" />
     <gamma value="15" />
-    <anisotropicFiltering value="0" />
+    <anisotropicFiltering value="16" />
     <desiredFPS value="30" />
     <fsrQuality value="2" />
     <graphicsQualityPreset value="0.000000" />
@@ -542,6 +546,7 @@ mod tests {
     fn entries_are_written_in_the_files_formats() {
         let s = settings(GraphicsPreset::Ultra);
         let xml = patch(TEMPLATE, &entries(&s)).unwrap();
+        assert_eq!(value(&xml, "graphics", "anisotropicFiltering"), Some("16"));
         assert_eq!(adv(&xml, "grassLod"), "1.500000");
         assert_eq!(adv(&xml, "lodScale"), "1.300000");
         assert_eq!(adv(&xml, "manualMipBias"), "0.000000");
@@ -745,6 +750,7 @@ mod tests {
         s.graphics.decoration_resolution_shift = 9;
         s.graphics.ssro_sample_count = 99;
         let xml = patch(TEMPLATE, &entries(&s)).unwrap();
+        assert_eq!(value(&xml, "graphics", "anisotropicFiltering"), Some("16"));
         assert_eq!(adv(&xml, "grassLod"), "1.500000");
         assert_eq!(adv(&xml, "manualMipBias"), "-2.000000");
         assert_eq!(adv(&xml, "vehicleHDCount"), "4");

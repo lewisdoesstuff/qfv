@@ -1517,9 +1517,52 @@ fn descriptor_bytes(dev: &Device, view: vk::ImageView, storage: bool) -> Result<
     })
 }
 
+/// `VICTORY_VK_FORCE_AF=2..=16` (0 / unset = off): raise minimum anisotropy on
+/// eligible linear mip-mapped samplers so distant roads/ground stay sharp even
+/// when the console title leaves `<anisotropicFiltering>` at 0.
+fn force_af_override() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = std::env::var("VICTORY_VK_FORCE_AF")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v >= 2)
+            .map(|v| v.min(16))
+            .unwrap_or(0);
+        if level >= 2 {
+            tracing::info!(
+                level,
+                "vk: forcing minimum anisotropic filtering on linear mip-mapped samplers (VICTORY_VK_FORCE_AF)"
+            );
+        }
+        level
+    })
+}
+
+/// Effective anisotropy for `d` given a `VICTORY_VK_FORCE_AF` floor (`0` = off).
+/// Only upgrades linear mip-mapped non-comparison `WEIGHTED_AVERAGE` samplers
+/// with a non-degenerate LOD range (keeping nearest, shadow-compare, HiZ
+/// min/max, unnormalized and 2D/single-mip samplers untouched and VVL-clean).
+fn effective_anisotropy(d: &SamplerDesc, force_af: u32) -> u32 {
+    if force_af > 1
+        && !d.unnormalized
+        && d.reduction == vk::SamplerReductionMode::WEIGHTED_AVERAGE
+        && d.compare.is_none()
+        && d.min == vk::Filter::LINEAR
+        && d.mag == vk::Filter::LINEAR
+        && d.mip == vk::SamplerMipmapMode::LINEAR
+        && f32::from_bits(d.max_lod) > f32::from_bits(d.min_lod)
+    {
+        d.max_anisotropy.max(force_af.min(16))
+    } else {
+        d.max_anisotropy
+    }
+}
+
 /// A sampler with every field of `d` (and the reduction and custom border
 /// colour structs when they apply).
 fn make_sampler(dev: &Device, d: &SamplerDesc) -> Result<vk::Sampler> {
+    let max_anisotropy = effective_anisotropy(d, force_af_override());
     let mut red = vk::SamplerReductionModeCreateInfo::default().reduction_mode(d.reduction);
     let mut custom = d.border_rgba.map(|rgba| {
         vk::SamplerCustomBorderColorCreateInfoEXT::default()
@@ -1536,8 +1579,8 @@ fn make_sampler(dev: &Device, d: &SamplerDesc) -> Result<vk::Sampler> {
         .address_mode_v(d.address[1])
         .address_mode_w(d.address[2])
         .mip_lod_bias(f32::from_bits(d.mip_bias))
-        .anisotropy_enable(d.max_anisotropy > 1)
-        .max_anisotropy(d.max_anisotropy as f32)
+        .anisotropy_enable(max_anisotropy > 1)
+        .max_anisotropy(max_anisotropy as f32)
         .compare_enable(d.compare.is_some())
         .compare_op(d.compare.unwrap_or(vk::CompareOp::NEVER))
         .min_lod(f32::from_bits(d.min_lod))
@@ -2409,5 +2452,51 @@ mod tests {
             free_image(dev, i);
         }
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_force_af_upgrades_only_eligible_linear_samplers() {
+        let base = SamplerDesc {
+            mag: vk::Filter::LINEAR,
+            min: vk::Filter::LINEAR,
+            mip: vk::SamplerMipmapMode::LINEAR,
+            address: [vk::SamplerAddressMode::REPEAT; 3],
+            mip_bias: 0f32.to_bits(),
+            max_anisotropy: 1,
+            compare: None,
+            min_lod: 0f32.to_bits(),
+            max_lod: 12f32.to_bits(),
+            border: vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+            border_rgba: None,
+            reduction: vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+            unnormalized: false,
+        };
+        assert_eq!(effective_anisotropy(&base, 0), 1);
+        assert_eq!(effective_anisotropy(&base, 16), 16);
+        assert_eq!(effective_anisotropy(&base, 32), 16);
+
+        let mut already_higher = base.clone();
+        already_higher.max_anisotropy = 8;
+        assert_eq!(effective_anisotropy(&already_higher, 4), 8);
+
+        let mut nearest = base.clone();
+        nearest.min = vk::Filter::NEAREST;
+        assert_eq!(effective_anisotropy(&nearest, 16), 1);
+
+        let mut compare = base.clone();
+        compare.compare = Some(vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(effective_anisotropy(&compare, 16), 1);
+
+        let mut min_red = base.clone();
+        min_red.reduction = vk::SamplerReductionMode::MIN;
+        assert_eq!(effective_anisotropy(&min_red, 16), 1);
+
+        let mut single_mip = base.clone();
+        single_mip.max_lod = 0f32.to_bits();
+        assert_eq!(effective_anisotropy(&single_mip, 16), 1);
+
+        let mut unnorm = base.clone();
+        unnorm.unnormalized = true;
+        assert_eq!(effective_anisotropy(&unnorm, 16), 1);
     }
 }
