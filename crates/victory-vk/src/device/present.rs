@@ -551,14 +551,14 @@ fn make(
     .into_iter()
     .find(|a| caps.supported_composite_alpha.contains(*a))
     .ok_or(Error::Unsupported("swapchain composite alpha"))?;
-    // One more than the minimum (at least 4 when supported; tunable via
-    // `VICTORY_VK_SWAPCHAIN_IMAGES`): extra swapchain headroom reduces
+    // One more than the minimum (at least 3, the production profile of runs
+    // 2072..2089; tunable via `VICTORY_VK_SWAPCHAIN_IMAGES`): extra swapchain headroom reduces
     // `vkQueuePresentKHR` stalls on Windows NVIDIA WDDM.
     let want_images = std::env::var("VICTORY_VK_SWAPCHAIN_IMAGES")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n >= 2)
-        .unwrap_or(4);
+        .unwrap_or(3);
     let mut count = (caps.min_image_count + 1).max(want_images);
     if caps.max_image_count != 0 {
         count = count.min(caps.max_image_count);

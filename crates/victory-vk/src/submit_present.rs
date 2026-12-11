@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 pub(crate) fn present_thread_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("VICTORY_VK_PRESENT_THREAD").is_ok_and(|v| v == "1");
+        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
+        let asked = std::env::var("VICTORY_VK_PRESENT_THREAD").map_or(true, |v| v == "1");
         // The async submit thread is off unless `VICTORY_VK_ASYNC_SUBMIT=1`
         // (Stage 0 cleanup; `victory-gpu`'s `vkq::async_submit_on`).
         let sync = !std::env::var("VICTORY_VK_ASYNC_SUBMIT").is_ok_and(|v| v != "0");

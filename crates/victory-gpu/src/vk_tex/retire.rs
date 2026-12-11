@@ -84,10 +84,11 @@ struct State {
     gates: HashMap<TextureId, GpuEpoch>,
 }
 
-/// `VICTORY_VK_TEX_RETIRE_SUPERSEDED=1` (read once; off by default).
+/// `VICTORY_VK_TEX_RETIRE_SUPERSEDED` (read once; on by default since the
+/// Stage 0 cleanup, runs 2072..2089; `=0` off).
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_RETIRE_SUPERSEDED").map_or(true, |v| v != "0"))
 }
 
 /// `VICTORY_VK_TEX_RETIRE_PARTIAL` (vk-tex-super-and-res-opt; on, `=0`

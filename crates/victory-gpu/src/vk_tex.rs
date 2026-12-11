@@ -6646,7 +6646,8 @@ impl Textures {
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map(|p| p.min(98))
-                    .unwrap_or(88)
+                    // 0 (off): the production profile, runs 2072..2089.
+                    .unwrap_or(0)
             });
             if room > 0 || pct == 0 {
                 (room, false)
@@ -8469,14 +8470,15 @@ pub(crate) fn initial_marks_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_INITIAL_MARK").map_or(true, |v| v != "0"))
 }
 
-/// `VICTORY_VK_TEX_STALE=1` (WP-M28, off by default; read once): a superseded
+/// `VICTORY_VK_TEX_STALE` (WP-M28, on by default since the Stage 0 cleanup,
+/// runs 2072..2089; `=0` off; read once): a superseded
 /// texture no heap slot names goes stale when the release hook finds it dirty
 /// (its source is not guarded again, its dirty subresources are dropped), and
 /// uploads in full when a slot names it again ([`on_named`]). Each table copies
 /// the answer when it is made (`Textures::stale_on`), so a test can set its own.
 pub(crate) fn stale_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_STALE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_STALE").map_or(true, |v| v != "0"))
 }
 
 /// WP-M28: heap slot writes (vkdesc, after its reverse-map lock is let go)
@@ -8512,11 +8514,12 @@ pub(crate) fn budget_verbose() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_BUDGET_VERBOSE").is_ok_and(|v| v == "1"))
 }
 
-/// `VICTORY_VK_TEX_SHRINK_SUPERSEDED=1` (main 12-03): superseded, sampled-only
+/// `VICTORY_VK_TEX_SHRINK_SUPERSEDED` (main 12-03; on by default since the
+/// Stage 0 cleanup, runs 2072..2089; `=0` off): superseded, sampled-only
 /// textures no heap slot names are shrunk to their coarsest level.
 pub(crate) fn super_shrink_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_SHRINK_SUPERSEDED").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_SHRINK_SUPERSEDED").map_or(true, |v| v != "0"))
 }
 
 /// Frames since a superseded texture was last named before it is shrunk

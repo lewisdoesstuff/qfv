@@ -799,7 +799,7 @@ mod coalesce {
             // cap of 6 lists at every call); lists are a backstop.
             let cfg = CoalesceConfig {
                 max_calls: env_u64("VICTORY_VK_ECL_COALESCE_MAX", 8) as usize,
-                max_lists: env_u64("VICTORY_VK_ECL_COALESCE_MAX_LISTS", 64) as usize,
+                max_lists: env_u64("VICTORY_VK_ECL_COALESCE_MAX_LISTS", 128) as usize,
                 max_age_ns: env_u64("VICTORY_VK_ECL_COALESCE_AGE_US", 2000) * 1000,
                 hold_writes,
                 park_signals: std::env::var("VICTORY_VK_ECL_COALESCE_SIGNALS").as_deref()

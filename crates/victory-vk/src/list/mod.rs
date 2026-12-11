@@ -1319,7 +1319,9 @@ impl CmdPoolMode {
             .map(str::trim)
         {
             Ok("trim") => CmdPoolMode::Trim,
-            Ok("release") => CmdPoolMode::Release,
+            // Unset is `release` too (the production profile, runs
+            // 2072..2089); `default` (or anything else) is the old reset.
+            Ok("release") | Err(_) => CmdPoolMode::Release,
             _ => CmdPoolMode::Default,
         }
     }
