@@ -385,26 +385,6 @@ pub fn run(
                 victory_gpu::limiter::said_ages(i, &format!("{done:?}"));
             }
         }
-        // Stage 3's class: the title's write sites into its 0x2404 views
-        // (VICTORY_CLASS_HOOKS=1).
-        // And the descriptor tables' fillers (VICTORY_TABLE_HOOKS=1).
-        // And the fillers' calls for descriptor homes (VICTORY_HOMES).
-        if victory_gpu::classhooks::any()
-            && let Some(codes) = victory_gpu::classhooks::patches(image.base(), size)
-        {
-            for (i, (hook, code)) in victory_gpu::classhooks::HOOKS.iter().zip(codes).enumerate() {
-                let Some(code) = code else { continue };
-                let site = victory_loader::resolution::Site {
-                    at: hook.at,
-                    what: "a write site of stage 3's class (0x2404 views)",
-                    bytes: hook.bytes,
-                };
-                // SAFETY: as above.
-                let done =
-                    unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
-                victory_gpu::classhooks::said(i, &format!("{done:?}"));
-            }
-        }
         // The title's flag stores that change nothing, left out
         // (VICTORY_SKIP_SAME_STORES; reaudit/pool-writer-2026-11-30.md).
         if victory_gpu::samestores::wanted()

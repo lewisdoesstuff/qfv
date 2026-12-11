@@ -387,7 +387,7 @@ fn sample(source: &Source, history: &mut History) {
     let (user, kernel) = crate::framelog::process_times();
     // Under vk the card's idle time is counted by the submitter's watcher.
     #[cfg(feature = "vk")]
-    crate::host::vk_card_idle_sync();
+    crate::frame_line::vk_card_idle_sync();
     let point = Point {
         at_us: epoch.elapsed().as_micros() as u64,
         frames: source.ring.count(),
@@ -479,9 +479,7 @@ pub(crate) fn video_memory() -> [u64; 4] {
         let (used, budget, shared) = crate::vklist::flip::vram_bytes();
         return [budget, used, 0, shared];
     }
-    crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default()
+    [0; 4]
 }
 
 /// Colours of a line of text, as indices into the overlay's palette.

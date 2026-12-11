@@ -216,16 +216,6 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
-/// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
-pub(crate) fn mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_MODE").as_deref() {
-        Ok("plain") => 1,
-        Ok("none") => 2,
-        _ => 0,
-    })
-}
-
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
@@ -233,19 +223,6 @@ static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
 static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
-
-/// `len` bytes at `src`, memory that is not watched, were copied whole in
-/// `us`.
-pub(crate) fn whole(src: usize, len: usize, us: u64) {
-    add(C::WholeUs, us);
-    let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0));
-    e.0 += 1;
-    e.1 += us;
-}
 
 /// The longest wait for the card since the last line: microseconds, and
 /// what ran (lists and pipelines).
@@ -259,42 +236,6 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
-
-/// A command took `ms` on the card (timing run). `op` is its note: the
-/// kind and size first, then the pipeline in brackets, then what it binds.
-pub(crate) fn command_took(op: &str, ms: f64) {
-    let us = (ms * 1e3) as u64;
-    let key = command_key(op);
-    {
-        let mut spread = COMMAND_SPREAD.lock().unwrap_or_else(|e| e.into_inner());
-        let word = key.split(' ').next().unwrap_or("").to_owned();
-        let at = SPREAD_US
-            .iter()
-            .position(|&top| us < top)
-            .unwrap_or(SPREAD_US.len());
-        let e = spread
-            .get_or_insert_with(HashMap::new)
-            .entry(word)
-            .or_insert([(0, 0); SPREAD_US.len() + 1]);
-        e[at].0 += 1;
-        e[at].1 += us;
-    }
-    if timing_samples() {
-        let mut samples = COMMAND_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
-        samples
-            .get_or_insert_with(HashMap::new)
-            .entry(key.clone())
-            .or_insert_with(|| (op.to_owned(), false));
-    }
-    let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by
-        .get_or_insert_with(HashMap::new)
-        .entry(key)
-        .or_insert((0, 0, 0));
-    e.0 += 1;
-    e.1 += us;
-    e.2 = e.2.max(us);
-}
 
 /// The upper bounds (microseconds) of the buckets the timing run sorts
 /// commands into by their time on the card, for each command's first word:
@@ -310,13 +251,6 @@ static COMMAND_SPREAD: Mutex<Option<HashMap<String, Spread>>> = Mutex::new(None)
 /// whether it was logged (`VICTORY_GPU_TIMING_SAMPLES=1`).
 static COMMAND_SAMPLES: Mutex<Option<HashMap<String, (String, bool)>>> = Mutex::new(None);
 
-/// Whether the timing run logs, once, one whole note of each of the kinds
-/// of command it lists (`VICTORY_GPU_TIMING_SAMPLES=1`).
-pub(crate) fn timing_samples() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMING_SAMPLES").is_some_and(|v| v == "1"))
-}
-
 /// The kinds of command the timing run lists by name in each line
 /// (`VICTORY_GPU_TIMING_TOP`; 40).
 fn timing_top() -> usize {
@@ -327,48 +261,6 @@ fn timing_top() -> usize {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(40)
     })
-}
-
-/// What a command's note is summed under: its pipeline (`[compute ...]`,
-/// `[mesh ..., pixel ...]`) with the command's first word, or without a
-/// pipeline its first two words.
-fn command_key(op: &str) -> String {
-    let head = op.split(" | ").next().unwrap_or(op);
-    let word = head.split(' ').next().unwrap_or("");
-    match (head.find('['), head.find(']')) {
-        (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
-        _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
-    }
-}
-
-/// The card was waited for `us` for a submission; `what` names it if it is
-/// the longest since the last line.
-pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
-    let (n, t) = match us {
-        0..2_000 => (C::CardUnder2, C::CardUnder2Us),
-        2_000..8_000 => (C::Card2To8, C::Card2To8Us),
-        8_000..32_000 => (C::Card8To32, C::Card8To32Us),
-        _ => (C::CardOver32, C::CardOver32Us),
-    };
-    add(n, 1);
-    add(t, us);
-    // Every submission is named (some forty a frame): the same lists run
-    // every frame, and the eight longest waits of a line were one list
-    // eight times.
-    let text = what();
-    {
-        let mut by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by
-            .get_or_insert_with(HashMap::new)
-            .entry(text.clone())
-            .or_insert((0, 0));
-        e.0 += 1;
-        e.1 += us;
-    }
-    let mut longest = LONGEST.lock().unwrap_or_else(|e| e.into_inner());
-    if us > longest.0 {
-        *longest = (us, text);
-    }
 }
 
 /// Whether an experiment on barriers is on (`VICTORY_BARRIER_TEST`): bit 0
@@ -390,30 +282,6 @@ pub(crate) fn barrier_test() -> u8 {
 /// Per range compared after a submission (start, length): times, and the
 /// bytes of it written back to the title.
 static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
-
-/// `len` bytes at `src` were compared after a submission and `written` of
-/// them put back into title memory.
-pub(crate) fn compared(src: usize, len: usize, written: usize) {
-    let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0));
-    e.0 += 1;
-    e.1 += written as u64;
-}
-
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0, 0, kind));
-    e.0 += 1;
-    e.1 += len as u64;
-    e.2 += us;
-}
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
 /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
@@ -556,36 +424,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 #[cfg(test)]
-mod command_tests {
-    /// Commands are summed by pipeline and first word; those without a
-    /// pipeline by their first two words.
-    #[test]
-    fn commands_are_named_by_their_pipeline() {
-        use super::command_key;
-        assert_eq!(
-            command_key(
-                "dispatch 182x1x1 [compute 24f989b98dcb03f0] | 24f989b98dcb03f0: u4=0xa6b080 [heap 341380: x]"
-            ),
-            "dispatch [compute 24f989b98dcb03f0]"
-        );
-        assert_eq!(
-            command_key(
-                "indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] | t"
-            ),
-            "indirect [mesh 0750cb2d975c7563, pixel 085d374c5a795549]"
-        );
-        assert_eq!(
-            command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"),
-            "texture upload"
-        );
-        assert_eq!(
-            command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"),
-            "alias copy"
-        );
-    }
-}
-
-#[cfg(test)]
 mod own_tests {
     use super::{OWN, block_class};
     use std::sync::atomic::Ordering::Relaxed;
@@ -675,19 +513,6 @@ fn memory_map() -> bool {
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // Home memory (`crate::vram_home`) is the card's: counted as there,
-    // and not asked (address 0 answers not there).
-    let mut home = vec![false; asked.len()];
-    for (a, h) in asked.iter_mut().zip(home.iter_mut()) {
-        if crate::vram_home::inside(a[0], 1) {
-            *h = true;
-            a[0] = 0;
-        }
-    }
-    crate::vram_home::asked(
-        asked.first().map_or(0, |a| a[0]),
-        crate::vram_home::Ask::WorkingSet,
-    );
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
     let ok = unsafe {
@@ -698,9 +523,9 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         )
     } != 0;
     if ok {
-        for ((a, &(kind, bytes)), &h) in asked.iter().zip(stands.iter()).zip(home.iter()) {
+        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
-            if h || a[1] & 1 != 0 {
+            if a[1] & 1 != 0 {
                 present[kind] += bytes;
             }
         }
@@ -752,33 +577,9 @@ fn log_memory_map() {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // Home memory (`crate::vram_home`): answered without the walk of
-        // its 2.2 GB of pages.
-        if let Some(
-            [
-                base,
-                allocation,
-                allocation_protect,
-                region,
-                state,
-                protect,
-                kind,
-            ],
-        ) = crate::vram_home::query(at)
-        {
-            m.BaseAddress = base as *mut _;
-            m.AllocationBase = allocation as *mut _;
-            m.AllocationProtect = allocation_protect as u32;
-            m.RegionSize = region;
-            m.State = state as u32;
-            m.Protect = protect as u32;
-            m.Type = kind as u32;
-        } else {
-            crate::vram_home::asked(at, crate::vram_home::Ask::Query);
-            // SAFETY: a valid out pointer of the right size.
-            if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-                break;
-            }
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+            break;
         }
         if m.State != MEM_FREE {
             regions.push((
@@ -906,34 +707,14 @@ fn log_memory_map() {
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
-/// holds by kind (alive now), then the host buffers made since the start.
+/// allocated itself.
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
-    let copies = crate::shadow::memory();
-    let staged = crate::texture::memory();
-    let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
-    let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
-    let windows = crate::shadow::windows();
-    let stagings = crate::texture::let_go();
-    let census = crate::resource::census();
-    let kinds: Vec<u64> = crate::resource::KINDS
-        .iter()
-        .map(|k| k.load(Relaxed))
-        .collect();
-    let card = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default();
-    crate::vram_meter::line(card[1], card[3]);
-    // Everything the system says of the two memory groups, beside the
-    // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
-        h.log_video_memory("with the memory line");
-    }
     // What else holds memory: the map, on a thread of its own, with every
-    // sixth line; and what the shader table and the pipeline library keep.
+    // sixth line.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
@@ -947,144 +728,16 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
-    let kept = crate::pipeline::kept();
-    tracing::info!(
-        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
-        kept[0],
-        mb(kept[1]),
-        kept[2],
-        mb(kept[3]),
-        mb(kept[4]),
-        mb(kept[5]),
-    );
-    tracing::info!(
-        "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
-         host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
-         fills: {} alive {:.0} MB ({} of them placed), {} let go {:.0} MB and {} made again \
-         {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
-         room: {}; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory \
-         shared with it in use",
-        census[2],
-        mb(census[3]),
-        census[0],
-        mb(census[1]),
-        census[4],
-        mb(census[5]),
-        census[6],
-        kinds[2],
-        mb(kinds[3]),
-        kinds[4],
-        mb(kinds[5]),
-        kinds[6],
-        crate::draw::HEAP_TEXTURES_FULL.load(Relaxed),
-        mb(card[1]),
-        mb(card[0]),
-        mb(card[3]),
-    );
-    {
-        let aged: Vec<u64> = crate::resource::SWEPT_BY_AGE
-            .iter()
-            .map(|a| a.load(Relaxed))
-            .collect();
-        if aged[0] > 0 {
-            tracing::info!(
-                "sweep to a target (VICTORY_SWEEP_TARGET): {} passes over the target, {} copies let go oldest first {:.0} MB, since the start",
-                aged[0],
-                aged[1],
-                mb(aged[2]),
-            );
-        }
-    }
-    let targets = crate::resource::targets_census();
-    tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
-        targets[0],
-        mb(targets[1]),
-        targets[10],
-        mb(targets[11]),
-        targets[2],
-        mb(targets[3]),
-        targets[4],
-        mb(targets[5]),
-        targets[6],
-        mb(targets[7]),
-        targets[8],
-        mb(targets[9]),
-    );
-    tracing::info!(
-        "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
-         {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
-        windows[0],
-        mb(windows[1]),
-        stagings[0],
-        mb(stagings[1]),
-        mb(windows[2]),
-    );
+    let own: Vec<u64> = OWN.iter().map(|o| o.load(Relaxed)).collect();
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
-         left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
-         outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
-         textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
-         {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
-         {:.0} MB, {} card buffers {:.0} MB",
+         left to commit); our own allocations: {:.0} MB in {} blocks (under 4 KiB {:.0} MB in {}, \
+         to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {}); our own blocks \
+         of 32 MB and more, in MB: {}",
         mb(private),
         mb(working),
         mb(free),
         mb(left),
-        copies[0],
-        mb(copies[1]),
-        copies[2],
-        mb(copies[3]),
-        copies[4],
-        mb(copies[5]),
-        staged[0],
-        mb(staged[1]),
-        staged[2],
-        textures[0],
-        mb(textures[1]),
-        crate::resource::placed_textures(),
-        made[0],
-        mb(made[1]),
-        made[2],
-        mb(made[3]),
-        made[4],
-        mb(made[5]),
-    );
-    tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
-        crate::resource::placed_filler_twins()
-    );
-    // What the line above leaves open: what is alive of the buffers "made
-    // so far", what the windows hold and what holds them, and what our own
-    // code has allocated.
-    let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
-    let window = crate::shadow::window_use();
-    let views = crate::descriptor::views_kept();
-    let own: Vec<u64> = OWN.iter().map(|o| o.load(Relaxed)).collect();
-    tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
-        alive[0],
-        alive[1],
-        mb(alive[2]),
-        alive[3],
-        mb(alive[4]),
-        alive[5],
-        alive[6],
-        mb(alive[7]),
-        window[7] >> 10,
-        mb(window[0]),
-        window[1],
-        mb(window[2]),
-        window[3],
-        mb(window[4]),
-        window[5],
-        mb(window[6]),
-        crate::draw::HEAP_VIEWS_ELSEWHERE.load(Relaxed),
-        views[0],
-        views[1],
-        mb(views[2]),
         mb(own[..4].iter().sum()),
         own[4..].iter().sum::<u64>(),
         mb(own[0]),
@@ -1095,44 +748,7 @@ fn log_memory() {
         own[6],
         mb(own[3]),
         own[7],
-    );
-    // Round 2: what the view table still holds and what goes around it,
-    // what host lists cost, the card's share that is the layer's own or
-    // the title's no more, and which big blocks are ours.
-    let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
-    tracing::info!(
-        "memory, more: views named whole in their records since the start: {} constant buffer \
-         views, {} views of placed memory; of the view table's entries {} are constant buffer \
-         views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
-         placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
-         them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
-        views[6],
-        views[7],
-        views[3],
-        views[4],
-        views[5],
-        lists[0],
-        lists[1],
-        lists[2] as i64 as f64 / (1 << 20) as f64,
-        mb(census[7]),
-        mb(census[8]),
-        mb(census[9]),
-        mb(kept[6]),
         big_blocks(),
-    );
-    // Round 3: whether windows hold the same memory more than once (they
-    // can, once they are cut finer than 4 MiB), and how many host lists
-    // the title made and never used.
-    tracing::info!(
-        "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
-        mb(copies[3]),
-        mb(crate::shadow::window_cover()),
-        lists[3],
     );
 }
 
@@ -1149,7 +765,6 @@ fn now_us() -> u64 {
 /// ([`now_us`]), and whether a list call and a submission followed that
 /// present yet.
 static PRESENTED_AT: AtomicU64 = AtomicU64::new(0);
-static SUBMITTED_AT: AtomicU64 = AtomicU64::new(0);
 static RECORDED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SUBMITTED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -1187,35 +802,8 @@ thread_local! {
     static UNSENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-fn thread_id() -> u32 {
-    // SAFETY: a plain query.
-    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
-}
-
 fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
-}
-
-/// This thread's processor time so far (user, kernel), in microseconds.
-fn thread_times() -> (u64, u64) {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own thread and four valid out pointers.
-    unsafe {
-        GetThreadTimes(
-            GetCurrentThread(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    (micros(user), micros(kernel))
 }
 
 /// The process's processor time so far (user, kernel), in microseconds.
@@ -1238,103 +826,6 @@ fn process_times() -> (u64, u64) {
         )
     };
     (micros(user), micros(kernel))
-}
-
-fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
-    let at = match all.iter().position(|s| s.0 == id) {
-        Some(at) => at,
-        None => {
-            all.push((id, Submitter::default()));
-            all.len() - 1
-        }
-    };
-    &mut all[at].1
-}
-
-/// A list call on this thread that began at `started` has returned.
-pub(crate) fn recorded(started: std::time::Instant) {
-    let ns = started.elapsed().as_nanos() as u64;
-    add(C::RecordCalls, 1);
-    add(C::RecordNs, ns);
-    crate::framelog::add(crate::framelog::T::RecordCalls, 1);
-    crate::framelog::add(crate::framelog::T::RecordNs, ns);
-    crate::framelog::here(crate::framelog::H::RecordNs, ns);
-    if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
-        let began = now_us().saturating_sub(ns / 1000);
-        add(
-            C::UntilRecordUs,
-            began.saturating_sub(PRESENTED_AT.load(Relaxed)),
-        );
-    }
-    OURS.with(|o| o.set(o.get() + ns));
-    let (unsent, calls) = UNSENT.with(|u| u.get());
-    let (unsent, calls) = (unsent + ns, calls + 1);
-    // By thread, a couple of milliseconds at a time.
-    if unsent < 2_000_000 {
-        UNSENT.with(|u| u.set((unsent, calls)));
-        return;
-    }
-    UNSENT.with(|u| u.set((0, 0)));
-    if crate::framelog::on() {
-        crate::framelog::add(crate::framelog::T::RecordLooks, 1);
-        if crate::framelog::on_slow_core() {
-            crate::framelog::add(crate::framelog::T::RecordSlow, 1);
-        }
-    }
-    let id = thread_id();
-    let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
-    match all.iter_mut().find(|r| r.0 == id) {
-        Some(r) => (r.1, r.2) = (r.1 + unsent, r.2 + calls),
-        None => all.push((id, unsent, calls)),
-    }
-}
-
-/// A submission is called on this thread (before it waits for the
-/// submission lock).
-pub(crate) fn submission_begins() {
-    let now = now_us();
-    if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
-        add(
-            C::UntilSubmitUs,
-            now.saturating_sub(PRESENTED_AT.load(Relaxed)),
-        );
-    }
-    let (user, kernel) = thread_times();
-    ENTERED.with(|e| e.set((user, kernel)));
-    let ours = OURS.with(|o| o.replace(0));
-    if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
-        let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
-        let s = submitter(&mut all, thread_id());
-        s.between += now.saturating_sub(left);
-        s.between_user += user.saturating_sub(u);
-        s.between_kernel += kernel.saturating_sub(k);
-        s.between_ours += ours;
-    }
-}
-
-/// The submission returns; it waited `lock` microseconds for the
-/// submission lock.
-pub(crate) fn submission_ends(lock: u64) {
-    let now = now_us();
-    SUBMITTED_AT.store(now, Relaxed);
-    let (user, kernel) = thread_times();
-    let (u, k) = ENTERED.with(|e| e.get());
-    LEFT.with(|l| l.set(Some((now, user, kernel))));
-    OURS.with(|o| o.set(0));
-    let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let s = submitter(&mut all, thread_id());
-    s.submissions += 1;
-    s.lock += lock;
-    s.inside_user += user.saturating_sub(u);
-    s.inside_kernel += kernel.saturating_sub(k);
-}
-
-/// The title calls its present (before our own copy to the window runs).
-pub(crate) fn present_begins() {
-    add(
-        C::TailUs,
-        now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)),
-    );
 }
 
 /// A frame was presented.
@@ -1462,24 +953,6 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesOnce as usize],
         c[C::TableBuffersLeft as usize],
     );
-    {
-        use crate::descriptor::host::DYNAMIC_HELD;
-        let held = DYNAMIC_HELD[0].swap(0, std::sync::atomic::Ordering::Relaxed);
-        let size = DYNAMIC_HELD[1].load(std::sync::atomic::Ordering::Relaxed);
-        tracing::info!("dynamic view slots: at most {held} of {size} held since the last line");
-    }
-    {
-        let read = crate::shadow::COPY_MERGE[0].swap(0, std::sync::atomic::Ordering::Relaxed);
-        let stored = crate::shadow::COPY_MERGE[1].swap(0, std::sync::atomic::Ordering::Relaxed);
-        if read > 0 {
-            tracing::info!(
-                "refreshes compared in place (VICTORY_COPY_MERGE) per frame: {:.1} MB read, {:.1} MB of it stored ({:.0}%)",
-                read as f64 / 1048576.0 / frames,
-                stored as f64 / 1048576.0 / frames,
-                100.0 * stored as f64 / read as f64
-            );
-        }
-    }
     let [together, written, mapped, unguarded] =
         [0, 1, 2, 3].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1670,13 +1143,8 @@ pub(crate) fn log(frames: f64) {
         c[C::WatchKnownView as usize],
         crate::watch::AHEAD_VIEWS.swap(0, Relaxed) as f64 / frames,
     );
-    crate::owner::line(frames);
     crate::watch::lazy_line(frames);
-    crate::texture::turn_hashes_line(frames);
     crate::descriptor::view_at_line(frames);
-    crate::texture::mapped_line(frames);
-    crate::readable_once::texture_line(frames);
-    crate::texback::pool_line(frames);
     crate::watch::fault_waits::line(frames);
     tracing::info!(
         "  stale pages an asking copied, per frame: {:.1} MB of pages taken whole; pages only partly in the range (copied in          part, left stale): {:.0} the first time since written, {:.1} MB, and {:.1} MB again since (#3289's case); refreshes          widened to whole pages by {:.1} MB (VICTORY_REFRESH_WHOLE_PAGES)",
@@ -1686,7 +1154,6 @@ pub(crate) fn log(frames: f64) {
         c[C::TakenPartAgainBytes as usize] / 1e6,
         c[C::WidenedBytes as usize] / 1e6,
     );
-    crate::draw::window_line(frames);
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
@@ -1739,7 +1206,6 @@ pub(crate) fn log(frames: f64) {
         c[C::CardMergeNs as usize] / 1e6,
         c[C::CardKernelNs as usize] / 1e6,
     );
-    crate::texture_survey::log(frames);
     tracing::info!(
         "  refreshes per frame found current by a copy's memo (VICTORY_REFRESH_FAST): {:.0} ranges, {:.1} MB;          {:.0} write-watch askings left out for guarded view memory",
         c[C::MemoHits as usize],
@@ -1808,16 +1274,9 @@ pub(crate) fn log(frames: f64) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // Home memory (`crate::vram_home`): its kind, unasked (a question
-        // there walks the arena's 2.2 GB of pages).
-        let kind = if let Some(q) = crate::vram_home::query(src as usize) {
-            q[6] as u32
-        } else {
-            crate::vram_home::asked(src, crate::vram_home::Ask::Query);
-            // SAFETY: a valid out pointer of the right size.
-            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-            info.Type
-        };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+        let kind = info.Type;
         tracing::info!(
             "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,

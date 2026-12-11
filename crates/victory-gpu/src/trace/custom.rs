@@ -728,7 +728,7 @@ pub(crate) fn container_hash(bytes: &[u8]) -> String {
 
 /// Where the cache keeps containers by hash (`victory warm`'s).
 pub(crate) fn containers_dir() -> Option<std::path::PathBuf> {
-    crate::pipeline::library_dir().map(|d| d.join("containers"))
+    crate::pipeline::cache_dir::dir().map(|d| d.join("containers"))
 }
 
 /// A stage's code: its hash, and the container in the trace if the cache

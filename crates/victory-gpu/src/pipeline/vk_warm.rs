@@ -58,7 +58,7 @@ fn dirs() -> Option<(PathBuf, PathBuf)> {
     if std::env::var("VICTORY_VK_WARM_RECORD").is_ok_and(|v| v == "0") {
         return None;
     }
-    let dir = super::library::dir()?;
+    let dir = super::cache_dir::dir()?;
     Some((dir.join("vk"), dir.join(CONTAINERS)))
 }
 
@@ -83,7 +83,7 @@ fn recorder() -> Option<&'static Mutex<Recorder>> {
                         for s in &note.shaders {
                             let path = containers.join(format!("{}.cdxil", s.hash));
                             if !path.exists() {
-                                let _ = super::library::write_atomically(&path, &s.container);
+                                let _ = super::cache_dir::write_atomically(&path, &s.container);
                             }
                         }
                         let ok = std::fs::OpenOptions::new()
@@ -185,7 +185,7 @@ fn read_shaders(
             .or_insert_with(|| {
                 std::fs::read(dir.join(format!("{hash}.cdxil")))
                     .ok()
-                    .filter(|b| super::warm::container_hash(b) == hash)
+                    .filter(|b| super::cache_dir::container_hash(b) == hash)
             })
             .as_deref()?;
         out.push(super::shader(stage, bytes));
@@ -241,7 +241,7 @@ pub struct Report {
 /// pool busy). Needs `VICTORY_BACKEND=vk` and the library folder set.
 pub fn run(text: &str, progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<Report> {
     let started = Instant::now();
-    let dir = super::library::dir()
+    let dir = super::cache_dir::dir()
         .ok_or_else(|| std::io::Error::other("no pipeline folder set (use_pipeline_cache)"))?
         .to_path_buf();
     let b = crate::backend::vk().ok_or_else(|| {

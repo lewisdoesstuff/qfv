@@ -202,7 +202,7 @@ pub fn hashes(text: &str) -> BTreeSet<String> {
 /// Whether `dir` holds container `hash`, whole (its bytes hash to its name).
 pub fn has_container(dir: &Path, hash: &str) -> bool {
     std::fs::read(dir.join(format!("{hash}.cdxil")))
-        .is_ok_and(|b| super::warm::container_hash(&b) == hash)
+        .is_ok_and(|b| super::cache_dir::container_hash(&b) == hash)
 }
 
 /// The hashes the list names that `dir` (the library's `containers/`)
@@ -260,7 +260,7 @@ mod tests {
 
     fn container(tag: &str) -> (Vec<u8>, String) {
         let bytes = format!("DXBC container {tag}").into_bytes();
-        let hash = super::super::warm::container_hash(&bytes);
+        let hash = super::super::cache_dir::container_hash(&bytes);
         (bytes, hash)
     }
 

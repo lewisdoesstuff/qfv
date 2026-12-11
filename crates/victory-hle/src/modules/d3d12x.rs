@@ -19,21 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    #[cfg(windows)]
-    victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
-}
-
-/// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
-#[cfg(windows)]
-fn host_gpu_failed(what: &str) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
-    // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
-    unreachable!("the process has ended")
 }
 
 /// The offline warm-up: see `victory_gpu::shader_cache::warm`.

@@ -153,7 +153,7 @@ pub(crate) fn line() {
         K32GetPerformanceInfo(&mut p, p.cb);
         (c, p)
     };
-    let now = crate::host::now_ms();
+    let now = crate::title_mem::now_ms();
     let faults = u64::from(c.PageFaultCount);
     let (then, before) = (LAST[0].swap(now, Relaxed), LAST[1].swap(faults, Relaxed));
     let seconds = (now.saturating_sub(then) as f64 / 1000.0).max(1e-3);

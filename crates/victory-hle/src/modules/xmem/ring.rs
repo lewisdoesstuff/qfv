@@ -508,13 +508,6 @@ pub(super) fn unmap_in(physical: &mut Physical, base: usize, end: usize) {
             };
             drop(view);
             count(COPIED_BACK);
-            // The addresses that still show it changed with no write
-            // through them: their copies (on the table too) are told.
-            if victory_gpu::known_writes_on() {
-                for o in others {
-                    victory_gpu::title_alias_unmapped(o, PAGE);
-                }
-            }
         }
         victory_gpu::title_memory_remapped(at, PAGE);
     }

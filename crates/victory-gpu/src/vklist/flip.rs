@@ -831,7 +831,7 @@ fn meter_present() {
         return;
     };
     crate::draw::add_drawn(draws_since(&DRAWS_SEEN, crate::vklist::counts().draws));
-    crate::host::frame_lines::vk_presented(hwnd);
+    crate::frame_line::vk_presented(hwnd);
 }
 
 /// The window's handle, once the swap chain is on it.
@@ -1042,7 +1042,7 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>, attach: bool) -> Option<Gpu
     let presented = b.present(frame as u32, src);
     let waited = victory_vk::submit::present_wait_total_ns().saturating_sub(waited);
     if waited >= 1000 {
-        crate::host::vk_submission_us(1, waited / 1000);
+        crate::frame_line::vk_submission_us(1, waited / 1000);
     }
     match presented {
         Ok(Presented::Queued(epoch)) => {

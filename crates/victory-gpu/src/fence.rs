@@ -99,32 +99,6 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 
-/// A reference to a fence, held while one of our lines names it after the
-/// call that put it there returned: a queue's wait or signal held back
-/// (`crate::queue`), a signal behind flights in the air (`crate::host`).
-/// The title may release its own reference right after `Signal` or
-/// `Wait`, as D3D12 allows (the queue keeps the fence alive until the
-/// signal or wait is done); without this the line named freed memory
-/// (upstream #3227). Released when the entry goes, set or not.
-pub(crate) struct Kept(usize);
-
-impl Kept {
-    pub(crate) fn new(this: This) -> Kept {
-        object::add_ref(this);
-        Kept(this as usize)
-    }
-
-    /// The fence's address (for comparing and setting).
-    pub(crate) fn at(&self) -> usize {
-        self.0
-    }
-}
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        release(self.0 as This);
-    }
-}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     #[cfg(feature = "vk")]
     if let Some(vk) = &fence(this).vk {
@@ -159,22 +133,6 @@ pub(crate) extern "system" fn set_event_on_completion(
         fence.value.load(Ordering::Acquire),
     );
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            // `VICTORY_ECL_ASYNC`: the signal may be behind submissions
-            // not given to their queues' lines yet.
-            crate::queue::before_cpu_wait();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
-        }
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
         tracing::warn!(value, "blocking fence wait not implemented");
@@ -191,8 +149,6 @@ pub(crate) fn set(this: This, value: u64) {
     debug_assert!(fence.vk.is_none(), "fence::set reached with a vk fence");
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    #[cfg(windows)]
-    crate::signal_times::set(this as usize, value);
     #[cfg(all(windows, feature = "diagnostics"))]
     pace::reached(this, &fence.asked, value);
     waiters.retain(|&(wanted, event)| {
@@ -209,9 +165,6 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
         return vk.cpu_signal(value);
     }
     set(this, value);
-    // A queue may have waited for it: what it held runs now.
-    #[cfg(windows)]
-    crate::queue::release_held(false);
     S_OK
 }
 
@@ -307,24 +260,6 @@ pub(crate) mod pace {
                 thread,
             });
         }
-    }
-
-    /// The title called `Signal` for `fence` on a queue.
-    pub(crate) fn signal_called(fence: usize, value: u64) {
-        let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-        if queued.len() < 4096 {
-            queued.push((fence, value, Instant::now(), crate::queue::presented()));
-        }
-    }
-
-    /// The title's `Signal`s on a queue for `fence` that it has not reached
-    /// yet: how many, the highest value and the frame it was asked in
-    /// (`crate::queue`'s held-line dump).
-    pub(crate) fn asked_for(fence: usize) -> (usize, Option<(u64, u64)>) {
-        let queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = queued.iter().filter(|q| q.0 == fence);
-        let n = mine.clone().count();
-        (n, mine.map(|q| (q.1, q.3)).max_by_key(|q| q.0))
     }
 
     pub(super) fn reached(fence: This, asked: &Mutex<Vec<Asked>>, value: u64) {

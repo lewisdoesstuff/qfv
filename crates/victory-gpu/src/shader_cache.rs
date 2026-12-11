@@ -151,7 +151,7 @@ fn record_buffers_skipped(container: &[u8]) -> bool {
     });
     victory_shader::emit::record_buffers_on()
         && !skip.is_empty()
-        && skip.contains(&crate::pipeline::warm::container_hash(container))
+        && skip.contains(&crate::pipeline::cache_dir::container_hash(container))
 }
 
 /// [`build`] for a container translated without stage 2a.

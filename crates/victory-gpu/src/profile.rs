@@ -173,46 +173,6 @@ fn decide() -> bool {
     STATE.load(Relaxed) == ON
 }
 
-/// The calling thread was seen doing `what`: it is followed once it has
-/// done so often enough. Costs a load when the profiler is off.
-#[inline]
-pub(crate) fn seen(what: Seen) {
-    if !on() {
-        return;
-    }
-    let mine = MINE.with(Cell::get);
-    let known = match mine {
-        0 => match claim() {
-            Some(known) => known,
-            None => return,
-        },
-        255 => return,
-        at => &KNOWN_THREADS[usize::from(at) - 1],
-    };
-    known.seen[what as usize].fetch_add(1, Relaxed);
-}
-
-/// A place in [`KNOWN_THREADS`] for the calling thread.
-#[cold]
-fn claim() -> Option<&'static Known> {
-    // SAFETY: a plain query.
-    let id = unsafe { GetCurrentThreadId() };
-    for (at, known) in KNOWN_THREADS.iter().enumerate() {
-        if known
-            .thread
-            .compare_exchange(0, id, Relaxed, Relaxed)
-            .is_ok()
-        {
-            known.seen[0].store(0, Relaxed);
-            known.seen[1].store(0, Relaxed);
-            MINE.with(|m| m.set(at as u8 + 1));
-            return Some(known);
-        }
-    }
-    MINE.with(|m| m.set(255));
-    None
-}
-
 /// A frame was presented.
 #[inline]
 pub(crate) fn frame() {

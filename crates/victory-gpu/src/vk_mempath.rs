@@ -202,11 +202,6 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_PATH").map_or(true, |v| v != "0"))
 }
 
-/// The heap slot a shader clamps a copy's view index to: the run's last.
-pub(crate) const fn last_slot() -> u32 {
-    NULL_VIEW_SLOT + RUN - 1
-}
-
 impl State {
     fn new(b: &Backend) -> Option<State> {
         let make = |len: u64| {
@@ -493,7 +488,7 @@ pub(crate) fn name_for_directory(table: &AddrTable, addresses: &[u64]) {
     }
     let mut add = written_windows(table, addresses);
     for &a in addresses {
-        if let Some((s, len)) = crate::shadow::extent(a) {
+        if let Some((s, len)) = crate::title_buffers::extent(a) {
             add.push(Range {
                 start: s,
                 end: s + len,
@@ -556,19 +551,6 @@ pub(crate) fn count_named(windows: &[Range]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // vk-lead 12-03: the vk directory's geometry is the translator's.
-    #[test]
-    fn vk_cpu_the_memory_paths_sizes_are_the_translators() {
-        assert_eq!(MEMORY_PAGES, victory_shader::emit::MEMORY_PAGES);
-        assert_eq!(MEMORY_FAULTS, victory_shader::emit::MEMORY_FAULTS);
-        assert_eq!(
-            victory_vk::desc::HOST_VIEW_SLOTS,
-            victory_vk::desc::TITLE_SLOTS + RUN,
-            "the run of copy views ends the host heap"
-        );
-        assert_eq!(last_slot(), victory_vk::desc::HOST_VIEW_SLOTS - 1);
-    }
 
     // The root arguments that give title addresses: views, constant pairs (low dword, then
     // bits 32-39) and constants in 256-byte units; small constants give none.

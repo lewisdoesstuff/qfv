@@ -330,22 +330,6 @@ fn a_copy_into_a_guarded_block_opens_it_like_a_title_write() {
     );
 }
 
-/// Through `copy_mapped` (the title copies' path): a source with a missing
-/// page in the middle reads as zeros there and as the title's bytes around
-/// it, as with the kernel's copy.
-#[test]
-fn title_copies_read_around_a_missing_page() {
-    assert!(on());
-    let r = Region::new(3, 3, 0);
-    // SAFETY: the middle page of our reservation.
-    unsafe { VirtualFree((r.at + K4) as *mut _, K4, MEM_DECOMMIT) };
-    let mut dst = vec![0xeeu8; 3 * K4];
-    crate::host::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, 3 * K4, false);
-    assert_eq!(dst[5], pattern(5));
-    assert!(dst[K4..2 * K4].iter().all(|&b| b == 0));
-    assert_eq!(dst[2 * K4 + 5], pattern(2 * K4 + 5));
-}
-
 /// Per-call cost against the kernel's copy, at the title copies' mean size
 /// and at 4 and 64 KiB (`cargo test --release -p victory-gpu -- --ignored
 /// --nocapture safe_copy_bench`).
@@ -463,91 +447,5 @@ fn rep_movsb_crossover_bench() {
             line += &format!("  {name} {hot:.3}/{cold:.3} µs");
         }
         println!("{line}  (hot/cold)");
-    }
-}
-
-/// Above the user-mode size (`most`) the kernel copies, and a hole reads as
-/// zeros there too; below it, a read into a hole fails at once (the
-/// caller's fallback reads around it), without the kernel asked again.
-#[test]
-fn long_reads_and_reads_into_holes_take_the_kernel_s_way() {
-    assert!(on());
-    let pages = 3 * most() / K4;
-    let r = Region::new(pages, pages, 0);
-    let hole = r.at + most();
-    // SAFETY: a page of our reservation.
-    unsafe { VirtualFree(hole as *mut _, K4, MEM_DECOMMIT) };
-    let mut dst = vec![0xeeu8; pages * K4];
-    crate::host::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, pages * K4, false);
-    assert_eq!(dst[17], pattern(17));
-    assert!(dst[most()..most() + K4].iter().all(|&b| b == 0));
-    assert_eq!(dst[most() + K4 + 5], pattern(most() + K4 + 5));
-    assert_eq!(dst[pages * K4 - 1], pattern(pages * K4 - 1));
-    let mut small = vec![0u8; 2 * K4];
-    assert!(!crate::host::read_into(
-        (hole - K4) as *const u8,
-        &mut small
-    ));
-    assert!(crate::host::read_into(
-        (hole - 2 * K4) as *const u8,
-        &mut small
-    ));
-}
-
-/// [`merge`]: chunks equal to the destination are left as they are and
-/// flagged 0; chunks that differ anywhere are copied whole and flagged 1; a
-/// source running into a reserved page fails, with the chunks before it
-/// done as flagged.
-#[test]
-fn merge_stores_only_the_chunks_that_differ() {
-    assert!(on());
-    const C: usize = MERGE_CHUNK;
-    let src: Vec<u8> = (0..16 * C).map(pattern).collect();
-    for at in [0usize, 3] {
-        let mut dst = vec![0u8; 16 * C + at];
-        dst[at..].copy_from_slice(&src);
-        // Change one byte in chunks 1, 5 (its last) and 15 of the source's copy.
-        let mut changed = src.clone();
-        changed[C + 7] ^= 0xff;
-        changed[6 * C - 1] ^= 0x01;
-        changed[15 * C] ^= 0x80;
-        // A chunk of dst that marks "left alone": equal to the source already.
-        let mut flags = vec![9u8; 16];
-        // SAFETY: both in our vectors.
-        let ok = unsafe {
-            merge(
-                dst.as_mut_ptr().add(at),
-                changed.as_ptr(),
-                16 * C,
-                &mut flags,
-            )
-        };
-        assert!(ok);
-        assert_eq!(&dst[at..], &changed[..]);
-        let want: Vec<u8> = (0..16).map(|i| u8::from([1, 5, 15].contains(&i))).collect();
-        assert_eq!(flags, want, "offset {at}");
-    }
-    // A source over the committed edge: fails, chunks before it flagged.
-    let r = Region::new(3, 2, 0);
-    let edge = r.at + 2 * K4;
-    let mut dst = vec![0u8; 8 * C];
-    let mut flags = vec![9u8; 8];
-    // SAFETY: the source's missing page faults into our handler.
-    let ok = unsafe {
-        merge(
-            dst.as_mut_ptr(),
-            (edge - 4 * C) as *const u8,
-            8 * C,
-            &mut flags,
-        )
-    };
-    assert!(!ok);
-    assert_eq!(
-        &flags[..4],
-        &[1, 1, 1, 1],
-        "the chunks before the edge differed from zeros"
-    );
-    for i in 0..4 * C {
-        assert_eq!(dst[i], pattern(2 * K4 - 4 * C + i));
     }
 }

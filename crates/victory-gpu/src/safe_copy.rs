@@ -153,39 +153,9 @@ core::arch::global_asm!(
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    fn victory_safe_merge(dst: *mut u8, src: *const u8, len: usize, flags: *mut u8) -> usize;
     static victory_safe_merge_body: u8;
     static victory_safe_merge_body_end: u8;
     static victory_safe_merge_fixup: u8;
-}
-
-/// The merge routine's chunk: what it compares and copies whole.
-pub(crate) const MERGE_CHUNK: usize = 256;
-
-/// For each whole [`MERGE_CHUNK`] of `len` (a multiple of it): stores
-/// `src`'s chunk into `dst` only if it differs, and says so in `flags[i]`
-/// (1 stored, 0 equal and left as it was). False if a page of either
-/// faulted (then a prefix of the chunks was done, as `flags` says up to
-/// there; the caller copies the range again its usual way).
-///
-/// # Safety
-/// As [`copy`]; `flags` holds `len / MERGE_CHUNK` bytes.
-pub(crate) unsafe fn merge(dst: *mut u8, src: *const u8, len: usize, flags: &mut [u8]) -> bool {
-    debug_assert!(len.is_multiple_of(MERGE_CHUNK) && flags.len() >= len / MERGE_CHUNK);
-    if len == 0 {
-        return true;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: the caller vouches for the ranges and `flags`; a fault in
-        // the routine comes back as bytes left (the handler is installed by `on`).
-        unsafe { victory_safe_merge(dst, src, len, flags.as_mut_ptr()) == 0 }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (dst, src, flags);
-        false
-    }
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -7,7 +7,6 @@ mod census;
 mod dxilq;
 mod inspect;
 #[cfg(windows)]
-mod library;
 mod replay;
 mod run;
 mod shader;
@@ -162,20 +161,18 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Compile the host pipelines the last runs used into the pipeline
-    /// library, with the game not running: the next run loads them
-    /// instead of compiling them in the world. Reads the early list and
-    /// the records runs of this build write beside it (compute pipelines
-    /// without a record are looked for in the game's shader archive), and
-    /// skips pipelines already in the library. Refuses while a game is
-    /// running, unless --out names another folder.
+    /// Compile the Vulkan pipelines the last runs recorded
+    /// (`vk/vk-warm.txt`) into the driver's pipeline blob, with the game
+    /// not running: the next run loads them instead of compiling them in
+    /// the world. Refuses while a game is running, unless --out names
+    /// another folder.
     Warm {
         /// Fill this pipeline folder instead of the configured one (it
-        /// needs an early list and records of its own).
+        /// needs a record of its own).
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// The shader archive to look in for compute pipelines with no
-        /// record (default: shaders.rpf in the game folder).
+        /// The shader archive to look in for shaders the list names and the
+        /// cache lacks (default: shaders.rpf in the game folder).
         #[arg(long, value_name = "FILE")]
         rpf: Option<PathBuf>,
         /// Do not look in the shader archive.
@@ -184,47 +181,26 @@ enum Command {
         /// Threads compiling (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Make at most this many pipelines (compute first).
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Make only compute pipelines.
-        #[arg(long)]
-        compute_only: bool,
         /// Show what would be made, and stop.
         #[arg(long)]
         dry_run: bool,
-        /// Translate what would be made and check each pipeline's root
-        /// signature fits D3D12's 64 dwords (fails if one does not); compile
-        /// nothing.
-        #[arg(long)]
-        check_roots: bool,
-        /// Save the library this often while compiling, in minutes (and
-        /// at the end).
-        #[arg(long, default_value_t = 5)]
-        save_minutes: u64,
-        /// Warm the configured library even though a process named like a
+        /// Warm the configured folder even though a process named like a
         /// game is running: for when the caller has checked that none of
         /// them is a game (e.g. a `victory translate`, which never opens the
-        /// library).
+        /// folder).
         #[arg(long)]
         force: bool,
-        /// Compile the vk pipelines the last vk runs recorded (vk/vk-warm.txt)
-        /// into the vk driver's blob instead of the D3D12 library.
+        /// Accepted for the launcher and old scripts: warming is always for
+        /// Vulkan.
         #[arg(long)]
         vk: bool,
-        /// With --vk: the pipeline list to compile instead of the runs'
-        /// record (vk/vk-warm.txt), e.g. a preset (`.txt` or `.txt.gz`).
+        /// The pipeline list to compile instead of the runs' record
+        /// (vk/vk-warm.txt), e.g. a preset (`.txt` or `.txt.gz`).
         /// Shader containers it names that the cache lacks are taken from
         /// the shader archive (--rpf, default shaders.rpf in the game
         /// folder), then from the game folder's own .exe and .dll files.
-        #[arg(long, value_name = "FILE", requires = "vk")]
+        #[arg(long, value_name = "FILE")]
         list: Option<PathBuf>,
-    },
-    /// The host pipeline library on disk: its files, moving the old
-    /// single file into shards, and timing saves.
-    Library {
-        #[command(subcommand)]
-        what: LibraryCommand,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -247,55 +223,6 @@ enum Command {
         /// Flip into a window never shown.
         #[arg(long)]
         headless: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum LibraryCommand {
-    /// List the library's files (shards by generation, the old single
-    /// file) and their sizes.
-    Info {
-        /// Another pipeline folder than the configured one.
-        #[arg(long, value_name = "DIR")]
-        out: Option<PathBuf>,
-    },
-    /// Move every recorded pipeline from the old single library file
-    /// (host-pipelines.bin) into the shards, compiling nothing: as `victory
-    /// warm`, which also moves what it finds there, without the compiling.
-    /// Refuses while a game is running, unless --out names another folder.
-    Split {
-        /// Another pipeline folder than the configured one.
-        #[arg(long, value_name = "DIR")]
-        out: Option<PathBuf>,
-        /// The shader archive to look in for compute pipelines with no
-        /// record (default: shaders.rpf in the game folder).
-        #[arg(long, value_name = "FILE")]
-        rpf: Option<PathBuf>,
-        /// Do not look in the shader archive.
-        #[arg(long)]
-        no_rpf: bool,
-        /// Threads (default: every logical core).
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// As `victory warm --force`.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Rename the old single library file to *.retired, so that runs of
-    /// this build no longer read it (after `split`). Pipelines it holds
-    /// with no record are then compiled again when a run needs them, and
-    /// builds from before the shards start without it. Refuses while a game
-    /// is running or any process has the file open.
-    Retire {
-        /// Another pipeline folder than the configured one.
-        #[arg(long, value_name = "DIR")]
-        out: Option<PathBuf>,
-    },
-    /// Time a save of the old single file and of each shard, in a copy of
-    /// the pipeline folder (--out, required: files are written there).
-    Bench {
-        #[arg(long, value_name = "DIR")]
-        out: PathBuf,
     },
 }
 
@@ -446,35 +373,21 @@ fn main() -> Result<()> {
             rpf,
             no_rpf,
             jobs,
-            limit,
-            compute_only,
             dry_run,
-            check_roots,
-            save_minutes,
             force,
-            vk,
+            vk: _,
             list,
         } => warm::run(warm::Options {
             out,
             rpf,
             no_rpf,
             jobs,
-            limit,
-            compute_only,
             dry_run,
-            check_roots,
-            save_minutes,
             force,
-            promote_only: false,
-            vk,
             list,
         }),
         #[cfg(not(windows))]
-        Command::Warm { .. } => anyhow::bail!("victory warm needs Windows (host D3D12)"),
-        #[cfg(windows)]
-        Command::Library { what } => library::run(what),
-        #[cfg(not(windows))]
-        Command::Library { .. } => anyhow::bail!("victory library needs Windows (host D3D12)"),
+        Command::Warm { .. } => anyhow::bail!("victory warm needs Windows"),
         Command::Config => show_config(),
         Command::Replay {
             trace,

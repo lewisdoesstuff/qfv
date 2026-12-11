@@ -139,17 +139,6 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-/// [`address_range`]'s highest address under C4's page table, which
-/// stands for title addresses under `victory_gpu::C4_TABLE_BITS` only
-/// (`victory_gpu::c4_table_on`; inplace/C4-2.md): the same without it.
-fn table_capped(highest: usize) -> usize {
-    if victory_gpu::c4_table_on() {
-        highest.min((1 << victory_gpu::C4_TABLE_BITS) - 1)
-    } else {
-        highest
-    }
-}
-
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -183,13 +172,7 @@ fn virtual_alloc(
     // As the title asked, for the GPU side (lazy copy-back takes
     // write-combined placeholders only).
     let (asked_kind, asked_protect) = (kind, protect);
-    // The hint census (diagnostics): calls into a reservation carry bits of
-    // their own (commits, parts of a placeholder split off).
-    if !base.is_null() {
-        victory_gpu::title_memory_within_hint(base as usize, size, protect, kind);
-    }
-    let (mut lowest, uncapped) = address_range(flags);
-    let mut highest = table_capped(uncapped);
+    let (mut lowest, mut highest) = address_range(flags);
     // Under `VICTORY_BACKEND=vk` a placeholder is reserved in the sparse
     // pool's window (`[2^34, 2^37)`): its class B home is its offset there.
     if kind & PAGES_64K == PAGES_64K
@@ -332,14 +315,6 @@ fn virtual_alloc(
             );
         }
     }
-    // No room under C4's cap: as asked, and the range stays out of the
-    // table (counted by it, as any above its span).
-    if at.is_null() && constrained && highest != uncapped {
-        requirements.HighestEndingAddress = uncapped as *mut c_void;
-        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-        at = allocate(&mut parameter);
-        victory_gpu::c4_table_over_cap(size, !at.is_null());
-    }
     if at.is_null() && constrained && placeholder {
         victory_gpu::vk_placeholder_refused(size);
     }
@@ -406,30 +381,7 @@ pub extern "system" fn XMemVirtualQuery(
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
-        // Home memory (`victory_gpu::vram_home_query`): answered as Windows
-        // would, without its 4.4 ms walk of the arena's 2.2 GB of pages.
-        if let Some(
-            [
-                base,
-                allocation,
-                allocation_protect,
-                region,
-                state,
-                protect,
-                kind,
-            ],
-        ) = victory_gpu::vram_home_query(address as usize)
-        {
-            let info = &mut (*out).host;
-            info.BaseAddress = base as *mut c_void;
-            info.AllocationBase = allocation as *mut c_void;
-            info.AllocationProtect = allocation_protect as u32;
-            info.RegionSize = region;
-            info.State = state as u32;
-            info.Protect = protect as u32;
-            info.Type = kind as u32;
-            info.PartitionId = 0;
-        } else if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+        if VirtualQueryEx(process, address, out.cast(), size) == 0 {
             return 0;
         }
         let info = &mut *out;
@@ -502,8 +454,6 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
             alloc(size, attributes)
         }
     };
-    // The hint census (diagnostics): the attributes as asked.
-    victory_gpu::title_memory_alloc_hint(at as usize, size, attributes);
     at
 }
 
@@ -874,8 +824,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if n.checked_mul(PAGE).filter(|&s| s > 0).is_none() {
         return 0;
     }
-    // The hint census (diagnostics): the flags as asked.
-    victory_gpu::title_memory_physical_hint(n * PAGE, flags);
     // Pagefile-backed sections, their pages committed when first mapped or
     // written (`commit`): the title asks for 6.1 GiB at once, which a busy
     // host often cannot commit (error 1450). One section for the whole
@@ -907,9 +855,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             unsafe { count.write(0) };
             return 0;
         }
-        // For the GPU side's in-place census: only a committed section can
-        // be opened as a host heap.
-        victory_gpu::title_memory_section(handle as usize, bytes as u64, on_wine());
         let section = Arc::new(Section(
             handle,
             std::sync::OnceLock::new(),
@@ -1763,7 +1708,7 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
     timed(Phase::MapNotify, len, || {
         // New contents, read-write: the GPU side's copies no longer guard it.
         victory_gpu::title_memory_remapped(base, len);
-        // What the range shows now, for the GPU side's in-place census.
+        // What the range shows now: the GPU side's guards learn the aliases.
         victory_gpu::title_memory_view(
             base,
             len,
@@ -1951,27 +1896,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // The vk memory engine: the view leaves its resolver before the OS
         // view goes.
         engine::unmapped(at, size, &slice, base, end);
-        let note = victory_gpu::known_writes_on();
         for k in 0..size.div_ceil(PAGE) {
             let key = slice.key(k);
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 addresses.retain(|&a| a != at + k * PAGE);
-                // The known-write feed: a page unmapped here (not a part
-                // that stays) may have been written through this address;
-                // every other address that shows it counts as written.
-                let page = at + k * PAGE;
-                if note && page >= base && page < end {
-                    for &other in addresses.iter() {
-                        victory_gpu::title_alias_unmapped(other, PAGE);
-                    }
-                    // The page itself, for the push (`VICTORY_S32`).
-                    if !addresses.is_empty() {
-                        victory_gpu::title_page_unmapped(
-                            slice.section.0 as usize,
-                            (slice.index + k) * PAGE,
-                        );
-                    }
-                }
                 if addresses.is_empty() {
                     physical.shown.remove(&key);
                 }
@@ -2283,22 +2211,6 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
-    }
-
-    /// With the C4 table off (the default), xmem's address range is what
-    /// it was before the table: the 2^37 cap applies only with
-    /// `VICTORY_C4_TABLE=1`.
-    #[test]
-    fn the_table_cap_leaves_addresses_alone_with_the_table_off() {
-        if victory_gpu::c4_table_on() {
-            eprintln!("xmem tests: VICTORY_C4_TABLE=1 is set; the default is not tested");
-            return;
-        }
-        for flags in [0u64, 1 << 12, 3 << 12, 7 << 12] {
-            let (_, highest) = address_range(flags);
-            assert_eq!(table_capped(highest), highest, "flags {flags:#x}");
-        }
-        assert_eq!(table_capped(usize::MAX), usize::MAX);
     }
 
     #[test]

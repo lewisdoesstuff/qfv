@@ -201,6 +201,7 @@ fn ours() -> bool {
 static REGIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
 
 /// [`protection`], for the pool census and stage 3's classes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn protection_of(at: usize) -> u32 {
     protection(at)
 }
@@ -277,16 +278,6 @@ pub(crate) fn reservation(at: usize, len: usize, protect: u32) {
     }
 }
 
-/// A part xmem allocated into a reservation (`hints::title_memory_within_hint`):
-/// as [`reserved`], and for [`nested`], kept apart.
-pub(crate) fn part(at: usize, len: usize, protect: u32) {
-    reserved(at, len, protect);
-    if len == 0 {
-        return;
-    }
-    insert(&PARTS, at, len, protect);
-}
-
 /// A title reservation (`watch::title_memory_reserved`), or a part xmem
 /// allocated into one (`hints::title_memory_within_hint`). Kept whatever
 /// the switches: [`skip_declared`], [`changed_back`] and the guard costs
@@ -297,29 +288,6 @@ pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
     }
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     regions.insert(at, (at.saturating_add(len), protect));
-}
-
-#[cfg(test)]
-mod nested_tests {
-    /// A part hides its reservation only inside itself.
-    #[test]
-    fn a_part_hides_its_reservation_only_inside_it() {
-        let base = 0x7f00_0000_0000;
-        super::reservation(base, 0x100_0000, 0x2004);
-        super::part(base, 0x10_0000, 0x8404);
-        super::part(base + 0x40_0000, 0x10_0000, 0x4);
-        let p = super::nested_protection;
-        assert_eq!(p(base), 0x8404);
-        assert_eq!(p(base + 0x20_0000), 0x2004);
-        assert_eq!(p(base + 0x40_0000), 0x4);
-        assert_eq!(p(base + 0x80_0000), 0x2004);
-        assert_eq!(p(base + 0x100_0000), 0);
-        // The one map: past a part, nothing.
-        assert_eq!(super::flat_protection(base + 0x20_0000), 0);
-        // A new reservation drops the parts inside it.
-        super::reservation(base, 0x100_0000, 0x2404);
-        assert_eq!(p(base), 0x2404);
-    }
 }
 
 /// The title wrote back `[start, start + len)`.
@@ -460,20 +428,6 @@ thread_local! {
     };
 }
 
-/// [`refresh_sites`]: `site` asked a refresh of `len` bytes at `at`.
-pub(crate) fn refreshed(at: u64, len: u64, site: &'static std::panic::Location<'static>) {
-    if !refresh_sites() {
-        return;
-    }
-    let b = bucket_at(at as usize) as u8;
-    MY_SITES.with(|m| {
-        let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
-        let e = m.entry((b, site.file(), site.line())).or_default();
-        e[0] += 1;
-        e[1] += len;
-    });
-}
-
 fn sites_line(secs: f64) {
     let mut all: Sites = HashMap::new();
     for b in SITE_BUFS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -606,17 +560,6 @@ pub unsafe extern "C" fn thunk() {
     );
 }
 
-/// Whether the title's reservation at `at` gives the GPU no write: read-only
-/// (0x1000), execute (0x4000) or execute-read (0x8000), and neither
-/// read-write (0x2000), execute-read-write (0x10000) nor "no access"
-/// (0x800, which placeholders carry whatever their pages' real bits are:
-/// the pool takes them from its physical mapping). The console's GPU page
-/// tables enforce these bits (gdk-survey-2026-11-29.md item 4).
-pub(crate) fn no_gpu_write(at: usize) -> bool {
-    let p = protection(at);
-    p & (0x1000 | 0x4000 | 0x8000) != 0 && p & (0x800 | 0x2000 | 0x10000) == 0
-}
-
 /// `VICTORY_GPU_BITS_RULE` (toggled!, live, off): shader writes declared
 /// into memory whose reservation gives the GPU no write ([`no_gpu_write`])
 /// are not declared: no snapshot, no copy-back fetch and compare. Region
@@ -632,34 +575,6 @@ pub(crate) fn gpu_bits_rule() -> bool {
 /// out and their bytes; bytes a copy-back found changed in memory without
 /// GPU write ([`changed_back`]), and in how many write-backs.
 static GPU_BITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// `Shadow::gpu_writes`: whether to leave out a declaration of `len`
-/// bytes at `at` ([`gpu_bits_rule`]).
-pub(crate) fn skip_declared(at: usize, len: usize) -> bool {
-    if !gpu_bits_rule() || crate::frame::current().is_multiple_of(16) || !no_gpu_write(at) {
-        return false;
-    }
-    GPU_BITS[0].fetch_add(1, Relaxed);
-    GPU_BITS[1].fetch_add(len as u64, Relaxed);
-    true
-}
-
-/// `Shadow::write_back`: a copy-back found `len` bytes at `at` changed and
-/// writes them into title memory. Counted when the GPU may not write there.
-pub(crate) fn changed_back(at: usize, len: usize) {
-    if no_gpu_write(at) {
-        GPU_BITS[2].fetch_add(len as u64, Relaxed);
-        GPU_BITS[3].fetch_add(1, Relaxed);
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                len,
-                "a copy-back found bytes changed in memory whose reservation gives the GPU no write"
-            );
-        }
-    }
-}
 
 /// Every five seconds, `secs` since the last: the lines.
 pub(crate) fn line(secs: f64) {
@@ -811,30 +726,6 @@ fn hook_line(secs: f64) {
 
 #[cfg(test)]
 mod tests {
-    /// Read-only, execute and execute-read reservations give the GPU no
-    /// write; read-write, execute-read-write and placeholders' "no access"
-    /// do not count as such, nor does memory no reservation holds.
-    #[test]
-    fn the_gpu_bits_say_which_memory_shaders_cannot_write() {
-        let base = 0x3000_0000_0000usize;
-        for (i, (protect, none)) in [
-            (0x8404u32, true),
-            (0x1004, true),
-            (0x4004, true),
-            (0x2404, false),
-            (0x2004, false),
-            (0x10004, false),
-            (0x801, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = base + i * 0x10_0000;
-            super::reservation(at, 0x10_0000, protect);
-            assert_eq!(super::no_gpu_write(at + 0x1000), none, "{protect:#x}");
-        }
-        assert!(!super::no_gpu_write(base - 0x1000));
-    }
 
     /// The thunk keeps the registers a call to the helper leaves, and the
     /// Each inlined site's code, run as the title runs it (eax the length,

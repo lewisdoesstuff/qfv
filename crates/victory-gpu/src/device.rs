@@ -379,7 +379,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(windows)]
         let words = |at: usize| -> Option<Vec<u64>> {
             let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
+            (at != 0 && crate::title_mem::read_into(at as *const u8, &mut bytes)).then(|| {
                 bytes
                     .as_chunks::<8>()
                     .0
@@ -532,25 +532,6 @@ mod tests {
         assert_eq!(get_device(fence, fence_iid, &mut found), E_NOINTERFACE);
         assert!(found.is_null());
         slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
-    }
-
-    /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
-    #[cfg(windows)]
-    #[test]
-    fn gpu_the_hosts_children_hand_out_newer_device_levels() {
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FENCE_FLAG_NONE, ID3D12Device5, ID3D12Fence,
-        };
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
-        };
-        // SAFETY: plain calls on the host device and its fence.
-        unsafe {
-            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut device: Option<ID3D12Device5> = None;
-            assert!(fence.GetDevice(&mut device).is_ok());
-            assert!(device.is_some());
-        }
     }
 
     #[test]

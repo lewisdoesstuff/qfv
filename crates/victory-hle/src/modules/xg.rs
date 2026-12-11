@@ -401,9 +401,6 @@ extern "system" fn copy_into(
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
-    } else {
-        // A known writer of texture bytes (`VICTORY_TEX_BY_WRITE`).
-        victory_gpu::texture_layout_copied(tiled.as_ptr() as usize, tiled.len());
     }
     result(r)
 }

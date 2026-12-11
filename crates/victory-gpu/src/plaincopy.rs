@@ -2,7 +2,7 @@
 //! when a page is not there (`VICTORY_COPY_PLAIN`; on by default since base30, `0` off).
 //!
 //! Every copy of title memory into a host buffer goes through the kernel
-//! (`ReadProcessMemory` on our own process, `crate::host::copy_mapped`):
+//! (`ReadProcessMemory` on our own process, `crate::title_mem::copy_mapped`):
 //! the title unmaps and remaps its memory while we read it, a read in
 //! place of a page that is gone is an access violation, and the kernel's
 //! copy fails instead. It costs what a system call that locks and probes
@@ -188,21 +188,6 @@ fn install() {
         if context.Rip != (&raw const victory_copy_guarded_at) as u64 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // A page lazy copy-back owns: its bytes come back, the copy goes on.
-        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-            && r.NumberParameters >= 2
-            && crate::owner::on()
-            && crate::owner::on_fault(r.ExceptionInformation[1])
-        {
-            #[cfg(feature = "diagnostics")]
-            crate::hints::fetched(
-                r.ExceptionInformation[1] / crate::watch::PAGE * crate::watch::PAGE,
-                crate::watch::PAGE,
-                r.ExceptionInformation[0] == 1,
-                true,
-            );
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
         const READ: usize = 0;
         let read = r.NumberParameters >= 1 && r.ExceptionInformation[0] == READ;
         let gone = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
@@ -247,16 +232,9 @@ fn guarded(_: *mut u8, _: *const u8, _: usize) -> bool {
 /// copies through the kernel, as before).
 #[track_caller]
 pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
-    // Home memory (`crate::vram_home`): streaming loads, never plain ones.
-    if crate::vram_home::inside(from as usize, len) {
-        crate::vram_home::read_by(std::panic::Location::caller(), len);
-        crate::vram_home::copy_from(to, from, len, crate::vram_home::Site::ReadInto);
-        return true;
-    }
     if !on() {
         return false;
     }
-    crate::vram_home::plain_read(from as usize, len);
     if len < LEAST {
         crate::hot_count::add(&COUNT[4], 1);
         return false;
@@ -274,50 +252,6 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
         note_fault(from as usize, len);
     }
     whole
-}
-
-/// With [`on`]: copies `len` bytes, fewer than [`LEAST`], of title memory
-/// at `from` into host memory at `to`, for a caller that is NOT asking
-/// whether the page is there but expects it to be (a list's fill of upload
-/// memory: constants the title recorded a draw with). False if it is off,
-/// if the source faulted lately, or if a source page was not there; the
-/// caller then copies through the kernel, as before.
-///
-/// Why: the floor of [`copy`] is there for the askings, which fail. The
-/// fills do not: 8,000 to 12,000 of them a frame went to the kernel's copy
-/// (run 279's lines, "of under 256 bytes"), about 400 ns each where the
-/// copy in place of 16 to 128 bytes is about 30 ns (timed on this
-/// processor, 2026-11-25, two million copies each).
-#[track_caller]
-pub(crate) fn copy_short(to: *mut u8, from: *const u8, len: usize) -> bool {
-    // Home memory (`crate::vram_home`): streaming loads, never plain ones.
-    if crate::vram_home::inside(from as usize, len) {
-        crate::vram_home::read_by(std::panic::Location::caller(), len);
-        crate::vram_home::copy_from(to, from, len, crate::vram_home::Site::ReadInto);
-        return true;
-    }
-    if !on() {
-        return false;
-    }
-    crate::vram_home::plain_read(from as usize, len);
-    if faulted_lately(from as usize, len) {
-        COUNT[3].fetch_add(1, Relaxed);
-        return false;
-    }
-    let whole = guarded(to, from, len);
-    if whole {
-        COUNT[6].fetch_add(1, Relaxed);
-    } else {
-        COUNT[2].fetch_add(1, Relaxed);
-        note_fault(from as usize, len);
-    }
-    whole
-}
-
-/// The fewest bytes [`copy`] takes: what is shorter is [`copy_short`]'s,
-/// for callers that may use it.
-pub(crate) const fn least() -> usize {
-    LEAST
 }
 
 /// With the frame line: what [`copy`] did per frame over `frames`.

@@ -1190,7 +1190,6 @@ mod tests {
             host: host_shader(dxil, user_data, srvs, uavs),
             used: Vec::new(),
             stores: true,
-            computed: Default::default(),
         }
     }
 
@@ -1294,7 +1293,6 @@ mod tests {
             },
             used: Vec::new(),
             stores: true,
-            computed: Default::default(),
         }
     }
 
