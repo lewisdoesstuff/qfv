@@ -199,7 +199,7 @@ pub use record_map::{
     RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP, SLOT_RECORD_MARKS, SLOT_RECORD_VERIFY,
     record_map_group, record_map_group_in, record_map_word,
 };
-pub use rect::rect_list_gs;
+pub use rect::{rect_list_gs, rect_list_gs_spirv};
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 // T3.1's view table ABI (`lower/bindless.rs`; `victory-vk` `desc/view_table.rs` mirrors it).

@@ -623,7 +623,7 @@ mod stage_track_tests {
 
 use crate::error::{Error, Result};
 use crate::mem::staging::Ticket;
-use crate::shader::dxil::Stage;
+use crate::shader::layout::Stage;
 use crate::shader::pipeline::Pipeline;
 use crate::sync::{ConsoleBarrier, Tracker};
 
@@ -2282,7 +2282,7 @@ struct RvRec {
     at: u64,
     /// Bit `i` = binding `i` has been written into the record.
     valid: u32,
-    content: [(u64, u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+    content: [(u64, u64); crate::shader::layout::ROOT_VIEW_BINDINGS as usize],
     /// Wave 26: L1-cached CPU shadow of the current set-2 record so updating
     /// a few bindings never reads back from the write-combined GPU ring.
     shadow: Vec<u8>,
@@ -2295,7 +2295,7 @@ impl RvRec {
             ring: 0,
             at: 0,
             valid: 0,
-            content: [(0, 0); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+            content: [(0, 0); crate::shader::layout::ROOT_VIEW_BINDINGS as usize],
             shadow: Vec::new(),
         }
     }
@@ -3515,7 +3515,7 @@ impl Recorder {
             return true;
         }
         // What each bounded view should be now, against what the record holds.
-        let mut want = [(0u32, 0u64, 0u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize];
+        let mut want = [(0u32, 0u64, 0u64); crate::shader::layout::ROOT_VIEW_BINDINGS as usize];
         let mut n = 0;
         let rec = &self.rv[b];
         for (s, sp) in p.push.iter().enumerate() {
@@ -3525,7 +3525,7 @@ impl Recorder {
                 bits &= bits - 1;
                 let binding = u32::from(sp.base) / 8 + i;
                 let args = &self.st.args[b][s];
-                if binding >= crate::shader::dxil::ROOT_VIEW_BINDINGS || i as usize >= MAX_VIEWS {
+                if binding >= crate::shader::layout::ROOT_VIEW_BINDINGS || i as usize >= MAX_VIEWS {
                     debug_assert!(false, "a bounded root view past the set's bindings");
                     continue;
                 }
@@ -5800,7 +5800,7 @@ mod tests {
     use crate::desc::{Heap, SamplerHeap};
     use crate::device::{Buf, Device};
     use crate::shader::cache::Cache;
-    use crate::shader::dxil::{RootLayout, Spirv};
+    use crate::shader::layout::{RootLayout, Spirv};
     use crate::shader::pipeline::{Blend, CompilePool, DepthStencil, GraphicsKey, Layouts, Raster};
     use crate::shader::test_shaders::{TRI_FRAG, TRI_VERT};
     use crate::testkit::Kit;
@@ -6817,7 +6817,7 @@ mod tests {
     /// The group counter's compute pipeline (`COUNT_GROUPS`: root UAV 0).
     fn counter_pipeline(w: &World) -> Pipeline {
         let root = RootLayout {
-            root_views: vec![(0, crate::shader::dxil::RootViewKind::Uav)],
+            root_views: vec![(0, crate::shader::layout::RootViewKind::Uav)],
             ..Default::default()
         };
         let spirv = Arc::new(Spirv {
@@ -7107,7 +7107,7 @@ mod tests {
     /// SRV (set 2 binding 0), root view 1 an unbounded UAV (the output's
     /// address); `user` more user-data words make the push block bigger.
     fn bounded_pipeline(w: &World, user: u32) -> Pipeline {
-        use crate::shader::dxil::RootViewKind;
+        use crate::shader::layout::RootViewKind;
         let root = RootLayout {
             user_data_words: user,
             root_views: vec![(0, RootViewKind::Srv), (1, RootViewKind::Uav)],

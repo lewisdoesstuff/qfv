@@ -27,7 +27,7 @@ they approximate what the console does.
 | Direct3D 12 backend | The default. It renders the world through translated shaders. |
 | Vulkan backend (`VICTORY_BACKEND=vk`) | Present and under active development. It has its own memory, descriptor, texture, shader, submission and ray-tracing layers. |
 | Ray tracing | The title's own acceleration-structure builder and traversal run as translated compute shaders. On the Vulkan backend you can ask for the GPU's ray-tracing hardware instead (`VICTORY_VK_HW_RT=1`). Without it, expect missing ray-traced light and shadows. See [docs/ray-tracing.md](docs/ray-tracing.md). |
-| Shaders | Console GPU code is translated to DXIL on first use and cached on disk. The Vulkan backend turns that DXIL into SPIR-V (through `dxil-spirv`) or, as an opt-in path, emits SPIR-V directly. |
+| Shaders | Console GPU code is translated to DXIL on first use and cached on disk. The Vulkan backend emits SPIR-V directly from the translator's lowered module. |
 | Series S mode | Selectable with `--console series-s`. |
 
 Known gaps:
@@ -47,7 +47,7 @@ Known gaps:
 - For the Vulkan backend: a Vulkan 1.4 driver that offers the extensions listed
   in `WANTED` in `crates/victory-vk/src/device.rs` (descriptor buffer, mesh
   shaders, ray query and acceleration structures, graphics pipeline libraries
-  and others), and `dxil-spirv-c-shared.dll` (see below).
+  and others).
 - Several GiB of free Windows commit at startup. Check **Committed** under
   **Task Manager → Performance → Memory**. If `crashes.log` reports Windows
   error 1455, close other applications or enlarge the paging file.
@@ -82,12 +82,6 @@ cargo build --release -p victory --features victory-gpu/vk
 $env:VICTORY_BACKEND = "vk"
 target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
-
-The backend loads `dxil-spirv-c-shared.dll` at run time. Build it from the
-`dxil-spirv` sources at the revision named by `CONVERTER_REV` in
-`crates/victory-gpu/src/vkpipe.rs`, and put it beside `victory.exe` or point
-`VICTORY_DXIL_SPIRV` at it. Without it, every pipeline whose SPIR-V is not
-already cached is refused, and the log says so.
 
 Compile pipelines ahead of a run, with the title not running:
 
@@ -291,10 +285,6 @@ is used for model-checked tests in `victory-mem` only.
 
 Other software and references:
 
-- **[dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv)** by
-  Hans-Kristian Arntzen (MIT), pinned at `b540c8a2`. It is built from source as
-  `dxil-spirv-c-shared.dll` and loaded at run time by `victory-vk`. It is not
-  vendored here, and neither are its own dependencies.
 - **FFmpeg** (LGPL-2.1-or-later, used under GPL-3.0-or-later): the XMA2 frame
   decoder in `victory-formats` follows `libavcodec/wmaprodec.c`, and its tables
   are converted from `wmaprodata.h`.

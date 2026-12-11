@@ -49,6 +49,30 @@ const MAX_SCALARS: u32 = 1024;
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    let (outputs, wanted) = signatures(vs, ps)?;
+    build(outputs, &wanted)
+}
+
+/// [`rect_list_gs`] as SPIR-V 1.6 words for the Vulkan backend (and the
+/// stage's required wave size, none for a geometry shader): the same
+/// program, handed to the direct emitter ([`crate::emit_spirv`]) as it is
+/// built, with no DXIL container in between. `layout` is the stage's
+/// binding model (it has no resources, only its place in the push block).
+pub fn rect_list_gs_spirv(
+    vs: &[u8],
+    ps: Option<&[u8]>,
+    layout: &crate::emit_spirv::SpirvLayout,
+) -> Result<(Vec<u32>, Option<u32>), String> {
+    let (outputs, wanted) = signatures(vs, ps).map_err(|e| e.to_string())?;
+    spirv(outputs, &wanted, layout)
+}
+
+/// The vertex shader's outputs and the pixel shader's inputs (the latter
+/// empty without a pixel shader).
+fn signatures(
+    vs: &[u8],
+    ps: Option<&[u8]>,
+) -> Result<(Vec<SigElement>, Vec<SigElement>), ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
@@ -61,12 +85,33 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
         Some(ps) => sig(ps, FourCC::ISG1)?,
         None => Vec::new(),
     };
-    build(outputs, &wanted)
+    Ok((outputs, wanted))
 }
 
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel
 /// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+fn build(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    build_shader(outputs, ps_inputs).map(Shader::finish)
+}
+
+/// [`build`] to SPIR-V, as `lower` hands a cleaned-up program to the direct
+/// emitter.
+fn spirv(
+    outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+    layout: &crate::emit_spirv::SpirvLayout,
+) -> Result<(Vec<u32>, Option<u32>), String> {
+    let mut s = build_shader(outputs, ps_inputs).map_err(|e| e.to_string())?;
+    s.clean_up();
+    let wave = s.wave_size;
+    crate::emit_spirv::emit_shader(&mut s, layout).map(|words| (words, wave))
+}
+
+/// The rectangle stage as a program, before it is written out.
+fn build_shader(
+    mut outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+) -> Result<Shader, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -248,7 +293,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         }
     }
     s.m.terminate(b, Term::Ret);
-    Ok(s.finish())
+    Ok(s)
 }
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
@@ -345,6 +390,43 @@ mod tests {
             let plain = build(outputs(), &[]).unwrap();
             v.validate(&mut plain.clone()).unwrap();
         }
+    }
+
+    /// The Vulkan route (stage 1 of the dxil-spirv removal): the same stage as
+    /// SPIR-V 1.6 straight from the program, a geometry shader of triangles in,
+    /// a strip of six vertices out, with the vertex outputs on both sides.
+    #[test]
+    fn the_rectangle_stage_is_direct_spirv_for_vulkan() {
+        use crate::emit_spirv::SpirvLayout;
+        let layout = SpirvLayout::default();
+        let wanted = [element("SV_PrimitiveID", 0, 10, 5, 3, 1)];
+        let (words, wave) = spirv(outputs(), &wanted, &layout).unwrap();
+        assert_eq!(words[0], 0x0723_0203, "SPIR-V magic");
+        assert_eq!(words[1], 0x0001_0600, "SPIR-V 1.6");
+        assert_eq!(wave, None);
+        // OpEntryPoint (15) of the Geometry execution model (3).
+        let at = (5..words.len())
+            .find(|&i| words[i] & 0xFFFF == 15)
+            .expect("an entry point");
+        assert_eq!(words[at + 1], 3, "Geometry");
+        // OpEmitVertex (218) six times, OpEndPrimitive (219) once (stream 0).
+        let op = |code: u32| {
+            let mut n = 0;
+            let mut i = 5;
+            while i < words.len() {
+                let len = (words[i] >> 16) as usize;
+                if words[i] & 0xFFFF == code {
+                    n += 1;
+                }
+                i += len.max(1);
+            }
+            n
+        };
+        assert_eq!(op(218), 6);
+        assert_eq!(op(219), 1);
+        // With no pixel shader, and refused where the DXIL stage is.
+        assert!(spirv(outputs(), &[], &layout).is_ok());
+        assert!(spirv(outputs()[1..].to_vec(), &[], &layout).is_err());
     }
 
     /// Refused with a reason: no position, a primitive id in a register a

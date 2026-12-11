@@ -13,7 +13,7 @@
 //! Hard seams (vk-lead only): [`sync`] (barriers, memory ordering, device
 //! loss), [`submit`] (order, holdback, fences, retirement), [`mem::sparse`]
 //! (sparse ordering and backing), `shader::pipeline::Layouts` and the
-//! multi-stage remap in `shader::dxil`, the indirect clamp contract, the
+//! multi-stage remap in `shader::layout`, the indirect clamp contract, the
 //! [`backend`] integration and victory-gpu's seam. victory-mem's interfaces
 //! belong to vk-mem.
 //!

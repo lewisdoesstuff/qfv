@@ -14,7 +14,6 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_BACKEND", "vk"),
     ("VICTORY_SHADER_LOOP_LIMIT", "1048576"),
     ("VICTORY_VK_RING_VRAM", "1"),
-    ("VICTORY_VK_DIRECT_SPIRV", "1"),
     ("VICTORY_VK_BDA_RECORDS", "0"),
     ("VICTORY_VK_CBV_SSBO", "1"),
     ("VICTORY_VK_GPU_DETILE", "0"),

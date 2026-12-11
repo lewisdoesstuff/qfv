@@ -1,4 +1,4 @@
-//! T3.4 switches of the direct SPIR-V path (`VICTORY_VK_DIRECT_SPIRV=1`), each default off and
+//! T3.4 switches of the direct SPIR-V path (the vk backend's only one), each default off and
 //! in `TRANSLATION_SWITCHES`:
 //! - P2 `VICTORY_SHADER_F16_NATIVE=1`: packed console f16 math (`v_pk_add_f16`, `v_pk_mul_f16`,
 //!   `v_pk_fma_f16`) as native `f16vec2` SPIR-V ([`PACKED_F16`]). Set it only on a device with

@@ -22,8 +22,8 @@
 //! (`null` is the host's null slot, [`view_heap_limit`]; the constants and the
 //! same rules in Rust are `shader.rs`'s `VT_*` and [`crate::emit::shader::bindless_route`],
 //! which the host's sync uses to skip exactly these records.) The index is a
-//! real set-0 descriptor index, so a program the direct SPIR-V emitter refuses
-//! still converts through dxil-spirv: with the switch, the view index clamp
+//! real set-0 descriptor index (dxil-spirv could once convert a program the
+//! direct SPIR-V emitter refuses; it is gone): with the switch, the view index clamp
 //! everywhere is `VT_DESC_END - 1` (`Shader::heap_handle`), and the direct
 //! emitter keeps indices below [`VT_DESC_BASE`] at most the null slot
 //! (`emit_spirv/resources.rs`). Code that reads a view's stride or title

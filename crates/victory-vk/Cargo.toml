@@ -9,8 +9,6 @@ publish.workspace = true
 
 [dependencies]
 ash = { workspace = true }
-# dxil-spirv's C library (dxil-spirv-c-shared.dll) is loaded at run time (shader::dxil).
-libloading = { workspace = true }
 # shader::cache keys (WP-07).
 blake3 = { workspace = true }
 victory-mem = { workspace = true }

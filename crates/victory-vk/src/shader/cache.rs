@@ -1,10 +1,11 @@
-//! The translation cache: DXIL → SPIR-V results on disk, keyed so a stale
+//! The translation cache: DXIL → SPIR-V results on disk (made by
+//! victory-shader's direct emitter since the dxil-spirv route went), keyed so a stale
 //! entry can never be used, plus the driver's `VkPipelineCache` blob.
 //!
 //! Key = blake3 over every input, each length-prefixed so no two inputs can
-//! run together: the DXIL, the stage, [`super::dxil::RootLayout::key_bytes`],
-//! [`super::dxil::Target::key_bytes`] and the converter revision (which
-//! names the converter options' version too). Use `key_bytes`, never
+//! run together: the DXIL, the stage, [`super::layout::RootLayout::key_bytes`],
+//! [`super::layout::Target::key_bytes`] and the converter revision (which
+//! names the emitter options' version too). Use `key_bytes`, never
 //! hand-picked fields: a field added later must change the key. The
 //! driver's own shader cache is keyed on the device's extension/feature
 //! set (M0), which [`crate::device::WANTED`] keeps fixed.
@@ -27,7 +28,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::dxil::{RootLayout, Spirv, Stage, Target};
+use super::layout::{RootLayout, Spirv, Stage, Target};
 use crate::error::{Error, Result};
 
 const KEY_DOMAIN: &[u8] = b"victory-vk shader cache key/1";
@@ -312,7 +313,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::shader::dxil::RootViewKind;
+    use crate::shader::layout::RootViewKind;
 
     /// A fresh directory per test (removed at the end).
     fn dir(name: &str) -> PathBuf {

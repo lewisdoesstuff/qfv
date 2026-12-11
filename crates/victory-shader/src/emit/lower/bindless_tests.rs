@@ -789,8 +789,7 @@ mod programs {
         }
     }
 
-    /// The DXIL is valid with each switch (a program the direct emitter refuses goes to
-    /// dxil-spirv as it is). Skipped without `dxil.dll`.
+    /// The DXIL is valid with each switch (D3D12 still reads it). Skipped without `dxil.dll`.
     #[cfg(windows)]
     #[test]
     fn the_lowerings_validate() {

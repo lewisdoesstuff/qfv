@@ -104,13 +104,13 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 }
 
 /// [`build_valu_cs`]'s program as the direct SPIR-V emitter (`emit_spirv`, the vk game's
-/// path with `VICTORY_VK_DIRECT_SPIRV=1`) writes it, for [`root_layout`]'s bindings: the
+/// only path) writes it, for [`root_layout`]'s bindings: the
 /// host shader (its user data), the words and the wave size the program asks for.
 ///
 /// [`root_layout`]: super::test_host::root_layout
 fn build_valu_spirv(body: &[u32]) -> (HostShader, Vec<u32>, u32) {
     use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind};
-    use victory_vk::shader::dxil::RootViewKind;
+    use victory_vk::shader::layout::RootViewKind;
     let native = cs_native(body, 1, 0);
     let host = lower_cs(&native, false);
     let root = super::test_host::root_layout(&host);
@@ -1965,9 +1965,9 @@ fn gpu_host_float_forms_give_the_spelled_out_bits() {
     );
 }
 
-/// Wave 21A. [`gpu_host_float_forms_give_the_spelled_out_bits`] runs DXIL through
-/// dxil-spirv under Vulkan (the test kit's `compute`), but the vk game writes its SPIR-V
-/// with the direct emitter (`VICTORY_VK_DIRECT_SPIRV=1`, `emit_spirv`). This runs each
+/// Wave 21A. [`gpu_host_float_forms_give_the_spelled_out_bits`] ran DXIL through
+/// dxil-spirv under Vulkan (the test kit's `compute`, since removed), but the vk game
+/// writes its SPIR-V with the direct emitter (`emit_spirv`). This runs each
 /// `host_float` form, alone and inside the expressions a driver rewrites (a minimum then a
 /// maximum, the reciprocal, root or logarithm of a maximum, chains of them), as the direct
 /// emitter writes it, on the card: the spelled-out form (bits 0) against the bare forms,
@@ -2012,42 +2012,100 @@ fn gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path() {
             "min of -a and b",
             cat(&[vop3_mod(MIN, 0, a, b, 0, 0, 1, 0, false)]),
         ),
-        ("max of -a and a", cat(&[vop3_mod(MAX, 0, a, a, 0, 0, 1, 0, false)])),
+        (
+            "max of -a and a",
+            cat(&[vop3_mod(MAX, 0, a, a, 0, 0, 1, 0, false)]),
+        ),
         ("med3 0 1", cat(&[vop3(0x157, 0, a, ZERO, ONE)])),
         ("med3 1 -1", cat(&[vop3(0x157, 0, ONE, MINUS_ONE, a)])),
         // Chains a driver may fuse (to a saturate, a clamp, one min/max).
-        ("max(min(a,1),0)", cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 0, t, ZERO, 0)])),
-        ("min(max(a,0),1)", cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(MIN, 0, t, ONE, 0)])),
-        ("max(max(a,b),c)", cat(&[vop3(MAX, 5, a, b, 0), vop3(MAX, 0, t, c, 0)])),
-        ("min(max(a,b),c)", cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 0, t, c, 0)])),
-        ("max(a*b,0)", cat(&[vop3(MUL, 5, a, b, 0), vop3(MAX, 0, t, ZERO, 0)])),
-        ("max(a*b,-0)", cat(&[vop3(MUL, 5, a, b, 0), max_neg_zero(0, t)])),
+        (
+            "max(min(a,1),0)",
+            cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 0, t, ZERO, 0)]),
+        ),
+        (
+            "min(max(a,0),1)",
+            cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(MIN, 0, t, ONE, 0)]),
+        ),
+        (
+            "max(max(a,b),c)",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(MAX, 0, t, c, 0)]),
+        ),
+        (
+            "min(max(a,b),c)",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 0, t, c, 0)]),
+        ),
+        (
+            "max(a*b,0)",
+            cat(&[vop3(MUL, 5, a, b, 0), vop3(MAX, 0, t, ZERO, 0)]),
+        ),
+        (
+            "max(a*b,-0)",
+            cat(&[vop3(MUL, 5, a, b, 0), max_neg_zero(0, t)]),
+        ),
         // A chain's result in arithmetic: a denormal the chain kept meets the multiply (the
         // console's float mode flushes it there; `DenormFlushToZero 32` must too).
         (
             "max(min(a,1),0)*b",
-            cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 5, t, ZERO, 0), vop3(MUL, 0, t, b, 0)]),
+            cat(&[
+                vop3(MIN, 5, a, ONE, 0),
+                vop3(MAX, 5, t, ZERO, 0),
+                vop3(MUL, 0, t, b, 0),
+            ]),
         ),
         (
             "min(max(a,b),c)*b",
-            cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 5, t, c, 0), vop3(MUL, 0, t, b, 0)]),
+            cat(&[
+                vop3(MAX, 5, a, b, 0),
+                vop3(MIN, 5, t, c, 0),
+                vop3(MUL, 0, t, b, 0),
+            ]),
         ),
         (
             "max(min(a,1),0)+b",
-            cat(&[vop3(MIN, 5, a, ONE, 0), vop3(MAX, 5, t, ZERO, 0), vop3(0x103, 0, t, b, 0)]),
+            cat(&[
+                vop3(MIN, 5, a, ONE, 0),
+                vop3(MAX, 5, t, ZERO, 0),
+                vop3(0x103, 0, t, b, 0),
+            ]),
         ),
         (
             "max(a,b)-min(a,b)",
-            cat(&[vop3(MAX, 5, a, b, 0), vop3(MIN, 6, a, b, 0), vop3(SUB, 0, t, u, 0)]),
+            cat(&[
+                vop3(MAX, 5, a, b, 0),
+                vop3(MIN, 6, a, b, 0),
+                vop3(SUB, 0, t, u, 0),
+            ]),
         ),
         // A zero's sign decides these (1/±0 = ±inf, sqrt(-0) = -0).
-        ("rcp(max(a,b))", cat(&[vop3(MAX, 5, a, b, 0), vop3(RCP, 0, t, 0, 0)])),
-        ("rcp(min(a,b))", cat(&[vop3(MIN, 5, a, b, 0), vop3(RCP, 0, t, 0, 0)])),
-        ("rcp(max(a,0))", cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(RCP, 0, t, 0, 0)])),
-        ("rcp(max(a,-0))", cat(&[max_neg_zero(5, a), vop3(RCP, 0, t, 0, 0)])),
-        ("rsq(max(a,b))", cat(&[vop3(MAX, 5, a, b, 0), vop3(RSQ, 0, t, 0, 0)])),
-        ("sqrt(max(a,0))", cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(SQRT, 0, t, 0, 0)])),
-        ("log(max(a,b))", cat(&[vop3(MAX, 5, a, b, 0), vop3(LOG, 0, t, 0, 0)])),
+        (
+            "rcp(max(a,b))",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(RCP, 0, t, 0, 0)]),
+        ),
+        (
+            "rcp(min(a,b))",
+            cat(&[vop3(MIN, 5, a, b, 0), vop3(RCP, 0, t, 0, 0)]),
+        ),
+        (
+            "rcp(max(a,0))",
+            cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(RCP, 0, t, 0, 0)]),
+        ),
+        (
+            "rcp(max(a,-0))",
+            cat(&[max_neg_zero(5, a), vop3(RCP, 0, t, 0, 0)]),
+        ),
+        (
+            "rsq(max(a,b))",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(RSQ, 0, t, 0, 0)]),
+        ),
+        (
+            "sqrt(max(a,0))",
+            cat(&[vop3(MAX, 5, a, ZERO, 0), vop3(SQRT, 0, t, 0, 0)]),
+        ),
+        (
+            "log(max(a,b))",
+            cat(&[vop3(MAX, 5, a, b, 0), vop3(LOG, 0, t, 0, 0)]),
+        ),
         (
             "rcp(max(max(max(a,b),c),-0))",
             cat(&[
@@ -2103,7 +2161,11 @@ fn gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // The float controls a module declares, as `options` bits.
     let declared = |words: &[u32]| {
-        let mode = |m: u32| words.windows(3).any(|w| w[0] == (4 << 16 | 16) && w[2] == m);
+        let mode = |m: u32| {
+            words
+                .windows(3)
+                .any(|w| w[0] == (4 << 16 | 16) && w[2] == m)
+        };
         (if mode(4461) { PRESERVE_F32 } else { 0 }) | if mode(4460) { FTZ_F32 } else { 0 }
     };
     let run = |bits: u32, controls: u32, body: &[u32]| -> (Vec<u32>, u32) {
@@ -2146,7 +2208,11 @@ fn gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path() {
         for (case, (&w, &i)) in cases.iter().zip(was.iter().zip(is)) {
             let (x, y) = (f32::from_bits(w), f32::from_bits(i));
             if !(w == i || x.is_nan() && y.is_nan()) {
-                let kind = if stored_denormal(w, i) { "stored-denormal" } else { "REAL" };
+                let kind = if stored_denormal(w, i) {
+                    "stored-denormal"
+                } else {
+                    "REAL"
+                };
                 into.push(format!(
                     "{arm} {kind} {name} of {:?}: {x} ({w:#x}), now {y} ({i:#x})",
                     case.map(f32::from_bits)
@@ -2164,7 +2230,10 @@ fn gpu_host_float_forms_give_the_spelled_out_bits_on_the_direct_path() {
     let mut diffs: Vec<Vec<String>> = vec![Vec::new(); arms.len()];
     for (name, body) in &bodies {
         let (spelled, m0) = run(0, both, body);
-        assert_eq!(m0, 0, "{name}: the spelled-out form declares no float controls");
+        assert_eq!(
+            m0, 0,
+            "{name}: the spelled-out form declares no float controls"
+        );
         for (i, &(arm, controls)) in arms.iter().enumerate() {
             let (bare, m) = run(MAX_MIN | MED3, controls, body);
             assert_eq!(m, controls, "{name}: {arm} declares its float controls");

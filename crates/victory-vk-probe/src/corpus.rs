@@ -1,4 +1,5 @@
-//! V0.2, the driver half: every `.spv` dxil-spirv made from our cached DXIL
+//! V0.2, the driver half: every `.spv` made from our cached DXIL (by
+//! dxil-spirv then, by the direct emitter now)
 //! corpus, reflected (descriptor sets/bindings/types, stage) and created on
 //! the card: compute shaders as compute pipelines, the other stages as
 //! unlinked shader objects (VK_EXT_shader_object), all with descriptor-buffer
