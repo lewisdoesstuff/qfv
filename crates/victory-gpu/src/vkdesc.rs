@@ -21,7 +21,7 @@
 //! zeroing it) writes a null of the kind the shader expects (L14); a slot
 //! that never held anything is left as it is.
 //!
-//! **Textures** (P3b). [`texture_view`] gets the texture a record names from
+//! **Textures** (P3b). [`texture_view_fast`] gets the texture a record names from
 //! `vk_tex` (`lookup`, else `get_or_create`, keyed by the resource as the
 //! recorder keys it), makes its view with `ViewCache::get` ([`look`] decodes
 //! the record, formats through `pc_format` and `fmt::from_dxgi`, the pair
@@ -154,14 +154,9 @@ pub(crate) struct Counts {
     pub not_ours: u64,
     /// r1v: typed views written to the texel array (binding 1).
     pub texels: u64,
-    /// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): storage-buffer and
-    /// constant-buffer views whose descriptor-set write was skipped (the
-    /// card decodes their mirrored records).
-    pub bda_skipped_buffers: u64,
-    pub bda_skipped_cbvs: u64,
 }
 
-const N: usize = 19;
+const N: usize = 17;
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 const WRITTEN: usize = 0;
 const NULLS: usize = 1;
@@ -180,8 +175,6 @@ const UNKNOWN_SHAPES: usize = 13;
 const OTHER_KINDS: usize = 14;
 const NOT_OURS: usize = 15;
 const TEXELS: usize = 16;
-const BDA_SKIPPED_BUFFERS: usize = 17;
-const BDA_SKIPPED_CBVS: usize = 18;
 
 fn count(which: usize, n: u64) {
     thread_local! {
@@ -225,8 +218,6 @@ pub(crate) fn counts() -> Counts {
         other_kinds: c(OTHER_KINDS),
         not_ours: c(NOT_OURS),
         texels: c(TEXELS),
-        bda_skipped_buffers: c(BDA_SKIPPED_BUFFERS),
-        bda_skipped_cbvs: c(BDA_SKIPPED_CBVS),
     }
 }
 
@@ -632,11 +623,6 @@ pub(crate) fn heap_gone(at: usize) {
 /// cache's index let go of them, so a later retire cannot null what another
 /// heap writes there.
 fn release_slots() {
-    // Stage 4A Phase 2: the heap's records went with it (a new heap writes
-    // its own); the slots' HAS_REC flags stay, a zero store over zero is free.
-    if let Some(bda) = active().and_then(|b| b.bda.as_ref()) {
-        bda.reset_records();
-    }
     let mut gone = Vec::new();
     for (i, s) in rev_shards().iter().enumerate() {
         let map = {
@@ -1255,9 +1241,8 @@ pub(crate) fn sync_page_fast(
     let step_us = step as usize;
     let (mut unch_n, mut chg_n, mut extra_n, mut refused_n) = (0u64, 0u64, 0u64, 0u64);
     // The translated-record cache (`Xlat`): view slots of the claimed heap,
-    // without BDA records (whose slots carry a record the cache does not
-    // keep) and without the split's timers.
-    let xlat_ok = !samplers && !timed && is_claimed && b.bda.is_none() && xlat_on();
+    // without the split's timers.
+    let xlat_ok = !samplers && !timed && is_claimed;
     let (mut xlat_hits, mut xlat_fills) = (0u64, 0u64);
     // XLAT-2 replaces the per-thread cache while on (the address epochs
     // are stamped from the first page it is on).
@@ -1284,7 +1269,7 @@ pub(crate) fn sync_page_fast(
     };
     // B4: plain buffer slots go to the card as ops, pushed at the page's
     // end (no lock is held across the CPU path's work).
-    let mut card = if !samplers && !timed && is_claimed && b.bda.is_none() {
+    let mut card = if !samplers && !timed && is_claimed {
         gpu::Page::open(b)
     } else {
         None
@@ -1450,7 +1435,6 @@ pub(crate) fn sync_page_fast(
         if !samplers
             && !timed
             && is_claimed
-            && b.bda.is_none()
             && words[0] == crate::descriptor::VIEW_TAG
             && (words[2] >> 30) == 1
         {
@@ -3224,12 +3208,6 @@ std::thread_local! {
     static XLAT: std::cell::RefCell<XlatCache> = std::cell::RefCell::new(XlatCache::default());
 }
 
-/// `VICTORY_VK_XLAT=0` turns the translated-record cache off (on by default).
-fn xlat_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_XLAT").map_or(true, |v| v.trim() != "0"))
-}
-
 /// Since the last split line: `[hits, fills]` of the translated-record cache.
 pub(crate) static XLAT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -3566,7 +3544,7 @@ fn refused(e: &victory_vk::Error) {
 /// What the texture side did since the process began.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TexCounts {
-    /// Image descriptors written (by [`texture_view`] and [`repoint`]).
+    /// Image descriptors written (by [`texture_view_fast`] and [`repoint`]).
     pub views: u64,
     /// Records of a made texture that it cannot show (a view its flags,
     /// format or dimension forbid, or the card refused): a null of the slot's
@@ -5542,14 +5520,9 @@ fn fill_young(
 /// key. True if it wrote the descriptor. Otherwise it left a null of the
 /// slot's kind: counted as pending when no texture could be made (the map
 /// keeps the slot, and the next [`repoint`] of the key fills it), as
-/// unsupported when the texture cannot show the record.
-pub(crate) fn texture_view(b: &Backend, slot: u32, view: &View, unordered: bool) -> bool {
-    texture_view_fast(b, slot, view, unordered, true, None)
-}
-
-/// [`texture_view`]; `out` gets what was written when XLAT-2 can keep it
-/// ([`TexXlat`]: an image descriptor of a resource's texture, made on the
-/// pre-resolved path, no twin).
+/// unsupported when the texture cannot show the record. `out` gets what was
+/// written when XLAT-2 can keep it ([`TexXlat`]: an image descriptor of a
+/// resource's texture, made on the pre-resolved path, no twin).
 fn texture_view_fast(
     b: &Backend,
     slot: u32,
@@ -6525,147 +6498,6 @@ fn prune_shard(shard: usize) {
 
 // ---- Stage 4A Phase 2: records on the card ------------------------------
 
-/// Unified 16-byte BDA mirror record (`[addr_lo, addr_hi, size, stride]`).
-/// Both buffer views and CBVs use the same layout so the shader decodes any
-/// heap buffer/CBV slot with a single 128-bit `OpLoad uvec4 Aligned 16`, with
-/// no 40-bit address cap, no 24-bit stride cap, and no Murmur3 check.
-#[inline]
-fn bda_record(address: u64, len: u64, stride: u32) -> [u32; 4] {
-    [
-        address as u32,
-        (address >> 32) as u32,
-        len.min(u64::from(u32::MAX)) as u32,
-        stride,
-    ]
-}
-
-/// Makes the title range `[address, address + span)` readable through the
-/// page table; `len` (at most `span`) is the view's own length, what must
-/// resolve. The class of its home, `None` if it does not resolve or does not
-/// fit the table. Pages already published (class A or C) take no resolve.
-fn bda_publish(
-    b: &Backend,
-    bda: &victory_vk::bda::BdaState,
-    mut snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
-    address: u64,
-    len: u64,
-    span: u64,
-) -> Option<victory_mem::Class> {
-    if bda.pages_ready(address, span) {
-        return Some(victory_mem::Class::InPlace);
-    }
-    if let Some((card, class)) = resolve_with(b, snap.as_deref_mut(), address, len) {
-        let published = bda.publish(address, span, card, class == victory_mem::Class::Section);
-        if !published {
-            bda_publish_failed(address, len, span, "span past the page table");
-        }
-        return published.then_some(class);
-    }
-    // Cross-home fallback: a buffer view spanning adjacent arenas (such as the
-    // title's 174 MiB whole-ring view across split 0x8404 / 0x2404 / 0x2004
-    // arenas under VICTORY_VK_RING_HOME_FULL=0) fails single-home `resolve`
-    // with `Miss::Straddles`, yet the GPU BDA page table translates every 64 KiB
-    // page independently. Walk home-by-home via open resolves and publish each
-    // contiguous piece.
-    let end = address.checked_add(len)?;
-    let span_end = address.checked_add(span).unwrap_or(end);
-    let mut local_snap;
-    let s: &mut std::sync::Arc<victory_vk::addr::AddrTable> = match snap {
-        Some(s) => s,
-        None => {
-            local_snap = b.addr();
-            &mut local_snap
-        }
-    };
-    let mut cur = address;
-    let mut any_section = false;
-    let mut pieces = 0u32;
-    while cur < end {
-        let Ok(r) = b.resolve(s, cur, None) else {
-            bda_publish_failed(address, len, span, "title range does not resolve");
-            return None;
-        };
-        if r.room == 0 {
-            bda_publish_failed(address, len, span, "title range zero room");
-            return None;
-        }
-        let chunk = r.room.min(end - cur);
-        let next = cur + chunk;
-        // Extend the final piece up to `span_end` if room allows (16B CBV pad).
-        let chunk_span = if next >= end && span_end > next {
-            r.room.min(span_end - cur)
-        } else {
-            chunk
-        };
-        if !bda.publish(
-            cur,
-            chunk_span,
-            r.address,
-            r.class == victory_mem::Class::Section,
-        ) {
-            bda_publish_failed(address, len, span, "span past the page table");
-            return None;
-        }
-        any_section |= r.class == victory_mem::Class::Section;
-        cur = next;
-        pieces += 1;
-    }
-    static LOGGED_CROSS: AtomicBool = AtomicBool::new(false);
-    if pieces > 1 {
-        once(&LOGGED_CROSS, || {
-            tracing::info!(
-                address = format_args!("{address:#x}"),
-                len = format_args!("{len:#x}"),
-                pieces,
-                any_section,
-                "vk: BDA cross-home publish succeeded (split ring / multi-arena buffer view)"
-            );
-        });
-    }
-    Some(if any_section {
-        victory_mem::Class::Section
-    } else {
-        victory_mem::Class::InPlace
-    })
-}
-
-/// `bda_publish` returned `None` for a non-zero address (the view then falls
-/// back to a descriptor, or reads zeros): counted, and logged the first time
-/// per 4 GiB address band and then every 4096th failure.
-static BDA_PUBLISH_FAILS: AtomicU64 = AtomicU64::new(0);
-static BDA_PUBLISH_BANDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-fn bda_publish_failed(address: u64, len: u64, span: u64, reason: &str) {
-    if address == 0 {
-        return;
-    }
-    let n = BDA_PUBLISH_FAILS.fetch_add(1, Relaxed) + 1;
-    let band = address >> 32;
-    let slot = band.min(255) as usize;
-    let bit = 1u64 << (slot % 64);
-    let first = BDA_PUBLISH_BANDS[slot / 64].fetch_or(bit, Relaxed) & bit == 0;
-    if first || n % 4096 == 0 {
-        tracing::warn!(
-            "vk: BDA publish failed ({reason}): address {address:#x} band {band:#x} len {len:#x} span {span:#x} \
-             (failure #{n}; table covers {:#x} bytes)",
-            (victory_vk::bda::PAGE_ENTRIES as u64) << victory_vk::bda::PAGE_SHIFT
-        );
-    }
-}
-
-/// A view whose descriptor the card does not read any more: the slot lets go
-/// of the descriptor (and the class B range) it held before.
-fn bda_release_slot(b: &Backend, index: u32, kind: NullKind, was_image: bool, had_title: bool) {
-    if !(was_image || had_title) {
-        return;
-    }
-    if let Ok(old) = b.heap.write_null_fast(index, kind, was_image, had_title) {
-        if let Some(old) = old {
-            b.engine.unpin(old);
-        }
-    }
-}
-
 /// A view record `view` (none: the record names no live view) of the view
 /// heap's slot `index`.
 /// Returns bucket index for `VIEW_SPLIT`: 0=cbv, 1=buf, 2=tex, 3=null/other.
@@ -6716,7 +6548,6 @@ fn write_view_out(
     let before = kind_from(before_raw);
     let had_texel = before_raw & HAS_TEXEL != 0;
     let had_title = before_raw & HAS_TITLE != 0;
-    let had_rec = before_raw & HAS_REC != 0;
     let had_stride = before_raw & HAS_STRIDE != 0;
     let had_accel = before_raw & HAS_ACCEL != 0;
     let was_image = before.is_some_and(is_image_kind);
@@ -6745,11 +6576,6 @@ fn write_view_out(
             }
             if texel_array && had_texel {
                 let _ = b.heap.write_texel(&b.dev, index, None);
-            }
-            if had_rec {
-                if let Some(bda) = &b.bda {
-                    bda.clear_record(index);
-                }
             }
             // Wave 8: mark slot cleared so subsequent non-view writes don't
             // re-run `leave_image` (sharded `rev` + `ViewCache::index` locks)
@@ -6783,47 +6609,11 @@ fn write_view_out(
     ts = st(S_WV_PLAN, ts);
     // The kind the slot holds afterwards, its strides entry if it is a
     // buffer view, and whether it pinned a Class B title range.
-    // Stage 4A Phase 2: the unified 16-byte record the card decodes for this slot (zero: none).
-    let mut rec = [0u32; 4];
     let mut has_accel = false;
     let (now, strides, now_has_title) = match planned {
         Plan::Cbv { address, size } => {
             let len = u64::from(size);
             let mut pinned = false;
-            if let (Some(bda), true) = (b.bda.as_ref(), len > 0) {
-                // BDA CBV loads check `byte_offset + 16 <= size` for a whole 4-dword row;
-                // round console CBV sizes up to a 16-byte row multiple so a partial final
-                // row is never zeroed.
-                let span = size.saturating_add(15) & !15;
-                if let Some(class) =
-                    bda_publish(b, bda, snap.as_deref_mut(), address, len, u64::from(span))
-                {
-                    rec = bda_record(address, u64::from(span), 0);
-                    if class != victory_mem::Class::Section {
-                        // The card reads the record: no descriptor, no pin.
-                        bda_release_slot(b, index, NullKind::Uniform, was_image, had_title);
-                        count(BDA_SKIPPED_CBVS, 1);
-                        static SAID: AtomicBool = AtomicBool::new(false);
-                        once(&SAID, || {
-                            tracing::info!(
-                                "vk: BDA records: the first constant buffer view's descriptor skipped"
-                            )
-                        });
-                        let new_raw = code(NullKind::Uniform) | HAS_REC;
-                        if before_raw != new_raw {
-                            kind_cell.store(new_raw, std::sync::atomic::Ordering::Release);
-                        }
-                        bda.store_record(index, &rec);
-                        if had_stride {
-                            b.strides.clear(index);
-                        }
-                        if texel_array && had_texel {
-                            let _ = b.heap.write_texel(&b.dev, index, None);
-                        }
-                        return 0;
-                    }
-                }
-            }
             let wrote = len > 0
                 && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(
                     |(card_addr, class)| {
@@ -6865,34 +6655,6 @@ fn write_view_out(
                 buffer_kind(shape, writable)
             };
             let mut pinned = false;
-            if let Some(bda) = b.bda.as_ref()
-                && len > 0
-            {
-                if let Some(class) = bda_publish(b, bda, snap.as_deref_mut(), address, len, len) {
-                    rec = bda_record(address, len, stride);
-                    if matches!(shape, Shape::Storage) && class != victory_mem::Class::Section {
-                        // The card reads the record: no descriptor, no pin.
-                        bda_release_slot(b, index, kind, was_image, had_title);
-                        count(BDA_SKIPPED_BUFFERS, 1);
-                        static SAID: AtomicBool = AtomicBool::new(false);
-                        once(&SAID, || {
-                            tracing::info!(
-                                "vk: BDA records: the first buffer view's descriptor skipped"
-                            )
-                        });
-                        let new_raw = code(kind) | HAS_REC | HAS_STRIDE;
-                        if before_raw != new_raw {
-                            kind_cell.store(new_raw, std::sync::atomic::Ordering::Release);
-                        }
-                        bda.store_record(index, &rec);
-                        b.strides.set(index, stride, address);
-                        if texel_array && had_texel {
-                            let _ = b.heap.write_texel(&b.dev, index, None);
-                        }
-                        return 1;
-                    }
-                }
-            }
             let wrote = len > 0
                 && resolve_with(b, snap.as_deref_mut(), address, len).is_some_and(
                     |(card_addr, class)| {
@@ -7020,14 +6782,6 @@ fn write_view_out(
     } else {
         false
     };
-    // Stage 4A Phase 2: a record the card decodes (class B and typed views,
-    // which keep their descriptors too), or the zero one over a stale record.
-    let has_rec = rec != [0; 4];
-    if has_rec || had_rec {
-        if let Some(bda) = &b.bda {
-            bda.store_record(index, &rec);
-        }
-    }
     let has_stride = match strides {
         Some((stride, address)) if is_buffer_view(now) => {
             b.strides.set(index, stride, address);
@@ -7042,13 +6796,12 @@ fn write_view_out(
     };
     let flags = (if has_texel { HAS_TEXEL } else { 0 })
         | (if now_has_title { HAS_TITLE } else { 0 })
-        | (if has_rec { HAS_REC } else { 0 })
         | (if has_stride { HAS_STRIDE } else { 0 })
         | (if has_accel { HAS_ACCEL } else { 0 });
     kind_cell.store(code(now) | flags, std::sync::atomic::Ordering::Release);
     // T2.1b: a texture view's outcome is whole when nothing but its image
     // descriptor is left in the slot (no texel, record, strides or title).
-    if let (Some(tex_out), Some(x), 0, None) = (tex_out, tex_kept, flags, b.bda.as_ref())
+    if let (Some(tex_out), Some(x), 0) = (tex_out, tex_kept, flags)
         && bucket == 2
     {
         *tex_out = Some(x);
@@ -7084,7 +6837,7 @@ fn write_view_out(
         }
         _ => None,
     };
-    if let (Some(out), Some((desc, texel)), None) = (out, kept, b.bda.as_ref())
+    if let (Some(out), Some((desc, texel))) = (out, kept)
         && bucket <= 1
     {
         let (stride, address) = match strides {
@@ -7282,11 +7035,6 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     // the reverse map either (it would note the image again on a copy).
     if let Some(shards) = texture_map.as_mut() {
         drop_dead_images(shards, to, noted_image);
-    }
-    // Stage 4A Phase 2: the records the card decodes follow (their flags
-    // follow below, with the kinds).
-    if let Some(bda) = &b.bda {
-        bda.copy_records(to, from, count_);
     }
     // Update the slots' kinds and last seen records while still holding the
     // reverse-map shards so a concurrent `write_view` cannot see a stale
@@ -9868,8 +9616,6 @@ mod tests {
             other_kinds: n.other_kinds - before.other_kinds,
             not_ours: n.not_ours - before.not_ours,
             texels: n.texels - before.texels,
-            bda_skipped_buffers: n.bda_skipped_buffers - before.bda_skipped_buffers,
-            bda_skipped_cbvs: n.bda_skipped_cbvs - before.bda_skipped_cbvs,
         }
     }
 

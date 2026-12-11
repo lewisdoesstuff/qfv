@@ -401,8 +401,6 @@ fn make(b: &'static Backend) -> Option<Vt> {
         Some("the strides buffer did not grow")
     } else if !victory_vk::submit::prep_wait_on() {
         Some("needs VICTORY_VK_PREP_WAIT (compute batches wait on the prelude's record DMA)")
-    } else if b.bda.is_some() {
-        Some("not with VICTORY_VK_BDA_RECORDS")
     } else if victory_shader::emit::slot_view_on()
         || victory_shader::emit::record_index_on()
         || victory_shader::emit::record_views_on()

@@ -3679,12 +3679,6 @@ impl Recorder {
             for (i, w) in part.words[..words].iter().enumerate() {
                 block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
             }
-            // Stage 4A Phase 2: the record header's device address.
-            if let Some(at) = sp.header_offset()
-                && at + 8 <= size
-            {
-                block[at..at + 8].copy_from_slice(&crate::bda::header_address().to_le_bytes());
-            }
         }
         // SAFETY: recording; `p.layout` has one `ALL` range of at least
         // `p.push_bytes` bytes (Layouts::for_push_bytes).

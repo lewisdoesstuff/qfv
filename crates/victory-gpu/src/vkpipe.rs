@@ -753,24 +753,6 @@ fn static_samplers(
         .collect()
 }
 
-/// Stage 4A Phase 2 (`VICTORY_VK_BDA_RECORDS=1`): heap buffer and CBV
-/// accesses decode the 32-byte descriptor records on the card (64-bit BDA,
-/// the page table `victory-vk::bda` keeps), and `vkdesc` skips their CPU
-/// descriptor-set writes. Needs inline buffer records; the direct SPIR-V
-/// emitter, the only route, decodes them.
-pub(crate) fn bda_records_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("VICTORY_VK_BDA_RECORDS")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "true" | "yes" | "on")
-        )
-    })
-}
-
 /// Stage 4A: how many programs the direct emitter has made (the progress line).
 static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
 
@@ -794,7 +776,6 @@ fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvL
         push_base: root.push_base,
         static_samplers: root.static_samplers.clone(),
         bounded: root.bounded,
-        bda_records: bda_records_on(),
         image_binding: if victory_vk::desc::image_array() {
             victory_vk::desc::IMAGE_BINDING
         } else {
@@ -849,28 +830,17 @@ fn rect_key_program(vs: &[u8], ps: Option<&[u8]>) -> Vec<u8> {
 const LEGACY_OPTIONS_KEY: &str = "extra=19,52,56";
 
 /// The translation cache's revision string: [`CONVERTER_REV`], the legacy
-/// options key, then the direct emitter's own revision (and the BDA records
-/// mode's, which changes the program).
-fn revision(bda: bool) -> &'static str {
+/// options key, then the direct emitter's own revision. Character for character what the
+/// cache was made with (the BDA-records mode's ` bda-rec-v2` segment is gone with the mode).
+fn revision() -> &'static str {
     static REV: OnceLock<String> = OnceLock::new();
-    static REV_BDA: OnceLock<String> = OnceLock::new();
-    if bda {
-        REV_BDA.get_or_init(|| {
-            format!(
-                "{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12 bda-rec-v2{}",
-                // T3.4 P2/P3/P4 (empty with them off)
-                victory_shader::emit_spirv::options::options_key()
-            )
-        })
-    } else {
-        REV.get_or_init(|| {
-            format!(
-                "{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12{}",
-                // T3.4 P2/P3/P4 (empty with them off)
-                victory_shader::emit_spirv::options::options_key()
-            )
-        })
-    }
+    REV.get_or_init(|| {
+        format!(
+            "{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12{}",
+            // T3.4 P2/P3/P4 (empty with them off)
+            victory_shader::emit_spirv::options::options_key()
+        )
+    })
 }
 
 /// SPIR-V for one stage from the direct emitter (`victory-shader`'s
@@ -891,7 +861,7 @@ fn convert(
     // The device facts of M0 (the target's defaults); vk-lead owns the
     // device-derived target (none in the backend yet).
     let target = TARGET.get_or_init(Target::default);
-    let rev = revision(bda_records_on());
+    let rev = revision();
     static INTERN: LazyLock<Mutex<HashMap<[u8; 32], Weak<Spirv>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = match &source {
@@ -1220,15 +1190,9 @@ mod tests {
     fn vk_cpu_the_cache_revision_is_the_one_the_warm_cache_was_made_with() {
         let options = victory_shader::emit_spirv::options::options_key();
         assert_eq!(
-            revision(false),
+            revision(),
             format!(
                 "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1 extra=19,52,56 direct-spv-v12{options}"
-            )
-        );
-        assert_eq!(
-            revision(true),
-            format!(
-                "dxil-spirv b540c8a2 api-2.79 victory-vk-options/1 extra=19,52,56 direct-spv-v12 bda-rec-v2{options}"
             )
         );
     }
@@ -2236,7 +2200,6 @@ mod tests {
                 root_views: 1,
                 user_words: 4,
                 bounded: 1,
-                header: 0,
             }
         );
         // 8 (the address) + 16 (user data) + 4 (the static base word), rounded to 16.

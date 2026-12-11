@@ -475,13 +475,12 @@ fn record_batch(
     // The levels only a new image holds, from the title (the grows): each
     // job staged on its own (an error is that job's), then one emit for all
     // of them. The uploads' own barriers order them after the copies.
-    let use_gpu = crate::tex::gpu_detile_ready(d);
     let mut staged = Vec::new();
     for (i, (_, p)) in jobs.iter().enumerate() {
         if p.wanted.is_empty() {
             continue;
         }
-        match crate::tex::prepare_upload_ring(cx.ring, cx.engine, use_gpu, &p.new, &p.wanted) {
+        match crate::tex::prepare_upload_ring(cx.ring, cx.engine, &p.new, &p.wanted) {
             Ok(up) => {
                 rest[i] = up.uploaded().not_done;
                 staged.push(up);

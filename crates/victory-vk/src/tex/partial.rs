@@ -27,11 +27,7 @@
 //! # What is uploaded
 //!
 //! Each rectangle is detiled into its own tight rows (`pitch` bytes apart)
-//! and copied to the image at its offset: on the GPU from a raw piece holding
-//! only the rectangle's blocks (the detile program runs it as a texture of
-//! its own: same pattern, `tiled_pitch_blocks` = the rectangle's blocks per
-//! row; [`crate::tex::gpu_detile::GpuDetileParams::for_rect`]), or on the
-//! CPU ([`detile_rect`]).
+//! and copied to the image at its offset ([`detile_rect`], on the CPU).
 //!
 //! # When
 //!

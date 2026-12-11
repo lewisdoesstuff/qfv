@@ -139,14 +139,6 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
     // T3.6: the submitting thread and the core it runs on (placement).
     #[cfg(windows)]
     crate::placement::note_submit();
-    #[cfg(all(windows, feature = "vk"))]
-    if !this.is_null()
-        && let Some(vk) = &queue(this).vk
-        && crate::vkq::async_submit_on()
-    {
-        crate::vkq::enqueue_execute(vk, count, lists);
-        return;
-    }
     // B1 (`VICTORY_VK_ECL_COALESCE=1`): the recordings are taken now and
     // parked; the pipeline below runs once per flush (`vkq::coalesce`,
     // which also feeds `ecl_meter`, so its calls are then flushes).
@@ -438,9 +430,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     if on_vk {
         let graphics = queue(this).kind == 0;
         let res = first_resource(planes, plane_parameters);
-        if crate::vkq::async_submit_on() {
-            crate::vkq::enqueue_present(graphics, frame, res);
-        } else if crate::vkq::pipe_present_on() {
+        if crate::vkq::pipe_present_on() {
             // T2.3 v2 phase B (`VICTORY_VK_PIPE_PRESENT=1`): the flip goes
             // behind the frame's flushes on `vk-pipe-submit` (the present's
             // flush above did not drain); one present in flight at most.

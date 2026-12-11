@@ -1,8 +1,7 @@
 //! vk-dirty-stripe-upload's card tests: a re-upload whose changed 64 KiB
 //! stripes are a few stages only their rectangles (`tex::partial`), and the
 //! image reads back exactly as a whole upload of the new bytes would leave
-//! it. Run both ways: `VICTORY_VK_GPU_DETILE=1` (the rectangles detiled on
-//! the card from raw pieces of their blocks) and `=0` (on the CPU).
+//! it.
 //!
 //! A child of `tex::tests` (its rig, `Subject`, readback helpers).
 
@@ -191,7 +190,6 @@ fn run_changes(rig: &Rig, dev: &Device, id: u32, mut s: Subject, what: &str) -> 
             }
         }
         let mode = [HashMode::First, HashMode::Fused, HashMode::CopyOnly][round % 3];
-        let (gpu_subs0, gpu_bytes0) = gpu_detile_counts();
         let p = rig.upload_planned(
             dev,
             &t,
@@ -218,20 +216,6 @@ fn run_changes(rig: &Rig, dev: &Device, id: u32, mut s: Subject, what: &str) -> 
             assert_eq!(p.partial.0, 1, "{ctx}: in part");
             assert!(p.partial.1 > 0, "{ctx}: bytes saved");
             assert_eq!(p.partial.2, 0, "{ctx}");
-            // With the GPU detile on, the rectangles were dispatched on the
-            // card (the tests run under both settings), and only their
-            // bytes: less than the whole subresource.
-            if gpu_detile_ready(&dev.device) && gpu_detile::can_gpu_detile(&s.layout) {
-                let (subs, bytes) = gpu_detile_counts();
-                assert!(subs > gpu_subs0, "{ctx}: rectangles detiled on the card");
-                let m = s.layout.mips[0];
-                let whole = u64::from(m.width * s.layout.desc.element_bytes) * u64::from(m.height);
-                assert!(
-                    bytes - gpu_bytes0 < whole,
-                    "{ctx}: {} bytes detiled",
-                    bytes - gpu_bytes0
-                );
-            }
         } else {
             assert_eq!((p.partial.0, p.partial.2), (0, 1), "{ctx}: whole (dense)");
         }

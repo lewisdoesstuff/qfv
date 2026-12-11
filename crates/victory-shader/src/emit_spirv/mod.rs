@@ -10,7 +10,6 @@
 //! - Push constants at `push_base`: `[u64 address; root_views][u32; user_data]` (+ optional 0 word)
 
 pub mod alu;
-pub mod bda_records;
 mod cfg;
 /// T3.4 P2/P3 switches and their cache key.
 pub mod options;
@@ -58,13 +57,11 @@ pub struct SpirvLayout {
     pub static_samplers: Vec<(u32, u32)>,
     /// Bitmask: bit `i` set => root view `i` (SRV/UAV) uses bounded SSBO at set 2 binding `i`.
     pub bounded: u32,
-    /// Stage 4A Phase 2: decode buffer/CBV records directly on GPU via 64-bit BDA.
-    pub bda_records: bool,
     /// Set 0 binding for sampled/storage textures (`IMAGE_BINDING = 2` when `image_array()` is on, else 0).
     pub image_binding: u32,
     /// Set 0 binding for typed texel buffers (`TEXEL_BINDING = 1` when `texel_array()` is on, else 0).
     pub texel_binding: u32,
-    /// When true (and `!bda_records`), heap CBVs are read as SSBOs (`VICTORY_VK_CBV_SSBO=1`).
+    /// When true heap CBVs are read as SSBOs (`VICTORY_VK_CBV_SSBO=1`).
     pub cbv_ssbo: bool,
     /// Non-zero clamp ceiling for resource-heap indices (`NULL_VIEW_SLOT = 1_245_184`).
     pub view_heap_limit: u32,
@@ -178,13 +175,6 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) bda_u64_ptr_ty: Option<u32>,
     /// PhysicalStorageBuffer pointer to `Block { uvec4 }`.
     pub(crate) bda_uvec4_ptr_ty: Option<u32>,
-    /// Stage 4A Phase 2: the BDA record header's `u64` ids, hoisted once into
-    /// `fn_prologue` (`bda_records::emit_load_bda_header`).
-    pub(crate) bda_hdr: Option<bda_records::BdaHeader>,
-    /// Dominator-scoped CSE for decoded BDA heap records keyed by `slot_u32` ID.
-    pub(crate) bda_decoded: HashMap<u32, Vec<(usize, bda_records::DecodedIds)>>,
-    /// Dominator-scoped CSE for BDA page-table lookups keyed by `page_u64` ID.
-    pub(crate) bda_pages: HashMap<u32, Vec<(usize, (u32, u32))>>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -312,11 +302,6 @@ impl<'a> EmitCtx<'a> {
         let base = self.layout.push_base / 4 + self.layout.root_views.len() as u32 * 2;
         let extra = u32::from(!self.layout.static_samplers.is_empty());
         let words = base + self.layout.user_data_words + extra;
-        if self.layout.bda_records {
-            // The header pointer (`u64`) sits after the stage's words, on an
-            // even word (the host's `RootLayout::push_bytes` counts the same).
-            return (bda_records::bda_header_push_word(self) + 2).clamp(1, 64);
-        }
         words.clamp(1, 64)
     }
 
@@ -495,9 +480,6 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
         bda_u32_ptr_ty: None,
         bda_u64_ptr_ty: None,
         bda_uvec4_ptr_ty: None,
-        bda_hdr: None,
-        bda_decoded: HashMap::new(),
-        bda_pages: HashMap::new(),
     };
 
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).

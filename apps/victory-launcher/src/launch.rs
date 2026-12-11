@@ -13,9 +13,7 @@ use crate::config::{GAME_EXE, Settings};
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_SHADER_LOOP_LIMIT", "1048576"),
     ("VICTORY_VK_RING_VRAM", "1"),
-    ("VICTORY_VK_BDA_RECORDS", "0"),
     ("VICTORY_VK_CBV_SSBO", "1"),
-    ("VICTORY_VK_GPU_DETILE", "0"),
     ("VICTORY_VK_RESIDENCY", "1"),
     ("VICTORY_VK_RES_SHRINK_FRAMES", "20"),
     ("VICTORY_VK_BREADCRUMBS", "0"),
@@ -36,12 +34,10 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_PIPE_EVICT_FRAMES", "1200"),
     ("VICTORY_VK_ALIAS_TARGETS", "1"),
     ("VICTORY_VK_ALIAS_TAKEOVER", "1"),
-    ("VICTORY_VK_ALIAS_READERS_PRIVATE", "0"),
     ("VICTORY_VK_ALIAS_EXCLUDE_HDR", "10"),
     ("VICTORY_VK_CB_TRANSFER", "1"),
     ("VICTORY_VK_FETCH_BATCH", "1"),
     ("VICTORY_VK_PREFETCH_HOT", "1"),
-    ("VICTORY_VK_ASYNC_SUBMIT", "0"),
     ("VICTORY_VK_SYNC_THREADS", "6"),
     ("VICTORY_VK_SWAPCHAIN_IMAGES", "3"),
     ("VICTORY_VK_TEX_SHRINK_SUPERSEDED", "1"),
@@ -58,9 +54,7 @@ pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_ECL_COALESCE_STALL_MS", "20"),
     ("VICTORY_VK_DS_BATCH_NOTIFY", "1"),
     ("VICTORY_VK_DS_PLAIN_VIEW", "1"),
-    ("VICTORY_VK_GPU_BCPACK", "0"),
     ("VICTORY_VK_TEX_RETIRE_SUPERSEDED", "1"),
-    ("VICTORY_VK_ACTIVE_GROW_PCT", "0"),
     ("VICTORY_VK_FINAL_CHUNKS", "1"),
     ("VICTORY_VK_RT_INPLACE", "1"),
     ("VICTORY_VK_RT_REFIT", "1"),
@@ -316,7 +310,6 @@ mod tests {
     #[test]
     fn defaults_are_the_post_wave_20_profile() {
         for (k, v) in [
-            ("VICTORY_VK_GPU_DETILE", "0"),
             ("VICTORY_VK_RES_HIGH", "90"),
             ("VICTORY_VK_RES_LOW", "84"),
             ("VICTORY_VK_ARENA_KEEP_EMPTY", "0"),

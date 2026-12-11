@@ -723,7 +723,6 @@ impl TexCard for FakeCard {
         &self,
         t: &tex::Texture,
         subresources: &[u32],
-        _use_gpu_detile: bool,
         hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         self.probe(true);

@@ -1,5 +1,4 @@
-//! T1.4 (`VICTORY_VK_PRESENT_THREAD=1`, default off; only with
-//! `VICTORY_VK_ASYNC_SUBMIT=0`): `vkQueuePresentKHR` on its own `vk-present`
+//! T1.4 (`VICTORY_VK_PRESENT_THREAD`, on by default): `vkQueuePresentKHR` on its own `vk-present`
 //! thread, so the driver's frame-latency block leaves the title's thread.
 //!
 //! - **Order.** The submitter pushes each flip here under its lock `st`, in
@@ -25,24 +24,16 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// `VICTORY_VK_PRESENT_THREAD=1` and `VICTORY_VK_ASYNC_SUBMIT=0` (with the
-/// async submit thread on, presents already leave the title's thread).
+/// `VICTORY_VK_PRESENT_THREAD` (on by default since the Stage 0 cleanup, runs 2072..2089;
+/// `=0` off).
 pub(crate) fn present_thread_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // On by default (Stage 0 cleanup, runs 2072..2089); `=0` off.
-        let asked = std::env::var("VICTORY_VK_PRESENT_THREAD").map_or(true, |v| v == "1");
-        // The async submit thread is off unless `VICTORY_VK_ASYNC_SUBMIT=1`
-        // (Stage 0 cleanup; `victory-gpu`'s `vkq::async_submit_on`).
-        let sync = !std::env::var("VICTORY_VK_ASYNC_SUBMIT").is_ok_and(|v| v != "0");
-        if asked && sync {
+        let on = std::env::var("VICTORY_VK_PRESENT_THREAD").map_or(true, |v| v == "1");
+        if on {
             tracing::info!("vk: present thread on (VICTORY_VK_PRESENT_THREAD=1)");
-        } else if asked {
-            tracing::info!(
-                "vk: VICTORY_VK_PRESENT_THREAD=1 ignored: only with VICTORY_VK_ASYNC_SUBMIT=0"
-            );
         }
-        asked && sync
+        on
     })
 }
 
