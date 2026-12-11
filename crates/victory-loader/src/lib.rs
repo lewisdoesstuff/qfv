@@ -27,6 +27,7 @@ pub mod after_scripts;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod frame_rate;
 pub mod heap_feed_hook;
 pub mod mips_tex_hooks;
 pub mod prepare;

@@ -147,6 +147,8 @@ pub fn run(
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::frame_rate::apply_asked(image.base(), size) };
         // Streamed textures' engine hooks (VICTORY_VK_MIPS_HOOKS, default on
         // for the 1.0.2.1 build under vk; ported from larp, GPL-3.0): the
         // title's mip streaming and loaded textures served under handles.
