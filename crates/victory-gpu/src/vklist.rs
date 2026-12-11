@@ -1989,7 +1989,13 @@ impl Side {
         let (mut twins, mut pooled) = if opt {
             // Wave 12B: into the side's lists (no allocation a dispatch).
             let mut uses = std::mem::take(scratch_twin);
-            twin_uses_into(&roots[1], std::slice::from_ref(shader), back, &mut uses, true);
+            twin_uses_into(
+                &roots[1],
+                std::slice::from_ref(shader),
+                back,
+                &mut uses,
+                true,
+            );
             uses
         } else {
             twin_uses(&roots[1], std::slice::from_ref(shader), back)
@@ -4570,11 +4576,7 @@ fn table_uav_claim_max() -> u64 {
 /// Wave 12B: each table UAV of `shaders` as (root slot, table dword), each
 /// shader's in its `used` order; with `opt` from its facts (the same list,
 /// found once). A shader with no translation gives none.
-fn each_table_uav(
-    shaders: &[Arc<crate::pipeline::Shader>],
-    opt: bool,
-    mut f: impl FnMut(u8, u32),
-) {
+fn each_table_uav(shaders: &[Arc<crate::pipeline::Shader>], opt: bool, mut f: impl FnMut(u8, u32)) {
     for shader in shaders {
         if opt && let Some(facts) = shader.vk_facts() {
             for &(slot, offset) in facts.table_uavs.iter() {
@@ -4661,15 +4663,10 @@ fn claim_table_uavs_opt(
                 static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             }
             let first = CLAIMS.load(Relaxed) == 0;
-            if let Some((before, after)) =
-                add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1)
-            {
+            if let Some((before, after)) = add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1) {
                 // Past a power of two from 1024 (`before` is then over 0).
                 if after >= 1024 && before.ilog2() != after.ilog2() {
-                    tracing::info!(
-                        count = after,
-                        "vk: table UAV buffers claimed as GPU writes"
-                    );
+                    tracing::info!(count = after, "vk: table UAV buffers claimed as GPU writes");
                 } else if before == 0 {
                     tracing::info!(
                         address = format_args!("{address:#x}"),
@@ -8417,7 +8414,12 @@ mod tests {
 
     // ---- Wave 12B (`VICTORY_VK_RECORD_OPT`, CPU) ---------------------------------------------
 
-    fn used(kind: victory_shader::ResourceType, root: RootType, slot: u8, offset: u32) -> victory_shader::UsedResource {
+    fn used(
+        kind: victory_shader::ResourceType,
+        root: RootType,
+        slot: u8,
+        offset: u32,
+    ) -> victory_shader::UsedResource {
         victory_shader::UsedResource {
             kind,
             root,
@@ -8452,7 +8454,11 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
             ),
-            stage_host(Vec::new(), Vec::new(), vec![victory_shader::emit::SLOT_MEMORY]),
+            stage_host(
+                Vec::new(),
+                Vec::new(),
+                vec![victory_shader::emit::SLOT_MEMORY],
+            ),
             stage_host(Vec::new(), Vec::new(), Vec::new()),
         ];
         let used_list = vec![
@@ -8513,20 +8519,29 @@ mod tests {
         k3.1[0] = 10;
         assert_eq!(c.get(gfx_slot(&k1), &k1), None);
         c.put(gfx_slot(&k1), k1, pipe(1));
-        assert_eq!(c.get(gfx_slot(&k1), &k1).map(|p| p.pipeline), Some(pipe(1).pipeline));
+        assert_eq!(
+            c.get(gfx_slot(&k1), &k1).map(|p| p.pipeline),
+            Some(pipe(1).pipeline)
+        );
         for other in [k2, k3] {
             assert_eq!(c.get(gfx_slot(&other), &other), None, "{other:?}");
         }
         // The same entry under another key: the newer key holds it.
         c.put(gfx_slot(&k1), k2, pipe(2));
         assert_eq!(c.get(gfx_slot(&k1), &k1), None);
-        assert_eq!(c.get(gfx_slot(&k1), &k2).map(|p| p.pipeline), Some(pipe(2).pipeline));
+        assert_eq!(
+            c.get(gfx_slot(&k1), &k2).map(|p| p.pipeline),
+            Some(pipe(2).pipeline)
+        );
         c.clear();
         assert_eq!(c.get(gfx_slot(&k1), &k2), None);
         let mut m: PipeCache<usize> = PipeCache::new();
         for a in (0..64usize).map(|i| 0x7000_0000 + i * 0x340) {
             m.put(pipe_slot(a), a, pipe(a as u64));
-            assert_eq!(m.get(pipe_slot(a), &a).map(|p| p.pipeline), Some(pipe(a as u64).pipeline));
+            assert_eq!(
+                m.get(pipe_slot(a), &a).map(|p| p.pipeline),
+                Some(pipe(a as u64).pipeline)
+            );
         }
         let hits = (0..64usize)
             .map(|i| 0x7000_0000 + i * 0x340)
