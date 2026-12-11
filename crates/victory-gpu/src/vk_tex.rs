@@ -854,6 +854,10 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         let _ = timeout_ns;
         self.reached(e)
     }
+
+    /// vk-w20a: keeps the view cache's safe serial moving when no gate is
+    /// read for a while (`vkdesc::w20a_tick`; the adopt step calls it).
+    fn w20a_tick(&self) {}
 }
 
 /// The real card, over the process's backend.
@@ -1071,7 +1075,12 @@ impl TexCard for BackendTexCard {
         }
     }
     fn submitted(&self) -> GpuEpoch {
-        self.backend.submit.handle().submitted()
+        // vk-w20a: every gate read notes the views made before it.
+        crate::vkdesc::w20a_gate_read(|| self.backend.submit.handle().submitted())
+    }
+    fn w20a_tick(&self) {
+        let h = self.backend.submit.handle();
+        crate::vkdesc::w20a_tick(|| h.submitted(), |e| h.reached(e));
     }
     fn prelude_queued(&self, image: vk::Image) -> bool {
         self.backend.prelude.queued(image)
@@ -1200,7 +1209,11 @@ impl TexCard for BackendTexCard {
             .collect()
     }
     fn reached(&self, e: GpuEpoch) -> bool {
-        self.backend.submit.handle().reached(e)
+        let r = self.backend.submit.handle().reached(e);
+        if r {
+            crate::vkdesc::w20a_reached(e);
+        }
+        r
     }
     fn prepare_views(
         &self,
@@ -1269,11 +1282,16 @@ impl TexCard for BackendTexCard {
         Ok(new)
     }
     fn wait_reached(&self, e: GpuEpoch, timeout_ns: u64) -> bool {
-        self.backend
+        let r = self
+            .backend
             .submit
             .handle()
             .wait_epoch(e, timeout_ns)
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if r {
+            crate::vkdesc::w20a_reached(e);
+        }
+        r
     }
 }
 
@@ -4498,6 +4516,10 @@ impl Textures {
     /// slot's view may be newer than the gate). A title entry point, no
     /// backend lock held.
     pub(crate) fn adopt_step(&self) {
+        // vk-w20a: the safe serial moves on even with no adopt waiting.
+        if let Some(card) = self.card.get() {
+            card.w20a_tick();
+        }
         if !ADOPT_ANY.load(Acquire) {
             return;
         }
@@ -8157,6 +8179,7 @@ fn log_audit(t: &Textures, reason: &str) {
         repointed_slots = tc.repointed_slots,
         "vk re-points, views first (VICTORY_VK_SWAP_VIEWS_FIRST)"
     );
+    crate::vkdesc::w20a_log(reason);
 }
 
 /// The Arcs [`Textures::live_snapshot`] clones under one read lock of a

@@ -2433,6 +2433,19 @@ impl Heap {
     /// caller pins the copies' ranges again (they are now named twice).
     /// `Exhausted` if either run passes the end (nothing copied).
     pub fn copy_slots(&self, dst: u32, src: u32, count: u32) -> Result<Vec<victory_mem::Range>> {
+        self.copy_slots_skip(dst, src, count, &[])
+    }
+
+    /// [`Self::copy_slots`], leaving the destinations `dst + i` for each `i`
+    /// in `skip` (ascending) as they are (vk-w20a: a young view's descriptor
+    /// is not copied over a live slot that shows the same image).
+    pub fn copy_slots_skip(
+        &self,
+        dst: u32,
+        src: u32,
+        count: u32,
+        skip: &[u32],
+    ) -> Result<Vec<victory_mem::Range>> {
         let slots = u64::from(self.slots);
         if u64::from(dst) + u64::from(count) > slots || u64::from(src) + u64::from(count) > slots {
             return Err(Error::Exhausted("descriptor heap slots"));
@@ -2447,6 +2460,9 @@ impl Heap {
         let gpu = self.gpu.is_some();
         let mut held = Vec::new();
         let one = |i: u32| {
+            if !skip.is_empty() && skip.binary_search(&i).is_ok() {
+                return None;
+            }
             let (d, s) = (dst + i, src + i);
             let (a, b) = (s as usize * 2, d as usize * 2);
             let lo = self.shadow[a].load(Ordering::Relaxed);
@@ -3967,7 +3983,7 @@ mod tests {
         // same range, so translated shaders (raw reads) need storage descriptors.
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
-        let heap = Heap::new(dev, 64).unwrap();
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
         let buf = dev.buffer(4096, usage(), host()).unwrap();
         let address = buf.address + 256;
         heap.write_buffer(
@@ -4013,7 +4029,7 @@ mod tests {
         // address's low bits, or the card rounds them away.
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
-        let heap = Heap::new(dev, 64).unwrap();
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
         let buf = dev.buffer(4096, usage(), host()).unwrap();
         for (i, off) in [256u64, 260, 264, 268, 272].into_iter().enumerate() {
             let address = buf.address + off;
@@ -4057,6 +4073,45 @@ mod tests {
             "a store through an image-null slot read as a buffer lost the device"
         );
         assert_eq!(marker, 0xC0FFEE);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-w20a: a copy that skips destinations leaves them (bytes and title
+    /// range) as they were and copies the rest.
+    #[test]
+    fn vk_gpu_a_copy_leaves_the_skipped_destinations_as_they_are() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        let buf = dev.buffer(1 << 12, usage(), host()).unwrap();
+        let base = 0x3_0000_0000u64;
+        for s in 0..16u32 {
+            let d = BufferDesc::Storage {
+                address: buf.address + u64::from(s) * 16,
+                len: 16,
+                writable: false,
+            };
+            heap.write_buffer(dev, s, &d, Some(Range::new(base + u64::from(s) * 16, 16)))
+                .unwrap();
+        }
+        let before: Vec<_> = (8..12).map(|s| heap.slot_bytes(s)).collect();
+        let held = heap.copy_slots_skip(8, 0, 4, &[1, 3]).unwrap();
+        // The two copied destinations give back what they named.
+        assert_eq!(
+            held,
+            vec![Range::new(base + 8 * 16, 16), Range::new(base + 10 * 16, 16)]
+        );
+        assert_eq!(heap.slot_bytes(8), heap.slot_bytes(0));
+        assert_eq!(heap.slot_bytes(10), heap.slot_bytes(2));
+        assert_eq!(heap.slot_bytes(9), before[1], "skipped");
+        assert_eq!(heap.slot_bytes(11), before[3], "skipped");
+        assert_eq!(heap.title_of(9), Some(Range::new(base + 9 * 16, 16)));
+        assert_eq!(heap.title_of(8), Some(Range::new(base, 16)));
+        // No skips: the plain copy.
+        heap.copy_slots_skip(8, 0, 4, &[]).unwrap();
+        assert!((0..4).all(|i| heap.slot_bytes(8 + i) == heap.slot_bytes(i)));
+        dev.free(&buf);
+        heap.destroy(dev);
         k.vvl_check().unwrap();
     }
 

@@ -116,6 +116,44 @@ struct Entry {
     view: vk::ImageView,
     bytes: DescBytes,
     stamp: AtomicU32,
+    /// vk-w20a: the view's birth serial ([`ViewCache::serial_now`]).
+    serial: u64,
+}
+
+/// `VICTORY_VK_W20A_TIC_SAFE` (default on; `=0`: as 55c2d2507): a view is
+/// *young* from its birth until every list submitted before it was made has
+/// finished ([`ViewCache::mark_safe`]); a young view is never written over a
+/// live slot that lists in flight read (`vkdesc`, vk-w20a).
+pub fn w20a_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_W20A_TIC_SAFE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The first 16 bytes of a descriptor as two words (the heap's stride): the
+/// young map's key.
+#[inline]
+fn words16(b: &[u8]) -> (u64, u64) {
+    let mut t = [0u8; 16];
+    let n = b.len().min(16);
+    t[..n].copy_from_slice(&b[..n]);
+    (
+        u64::from_le_bytes(t[..8].try_into().unwrap()),
+        u64::from_le_bytes(t[8..].try_into().unwrap()),
+    )
+}
+
+/// The young map's bound (views made with no gate reached in between).
+const YOUNG_CAP: usize = 1 << 16;
+
+/// What [`ViewCache::get_born`] returns.
+#[derive(Clone, Copy, Debug)]
+pub struct Born {
+    pub view: vk::ImageView,
+    pub bytes: DescBytes,
+    /// This call made the view.
+    pub made: bool,
+    /// The view's birth serial.
+    pub serial: u64,
 }
 
 /// The slots of one image in one index shard. Wave 35: inline single-slot
@@ -520,6 +558,14 @@ pub struct ViewCache {
     /// The device's function table, kept for the retire closures (set when
     /// the first view is made; no view exists before that).
     dev: OnceLock<Arc<ash::Device>>,
+    /// vk-w20a: birth serials given so far (the last view's).
+    births: AtomicU64,
+    /// vk-w20a: every view with a serial at or below this is seen right by
+    /// every list that can still run ([`Self::mark_safe`]).
+    safe: AtomicU64,
+    /// vk-w20a: descriptor bytes of young views (serial above `safe`) and
+    /// their serials, for writers that see only bytes (slot copies).
+    young: Mutex<victory_mem::fxhash::FxHashMap<(u64, u64), u64>>,
 }
 
 // The cache is shared between title threads and the retire queue.
@@ -542,7 +588,104 @@ impl ViewCache {
             taken: AtomicU64::new(0),
             samplers: Mutex::new(HashMap::new()),
             dev: OnceLock::new(),
+            births: AtomicU64::new(0),
+            safe: AtomicU64::new(0),
+            young: Mutex::new(Default::default()),
         }
+    }
+
+    /// vk-w20a: the latest birth serial given. A gate reads it *before* it
+    /// reads the submitted epoch: once that epoch is reached, every view with
+    /// a serial up to it is safe ([`Self::mark_safe`]).
+    #[inline]
+    pub fn serial_now(&self) -> u64 {
+        self.births.load(Ordering::SeqCst)
+    }
+
+    /// vk-w20a: every list submitted before views up to `serial` were made
+    /// has finished: those views are no longer young.
+    pub fn mark_safe(&self, serial: u64) {
+        let prev = self.safe.fetch_max(serial, Ordering::AcqRel);
+        if serial <= prev {
+            return;
+        }
+        let mut y = self.young.lock().unwrap_or_else(|e| e.into_inner());
+        if !y.is_empty() {
+            y.retain(|_, s| *s > serial);
+        }
+    }
+
+    /// vk-w20a: the safe serial ([`Self::mark_safe`]).
+    #[inline]
+    pub fn safe_serial(&self) -> u64 {
+        self.safe.load(Ordering::Acquire)
+    }
+
+    /// vk-w20a: whether a view of birth serial `serial` is young (a list in
+    /// flight may read a texture-header index it reused through its old
+    /// header).
+    #[inline]
+    pub fn is_young(&self, serial: u64) -> bool {
+        serial > self.safe.load(Ordering::Acquire)
+    }
+
+    /// vk-w20a: whether any view is young now.
+    #[inline]
+    pub fn any_young(&self) -> bool {
+        self.births.load(Ordering::Acquire) > self.safe.load(Ordering::Acquire)
+    }
+
+    /// vk-w20a: whether `bytes` (a slot's 16) are a young view's descriptor.
+    pub fn young_bytes(&self, bytes: &[u8]) -> bool {
+        if !self.any_young() {
+            return false;
+        }
+        let k = words16(bytes);
+        let safe = self.safe.load(Ordering::Acquire);
+        self.young
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&k)
+            .is_some_and(|&s| s > safe)
+    }
+
+    /// vk-w20a: a view of `want.image` that is not young and reads as `want`
+    /// does but for its mip range (format, type, swizzle, layers, aspect and
+    /// kind the same; the widest overlap of levels), for a re-point that may
+    /// not write `want`'s young view yet: the slot shows the image now, with
+    /// a level range a frame late. `None`: no such view.
+    pub fn safe_alternative(&self, want: &ViewDesc) -> Option<(vk::ImageView, DescBytes)> {
+        let safe = self.safe.load(Ordering::Acquire);
+        let s = self
+            .shard(want)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys = s.by_image.get(&want.image)?;
+        let lo = want.base_mip;
+        let hi = want.base_mip.saturating_add(want.mips);
+        keys.iter()
+            .filter(|k| {
+                k.view_type == want.view_type
+                    && k.format == want.format
+                    && k.components == want.components
+                    && k.base_layer == want.base_layer
+                    && k.layers == want.layers
+                    && k.aspect == want.aspect
+                    && k.storage == want.storage
+                    && k.twin == want.twin
+                    && k.ring == want.ring
+            })
+            .filter_map(|k| s.views.get(k).map(|e| (k, e)))
+            .filter(|(_, e)| e.serial <= safe)
+            .max_by_key(|(k, _)| {
+                let (a, b) = (k.base_mip.max(lo), k.base_mip.saturating_add(k.mips).min(hi));
+                // The widest overlap; then the nearest base level.
+                (
+                    b.saturating_sub(a),
+                    u32::MAX - k.base_mip.abs_diff(lo),
+                )
+            })
+            .map(|(_, e)| (e.view, e.bytes))
     }
 
     fn shard_for_image(&self, image: vk::Image) -> &RwLock<ViewShard> {
@@ -578,6 +721,13 @@ impl ViewCache {
         key: &ViewDesc,
         frame: u32,
     ) -> Result<(vk::ImageView, DescBytes, bool)> {
+        self.get_born(dev, key, frame)
+            .map(|b| (b.view, b.bytes, b.made))
+    }
+
+    /// [`Self::get_made`] with the view's birth serial (vk-w20a: young while
+    /// [`Self::is_young`]).
+    pub fn get_born(&self, dev: &Device, key: &ViewDesc, frame: u32) -> Result<Born> {
         if key.twin {
             return Err(Error::Unsupported("halves twin views (none needed, U3)"));
         }
@@ -588,11 +738,16 @@ impl ViewCache {
                 if e.stamp.load(Ordering::Relaxed) != frame {
                     e.stamp.store(frame, Ordering::Relaxed);
                 }
-                (e.view, e.bytes)
+                (e.view, e.bytes, e.serial)
             })
         };
-        if let Some((v, b)) = hit {
-            return Ok((v, b, false));
+        if let Some((view, bytes, serial)) = hit {
+            return Ok(Born {
+                view,
+                bytes,
+                made: false,
+                serial,
+            });
         }
 
         // A miss: make the view outside any lock, then insert it. If another
@@ -610,23 +765,49 @@ impl ViewCache {
         let mut s = shard.write().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = s.views.get(key) {
             e.stamp.store(frame, Ordering::Relaxed);
-            let kept = (e.view, e.bytes);
+            let kept = (e.view, e.bytes, e.serial);
             drop(s);
             // SAFETY: ours, never handed out; the kept view stays.
             unsafe { dev.device.destroy_image_view(view, None) };
             // Made just now by another thread: as new as ours.
-            return Ok((kept.0, kept.1, true));
+            return Ok(Born {
+                view: kept.0,
+                bytes: kept.1,
+                made: true,
+                serial: kept.2,
+            });
         }
+        // vk-w20a: given under the shard's write lock, after the view was
+        // made: a gate that read `serial_now` before this is not one this
+        // view may rely on (it reads as young, the safe side).
+        let serial = self.births.fetch_add(1, Ordering::SeqCst) + 1;
         s.views.insert(
             *key,
             Entry {
                 view,
                 bytes,
                 stamp: AtomicU32::new(frame),
+                serial,
             },
         );
         s.by_image.entry(key.image).or_default().push(*key);
-        Ok((view, bytes, true))
+        drop(s);
+        if w20a_on() {
+            let mut y = self.young.lock().unwrap_or_else(|e| e.into_inner());
+            // Bounded if nothing marks views safe (no gate read for long):
+            // the oldest half goes (they read as not young after).
+            if y.len() >= YOUNG_CAP {
+                let keep_above = serial.saturating_sub(YOUNG_CAP as u64 / 2);
+                y.retain(|_, s| *s > keep_above);
+            }
+            y.insert(words16(bytes.as_slice()), serial);
+        }
+        Ok(Born {
+            view,
+            bytes,
+            made: true,
+            serial,
+        })
     }
 
     /// Notes that heap `slot` now names a view of `image`, read as `kind`
@@ -1764,6 +1945,106 @@ mod tests {
         cache.destroy(dev);
         free_image(dev, a);
         k.vvl_check().unwrap();
+    }
+
+    /// vk-w20a: a view is young from its birth until a serial at or past its
+    /// own is marked safe; a hit gives the view's own serial; the safe
+    /// alternative is the safe view of the image with the nearest levels.
+    #[test]
+    fn vk_gpu_w20a_views_are_young_until_marked_safe() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let a = image(dev);
+        let cache = ViewCache::new();
+        let retire = Retire::new();
+        let both = key(a.0);
+        let top = ViewDesc {
+            mips: 1,
+            ..key(a.0)
+        };
+        let low = ViewDesc {
+            base_mip: 1,
+            mips: 1,
+            ..key(a.0)
+        };
+        let b1 = cache.get_born(dev, &both, 0).unwrap();
+        assert!(b1.made);
+        assert_eq!(b1.serial, cache.serial_now());
+        assert!(cache.is_young(b1.serial) && cache.any_young());
+        if w20a_on() {
+            assert!(cache.young_bytes(b1.bytes.as_slice()));
+        }
+        // Nothing is safe yet: no alternative.
+        assert!(cache.safe_alternative(&top).is_none());
+        // A hit gives the same serial.
+        let again = cache.get_born(dev, &both, 1).unwrap();
+        assert!(!again.made);
+        assert_eq!(again.serial, b1.serial);
+        // A gate read now, reached: `both` is safe.
+        let cut = cache.serial_now();
+        cache.mark_safe(cut);
+        assert!(!cache.is_young(b1.serial) && !cache.any_young());
+        assert!(!cache.young_bytes(b1.bytes.as_slice()));
+        // A new view is young; the alternative for it is the safe `both`.
+        let b2 = cache.get_born(dev, &top, 2).unwrap();
+        assert!(b2.made && b2.serial > b1.serial && cache.is_young(b2.serial));
+        assert_eq!(cache.safe_alternative(&top), Some((b1.view, b1.bytes)));
+        // Of two safe views, the one with the wider overlap.
+        cache.mark_safe(cache.serial_now());
+        assert_eq!(cache.safe_alternative(&top), Some((b2.view, b2.bytes)));
+        let b3 = cache.get_born(dev, &low, 3).unwrap();
+        assert!(cache.is_young(b3.serial));
+        assert_eq!(cache.safe_alternative(&low), Some((b1.view, b1.bytes)));
+        // Another kind is no alternative.
+        let storage = ViewDesc {
+            storage: true,
+            ..low
+        };
+        assert!(cache.safe_alternative(&storage).is_none());
+        // An older mark never takes safety back.
+        cache.mark_safe(1);
+        assert!(!cache.is_young(b2.serial) && cache.is_young(b3.serial));
+        cache.forget_image(a.0, &retire, GpuEpoch([1, 0, 0]));
+        retire.run_all();
+        cache.destroy(dev);
+        free_image(dev, a);
+        k.vvl_check().unwrap();
+    }
+
+    /// vk-w20a: the young map's bookkeeping (no device: the map is filled as
+    /// `get_born` fills it).
+    #[test]
+    fn w20a_young_bytes_follow_the_safe_serial() {
+        let cache = ViewCache::new();
+        let d = |n: u8| {
+            let mut b = DescBytes {
+                bytes: [0; 32],
+                len: 4,
+            };
+            b.bytes[0] = n;
+            b
+        };
+        for s in 1..=3u64 {
+            cache.births.store(s, Ordering::SeqCst);
+            cache
+                .young
+                .lock()
+                .unwrap()
+                .insert(words16(d(s as u8).as_slice()), s);
+        }
+        assert!(cache.any_young());
+        assert!((1..=3).all(|s| cache.young_bytes(d(s).as_slice())));
+        assert!(!cache.young_bytes(d(9).as_slice()));
+        // The heap's 16-byte slot of the same descriptor matches.
+        let mut slot = [0u8; 16];
+        slot[0] = 2;
+        assert!(cache.young_bytes(&slot));
+        cache.mark_safe(2);
+        assert!(!cache.young_bytes(d(1).as_slice()) && !cache.young_bytes(d(2).as_slice()));
+        assert!(cache.young_bytes(d(3).as_slice()));
+        assert_eq!(cache.young.lock().unwrap().len(), 1, "safe entries pruned");
+        cache.mark_safe(3);
+        assert!(!cache.any_young() && cache.young.lock().unwrap().is_empty());
     }
 
     fn sampler(compare: Option<vk::CompareOp>, border_rgba: Option<[u32; 4]>) -> SamplerDesc {

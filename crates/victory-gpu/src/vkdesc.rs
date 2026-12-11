@@ -5431,6 +5431,23 @@ fn fill(
     t: Option<&VkTexture>,
     old: &mut Option<Range>,
 ) -> Fill {
+    fill_young(b, slot, view, unordered, t, old, Young::Write, &mut false)
+}
+
+/// [`fill`]; vk-w20a: `young` says what to do when the view to write is
+/// young ([`Young`]); `deferred` is set when it was not written (the caller
+/// queues the key's adopt).
+#[allow(clippy::too_many_arguments)]
+fn fill_young(
+    b: &Backend,
+    slot: u32,
+    view: &View,
+    unordered: bool,
+    t: Option<&VkTexture>,
+    old: &mut Option<Range>,
+    young: Young,
+    deferred: &mut bool,
+) -> Fill {
     let kind = image_kind(unordered);
     let Some(t) = t else {
         null_slot(b, slot, kind, old);
@@ -5464,14 +5481,50 @@ fn fill(
         }
     };
     // (The frame stamp only ages ring views out; an image's is not one.)
-    let bytes = match b.views.get(&b.dev, &looked.view_desc(texture.image), 0) {
-        Ok((_, bytes)) => bytes,
+    let want = looked.view_desc(texture.image);
+    let born = match b.views.get_born(&b.dev, &want, 0) {
+        Ok(born) => born,
         Err(e) => {
             refused(&e);
             null_slot(b, slot, kind, old);
             return Fill::Unsupported;
         }
     };
+    let mut bytes = born.bytes;
+    // vk-w20a: a young view is not written where a list in flight may read
+    // it ([`Young`]).
+    if young != Young::Write && b.views.is_young(born.serial) {
+        let shown = b.views.slot_image(slot).filter(|&(_, k)| k == kind);
+        match young {
+            Young::TitleLive => {
+                if let Some((img, _)) = shown {
+                    *deferred = true;
+                    w20a_count(W20A_FILL_TITLE_DEFERRED);
+                    return Fill::Image(img);
+                }
+            }
+            Young::Repoint => {
+                *deferred = true;
+                match b.views.safe_alternative(&want) {
+                    // The image's newest safe view of this shape: written
+                    // below as the view (another level range for a frame).
+                    Some((_, alt)) => {
+                        w20a_count(W20A_FILL_ALT);
+                        bytes = alt;
+                    }
+                    None => {
+                        w20a_count(W20A_FILL_KEPT);
+                        return match shown {
+                            Some((img, _)) => Fill::Image(img),
+                            // Whatever it holds is no live view (a null).
+                            None => Fill::Pending,
+                        };
+                    }
+                }
+            }
+            Young::Write => {}
+        }
+    }
     // The index first: a slot that named another image moves, so that image's
     // forget cannot null what is stored next.
     b.views.note_slot(texture.image, slot, kind);
@@ -5512,6 +5565,7 @@ fn texture_view_fast(
 ) -> bool {
     slot_audit::start();
     let mut ts = st_now();
+    let w20a = w20a_on();
     let source = texture_source(view);
     ts = st(S_TV_SOURCE, ts);
     // The texture, made on first use, with no lock of ours held.
@@ -5550,8 +5604,16 @@ fn texture_view_fast(
         let res = match look(view_words(view).as_ref(), unordered, &tex.desc)
             .and_then(|l| resident(l, tex.first_level))
         {
-            Ok(l) => match b.views.get_made(&b.dev, &l.view_desc(tex.image), 0) {
-                Ok((_, bytes, made)) => Ok((tex.image, bytes, made)),
+            Ok(l) => match b.views.get_born(&b.dev, &l.view_desc(tex.image), 0) {
+                // vk-w20a: young, not only made by this call (a view another
+                // writer made a moment ago comes back as a hit).
+                Ok(born) => Ok((
+                    tex.image,
+                    born.bytes,
+                    born.made,
+                    born.made || (w20a && b.views.is_young(born.serial)),
+                    born.serial,
+                )),
                 Err(e) => {
                     refused(&e);
                     Err(())
@@ -5567,8 +5629,8 @@ fn texture_view_fast(
     });
     ts = st(S_TV_PRE, ts);
     let mut old = None;
-    // The image and descriptor written on the pre-resolved path.
-    let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes)> = None;
+    // The image, descriptor and birth serial written on the pre-resolved path.
+    let mut wrote: Option<(vk::Image, victory_vk::desc::DescBytes, u64)> = None;
     // vk-w16b: the write was left for a gated re-point (see below).
     let mut deferred = false;
     let (filled, slot_named) = {
@@ -5588,7 +5650,40 @@ fn texture_view_fast(
                 if t.swap_gen() == swaps && t.current_image() == *base_img =>
             {
                 let kind = image_kind(unordered);
+                // vk-w20a: the slot's reverse-map entry names this key (and
+                // kind), and the live view the slot shows (the view index).
+                // (Only for a young view: the common write pays nothing.)
+                let shown = match res {
+                    Ok((_, _, _, true, _))
+                        if w20a
+                            && source.as_ref().is_some_and(|s| {
+                                rev.by_slot
+                                    .get(&slot)
+                                    .is_some_and(|n| n.key == s.key && n.unordered == unordered)
+                            }) =>
+                    {
+                        b.views.slot_image(slot).filter(|&(_, k)| k == kind)
+                    }
+                    _ => None,
+                };
                 match res {
+                    // vk-w20a: a young view (made now or a moment ago, by
+                    // anyone) over a slot that shows a live view of this key
+                    // (this image, or another image of it): the slot keeps
+                    // the view it shows, the key's adopt writes the new one
+                    // once the lists in flight now are done.
+                    Ok((img, _, made, true, _)) if w20a && shown.is_some() => {
+                        let shown_img = shown.map_or(*img, |(i, _)| i);
+                        deferred = true;
+                        SYNC_FRESH_DEFERRED.fetch_add(1, Relaxed);
+                        if !*made {
+                            w20a_count(W20A_TITLE_DEFERRED);
+                        }
+                        if shown_img != *img {
+                            w20a_count(W20A_TITLE_OTHER_IMAGE);
+                        }
+                        Fill::Image(shown_img)
+                    }
                     // vk-w16b (run 2066: ~250 a second, after the mips
                     // worker's re-points were gated): the title rewrote a slot
                     // that shows a view of this same image (the same key and
@@ -5602,7 +5697,7 @@ fn texture_view_fast(
                     // is re-pointed once the lists in flight are done
                     // (`vk_tex::queue_adopt`): a lag of a frame or so, of a
                     // view of the same image.
-                    Ok((img, _, true))
+                    Ok((img, _, true, _, _))
                         if crate::vk_tex::swap_views_first_on()
                             && source.as_ref().is_some_and(|s| {
                                 rev.by_slot.get(&slot).is_some_and(|n| {
@@ -5622,7 +5717,14 @@ fn texture_view_fast(
                         SYNC_FRESH_DEFERRED.fetch_add(1, Relaxed);
                         Fill::Image(*img)
                     }
-                    Ok((img, bytes, made)) => {
+                    Ok((img, bytes, made, young, serial)) => {
+                        // vk-w20a: a young view into a slot that shows no live
+                        // view of this key (a null, another key's view): the
+                        // title's own order (no list in flight reads a slot
+                        // the title gives another texture). Counted.
+                        if w20a && *young {
+                            w20a_count(W20A_TITLE_WRITTEN);
+                        }
                         // vk-w16b: the title rewrote a slot that showed this
                         // key's texture (another image of it) with a view made
                         // just now: counted, not gated.
@@ -5643,7 +5745,7 @@ fn texture_view_fast(
                         match written {
                             Ok(o) => {
                                 old = o;
-                                wrote = Some((*img, *bytes));
+                                wrote = Some((*img, *bytes, *serial));
                                 Fill::Image(*img)
                             }
                             Err(e) => {
@@ -5659,7 +5761,32 @@ fn texture_view_fast(
                     }
                 }
             }
-            _ => fill(b, slot, view, unordered, texture.as_deref(), &mut old),
+            // A swap between the pre-resolve and here (or no texture): the
+            // current image, as before. vk-w20a: a young view over a live
+            // view of this key waits for the adopt, as above.
+            _ => {
+                let same_key = w20a
+                    && source.as_ref().is_some_and(|s| {
+                        rev.by_slot
+                            .get(&slot)
+                            .is_some_and(|n| n.key == s.key && n.unordered == unordered)
+                    });
+                let young = if same_key {
+                    Young::TitleLive
+                } else {
+                    Young::Write
+                };
+                fill_young(
+                    b,
+                    slot,
+                    view,
+                    unordered,
+                    texture.as_deref(),
+                    &mut old,
+                    young,
+                    &mut deferred,
+                )
+            }
         };
         let texture_id = texture.as_ref().map_or(0, |t| t.id());
         let slot_named = name_texture_slot(
@@ -5692,7 +5819,17 @@ fn texture_view_fast(
         repoint(s.key, t);
     }
     st(S_TV_FINISH, ts);
-    if let (Some(out), Some((image, bytes)), Some(t), Some(s), false) =
+    // vk-w20a: a young view is not kept for XLAT-2 (its hits write without
+    // this function's checks); the next write of the record after the view
+    // is safe keeps it.
+    let wrote = match wrote {
+        Some((_, _, serial)) if w20a && b.views.is_young(serial) => {
+            w20a_count(W20A_XLAT_REFUSED);
+            None
+        }
+        w => w,
+    };
+    if let (Some(out), Some((image, bytes, _)), Some(t), Some(s), false) =
         (out, wrote, texture.as_deref(), source.as_ref(), twinned)
         && let TexKey::Resource(resource) = s.key
         && matches!(view, View::Shader(..) | View::Unordered(..))
@@ -5881,15 +6018,21 @@ pub(crate) fn prepare_views(
     });
     descs.dedup();
     let mut made = 0;
+    // vk-w20a: views another writer made a moment ago are as new as ours:
+    // the caller's gate must come after them too.
+    let mut young = 0;
+    let w20a = w20a_on();
     for d in &descs {
-        if let Ok((_, _, true)) = b.views.get_made(&b.dev, d, 0) {
-            made += 1;
+        match b.views.get_born(&b.dev, d, 0) {
+            Ok(born) if born.made => made += 1,
+            Ok(born) if w20a && b.views.is_young(born.serial) => young += 1,
+            _ => {}
         }
     }
     if made > 0 {
         PREPARED_VIEWS.fetch_add(made as u64, Relaxed);
     }
-    made
+    made + young
 }
 
 /// Views [`prepare_views`] made ahead of a re-point.
@@ -5907,6 +6050,205 @@ pub(crate) static SYNC_FRESH_LIVE: AtomicU64 = AtomicU64::new(0);
 /// a view of the same image, left for the key's gated re-point (the slot
 /// keeps its view until the lists in flight are done).
 pub(crate) static SYNC_FRESH_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+// ---- vk-w20a: young views ----------------------------------------------
+//
+// Run 2081 (on Wave 16B) still lost the device the same way: a 4 MiB arena
+// block read 9 s after it was freed, through a texture header that a slot's
+// new view had inherited. The rule the earlier waves enforce for the paths
+// they named ("a view made after a list was submitted is not written into a
+// slot that list reads", `prepare_views`) is enforced here for every writer
+// of a live slot, by what a view *is*, not by who made it:
+//
+// - A view is young from its birth (`ViewCache::serial_now` / `Born::serial`)
+//   until a gate read after it (`TexCard::submitted`, which notes the serial
+//   first: [`w20a_gate_read`]) is reached ([`w20a_reached`]). Wave 16B keyed
+//   its title deferral on "this call made the view": a view another thread
+//   (or `prepare_views` of an adopt, or the mips worker) had made a moment
+//   before came back as a hit and went straight into a live slot.
+// - The title's own writes ([`texture_view_fast`], XLAT-2's
+//   [`tex_xlat_apply`], the swap-raced `fill`) of a young view into a slot
+//   that shows a live view of the same key keep the shown view and leave the
+//   new one to the key's gated adopt (as Wave 16B did for made views of the
+//   same image).
+// - Slot copies ([`copy_views`]) of a young view's descriptor over a slot
+//   that shows the same image leave that destination for the adopt.
+// - Re-points (`repoint` -> `fill`) never write a young view: they write the
+//   image's newest safe view of the same shape (`ViewCache::safe_alternative`:
+//   another level range for a frame), or keep what the slot shows, and queue
+//   the key's adopt.
+// `VICTORY_VK_W20A_TIC_SAFE=0` restores 55c2d2507 (Wave 16B's rule).
+
+/// `[title_young_deferred, title_young_other_image, title_young_written,
+/// xlat_young_not_kept, copy_young_deferred, fill_young_alt, fill_young_kept,
+/// fill_young_title_deferred, repoint_requeued, gate_pairs_reached]`.
+pub(crate) static W20A_COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+const W20A_TITLE_DEFERRED: usize = 0;
+const W20A_TITLE_OTHER_IMAGE: usize = 1;
+const W20A_TITLE_WRITTEN: usize = 2;
+const W20A_XLAT_REFUSED: usize = 3;
+const W20A_COPY_DEFERRED: usize = 4;
+const W20A_FILL_ALT: usize = 5;
+const W20A_FILL_KEPT: usize = 6;
+const W20A_FILL_TITLE_DEFERRED: usize = 7;
+const W20A_REPOINT_REQUEUED: usize = 8;
+const W20A_PAIRS_REACHED: usize = 9;
+
+#[inline]
+fn w20a_count(i: usize) {
+    W20A_COUNTS[i].fetch_add(1, Relaxed);
+}
+
+/// Whether vk-w20a's rule is on (and views first, which its deferrals use).
+#[inline]
+pub(crate) fn w20a_on() -> bool {
+    victory_vk::desc::cache::w20a_on() && crate::vk_tex::swap_views_first_on()
+}
+
+/// Gates read and not reached yet: (the latest birth serial before the read,
+/// the epoch read).
+struct W20aGates {
+    pairs: Vec<(u64, victory_mem::GpuEpoch)>,
+    last_push: Option<std::time::Instant>,
+}
+
+static W20A_GATES: Mutex<W20aGates> = Mutex::new(W20aGates {
+    pairs: Vec::new(),
+    last_push: None,
+});
+
+/// At most this many gates kept (a full list takes no more until one is
+/// reached: later views stay young a little longer).
+const W20A_MAX_PAIRS: usize = 64;
+
+fn w20a_gates() -> MutexGuard<'static, W20aGates> {
+    W20A_GATES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// vk-w20a: a gate read. `read` is the submitter's `submitted()`; the view
+/// cache's birth serial is read first, so once the epoch is reached every
+/// view up to that serial is safe.
+pub(crate) fn w20a_gate_read(
+    read: impl FnOnce() -> victory_mem::GpuEpoch,
+) -> victory_mem::GpuEpoch {
+    let Some(b) = active().filter(|_| w20a_on()) else {
+        return read();
+    };
+    let cut = b.views.serial_now();
+    let e = read();
+    if cut > b.views.safe_serial() {
+        let mut g = w20a_gates();
+        let full = g.pairs.len() >= W20A_MAX_PAIRS;
+        match g.pairs.iter_mut().find(|(_, pe)| *pe == e) {
+            Some(p) => p.0 = p.0.max(cut),
+            None if !full => g.pairs.push((cut, e)),
+            None => {}
+        }
+        g.last_push = Some(std::time::Instant::now());
+    }
+    e
+}
+
+/// vk-w20a: every queue has reached `e`: the gates it covers make their
+/// views safe.
+pub(crate) fn w20a_reached(e: victory_mem::GpuEpoch) {
+    let Some(b) = active().filter(|_| w20a_on()) else {
+        return;
+    };
+    let best = {
+        let mut g = w20a_gates();
+        if g.pairs.is_empty() {
+            return;
+        }
+        let mut best = 0u64;
+        g.pairs.retain(|(s, pe)| {
+            if pe.passed(&e) {
+                best = best.max(*s);
+                false
+            } else {
+                true
+            }
+        });
+        best
+    };
+    if best > 0 {
+        W20A_COUNTS[W20A_PAIRS_REACHED].fetch_add(1, Relaxed);
+        b.views.mark_safe(best);
+    }
+}
+
+/// vk-w20a: the adopt step's tick: the oldest gate checked, and a new one
+/// read when views are young and none was read in the last millisecond.
+pub(crate) fn w20a_tick(
+    read: impl FnOnce() -> victory_mem::GpuEpoch,
+    reached: impl Fn(victory_mem::GpuEpoch) -> bool,
+) {
+    let Some(b) = active().filter(|_| w20a_on()) else {
+        return;
+    };
+    if !b.views.any_young() {
+        return;
+    }
+    let (oldest, stale) = {
+        let g = w20a_gates();
+        (
+            g.pairs.first().map(|p| p.1),
+            g.last_push
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(1)),
+        )
+    };
+    if let Some(e) = oldest
+        && reached(e)
+    {
+        w20a_reached(e);
+    }
+    if stale {
+        w20a_gate_read(read);
+    }
+}
+
+/// vk-w20a: the periodic line (with the views-first one).
+pub(crate) fn w20a_log(reason: &str) {
+    let c = |i: usize| W20A_COUNTS[i].load(Relaxed);
+    let (serial, safe, pairs) = match active() {
+        Some(b) => (
+            b.views.serial_now(),
+            b.views.safe_serial(),
+            w20a_gates().pairs.len(),
+        ),
+        None => (0, 0, 0),
+    };
+    tracing::info!(
+        reason,
+        on = w20a_on(),
+        title_young_deferred = c(W20A_TITLE_DEFERRED),
+        title_young_other_image = c(W20A_TITLE_OTHER_IMAGE),
+        title_young_written = c(W20A_TITLE_WRITTEN),
+        xlat_young_not_kept = c(W20A_XLAT_REFUSED),
+        copy_young_deferred = c(W20A_COPY_DEFERRED),
+        fill_young_alt = c(W20A_FILL_ALT),
+        fill_young_kept = c(W20A_FILL_KEPT),
+        fill_young_title_deferred = c(W20A_FILL_TITLE_DEFERRED),
+        repoint_requeued = c(W20A_REPOINT_REQUEUED),
+        gates_reached = c(W20A_PAIRS_REACHED),
+        gates_waiting = pairs,
+        views_born = serial,
+        views_young = serial.saturating_sub(safe),
+        "vk w20a young views (VICTORY_VK_W20A_TIC_SAFE): never written over a live slot lists in flight read"
+    );
+}
+
+/// vk-w20a: what `fill` does with a young view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Young {
+    /// Writes it (the old rule).
+    Write,
+    /// A title write: keeps the view the slot shows when it shows a live
+    /// view (the caller checked the slot names the same key).
+    TitleLive,
+    /// A re-point: never writes it.
+    Repoint,
+}
 
 /// The texture of `key` is now `t` (WP-20b's grow and shrink: the same
 /// texture on another image; also a texture made after slots named it): every
@@ -5926,6 +6268,8 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let mut old = Vec::new();
     let mut rewritten = 0u64;
     let mut moved = false;
+    let w20a = w20a_on();
+    let mut requeue = false;
     // Hold every reverse-map shard that may name the key at once, in
     // canonical order, so a concurrent `copy_slots(to, from)` cannot copy an
     // old descriptor from a higher shard into a lower shard that `repoint`
@@ -5952,7 +6296,19 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
                 continue;
             };
             let mut o = None;
-            let filled = fill(b, slot, &n.view, n.unordered, Some(t), &mut o);
+            // vk-w20a: never a young view ([`Young::Repoint`]).
+            let mut kept = false;
+            let filled = fill_young(
+                b,
+                slot,
+                &n.view,
+                n.unordered,
+                Some(t),
+                &mut o,
+                if w20a { Young::Repoint } else { Young::Write },
+                &mut kept,
+            );
+            requeue |= kept;
             old.extend(o);
             rev.set(
                 slot,
@@ -5973,6 +6329,18 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
         }
     }
     drop(all_shards);
+    // vk-w20a: a slot that waits for a young view: the key's adopt writes it
+    // once a gate read after the view is reached (the texture of the key,
+    // if it is still `t`).
+    if requeue {
+        w20a_count(W20A_REPOINT_REQUEUED);
+        if let Some(arc) = crate::vk_tex::global()
+            .lookup(&key)
+            .filter(|a| a.id() == t.id())
+        {
+            crate::vk_tex::queue_adopt(key, &arc);
+        }
+    }
     if rewritten == 0 {
         return;
     }
@@ -6820,11 +7188,38 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     sc.noted.resize(n, None);
     // vk-fix-slot-audit: a retire running beside the copy ([`copy_retire_check`]).
     let gen0 = b.views.take_gen();
+    // vk-w20a: destinations left as they are (a young view's descriptor over
+    // a live view of the same image), and the keys whose adopts write them.
+    let mut skip: Vec<u32> = Vec::new();
+    let mut adopt_keys: Vec<TexKey> = Vec::new();
+    let w20a = w20a_on() && b.views.any_young();
     if let Some(shards) = texture_map.as_mut() {
         copy_sharded_into(shards, to, from, count_, sc);
         let noted_image = &mut sc.noted;
         for op in sc.effects.drain(..) {
             match op {
+                IndexOp::Note(image, slot, kind)
+                    if w20a
+                        && slot >= to
+                        && (slot - to) < count_
+                        && b.views.slot_image(slot) == Some((image, kind))
+                        && copy_young(b, from + (slot - to), slot) =>
+                {
+                    // The destination shows a live view of this image: it
+                    // keeps it (its index entry is this image already), and
+                    // the key's adopt writes the copied record's view once
+                    // the lists in flight now are done (the reverse map took
+                    // the record).
+                    skip.push(slot - to);
+                    noted_image[(slot - to) as usize] = Some(image);
+                    if let Some(n) = shards[rev_shard_of(slot)]
+                        .as_deref()
+                        .and_then(|r| r.by_slot.get(&slot))
+                    {
+                        adopt_keys.push(n.key);
+                    }
+                    w20a_count(W20A_COPY_DEFERRED);
+                }
                 IndexOp::Note(image, slot, kind) => {
                     // An image a retire has taken out of the index (the
                     // reverse map never forgets a retired image: the slot
@@ -6848,7 +7243,8 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
             }
         }
     }
-    let Ok(old) = b.heap.copy_slots(to, from, count_) else {
+    skip.sort_unstable();
+    let Ok(old) = b.heap.copy_slots_skip(to, from, count_, &skip) else {
         return false;
     };
     let noted_image = &mut sc.noted;
@@ -6894,6 +7290,22 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         t.slots[second + i].seen.store(s, Relaxed);
     }
     drop(texture_map);
+    // vk-w20a: the destinations left for their keys' adopts.
+    if !adopt_keys.is_empty() {
+        adopt_keys.sort_unstable_by_key(|k| {
+            use std::hash::{Hash, Hasher};
+            let mut h = victory_mem::fxhash::FxHasher::default();
+            k.hash(&mut h);
+            h.finish()
+        });
+        adopt_keys.dedup();
+        let table = crate::vk_tex::global();
+        for key in adopt_keys {
+            if let Some(tex) = table.lookup(&key) {
+                crate::vk_tex::queue_adopt(key, &tex);
+            }
+        }
+    }
     if touch_accel {
         crate::vkrt::copy_slots(to, from, count_);
     }
@@ -6921,6 +7333,16 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     }
     count(COPIED_SLOTS, u64::from(count_));
     true
+}
+
+/// vk-w20a: whether the copy's source slot `src` holds a young view's
+/// descriptor that differs from what `dst` holds (the same bytes are no
+/// change).
+fn copy_young(b: &Backend, src: u32, dst: u32) -> bool {
+    let Some(s) = b.heap.slot_bytes(src) else {
+        return false;
+    };
+    b.views.young_bytes(&s) && b.heap.slot_bytes(dst) != Some(s)
 }
 
 /// vk-fix-slot-audit: copies whose destination's image was being retired
