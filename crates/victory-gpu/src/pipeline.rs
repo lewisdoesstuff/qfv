@@ -1013,6 +1013,8 @@ pub(crate) fn library_dir() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
+pub mod cache_dir;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod library;

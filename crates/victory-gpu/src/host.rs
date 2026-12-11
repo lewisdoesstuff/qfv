@@ -17,6 +17,10 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR};
 
+pub(crate) use crate::frame_line::{
+    CARD_CLOCK_US, COPY_BACK, PREPARING, SUBMISSION_US, card_clock_us, submission_us,
+};
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -407,57 +411,6 @@ thread_local! {
     static DATA_OWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
-static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-/// Adds to [`SUBMISSION_US`] and to the frame log's totals.
-fn submission_us(i: usize, us: u64) {
-    SUBMISSION_US[i].fetch_add(us, Ordering::Relaxed);
-    crate::framelog::add(
-        [
-            crate::framelog::T::PrepareUs,
-            crate::framelog::T::CardWaitUs,
-        ][i],
-        us,
-    );
-    if i == 0 {
-        crate::framelog::add(crate::framelog::T::Submissions, 1);
-    }
-}
-
-/// What the vk side feeds the frame line, the stats overlay's `PREP` and
-/// `WAIT` and qtop (the D3D12 host's submission feeds the same totals):
-/// `i` 0 is microseconds the title's thread spent preparing submissions
-/// (`ExecuteCommandLists` on the vk path), 1 microseconds the presenting
-/// thread stood waiting for the card (also the card's clock's "stood
-/// waiting"). Atomic adds only.
-#[cfg(feature = "vk")]
-pub(crate) fn vk_submission_us(i: usize, us: u64) {
-    submission_us(i, us);
-    if i == 1 {
-        card_clock_us(2, us);
-    }
-}
-
-/// Books what the vk side's card clock has counted since the last call into
-/// [`CARD_CLOCK_US`] and the frame log (`CardIdleUs`: the stats overlay's
-/// `GPU % BUSY`, the frame line's card clock, qtop's "GPU q"). Called by
-/// the stats sampler and the frame line; whoever comes first books it.
-#[cfg(feature = "vk")]
-pub(crate) fn vk_card_idle_sync() {
-    static BOOKED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = victory_vk::submit::card_idle_ns() / 1000;
-    let before = BOOKED_US.fetch_max(now, Ordering::Relaxed);
-    if now > before {
-        card_clock_us(0, now - before);
-    }
-}
-
 /// Adds to [`PREPARING`]'s copies (time, bytes) and to the frame log's totals.
 fn preparing(i: usize, n: u64) {
     PREPARING[i].fetch_add(n, Ordering::Relaxed);
@@ -478,38 +431,6 @@ fn copy_back(i: usize, n: u64) {
         n,
     );
 }
-
-/// Adds to [`CARD_CLOCK_US`] and, for the card's idle times, to the frame
-/// log's totals.
-fn card_clock_us(i: usize, us: u64) {
-    CARD_CLOCK_US[i].fetch_add(us, Ordering::Relaxed);
-    match i {
-        0 => crate::framelog::add(crate::framelog::T::CardIdleUs, us),
-        1 => crate::framelog::add(crate::framelog::T::CardIdleBehindUs, us),
-        _ => {}
-    }
-}
-
-/// After submissions: shader-written ranges compared and copied back into
-/// title memory (microseconds, bytes that differed), since the last
-/// frame-rate line.
-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-/// The card's clock, for the frame line of every run, in microseconds since
-/// the last one: how long the card had nothing of ours queued; how much of
-/// that while the thread that holds the submission lock was working (the
-/// card idle behind us: preparing and copying back are done with the card
-/// standing); and how long that thread stood waiting for the card.
-///
-/// Every send of lists to the queue is followed by a signal on a fence of
-/// the clock's own ([`Host::card_sent`]). A thread of the clock waits for
-/// the newest signal and notes the moment the card reached it with nothing
-/// newer sent; the next send ends that idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -605,15 +526,6 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
 }
-
-/// Of the preparing: title memory copies (microseconds, bytes) and texture
-/// refreshes (microseconds, bytes hashed), since the last frame-rate line.
-pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -718,8 +630,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// The host's widest wave as given to the translator
 /// (`victory_shader::emit::set_host_max_wave`; 0 until the device is made),
 /// for a translator DLL, which keeps its own copy (`crate::reload`).
-pub(crate) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+pub(crate) use crate::backend::HOST_MAX_WAVE;
 
 pub(crate) fn host() -> Option<&'static Host> {
     crate::gate::card("host()");

@@ -172,10 +172,7 @@ pub fn compute_key(hash: &str) -> String {
     key.finalize().to_hex()[..32].to_owned()
 }
 
-/// The 16 hex digits a container is named by in the logs and records.
-pub fn container_hash(container: &[u8]) -> String {
-    blake3::hash(container).to_hex()[..16].to_owned()
-}
+pub use super::cache_dir::container_hash;
 
 /// What `victory warm` will make.
 pub struct Plan {

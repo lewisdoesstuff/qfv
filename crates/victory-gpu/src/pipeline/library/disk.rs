@@ -596,22 +596,7 @@ fn finish(written: Written, tmp: &Path) -> io::Result<usize> {
     }
 }
 
-/// Writes `bytes` to a temporary file of its own beside `path`, then
-/// renames it over `path`: a reader never sees a part, and two writers
-/// never share a temporary file. Only for files read whole, never mapped.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
+pub(crate) use crate::pipeline::cache_dir::write_atomically;
 
 #[cfg(test)]
 mod rejected_tests {

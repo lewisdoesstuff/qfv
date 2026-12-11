@@ -493,7 +493,7 @@ pub(crate) fn name_for_directory(table: &AddrTable, addresses: &[u64]) {
     }
     let mut add = written_windows(table, addresses);
     for &a in addresses {
-        if let Some((s, len)) = crate::shadow::extent(a) {
+        if let Some((s, len)) = crate::title_buffers::extent(a) {
             add.push(Range {
                 start: s,
                 end: s + len,

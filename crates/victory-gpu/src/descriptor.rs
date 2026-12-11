@@ -11,6 +11,10 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+mod buffer_view;
+#[cfg(windows)]
+pub(crate) use buffer_view::buffer_range;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 mod sync_thread;
@@ -3199,7 +3203,10 @@ fn record(handle: u64, view: View) {
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     // `VICTORY_RECORD_BUFFERS=1`: a buffer view's bytes and stride, inline.
     let inline = (victory_shader::emit::record_buffers_on() && !sampler)
-        .then(|| host::buffer_range(&view).map(|r| (r, host::buffer_stride(&view).unwrap_or(0))))
+        .then(|| {
+            buffer_view::buffer_range(&view)
+                .map(|r| (r, buffer_view::buffer_stride(&view).unwrap_or(0)))
+        })
         .flatten();
     // `VICTORY_RECORD_TEXTURES=1` (stage 2b): a texture view's host heap
     // entry, its index in dword 3 (0: none, null).

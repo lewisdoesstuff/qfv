@@ -575,6 +575,10 @@ mod sync_join;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
 #[cfg(windows)]
 mod fpsbox;
+#[cfg(windows)]
+mod frame_line;
+#[cfg(windows)]
+mod title_buffers;
 // `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
 pub mod frame;
 /// `VICTORY_VK_FRAME_TRACE=1`: every frame's length and the long ones' parts.

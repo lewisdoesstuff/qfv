@@ -85,13 +85,11 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    super::cache_dir::use_pipeline_cache(dir.clone());
     let _ = DIR.set(dir);
 }
 
-/// The folder set with [`use_pipeline_cache`].
-pub(crate) fn dir() -> Option<&'static Path> {
-    DIR.get().map(PathBuf::as_path)
-}
+pub(crate) use super::cache_dir::dir;
 
 /// Host pipelines created, loaded from the library (from a shard or the old
 /// single file), loaded from the old file and stored into their shard, and

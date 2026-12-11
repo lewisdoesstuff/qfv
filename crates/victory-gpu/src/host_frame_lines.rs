@@ -134,8 +134,6 @@ impl Meter {
         crate::memory_second::line();
         #[cfg(feature = "diagnostics")]
         crate::card_time::line(frames);
-        #[cfg(feature = "vk")]
-        vk_card_idle_sync();
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::plaincopy::line(frames);
@@ -580,17 +578,4 @@ impl Meter {
                 });
         });
     }
-}
-
-/// The vk backend's meter: the same [`Meter`] the D3D12 presenter has (its
-/// frame line and caption), fed by the presents of `vklist::flip`.
-static VK_METER: Mutex<Option<Meter>> = Mutex::new(None);
-
-/// Counts a frame the vk backend presented into the window `hwnd` (its
-/// handle as an integer); the frame line and the caption follow once a second.
-pub(crate) fn vk_presented(hwnd: isize) {
-    let mut meter = VK_METER.lock().unwrap_or_else(|e| e.into_inner());
-    meter
-        .get_or_insert_with(Meter::new)
-        .frame(HWND(hwnd as *mut _));
 }

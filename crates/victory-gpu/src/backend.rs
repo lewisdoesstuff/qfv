@@ -80,6 +80,12 @@ pub fn on_vk_engine(f: EngineHook) {
     ENGINE_HOOKS_PENDING.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// The host's widest wave as given to the translator
+/// (`victory_shader::emit::set_host_max_wave`; 0 until the backend is made),
+/// for a translator DLL, which keeps its own copy (`crate::reload`).
+pub(crate) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
 /// The translator's host wave under vk: the card's widest subgroup, as the
 /// D3D12 host gives `WaveLaneCountMax` when it makes its device (which never
 /// happens under vk). Without it the translator's host wave is 0 and console
@@ -133,8 +139,7 @@ fn set_host_wave(b: &victory_vk::backend::Backend) {
             "vk: the translator's host vendor (bare FMax/FMin only with float controls)"
         );
     }
-    #[cfg(windows)]
-    crate::host::HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+    HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
         lanes,
         "vk: the translator's host wave (the card's widest subgroup)"
@@ -172,7 +177,7 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
                     std::thread::available_parallelism().map_or(8, |n| n.get().saturating_sub(2).max(4))
                 }),
             // Beside the D3D12 pipeline library, never in %TEMP%.
-            cache_dir: crate::pipeline::library::dir()
+            cache_dir: crate::pipeline::cache_dir::dir()
                 .map(|d| d.join("vk"))
                 .unwrap_or_else(|| std::path::PathBuf::from("victory-vk-cache")),
             staging_slab: 64 << 20,

@@ -4480,9 +4480,7 @@ impl Args<'_> {
                                 crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11 => {
                                     Some(u64::from(d[4]) | (u64::from(d[5]) << 32))
                                 }
-                                other => {
-                                    crate::descriptor::host::buffer_range(other).map(|(a, _)| a)
-                                }
+                                other => crate::descriptor::buffer_range(other).map(|(a, _)| a),
                             }
                         })
                         .unwrap_or(0);
@@ -4597,7 +4595,7 @@ impl Args<'_> {
         let (at, room) = (r.address - bias, r.room + bias);
         // The title buffer holding the view, asked once for all three uses
         // below (they asked the tables up to three times a view).
-        let extent = crate::shadow::extent(address);
+        let extent = crate::title_buffers::extent(address);
         // A root view has no size: D3D12 takes all that is left of the
         // title's buffer (`draw::root_view`); the home's end (r.room) can be
         // GiBs of the title's CPU data, claimed as GPU writes for a UAV and
@@ -6673,7 +6671,7 @@ mod tests {
             return;
         }
         backend();
-        let lanes = crate::host::HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+        let lanes = crate::backend::HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
         assert!(lanes == 32 || lanes == 64, "host wave {lanes}");
     }
 
