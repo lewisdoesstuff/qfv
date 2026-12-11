@@ -20,6 +20,17 @@
 //! is "bound as a writable depth target or cleared since", read at record
 //! time (lists recorded at once may interleave); a dropped twin's copy
 //! buffer is freed 16 frames later.
+//!
+//! Wave 17A (`VICTORY_VK_W17A_OPT`, on; `=0` the above exactly): run 2065
+//! moved 23-31 GB / 10 s through the buffers, almost all D16 shadow maps
+//! (1 mip, 1-6 layers) under `CS_ShadowRenderTiledCascadesAlphaCB`. Now
+//! staleness is kept per subresource ([`sub_mask`]: a depth target marks
+//! its view's layers and mip, a clear the same), a dispatch copies into
+//! the twin only the stale subresources of the views it writes and back
+//! only those views' subresources, and a list keeps the twin's writes
+//! there across its later dispatches that write the same twin (copied back
+//! once, before anything else that could touch the depth texture, and at
+//! Close: `vklist::Side::flush_twins`).
 
 use super::*;
 
@@ -51,11 +62,86 @@ pub(crate) const C_READBACK_BYTES: usize = 7;
 pub(crate) const C_UPLOAD: usize = 8;
 pub(crate) const C_UPLOAD_BYTES: usize = 9;
 
+/// Wave 17A (`VICTORY_VK_W17A_OPT`): the twins' traffic per 10 s, logged on
+/// the [`log_copy_sites`] line: bytes through the buffer into the twins and
+/// back (each counted once, as `C_TWIN_BYTES`), copies into a twin not made
+/// (its view's subresources were not stale, or the twin held this list's
+/// newer writes, or the texture was discarded in the list), copies back
+/// deferred into a later one of the same list, copies back dropped (the
+/// texture was discarded before them), bytes the scoping to the views'
+/// subresources left out (against whole-texture copies), and deferred
+/// copies back made at a flush.
+pub(crate) static TWIN17: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) const T_INTO_BYTES: usize = 0;
+pub(crate) const T_BACK_BYTES: usize = 1;
+pub(crate) const T_INTO_SKIPPED: usize = 2;
+pub(crate) const T_BACK_DEFERRED: usize = 3;
+pub(crate) const T_BACK_DROPPED: usize = 4;
+pub(crate) const T_SCOPED_SAVED: usize = 5;
+pub(crate) const T_FLUSHED: usize = 6;
+/// Of [`T_FLUSHED`]: made by a dispatch that may read the depth texture
+/// (`vklist::twins_settle`), not by another call or Close.
+pub(crate) const T_FLUSH_SETTLE: usize = 7;
+
+/// Wave 17A: a bit per (layer, mip) subresource, `layer * mips + mip`;
+/// a texture of more than 64 subresources has one bit for all of them
+/// (every subresource is in every mask, as whole-texture copies were).
+pub(crate) const ALL_SUBS: u64 = u64::MAX;
+
+/// Wave 17A: the [`ALL_SUBS`]-style mask of mips `base_mip..base_mip+mips`
+/// of layers `base_layer..base_layer+layers` of a texture of `tex_mips`
+/// mips and `tex_layers` layers (counts past the texture are cut).
+pub(crate) fn sub_mask(
+    tex_mips: u32,
+    tex_layers: u32,
+    base_mip: u32,
+    mips: u32,
+    base_layer: u32,
+    layers: u32,
+) -> u64 {
+    let (tm, tl) = (tex_mips.max(1), tex_layers.max(1));
+    if u64::from(tm) * u64::from(tl) > 64 {
+        return ALL_SUBS;
+    }
+    let mut m = 0u64;
+    let mip_end = base_mip.saturating_add(mips).min(tm);
+    let layer_end = base_layer.saturating_add(layers).min(tl);
+    for layer in base_layer.min(tl)..layer_end {
+        for mip in base_mip.min(tm)..mip_end {
+            m |= 1u64 << (layer * tm + mip);
+        }
+    }
+    m
+}
+
+/// Wave 17A: whether subresource (`layer`, `mip`) of a texture of
+/// `tex_mips` mips and `tex_layers` layers is in `mask` ([`sub_mask`]).
+pub(crate) fn sub_in(mask: u64, tex_mips: u32, tex_layers: u32, layer: u32, mip: u32) -> bool {
+    let (tm, tl) = (tex_mips.max(1), tex_layers.max(1));
+    if u64::from(tm) * u64::from(tl) > 64 {
+        return mask != 0;
+    }
+    layer < tl && mip < tm && mask & (1u64 << (layer * tm + mip)) != 0
+}
+
 /// The 10 s line of [`COPY10`] (called beside `vk RT: 10 s`): which sites
 /// make the recorder's `image to buffer` and `buffer to image` copies.
 pub(crate) fn log_copy_sites() {
     let c: [u64; 10] = std::array::from_fn(|i| COPY10[i].swap(0, Relaxed));
+    let t: [u64; 8] = std::array::from_fn(|i| TWIN17[i].swap(0, Relaxed));
     let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    tracing::info!(
+        twin_into_mb = %format_args!("{:.0}", mb(t[T_INTO_BYTES])),
+        twin_back_mb = %format_args!("{:.0}", mb(t[T_BACK_BYTES])),
+        twin_into_skipped = t[T_INTO_SKIPPED],
+        twin_back_deferred = t[T_BACK_DEFERRED],
+        twin_back_dropped = t[T_BACK_DROPPED],
+        twin_scoped_saved_mb = %format_args!("{:.0}", mb(t[T_SCOPED_SAVED])),
+        twin_flushed = t[T_FLUSHED],
+        twin_flushed_by_dispatch = t[T_FLUSH_SETTLE],
+        w17a = u8::from(crate::vkrt::w17a_opt()),
+        "vk twin traffic (10 s; W17A)"
+    );
     tracing::info!(
         twins = %format_args!(
             "into={} back={} one_group={} {:.0}MB",
@@ -79,9 +165,11 @@ pub(crate) struct Twin {
     plane: Option<Arc<TexImage>>,
     /// How the depth plane and its twin are copied.
     plane_kind: PlaneKind,
-    /// The depth texture was drawn into or cleared since the twins last
-    /// took its planes. Starts set.
-    stale: AtomicBool,
+    /// The subresources ([`sub_mask`]) of the depth texture drawn into or
+    /// cleared since the twins last took them. Starts all set. (Before Wave
+    /// 17A one flag for the whole texture: with the switch off every mark
+    /// sets all and every take clears all, which is that flag.)
+    stale: AtomicU64,
     /// The buffer copies go through (made at the first copy), and the
     /// device that made it (freed some frames after the twin drops).
     through: Mutex<Option<(victory_vk::device::Buf, Arc<victory_vk::device::Device>)>>,
@@ -164,15 +252,71 @@ impl Twin {
     }
 
     pub(crate) fn mark_stale(&self) {
-        if !self.stale.load(Relaxed) {
-            self.stale.store(true, Relaxed);
+        self.mark_stale_mask(ALL_SUBS);
+    }
+
+    /// Wave 17A: subresources `mask` ([`sub_mask`]) were drawn into or
+    /// cleared.
+    pub(crate) fn mark_stale_mask(&self, mask: u64) {
+        if self.stale.load(Relaxed) & mask != mask {
+            self.stale.fetch_or(mask, Relaxed);
         }
     }
 
     /// Takes the stale flag: true if the twins must be copied from the depth
     /// texture before a write.
     pub(crate) fn take_stale(&self) -> bool {
-        self.stale.load(Relaxed) && self.stale.swap(false, Relaxed)
+        self.stale.load(Relaxed) != 0 && self.stale.swap(0, Relaxed) != 0
+    }
+
+    /// Wave 17A: whether any subresource is stale (what [`Self::take_stale`]
+    /// would answer), without taking anything.
+    pub(crate) fn any_stale(&self) -> bool {
+        self.stale.load(Relaxed) != 0
+    }
+
+    /// Wave 17A: takes the stale subresources of `mask`: those the twins
+    /// must take from the depth texture before a write through a view of
+    /// `mask`; the others stay stale.
+    pub(crate) fn take_stale_mask(&self, mask: u64) -> u64 {
+        if self.stale.load(Relaxed) & mask == 0 {
+            return 0;
+        }
+        self.stale.fetch_and(!mask, Relaxed) & mask
+    }
+
+    /// Wave 17A: (mips, layers) of the twins' images (as the depth
+    /// texture's), for [`sub_mask`].
+    pub(crate) fn shape(&self) -> (u32, u32) {
+        self.plane
+            .iter()
+            .chain(self.stencil.iter())
+            .next()
+            .map_or((1, 1), |t| (t.desc.mips.max(1), t.desc.layers.max(1)))
+    }
+
+    /// Wave 17A: whether this texture has a stencil twin (a discard of it is
+    /// only taken as a whole-texture one without).
+    pub(crate) fn has_stencil(&self) -> bool {
+        self.stencil.is_some()
+    }
+
+    /// Wave 17A: [`Self::record_copy`] of the subresources in `mask` alone
+    /// ([`sub_mask`]; [`ALL_SUBS`]: all of them, the same copies). Nothing
+    /// is recorded for an empty mask.
+    pub(crate) fn record_copy_scoped(
+        &self,
+        dev: &Arc<victory_vk::device::Device>,
+        rec: &mut victory_vk::list::Recorder,
+        depth: &TexImage,
+        into_twin: bool,
+        planes: Planes,
+        mask: u64,
+    ) {
+        if mask == 0 {
+            return;
+        }
+        self.record_copy_in(dev, rec, depth, into_twin, planes, mask, true);
     }
 
     /// Records the copies of `planes` between `depth` (the depth texture's
@@ -188,6 +332,22 @@ impl Twin {
         depth: &TexImage,
         into_twin: bool,
         planes: Planes,
+    ) {
+        self.record_copy_in(dev, rec, depth, into_twin, planes, ALL_SUBS, false);
+    }
+
+    /// [`Self::record_copy`] of the subresources in `mask`; `w17` counts the
+    /// bytes in [`TWIN17`] (off: exactly the copies before Wave 17A).
+    #[allow(clippy::too_many_arguments)]
+    fn record_copy_in(
+        &self,
+        dev: &Arc<victory_vk::device::Device>,
+        rec: &mut victory_vk::list::Recorder,
+        depth: &TexImage,
+        into_twin: bool,
+        planes: Planes,
+        mask: u64,
+        w17: bool,
     ) {
         free_dead_bufs();
         // (twin, aspect, bytes a twin texel, bytes a depth-aspect texel)
@@ -210,9 +370,13 @@ impl Twin {
             return;
         }
         let d = &depth.desc;
-        let subs: Vec<(u32, u32, vk::Extent3D)> = (0..d.layers.max(1))
+        let (tm, tl) = (d.mips.max(1), d.layers.max(1));
+        let texels =
+            |e: &vk::Extent3D| u64::from(e.width) * u64::from(e.height) * u64::from(e.depth);
+        let mut whole = 0u64;
+        let subs: Vec<(u32, u32, vk::Extent3D)> = (0..tl)
             .flat_map(|layer| {
-                (0..d.mips.max(1)).map(move |mip| {
+                (0..tm).map(move |mip| {
                     (
                         layer,
                         mip,
@@ -224,10 +388,26 @@ impl Twin {
                     )
                 })
             })
+            .filter(|&(layer, mip, e)| {
+                whole += texels(&e);
+                mask == ALL_SUBS || sub_in(mask, tm, tl, layer, mip)
+            })
             .collect();
-        let texels =
-            |e: &vk::Extent3D| u64::from(e.width) * u64::from(e.height) * u64::from(e.depth);
+        if subs.is_empty() {
+            return;
+        }
         let all: u64 = subs.iter().map(|s| texels(&s.2)).sum();
+        if w17 {
+            // Bytes a texel through the buffer, summed over the planes.
+            let per: u64 = sides.iter().map(|s| u64::from(s.2)).sum();
+            TWIN17[if into_twin {
+                T_INTO_BYTES
+            } else {
+                T_BACK_BYTES
+            }]
+            .fetch_add(all * per, Relaxed);
+            TWIN17[T_SCOPED_SAVED].fetch_add((whole - all) * per, Relaxed);
+        }
         // Whole-texture copies: 4 bytes a texel at most, each subresource
         // 4-aligned; a conversion: one subresource's 16-bit and 32-bit sides.
         let size = all * 6 + 512 * subs.len() as u64 + 1024;
@@ -456,7 +636,7 @@ pub(super) fn make(
         stencil: if stencil { one(60) } else { None },
         plane: one(plane_dxgi),
         plane_kind,
-        stale: AtomicBool::new(true),
+        stale: AtomicU64::new(ALL_SUBS),
         through: Mutex::new(None),
     };
     TWIN_COUNTS[0].fetch_add(1, Relaxed);
@@ -486,4 +666,59 @@ pub(super) fn make(
         );
     }
     Some(Arc::new(twin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare() -> Twin {
+        Twin {
+            stencil: None,
+            plane: None,
+            plane_kind: PlaneKind::Exact(2),
+            stale: AtomicU64::new(ALL_SUBS),
+            through: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn w17a_sub_mask_scopes_layers_and_mips() {
+        // A cube shadow map: 1 mip, 6 layers; face 2 alone.
+        assert_eq!(sub_mask(1, 6, 0, 1, 2, 1), 0b000100);
+        // All six faces.
+        assert_eq!(sub_mask(1, 6, 0, 1, 0, 6), 0b111111);
+        // Counts past the texture are cut (a view of "all the rest").
+        assert_eq!(sub_mask(1, 3, 0, 1, 1, u32::MAX), 0b110);
+        // 3 mips x 2 layers: mip 1 of layer 1 is bit 1 * 3 + 1.
+        assert_eq!(sub_mask(3, 2, 1, 1, 1, 1), 1 << 4);
+        assert!(sub_in(1 << 4, 3, 2, 1, 1));
+        assert!(!sub_in(1 << 4, 3, 2, 0, 1));
+        // Past 64 subresources: one bit for all.
+        assert_eq!(sub_mask(13, 8, 0, 1, 0, 1), ALL_SUBS);
+        assert!(sub_in(1, 13, 8, 7, 12));
+        // A view of nothing the texture has.
+        assert_eq!(sub_mask(1, 6, 0, 1, 6, 1), 0);
+    }
+
+    #[test]
+    fn w17a_stale_mask_state_machine() {
+        let t = bare();
+        // Starts all stale: the first write through layer 1 takes layer 1
+        // alone; the rest stay stale.
+        assert_eq!(t.take_stale_mask(0b010), 0b010);
+        assert_eq!(t.take_stale_mask(0b010), 0);
+        assert!(t.any_stale());
+        assert_eq!(t.take_stale_mask(0b101), 0b101);
+        assert_eq!(t.take_stale_mask(0b111), 0);
+        // A depth target over layer 0 marks layer 0 alone.
+        t.mark_stale_mask(0b001);
+        assert_eq!(t.take_stale_mask(0b110), 0);
+        assert_eq!(t.take_stale_mask(0b111), 0b001);
+        // The switch off: a mark sets all, a take clears all (the one flag).
+        t.mark_stale();
+        assert!(t.take_stale());
+        assert!(!t.take_stale());
+        assert!(!t.any_stale());
+    }
 }

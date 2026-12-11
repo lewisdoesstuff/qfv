@@ -1248,6 +1248,41 @@ pub(crate) struct Side {
     /// list starts that large (with `opt`; it moves into the `Executable`
     /// at each Close and grew from empty again).
     holds_cap: usize,
+    /// Wave 17A: [`crate::vkrt::w17a_opt`] for this recording (read at its
+    /// begin, so an A/B lap flip never splits one).
+    w17a: bool,
+    /// Wave 17A: the depth textures whose twins hold this recording's
+    /// writes, not yet copied back ([`Side::flush_twins`]).
+    twin_pending: Vec<TwinPending>,
+    /// Wave 17A: depth textures this recording discarded (a whole-texture
+    /// discard barrier) with nothing recorded since that could have written
+    /// them: a dispatch that writes their twins needs no copy into them.
+    twin_fresh: Vec<Arc<VkTexture>>,
+    /// Wave 17A: the title's structure builds not yet recorded, title order
+    /// ([`Side::record_rt_op`], [`Side::flush_rt`]).
+    rt_pending: Option<Vec<crate::vkrt::OwnedBuild>>,
+}
+
+/// Wave 17A: whether an enhanced texture barrier's subresource range
+/// (`[first mip or index, mips, first slice, slices]`) names every
+/// subresource of a texture of `(mips, layers)`: the all-subresources form
+/// (index `u32::MAX` with no mip count), or a range from mip 0 and slice 0
+/// over at least all of them.
+fn discard_covers(range: [u32; 4], (mips, layers): (u32, u32)) -> bool {
+    let [first, n_mips, first_slice, n_slices] = range;
+    if n_mips == 0 {
+        return first == u32::MAX || (mips <= 1 && layers <= 1 && first == 0);
+    }
+    first == 0 && n_mips >= mips && first_slice == 0 && n_slices >= layers
+}
+
+/// Wave 17A: a depth texture whose twin holds writes of the recording that
+/// are not in the depth texture yet: the planes and the subresources
+/// ([`crate::vk_tex::twin::sub_mask`]) to copy back.
+struct TwinPending {
+    tex: Arc<VkTexture>,
+    planes: crate::vk_tex::twin::Planes,
+    mask: u64,
 }
 
 /// [`Side::pend`].
@@ -1450,6 +1485,10 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         bake_pipe: None,
         scratch_twin: (Vec::new(), Vec::new()),
         holds_cap: 0,
+        w17a: false,
+        twin_pending: Vec::new(),
+        twin_fresh: Vec::new(),
+        rt_pending: None,
     };
     side.begin();
     Some(side)
@@ -1601,6 +1640,10 @@ impl Side {
         self.bake_pipe = None;
         self.scratch_twin.0.clear();
         self.scratch_twin.1.clear();
+        self.w17a = crate::vkrt::w17a_opt();
+        self.twin_pending.clear();
+        self.twin_fresh.clear();
+        self.rt_pending = None;
         if self.opt && self.holds.capacity() < self.holds_cap {
             self.holds.reserve(self.holds_cap);
         }
@@ -1638,9 +1681,99 @@ impl Side {
         self.alias_bound.clear();
         self.back.clear();
         self.back_bound.clear();
+        // Wave 17A: nothing deferred outlives its recording.
+        self.twin_pending.clear();
+        self.twin_fresh.clear();
+        self.rt_pending = None;
         // Nor the structures its builds made (a closed recording's went with
         // its `Executable`).
         self.rt = None;
+    }
+
+    /// Wave 17A: records what this recording deferred (the pending
+    /// structure builds, then the twins' copies back): before any call that
+    /// is not a dispatch or a barrier, and at Close.
+    #[inline]
+    pub(crate) fn flush_deferred(&mut self) {
+        if self.rt_pending.is_none() && self.twin_pending.is_empty() && self.twin_fresh.is_empty() {
+            return;
+        }
+        self.flush_rt();
+        self.flush_twins();
+    }
+
+    /// Wave 17A: the pending structure builds ([`Side::record_rt_op`]) as
+    /// one batch.
+    fn flush_rt(&mut self) {
+        let Some(builds) = self.rt_pending.take() else {
+            return;
+        };
+        let Side {
+            b,
+            snap,
+            phase,
+            rt,
+            failed,
+            ..
+        } = self;
+        let Phase::Open(rec) = phase else {
+            return;
+        };
+        if failed.is_some() {
+            return;
+        }
+        crate::vkrt::rt10(crate::vkrt::R_W17_BATCHES, 1);
+        crate::vkrt::record(*b, snap, rec, rt, crate::vkrt::VkRtOp::Build(builds));
+    }
+
+    /// Wave 17A: every twin holding this recording's writes is copied back
+    /// into its depth texture now; and nothing counts as freshly discarded
+    /// any more (the call that flushes may write the depth texture).
+    fn flush_twins(&mut self) {
+        self.twin_fresh.clear();
+        if self.twin_pending.is_empty() {
+            return;
+        }
+        let b = self.b;
+        let Phase::Open(rec) = &mut self.phase else {
+            self.twin_pending.clear();
+            return;
+        };
+        for p in self.twin_pending.drain(..) {
+            twin_copy_back(b, rec, p);
+        }
+    }
+
+    /// Wave 17A: a whole-texture discard of the title resource at `resource`
+    /// was recorded (an enhanced barrier from an undefined layout or with the
+    /// discard flag). Its twin's writes pending in this recording are
+    /// dropped (nothing may read what a discard left), and until something
+    /// else is recorded a dispatch writing its twin copies nothing into it.
+    /// Only depth textures without a stencil twin (the shadow maps), and only
+    /// a discard of every subresource (`range`: the barrier's first mip or
+    /// subresource index, mips, first slice, slices; [`discard_covers`]).
+    pub(crate) fn twin_discarded(&mut self, resource: usize, range: [u32; 4]) {
+        if !self.w17a || resource == 0 {
+            return;
+        }
+        let Some(tex) = crate::vk_tex::global().lookup(&crate::vk_tex::TexKey::Resource(resource))
+        else {
+            return;
+        };
+        let Some(tw) = tex.twin() else {
+            return;
+        };
+        if tw.has_stencil() || !discard_covers(range, tw.shape()) {
+            return;
+        }
+        let before = self.twin_pending.len();
+        self.twin_pending.retain(|p| !Arc::ptr_eq(&p.tex, &tex));
+        if self.twin_pending.len() != before {
+            crate::vk_tex::twin::TWIN17[crate::vk_tex::twin::T_BACK_DROPPED].fetch_add(1, Relaxed);
+        }
+        if !self.twin_fresh.iter().any(|t| Arc::ptr_eq(t, &tex)) {
+            self.twin_fresh.push(tex);
+        }
     }
 
     /// A ray-tracing structure call of the title (`crate::vkrt`,
@@ -1648,6 +1781,45 @@ impl Side {
     /// copies are recorded in title order, and what they make is kept by this
     /// recording until its list has run.
     pub(crate) fn record_rt_op(&mut self, op: crate::vkrt::VkRtOp) {
+        // Wave 17A: a build call is kept and joined by the next ones while
+        // nothing else is recorded (barriers aside: the batch keeps title
+        // order inside, BLASes before the TLASes over them), then recorded
+        // as one `execute_op` ([`Side::flush_rt`]); a copy goes in at once.
+        if self.w17a && matches!(self.phase, Phase::Open(_)) && self.failed.is_none() {
+            crate::vkrt::rt10(crate::vkrt::R_W17_OPS_IN, 1);
+            let op = match op {
+                crate::vkrt::VkRtOp::Build(builds) => {
+                    let join = self
+                        .rt_pending
+                        .as_deref()
+                        .map(|p| crate::vkrt::rt_may_join(p, &builds));
+                    match join {
+                        Some(true) => {
+                            if let Some(p) = self.rt_pending.as_mut() {
+                                p.extend(builds);
+                            }
+                            crate::vkrt::rt10(crate::vkrt::R_W17_MERGED, 1);
+                        }
+                        Some(false) => {
+                            self.flush_rt();
+                            self.rt_pending = Some(builds);
+                        }
+                        None => self.rt_pending = Some(builds),
+                    }
+                    return;
+                }
+                other => other,
+            };
+            self.flush_rt();
+            crate::vkrt::rt10(crate::vkrt::R_W17_BATCHES, 1);
+            let Side {
+                b, snap, phase, rt, ..
+            } = self;
+            if let Phase::Open(rec) = phase {
+                crate::vkrt::record(*b, snap, rec, rt, op);
+            }
+            return;
+        }
         let Side {
             b,
             snap,
@@ -1702,6 +1874,8 @@ impl Side {
         let _t = RecTimer(1, std::time::Instant::now());
         self.flush_counts();
         self.res_flush();
+        // Wave 17A: what the recording deferred goes in before its end.
+        self.flush_deferred();
         if !matches!(self.phase, Phase::Open(_)) {
             // Closed twice, or never begun: what it was stays.
             return;
@@ -1885,6 +2059,10 @@ impl Side {
     /// A dispatch whose last call is `record`, made once the pipeline and the
     /// arguments are bound (P7: an indirect one).
     fn dispatch_as(&mut self, record: impl FnOnce(&mut Recorder)) {
+        // Wave 17A: pending structure builds go in first; the twins' copies
+        // back are looked at below (a dispatch writing the same twins keeps
+        // them).
+        self.flush_rt();
         let Side {
             b,
             snap,
@@ -1901,8 +2079,12 @@ impl Side {
             opt,
             cmp_pipes,
             scratch_twin,
+            w17a,
+            twin_pending,
+            twin_fresh,
             ..
         } = self;
+        let w17a = *w17a;
         let b: &'static Backend = *b;
         let opt = *opt;
         let Phase::Open(rec) = phase else {
@@ -1989,17 +2171,32 @@ impl Side {
         let (mut twins, mut pooled) = if opt {
             // Wave 12B: into the side's lists (no allocation a dispatch).
             let mut uses = std::mem::take(scratch_twin);
-            twin_uses_into(&roots[1], std::slice::from_ref(shader), back, &mut uses, true);
+            twin_uses_into(
+                &roots[1],
+                std::slice::from_ref(shader),
+                back,
+                &mut uses,
+                true,
+            );
             uses
         } else {
             twin_uses(&roots[1], std::slice::from_ref(shader), back)
         };
         // Main 12-07: pooled images it writes take their tiles (a handover
         // inside the list is discarded here, ahead of the dispatch).
+        // Wave 17A: copies back this dispatch may not run ahead of go in
+        // before its alias handovers and its copies in.
+        if w17a {
+            twins_settle(b, rec, &twins, twin_pending, &roots[1], shader);
+        }
         for p in &pooled {
             alias_use(alias, rec, p, crate::vk_alias_own::kind::UAV);
         }
-        twins_before(b, rec, &twins);
+        if w17a {
+            twins_before_w17(b, rec, &twins, twin_pending, twin_fresh);
+        } else {
+            twins_before(b, rec, &twins);
+        }
         // T2.7: the last complete bind of this pipeline under these heaps
         // gave the recorder what this one would, unless a root it reads was
         // set since (`BindMemo`; per-call tags want every bind).
@@ -2038,7 +2235,11 @@ impl Side {
         );
         rec.set_pipeline(&pipe);
         record(rec);
-        twins_after(b, rec, &twins);
+        if w17a {
+            twins_after_w17(b, rec, &twins, twin_pending, twin_fresh);
+        } else {
+            twins_after(b, rec, &twins);
+        }
         if opt {
             // Wave 12B: emptied (no texture held past its call), room kept.
             twins.clear();
@@ -2102,8 +2303,10 @@ impl Side {
         }
     }
 
-    /// The recorder, while the recording is open.
+    /// The recorder, while the recording is open (Wave 17A: what the
+    /// recording deferred goes in first, [`Side::flush_deferred`]).
     fn recorder(&mut self) -> Option<&mut Recorder> {
+        self.flush_deferred();
         match &mut self.phase {
             Phase::Open(rec) => Some(rec.as_mut()),
             _ => None,
@@ -2210,6 +2413,8 @@ impl Side {
     /// draws into the set skip (`Skip::UnrenderableTarget`).
     pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
         self.res_flush();
+        // Wave 17A: a twin's writes go back before its texture may be bound.
+        self.flush_deferred();
         let b = self.b;
         let mut t = Targets::default();
         let mut made = Vec::new();
@@ -2256,7 +2461,12 @@ impl Side {
                     if !(flags & 1 != 0 && (!stencil || flags & 2 != 0))
                         && let Some(tw) = m.tex.twin()
                     {
-                        tw.mark_stale();
+                        // Wave 17A: the target's mip and layers alone.
+                        if self.w17a {
+                            tw.mark_stale_mask(target_sub_mask(tw, &m));
+                        } else {
+                            tw.mark_stale();
+                        }
                     }
                     t.depth_format = m.dxgi;
                     t.samples = t.samples.max(m.samples);
@@ -2335,6 +2545,8 @@ impl Side {
     /// [`Side::draw`] but its counts.
     fn draw_timed(&mut self, draw: Draw) {
         self.res_draws = self.res_draws.wrapping_add(1);
+        // Wave 17A: a draw may read or write anything deferred.
+        self.flush_deferred();
         let Side {
             b,
             snap,
@@ -3845,6 +4057,19 @@ impl TargetErr {
     }
 }
 
+/// Wave 17A: the subresources ([`crate::vk_tex::twin::sub_mask`]) a depth
+/// target or clear view `m` names, in the shape of `tw`'s images; all of
+/// them when the depth image is not of that shape (a 3-D one, or one that
+/// holds other levels than the twins).
+fn target_sub_mask(tw: &crate::vk_tex::twin::Twin, m: &TargetView) -> u64 {
+    let (tm, tl) = tw.shape();
+    let d = &m.snap.desc;
+    if d.image_type == vk::ImageType::TYPE_3D || d.mips.max(1) != tm || d.layers.max(1) != tl {
+        return crate::vk_tex::twin::ALL_SUBS;
+    }
+    crate::vk_tex::twin::sub_mask(tm, tl, m.mip, 1, m.first_layer, m.layers)
+}
+
 /// A target's texture and view.
 struct TargetView {
     tex: Arc<VkTexture>,
@@ -4570,11 +4795,7 @@ fn table_uav_claim_max() -> u64 {
 /// Wave 12B: each table UAV of `shaders` as (root slot, table dword), each
 /// shader's in its `used` order; with `opt` from its facts (the same list,
 /// found once). A shader with no translation gives none.
-fn each_table_uav(
-    shaders: &[Arc<crate::pipeline::Shader>],
-    opt: bool,
-    mut f: impl FnMut(u8, u32),
-) {
+fn each_table_uav(shaders: &[Arc<crate::pipeline::Shader>], opt: bool, mut f: impl FnMut(u8, u32)) {
     for shader in shaders {
         if opt && let Some(facts) = shader.vk_facts() {
             for &(slot, offset) in facts.table_uavs.iter() {
@@ -4661,15 +4882,10 @@ fn claim_table_uavs_opt(
                 static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             }
             let first = CLAIMS.load(Relaxed) == 0;
-            if let Some((before, after)) =
-                add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1)
-            {
+            if let Some((before, after)) = add_batched(&CLAIMS, &HERE, u64::from(!first) * 63 + 1) {
                 // Past a power of two from 1024 (`before` is then over 0).
                 if after >= 1024 && before.ilog2() != after.ilog2() {
-                    tracing::info!(
-                        count = after,
-                        "vk: table UAV buffers claimed as GPU writes"
-                    );
+                    tracing::info!(count = after, "vk: table UAV buffers claimed as GPU writes");
                 } else if before == 0 {
                     tracing::info!(
                         address = format_args!("{address:#x}"),
@@ -4763,11 +4979,255 @@ fn pooled_uavs_into(
     });
 }
 
-/// The twins and pooled images [`twin_uses`] finds.
+/// The twins and pooled images [`twin_uses`] finds: each twinned depth
+/// texture with the planes its views name and (Wave 17A) the subresources
+/// they name ([`crate::vk_tex::twin::sub_mask`]).
 type TwinUses = (
-    Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes)>,
+    Vec<(Arc<VkTexture>, crate::vk_tex::twin::Planes, u64)>,
     Vec<Arc<crate::vk_tex::TexImage>>,
 );
+
+/// Wave 17A: the subresources ([`crate::vk_tex::twin::sub_mask`]) an
+/// unordered view `v` of twin image `img` names, as `vkdesc::look` reads the
+/// view (one mip; its layers); all of them when it cannot say.
+fn twin_view_mask(v: &crate::descriptor::View, img: &crate::vk_tex::TexImage) -> u64 {
+    use crate::descriptor::View;
+    let words: Option<[u32; 10]> = match v {
+        View::Shader(_, d) | View::Unordered(_, _, d) => *d,
+        View::Placed(_, _, d) => d[..10].try_into().ok(),
+        _ => None,
+    };
+    let (tm, tl) = (img.desc.mips.max(1), img.desc.layers.max(1));
+    match crate::vkdesc::look(words.as_ref(), true, &img.desc) {
+        Ok(l) => crate::vk_tex::twin::sub_mask(tm, tl, l.base_mip, l.mips, l.base_layer, l.layers),
+        Err(_) => crate::vk_tex::twin::ALL_SUBS,
+    }
+}
+
+/// Wave 17A: which entries of `pending` a dispatch must copy back before
+/// it runs (`true`): all but those the dispatch writes (`writes`) and
+/// reads through no shader view (`reads`: the textures its table SRVs
+/// name; `None`: it may read any texture, so every one goes back).
+fn twins_settle_plan<K>(
+    pending: &[K],
+    writes: &[K],
+    reads: Option<&[K]>,
+    same: impl Fn(&K, &K) -> bool,
+) -> Vec<bool> {
+    pending
+        .iter()
+        .map(|p| {
+            let Some(reads) = reads else {
+                return true;
+            };
+            !writes.iter().any(|w| same(w, p)) || reads.iter().any(|r| same(r, p))
+        })
+        .collect()
+}
+
+/// Wave 17A: the textures `shader`'s table SRVs name under `roots`, or
+/// `None` when it may read others too (no translation, or it reads the view
+/// heap by index).
+fn srv_textures(roots: &[Root], shader: &crate::pipeline::Shader) -> Option<Vec<Arc<VkTexture>>> {
+    let t = shader.translated()?;
+    let mut out: Vec<Arc<VkTexture>> = Vec::new();
+    for u in t.used.iter() {
+        match u.root {
+            RootType::ResourceHeap => return None,
+            RootType::Table if u.kind == victory_shader::ResourceType::Srv => {
+                let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(tex) =
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                        .as_ref()
+                        .and_then(crate::vkdesc::texture_of)
+                else {
+                    continue;
+                };
+                if !out.iter().any(|o| Arc::ptr_eq(o, &tex)) {
+                    out.push(tex);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Wave 17A: the deferred copy back of `p` into its depth texture.
+fn twin_copy_back(b: &Backend, rec: &mut Recorder, p: TwinPending) {
+    if let Some(tw) = p.tex.twin() {
+        let image = p.tex.texture();
+        tw.record_copy_scoped(&b.dev, rec, &image, false, p.planes, p.mask);
+        crate::vk_tex::twin::TWIN17[crate::vk_tex::twin::T_FLUSHED].fetch_add(1, Relaxed);
+    }
+}
+
+/// Wave 17A: before a dispatch's binds: the pending copies back it may not
+/// run ahead of ([`twins_settle_plan`]) are recorded; the others stay.
+fn twins_settle(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes, u64)],
+    pending: &mut Vec<TwinPending>,
+    roots: &[Root],
+    shader: &crate::pipeline::Shader,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let plan = {
+        let keys: Vec<&Arc<VkTexture>> = pending.iter().map(|p| &p.tex).collect();
+        let writes: Vec<&Arc<VkTexture>> = uses.iter().map(|u| &u.0).collect();
+        let reads = srv_textures(roots, shader);
+        let reads: Option<Vec<&Arc<VkTexture>>> = reads.as_ref().map(|r| r.iter().collect());
+        twins_settle_plan(&keys, &writes, reads.as_deref(), |a, b| Arc::ptr_eq(a, b))
+    };
+    if !plan.iter().any(|&go| go) {
+        return;
+    }
+    for (p, go) in std::mem::take(pending).into_iter().zip(plan) {
+        if go {
+            crate::vk_tex::twin::TWIN17[crate::vk_tex::twin::T_FLUSH_SETTLE].fetch_add(1, Relaxed);
+            twin_copy_back(b, rec, p);
+        } else {
+            pending.push(p);
+        }
+    }
+}
+
+/// Before a call that writes `uses`: each depth texture drawn into since its
+/// twins last took it is copied into them.
+fn twins_before(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes, u64)],
+) {
+    for (tex, _, _) in uses {
+        if let Some(tw) = tex.twin()
+            && tw.take_stale()
+        {
+            let image = tex.texture();
+            tw.record_copy(&b.dev, rec, &image, true, crate::vk_tex::twin::Planes::Both);
+        }
+    }
+}
+
+/// After the call: the planes it wrote go back into the depth textures.
+fn twins_after(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes, u64)],
+) {
+    for (tex, planes, _) in uses {
+        if let Some(tw) = tex.twin() {
+            let image = tex.texture();
+            tw.record_copy(&b.dev, rec, &image, false, *planes);
+        }
+    }
+}
+
+/// Wave 17A [`twins_before`]: only the stale subresources of the views the
+/// dispatch writes are copied into the twins, and none into a twin that
+/// holds this recording's newer writes (`pending`) or whose depth texture
+/// this recording just discarded (`fresh`).
+fn twins_before_w17(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes, u64)],
+    pending: &[TwinPending],
+    fresh: &[Arc<VkTexture>],
+) {
+    use crate::vk_tex::twin::{T_INTO_SKIPPED, TWIN17};
+    for (tex, planes, mask) in uses {
+        let Some(tw) = tex.twin() else {
+            continue;
+        };
+        let in_pending = pending.iter().any(|p| Arc::ptr_eq(&p.tex, tex));
+        let in_fresh = fresh.iter().any(|f| Arc::ptr_eq(f, tex));
+        // The first uses, for the next wave: which textures, which views,
+        // what state the twin was in.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.load(Relaxed) < 192 && SAID.fetch_add(1, Relaxed) < 192 {
+            let (tm, tl) = tw.shape();
+            tracing::info!(
+                texture = tex.id(),
+                mips = tm,
+                layers = tl,
+                planes = ?planes,
+                view_mask = format_args!("{mask:#x}"),
+                stale = tw.any_stale(),
+                pending = in_pending,
+                fresh = in_fresh,
+                pending_n = pending.len(),
+                "vk twin use (W17A, the first 192)"
+            );
+        }
+        let held = in_pending || in_fresh;
+        if held {
+            // The stale marks stay: a later recording copies them in.
+            if tw.any_stale() {
+                TWIN17[T_INTO_SKIPPED].fetch_add(1, Relaxed);
+            }
+            continue;
+        }
+        let had = tw.any_stale();
+        let want = tw.take_stale_mask(*mask);
+        if want != 0 {
+            let image = tex.texture();
+            tw.record_copy_scoped(
+                &b.dev,
+                rec,
+                &image,
+                true,
+                crate::vk_tex::twin::Planes::Both,
+                want,
+            );
+        } else if had {
+            TWIN17[T_INTO_SKIPPED].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Wave 17A [`twins_after`]: the planes and subresources the dispatch wrote
+/// stay in the twins, pending ([`Side::flush_twins`]), except a pooled
+/// depth image's (an alias handover must never find a copy back behind it):
+/// copied back at once, as before but scoped.
+fn twins_after_w17(
+    b: &Backend,
+    rec: &mut Recorder,
+    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes, u64)],
+    pending: &mut Vec<TwinPending>,
+    fresh: &mut Vec<Arc<VkTexture>>,
+) {
+    use crate::vk_tex::twin::{Planes, T_BACK_DEFERRED, TWIN17};
+    for (tex, planes, mask) in uses {
+        let Some(tw) = tex.twin() else {
+            continue;
+        };
+        fresh.retain(|f| !Arc::ptr_eq(f, tex));
+        let image = tex.texture();
+        if image.alias().is_some() {
+            tw.record_copy_scoped(&b.dev, rec, &image, false, *planes, *mask);
+            continue;
+        }
+        match pending.iter_mut().find(|p| Arc::ptr_eq(&p.tex, tex)) {
+            Some(p) => {
+                if p.planes != *planes {
+                    p.planes = Planes::Both;
+                }
+                p.mask |= *mask;
+                TWIN17[T_BACK_DEFERRED].fetch_add(1, Relaxed);
+            }
+            None => pending.push(TwinPending {
+                tex: tex.clone(),
+                planes: *planes,
+                mask: *mask,
+            }),
+        }
+    }
+}
 
 /// Main 12-04: the depth textures with colour twins (`vk_tex::twin`) that
 /// `shaders` name through table UAVs, each once, with the planes named
@@ -4819,50 +5279,26 @@ fn twin_uses_into(
         if !twins_on {
             return;
         }
-        let Some(tw) = tex.twin() else {
-            return;
+        let (planes, mask) = {
+            let Some(tw) = tex.twin() else {
+                return;
+            };
+            let format = crate::vkdesc::view_format_of(&v);
+            let Some((img, planes)) = tw.for_view(format) else {
+                return;
+            };
+            (planes, twin_view_mask(&v, img))
         };
-        let format = crate::vkdesc::view_format_of(&v);
-        let Some((_, planes)) = tw.for_view(format) else {
-            return;
-        };
-        match out.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &tex)) {
-            Some((_, p)) if *p != planes => *p = Planes::Both,
-            Some(_) => {}
-            None => out.push((tex, planes)),
+        match out.iter_mut().find(|(t, _, _)| Arc::ptr_eq(t, &tex)) {
+            Some((_, p, m)) => {
+                if *p != planes {
+                    *p = Planes::Both;
+                }
+                *m |= mask;
+            }
+            None => out.push((tex, planes, mask)),
         }
     });
-}
-
-/// Before a call that writes `uses`: each depth texture drawn into since its
-/// twins last took it is copied into them.
-fn twins_before(
-    b: &Backend,
-    rec: &mut Recorder,
-    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes)],
-) {
-    for (tex, _) in uses {
-        if let Some(tw) = tex.twin()
-            && tw.take_stale()
-        {
-            let image = tex.texture();
-            tw.record_copy(&b.dev, rec, &image, true, crate::vk_tex::twin::Planes::Both);
-        }
-    }
-}
-
-/// After the call: the planes it wrote go back into the depth textures.
-fn twins_after(
-    b: &Backend,
-    rec: &mut Recorder,
-    uses: &[(Arc<VkTexture>, crate::vk_tex::twin::Planes)],
-) {
-    for (tex, planes) in uses {
-        if let Some(tw) = tex.twin() {
-            let image = tex.texture();
-            tw.record_copy(&b.dev, rec, &image, false, *planes);
-        }
-    }
 }
 
 /// Texture ids in `VICTORY_VK_READERS_OF` (comma separated): every program
@@ -8417,7 +8853,12 @@ mod tests {
 
     // ---- Wave 12B (`VICTORY_VK_RECORD_OPT`, CPU) ---------------------------------------------
 
-    fn used(kind: victory_shader::ResourceType, root: RootType, slot: u8, offset: u32) -> victory_shader::UsedResource {
+    fn used(
+        kind: victory_shader::ResourceType,
+        root: RootType,
+        slot: u8,
+        offset: u32,
+    ) -> victory_shader::UsedResource {
         victory_shader::UsedResource {
             kind,
             root,
@@ -8452,7 +8893,11 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
             ),
-            stage_host(Vec::new(), Vec::new(), vec![victory_shader::emit::SLOT_MEMORY]),
+            stage_host(
+                Vec::new(),
+                Vec::new(),
+                vec![victory_shader::emit::SLOT_MEMORY],
+            ),
             stage_host(Vec::new(), Vec::new(), Vec::new()),
         ];
         let used_list = vec![
@@ -8513,25 +8958,168 @@ mod tests {
         k3.1[0] = 10;
         assert_eq!(c.get(gfx_slot(&k1), &k1), None);
         c.put(gfx_slot(&k1), k1, pipe(1));
-        assert_eq!(c.get(gfx_slot(&k1), &k1).map(|p| p.pipeline), Some(pipe(1).pipeline));
+        assert_eq!(
+            c.get(gfx_slot(&k1), &k1).map(|p| p.pipeline),
+            Some(pipe(1).pipeline)
+        );
         for other in [k2, k3] {
             assert_eq!(c.get(gfx_slot(&other), &other), None, "{other:?}");
         }
         // The same entry under another key: the newer key holds it.
         c.put(gfx_slot(&k1), k2, pipe(2));
         assert_eq!(c.get(gfx_slot(&k1), &k1), None);
-        assert_eq!(c.get(gfx_slot(&k1), &k2).map(|p| p.pipeline), Some(pipe(2).pipeline));
+        assert_eq!(
+            c.get(gfx_slot(&k1), &k2).map(|p| p.pipeline),
+            Some(pipe(2).pipeline)
+        );
         c.clear();
         assert_eq!(c.get(gfx_slot(&k1), &k2), None);
         let mut m: PipeCache<usize> = PipeCache::new();
         for a in (0..64usize).map(|i| 0x7000_0000 + i * 0x340) {
             m.put(pipe_slot(a), a, pipe(a as u64));
-            assert_eq!(m.get(pipe_slot(a), &a).map(|p| p.pipeline), Some(pipe(a as u64).pipeline));
+            assert_eq!(
+                m.get(pipe_slot(a), &a).map(|p| p.pipeline),
+                Some(pipe(a as u64).pipeline)
+            );
         }
         let hits = (0..64usize)
             .map(|i| 0x7000_0000 + i * 0x340)
             .filter(|a| m.get(pipe_slot(*a), a).is_some())
             .count();
         assert!(hits <= PIPE_CACHE, "a direct-mapped cache of {PIPE_CACHE}");
+    }
+
+    // ---- Wave 17A ------------------------------------------------------------------------
+
+    #[test]
+    fn w17a_settle_keeps_a_twin_only_for_a_dispatch_writing_it_unread() {
+        let same = |a: &u32, b: &u32| a == b;
+        // Pending: shadow maps 1 and 2. The next dispatch writes 1 and reads
+        // texture 7 through an SRV: 1 stays pending, 2 goes back.
+        assert_eq!(
+            twins_settle_plan(&[1, 2], &[1], Some(&[7][..]), same),
+            vec![false, true]
+        );
+        // It also reads 1 through an SRV: 1 goes back first.
+        assert_eq!(
+            twins_settle_plan(&[1, 2], &[1, 2], Some(&[1][..]), same),
+            vec![true, false]
+        );
+        // A dispatch that may read anything (no translation, heap-indexed
+        // views): everything goes back.
+        assert_eq!(
+            twins_settle_plan(&[1, 2], &[1, 2], None, same),
+            vec![true, true]
+        );
+        assert!(twins_settle_plan(&[], &[1], None, same).is_empty());
+    }
+
+    /// One recording of twin uses, as the list side runs them with the
+    /// switch on: per dispatch the copies into and back out of the twin of
+    /// texture 1 (one subresource), with `Draw` flushing everything.
+    #[derive(Clone, Copy)]
+    enum Call {
+        /// A dispatch writing texture 1's twin; `true`: also reading 1 by SRV.
+        Shadow(bool),
+        /// A dispatch writing nothing twinned.
+        Other,
+        /// A depth draw into texture 1 (marks it stale, flushes).
+        DepthDraw,
+        Close,
+    }
+
+    /// (copies into the twin, copies back) for `calls` with the deferral, and
+    /// as before Wave 17A (a copy back after every shadow dispatch, a copy in
+    /// whenever stale).
+    fn w17a_simulate(calls: &[Call]) -> ((u32, u32), (u32, u32)) {
+        let same = |a: &u32, b: &u32| a == b;
+        let (mut stale, mut pending) = (true, false);
+        let (mut into, mut back) = (0, 0);
+        let (mut stale_old, mut into_old, mut back_old) = (true, 0, 0);
+        for &c in calls {
+            match c {
+                Call::Shadow(reads) => {
+                    let reads_v: Vec<u32> = if reads { vec![1] } else { vec![9] };
+                    if pending
+                        && twins_settle_plan(&[1u32], &[1], Some(reads_v.as_slice()), same)
+                            == vec![true]
+                    {
+                        back += 1;
+                        pending = false;
+                    }
+                    if !pending && stale {
+                        into += 1;
+                        stale = false;
+                    }
+                    pending = true;
+                    if stale_old {
+                        into_old += 1;
+                        stale_old = false;
+                    }
+                    back_old += 1;
+                }
+                Call::Other => {
+                    if pending && twins_settle_plan(&[1u32], &[], Some(&[][..]), same) == vec![true]
+                    {
+                        back += 1;
+                        pending = false;
+                    }
+                }
+                Call::DepthDraw | Call::Close => {
+                    if pending {
+                        back += 1;
+                        pending = false;
+                    }
+                    if matches!(c, Call::DepthDraw) {
+                        stale = true;
+                        stale_old = true;
+                    }
+                }
+            }
+        }
+        ((into, back), (into_old, back_old))
+    }
+
+    #[test]
+    fn w17a_consecutive_shadow_dispatches_keep_the_twin_hot() {
+        use Call::*;
+        // Four tiled shadow dispatches in a row: one copy in, one back
+        // (before: one in, four back).
+        let (now, old) = w17a_simulate(&[
+            Shadow(false),
+            Shadow(false),
+            Shadow(false),
+            Shadow(false),
+            Close,
+        ]);
+        assert_eq!(now, (1, 1));
+        assert_eq!(old, (1, 4));
+        // A depth draw between them: back before it, in again after it.
+        let (now, old) = w17a_simulate(&[Shadow(false), DepthDraw, Shadow(false), Close]);
+        assert_eq!(now, (2, 2));
+        assert_eq!(old, (2, 2));
+        // A dispatch that reads the depth texture through an SRV: the twin's
+        // writes go back before it.
+        let (now, _) = w17a_simulate(&[Shadow(false), Shadow(true), Close]);
+        assert_eq!(now, (1, 2));
+        // An unrelated dispatch in between: the twin's writes go back (it may
+        // read the depth texture through a view not listed).
+        let (now, _) = w17a_simulate(&[Shadow(false), Other, Shadow(false), Close]);
+        assert_eq!(now, (1, 2));
+    }
+
+    #[test]
+    fn w17a_discard_covers_only_whole_textures() {
+        // The all-subresources form.
+        assert!(discard_covers([u32::MAX, 0, 0, 0], (1, 6)));
+        // Subresource index 0 of a one-subresource texture.
+        assert!(discard_covers([0, 0, 0, 0], (1, 1)));
+        assert!(!discard_covers([0, 0, 0, 0], (1, 6)));
+        // An explicit range over every mip and slice, or past them.
+        assert!(discard_covers([0, 1, 0, 6], (1, 6)));
+        assert!(discard_covers([0, u32::MAX, 0, u32::MAX], (1, 3)));
+        // One face of a cube, or from slice 1.
+        assert!(!discard_covers([0, 1, 2, 1], (1, 6)));
+        assert!(!discard_covers([0, 1, 1, 5], (1, 6)));
     }
 }

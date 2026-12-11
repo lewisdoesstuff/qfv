@@ -744,7 +744,15 @@ pub(crate) const R_VQ_MEMO: usize = 40;
 /// TLAS remap tables staged in card memory.
 pub(crate) const R_DECODE_BAR: usize = 41;
 pub(crate) const R_TABLE_BAR: usize = 42;
-const R_N: usize = 43;
+/// Wave 17A (`VICTORY_VK_W17A_OPT`): title build calls (ops) folded into
+/// the pending batch of the one before (`vklist::Side::record_rt_op`), and
+/// the batches recorded (each one `execute_op`: one `external`, one build
+/// call a run of BLASes); `ops` counts batches with the switch on.
+pub(crate) const R_W17_MERGED: usize = 43;
+pub(crate) const R_W17_BATCHES: usize = 44;
+/// Wave 17A: title ops seen by the merge (folded or not, copies included).
+pub(crate) const R_W17_OPS_IN: usize = 45;
+const R_N: usize = 46;
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
 /// not resolve).
@@ -765,6 +773,34 @@ pub(crate) fn vb_class_slot(class: Option<victory_mem::Class>) -> usize {
 /// depth twins' copies (`vk_tex::twin`). `=0`: as before (bf7e48980).
 pub(crate) fn w16a_opt() -> bool {
     crate::toggled!("VICTORY_VK_W16A_OPT", on)
+}
+
+/// `VICTORY_VK_W17A_OPT` (Wave 17A; on unless `0`, lap-flippable with
+/// `VICTORY_BENCH_AB` / `VICTORY_AB`; read once per recording): the depth
+/// twins' copies scoped to the views' subresources and kept in the twin
+/// across a list's dispatches (`vk_tex::twin`, `vklist::Side::flush_twins`),
+/// and a list's adjacent structure builds recorded as one batch
+/// (`vklist::Side::record_rt_op`). `=0`: as e1233f62f.
+pub(crate) fn w17a_opt() -> bool {
+    crate::toggled!("VICTORY_VK_W17A_OPT", on)
+}
+
+/// Wave 17A: whether the builds `next` may join the pending batch
+/// `pending` (one `execute_op`, title order kept inside it): not after a
+/// TLAS build (the batch ends with its TLASes), and no destination or
+/// refit source of `next` is a destination or source of the batch's, or
+/// the other way round (a build that reads or rewrites what an earlier one
+/// of the batch writes is recorded after that one's batch).
+pub(crate) fn rt_may_join(pending: &[OwnedBuild], next: &[OwnedBuild]) -> bool {
+    if pending.iter().any(|b| b.is_tlas) {
+        return false;
+    }
+    let touches = |b: &OwnedBuild, va: u64| va != 0 && (b.dest_va == va || b.source_va == va);
+    !next.iter().any(|n| {
+        pending
+            .iter()
+            .any(|p| touches(p, n.dest_va) || touches(p, n.source_va))
+    })
 }
 
 pub(crate) fn rt10(i: usize, n: u64) {
@@ -1770,6 +1806,13 @@ mod host {
                     rt::INPUT_STATS[1].load(Ordering::Relaxed),
                     rt::INPUT_STATS[2].load(Ordering::Relaxed),
                     c[R_OPS_ADJ]
+                ),
+                w17a = %format_args!(
+                    "on={} rt_ops_in={} rt_batches={} rt_ops_merged={}",
+                    u8::from(w17a_opt()),
+                    c[R_W17_OPS_IN],
+                    c[R_W17_BATCHES],
+                    c[R_W17_MERGED]
                 ),
                 direct_vb = %format_args!(
                     "A_pc={}/{:.0}MB B_section={}/{:.0}MB C_card={}/{:.0}MB unresolved={}",
@@ -3245,6 +3288,41 @@ pub(crate) use host::record;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build(dest_va: u64, source_va: u64, is_tlas: bool) -> OwnedBuild {
+        OwnedBuild {
+            dest_va,
+            source_va,
+            is_tlas,
+            is_rehydrate: false,
+            flags: 0,
+            num_descs: 0,
+            instance_descs_va: 0,
+            geometries: Vec::new(),
+            postbuild: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn w17a_adjacent_blas_ops_join_one_batch() {
+        let pending = vec![build(0x1000, 0, false), build(0x2000, 0x2000, false)];
+        // Other BLASes, and a TLAS over them: they join.
+        assert!(rt_may_join(&pending, &[build(0x3000, 0, false)]));
+        assert!(rt_may_join(&pending, &[build(0x9000, 0, true)]));
+        // A rebuild of a destination of the batch, or a refit from one: not.
+        assert!(!rt_may_join(&pending, &[build(0x1000, 0, false)]));
+        assert!(!rt_may_join(&pending, &[build(0x4000, 0x1000, false)]));
+        // A build into what the batch refits from (its source): not.
+        assert!(!rt_may_join(&pending, &[build(0x2000, 0, false)]));
+        // Nothing joins a batch that ends with TLASes.
+        let with_tlas = vec![build(0x1000, 0, false), build(0x9000, 0, true)];
+        assert!(!rt_may_join(&with_tlas, &[build(0x3000, 0, false)]));
+        // Null addresses never collide.
+        assert!(rt_may_join(
+            &[build(0x1000, 0, false)],
+            &[build(0x3000, 0, false)]
+        ));
+    }
 
     #[test]
     fn the_console_abi_structs_have_the_dlls_sizes() {
