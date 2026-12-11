@@ -31,6 +31,10 @@
 //! there across its later dispatches that write the same twin (copied back
 //! once, before anything else that could touch the depth texture, and at
 //! Close: `vklist::Side::flush_twins`).
+//!
+//! Wave 18A (`VICTORY_VK_MAINT8_TWIN`, on; `=0` the buffer copies exactly):
+//! no buffer between a plane and its twin where the card allows it
+//! ([`maint8_twin_on`], [`route`]).
 
 use super::*;
 
@@ -83,6 +87,63 @@ pub(crate) const T_FLUSHED: usize = 6;
 /// (`vklist::twins_settle`), not by another call or Close.
 pub(crate) const T_FLUSH_SETTLE: usize = 7;
 
+/// Wave 18A (`VICTORY_VK_MAINT8_TWIN`, on; `=0` the copies through the
+/// buffer exactly as at f09d38d7d; lap-flippable): run 2070 moved ~24 GB /
+/// 10 s through the twins' buffers (each a copy out and a copy back), ~2/3
+/// of it the 2560x1440 D24S8 scene depth (texture 2188, console 118, 6
+/// bytes a texel with its R16 conversion), the rest D16 shadow maps. Now a
+/// plane of the same size as its twin (D16 and R16, D32 and R32, stencil and
+/// R8) is copied straight between the two images (`VK_KHR_maintenance8`),
+/// and a D24 plane by our own programs (`victory_vk::list::twin_copy`: a
+/// dispatch into the twin, a depth-writing draw back), with no buffer.
+/// What can't (no maintenance8, a depth texture without the usage, a
+/// compute-family list) goes through the buffer as before.
+pub(crate) fn maint8_twin_on() -> bool {
+    crate::toggled!("VICTORY_VK_MAINT8_TWIN", on)
+}
+
+/// Wave 18A: the direct copies and programs per 10 s, on the
+/// [`log_copy_sites`] twin line: maintenance8 copies into twins and back
+/// (a plane each) and their bytes; the D24 programs into twins and back (a
+/// plane each) and their twin bytes; planes left to the buffer while the
+/// switch was on.
+pub(crate) static TWIN18: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) const M_INTO: usize = 0;
+pub(crate) const M_BACK: usize = 1;
+pub(crate) const M_BYTES: usize = 2;
+pub(crate) const S_INTO: usize = 3;
+pub(crate) const S_BACK: usize = 4;
+pub(crate) const S_BYTES: usize = 5;
+pub(crate) const S_FALLBACK: usize = 6;
+
+/// Wave 18A: how a plane is copied between its depth texture and its twin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// One `vkCmdCopyImage` (maintenance8).
+    Copy,
+    /// Our programs (a D24 plane and its R16 twin).
+    Program,
+    /// Through the buffer (as before Wave 18A).
+    Buffer,
+}
+
+/// Wave 18A: the route of a plane: `same_size` (twin and depth-aspect
+/// texels of the same bytes, else a D24 plane with an R16 twin), the switch,
+/// whether the device has maintenance8, whether the programs can run on the
+/// list (`programs`) and whether the depth texture has the usage they need
+/// (`usage`: sampled into the twin, a depth attachment back).
+pub(crate) fn route(same_size: bool, on: bool, maint8: bool, programs: bool, usage: bool) -> Route {
+    if !on {
+        Route::Buffer
+    } else if same_size {
+        if maint8 { Route::Copy } else { Route::Buffer }
+    } else if programs && usage {
+        Route::Program
+    } else {
+        Route::Buffer
+    }
+}
+
 /// Wave 17A: a bit per (layer, mip) subresource, `layer * mips + mip`;
 /// a texture of more than 64 subresources has one bit for all of them
 /// (every subresource is in every mask, as whole-texture copies were).
@@ -129,7 +190,23 @@ pub(crate) fn sub_in(mask: u64, tex_mips: u32, tex_layers: u32, layer: u32, mip:
 pub(crate) fn log_copy_sites() {
     let c: [u64; 10] = std::array::from_fn(|i| COPY10[i].swap(0, Relaxed));
     let t: [u64; 8] = std::array::from_fn(|i| TWIN17[i].swap(0, Relaxed));
+    let m: [u64; 7] = std::array::from_fn(|i| TWIN18[i].swap(0, Relaxed));
+    let p: [u64; 3] = std::array::from_fn(|i| {
+        victory_vk::list::twin_copy::TWIN_PROGRAM_COUNTS[i].swap(0, Relaxed)
+    });
     let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    tracing::info!(
+        maint8_into = m[M_INTO],
+        maint8_back = m[M_BACK],
+        maint8_mb = %format_args!("{:.0}", mb(m[M_BYTES])),
+        shader_into = m[S_INTO],
+        shader_back = m[S_BACK],
+        shader_mb = %format_args!("{:.0}", mb(m[S_BYTES])),
+        staging_fallback = m[S_FALLBACK],
+        programs = %format_args!("into={} back={} refused={}", p[0], p[1], p[2]),
+        w18a = u8::from(maint8_twin_on()),
+        "vk twin direct (10 s; W18A): planes copied with no buffer (maintenance8 copies, D24 programs), planes left to the buffer"
+    );
     tracing::info!(
         twin_into_mb = %format_args!("{:.0}", mb(t[T_INTO_BYTES])),
         twin_back_mb = %format_args!("{:.0}", mb(t[T_BACK_BYTES])),
@@ -408,6 +485,18 @@ impl Twin {
             .fetch_add(all * per, Relaxed);
             TWIN17[T_SCOPED_SAVED].fetch_add((whole - all) * per, Relaxed);
         }
+        // Wave 18A: the planes that need no buffer first; the rest (if any)
+        // through the buffer below, as before.
+        let sides = if maint8_twin_on() {
+            let left = self.record_direct(dev, rec, depth, into_twin, &sides, &subs);
+            if left.is_empty() {
+                TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
+                return;
+            }
+            left
+        } else {
+            sides
+        };
         // Whole-texture copies: 4 bytes a texel at most, each subresource
         // 4-aligned; a conversion: one subresource's 16-bit and 32-bit sides.
         let size = all * 6 + 512 * subs.len() as u64 + 1024;
@@ -545,6 +634,136 @@ impl Twin {
         }
         TWIN_COUNTS[if into_twin { 1 } else { 2 }].fetch_add(1, Relaxed);
         COPY10[if into_twin { C_TWIN_INTO } else { C_TWIN_BACK }].fetch_add(1, Relaxed);
+    }
+
+    /// Wave 18A: records the copies of `sides` (as [`Self::record_copy_in`]
+    /// builds them) that need no buffer, for subresources `subs`: a plane of
+    /// its twin's size with one `vkCmdCopyImage` (maintenance8), a D24 plane
+    /// by our programs, a subresource at a time. A full barrier before and
+    /// after (and between the copies and the programs: they may write two
+    /// aspects of one image). Returns the sides left for the buffer.
+    #[allow(clippy::type_complexity)]
+    fn record_direct<'a>(
+        &self,
+        dev: &Arc<victory_vk::device::Device>,
+        rec: &mut victory_vk::list::Recorder,
+        depth: &TexImage,
+        into_twin: bool,
+        sides: &[(&'a TexImage, vk::ImageAspectFlags, u32, u32)],
+        subs: &[(u32, u32, vk::Extent3D)],
+    ) -> Vec<(&'a TexImage, vk::ImageAspectFlags, u32, u32)> {
+        let maint8 = dev.has_maintenance8();
+        // Sampled into the twin; a depth attachment back.
+        let usage = depth.desc.usage.contains(if into_twin {
+            vk::ImageUsageFlags::SAMPLED
+        } else {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        });
+        let programs = rec.twin_programs_ok(!into_twin);
+        let mut left = Vec::new();
+        let mut copies = Vec::new();
+        let mut progs = Vec::new();
+        for &s in sides {
+            let usage_ok = usage && s.0.format == vk::Format::R16_UNORM;
+            match route(s.2 == s.3, true, maint8, programs, usage_ok) {
+                Route::Copy => copies.push(s),
+                Route::Program => progs.push(s),
+                Route::Buffer => {
+                    TWIN18[S_FALLBACK].fetch_add(1, Relaxed);
+                    left.push(s);
+                }
+            }
+        }
+        if copies.is_empty() && progs.is_empty() {
+            return left;
+        }
+        let texels =
+            |e: &vk::Extent3D| u64::from(e.width) * u64::from(e.height) * u64::from(e.depth);
+        let all: u64 = subs.iter().map(|s| texels(&s.2)).sum();
+        rec.full_barrier();
+        for &(twin, aspect, bytes, _) in &copies {
+            let regions: Vec<vk::ImageCopy2<'_>> = subs
+                .iter()
+                .map(|&(layer, mip, e)| {
+                    let at = |a: vk::ImageAspectFlags| {
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(a)
+                            .mip_level(mip)
+                            .base_array_layer(layer)
+                            .layer_count(1)
+                    };
+                    let (src, dst) = if into_twin {
+                        (at(aspect), at(vk::ImageAspectFlags::COLOR))
+                    } else {
+                        (at(vk::ImageAspectFlags::COLOR), at(aspect))
+                    };
+                    vk::ImageCopy2::default()
+                        .src_subresource(src)
+                        .dst_subresource(dst)
+                        .extent(e)
+                })
+                .collect();
+            if into_twin {
+                rec.copy_image(twin.image, depth.image, &regions);
+            } else {
+                rec.copy_image(depth.image, twin.image, &regions);
+            }
+            TWIN18[if into_twin { M_INTO } else { M_BACK }].fetch_add(1, Relaxed);
+            TWIN18[M_BYTES].fetch_add(all * u64::from(bytes), Relaxed);
+        }
+        if !copies.is_empty() && !progs.is_empty() {
+            rec.full_barrier();
+        }
+        let bits24 = matches!(
+            depth.format,
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::X8_D24_UNORM_PACK32
+        );
+        for s in progs {
+            let twin = s.0;
+            let mut done = true;
+            for &(layer, mip, e) in subs {
+                let extent = vk::Extent2D {
+                    width: e.width,
+                    height: e.height,
+                };
+                let ok = if into_twin {
+                    rec.depth_into_twin(
+                        depth.image,
+                        depth.format,
+                        twin.image,
+                        twin.format,
+                        mip,
+                        layer,
+                        extent,
+                    )
+                } else {
+                    rec.twin_into_depth(
+                        depth.image,
+                        depth.format,
+                        twin.image,
+                        twin.format,
+                        mip,
+                        layer,
+                        extent,
+                        bits24,
+                    )
+                };
+                if !ok {
+                    done = false;
+                    break;
+                }
+            }
+            if done {
+                TWIN18[if into_twin { S_INTO } else { S_BACK }].fetch_add(1, Relaxed);
+                TWIN18[S_BYTES].fetch_add(all * u64::from(s.2), Relaxed);
+            } else {
+                // The buffer copies all of it again (the same bytes).
+                TWIN18[S_FALLBACK].fetch_add(1, Relaxed);
+                left.push(s);
+            }
+        }
+        rec.full_barrier();
+        left
     }
 }
 
@@ -699,6 +918,24 @@ mod tests {
         assert!(sub_in(1, 13, 8, 7, 12));
         // A view of nothing the texture has.
         assert_eq!(sub_mask(1, 6, 0, 1, 6, 1), 0);
+    }
+
+    #[test]
+    fn w18a_route_picks_copy_program_or_buffer() {
+        // Off: always the buffer (f09d38d7d exactly).
+        assert_eq!(route(true, false, true, true, true), Route::Buffer);
+        assert_eq!(route(false, false, true, true, true), Route::Buffer);
+        // Same-size planes (D16/R16, D32/R32, S8/R8): maintenance8 or the
+        // buffer, whatever the programs.
+        assert_eq!(route(true, true, true, false, false), Route::Copy);
+        assert_eq!(route(true, true, false, true, true), Route::Buffer);
+        // A D24 plane and its R16 twin: the programs when they can run and
+        // the depth texture has the usage, else the buffer (maintenance8
+        // has no D24 <-> R16 copy).
+        assert_eq!(route(false, true, true, true, true), Route::Program);
+        assert_eq!(route(false, true, false, true, true), Route::Program);
+        assert_eq!(route(false, true, true, false, true), Route::Buffer);
+        assert_eq!(route(false, true, true, true, false), Route::Buffer);
     }
 
     #[test]

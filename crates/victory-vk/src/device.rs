@@ -119,7 +119,32 @@ pub struct Feats {
     /// targets are made with compression off where the card allows it
     /// ([`Device::alias_no_dcc`]).
     pub compress: vk::PhysicalDeviceImageCompressionControlFeaturesEXT<'static>,
+    /// Wave 18A: direct copies between a depth or stencil aspect and a
+    /// colour image of its size (`VK_KHR_maintenance8`): the depth twins'
+    /// copies with no buffer between ([`Device::has_maintenance8`]).
+    pub maint8: Maintenance8Features,
     pub heap: DescriptorHeapFeatures,
+}
+
+/// `VkPhysicalDeviceMaintenance8FeaturesKHR` (Vulkan-Headers 1.4.309+;
+/// newer than ash 0.38's 1.3.281 bindings). Wave 18A.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Maintenance8Features {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub maintenance8: vk::Bool32,
+}
+impl Default for Maintenance8Features {
+    fn default() -> Self {
+        Self {
+            // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR
+            // (extension 575).
+            s_type: vk::StructureType::from_raw(1_000_574_000),
+            p_next: std::ptr::null_mut(),
+            maintenance8: 0,
+        }
+    }
 }
 
 /// `VkPhysicalDeviceDescriptorHeapFeaturesEXT` (Vulkan-Headers 1.4.363;
@@ -198,7 +223,7 @@ impl Feats {
             (&raw mut self.v12).cast(),
             (&raw mut self.v13).cast(),
         ];
-        let opt: [(&str, *mut c_void); 21] = [
+        let opt: [(&str, *mut c_void); 22] = [
             // The KHR extension (promoted from NV: same structure and sType; ash 0.38 names the NV one).
             (
                 "VK_KHR_compute_shader_derivatives",
@@ -254,6 +279,7 @@ impl Feats {
                 "VK_EXT_image_compression_control",
                 (&raw mut self.compress).cast(),
             ),
+            ("VK_KHR_maintenance8", (&raw mut self.maint8).cast()),
         ];
         for (name, p) in opt {
             if has(name) {
@@ -436,6 +462,7 @@ impl Feats {
             pos_fetch.ray_tracing_position_fetch,
             diag.diagnostics_config,
             compress.image_compression_control,
+            maint8.maintenance8,
             heap.descriptor_heap,
         );
         on
@@ -486,7 +513,8 @@ impl Feats {
             pos_fetch,
             diag,
             prob,
-            compress
+            compress,
+            maint8
         );
         out
     }
@@ -562,6 +590,9 @@ pub struct Device {
     /// `VICTORY_VK_PIPE_STATS=1`: `VK_KHR_pipeline_executable_properties`
     /// loader for dumping compiler register/spill/shared-memory stats.
     pub pipe_exec: Option<ash::khr::pipeline_executable_properties::Device>,
+    /// Wave 18A: `VK_KHR_push_descriptor`, for the twin programs' image
+    /// descriptors (`list::twin_copy`).
+    pub push_desc: Option<ash::khr::push_descriptor::Device>,
 }
 
 /// The fixed device extension set (M0): the plan's list plus what the title's
@@ -606,6 +637,11 @@ pub const WANTED: &[&str] = &[
     // (`Device::alias_no_dcc`). Not on the 5070 Ti (driver 621.40), so its
     // cache key is unchanged there; a card that has it re-warms once.
     "VK_EXT_image_compression_control",
+    // Wave 18A (12-11): the depth twins' copies without a buffer between
+    // (direct depth/stencil <-> colour copies; D24 through our own programs,
+    // whose image descriptors are pushed). A cache-key change: one re-warm.
+    "VK_KHR_maintenance8",
+    "VK_KHR_push_descriptor",
 ];
 
 /// The resource descriptor buffers a recording binds at once: the heap and the
@@ -951,6 +987,13 @@ impl Device {
         }
         let pipe_exec = on("VK_KHR_pipeline_executable_properties")
             .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
+        let push_desc = on("VK_KHR_push_descriptor")
+            .then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        tracing::info!(
+            maintenance8 = on("VK_KHR_maintenance8") && feats.maint8.maintenance8 == vk::TRUE,
+            push_descriptor = push_desc.is_some(),
+            "vk: Wave 18A extensions (depth twins without a buffer between)"
+        );
         tracing::info!(
             extension = on("VK_EXT_image_compression_control"),
             feature = feats.compress.image_compression_control == vk::TRUE,
@@ -997,11 +1040,21 @@ impl Device {
             host_mem,
             crumbs,
             pipe_exec,
+            push_desc,
         })
     }
 
     pub fn has(&self, ext: &str) -> bool {
         self.exts.contains(ext)
+    }
+
+    /// Wave 18A: `VK_KHR_maintenance8` is on with its feature: a depth or
+    /// stencil aspect copies straight to and from a colour image of its size
+    /// (`vkCmdCopyImage`; D16 <-> R16, D32 and D24 <-> R32, S8 <-> R8).
+    /// False on a card or driver without it (the copies go through a buffer).
+    pub fn has_maintenance8(&self) -> bool {
+        self.feats.maint8.maintenance8 == vk::TRUE
+            && self.enabled.iter().any(|e| e == "VK_KHR_maintenance8")
     }
 
     /// Wave 10D: `info` made `CONCURRENT` over the graphics family and the
