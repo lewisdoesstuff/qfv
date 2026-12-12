@@ -23,6 +23,15 @@ pub fn run(
     victory_hle::modules::xmem::pre_reserve_low_32bit();
     // And the vk pool window, before anything else in the process takes part of it.
     victory_hle::modules::xmem::pre_reserve_window();
+    // The window now, with a status screen until the first flip takes it,
+    // and the shaders warmed first when the cache is not warm for this exe
+    // (`prewarm`): a cold start never sits silent on a black screen.
+    if execute && std::env::var("VICTORY_BACKEND").is_ok_and(|b| b.trim() == "vk") {
+        victory_gpu::splash::open("Starting...");
+        crate::prewarm::gate();
+        victory_gpu::splash::set("Starting the game...", "", None);
+        victory_gpu::splash::follow_boot();
+    }
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;

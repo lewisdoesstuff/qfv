@@ -7,6 +7,8 @@ mod census;
 mod dxilq;
 mod inspect;
 #[cfg(windows)]
+mod prewarm;
+#[cfg(windows)]
 mod replay;
 mod run;
 mod shader;
