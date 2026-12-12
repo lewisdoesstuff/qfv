@@ -221,6 +221,7 @@ fn build() -> Shared {
         staging_slab: RING_SLAB,
         staging_slabs: RING_SLABS,
         fence_slots: 64,
+        device_extra: Default::default(),
     };
     let backend: &'static Backend = Box::leak(Box::new(
         Backend::new(&cfg).unwrap_or_else(|e| panic!("Backend::new: {e}")),

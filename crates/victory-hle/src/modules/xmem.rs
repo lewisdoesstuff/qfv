@@ -169,6 +169,10 @@ fn virtual_alloc(
     protect: u32,
     on_commit: impl FnOnce(usize, usize),
 ) -> *mut c_void {
+    // DLSS's start may hold the title's window (CUDA's reservations,
+    // `victory_gpu::streamline::window`): a title allocation waits for it
+    // to be given back. Nothing (one load) unless a hold was ever made.
+    let _open = victory_gpu::streamline::window::wait_open();
     // As the title asked, for the GPU side (lazy copy-back takes
     // write-combined placeholders only).
     let (asked_kind, asked_protect) = (kind, protect);

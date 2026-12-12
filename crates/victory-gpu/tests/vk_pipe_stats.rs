@@ -133,7 +133,11 @@ fn dump_compute_pipeline_stats() {
     unsafe {
         std::env::set_var("VICTORY_VK_PIPE_STATS", "1");
     }
-    let dev = Device::new(Options { heap: false }).expect("Device::new");
+    let dev = Device::new(Options {
+        heap: false,
+        ..Default::default()
+    })
+    .expect("Device::new");
     let pe = dev
         .pipe_exec
         .as_ref()
@@ -325,7 +329,11 @@ fn probe_nvidia_const_array_cutoff() {
     unsafe {
         std::env::set_var("VICTORY_VK_PIPE_STATS", "1");
     }
-    let dev = Device::new(Options { heap: false }).expect("Device::new");
+    let dev = Device::new(Options {
+        heap: false,
+        ..Default::default()
+    })
+    .expect("Device::new");
     let pe = dev.pipe_exec.as_ref().expect("pipe_exec");
 
     // Minimal compute shader with 1 or 2 Private/Function initialized float arrays read dynamically.

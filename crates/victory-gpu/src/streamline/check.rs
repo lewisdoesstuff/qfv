@@ -1,0 +1,606 @@
+//! `victory upscaler-check [--device]`: whether DLSS can start here, without
+//! the title.
+//!
+//! Without `--device`: the library is found, its signatures checked,
+//! `slInit` called for Vulkan, DLSS's support and what it needs of the
+//! device read, and Streamline shut down.
+//!
+//! With `--device` (it uses the card: never while a game runs): a real
+//! device is made with those extras and handed to Streamline, the optimal
+//! render sizes asked for 3840x2160 and 1920x1080 in every mode, and three
+//! real evaluations recorded and run on stand-in images; the output must
+//! not be all zero and `slShutdown` must succeed.
+
+use super::abi;
+
+/// The check; `Err` says what failed.
+pub fn run(device: bool) -> Result<(), String> {
+    let asked = super::Asked::from_env()?;
+    let dir = super::find_dir(asked.dir.as_deref()).ok_or_else(|| {
+        format!(
+            "no {} in any of {:?} (VICTORY_STREAMLINE_DIR)",
+            super::INTERPOSER,
+            super::dirs(asked.dir.as_deref())
+        )
+    })?;
+    println!("streamline     {}", dir.display());
+    for name in super::SIGNED {
+        let path = std::path::absolute(dir.join(name)).map_err(|e| e.to_string())?;
+        super::verify_signature(&path)?;
+        println!("signed         {name}");
+    }
+    let sl = super::start(&dir, asked.log_dir.as_deref())?;
+    println!("slInit         ok (Vulkan, manual hooking, no downloads)");
+    match super::supported_on_nvidia(sl) {
+        Ok(()) => println!("supported      DLSS Super Resolution: yes"),
+        Err(why) => {
+            println!("supported      no: {why}");
+            let _ = super::shutdown();
+            return Err(why);
+        }
+    }
+    #[cfg(feature = "vk")]
+    {
+        let extra = match super::requirements(sl) {
+            Ok(extra) => extra,
+            Err(why) => {
+                let _ = super::shutdown();
+                return Err(why);
+            }
+        };
+        println!("instance ext   {}", extra.instance_exts.join(" "));
+        println!("device ext     {}", extra.device_exts.join(" "));
+        println!("features 1.2   {}", extra.features12.join(" "));
+        println!("features 1.3   {}", extra.features13.join(" "));
+        println!(
+            "queues         {} graphics, {} compute",
+            extra.graphics_queues, extra.compute_queues
+        );
+        if device {
+            let plan = super::Plan {
+                asked: asked.clone(),
+                dir: dir.clone(),
+                extra: extra.clone(),
+            };
+            let _ = super::PLAN.set(plan);
+            return on_device::run(sl, extra);
+        }
+    }
+    #[cfg(not(feature = "vk"))]
+    if device {
+        let _ = super::shutdown();
+        return Err("--device needs a build with the Vulkan backend".into());
+    }
+    let code = super::shutdown();
+    println!("slShutdown     {} ({code})", abi::result_name(code));
+    if code != abi::RESULT_OK {
+        return Err(format!("slShutdown: {} ({code})", abi::result_name(code)));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vk")]
+mod on_device {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use ash::vk;
+    use ash::vk::Handle;
+    use victory_vk::device::{Device, Options, extra::Extra};
+
+    use super::super::{Sl, abi, plan};
+
+    /// One stand-in image, its memory and view.
+    struct Image {
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        view: vk::ImageView,
+        format: vk::Format,
+        size: [u32; 2],
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    }
+
+    fn memory_type(dev: &Device, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..dev.mem.memory_type_count).find(|&i| {
+            bits & (1 << i) != 0
+                && dev.mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+        })
+    }
+
+    fn image(
+        dev: &Device,
+        format: vk::Format,
+        size: [u32; 2],
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Image, String> {
+        let d = &dev.device;
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: size[0],
+                height: size[1],
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation and binding on a live device.
+        unsafe {
+            let image = d
+                .create_image(&ci, None)
+                .map_err(|e| format!("vkCreateImage: {e}"))?;
+            let req = d.get_image_memory_requirements(image);
+            let ty = memory_type(
+                dev,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or("no device-local memory type")?;
+            let memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .map_err(|e| format!("vkAllocateMemory: {e}"))?;
+            d.bind_image_memory(image, memory, 0)
+                .map_err(|e| format!("vkBindImageMemory: {e}"))?;
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(range(aspect)),
+                    None,
+                )
+                .map_err(|e| format!("vkCreateImageView: {e}"))?;
+            Ok(Image {
+                image,
+                memory,
+                view,
+                format,
+                size,
+                usage,
+                aspect,
+            })
+        }
+    }
+
+    fn range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .level_count(1)
+            .layer_count(1)
+    }
+
+    fn barrier(
+        i: &Image,
+        from: vk::ImageLayout,
+        to: vk::ImageLayout,
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+            .old_layout(from)
+            .new_layout(to)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(i.image)
+            .subresource_range(range(i.aspect))
+    }
+
+    fn resource(i: &Image, layout: u32) -> abi::Resource {
+        abi::Resource::vk_image(
+            i.image.as_raw(),
+            i.memory.as_raw(),
+            i.view.as_raw(),
+            layout,
+            i.size,
+            i.format.as_raw() as u32,
+            1,
+            1,
+            0,
+            i.usage.as_raw(),
+        )
+    }
+
+    /// Records `f` into a fresh command buffer, runs it and waits.
+    fn submit(
+        dev: &Device,
+        pool: vk::CommandPool,
+        f: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<(), String> {
+        let d = &dev.device;
+        // SAFETY: one command buffer of our own pool, run and waited for.
+        unsafe {
+            let cb = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?[0];
+            d.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
+            f(cb);
+            d.end_command_buffer(cb)
+                .map_err(|e| format!("vkEndCommandBuffer: {e}"))?;
+            let cbs = [cb];
+            d.queue_submit(
+                dev.queue,
+                &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                vk::Fence::null(),
+            )
+            .map_err(|e| format!("vkQueueSubmit: {e}"))?;
+            d.queue_wait_idle(dev.queue)
+                .map_err(|e| format!("vkQueueWaitIdle: {e}"))?;
+            d.free_command_buffers(pool, &cbs);
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(sl: &Sl, extra: Extra) -> Result<(), String> {
+        let dev = Device::new(Options { heap: false, extra })
+            .map_err(|e| format!("the Vulkan device with DLSS's extras: {e}"))?;
+        println!(
+            "device         {} (driver {})",
+            String::from_utf8_lossy(
+                &dev.props
+                    .device_name
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as u8)
+                    .collect::<Vec<u8>>()
+            ),
+            dev.driver_version()
+        );
+        let out = evaluate_on(sl, &dev);
+        // Streamline goes before the device.
+        let code = super::super::shutdown();
+        println!("slShutdown     {} ({code})", abi::result_name(code));
+        drop(dev);
+        out?;
+        if code != abi::RESULT_OK {
+            return Err(format!("slShutdown: {} ({code})", abi::result_name(code)));
+        }
+        Ok(())
+    }
+
+    fn evaluate_on(sl: &Sl, dev: &Device) -> Result<(), String> {
+        super::super::hand_over(sl, dev)?;
+        println!("slSetVulkanInfo ok");
+        let functions = super::super::functions(sl)?;
+        let _ = super::super::FUNCTIONS.set(functions);
+        super::super::DLSS_READY.store(true, Relaxed);
+        super::super::log_version(sl);
+        let f = super::super::FUNCTIONS.get().ok_or("no DLSS functions")?;
+        let preset = super::super::PLAN.get().map_or(0, |p| p.asked.preset);
+        let mut render = None;
+        {
+            let mut calls = super::super::calls();
+            for output in [[3840, 2160], [1920, 1080]] {
+                for &mode in &plan::MODES {
+                    let sizes = super::super::optimal_sizes(&mut calls, f, preset, output, mode);
+                    match sizes {
+                        Some([opt, min, max]) => println!(
+                            "optimal        {}x{} {:<16} {}x{} (min {}x{}, max {}x{})",
+                            output[0],
+                            output[1],
+                            plan::sl_mode_name(mode),
+                            opt[0],
+                            opt[1],
+                            min[0],
+                            min[1],
+                            max[0],
+                            max[1]
+                        ),
+                        None => println!(
+                            "optimal        {}x{} {:<16} none",
+                            output[0],
+                            output[1],
+                            plan::sl_mode_name(mode)
+                        ),
+                    }
+                    if output == [1920, 1080] && mode == abi::DLSS_MAX_QUALITY {
+                        render = sizes.map(|s| s[0]);
+                    }
+                }
+            }
+        }
+        let render = render.ok_or("DLSS answered no render size for quality at 1920x1080")?;
+        let output = [1920, 1080];
+        evaluate_three(dev, render, output)
+    }
+
+    fn evaluate_three(dev: &Device, render: [u32; 2], output: [u32; 2]) -> Result<(), String> {
+        use vk::ImageUsageFlags as U;
+        let d = &dev.device;
+        let color = vk::ImageAspectFlags::COLOR;
+        let images = [
+            image(
+                dev,
+                vk::Format::R16G16B16A16_SFLOAT,
+                render,
+                U::SAMPLED | U::TRANSFER_DST,
+                color,
+            )?,
+            image(
+                dev,
+                vk::Format::D32_SFLOAT,
+                render,
+                U::SAMPLED | U::TRANSFER_DST,
+                vk::ImageAspectFlags::DEPTH,
+            )?,
+            image(
+                dev,
+                vk::Format::R16G16_SFLOAT,
+                render,
+                U::SAMPLED | U::TRANSFER_DST,
+                color,
+            )?,
+            image(
+                dev,
+                vk::Format::R16G16B16A16_SFLOAT,
+                output,
+                U::STORAGE | U::TRANSFER_SRC,
+                color,
+            )?,
+        ];
+        let [colour, depth, motion, out] = &images;
+        // SAFETY: a plain pool on the device's own queue family.
+        let pool = unsafe {
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(dev.family),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
+        let bytes = u64::from(output[0]) * u64::from(output[1]) * 8;
+        let result = (|| -> Result<(), String> {
+            // The stand-ins' contents: a grey-ish colour, a mid depth, still
+            // motion; the output black.
+            submit(dev, pool, |cb| {
+                let to_dst: Vec<_> = images
+                    .iter()
+                    .map(|i| {
+                        barrier(
+                            i,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )
+                    })
+                    .collect();
+                // SAFETY: a recording command buffer; our images.
+                unsafe {
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                    );
+                    let r = [range(color)];
+                    d.cmd_clear_color_image(
+                        cb,
+                        colour.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue {
+                            float32: [0.5, 0.25, 0.125, 1.0],
+                        },
+                        &r,
+                    );
+                    d.cmd_clear_color_image(
+                        cb,
+                        motion.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue { float32: [0.0; 4] },
+                        &r,
+                    );
+                    d.cmd_clear_depth_stencil_image(
+                        cb,
+                        depth.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearDepthStencilValue {
+                            depth: 0.5,
+                            stencil: 0,
+                        },
+                        &[range(vk::ImageAspectFlags::DEPTH)],
+                    );
+                    let to_use = [
+                        barrier(
+                            colour,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ),
+                        barrier(
+                            depth,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ),
+                        barrier(
+                            motion,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        ),
+                        barrier(
+                            out,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::GENERAL,
+                        ),
+                    ];
+                    d.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().image_memory_barriers(&to_use),
+                    );
+                }
+            })?;
+            let read = plan::LAYOUT_SHADER_READ_ONLY;
+            for n in 0..3 {
+                let camera = plan::Camera {
+                    jitter: [0.0, 0.0],
+                    motion_scale: [1.0, 1.0],
+                    render,
+                    output,
+                    near: 0.1,
+                    far: 1000.0,
+                    fov_y: 1.0,
+                    reset: n == 0,
+                    flags: plan::FFX_HIGH_DYNAMIC_RANGE
+                        | plan::FFX_DEPTH_INVERTED
+                        | plan::FFX_AUTO_EXPOSURE,
+                };
+                let id = super::super::next_id();
+                let p = super::super::prepare(&camera, 1.0, true, id)?;
+                let mut resources = [
+                    (
+                        resource(colour, read),
+                        abi::BUFFER_SCALING_INPUT_COLOR,
+                        render,
+                    ),
+                    (resource(depth, read), abi::BUFFER_DEPTH, render),
+                    (resource(motion, read), abi::BUFFER_MOTION_VECTORS, render),
+                    (
+                        resource(out, plan::LAYOUT_GENERAL),
+                        abi::BUFFER_SCALING_OUTPUT_COLOR,
+                        output,
+                    ),
+                ];
+                let mut tags: Vec<abi::ResourceTag> = resources
+                    .iter_mut()
+                    .map(|(r, kind, size)| {
+                        abi::ResourceTag::new(
+                            r,
+                            *kind,
+                            abi::VALID_UNTIL_EVALUATE,
+                            abi::Extent::sized(*size),
+                        )
+                    })
+                    .collect();
+                let mut inputs: Vec<*const abi::BaseStructure> =
+                    vec![std::ptr::from_ref(&p.viewport.base)];
+                inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+                let mut code = -1;
+                submit(dev, pool, |cb| {
+                    code = super::super::evaluate(&p, &inputs, cb.as_raw());
+                })?;
+                drop(p);
+                println!(
+                    "evaluate {}     {} ({code}), {}x{} -> {}x{}",
+                    n + 1,
+                    abi::result_name(code),
+                    render[0],
+                    render[1],
+                    output[0],
+                    output[1]
+                );
+                if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+                    return Err(format!(
+                        "slEvaluateFeature: {} ({code})",
+                        abi::result_name(code)
+                    ));
+                }
+            }
+            let nonzero = read_back_nonzero(dev, pool, out, bytes)?;
+            println!("output         {nonzero} of {} bytes not zero", bytes);
+            if nonzero == 0 {
+                return Err("DLSS's output is all zero".into());
+            }
+            Ok(())
+        })();
+        // SAFETY: the queue is idle (every submission was waited for), and
+        // Streamline keeps none of the stand-ins past an evaluation.
+        unsafe {
+            let _ = d.device_wait_idle();
+            d.destroy_command_pool(pool, None);
+            for i in &images {
+                d.destroy_image_view(i.view, None);
+                d.destroy_image(i.image, None);
+                d.free_memory(i.memory, None);
+            }
+        }
+        result
+    }
+
+    /// The output read back; how many of its bytes are not zero.
+    fn read_back_nonzero(
+        dev: &Device,
+        pool: vk::CommandPool,
+        out: &Image,
+        bytes: u64,
+    ) -> Result<usize, String> {
+        let d = &dev.device;
+        // SAFETY: a host buffer of our own, written by a copy we wait for,
+        // then mapped and read; freed after.
+        unsafe {
+            let buffer = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(bytes)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                    None,
+                )
+                .map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let ty = memory_type(
+                dev,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .ok_or("no host-visible memory type")?;
+            let memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .map_err(|e| format!("vkAllocateMemory: {e}"))?;
+            d.bind_buffer_memory(buffer, memory, 0)
+                .map_err(|e| format!("vkBindBufferMemory: {e}"))?;
+            submit(dev, pool, |cb| {
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: out.size[0],
+                        height: out.size[1],
+                        depth: 1,
+                    });
+                d.cmd_copy_image_to_buffer(
+                    cb,
+                    out.image,
+                    vk::ImageLayout::GENERAL,
+                    buffer,
+                    &[region],
+                );
+            })?;
+            let at = d
+                .map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
+                .map_err(|e| format!("vkMapMemory: {e}"))?;
+            let data = std::slice::from_raw_parts(at.cast::<u8>(), bytes as usize);
+            let nonzero = data.iter().filter(|&&b| b != 0).count();
+            d.unmap_memory(memory);
+            d.destroy_buffer(buffer, None);
+            d.free_memory(memory, None);
+            Ok(nonzero)
+        }
+    }
+}

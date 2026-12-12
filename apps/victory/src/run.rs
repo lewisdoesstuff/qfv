@@ -88,6 +88,10 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // DLSS (`VICTORY_DLSS=1`): Streamline starts before the title's DLLs,
+    // the title and the Vulkan device (manual hooking; CUDA's room above
+    // the title's window). Nothing happens without the switch.
+    let dlss = execute && start_dlss();
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -102,6 +106,8 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // With DLSS, the title's FidelityFX API goes through ours.
+    let with_dlls = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -146,7 +152,23 @@ pub fn run(
             victory_gpu::bench::title::said(done);
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, dlss) };
+        // DLSS: the title renders through its FidelityFX path at the mode's
+        // scale (all places or none; DLSS off if not).
+        if dlss && let Some(mode) = victory_gpu::streamline::mode() {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            let done = unsafe {
+                victory_loader::resolution::apply_dlss(
+                    image.base(),
+                    size,
+                    mode.ffx_mode(),
+                    mode.scale(),
+                )
+            };
+            if let Err(why) = done {
+                victory_gpu::streamline::renderer_refused(&why);
+            }
+        }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::frame_rate::apply_asked(image.base(), size) };
         // Streamed textures' engine hooks (VICTORY_VK_MIPS_HOOKS, default on
@@ -488,6 +510,33 @@ fn watch(base: usize, size: usize) {
     });
 }
 
+/// `VICTORY_DLSS=1`: Streamline started for Vulkan (`victory_gpu::streamline`),
+/// at a mode the title has room for: DLAA (a full-size scene) only on Series X
+/// at an output of at most 2560x1440. False without the switch or when
+/// DLSS cannot start (said why); the title then renders as before.
+#[cfg(windows)]
+fn start_dlss() -> bool {
+    use victory_gpu::streamline;
+    let mut asked = match streamline::Asked::from_env() {
+        Ok(asked) => asked,
+        Err(why) => {
+            eprintln!("VIctory: {why}; DLSS is off");
+            return false;
+        }
+    };
+    if !asked.dlss {
+        return false;
+    }
+    let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
+    let full_size_fits = !series_s
+        && std::env::var("VICTORY_OUTPUT")
+            .ok()
+            .and_then(|s| victory_loader::resolution::parse_output(&s))
+            .is_some_and(|(w, h)| w * h <= 2560 * 1440);
+    asked.fit(series_s, full_size_fits);
+    streamline::init(&asked)
+}
+
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
@@ -543,6 +592,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = victory_hle::modules::fidelityfx::Interpose { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

@@ -263,6 +263,17 @@ enum Command {
         #[arg(long)]
         headless: bool,
     },
+    /// Whether DLSS (NVIDIA Streamline 2.14.16) can start on Vulkan here:
+    /// the library found and its signatures checked, `slInit` for Vulkan,
+    /// DLSS's support and the instance and device extensions it needs.
+    /// `VICTORY_STREAMLINE_DIR` names the folder to load from first.
+    UpscalerCheck {
+        /// Also make a Vulkan device with those, hand it to Streamline, ask
+        /// the optimal render sizes and run three evaluations on stand-in
+        /// images (uses the card: never while a game runs).
+        #[arg(long)]
+        device: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -455,6 +466,11 @@ fn main() -> Result<()> {
             warm,
             headless,
         } => replay::run(&trace, loops, warm, headless),
+        #[cfg(windows)]
+        Command::UpscalerCheck { device } => victory_gpu::streamline::check::run(device)
+            .map_err(|why| anyhow::anyhow!("upscaler-check: {why}")),
+        #[cfg(not(windows))]
+        Command::UpscalerCheck { .. } => anyhow::bail!("victory upscaler-check needs Windows"),
     }
 }
 

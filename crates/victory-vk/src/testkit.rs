@@ -184,7 +184,10 @@ impl Kit {
                     .into(),
             );
         }
-        let dev = Device::new(Options { heap: false })?;
+        let dev = Device::new(Options {
+            heap: false,
+            ..Default::default()
+        })?;
         let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default()

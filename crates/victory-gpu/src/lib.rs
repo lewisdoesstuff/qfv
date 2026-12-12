@@ -259,6 +259,10 @@ pub fn log_vk_at_crash() {
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_tex;
 
+// DLSS Super Resolution through NVIDIA Streamline (`VICTORY_DLSS=1`, vk).
+#[cfg(windows)]
+pub mod streamline;
+
 /// Streamed textures' engine hooks (`VICTORY_VK_MIPS_HOOKS`, default on for
 /// the build `b99f876b74d4a77f…` under vk): the sites apps/victory has
 /// victory-loader patch, and DirectStorage's notice of a request's end.

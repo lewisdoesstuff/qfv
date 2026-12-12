@@ -41,6 +41,9 @@ pub struct Config {
     pub staging_slabs: u32,
     /// Title-fence slab slots.
     pub fence_slots: u32,
+    /// Extensions, features and queues the device gets beyond the fixed set
+    /// (`device::extra`; empty but with `VICTORY_DLSS=1`).
+    pub device_extra: crate::device::extra::Extra,
 }
 
 pub struct Backend {
@@ -312,8 +315,13 @@ impl Backend {
                 "vk startup vram waterfall"
             );
         };
-        let dev =
-            Arc::new(Device::new(crate::device::Options { heap: false }).map_err(Error::Other)?);
+        let dev = Arc::new(
+            Device::new(crate::device::Options {
+                heap: false,
+                extra: cfg.device_extra.clone(),
+            })
+            .map_err(Error::Other)?,
+        );
         log_vram(&dev, "after Device::new");
         let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
         log_vram(&dev, "after SparsePool::new");

@@ -607,7 +607,13 @@ mod tests {
         };
         k.validate_spirv_module(&spv::SPIRV).unwrap();
         // The watch keeps its device (`Arc`) as the backend's does.
-        let dev = Arc::new(Device::new(crate::device::Options { heap: false }).unwrap());
+        let dev = Arc::new(
+            Device::new(crate::device::Options {
+                heap: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         let d = &dev.device;
         let (wd, ht) = (64u32, 64u32);
         let format = vk::Format::R8G8B8A8_UNORM;

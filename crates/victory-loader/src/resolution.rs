@@ -37,6 +37,18 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//! - **DLSS** (`VICTORY_DLSS=1`, [`apply_dlss`]; the three switches above
+//!   are then not applied): the title renders through its FidelityFX path
+//!   (renderer 7 at the picker's selection, [`SELECTION`]) with the scene at
+//!   the DLSS mode's scale. FidelityFX's render size method notes the
+//!   mode's FidelityFX quality mode and always takes its scaled branch; for
+//!   a mode other than quality that branch loads the mode's scale from the
+//!   native branch's literal (unreached then), as SandBar's byte-checked
+//!   1.0.2.1 patch does (`apps/victory/src/native_1440p.rs`
+//!   `prepare_upscaler`, from DexNom's `prepare_fsr_4k`). The title's own
+//!   scene scale ([`OWN_SCALE`]) is set to the same, as the stock image
+//!   pairs them. All four places are compared first; none is written if
+//!   one differs.
 
 /// What became of a site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +225,55 @@ pub const PICKER: Site = Site {
     ],
 };
 
+/// The picker's choice, +0x7e9421: `mov eax, 6 ; cmovne eax, ecx` (6, or 7
+/// on Series S with its flag).
+pub const SELECTION: Site = Site {
+    at: 0x7e9421,
+    what: "renderer selection",
+    bytes: &[0xb8, 0x06, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1],
+};
+
+/// The scale FidelityFX's scaled branch loads, +0x615d95c (2/3; shared with
+/// other code, so only compared, never written).
+pub const UPSCALER_SCALE: Site = Site {
+    at: 0x615d95c,
+    what: "FidelityFX's scaled-branch scale",
+    bytes: &[0xab, 0xaa, 0x2a, 0x3f],
+};
+
+/// What goes at [`SELECTION`] for DLSS: `mov eax, 7` and `nop`s.
+pub const SELECTION_FFX: [u8; 8] = [0xb8, 0x07, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
+
+/// FidelityFX's quality modes (`FfxApiUpscaleQualityMode`) as the title
+/// notes them at +0x90 of its upscaler.
+pub const FFX_QUALITY: u8 = 1;
+
+/// What goes at [`FFX_SCALE`] for DLSS at FidelityFX quality mode
+/// `ffx_mode` and render scale `scale`. At +0x1a the console check's
+/// result (`movzx eax, al ; mov [r14+90h], eax ; test al, al ; jne`)
+/// becomes `mov eax, ffx_mode ; mov [r14+90h], eax ; jmp scaled`; for
+/// another mode than quality the native branch's load (+0x28, unreached
+/// now) keeps `scale` as its operand and the scaled branch's load (+0x32)
+/// reads it there.
+pub fn dlss_ffx_code(ffx_mode: u8, scale: f32) -> Vec<u8> {
+    const SIZING: usize = 0x1a;
+    const NATIVE_LOAD: usize = 0x28;
+    const SCALED_LOAD: usize = 0x32;
+    let mut c = FFX_SCALE.bytes.to_vec();
+    c[SIZING..SIZING + 14].copy_from_slice(&[
+        0xb8, ffx_mode, 0x00, 0x00, 0x00, // mov eax, mode
+        0x41, 0x89, 0x86, 0x90, 0x00, 0x00, 0x00, // mov [r14+90h], eax
+        0xeb, 0x0a, // jmp scaled
+    ]);
+    if ffx_mode != FFX_QUALITY {
+        let literal = NATIVE_LOAD + 4;
+        c[literal..literal + 4].copy_from_slice(&scale.to_le_bytes());
+        let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
+        c[SCALED_LOAD + 4..SCALED_LOAD + 8].copy_from_slice(&displacement.to_le_bytes());
+    }
+    c
+}
+
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
@@ -330,8 +391,11 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
+/// With `dlss` (DLSS on, [`apply_dlss`] sets the renderer and scale) only
+/// the output size is applied: `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`
+/// and `VICTORY_UPSCALER` are said to be ignored.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
@@ -339,14 +403,30 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
-    if let Some(s) = asked_render_scale() {
-        asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
-    }
-    if let Some(s) = asked_ffx_scale() {
-        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    if dlss {
+        for name in [
+            "VICTORY_RENDER_SCALE",
+            "VICTORY_FFX_SCALE",
+            "VICTORY_UPSCALER",
+        ] {
+            if std::env::var_os(name).is_some() {
+                tracing::warn!(
+                    name,
+                    "resolution: ignored with VICTORY_DLSS=1 (DLSS sets the renderer and its scale)"
+                );
+                println!("resolution: {name} ignored with VICTORY_DLSS=1");
+            }
+        }
+    } else {
+        if let Some(s) = asked_render_scale() {
+            asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+        }
+        if let Some(s) = asked_ffx_scale() {
+            asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+        }
+        if let Some(kind) = asked_upscaler() {
+            asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+        }
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -370,9 +450,112 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+/// DLSS's renderer path: renderer 7 (FidelityFX) every time, its render
+/// size at FidelityFX quality mode `ffx_mode` and `scale`, and the title's
+/// own scene scale the same. Every place is compared first; none is written
+/// unless all are the expected bytes (`Err` says which is not).
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_dlss(base: usize, size: usize, ffx_mode: u8, scale: f32) -> Result<(), String> {
+    let sites: [(&Site, Option<Vec<u8>>); 4] = [
+        (&SELECTION, Some(SELECTION_FFX.to_vec())),
+        (&FFX_SCALE, Some(dlss_ffx_code(ffx_mode, scale))),
+        (&UPSCALER_SCALE, None),
+        (&OWN_SCALE, Some(own_scale_code(scale))),
+    ];
+    for (site, _) in &sites {
+        // SAFETY: the caller's promise.
+        let found = unsafe { matches(base, size, site) };
+        if found != Patched::Done {
+            return Err(format!("{} at title+{:#x}: {found:?}", site.what, site.at));
+        }
+    }
+    for (site, code) in &sites {
+        let Some(code) = code else {
+            continue;
+        };
+        // SAFETY: the caller's promise.
+        let done = unsafe { write(base, size, site, code) };
+        if done != Patched::Done {
+            return Err(format!("{} at title+{:#x}: {done:?}", site.what, site.at));
+        }
+    }
+    tracing::info!(
+        ffx_mode,
+        scale,
+        "resolution: DLSS's renderer path (renderer 7, FidelityFX at the mode's scale) patched"
+    );
+    println!(
+        "resolution: DLSS's renderer path (renderer 7, FidelityFX mode {ffx_mode}, scale {scale:.4}): Done"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DLSS's sites are the title's 1.0.2.1 bytes SandBar checks (the
+    /// selection inside the picker, the sizing inside FidelityFX's method),
+    /// and its code changes only what SandBar's patch does.
+    #[test]
+    fn the_dlss_codes() {
+        // The selection is the picker's `mov eax, 6 ; cmovne eax, ecx`.
+        let at = SELECTION.at - PICKER.at;
+        assert_eq!(&PICKER.bytes[at..at + 8], SELECTION.bytes);
+        assert_eq!(UPSCALER_SCALE.bytes, (2.0f32 / 3.0).to_le_bytes());
+        // The stock sizing, native and scaled loads.
+        let b = FFX_SCALE.bytes;
+        assert_eq!(
+            b[0x1a..0x28],
+            [
+                0x0f, 0xb6, 0xc0, 0x41, 0x89, 0x86, 0x90, 0x00, 0x00, 0x00, 0x84, 0xc0, 0x75, 0x0a
+            ]
+        );
+        assert_eq!(b[0x28..0x2c], [0xc5, 0xfa, 0x10, 0x05]);
+        assert_eq!(b[0x32..0x36], [0xc5, 0xfa, 0x10, 0x05]);
+        let scaled = |c: &[u8]| {
+            let disp = i32::from_le_bytes(c[0x36..0x3a].try_into().unwrap());
+            (FFX_SCALE.at as i64 + 0x3a + i64::from(disp)) as usize
+        };
+        assert_eq!(
+            scaled(b),
+            UPSCALER_SCALE.at,
+            "the scaled branch loads +0x615d95c"
+        );
+        // Quality: the mode noted and the jump only.
+        let q = dlss_ffx_code(FFX_QUALITY, 2.0 / 3.0);
+        assert_eq!(q.len(), b.len());
+        assert_eq!(
+            q[0x1a..0x28],
+            [
+                0xb8, 1, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a
+            ]
+        );
+        assert_eq!(0x1a + 14 + 0x0a, 0x32, "the jump lands on the scaled load");
+        assert!(
+            (0..b.len())
+                .filter(|&i| q[i] != b[i])
+                .all(|i| (0x1a..0x28).contains(&i))
+        );
+        // Performance: the scaled load reads the native load's literal.
+        let p = dlss_ffx_code(3, 0.5);
+        assert_eq!(p[0x1b], 3);
+        assert_eq!(p[0x2c..0x30], 0.5f32.to_le_bytes());
+        assert_eq!(i32::from_le_bytes(p[0x36..0x3a].try_into().unwrap()), -14);
+        assert_eq!(scaled(&p), FFX_SCALE.at + 0x2c);
+        assert!(
+            (0..b.len())
+                .filter(|&i| p[i] != b[i])
+                .all(|i| (0x1a..0x28).contains(&i)
+                    || (0x2c..0x30).contains(&i)
+                    || (0x36..0x3a).contains(&i))
+        );
+        assert_eq!(SELECTION_FFX, [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
+    }
 
     #[test]
     fn switches_parse() {
