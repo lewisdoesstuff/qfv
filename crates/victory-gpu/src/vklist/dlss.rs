@@ -9,6 +9,16 @@
 //! its own pipelines and descriptor sets, and CL state tracking is off, so
 //! the recorder sets its state again after it
 //! (`Recorder::external_foreign`).
+//!
+//! An R9G9B9E5 output (`DXGI_FORMAT_R9G9B9E5_SHAREDEXP`, kept as
+//! `E5B9G9R9_UFLOAT_PACK32` because the title aliases it with `R32_UINT`
+//! compute writes) has no storage or blit-destination support on the
+//! cards: DLSS (or the plain scaling) writes an `R16G16B16A16_SFLOAT`
+//! scratch of the output's size instead (`streamline::record::scratch`,
+//! taken from `UNDEFINED` at each use), and `victory_vk::list::rgb9e5`'s
+//! program packs it into the output through an `R32_UINT` storage view
+//! (the image is made mutable listing `R32_UINT`, `fmt::view_family`),
+//! bit-exact to the shared-exponent spec.
 
 use std::sync::Arc;
 
@@ -89,6 +99,15 @@ fn layout_barrier(
     from: vk::ImageLayout,
     to: vk::ImageLayout,
 ) -> vk::ImageMemoryBarrier2<'static> {
+    image_barrier(t.image, aspects_of(t.format), from, to)
+}
+
+fn image_barrier(
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+) -> vk::ImageMemoryBarrier2<'static> {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
     vk::ImageMemoryBarrier2::default()
@@ -100,15 +119,109 @@ fn layout_barrier(
         .new_layout(to)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(t.image)
+        .image(image)
         .subresource_range(
             vk::ImageSubresourceRange::default()
-                .aspect_mask(aspects_of(t.format))
+                .aspect_mask(aspect)
                 .base_mip_level(0)
                 .level_count(vk::REMAINING_MIP_LEVELS)
                 .base_array_layer(0)
                 .layer_count(vk::REMAINING_ARRAY_LAYERS),
         )
+}
+
+/// The scratch image from `UNDEFINED` (its last contents are not wanted)
+/// to `GENERAL`, after everything before (the last packing read it).
+fn scratch_barrier(s: &sl::record::Scratch) -> vk::ImageMemoryBarrier2<'static> {
+    image_barrier(
+        s.image,
+        vk::ImageAspectFlags::COLOR,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::GENERAL,
+    )
+}
+
+/// What the scratch's writer wrote, seen by the packing program (which
+/// also writes the output: after everything before).
+fn before_packing() -> vk::MemoryBarrier2<'static> {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(S::ALL_COMMANDS)
+        .src_access_mask(A::MEMORY_WRITE)
+        .dst_stage_mask(S::COMPUTE_SHADER)
+        .dst_access_mask(A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE)
+}
+
+/// Whether `out` (R9G9B9E5, which the cards can't store to) can be
+/// written through the scratch and the packing program: an `R32_UINT`
+/// storage view of it is legal (made mutable listing it, with storage
+/// usage) and the program and the scratch's format are there. `Ok(false)`:
+/// not an R9G9B9E5 output.
+fn packs_rgb9e5(
+    b: &'static victory_vk::backend::Backend,
+    out: &TexImage,
+) -> Result<bool, &'static str> {
+    if out.format != vk::Format::E5B9G9R9_UFLOAT_PACK32 {
+        return Ok(false);
+    }
+    if !out.desc.usage.contains(vk::ImageUsageFlags::STORAGE)
+        || !victory_vk::fmt::view_family(out.desc.dxgi).contains(&vk::Format::R32_UINT)
+        || !create_flags(out).contains(vk::ImageCreateFlags::MUTABLE_FORMAT)
+    {
+        return Err("the R9G9B9E5 output has no R32_UINT storage view to pack into");
+    }
+    if !format_can(
+        b,
+        vk::Format::R32_UINT,
+        vk::FormatFeatureFlags::STORAGE_IMAGE,
+    ) || !format_can(
+        b,
+        sl::record::Scratch::FORMAT,
+        vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::BLIT_DST,
+    ) {
+        return Err("the card cannot store R32_UINT or R16G16B16A16_SFLOAT");
+    }
+    if !victory_vk::list::rgb9e5::rgb9e5_pack_ok(&b.dev) {
+        return Err("no R9G9B9E5 packing program (push descriptors)");
+    }
+    Ok(true)
+}
+
+/// An upscaling refused for `why`, logged once per reason with the
+/// output's format, usage and size when it was known.
+fn refused(
+    what: &str,
+    why: &'static str,
+    out: Option<(vk::Format, vk::ImageUsageFlags, [u32; 2])>,
+) {
+    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&why) {
+        return;
+    }
+    seen.push(why);
+    drop(seen);
+    match out {
+        Some((format, usage, size)) => {
+            tracing::warn!(
+                ?format,
+                ?usage,
+                ?size,
+                "{what}: the upscaling was not recorded: {why}"
+            );
+        }
+        None => tracing::warn!("{what}: the upscaling was not recorded: {why}"),
+    }
+}
+
+/// The output's format, usage and size, for [`refused`].
+fn described(t: &TexImage) -> (vk::Format, vk::ImageUsageFlags, [u32; 2]) {
+    (
+        t.format,
+        t.desc.usage,
+        [t.desc.extent.width, t.desc.extent.height],
+    )
 }
 
 fn full_barrier() -> vk::MemoryBarrier2<'static> {
@@ -173,6 +286,21 @@ impl Side {
     /// FidelityFX dispatch. An error leaves the list as it was for the
     /// title's own dispatch (at most a barrier more).
     pub(crate) fn record_dlss(&mut self, up: &Upscale) -> Result<(), &'static str> {
+        let mut out = None;
+        let r = self.record_dlss_on(up, &mut out);
+        if let Err(why) = r {
+            refused("DLSS", why, out);
+        }
+        r
+    }
+
+    /// [`Self::record_dlss`]; `described` gets the output's format, usage
+    /// and size once they are known.
+    fn record_dlss_on(
+        &mut self,
+        up: &Upscale,
+        described_out: &mut Option<(vk::Format, vk::ImageUsageFlags, [u32; 2])>,
+    ) -> Result<(), &'static str> {
         // What the recording deferred (structure builds, depth twins) goes
         // in first: DLSS may read it.
         self.flush_deferred();
@@ -184,6 +312,7 @@ impl Side {
         let snaps = self.upscale_textures(up, used)?;
         let get = |i: usize| snaps[i].as_ref();
         let out = get(sl::OUTPUT).ok_or("no output")?;
+        *described_out = Some(described(out));
         let cam = &up.camera;
         for &(i, _, size) in &kinds(up) {
             let Some(t) = get(i) else {
@@ -205,12 +334,28 @@ impl Side {
                 }
             }
         }
-        if aspects_of(out.format) != vk::ImageAspectFlags::COLOR
+        // An R9G9B9E5 output (which the cards can't store to) is written
+        // through an RGBA16F scratch, packed into it after the evaluation.
+        let scratch = if packs_rgb9e5(b, out)? {
+            Some(sl::record::scratch(b, out)?)
+        } else if aspects_of(out.format) != vk::ImageAspectFlags::COLOR
             || !out.desc.usage.contains(vk::ImageUsageFlags::STORAGE)
             || !format_can(b, out.format, vk::FormatFeatureFlags::STORAGE_IMAGE)
         {
             return Err("the upscaling's output cannot be written by a shader");
-        }
+        } else {
+            None
+        };
+        let packed_view = match scratch {
+            Some(_) => Some(sl::record::view_as(
+                b,
+                out,
+                vk::Format::R32_UINT,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageUsageFlags::STORAGE,
+            )?),
+            None => None,
+        };
         // Inputs read here: noted as the barriers note reads (the alias pool).
         for &(i, _, _) in &kinds(up) {
             if i != sl::OUTPUT && get(i).is_some() {
@@ -231,6 +376,29 @@ impl Side {
             let Some(t) = get(i) else {
                 continue;
             };
+            if i == sl::OUTPUT
+                && let Some(s) = &scratch
+            {
+                // DLSS writes the scratch (GENERAL, as the output would be).
+                formats.push(sl::record::Scratch::FORMAT.as_raw());
+                resources.push((
+                    abi::Resource::vk_image(
+                        s.image.as_raw(),
+                        s.memory.as_raw(),
+                        s.view.as_raw(),
+                        plan::output_layout(up.resources[i].1),
+                        s.extent,
+                        sl::record::Scratch::FORMAT.as_raw() as u32,
+                        1,
+                        1,
+                        0,
+                        sl::record::Scratch::USAGE.as_raw(),
+                    ),
+                    kind,
+                    size,
+                ));
+                continue;
+            }
             let (aspect, usage, layout) = if i == sl::OUTPUT {
                 (
                     vk::ImageAspectFlags::COLOR,
@@ -292,6 +460,9 @@ impl Side {
             ins.push(layout_barrier(t, vk::ImageLayout::GENERAL, read));
             outs.push(layout_barrier(t, read, vk::ImageLayout::GENERAL));
         }
+        if let Some(s) = &scratch {
+            ins.push(scratch_barrier(s));
+        }
 
         let id = sl::next_id();
         let auto_exposure = get(sl::EXPOSURE).is_none();
@@ -318,7 +489,12 @@ impl Side {
         };
         let dev = &b.dev.device;
         let full = [full_barrier()];
-        let code = rec
+        let pack = [before_packing()];
+        let out_size = vk::Extent2D {
+            width: out.desc.extent.width,
+            height: out.desc.extent.height,
+        };
+        let (code, packed) = rec
             .external_foreign(|cb| {
                 // SAFETY: a recording command buffer; barriers of live images.
                 unsafe {
@@ -330,6 +506,22 @@ impl Side {
                     )
                 };
                 let code = sl::evaluate(&p, &inputs, cb.as_raw());
+                let evaluated = code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM;
+                // The scratch DLSS wrote into the R9G9B9E5 output, through
+                // its R32_UINT view (both stay in GENERAL).
+                let mut packed = false;
+                if evaluated && let (Some(s), Some(dst)) = (&scratch, packed_view) {
+                    // SAFETY: as above.
+                    unsafe {
+                        dev.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().memory_barriers(&pack),
+                        )
+                    };
+                    packed = victory_vk::list::rgb9e5::record_rgb9e5_pack(
+                        &b.dev, cb, s.view, dst, out_size,
+                    );
+                }
                 // Every image back in GENERAL, everything DLSS wrote seen.
                 // SAFETY: as above.
                 unsafe {
@@ -340,7 +532,7 @@ impl Side {
                             .image_memory_barriers(&outs),
                     )
                 };
-                code
+                (code, packed)
             })
             .ok_or("the list's recording had failed")?;
         if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
@@ -352,6 +544,18 @@ impl Side {
             );
             return Err("slEvaluateFeature failed");
         }
+        if scratch.is_some() {
+            if !packed {
+                // The title's own upscaler writes the output instead.
+                return Err("the R9G9B9E5 packing was not recorded");
+            }
+            sl::once!(
+                info,
+                width = out_size.width,
+                height = out_size.height,
+                "DLSS: the output is R9G9B9E5 (E5B9G9R9_UFLOAT_PACK32): evaluated into an R16G16B16A16_SFLOAT scratch, packed into the output through an R32_UINT view"
+            );
+        }
         sl::recorded(up, &p, code, &formats);
         Ok(())
     }
@@ -360,6 +564,21 @@ impl Side {
     /// output (its output size), for a context the title's FidelityFX
     /// cannot serve.
     pub(crate) fn record_upscale_blit(&mut self, up: &Upscale) -> Result<(), &'static str> {
+        let mut out = None;
+        let r = self.record_upscale_blit_on(up, &mut out);
+        if let Err(why) = r {
+            refused("upscaler (plain scaling)", why, out);
+        }
+        r
+    }
+
+    /// [`Self::record_upscale_blit`]; `described` gets the output's format,
+    /// usage and size once they are known.
+    fn record_upscale_blit_on(
+        &mut self,
+        up: &Upscale,
+        described_out: &mut Option<(vk::Format, vk::ImageUsageFlags, [u32; 2])>,
+    ) -> Result<(), &'static str> {
         self.flush_deferred();
         if self.failed.is_some() {
             return Err("the list's recording had failed");
@@ -369,6 +588,7 @@ impl Side {
         let (Some(src), Some(dst)) = (snaps[sl::COLOUR].clone(), snaps[sl::OUTPUT].clone()) else {
             return Err("no colour or output");
         };
+        *described_out = Some(described(&dst));
         if src.image == dst.image {
             return Err("the colour is the output");
         }
@@ -381,14 +601,31 @@ impl Side {
         {
             return Err("the colour or the output is not a plain colour image");
         }
+        // An R9G9B9E5 output (no blit destination on the cards) is scaled
+        // into the RGBA16F scratch, then packed into it.
+        let scratch = if packs_rgb9e5(b, &dst)? {
+            Some(sl::record::scratch(b, &dst)?)
+        } else {
+            None
+        };
         if !format_can(
             b,
             src.format,
             vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
-        ) || !format_can(b, dst.format, vk::FormatFeatureFlags::BLIT_DST)
+        ) || (scratch.is_none() && !format_can(b, dst.format, vk::FormatFeatureFlags::BLIT_DST))
         {
             return Err("the card cannot scale between these formats");
         }
+        let packed_view = match scratch {
+            Some(_) => Some(sl::record::view_as(
+                b,
+                &dst,
+                vk::Format::R32_UINT,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageUsageFlags::STORAGE,
+            )?),
+            None => None,
+        };
         let clamp = |size: [u32; 2], e: vk::Extent3D| {
             let w = if size[0] == 0 {
                 e.width
@@ -428,6 +665,55 @@ impl Side {
             return Err("the list is not recording");
         };
         let dev = &b.dev.device;
+        if let (Some(s), Some(packed_into)) = (scratch, packed_view) {
+            let full = [full_barrier()];
+            let take = [scratch_barrier(&s)];
+            let pack = [before_packing()];
+            let size = vk::Extent2D {
+                width: to.x as u32,
+                height: to.y as u32,
+            };
+            let packed = rec
+                .external_foreign(|cb| {
+                    // SAFETY: a recording command buffer; the images live,
+                    // the output and the colour in GENERAL, the scratch
+                    // taken to GENERAL here; a region inside each.
+                    unsafe {
+                        dev.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default()
+                                .memory_barriers(&full)
+                                .image_memory_barriers(&take),
+                        );
+                        dev.cmd_blit_image(
+                            cb,
+                            src.image,
+                            vk::ImageLayout::GENERAL,
+                            s.image,
+                            vk::ImageLayout::GENERAL,
+                            &[region],
+                            vk::Filter::LINEAR,
+                        );
+                        dev.cmd_pipeline_barrier2(
+                            cb,
+                            &vk::DependencyInfo::default().memory_barriers(&pack),
+                        );
+                    }
+                    victory_vk::list::rgb9e5::record_rgb9e5_pack(
+                        &b.dev,
+                        cb,
+                        s.view,
+                        packed_into,
+                        size,
+                    )
+                })
+                .ok_or("the list's recording had failed")?;
+            return if packed {
+                Ok(())
+            } else {
+                Err("the R9G9B9E5 packing was not recorded")
+            };
+        }
         rec.external(|cb| {
             // SAFETY: a recording command buffer; both images live, in
             // GENERAL, a region inside each.

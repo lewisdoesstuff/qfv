@@ -37,6 +37,7 @@
 pub mod card_time;
 pub mod indirect;
 mod programs;
+pub mod rgb9e5;
 pub mod rv_ring;
 #[cfg(test)]
 mod test_shaders;
@@ -6053,6 +6054,9 @@ mod tests {
 
     // Wave 19A: whole-target clears as the next pass's load op.
     mod fast_clear_tests;
+
+    // DLSS on Vulkan: RGBA16F packed into an R9G9B9E5 image (`rgb9e5`).
+    mod rgb9e5_tests;
 
     /// Wave 22A (`ARENA`): a reused arena's pool is reset keeping its
     /// memory (the default `release` mode would release it), and the
