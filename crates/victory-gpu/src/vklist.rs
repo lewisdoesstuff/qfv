@@ -2332,7 +2332,11 @@ impl Side {
                 victory_vk::list::chain_trace::note(|| format!("call {h}"));
             }
         }
-        let (fence_before, fence_after) = fenced_program(&shader.hash.to_string());
+        let (fence_before, fence_after) = if fenced_programs().is_empty() {
+            (false, false)
+        } else {
+            fenced_program(&shader.hash.to_string())
+        };
         if fence_before {
             rec.full_barrier();
         }
@@ -5718,15 +5722,10 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
     }
 }
 
-/// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,
-/// the brightness flash: the exposure chain's histogram is empty on ~4% of
-/// frames with the same constants): whether a dispatch of this program gets
-/// a full barrier before and after it, to tell a missing barrier from the
-/// rest. `<hash>`: both; `<hash><`: before only; `<hash>>`: after only.
-fn fenced_program(hash: &str) -> (bool, bool) {
-    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let p = P.get_or_init(|| {
-        let p: Vec<String> = std::env::var("VICTORY_VK_FENCE_PROGRAMS")
+fn fenced_programs() -> &'static [(String, bool, bool)] {
+    static P: std::sync::OnceLock<Vec<(String, bool, bool)>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let raw: Vec<String> = std::env::var("VICTORY_VK_FENCE_PROGRAMS")
             .map(|v| {
                 v.split(',')
                     .map(str::trim)
@@ -5735,21 +5734,30 @@ fn fenced_program(hash: &str) -> (bool, bool) {
                     .collect()
             })
             .unwrap_or_default();
-        if !p.is_empty() {
-            tracing::warn!(programs = ?p, "vk: full barriers around these programs' dispatches (VICTORY_VK_FENCE_PROGRAMS, diagnostic)");
+        if !raw.is_empty() {
+            tracing::warn!(programs = ?raw, "vk: full barriers around these programs' dispatches (VICTORY_VK_FENCE_PROGRAMS, diagnostic)");
         }
-        p
-    });
+        raw.into_iter()
+            .map(|w| match (w.strip_suffix('<'), w.strip_suffix('>')) {
+                (Some(x), _) => (x.to_owned(), true, false),
+                (_, Some(x)) => (x.to_owned(), false, true),
+                _ => (w, true, true),
+            })
+            .collect()
+    })
+}
+
+/// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,
+/// the brightness flash: the exposure chain's histogram is empty on ~4% of
+/// frames with the same constants): whether a dispatch of this program gets
+/// a full barrier before and after it, to tell a missing barrier from the
+/// rest. `<hash>`: both; `<hash><`: before only; `<hash>>`: after only.
+fn fenced_program(hash: &str) -> (bool, bool) {
     let (mut before, mut after) = (false, false);
-    for w in p {
-        let (prefix, b, a) = match (w.strip_suffix('<'), w.strip_suffix('>')) {
-            (Some(x), _) => (x, true, false),
-            (_, Some(x)) => (x, false, true),
-            _ => (w.as_str(), true, true),
-        };
-        if hash.starts_with(prefix) {
-            before |= b;
-            after |= a;
+    for (prefix, b, a) in fenced_programs() {
+        if hash.starts_with(prefix.as_str()) {
+            before |= *b;
+            after |= *a;
         }
     }
     (before, after)

@@ -285,50 +285,75 @@ fn ahead_release(held: &mut Option<(usize, usize)>, why: &str) {
     }
 }
 
-/// `size` bytes carved from the start of the held block and given back to
-/// Windows, for the caller to reserve at once. A request that does not fit
-/// there gives the whole block back first, so Windows places it as it
-/// would have without the hold; `None` then (or without a held block).
-fn ahead_take(size: usize, lowest: usize, highest: usize) -> Option<usize> {
+/// `size` bytes (aligned to `align`) carved from the start of the held block
+/// and given back to Windows, for the caller to reserve at once. A request
+/// that does not fit there gives the whole block back first, so Windows places
+/// it as it would have without the hold; `None` then (or without a held block).
+fn ahead_take(size: usize, align: usize, lowest: usize, highest: usize) -> Option<usize> {
     let mut held = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
     let (s, e) = (*held)?;
+    let align = align.max(GRANULE);
     let size = size.next_multiple_of(GRANULE);
-    let fits = s >= lowest
-        && s.checked_add(size)
-            .is_some_and(|last| last <= e && last - 1 <= highest);
-    if !fits {
+    let at = s.max(lowest).next_multiple_of(align);
+    let Some(last) = at.checked_add(size) else {
+        ahead_release(&mut held, "a placeholder that does not fit it");
+        return None;
+    };
+    if last > e || last - 1 > highest {
         ahead_release(&mut held, "a placeholder that does not fit it");
         return None;
     }
-    let last = s + size;
-    // SAFETY: `[s, e)` is one placeholder of ours: split (both parts stay
-    // placeholders), then the carved part is released.
+    // SAFETY: `[s, e)` is one placeholder of ours: split out `[s, at)` (if an
+    // alignment prefix is needed) and `[at, last)` (both parts stay
+    // placeholders), then release the prefix (if any) and the carved part.
+    if s < at {
+        let split_prefix = unsafe {
+            VirtualFree(
+                s as *mut c_void,
+                at - s,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+        };
+        if !split_prefix {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                size,
+                "xmem: the held space after a pool placeholder could not be split for alignment; given back whole"
+            );
+            ahead_release(&mut held, "alignment split refused");
+            return None;
+        }
+        unsafe {
+            VirtualFree(s as *mut c_void, 0, MEM_RELEASE);
+        }
+        *held = Some((at, e));
+    }
     let split = last == e
         || unsafe {
             VirtualFree(
-                s as *mut c_void,
+                at as *mut c_void,
                 size,
                 MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
             ) != 0
         };
     if !split {
         tracing::warn!(
-            at = format_args!("{s:#x}"),
+            at = format_args!("{at:#x}"),
             size,
             "xmem: the held space after a pool placeholder could not be split; given back whole"
         );
         ahead_release(&mut held, "split refused");
         return None;
     }
-    // SAFETY: `[s, last)` is now a placeholder of its own.
+    // SAFETY: `[at, last)` is now a placeholder of its own.
     unsafe {
-        VirtualFree(s as *mut c_void, 0, MEM_RELEASE);
+        VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
     }
     *held = (last < e).then_some((last, e));
     if e - last < AHEAD_KEEP_MIN {
         ahead_release(&mut held, "the rest is small");
     }
-    Some(s)
+    Some(at)
 }
 
 /// Holds up to [`ahead_bytes`] of free address space from `from` (inside
@@ -640,7 +665,7 @@ fn virtual_alloc(
         && placeholder
         && in_window
         && forced.is_none()
-        && let Some(w) = ahead_take(size, lowest, highest)
+        && let Some(w) = ahead_take(size, requirements.Alignment, lowest, highest)
     {
         // SAFETY: the title's arguments at an address just given back.
         at = unsafe {

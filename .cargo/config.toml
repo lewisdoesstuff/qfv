@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[env]
+# MSVC cl.exe defaults to C89, which breaks libdeflate-sys's C11 <stdatomic.h>.
+CFLAGS_x86_64_pc_windows_msvc = { value = "/std:c11", force = false }

@@ -484,6 +484,13 @@ pub fn run(
             let resolved = &resolved;
             let stopping = &stopping;
             s.spawn(move || {
+                struct DoneGuard<'a>(&'a AtomicUsize);
+                impl Drop for DoneGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _done_guard = DoneGuard(workers_left);
                 let push = |at: usize, t| {
                     tickets_m
                         .lock()
@@ -552,7 +559,6 @@ pub fn run(
                         }
                     }
                 }
-                workers_left.fetch_sub(1, std::sync::atomic::Ordering::Release);
             });
         }
         while workers_left.load(std::sync::atomic::Ordering::Acquire) > 0 {
