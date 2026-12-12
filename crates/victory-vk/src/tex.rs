@@ -1046,6 +1046,33 @@ fn sub_of(t: &Texture, src: &Source, shape: &Shape, index: u32) -> Result<Sub> {
 /// Bytes of class C texture sources copied out of the BAR in bulk.
 pub static BAR_READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Class A textures whose bytes were not all committed (not uploaded).
+pub static UNREADABLE_SOURCES: AtomicU64 = AtomicU64::new(0);
+static UNREADABLE_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `[address, address + len)` is committed memory all through (one
+/// `VirtualQuery` per region it spans, a few microseconds, only for class A
+/// uploads; Linux has no such question: true). Not cached: the title may
+/// decommit a block a texture was read from before.
+fn committed_span(address: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = address.saturating_add(len);
+    let mut at = address;
+    while at < end {
+        let Some(r) = victory_mem::platform::region_of(at) else {
+            // No answer (Linux): the module's contract stands.
+            return cfg!(not(windows));
+        };
+        if !r.committed || r.size == 0 {
+            return false;
+        }
+        at = r.base.saturating_add(r.size);
+    }
+    true
+}
+
 unsafe fn title_bytes<'a>(address: u64, len: u64) -> &'a [u8] {
     // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts(address as usize as *const u8, len as usize) }
@@ -2237,9 +2264,28 @@ pub fn prepare_upload_ring_planned(
             }
         }
         decide(&fused, &mut skip);
-        if any_cpu {
+        if any_cpu && !committed_span(src.address, size) {
+            // Main 12-12 (runs 2182 and a launcher run: the detile read past
+            // a small class A block at 0x100000000 into reserved or unmapped
+            // memory): a texture whose bytes are not all committed is not
+            // read; its image keeps what it had.
+            UNREADABLE_SOURCES.fetch_add(1, Ordering::Relaxed);
+            let n = UNREADABLE_LOGGED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                tracing::warn!(
+                    address = format_args!("{:#x}", src.address),
+                    size,
+                    "vk: a class A texture whose bytes are not all committed: not uploaded"
+                );
+            }
+            // Every subresource as a match: its ring pieces go back and
+            // nothing is recorded (below).
+            skip.iter_mut().for_each(|s| *s = true);
+            Ok(())
+        } else if any_cpu {
             // SAFETY: class A title memory at its own address (the
-            // module's contract), `size` bytes of the texture it is.
+            // module's contract), `size` bytes of the texture it is, all
+            // committed (checked above).
             let tiled = unsafe { title_bytes(src.address, size) };
             detile_all(&shape, tiled, &jobs, &staged, &skip)
         } else {

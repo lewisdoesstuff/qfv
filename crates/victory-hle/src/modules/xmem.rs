@@ -121,9 +121,13 @@ const GRANULE: usize = 64 << 10;
 /// Under vk the window's free parts are held from the start, before images,
 /// Vulkan or injected overlays load, and the title's placeholders are carved
 /// out of them (lowest address first, as Windows placed them before).
-/// `VICTORY_VK_WINDOW_RESERVE=0` turns it off.
+/// Opt-in: `VICTORY_VK_WINDOW_RESERVE=1`.
 pub fn pre_reserve_window() {
-    if std::env::var("VICTORY_VK_WINDOW_RESERVE").is_ok_and(|v| v == "0") {
+    // Off unless `VICTORY_VK_WINDOW_RESERVE=1` (main 12-12: on by default it moved
+    // other start-up allocations down into [4 GiB, 16 GiB) on this PC, so a small
+    // title block took 0x100000000 and uploads of title textures there crashed;
+    // runs 2182/2183).
+    if !std::env::var("VICTORY_VK_WINDOW_RESERVE").is_ok_and(|v| v == "1") {
         return;
     }
     let Some((lo, hi)) = victory_gpu::vk_placeholder_window(1 << 32, (1usize << 40) - 1) else {
