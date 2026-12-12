@@ -217,6 +217,10 @@ mod vram_home;
 /// The window the presenters flip into (re-homed out of `host.rs`).
 #[cfg(windows)]
 mod window;
+/// That window made at process start, with a status screen until the first
+/// flip (`victory run`'s cold start).
+#[cfg(windows)]
+pub mod splash;
 // Kernel writes into title memory under vk: the engine hears of them (WP-M20e).
 #[cfg(windows)]
 mod kernel_writes;
