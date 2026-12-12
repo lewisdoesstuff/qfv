@@ -6490,17 +6490,23 @@ mod tests {
     }
 
     fn world(dev: &Device, tag: &str) -> World {
+        world_with(dev, tag, crate::shader::pipeline::one_layout())
+    }
+
+    /// [`world`] with Wave 33's one layout on or off (`one`).
+    fn world_with(dev: &Device, tag: &str, one: bool) -> World {
         let d = &dev.device;
         let dir = std::env::temp_dir().join(format!("vk-list-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let heap = Heap::new(dev, 1024).unwrap();
         let samplers = SamplerHeap::new(dev, 16, &dir).unwrap();
-        let layouts = Arc::new(Layouts::new(
+        let layouts = Arc::new(Layouts::new_with(
             dev,
             heap.set_layout,
             samplers.set_layout,
             heap.root_views.set_layout,
+            one,
         ));
         let cache = Arc::new(Cache::open(&dir).unwrap());
         let pool = CompilePool::new(dev, layouts.clone(), cache, 1).unwrap();
@@ -7806,7 +7812,8 @@ mod tests {
         let dev = &k.dev;
         let w = world(dev, "bounded-layout");
         let (a16, b32) = (bounded_pipeline(&w, 0), bounded_pipeline(&w, 4));
-        assert_ne!(a16.layout, b32.layout);
+        // Wave 33's one layout (`VICTORY_VK_W33_ONE_LAYOUT=1`): no change.
+        assert_eq!(a16.layout == b32.layout, w.layouts.is_one());
         assert_eq!((a16.push_bytes, b32.push_bytes), (16, 32));
         let src = filled(dev, &SRC);
         let outs = [filled(dev, &[]), filled(dev, &[])];
@@ -7853,10 +7860,17 @@ mod tests {
         let dev = &k.dev;
         let w = world(dev, "w12b-layout");
         let (a16, b32) = (bounded_pipeline(&w, 0), bounded_pipeline(&w, 4));
-        assert_ne!(a16.layout, b32.layout);
+        // Wave 33's one layout: no layout change, so one full bind only.
+        let one = w.layouts.is_one();
+        assert_eq!(a16.layout == b32.layout, one);
         let other: Vec<u32> = SRC.iter().map(|x| x + 10).collect();
         let (src, src2) = (filled(dev, &SRC), filled(dev, &other));
-        for (opt, want) in [(true, [2, 1]), (false, [0, 3])] {
+        let wants = if one {
+            [(true, [0, 1]), (false, [0, 1])]
+        } else {
+            [(true, [2, 1]), (false, [0, 3])]
+        };
+        for (opt, want) in wants {
             let outs = [filled(dev, &[]), filled(dev, &[]), filled(dev, &[])];
             let (c, s) = (Bind::Compute, Stage::Compute);
             let mut r = w.recorder(dev);
@@ -7887,6 +7901,66 @@ mod tests {
         dev.free(&src);
         dev.free(&src2);
         w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_w33_one_layout_keeps_the_heaps_bound_across_push_sizes() {
+        // Wave 33 (`VICTORY_VK_W33_ONE_LAYOUT`): pipelines of push blocks of
+        // 16, 32, 64, 128 and 256 bytes, dispatched in turn and back to the
+        // first. With the one layout they share it, so the heaps are bound
+        // once and never again (no offsets either); each dispatch pushes its
+        // own block only and reads its bounded view right, the same as
+        // with a layout per size; VVL clean (push ranges, layouts, sets).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let other: Vec<u32> = SRC.iter().map(|x| x + 10).collect();
+        let (src, src2) = (filled(dev, &SRC), filled(dev, &other));
+        let users = [0u32, 4, 12, 28, 60, 0];
+        let mut reads = Vec::new();
+        for one in [true, false] {
+            let w = world_with(dev, if one { "w33-one" } else { "w33-per-size" }, one);
+            let ps: Vec<Pipeline> = users.iter().map(|&u| bounded_pipeline(&w, u)).collect();
+            let sizes: Vec<u32> = ps.iter().map(|p| p.push_bytes).collect();
+            assert_eq!(sizes, [16, 32, 64, 128, 256, 16]);
+            assert_eq!(
+                ps.iter().all(|p| p.layout == ps[0].layout),
+                one,
+                "one {one}: one layout for every size"
+            );
+            let outs: Vec<Buf> = users.iter().map(|_| filled(dev, &[])).collect();
+            let (c, s) = (Bind::Compute, Stage::Compute);
+            let mut r = w.recorder(dev);
+            for (i, p) in ps.iter().enumerate() {
+                // Every other one reads the second source (a new set-2
+                // record, at a new offset).
+                let from = if i % 2 == 0 { &src } else { &src2 };
+                r.set_pipeline(p);
+                r.set_root_view_range(c, s, 0, from.address, 32);
+                r.set_root_view(c, s, 1, outs[i].address);
+                r.dispatch(1, 1, 1);
+            }
+            if one {
+                assert_eq!(r.heap_binds, [0, 1], "one bind, no offsets");
+            } else {
+                assert!(r.heap_binds[0] + r.heap_binds[1] > 1, "{:?}", r.heap_binds);
+            }
+            let rec = r.finish().unwrap();
+            w.run(dev, rec);
+            let got: Vec<Vec<u32>> = outs.iter().map(|o| o.words()[..8].to_vec()).collect();
+            for (i, g) in got.iter().enumerate() {
+                let want: &[u32] = if i % 2 == 0 { &SRC } else { &other };
+                assert_eq!(&g[..], want, "one {one}: dispatch {i}");
+            }
+            reads.push(got);
+            for o in &outs {
+                dev.free(o);
+            }
+            w.end(dev);
+        }
+        assert_eq!(reads[0], reads[1], "one layout and per size read the same");
+        dev.free(&src);
+        dev.free(&src2);
         k.vvl_check().unwrap();
     }
 

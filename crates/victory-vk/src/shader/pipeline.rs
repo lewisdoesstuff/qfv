@@ -501,7 +501,9 @@ pub struct Pipeline {
     pub optimised: bool,
     /// Per stage, indexed by `Stage as usize` (absent stages: default).
     pub push: [StagePush; 6],
-    /// Bytes of the whole push block (the layout's size). The recorder
+    /// Bytes of the whole push block (the layout's size; with Wave 33's
+    /// [`one_layout`] the layout's range is `MAX_PUSH`, of which the
+    /// pipeline reads these first bytes). The recorder
     /// pushes all of it each time: root view addresses and user data where
     /// [`StagePush`] says, **zeros everywhere else**. A stage's static base
     /// word (`RootLayout::static_base_at`, layout.rs) is one of those zeros.
@@ -519,7 +521,35 @@ pub struct Pipeline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket(pub u64);
 
-/// Pipeline layouts, one per push-block size.
+/// Wave 33 (`VICTORY_VK_W33_ONE_LAYOUT=1`; off when unset or any other
+/// value): every pipeline is made over **one** layout, whose push range is
+/// the whole [`MAX_PUSH`] block, instead of one layout per rounded push
+/// size. Read once (a startup switch: every pipeline of the process is made
+/// over the layouts it chose).
+///
+/// Why: every layout has the same three set layouts, so the per-size
+/// layouts only differ in their push range, yet a pipeline switch between
+/// two sizes is a layout change for the recorder, which sets the heaps'
+/// offsets again (`vkCmdSetDescriptorBufferOffsetsEXT`; run 2164 with W30:
+/// `heap_binds_offsets` ~4.1M per 600 frames). Over one layout the heaps
+/// stay bound across every switch on a bind point (`Recorder::bind_heaps`
+/// compares the layout handle).
+///
+/// Valid use: a pipeline's push block (`Pipeline::push_bytes`, at most
+/// `MAX_PUSH`) lies inside the layout's one `ALL` range `[0, MAX_PUSH)`,
+/// which therefore covers every stage's push block
+/// (VUID-VkGraphicsPipelineCreateInfo-layout-07987 and the compute twin),
+/// and `vkCmdPushConstants` still pushes `[0, push_bytes)` with `ALL`
+/// (VUID-vkCmdPushConstants-offset-01795: the range holds it;
+/// `size-01796`/`offset-00370`: inside `[0, MAX_PUSH)`). The bytes past a
+/// pipeline's block keep whatever the last push left: no shader of that
+/// pipeline reads them (its block ends at its `push_bytes`).
+pub fn one_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_W33_ONE_LAYOUT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Pipeline layouts, one per push-block size (Wave 33's switch: one).
 pub struct Layouts {
     /// The device the layouts are made on (vk-lead).
     device: ash::Device,
@@ -530,6 +560,8 @@ pub struct Layouts {
     /// The layouts made so far, by push-block size (WP-08: `for_push_bytes`
     /// fills it, `destroy` empties it).
     by_size: std::sync::Mutex<std::collections::HashMap<u32, vk::PipelineLayout>>,
+    /// Wave 33 ([`one_layout`]): every size gets the one `MAX_PUSH` layout.
+    one: bool,
 }
 
 impl Layouts {
@@ -537,6 +569,7 @@ impl Layouts {
     /// samplers included) and set 2 (the bounded root views, D3): pass
     /// `heap.set_layout`, `samplers.set_layout` and
     /// `heap.root_views.set_layout`. No layout is made until asked for.
+    /// One layout for every size with [`one_layout`] on.
     /// Owner: vk-lead (with the multi-stage remap, layout.rs).
     pub fn new(
         dev: &Device,
@@ -544,17 +577,36 @@ impl Layouts {
         samplers: vk::DescriptorSetLayout,
         root_views: vk::DescriptorSetLayout,
     ) -> Layouts {
+        Self::new_with(dev, heap, samplers, root_views, one_layout())
+    }
+
+    /// [`Self::new`] with Wave 33's one layout on or off whatever the
+    /// switch says (the tests compare the two in one process).
+    pub fn new_with(
+        dev: &Device,
+        heap: vk::DescriptorSetLayout,
+        samplers: vk::DescriptorSetLayout,
+        root_views: vk::DescriptorSetLayout,
+        one: bool,
+    ) -> Layouts {
         Layouts {
             device: dev.device.clone(),
             sets: [heap, samplers, root_views],
             by_size: std::sync::Mutex::new(std::collections::HashMap::new()),
+            one,
         }
+    }
+
+    /// Whether every size gets the one `MAX_PUSH` layout (Wave 33).
+    pub fn is_one(&self) -> bool {
+        self.one
     }
 
     /// The layout whose push block is `bytes` long (rounded up to 16; at
     /// most 256, else `Other`), one range with `ShaderStageFlags::ALL`, so
     /// pushes use `ALL` too. Made once per rounded size: a second ask
-    /// returns the same layout.
+    /// returns the same layout. Wave 33 ([`Self::is_one`]): the one layout
+    /// of range `MAX_PUSH`, whatever the size (still checked).
     pub fn for_push_bytes(&self, dev: &ash::Device, bytes: u32) -> Result<vk::PipelineLayout> {
         debug_assert!(
             dev.handle() == self.device.handle(),
@@ -566,6 +618,7 @@ impl Layouts {
                 "a push block of {bytes} bytes is over the {MAX_PUSH} bytes Vulkan guarantees"
             )));
         }
+        let size = if self.one { MAX_PUSH } else { size };
         // Held across the create, so two threads never make one size twice.
         let mut by_size = lock(&self.by_size);
         if let Some(&layout) = by_size.get(&size) {
