@@ -104,7 +104,7 @@ pub fn batches(from: usize, total: usize, batch: usize) -> VecDeque<(usize, usiz
 /// What became of one child.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Child {
-    /// It ended well: every record made, or stopped (`stopped`).
+    /// It ended well: every record made, or stopped before (`stopped`).
     Ok { stopped: bool },
     /// It ended with an error or crashed.
     Failed(String),
@@ -170,7 +170,7 @@ pub fn run(p: &Plan, say: &dyn Fn(&str), made: &dyn Fn(usize), core: &dyn Fn()) 
             .flat_map(|r| [r.as_str(), "\n"])
             .collect();
         std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
-        let child = run_child(p, &exe, &list, &mut |child_made| {
+        let child = run_child(p, &exe, &list, b - a, &mut |child_made| {
             made(a + child_made.min(b - a))
         })?;
         match child {
@@ -234,7 +234,13 @@ pub fn run(p: &Plan, say: &dyn Fn(&str), made: &dyn Fn(usize), core: &dyn Fn()) 
 
 /// One child warm of `list`: its `vk made` counts go to `made`. Ended when
 /// it makes nothing for the hang limit.
-fn run_child(p: &Plan, exe: &Path, list: &Path, made: &mut dyn FnMut(usize)) -> Result<Child> {
+fn run_child(
+    p: &Plan,
+    exe: &Path,
+    list: &Path,
+    batch_len: usize,
+    made: &mut dyn FnMut(usize),
+) -> Result<Child> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "warm".into(),
         "--force".into(),
@@ -275,10 +281,12 @@ fn run_child(p: &Plan, exe: &Path, list: &Path, made: &mut dyn FnMut(usize)) -> 
             }
         }
     });
-    // Progress is a new made count, or a new count of pipelines asked for
-    // (the first pass translates before anything is made).
+    // Progress is a new made count, a new count of pipelines asked for (the
+    // first pass translates before anything is made), or the pool's queue
+    // moving (the optimised pipelines after the last is made).
     let mut last_made = None;
     let mut last_asked = None;
+    let mut last_busy = None;
     let mut progress_at = Instant::now();
     let mut stopped = false;
     let outcome = loop {
@@ -290,9 +298,10 @@ fn run_child(p: &Plan, exe: &Path, list: &Path, made: &mut dyn FnMut(usize)) -> 
                         progress_at = Instant::now();
                         made(m);
                     }
-                } else if let Some(a) = parse_asked(&line) {
-                    if last_asked != Some(a) {
+                } else if let Some((a, busy)) = parse_asked(&line) {
+                    if last_asked != Some(a) || last_busy != Some(busy) {
                         last_asked = Some(a);
+                        last_busy = Some(busy);
                         progress_at = Instant::now();
                     }
                 } else if line.starts_with("vk warm") && line.contains("stopped early") {
@@ -303,9 +312,11 @@ fn run_child(p: &Plan, exe: &Path, list: &Path, made: &mut dyn FnMut(usize)) -> 
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 // Its output ended: it is ending.
                 let status = child.wait().context("waiting for the child warm")?;
+                // Everything made: done, whatever was asked after.
+                let all = last_made.is_some_and(|m| m >= batch_len);
                 break if status.success() {
                     Child::Ok {
-                        stopped: stopped || p.stop_file.is_some_and(Path::exists),
+                        stopped: !all && (stopped || p.stop_file.is_some_and(Path::exists)),
                     }
                 } else {
                     Child::Failed(format!("ended with {status}"))
@@ -328,13 +339,19 @@ pub fn parse_made(line: &str) -> Option<usize> {
     rest.split_once('/')?.0.trim().parse().ok()
 }
 
-/// The count of a `vk warm <n>/<m> asked or made` tick.
-pub fn parse_asked(line: &str) -> Option<usize> {
+/// The count and the pool's queue of a `vk warm <n>/<m> asked or made,
+/// pool busy <b> (...)` tick.
+pub fn parse_asked(line: &str) -> Option<(usize, usize)> {
     let rest = line.strip_prefix("vk warm")?.trim_start();
-    if !rest.contains(" asked or made") {
-        return None;
-    }
-    rest.split_once('/')?.0.trim().parse().ok()
+    let (counts, rest) = rest.split_once(" asked or made, pool busy ")?;
+    let n = counts.split_once('/')?.0.trim().parse().ok()?;
+    let busy = rest
+        .split_once(' ')
+        .map_or(rest, |(b, _)| b)
+        .trim()
+        .parse()
+        .ok()?;
+    Some((n, busy))
 }
 
 #[cfg(test)]
@@ -378,7 +395,7 @@ mod tests {
         assert_eq!(parse_made("vk warm      40/400 asked or made"), None);
         assert_eq!(
             parse_asked("vk warm      40/400 asked or made, pool busy 3 (1.0 s, 1.0/s, ~1 s left)"),
-            Some(40)
+            Some((40, 3))
         );
         assert_eq!(parse_asked("vk warm      records 4 (broken 0)"), None);
     }

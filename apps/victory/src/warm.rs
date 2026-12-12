@@ -239,7 +239,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         }
     }
     let bad = queue::read_bad(dir);
-    let q = queue::build(&lists, &compute, &bad, o.core);
+    let q = queue::build(&lists, &compute, o.all_compute, &bad, o.core);
     if q.bad > 0 {
         say!(
             "vk bad       {} records left out: a child warm crashed or hung on them ({})",

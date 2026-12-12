@@ -79,11 +79,15 @@ impl Queue {
 /// every run and a stopped warm resumes in place), then the rest of the
 /// lists in their order. The core is the first list's core and the added
 /// compute (the compute pipelines are what the title cannot wait for at a
-/// world load; main 12-03). `core_flag` (`--core`) overrides it. Records in
-/// `bad` are left out, and so are repeats.
+/// world load; main 12-03). With `all_compute` the lists' other compute
+/// records (one the archive lacks, a DLL's) join the core too, so a warm
+/// stopped at its core has every compute pipeline (the stamp's `compute`).
+/// `core_flag` (`--core`) overrides it. Records in `bad` are left out, and
+/// so are repeats.
 pub fn build(
     lists: &[List],
     compute: &BTreeSet<String>,
+    all_compute: bool,
     bad: &HashSet<String>,
     core_flag: Option<usize>,
 ) -> Queue {
@@ -116,16 +120,22 @@ pub fn build(
             q.extra_compute += q.records.len() - before;
         }
     }
-    let core = q.records.len();
-    if let Some(first) = lists.first() {
-        for r in &first.records[first_core..] {
+    let is_compute = |r: &str| r.starts_with("c\t");
+    // The lists' records after the first list's core, in order.
+    let rest = || {
+        lists.iter().enumerate().flat_map(move |(i, l)| {
+            let from = if i == 0 { first_core } else { 0 };
+            l.records[from..].iter().map(String::as_str)
+        })
+    };
+    if all_compute {
+        for r in rest().filter(|r| is_compute(r)) {
             push(&mut q, r);
         }
     }
-    for l in lists.iter().skip(1) {
-        for r in &l.records {
-            push(&mut q, r);
-        }
+    let core = q.records.len();
+    for r in rest().filter(|r| !(all_compute && is_compute(r))) {
+        push(&mut q, r);
     }
     q.core = core_flag.unwrap_or(core).min(q.records.len());
     q.compute_in_core = q.records[q.core..].iter().all(|r| !r.starts_with("c\t"));
@@ -266,7 +276,7 @@ mod tests {
     #[test]
     fn compute_alone_is_all_core() {
         let compute: BTreeSet<String> = [3, 1, 2].into_iter().map(hash).collect();
-        let q = build(&[], &compute, &HashSet::new(), None);
+        let q = build(&[], &compute, true, &HashSet::new(), None);
         assert_eq!(q.records, vec![c(1), c(2), c(3)]);
         assert_eq!((q.core, q.extra_compute, q.compute_in_core), (3, 3, true));
     }
@@ -276,16 +286,22 @@ mod tests {
         let preset = list("p", vec![c(1), g(1), g(2), c(9)], 2);
         let record = list("r", vec![g(2), g(3), c(1)], 1);
         let compute: BTreeSet<String> = [1, 5, 4].into_iter().map(hash).collect();
-        let q = build(&[preset, record], &compute, &HashSet::new(), None);
-        assert_eq!(q.records, vec![c(1), g(1), c(4), c(5), g(2), c(9), g(3)]);
-        // The preset's core and the two compute records it lacked.
-        assert_eq!(q.core, 4);
+        let q = build(&[preset, record], &compute, true, &HashSet::new(), None);
+        // The preset's core, the compute it lacked, the lists' other compute
+        // (c(9), after the preset's core), then the graphics.
+        assert_eq!(q.records, vec![c(1), g(1), c(4), c(5), c(9), g(2), g(3)]);
+        assert_eq!(q.core, 5);
         assert_eq!(q.extra_compute, 2);
-        // c(9) is the preset's, after its core.
-        assert!(!q.compute_in_core);
-        // g(2) and c(1) again in the record.
+        assert!(q.compute_in_core);
+        // c(1) and g(2) again in the record.
         assert_eq!(q.repeats, 2);
         assert_eq!(q.text().lines().count(), 7);
+        // Without --all-compute the list stays as it is.
+        let preset = list("p", vec![c(1), g(1), g(2), c(9)], 2);
+        let q = build(&[preset], &BTreeSet::new(), false, &HashSet::new(), None);
+        assert_eq!(q.records, vec![c(1), g(1), g(2), c(9)]);
+        assert_eq!(q.core, 2);
+        assert!(!q.compute_in_core);
     }
 
     #[test]
@@ -293,13 +309,14 @@ mod tests {
         let preset = list("p", vec![c(1), c(2), g(1)], 2);
         let bad: HashSet<String> = [c(2), c(7)].into_iter().collect();
         let compute: BTreeSet<String> = [7, 8].into_iter().map(hash).collect();
-        let q = build(&[preset], &compute, &bad, None);
+        let q = build(&[preset], &compute, true, &bad, None);
         assert_eq!(q.records, vec![c(1), c(8), g(1)]);
         assert_eq!((q.core, q.bad, q.extra_compute), (2, 2, 1));
         assert!(q.compute_in_core);
         let q = build(
             &[list("p", vec![c(1), g(1)], 1)],
             &BTreeSet::new(),
+            false,
             &HashSet::new(),
             Some(9),
         );
@@ -309,7 +326,7 @@ mod tests {
     #[test]
     fn a_single_list_stays_as_it_was() {
         let preset = list("p", vec![c(1), g(1), g(2)], 1);
-        let q = build(&[preset], &BTreeSet::new(), &HashSet::new(), None);
+        let q = build(&[preset], &BTreeSet::new(), false, &HashSet::new(), None);
         assert_eq!(q.records, vec![c(1), g(1), g(2)]);
         assert_eq!((q.core, q.extra_compute, q.repeats, q.bad), (1, 0, 0, 0));
     }
