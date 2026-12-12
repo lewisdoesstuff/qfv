@@ -1563,12 +1563,81 @@ pub(crate) extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        let r = resource(this);
+        if r.desc.dimension != BUFFER && map_watch_on() {
+            map_watch(this, r, sub, out);
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(r.data()) };
     }
     S_OK
+}
+
+/// `VICTORY_MAP_WATCH=1` (main 12-12, after larp's `copyback::lock_mode`):
+/// each texture the title Maps, by its lock mode, said once.
+fn map_watch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MAP_WATCH").is_ok_and(|v| v == "1"))
+}
+
+/// The title Maps a texture through its lock (`tex_lock`): `out` is the
+/// lock's first field; the lock's object is at 0x30, whose D3D resource is
+/// at 0x20, and its mode (1: read) at 0x3C (larp). Read with
+/// `ReadProcessMemory`, so a pointer that is not inside a lock costs a
+/// failed read, not a fault.
+fn map_watch(this: This, r: &Resource, sub: u32, out: *mut *mut u8) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let read = |at: usize, buf: &mut [u8]| {
+        let mut got = 0usize;
+        // SAFETY: a read of our own process into a local buffer; a bad
+        // address fails the call.
+        unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                at as *const c_void,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut got,
+            ) != 0
+                && got == buf.len()
+        }
+    };
+    let mut lock = [0u8; 0x40];
+    let mode = if read(out as usize, &mut lock) {
+        let object = usize::from_le_bytes(lock[0x30..0x38].try_into().unwrap_or([0; 8]));
+        let mut d3d = [0u8; 8];
+        (object != 0
+            && read(object.wrapping_add(0x20), &mut d3d)
+            && usize::from_le_bytes(d3d) == this as usize)
+            .then_some(lock[0x3C])
+    } else {
+        None
+    };
+    static SEEN: std::sync::Mutex<Vec<(usize, Option<u8>)>> = std::sync::Mutex::new(Vec::new());
+    let key = (this as usize, mode);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&key) || seen.len() >= 256 {
+        return;
+    }
+    seen.push(key);
+    drop(seen);
+    let d = &r.desc;
+    tracing::info!(
+        resource = format_args!("{:#x}", this as usize),
+        mode = ?mode,
+        sub,
+        width = d.width,
+        height = d.height,
+        depth_or_array = d.depth_or_array_size,
+        mips = d.mip_levels,
+        format = d.format,
+        flags = format_args!("{:#x}", d.flags),
+        memory = format_args!("{:p}", r.data()),
+        "map watch: the title Maps a texture (mode 1 = a read lock; VICTORY_MAP_WATCH)"
+    );
 }
 extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {

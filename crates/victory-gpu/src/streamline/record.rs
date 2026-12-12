@@ -316,3 +316,134 @@ fn make_scratch(b: &'static Backend, extent: [u32; 2]) -> Result<Scratch, &'stat
         extent,
     })
 }
+
+/// `VICTORY_DLSS_PROBE=1` (main 12-12, the brightness flicker on DLSS and
+/// on the plain scaling, not on TAAU): each upscaling copies its colour
+/// input and what was written in place of the output (the RGBA16F scratch,
+/// before packing) into two images of ours; at each captured frame (the
+/// bench's bursts) both are read back and their mean luminance logged, to
+/// tell a brighter input from a brighter upscaling. A test switch.
+pub(crate) fn probe_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_DLSS_PROBE").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+struct Probe {
+    input: Scratch,
+    output: Scratch,
+    /// Upscalings recorded since the last report.
+    fresh: u64,
+}
+
+static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+
+/// The probe's two images for a colour of `input` and an output scratch
+/// of `output` (made again when a size changes; the old ones are left, a
+/// test switch); counts one upscaling.
+pub(crate) fn probe_images(
+    b: &'static Backend,
+    input: [u32; 2],
+    output: [u32; 2],
+) -> Option<(Scratch, Scratch)> {
+    let mut p = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.as_ref()
+        .is_none_or(|p| p.input.extent != input || p.output.extent != output)
+    {
+        let (Ok(i), Ok(o)) = (make_scratch(b, input), make_scratch(b, output)) else {
+            super::once!(warn, "DLSS probe: no images");
+            return None;
+        };
+        *p = Some(Probe {
+            input: i,
+            output: o,
+            fresh: 0,
+        });
+    }
+    let p = p.as_mut()?;
+    p.fresh += 1;
+    Some((p.input, p.output))
+}
+
+fn half(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+/// Mean luminance of RGBA16F texels (every 7th), and the share (per
+/// mille) that are not finite.
+fn mean_luma(bytes: &[u8]) -> (f64, u64) {
+    let (mut sum, mut n, mut bad) = (0f64, 0u64, 0u64);
+    for t in bytes.chunks_exact(8).step_by(7) {
+        let c = |i: usize| half(u16::from_le_bytes([t[i], t[i + 1]]));
+        let (r, g, b) = (c(0), c(2), c(4));
+        if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+            bad += 1;
+            continue;
+        }
+        sum += f64::from(0.2126 * r + 0.7152 * g + 0.0722 * b);
+        n += 1;
+    }
+    (
+        if n == 0 { 0.0 } else { sum / n as f64 },
+        bad * 1000 / (n + bad).max(1),
+    )
+}
+
+/// At captured frame `frame` (after `after`): the probe's images read back
+/// and their mean luminance logged.
+pub(crate) fn probe_report(b: &Backend, after: victory_vk::submit::GpuEpoch, frame: u64) {
+    if !probe_on() {
+        return;
+    }
+    let Some((input, output, fresh)) = PROBE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(|p| (p.input, p.output, std::mem::take(&mut p.fresh)))
+    else {
+        return;
+    };
+    let read = |s: &Scratch| {
+        b.read_back_aspect(
+            s.image,
+            vk::Extent2D {
+                width: s.extent[0],
+                height: s.extent[1],
+            },
+            8,
+            after,
+            vk::ImageAspectFlags::COLOR,
+        )
+        .ok()
+        .map(|bytes| mean_luma(&bytes))
+    };
+    let (Some((input_mean, input_bad)), Some((output_mean, output_bad))) =
+        (read(&input), read(&output))
+    else {
+        tracing::warn!(frame, "DLSS probe: a read-back failed");
+        return;
+    };
+    tracing::info!(
+        frame,
+        upscalings = fresh,
+        input_mean = format_args!("{input_mean:.5}"),
+        output_mean = format_args!("{output_mean:.5}"),
+        input_bad,
+        output_bad,
+        "DLSS probe: mean luminance of the colour input and of the upscaled scratch (VICTORY_DLSS_PROBE)"
+    );
+}

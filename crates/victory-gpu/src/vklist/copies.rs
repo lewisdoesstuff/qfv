@@ -916,6 +916,14 @@ impl Side {
     /// (global, texture, buffer) into narrowed `ConsoleBarrier::Global`
     /// dependencies. Falls back to `COARSE` only when `groups_ptr` is null or
     /// a group has an unknown type.
+    /// `SyncBottomOfPipeX` / `SyncTopOfPipeX`: see
+    /// `victory_vk::list::Recorder::console_sync`.
+    pub(crate) fn console_sync(&mut self, flags: u32) {
+        if let Some(o) = self.open_raw() {
+            o.rec.console_sync(flags);
+        }
+    }
+
     pub(crate) fn barrier_groups(&mut self, groups: u32, groups_ptr: *const u8) {
         if groups == 0 {
             return;

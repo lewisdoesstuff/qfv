@@ -141,6 +141,49 @@ fn scratch_barrier(s: &sl::record::Scratch) -> vk::ImageMemoryBarrier2<'static> 
     )
 }
 
+/// `VICTORY_DLSS_PROBE=1`: `src` (in GENERAL; its region of `dst`'s size
+/// from the origin) copied into the probe image `dst`, everything written
+/// before seen.
+fn probe_copy(dev: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, dst: &sl::record::Scratch) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(S::ALL_COMMANDS)
+        .src_access_mask(A::MEMORY_WRITE)
+        .dst_stage_mask(S::ALL_COMMANDS)
+        .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+    let take = [scratch_barrier(dst)];
+    let layer = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let region = vk::ImageCopy::default()
+        .src_subresource(layer)
+        .dst_subresource(layer)
+        .extent(vk::Extent3D {
+            width: dst.extent[0],
+            height: dst.extent[1],
+            depth: 1,
+        });
+    // SAFETY: a recording command buffer; `src` is live and in GENERAL, at
+    // least `dst`'s size; `dst` is ours.
+    unsafe {
+        dev.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default()
+                .memory_barriers(&before)
+                .image_memory_barriers(&take),
+        );
+        dev.cmd_copy_image(
+            cb,
+            src,
+            vk::ImageLayout::GENERAL,
+            dst.image,
+            vk::ImageLayout::GENERAL,
+            &[region],
+        );
+    }
+}
+
 /// What the scratch's writer wrote, seen by the packing program (which
 /// also writes the output: after everything before).
 fn before_packing() -> vk::MemoryBarrier2<'static> {
@@ -499,8 +542,26 @@ impl Side {
             width: out.desc.extent.width,
             height: out.desc.extent.height,
         };
+        // `VICTORY_DLSS_PROBE=1`: the colour (its render region) and the
+        // scratch copied aside for the captured frames' report.
+        let colour = get(sl::COLOUR).cloned();
+        let probe = match (&scratch, &colour) {
+            (Some(s), Some(c))
+                if sl::record::probe_on() && c.format == sl::record::Scratch::FORMAT =>
+            {
+                let r = [
+                    cam.render[0].min(c.desc.extent.width).max(1),
+                    cam.render[1].min(c.desc.extent.height).max(1),
+                ];
+                sl::record::probe_images(b, r, s.extent).map(|p| (c.image, *s, p))
+            }
+            _ => None,
+        };
         let (code, packed) = rec
             .external_foreign(|cb| {
+                if let Some((colour, _, (pi, _))) = &probe {
+                    probe_copy(dev, cb, *colour, pi);
+                }
                 // SAFETY: a recording command buffer; barriers of live images.
                 unsafe {
                     dev.cmd_pipeline_barrier2(
@@ -523,6 +584,9 @@ impl Side {
                             &vk::DependencyInfo::default().memory_barriers(&pack),
                         )
                     };
+                    if let Some((_, s, (_, po))) = &probe {
+                        probe_copy(dev, cb, s.image, po);
+                    }
                     packed = victory_vk::list::rgb9e5::record_rgb9e5_pack(
                         &b.dev, cb, s.view, dst, out_size,
                     );
@@ -671,6 +735,13 @@ impl Side {
         };
         let dev = &b.dev.device;
         if let (Some(s), Some(packed_into)) = (scratch, packed_view) {
+            // `VICTORY_DLSS_PROBE=1`: as in `record_dlss`.
+            let probe = (sl::record::probe_on() && src.format == sl::record::Scratch::FORMAT)
+                .then(|| {
+                    let r = [from.x.max(1) as u32, from.y.max(1) as u32];
+                    sl::record::probe_images(b, r, s.extent)
+                })
+                .flatten();
             let full = [full_barrier()];
             let take = [scratch_barrier(&s)];
             let pack = [before_packing()];
@@ -683,6 +754,9 @@ impl Side {
                     // SAFETY: a recording command buffer; the images live,
                     // the output and the colour in GENERAL, the scratch
                     // taken to GENERAL here; a region inside each.
+                    if let Some((pi, _)) = &probe {
+                        probe_copy(dev, cb, src.image, pi);
+                    }
                     unsafe {
                         dev.cmd_pipeline_barrier2(
                             cb,
@@ -703,6 +777,9 @@ impl Side {
                             cb,
                             &vk::DependencyInfo::default().memory_barriers(&pack),
                         );
+                    }
+                    if let Some((_, po)) = &probe {
+                        probe_copy(dev, cb, s.image, po);
                     }
                     victory_vk::list::rgb9e5::record_rgb9e5_pack(
                         &b.dev,

@@ -588,11 +588,21 @@ pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
     }
 }
 
-/// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// Pipeline syncs, `SyncBottomOfPipeX` / `SyncTopOfPipeX`: waits for
+/// earlier work and cache flushes `(flags, control, address, size)`. The
+/// title orders work with them as well as with barriers (main 12-12: the
+/// exposure histogram's clear and fill have only a `CS_PARTIAL_FLUSH`
+/// between them), so under vk each is a barrier
+/// (`victory_vk::list::Recorder::console_sync`). The D3D12 path still
+/// records nothing for them.
+extern "system" fn sync(this: This, flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.console_sync(flags);
+    }
+    #[cfg(not(all(windows, feature = "vk")))]
+    let _ = (this, flags);
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.

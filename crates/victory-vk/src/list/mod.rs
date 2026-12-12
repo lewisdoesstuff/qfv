@@ -35,6 +35,7 @@
 //! call into [`crate::query`] (WP-18).
 
 pub mod card_time;
+pub mod chain_trace;
 pub mod indirect;
 mod programs;
 pub mod rgb9e5;
@@ -471,6 +472,32 @@ impl StageTrack {
             };
         }
         (out, narrowed)
+    }
+}
+
+/// [`Recorder::console_sync`]'s calls: cache flags only (nothing
+/// recorded), switched off, a barrier, a barrier that ended an open pass.
+static SYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Every 10 s: [`SYNC_COUNTS`] (and zeroes them).
+fn report_sync_counts() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 10_000
+        && LAST_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let c: [u64; 4] = std::array::from_fn(|i| SYNC_COUNTS[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            cache_only = c[0],
+            off = c[1],
+            barriers = c[2],
+            barriers_ending_a_pass = c[3],
+            "vk console pipeline syncs (10 s)"
+        );
     }
 }
 
@@ -3311,6 +3338,7 @@ impl Recorder {
             );
             // SAFETY: a pass we began on `cb` is open.
             unsafe { self.dev.cmd_end_rendering(self.cb) };
+            chain_trace::note(|| format!("pass end ({why:?}) work={}", self.pass_work));
             self.pass_open = false;
             DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
             PASS_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
@@ -3390,6 +3418,7 @@ impl Recorder {
         let clears = std::mem::take(&mut self.pending_clears);
         debug_assert!(!self.pass_open, "a deferred clear with a pass open");
         self.emit_pending_barrier();
+        chain_trace::note(|| format!("deferred clears recorded: {}", clears.len()));
         FAST_CLEAR_COUNTS[FC_FLUSHED].fetch_add(clears.len() as u64, Ordering::Relaxed);
         for p in &clears {
             self.record_clear(p);
@@ -3551,6 +3580,12 @@ impl Recorder {
         if narrowed {
             DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
         }
+        chain_trace::note(|| {
+            format!(
+                "EMIT barrier cb={:?} src={ss:?}/{sa:?} dst={ds:?}/{da:?} narrowed={narrowed} (wanted {want:?}) from={src:#x}",
+                self.cb
+            )
+        });
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(ss)
             .src_access_mask(sa)
@@ -3605,6 +3640,7 @@ impl Recorder {
             &loads,
         );
         PASS_COUNTERS[PC_PASSES].fetch_add(1, Ordering::Relaxed);
+        chain_trace::note(|| format!("pass begin cb={:?}", self.cb));
         self.pass_work = 0;
         self.seg_work += 1;
         self.pass_open = true;
@@ -4660,8 +4696,11 @@ impl Recorder {
         }
         if self.flush_compute() {
             self.crumb();
+            chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
+        } else {
+            chain_trace::note(|| format!("dispatch {x}x{y}x{z} SKIPPED (flush_compute false)"));
         }
     }
 
@@ -5443,6 +5482,7 @@ impl Recorder {
     /// copies between a depth texture and its colour twin). Ends an open pass.
     pub fn full_barrier(&mut self) {
         live!(self);
+        chain_trace::note(|| "full barrier (ours)".to_string());
         DRAIN_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
         self.end_pass(PassEnd::Barrier);
         use vk::AccessFlags2 as A;
@@ -5562,6 +5602,89 @@ impl Recorder {
         self.barrier_scoped(b, false);
     }
 
+    /// A console pipeline sync, `SyncBottomOfPipeX` / `SyncTopOfPipeX`
+    /// (`D3D12XBOX_SYNC_FLAGS`; main 12-12). The title orders work with
+    /// these as well as with barriers: between the exposure chain's
+    /// histogram clear and the pass that adds into it there is only a
+    /// `CS_PARTIAL_FLUSH`, and with nothing recorded for it the two
+    /// dispatches overlapped on ~10% of frames (an empty histogram, the
+    /// DLSS brightness flash, runs 2199-2204). On the console the waits are
+    /// the partial flushes (`CS`/`VS`/`PS`), the colour and depth block
+    /// flushes (their writes done), `SYNC_CPDMA` (the command processor's
+    /// copies) and `IDLE` (everything); the cache flags only say which
+    /// caches to write back or drop, which a Vulkan memory dependency
+    /// covers. So: a barrier from the stages waited for, every write made
+    /// visible to everything after; nothing when only cache flags are set.
+    /// Ends an open pass. `VICTORY_VK_CONSOLE_SYNC=0` records nothing (the
+    /// old behaviour, for A/B).
+    pub fn console_sync(&mut self, flags: u32) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        live!(self);
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_VK_CONSOLE_SYNC").as_deref() != Ok("0");
+            tracing::info!(on, "vk VICTORY_VK_CONSOLE_SYNC (console pipeline syncs recorded as barriers)");
+            on
+        });
+        const CS_PARTIAL: u32 = 0x0010_0000;
+        const VS_PARTIAL: u32 = 0x0020_0000;
+        const PS_PARTIAL: u32 = 0x0040_0000;
+        const COLOR_DATA: u32 = 0x0004_0000;
+        const COLOR_META: u32 = 0x0800_0000;
+        const DEPTH_DATA: u32 = 0x0008_0000;
+        const DEPTH_META: u32 = 0x1000_0000;
+        const CPDMA: u32 = 0x0002_0000;
+        const IDLE: u32 = 0x8000_0000;
+        let mut ss = S::NONE;
+        if flags & CS_PARTIAL != 0 {
+            ss |= S::COMPUTE_SHADER;
+        }
+        if flags & VS_PARTIAL != 0 {
+            ss |= S::PRE_RASTERIZATION_SHADERS;
+        }
+        if flags & PS_PARTIAL != 0 {
+            ss |= S::FRAGMENT_SHADER;
+        }
+        if flags & (COLOR_DATA | COLOR_META) != 0 {
+            ss |= S::COLOR_ATTACHMENT_OUTPUT;
+        }
+        if flags & (DEPTH_DATA | DEPTH_META) != 0 {
+            ss |= S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+        }
+        if flags & CPDMA != 0 {
+            ss |= S::ALL_TRANSFER;
+        }
+        if flags & IDLE != 0 {
+            ss = S::ALL_COMMANDS;
+        }
+        let in_pass = self.pass_open;
+        chain_trace::note(|| format!("console sync {flags:#x} -> src {ss:?} (pass open {in_pass}, on {on})"));
+        let kind = if ss.is_empty() {
+            0
+        } else if !on {
+            1
+        } else if in_pass {
+            3
+        } else {
+            2
+        };
+        SYNC_COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+        report_sync_counts();
+        if kind < 2 {
+            return;
+        }
+        self.end_pass(PassEnd::Barrier);
+        self.queue_barrier(
+            ss,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
+        self.pending_src |= SRC_TITLE;
+        self.flush_values(FlushWhy::Title);
+    }
+
     /// A title barrier; `textures_only`: the frontend knows every part of it
     /// orders texture memory only (enhanced `TEXTURE` groups, transitions and
     /// UAV barriers of textures; never a buffer, global, aliasing or unknown
@@ -5570,6 +5693,12 @@ impl Recorder {
     /// `ALL_COMMANDS` pre-barrier merged into this one (T2.6c).
     pub fn barrier_scoped(&mut self, b: &[ConsoleBarrier], textures_only: bool) {
         live!(self);
+        chain_trace::note(|| {
+            format!(
+                "title barrier {b:?} textures_only={textures_only} -> {:?}",
+                Tracker::dependency(b)
+            )
+        });
         // A read-to-read barrier records nothing: the pass stays open.
         if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
             self.end_pass(PassEnd::Barrier);
@@ -5616,6 +5745,7 @@ impl Recorder {
             if Tracker::dependency(b).is_some() {
                 DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
             }
+            chain_trace::note(|| format!("title barrier DROPPED after a discard {b:?}"));
             return true;
         }
         self.barrier_scoped(b, textures_only);
@@ -5638,6 +5768,13 @@ impl Recorder {
             return;
         }
         self.end_pass(PassEnd::Barrier);
+        chain_trace::note(|| {
+            format!(
+                "alias discard of {} images (pending barrier {:?} merged)",
+                imgs.len(),
+                self.pending_barrier
+            )
+        });
         // Wave 19A: clears deferred before the discard land before it.
         self.flush_clears();
         use vk::AccessFlags2 as A;

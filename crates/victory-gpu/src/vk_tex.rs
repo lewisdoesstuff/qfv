@@ -4571,6 +4571,33 @@ impl Textures {
         drop(q);
     }
 
+    /// `VICTORY_DLSS_PROBE=1`: the live single-level 2D textures of at most
+    /// 4x4 texels in a float format (the title's exposure values).
+    pub(crate) fn tiny_float(&self) -> Vec<Arc<VkTexture>> {
+        use ash::vk::Format as F;
+        let weak: Vec<_> = lock(&self.table)
+            .by_id
+            .iter()
+            .map(|(_, w)| w.clone())
+            .collect();
+        weak.into_iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|t| {
+                let d = &t.texture().desc;
+                d.extent.width <= 8
+                    && d.extent.height <= 8
+                    && d.extent.depth <= 1
+                    && matches!(
+                        t.texture().format,
+                        F::R32G32B32A32_SFLOAT
+                            | F::R32G32_SFLOAT
+                            | F::R32_SFLOAT
+                            | F::R16G16B16A16_SFLOAT
+                    )
+            })
+            .collect()
+    }
+
     /// The release hook's lookup: the live texture with this engine id.
     pub(crate) fn by_id(&self, id: TextureId) -> Option<Arc<VkTexture>> {
         // The table is let go before the upgrade: the Arc may be the last

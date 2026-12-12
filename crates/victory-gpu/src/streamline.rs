@@ -883,6 +883,16 @@ pub fn upscale(up: &Upscale) -> Taken {
     if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
         return Taken::No("an empty render or output size");
     }
+    // Test switch: a plain linear scaling in DLSS's place (the same output
+    // and R9G9B9E5 packing), to tell DLSS's own output from the path around it.
+    if blit_instead() {
+        return if record::blit_on_list(up) {
+            Taken::Dlss
+        } else {
+            FAILED.fetch_add(1, Relaxed);
+            Taken::No("the plain scaling (VICTORY_DLSS_BLIT=1) was not recorded")
+        };
+    }
     match record::on_list(up) {
         Ok(()) => Taken::Dlss,
         Err(why) => {
@@ -890,6 +900,21 @@ pub fn upscale(up: &Upscale) -> Taken {
             Taken::No(why)
         }
     }
+}
+
+/// `VICTORY_DLSS_BLIT=1`: every upscaling DLSS would take is a plain linear
+/// scaling instead (a test switch).
+fn blit_instead() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_DLSS_BLIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!(
+                "DLSS: VICTORY_DLSS_BLIT=1: every upscaling is a plain linear scaling instead (test switch)"
+            );
+        }
+        on
+    });
+    *ON
 }
 
 /// A plain (linear) scaling of the upscaling's colour into its output, for
@@ -1141,7 +1166,9 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
     {
         use std::sync::Mutex;
         static WINDOW: Mutex<Option<(std::time::Instant, u64, u64, u64)>> = Mutex::new(None);
-        let mut w = WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut w = WINDOW
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (since, evals, resets, still) = w.get_or_insert((std::time::Instant::now(), 0, 0, 0));
         *evals += 1;
         *resets += u64::from(up.camera.reset);

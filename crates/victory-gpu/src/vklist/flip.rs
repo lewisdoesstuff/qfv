@@ -431,6 +431,86 @@ pub(crate) fn note_small(t: &Arc<VkTexture>) {
     }
 }
 
+/// `VICTORY_DLSS_PROBE=1` (main 12-12, the brightness flicker): at each
+/// captured frame, the values of the title's tiny float textures (at most
+/// 4x4: its exposure), found again at the first frame of each run of
+/// captured frames.
+fn say_tiny_floats(b: &Backend, after: GpuEpoch, frame: u64) {
+    if !crate::streamline::record::probe_on() {
+        return;
+    }
+    static FOUND: Mutex<(u64, Vec<Arc<VkTexture>>)> = Mutex::new((0, Vec::new()));
+    let picks = {
+        let mut g = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 + 1 != frame {
+            g.1 = crate::vk_tex::global().tiny_float();
+            g.1.sort_by_key(|t| t.id());
+            g.1.truncate(48);
+            tracing::info!(frame, found = g.1.len(), "DLSS probe: tiny float textures");
+        }
+        g.0 = frame;
+        g.1.clone()
+    };
+    let mut line = String::new();
+    for t in &picks {
+        let tex = t.texture();
+        let Some(texel) = small_texel(tex.format) else {
+            continue;
+        };
+        let e = extent_of(t);
+        let Ok(bytes) = b.read_back_aspect(tex.image, e, texel, after, aspect_of(tex.format))
+        else {
+            continue;
+        };
+        let Some(f) = small_floats(tex.format, &bytes) else {
+            continue;
+        };
+        let first: Vec<String> = f.iter().take(8).map(|v| format!("{v:.5}")).collect();
+        let _ = std::fmt::Write::write_fmt(
+            &mut line,
+            format_args!(
+                " t{}:{}x{}=[{}]",
+                t.id(),
+                e.width,
+                e.height,
+                first.join(",")
+            ),
+        );
+    }
+    tracing::info!(frame, "DLSS probe: tiny floats{line}");
+    // Their writers, at the first frame of a run of captured frames: UAV
+    // dispatches (`VICTORY_VK_UAV_TARGETS=1`) and draws/clears/copies (the
+    // alias watch).
+    static SAID: Mutex<u64> = Mutex::new(0);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let next = *said + 1 == frame;
+        *said = frame;
+        if next {
+            return;
+        }
+    }
+    for t in &picks {
+        let uav = UAVS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|u| u.by_id.get(&t.id()).cloned());
+        let rt = writes_detail(t.id());
+        tracing::info!(
+            frame,
+            id = t.id(),
+            format = ?t.texture().format,
+            uav_dispatches = uav.as_ref().map_or(0, |u| u.0),
+            uav_last_frame = uav.as_ref().map_or(0, |u| u.1),
+            uav_writers = uav.as_ref().map_or("", |u| u.2.as_str()),
+            draws_clears_copies = ?rt.map(|r| r.1),
+            last_frames = ?rt.map(|r| r.2),
+            "DLSS probe: a tiny float texture's writers"
+        );
+    }
+}
+
 /// Bytes per texel of the formats [`say_small`] decodes.
 fn small_texel(format: vk::Format) -> Option<u32> {
     use vk::Format as F;
@@ -674,6 +754,10 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         super::watched_at_present(frame, after);
         capture_targets(b, after, frame, t.id());
         say_small(b, after, frame);
+        // `VICTORY_DLSS_PROBE=1`: the last upscaling's input and output,
+        // and the title's tiny float textures (its exposure).
+        crate::streamline::record::probe_report(b, after, frame);
+        say_tiny_floats(b, after, frame);
     }
 }
 
@@ -1360,6 +1444,11 @@ pub(crate) fn note_uav(id: Option<u64>, shader: &str, why: &'static str) {
             let e = u.by_id.entry(id).or_insert((0, 0, shader.to_string()));
             e.0 += 1;
             e.1 = frame;
+            // Every writer (a few), for the DLSS probe's exposure search.
+            if !e.2.split('|').any(|s| s == shader) && e.2.len() < 400 {
+                e.2.push('|');
+                e.2.push_str(shader);
+            }
         }
         None => *u.missed.entry((shader.to_string(), why)).or_insert(0) += 1,
     }

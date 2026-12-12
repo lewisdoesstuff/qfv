@@ -2317,7 +2317,29 @@ impl Side {
             heaps,
         );
         rec.set_pipeline(&pipe);
+        // `VICTORY_VK_FENCE_PROGRAMS` (diagnostic, main 12-12): a full
+        // barrier before and after each dispatch of these programs.
+        if victory_vk::list::chain_trace::on() {
+            let h = shader.hash.to_string();
+            if victory_vk::list::chain_trace::named(&h)
+                && crate::capture::in_burst(crate::frame::current())
+            {
+                victory_vk::list::chain_trace::hit(&format!(
+                    "frame {} dispatch of {h}",
+                    crate::frame::current()
+                ));
+            } else {
+                victory_vk::list::chain_trace::note(|| format!("call {h}"));
+            }
+        }
+        let (fence_before, fence_after) = fenced_program(&shader.hash.to_string());
+        if fence_before {
+            rec.full_barrier();
+        }
         record(rec);
+        if fence_after {
+            rec.full_barrier();
+        }
         if w17a {
             twins_after_w17(b, rec, &twins, twin_pending, twin_fresh);
         } else {
@@ -3038,6 +3060,12 @@ impl Side {
                 }) {
                     note_uav_targets(&roots[0], s);
                 }
+            }
+            if victory_vk::list::chain_trace::on() {
+                victory_vk::list::chain_trace::note(|| {
+                    let h: Vec<String> = shaders.iter().map(|s| s.hash.to_string()[..8].to_string()).collect();
+                    format!("draw {}", h.join("+"))
+                });
             }
             if bake {
                 crate::vk_tex::note_bake_draw();
@@ -5602,6 +5630,7 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
         .iter()
         .any(|w| shader_hash.contains(w.as_str()))
     {
+        say_constants(roots, t, shader_hash);
         static SEEN: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashSet<(String, u8, u32, u32)>>,
         > = std::sync::OnceLock::new();
@@ -5686,6 +5715,110 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
             }
             Some(_) => flip::note_uav(None, shader_hash, "not a UAV record"),
         }
+    }
+}
+
+/// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,
+/// the brightness flash: the exposure chain's histogram is empty on ~4% of
+/// frames with the same constants): whether a dispatch of this program gets
+/// a full barrier before and after it, to tell a missing barrier from the
+/// rest. `<hash>`: both; `<hash><`: before only; `<hash>>`: after only.
+fn fenced_program(hash: &str) -> (bool, bool) {
+    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let p = P.get_or_init(|| {
+        let p: Vec<String> = std::env::var("VICTORY_VK_FENCE_PROGRAMS")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !p.is_empty() {
+            tracing::warn!(programs = ?p, "vk: full barriers around these programs' dispatches (VICTORY_VK_FENCE_PROGRAMS, diagnostic)");
+        }
+        p
+    });
+    let (mut before, mut after) = (false, false);
+    for w in p {
+        let (prefix, b, a) = match (w.strip_suffix('<'), w.strip_suffix('>')) {
+            (Some(x), _) => (x, true, false),
+            (_, Some(x)) => (x, false, true),
+            _ => (w.as_str(), true, true),
+        };
+        if hash.starts_with(prefix) {
+            before |= b;
+            after |= a;
+        }
+    }
+    (before, after)
+}
+
+/// Main 12-12 (the DLSS brightness flash: the depth-weighted histogram is
+/// empty on some frames): for a program named in
+/// `VICTORY_VK_CAPTURE_PROGRAMS`, each call's constant buffers as the title
+/// left them when it recorded the call, in hex dwords (the first 96), with
+/// the frame. Read with `ReadProcessMemory`, so a bad address logs a miss.
+/// At most 40000 lines.
+fn say_constants(roots: &[Root], t: &crate::pipeline::Translated, label: &str) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    let frame = crate::frame::current();
+    for u in t
+        .used
+        .iter()
+        .filter(|u| u.kind == victory_shader::ResourceType::Cbv)
+    {
+        let (address, size) = match (u.root, roots.get(usize::from(u.slot))) {
+            (RootType::Table, Some(Root::Table(table))) => {
+                match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                    Some(crate::descriptor::View::Constant(a, s)) => (a, s),
+                    other => {
+                        tracing::info!(frame, shader = label, slot = u.slot, view = ?other.map(|v| format!("{v:?}").chars().take(80).collect::<String>()), "vk: a named program's CBV: not a constant view");
+                        continue;
+                    }
+                }
+            }
+            (_, Some(Root::View(a))) => (*a, 0),
+            _ => continue,
+        };
+        if LINES.fetch_add(1, Relaxed) >= 40_000 {
+            return;
+        }
+        let want = if size == 0 { 384 } else { (size as usize).min(384) };
+        let mut buf = vec![0u8; want];
+        let mut got = 0usize;
+        // SAFETY: a read of our own process into a local buffer; a bad
+        // address fails the call.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address as usize as *const std::ffi::c_void,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut got,
+            ) != 0
+        };
+        let mut words = String::new();
+        for c in buf[..if ok { got } else { 0 }].chunks_exact(4) {
+            let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let _ = std::fmt::Write::write_fmt(&mut words, format_args!(" {w:08x}"));
+        }
+        tracing::info!(
+            frame,
+            shader = label,
+            slot = u.slot,
+            root = ?u.root,
+            offset_bytes = u.table_offset_dwords * 4,
+            register = u.lower_bound,
+            address = format_args!("{address:#x}"),
+            size,
+            read = ok,
+            "vk: a named program's CBV:{words}"
+        );
     }
 }
 
