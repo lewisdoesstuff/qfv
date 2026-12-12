@@ -28,8 +28,9 @@ pub mod view_table;
 
 pub use cache::{Born, DescBytes, SamplerDesc, Tombstone, ViewCache, ViewDesc};
 pub use heap::{
-    BufferDesc, Heap, HeapAddrs, IMAGE_BINDING, NullKind, RootViewLayout, RootViewSet, SamplerHeap,
-    StridesTable, TEXEL_BINDING, cbv_ssbo, image_array, texel_array,
+    BufferDesc, Heap, HeapAddrs, IMAGE_BINDING, NullKind, RootViewFast, RootViewLayout,
+    RootViewSet, SamplerHeap, StridesTable, TEXEL_BINDING, cbv_ssbo, image_array,
+    root_view_fast_verified, texel_array,
 };
 
 /// The title's heap size; one host slot per title slot.

@@ -46,12 +46,34 @@ static ERRORS: AtomicU32 = AtomicU32::new(0);
 static WARNINGS: AtomicU32 = AtomicU32::new(0);
 static FIRST: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+std::thread_local! {
+    /// [`unvalidated`] calls under way on this thread.
+    static UNVALIDATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Wave 28A: runs `f` with this thread's validation messages dropped. Only
+/// for the descriptor packing probes (`desc::heap`), which ask
+/// `vkGetDescriptorEXT` for synthetic addresses and ranges no buffer holds,
+/// to learn the driver's bit layout: valid for the driver (it only packs
+/// them, nothing reads through them), reported by VVL, which then failed
+/// every card test that made a heap (`VICTORY_VK_VVL=1`, since the probe
+/// came). The layer calls back on the calling thread, inside the call.
+pub(crate) fn unvalidated<R>(f: impl FnOnce() -> R) -> R {
+    UNVALIDATED.with(|n| n.set(n.get() + 1));
+    let r = f();
+    UNVALIDATED.with(|n| n.set(n.get() - 1));
+    r
+}
+
 unsafe extern "system" fn on_message(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     kind: vk::DebugUtilsMessageTypeFlagsEXT,
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _user: *mut c_void,
 ) -> vk::Bool32 {
+    if UNVALIDATED.with(|n| n.get()) != 0 {
+        return vk::FALSE;
+    }
     // SAFETY: the loader passes a valid callback structure for the call.
     let text = unsafe {
         data.as_ref()

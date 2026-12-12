@@ -1142,7 +1142,26 @@ impl CmdArena {
         align: u64,
         shadow: &[u8],
     ) -> Result<(usize, u64)> {
+        let r = self.rv_record_span(dev, align, shadow, 0, shadow.len())?;
+        rv_ring::RECORD_BYTES.fetch_add(shadow.len() as u64, Ordering::Relaxed);
+        Ok(r)
+    }
+
+    /// Wave 28A: a new set-2 record of `shadow.len()` bytes at `align` (the
+    /// whole set reserved, so its offset is valid for the set layout), into
+    /// which only `shadow[lo..hi]` is copied: the bindings the record holds
+    /// (`RvRec::valid`); the rest of a set is never read. Returns as
+    /// [`Self::rv_record_from_shadow`]; the caller counts the bytes.
+    fn rv_record_span(
+        &mut self,
+        dev: &crate::device::Device,
+        align: u64,
+        shadow: &[u8],
+        lo: usize,
+        hi: usize,
+    ) -> Result<(usize, u64)> {
         let size = shadow.len() as u64;
+        let src = shadow.get(lo..hi).unwrap_or(&[]);
         let align = align.max(1);
         let (ring, at) = loop {
             let Some(r) = self.rv_rings.get(self.rv_at) else {
@@ -1164,14 +1183,16 @@ impl CmdArena {
         if dst.is_null() {
             return Err(Error::Other("set-2 ring is not mapped".into()));
         }
-        // SAFETY: `shadow.len()` bytes inside the mapped ring or chunk
-        // (checked above), allocated once and ours alone until the arena
-        // comes back; write-only streaming copy from cached RAM (no read of
-        // the write-combined mapping).
-        unsafe {
-            std::ptr::copy_nonoverlapping(shadow.as_ptr(), dst.add(at as usize), shadow.len());
+        // SAFETY: `src` lies in `shadow` from `lo`, so `[at + lo, at + lo +
+        // src.len())` is inside the record's `shadow.len()` bytes inside the
+        // mapped ring or chunk (checked above), allocated once and ours alone
+        // until the arena comes back; write-only streaming copy from cached
+        // RAM (no read of the write-combined mapping).
+        if !src.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(at as usize + lo), src.len());
+            }
         }
-        rv_ring::RECORD_BYTES.fetch_add(size, Ordering::Relaxed);
         Ok((self.rv_key_of(ring), base + at))
     }
 
@@ -2796,6 +2817,19 @@ pub struct Recorder {
     record_opt: bool,
     /// Wave 12B: [`HEAP_BIND_COUNTERS`] of this recording, added at drop.
     heap_binds: [u32; 2],
+    /// Wave 28A (`VICTORY_VK_W28A_REC_OPT`, the frontend's switch, set per
+    /// recording by [`Self::set_w28a`]; [`w28a_default`] until then): the
+    /// set-2 records of [`Self::root_views_ready`] are written in one pass
+    /// with the verified packing (no `vkGetDescriptorEXT`), only their
+    /// written bindings' span is copied into the ring, and their counts are
+    /// added once a recording. Off: as at `bd5960526`.
+    w28a: bool,
+    /// Wave 28A: root-view descriptors are packed directly
+    /// (`RootViewLayout::fast` verified, [`w28a`] on, and no sampled check
+    /// has found a difference: [`RV_FAST_BROKEN`]).
+    rv_fast: bool,
+    /// Wave 28A: this recording's [`W28A_COUNTS`], added at drop.
+    w28a_counts: [u64; W28A_N],
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
     /// Wave 17B: a list of the title's compute queue ([`Recorder::begin_on`]
@@ -2824,6 +2858,72 @@ fn record_opt_rebind_ok() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RECORD_OPT_REBIND").as_deref() != Ok("0"))
 }
 
+/// Wave 28A: `VICTORY_VK_W28A_REC_OPT` as read from the environment (on
+/// unless `0`), for recorders whose frontend does not set it
+/// ([`Recorder::set_w28a`]; the frontend's is lap-flippable).
+pub fn w28a_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_W28A_REC_OPT").as_deref() != Ok("0"))
+}
+
+/// Wave 28A: a sampled check found a directly packed root-view descriptor
+/// that differs from the driver's: every recording asks the driver again
+/// (never set back).
+pub static RV_FAST_BROKEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Wave 28A: whether root views may be packed directly with `layout`.
+fn rv_fast_ok(layout: &crate::desc::RootViewLayout) -> bool {
+    layout.fast.is_some() && !RV_FAST_BROKEN.load(Ordering::Relaxed)
+}
+
+/// Wave 28A: one directly packed root-view descriptor in this many (per
+/// recording thread, the first one included) is checked against
+/// `vkGetDescriptorEXT`.
+const W28A_CHECK_EVERY: u32 = 4096;
+
+/// Wave 28A: whether this thread's next directly packed root view is
+/// checked ([`W28A_CHECK_EVERY`]).
+#[inline]
+fn w28a_check_due() -> bool {
+    std::thread_local! {
+        static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    N.with(|n| {
+        let v = n.get();
+        n.set(if v + 1 >= W28A_CHECK_EVERY { 0 } else { v + 1 });
+        v == 0
+    })
+}
+
+/// Wave 28A counters ([`take_w28a_counts`], the `vk w28a rec (10 s)` line):
+/// root-view descriptors packed directly / through the driver, set-2
+/// records made, record bytes copied into the ring / reserved there (what
+/// the copy was before), sampled checks / differences found.
+pub const W28A_FAST_RV: usize = 0;
+pub const W28A_DRIVER_RV: usize = 1;
+pub const W28A_RV_SETS: usize = 2;
+pub const W28A_RV_COPIED: usize = 3;
+pub const W28A_RV_RESERVED: usize = 4;
+pub const W28A_CHECKS: usize = 5;
+pub const W28A_CHECK_BAD: usize = 6;
+pub const W28A_N: usize = 7;
+pub const W28A_NAMES: [&str; W28A_N] = [
+    "fast_rv_writes",
+    "driver_rv_writes",
+    "rv_sets",
+    "rv_bytes_copied",
+    "rv_bytes_reserved",
+    "rv_checks",
+    "rv_check_bad",
+];
+pub static W28A_COUNTS: [AtomicU64; W28A_N] = [const { AtomicU64::new(0) }; W28A_N];
+
+/// Wave 28A: the counters since the last call.
+pub fn take_w28a_counts() -> [u64; W28A_N] {
+    std::array::from_fn(|i| W28A_COUNTS[i].swap(0, Ordering::Relaxed))
+}
+
 /// Wave 12B: heap binds that set offsets only (the buffers were bound on the
 /// command buffer already), and those that bound the buffers (with the
 /// texture-header flush). A 10 s log line's counts.
@@ -2836,6 +2936,17 @@ impl Drop for Recorder {
             if n != 0 {
                 c.fetch_add(u64::from(n), Ordering::Relaxed);
             }
+        }
+        // Wave 28A: one add a recording (they were one shared add a set-2
+        // record, from every recording thread).
+        for (c, &n) in W28A_COUNTS.iter().zip(&self.w28a_counts) {
+            if n != 0 {
+                c.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let reserved = self.w28a_counts[W28A_RV_RESERVED];
+        if reserved != 0 {
+            rv_ring::RECORD_BYTES.fetch_add(reserved, Ordering::Relaxed);
         }
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
@@ -2977,6 +3088,9 @@ impl Recorder {
             deferred_values: Vec::new(),
             record_opt: record_opt_default(),
             heap_binds: [0; 2],
+            w28a: w28a_default(),
+            rv_fast: w28a_default() && rv_fast_ok(&heaps.root_views),
+            w28a_counts: [0; W28A_N],
             fail: None,
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
@@ -3488,6 +3602,9 @@ impl Recorder {
     /// record is in a ring other than the one bound; only the bindings that
     /// differ are written.
     fn root_views_ready(&mut self, b: usize, p: &Pipeline) -> bool {
+        if self.w28a {
+            return self.root_views_ready_w28a(b, p);
+        }
         let dev = self.dev_ref.get();
         let layout = self.heaps.root_views;
         let Some(arena) = self.arena.as_mut() else {
@@ -3557,6 +3674,118 @@ impl Recorder {
         self.rv_clean[b] = true;
         self.counters.root_view_sets += 1;
         self.counters.root_view_writes += n as u32;
+        true
+    }
+
+    /// Wave 28A: [`Self::root_views_ready`] in one pass: each bounded view
+    /// that differs from the record is written into the shadow as it is
+    /// found (no list of them, no copy of the layout), packed directly when
+    /// the packing is verified (no `vkGetDescriptorEXT`), and a new record
+    /// copies only the span of the bindings the shadow holds into the ring
+    /// (it reserves the whole set). The same records, offsets and counts as
+    /// the path before it; its bytes outside that span are never read (a
+    /// pipeline reads its bounded bindings only, and a record is used only
+    /// when all of them are valid in it).
+    fn root_views_ready_w28a(&mut self, b: usize, p: &Pipeline) -> bool {
+        use crate::shader::layout::ROOT_VIEW_BINDINGS;
+        let dev = self.dev_ref.get();
+        let Some(arena) = self.arena.as_mut() else {
+            return self.failed(Error::Other("recorder already finished".into()));
+        };
+        if let Err(e) = arena.rv_address(dev, self.heaps.root_views.size) {
+            return self.failed(e);
+        }
+        if !p.robust {
+            return true;
+        }
+        let key = arena.rv_key();
+        let rec = &mut self.rv[b];
+        let in_bound_ring = rec.have && rec.ring == key;
+        if self.rv_clean[b] && in_bound_ring {
+            return true;
+        }
+        let layout = &self.heaps.root_views;
+        let size = layout.size as usize;
+        if rec.shadow.len() != size {
+            rec.shadow.resize(size, 0);
+        }
+        let mut n = 0u32;
+        for (sp, args) in p.push.iter().zip(&self.st.args[b]) {
+            let mut bits = sp.bounded;
+            let first = u32::from(sp.base) / 8;
+            while bits != 0 {
+                let i = bits.trailing_zeros();
+                bits &= bits - 1;
+                let binding = first + i;
+                if binding >= ROOT_VIEW_BINDINGS || i as usize >= MAX_VIEWS {
+                    debug_assert!(false, "a bounded root view past the set's bindings");
+                    continue;
+                }
+                let address = args.views[i as usize];
+                // A null address, or an empty range, is a null descriptor.
+                let range = if address == 0 {
+                    0
+                } else {
+                    args.ranges[i as usize].min(self.rv_limit)
+                };
+                let address = if range == 0 { 0 } else { address };
+                if rec.valid & (1 << binding) != 0
+                    && rec.content[binding as usize] == (address, range)
+                {
+                    continue;
+                }
+                if self.rv_fast
+                    && layout.write_fast(&self.dbuf, &mut rec.shadow, binding, address, range)
+                {
+                    let c = &mut self.w28a_counts;
+                    c[W28A_FAST_RV] += 1;
+                    if w28a_check_due() {
+                        // The sampled check against the driver.
+                        c[W28A_CHECKS] += 1;
+                        let want = layout.driver_bytes(&self.dbuf, address, range);
+                        let at = layout.offsets[binding as usize] as usize;
+                        let ds = layout.desc_size.min(16);
+                        if rec.shadow[at..at + ds] != want[..ds] {
+                            c[W28A_CHECK_BAD] += 1;
+                            rec.shadow[at..at + ds].copy_from_slice(&want[..ds]);
+                            self.rv_fast = false;
+                            if !RV_FAST_BROKEN.swap(true, Ordering::Relaxed) {
+                                tracing::error!(
+                                    address = format_args!("{address:#x}"),
+                                    range,
+                                    "vk W28A: a directly packed root-view descriptor differs from the driver's; the driver writes them from now on"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    if !self.rv_fast {
+                        layout.write(&self.dbuf, &mut rec.shadow, binding, address, range);
+                    }
+                    self.w28a_counts[W28A_DRIVER_RV] += 1;
+                }
+                rec.valid |= 1 << binding;
+                rec.content[binding as usize] = (address, range);
+                n += 1;
+            }
+        }
+        if n == 0 && in_bound_ring {
+            self.rv_clean[b] = true;
+            return true;
+        }
+        let (lo, hi) = layout.span(rec.valid).unwrap_or((0, 0));
+        let (ring, at) = match arena.rv_record_span(dev, layout.align, &rec.shadow, lo, hi) {
+            Ok(r) => r,
+            Err(e) => return self.failed(e),
+        };
+        (rec.have, rec.ring, rec.at) = (true, ring, at);
+        self.rv_clean[b] = true;
+        self.counters.root_view_sets += 1;
+        self.counters.root_view_writes += n;
+        let c = &mut self.w28a_counts;
+        c[W28A_RV_SETS] += 1;
+        c[W28A_RV_COPIED] += (hi - lo) as u64;
+        c[W28A_RV_RESERVED] += size as u64;
         true
     }
 
@@ -4118,6 +4347,13 @@ impl Recorder {
     /// (an in-run A/B flips it between recordings, never inside one).
     pub fn set_record_opt(&mut self, on: bool) {
         self.record_opt = on;
+    }
+
+    /// Wave 28A: the frontend's `VICTORY_VK_W28A_REC_OPT` for this recording
+    /// (an in-run A/B flips it between recordings, never inside one).
+    pub fn set_w28a(&mut self, on: bool) {
+        self.w28a = on;
+        self.rv_fast = on && rv_fast_ok(&self.heaps.root_views);
     }
 
     /// Whether breadcrumbs are on (`Device::crumbs`): only then is
@@ -7205,6 +7441,92 @@ mod tests {
         for buf in [&a, &b, &outs[0], &outs[1], &outs[2]] {
             dev.free(buf);
         }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_w28a_set_2_records_read_the_same_on_and_off() {
+        // Wave 28A (`VICTORY_VK_W28A_REC_OPT`): the one-pass records with
+        // the direct packing and the span-only copy give every dispatch the
+        // same bytes, records and counts as the path before them: a partial
+        // range, a null (range 0), a layout change with another view, back
+        // to the first layout (the same record), and a change again.
+        let Some(k) = Kit::for_test() else { return };
+        // Earlier tests' messages are theirs.
+        let _ = k.vvl_check();
+        let dev = &k.dev;
+        let w = world(dev, "w28a-records");
+        let (a16, b32) = (bounded_pipeline(&w, 0), bounded_pipeline(&w, 4));
+        let other: Vec<u32> = SRC.iter().map(|x| x + 10).collect();
+        let (src, src2) = (filled(dev, &SRC), filled(dev, &other));
+        let fast = w.heap.addrs(&w.samplers).root_views.fast.is_some();
+        let mut got = Vec::new();
+        for on in [false, true] {
+            let outs: Vec<Buf> = (0..5).map(|_| filled(dev, &[])).collect();
+            for o in &outs {
+                o.words()[..8].fill(0xFFFF_FFFF);
+            }
+            let (c, s) = (Bind::Compute, Stage::Compute);
+            let mut r = w.recorder(dev);
+            r.set_w28a(on);
+            r.set_pipeline(&a16);
+            r.set_root_view_range(c, s, 0, src.address + 16, 16);
+            r.set_root_view(c, s, 1, outs[0].address);
+            r.dispatch(1, 1, 1);
+            r.set_root_view_range(c, s, 0, src.address, 0);
+            r.set_root_view(c, s, 1, outs[1].address);
+            r.dispatch(1, 1, 1);
+            r.set_pipeline(&b32);
+            r.set_root_view_range(c, s, 0, src2.address, 32);
+            r.set_root_view(c, s, 1, outs[2].address);
+            r.dispatch(1, 1, 1);
+            r.set_pipeline(&a16);
+            r.set_root_view(c, s, 1, outs[3].address);
+            r.dispatch(1, 1, 1);
+            r.set_root_view_range(c, s, 0, src.address, 32);
+            r.set_root_view(c, s, 1, outs[4].address);
+            r.dispatch(1, 1, 1);
+            let wc = r.w28a_counts;
+            if on {
+                assert_eq!(wc[W28A_RV_SETS], 4, "{wc:?}");
+                assert_eq!(wc[W28A_FAST_RV] + wc[W28A_DRIVER_RV], 4, "{wc:?}");
+                if fast {
+                    assert_eq!(wc[W28A_DRIVER_RV], 0, "every view packed directly: {wc:?}");
+                }
+                assert!(
+                    wc[W28A_RV_COPIED] < wc[W28A_RV_RESERVED],
+                    "binding 0 only is copied: {wc:?}"
+                );
+            } else {
+                assert_eq!(wc, [0; W28A_N], "off counts nothing");
+            }
+            let rec = r.finish().unwrap();
+            let counters = rec.counters;
+            w.run(dev, rec);
+            let words: Vec<Vec<u32>> = outs.iter().map(|o| o.words()[..8].to_vec()).collect();
+            for o in &outs {
+                dev.free(o);
+            }
+            got.push((counters, words));
+        }
+        assert_eq!(got[0], got[1], "on and off read the same");
+        let (counters, words) = &got[1];
+        assert_eq!(
+            *counters,
+            ListCounters {
+                root_view_sets: 4,
+                root_view_writes: 4,
+                robust_calls: 5
+            }
+        );
+        assert_eq!(words[0], [5, 6, 7, 8, 0, 0, 0, 0]);
+        assert_eq!(words[1], [0; 8]);
+        assert_eq!(words[2], other);
+        assert_eq!(words[3], other);
+        assert_eq!(words[4], SRC);
+        dev.free(&src);
+        dev.free(&src2);
         w.end(dev);
         k.vvl_check().unwrap();
     }
