@@ -1024,7 +1024,8 @@ fn vk_overlay_note() {
 /// (`Backend::present` drops an overlay that does not fit the image).
 fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     if !crate::stats_draw::enabled() {
-        return None;
+        // Hidden: the compile banner, while there is a wave to show.
+        return vk_banner_for(b, extent);
     }
     let level = crate::stats::level();
     if !matches!(
@@ -1043,12 +1044,7 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     // 1080p window drew dots of 4 pixels, not 2.)
     let image = b.swapchain_extent().unwrap_or(extent);
     let mut config = *crate::stats_draw::Config::get();
-    if config.scale.is_none() {
-        let dots = u64::from(crate::stats_draw::Layout::scale_for(&config, extent.height));
-        let rows = u64::from(extent.height.max(1));
-        let scaled = (dots * u64::from(image.height) + rows / 2) / rows;
-        config.scale = Some(scaled.clamp(1, 8) as u32);
-    }
+    config.scale = Some(overlay_scale(&config, extent, image));
     let mut guard = vk_overlay();
     let v = guard.get_or_insert_with(VkOverlay::default);
     let frame = v.overlay.place(
@@ -1084,6 +1080,87 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
     Some(FlipOverlay {
         buffer: v.ring[slot].buf.clone(),
+        offset: 0,
+        pitch: placed.pitch as u32,
+        x: placed.x,
+        y: placed.y,
+        width: placed.width,
+        height: placed.height,
+        inset: placed.inset,
+    })
+}
+
+/// The compile banner (`stats_draw::banner`): its wave and its own ring of
+/// buffers (the card's ring keeps the card's versions).
+#[derive(Default)]
+struct VkBanner {
+    wave: crate::stats_draw::banner::Wave,
+    ring: Vec<Arc<OverlayBuf>>,
+    last_busy: usize,
+}
+
+static VK_BANNER: Mutex<Option<VkBanner>> = Mutex::new(None);
+
+/// The dot size of the overlay's drawings for a flip of a source `extent`
+/// onto a swapchain image `image` (`VICTORY_STATS_SCALE`, else from the
+/// source's height, scaled by the blit's ratio).
+fn overlay_scale(
+    config: &crate::stats_draw::Config,
+    extent: vk::Extent2D,
+    image: vk::Extent2D,
+) -> u32 {
+    config.scale.unwrap_or_else(|| {
+        let dots = u64::from(crate::stats_draw::Layout::scale_for(config, extent.height));
+        let rows = u64::from(extent.height.max(1));
+        let scaled = (dots * u64::from(image.height) + rows / 2) / rows;
+        scaled.clamp(1, 8) as u32
+    })
+}
+
+/// The compile banner for this flip while the overlay is hidden: None
+/// (after a lock, a try-lock of the pool's queue and two atomic loads)
+/// unless the pool is in a wave or just ended one.
+fn vk_banner_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
+    use crate::stats_draw::banner;
+    if !banner::wanted() {
+        return None;
+    }
+    let mut guard = VK_BANNER.lock().unwrap_or_else(|e| e.into_inner());
+    let v = guard.get_or_insert_with(VkBanner::default);
+    let (busy, built) = crate::vkpipe::compile_load(v.last_busy);
+    v.last_busy = busy;
+    let say = v.wave.step(
+        busy,
+        built,
+        super::not_ready_skips(),
+        std::time::Instant::now(),
+    )?;
+    if !matches!(
+        b.swapchain_format()?,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+    ) {
+        return None;
+    }
+    let image = b.swapchain_extent().unwrap_or(extent);
+    let t = overlay_scale(crate::stats_draw::Config::get(), extent, image);
+    let placed = banner::place(t, image.width, image.height)?;
+    let need = placed.size as u64;
+    let slot = match v.ring.iter().position(|o| Arc::strong_count(o) == 1) {
+        Some(i) => {
+            if v.ring[i].size() < need {
+                v.ring[i] = b.overlay_buffer(need).ok()?;
+            }
+            i
+        }
+        None if v.ring.len() < OVERLAY_RING => {
+            v.ring.push(b.overlay_buffer(need).ok()?);
+            v.ring.len() - 1
+        }
+        None => return None,
+    };
+    v.ring[slot].with_bytes(|bytes| banner::draw(&mut bytes[..placed.size], &placed, &say, t))?;
+    Some(FlipOverlay {
+        buffer: v.ring[slot].clone(),
         offset: 0,
         pitch: placed.pitch as u32,
         x: placed.x,

@@ -357,6 +357,12 @@ fn count_longest(us: u64) {
     COUNTS[C::WaitLongest as usize].fetch_max(us, Relaxed);
 }
 
+/// Draws and dispatches skipped so far because their pipeline was not made
+/// yet (the compile banner's sign of a wave, `stats_draw::banner`).
+pub(crate) fn not_ready_skips() -> u64 {
+    SKIPPED[Skip::NotReady as usize].load(Relaxed)
+}
+
 /// Counts a skip and says it the first time, per reason.
 fn skip(why: Skip, detail: &str) -> Skip {
     SKIPPED[why as usize].fetch_add(1, Relaxed);
