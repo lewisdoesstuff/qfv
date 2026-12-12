@@ -200,11 +200,11 @@ mod os {
     use std::sync::Mutex;
 
     use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
         MonitorFromPoint, MonitorFromWindow,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     use super::*;
@@ -284,6 +284,7 @@ mod os {
             let mon = info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
             if let Some(f) = saved {
                 set(hwnd, f.style, f.ex, rect(&f.rect));
+                crate::window::chrome::dark_titlebar(hwnd as isize);
                 tracing::info!(rect = ?rect(&f.rect), "Alt+Enter: windowed");
             } else if let Some(mon) = mon {
                 let (monitor, work) = monitor_of(&mon);
@@ -316,6 +317,7 @@ mod os {
                 wm::AdjustWindowRectEx(&mut r, framed, 0, ex);
                 let r = centred(work, r.right - r.left, r.bottom - r.top);
                 set(hwnd, framed, ex, r);
+                crate::window::chrome::dark_titlebar(hwnd as isize);
                 tracing::info!(client = ?(cw, ch), rect = ?r, "Alt+Enter: windowed (was borderless from the start)");
             } else {
                 FRAMED
@@ -450,12 +452,21 @@ mod tests {
         assert_eq!(osd_key(WM_KEYDOWN, VK_F8, 0, false), OsdKey::Toggle);
         assert_eq!(osd_key(WM_KEYDOWN, VK_F8, 0, true), OsdKey::Detail);
         assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, 0, false), OsdKey::Toggle);
-        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, ALT_HELD, false), OsdKey::Toggle);
+        assert_eq!(
+            osd_key(WM_SYSKEYDOWN, VK_F8, ALT_HELD, false),
+            OsdKey::Toggle
+        );
         assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, 0, true), OsdKey::Detail);
         // Key repeat does nothing but is consumed, either way.
         for shift in [false, true] {
-            assert_eq!(osd_key(WM_SYSKEYDOWN, VK_F8, REPEAT, shift), OsdKey::Swallow);
-            assert_eq!(osd_key(WM_KEYDOWN, VK_F8, REPEAT | 1, shift), OsdKey::Swallow);
+            assert_eq!(
+                osd_key(WM_SYSKEYDOWN, VK_F8, REPEAT, shift),
+                OsdKey::Swallow
+            );
+            assert_eq!(
+                osd_key(WM_KEYDOWN, VK_F8, REPEAT | 1, shift),
+                OsdKey::Swallow
+            );
             assert_eq!(osd_key(WM_SYSKEYUP, VK_F8, 0, shift), OsdKey::Swallow);
             assert_eq!(osd_key(WM_KEYUP, VK_F8, 0, shift), OsdKey::Swallow);
         }
@@ -463,7 +474,10 @@ mod tests {
         assert_eq!(osd_key(WM_KEYDOWN, 0x76, 0, false), OsdKey::Pass); // F7
         assert_eq!(osd_key(WM_KEYDOWN, 0x78, 0, false), OsdKey::Pass); // F9
         assert_eq!(osd_key(WM_SYSKEYDOWN, 0x79, 0, false), OsdKey::Pass); // F10
-        assert_eq!(osd_key(WM_SYSKEYDOWN, VK_RETURN, ALT_HELD, false), OsdKey::Pass);
+        assert_eq!(
+            osd_key(WM_SYSKEYDOWN, VK_RETURN, ALT_HELD, false),
+            OsdKey::Pass
+        );
         assert_eq!(osd_key(WM_SYSCHAR, VK_F8, 0, false), OsdKey::Pass);
         assert_eq!(osd_key(0x0020, VK_F8, 0, false), OsdKey::Pass); // WM_SETCURSOR
         // Alt+Enter is not touched by F8's rules, nor F8 by Alt+Enter's.

@@ -40,8 +40,15 @@ use victory_vk::submit::GpuEpoch;
 use crate::object::This;
 use crate::vk_tex::{TexKey, VkTexture};
 
-/// The D3D12 presenter's vsync choice: `Present(0, 0)`, not synchronised.
-const VSYNC: bool = false;
+mod pacer;
+
+/// `VICTORY_VSYNC`: wait for the display's vertical blank. Off unless
+/// `1`/`true`/`on` (the D3D12 presenter's `Present(0, 0)`, not
+/// synchronised, as it always was). Read once.
+fn vsync_enabled() -> bool {
+    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VSYNC.get_or_init(|| pacer::vsync_from(std::env::var("VICTORY_VSYNC").ok().as_deref()))
+}
 
 /// Frames between two tries to attach the window after a failure.
 const RETRY_FRAMES: u64 = 300;
@@ -251,13 +258,15 @@ fn ensure_window(b: &Backend, frame: u64, extent: vk::Extent2D) -> bool {
             }
         },
     };
-    match b.attach_window(Window { hwnd, hinstance }, extent, VSYNC) {
+    let vsync = vsync_enabled();
+    match b.attach_window(Window { hwnd, hinstance }, extent, vsync) {
         Ok(()) => {
             w.attached = true;
             tracing::info!(
                 width = extent.width,
                 height = extent.height,
                 frame,
+                vsync,
                 "vk: presenting to a window"
             );
             true
@@ -958,9 +967,12 @@ fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOverlay> {
     }
     let mut guard = vk_overlay();
     let v = guard.get_or_insert_with(VkOverlay::default);
-    let frame = v
-        .overlay
-        .place(&crate::stats::SOURCE, &config, level, (image.width, image.height))?;
+    let frame = v.overlay.place(
+        &crate::stats::SOURCE,
+        &config,
+        level,
+        (image.width, image.height),
+    )?;
     let placed = frame.placed;
     let need = placed.size as u64;
     // A buffer no flip holds (the ring's own handle is the only one); made
@@ -1064,6 +1076,9 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>, attach: bool) -> Option<Gpu
                     matches!(h.wait_epoch(epoch, timeout_ns), Ok(true))
                 });
             }
+            // `VICTORY_FPS_LIMIT`: hold this thread to the cap (one atomic
+            // load when none is set).
+            pacer::pace();
             Some(epoch)
         }
         Ok(Presented::Skipped(why)) => {

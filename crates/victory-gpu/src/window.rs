@@ -10,6 +10,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+/// The dark title bar and the icon.
+pub(crate) mod chrome;
+
 /// A window of the given client size, owned by its own message thread.
 pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -117,11 +120,13 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
                 rect.bottom - rect.top,
             )
         };
-        CreateWindowExW(
+        // Made hidden, given its dark title bar and icon, then shown, so the
+        // first frame of the bar is not the light one.
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("VIctory"),
-            if hidden { style } else { style | WS_VISIBLE },
+            style,
             x,
             y,
             w,
@@ -130,7 +135,12 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        chrome::apply(hwnd.0 as isize);
+        if !hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        Ok(hwnd)
     }
 }
 
