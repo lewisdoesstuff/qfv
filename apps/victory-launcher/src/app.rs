@@ -8,7 +8,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, RichText};
 
-use crate::config::{self, FpsCap, PresentMode, Preset, Resolution, Settings, ShaderMode};
+use crate::bindings;
+use crate::config::{
+    self, FpsCap, FpsLimit, PresentMode, Preset, Resolution, Settings, ShaderMode,
+};
+use crate::dlss::{self, DlssMode, DlssPreset};
 use crate::game_settings;
 use crate::graphics::{self, GraphicsPreset, Upscaler, WaterReflectionRes};
 use crate::launch;
@@ -78,6 +82,13 @@ pub struct App {
     output_open: bool,
     counter: preset::Counter,
     title_bar_styled: bool,
+    /// The NVIDIA DLSS files' download, written by its thread.
+    dlss_download: dlss::Shared,
+    /// Why the last download failed (shown by its button).
+    dlss_error: Option<String>,
+    /// The folder holding the DLSS files, as of `sdk_checked`.
+    sdk: Option<PathBuf>,
+    sdk_checked: Option<Instant>,
 }
 
 impl App {
@@ -113,6 +124,10 @@ impl App {
             output_open: false,
             counter: preset::Counter::default(),
             title_bar_styled: false,
+            dlss_download: dlss::Shared::default(),
+            dlss_error: None,
+            sdk: None,
+            sdk_checked: None,
         }
     }
 
@@ -121,6 +136,103 @@ impl App {
             tone,
             text: text.into(),
         });
+    }
+
+    /// The folder `victory.exe` runs from (the DLSS files and `bindings.ini`
+    /// are looked for beside it), else the launcher's.
+    fn exe_dir(&self) -> PathBuf {
+        self.victory_exe()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.launcher_dir.clone())
+    }
+
+    /// The DLSS files' folder, looked for again at most every two seconds.
+    fn refresh_sdk(&mut self) {
+        if self
+            .sdk_checked
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+        {
+            self.sdk = dlss::locate_sdk(&self.s.extra_env, &self.exe_dir());
+            self.sdk_checked = Some(Instant::now());
+        }
+    }
+
+    /// "Download NVIDIA DLSS SDK".
+    fn start_dlss_download(&mut self, ctx: &egui::Context) {
+        let Some(root) = dlss::install_root() else {
+            self.say(
+                Tone::Error,
+                "%LOCALAPPDATA% is not set; cannot place the download.",
+            );
+            return;
+        };
+        self.dlss_error = None;
+        if let Err(e) = dlss::start_download(&self.dlss_download, &root, Self::notifier(ctx)) {
+            self.say(Tone::Error, e);
+        }
+    }
+
+    /// A finished download: say how it went, and look for the files again.
+    fn finish_dlss_download(&mut self) {
+        let phase = {
+            let Ok(mut d) = self.dlss_download.lock() else {
+                return;
+            };
+            match d.phase {
+                dlss::Phase::Done | dlss::Phase::Failed(_) => {
+                    std::mem::replace(&mut d.phase, dlss::Phase::Idle)
+                }
+                _ => return,
+            }
+        };
+        self.sdk_checked = None;
+        match phase {
+            dlss::Phase::Done => {
+                self.dlss_error = None;
+                self.say(
+                    Tone::Success,
+                    "NVIDIA DLSS SDK installed; its signatures are valid. It is used from the next game start.",
+                );
+            }
+            dlss::Phase::Failed(why) => {
+                self.say(
+                    Tone::Error,
+                    format!("NVIDIA DLSS SDK download failed: {why}"),
+                );
+                self.dlss_error = Some(why);
+            }
+            _ => {}
+        }
+    }
+
+    /// "Edit bindings.ini": the user's copy is made first if there is none.
+    fn edit_bindings(&mut self) {
+        let Some(local) = bindings::local_path() else {
+            self.say(Tone::Error, "%LOCALAPPDATA% is not set.");
+            return;
+        };
+        let exe_dir = self.exe_dir();
+        let shipped = bindings::shipped_candidates(&[&exe_dir, &self.launcher_dir]);
+        match bindings::prepare(&local, &shipped) {
+            Ok(made) => {
+                open_in_editor(&local);
+                let how = match made {
+                    bindings::Prepared::Existing => "Opened".to_owned(),
+                    bindings::Prepared::Copied(from) => {
+                        format!("Copied {} and opened", from.display())
+                    }
+                    bindings::Prepared::Template => "Made a default copy and opened".to_owned(),
+                };
+                self.say(
+                    Tone::Info,
+                    format!(
+                        "{how} {}. Save it, then start the game (it is read at game start).",
+                        local.display()
+                    ),
+                );
+            }
+            Err(e) => self.say(Tone::Error, format!("{}: {e}", local.display())),
+        }
     }
 
     fn save_now(&mut self) {
@@ -213,7 +325,14 @@ impl App {
         let _ = std::fs::create_dir_all(&logs);
         // Ours alone, and gone before the child starts: an older file would
         // stop it at once.
-        let stop_file = launch::stop_file(&logs, if mode == ShaderMode::Warm { "warm" } else { "translate" });
+        let stop_file = launch::stop_file(
+            &logs,
+            if mode == ShaderMode::Warm {
+                "warm"
+            } else {
+                "translate"
+            },
+        );
         let _ = std::fs::remove_file(&stop_file);
         let env = launch::environment(&self.s, self.cores);
         let (args, log, title) = match mode {
@@ -337,6 +456,8 @@ impl App {
             return;
         };
         let xml_note = self.write_game_settings();
+        let dlss_missing =
+            self.s.dlss && dlss::locate_sdk(&self.s.extra_env, &self.exe_dir()).is_none();
         let env = launch::environment(&self.s, self.cores);
         let args = launch::game_args(&self.s);
         let spec = process::Spec {
@@ -352,6 +473,13 @@ impl App {
                 self.log.clear();
                 self.log_title = "Game output".into();
                 match xml_note {
+                    None if dlss_missing => self.say(
+                        Tone::Warning,
+                        format!(
+                            "Game started, but the NVIDIA DLSS SDK is not installed: it upscales with the title's own upscaler. Install it under Settings, Display. Log: {}",
+                            run.log.display()
+                        ),
+                    ),
                     Some(e) => self.say(
                         Tone::Warning,
                         format!(
@@ -403,7 +531,11 @@ impl App {
                 lines.push(l);
             }
             // A stopped job that does not end by itself is ended.
-            if job.stopping.as_ref().is_some_and(|s| s.at.elapsed() > STOP_GRACE) {
+            if job
+                .stopping
+                .as_ref()
+                .is_some_and(|s| s.at.elapsed() > STOP_GRACE)
+            {
                 job.run.stop();
             }
             if let Some(status) = job.run.finished() {
@@ -428,6 +560,7 @@ impl App {
         for l in lines {
             self.push_log(l);
         }
+        self.finish_dlss_download();
         let mut play = false;
         if let Some(status) = warm_ended
             && let Some(job) = self.warm.take()
@@ -793,10 +926,20 @@ impl App {
         }
     }
 
-    fn display_card(&mut self, ui: &mut egui::Ui) {
+    fn display_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.refresh_sdk();
         self.section_title(ui, "Display");
         let accent = self.theme.accent;
         let (iw, ih) = self.s.internal_size();
+        let sdk = self.sdk.clone();
+        let (downloading, status) = self
+            .dlss_download
+            .lock()
+            .map(|d| (d.phase == dlss::Phase::Running, d.status.clone()))
+            .unwrap_or((false, String::new()));
+        let dl_error = self.dlss_error.clone();
+        let mut start_download = false;
+        let mut open_sdk = false;
         let s = &mut self.s;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -845,68 +988,262 @@ impl App {
                 },
             );
             Self::divider(ui);
-            Self::row(
-                ui,
-                "Render scale",
-                &format!("Renders at {iw} x {ih}, then upscales to the output. 67% is the title's own 2/3."),
-                |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut s.render_scale_pct, graphics::RENDER_SCALE_PCT)
-                            .suffix("%"),
-                    );
-                },
-            );
+            let scale_note = if s.dlss {
+                "Set by the DLSS quality mode below.".to_owned()
+            } else {
+                format!("Renders at {iw} x {ih}, then upscales to the output. 67% is the title's own 2/3.")
+            };
+            Self::row(ui, "Render scale", &scale_note, |ui| {
+                ui.add_enabled(
+                    !s.dlss,
+                    egui::Slider::new(&mut s.render_scale_pct, graphics::RENDER_SCALE_PCT)
+                        .suffix("%"),
+                );
+            });
             Self::divider(ui);
             Self::row(
                 ui,
                 "Upscaler",
-                "The title's built-in upscaler works on every console model. FidelityFX currently renders black.",
+                "The title's built-in upscaler (TAAU) works on every console model. FidelityFX currently renders black. DLSS needs an NVIDIA RTX card.",
                 |ui| {
+                    let shown = if s.dlss {
+                        DLSS_LABEL
+                    } else {
+                        s.upscaler.label()
+                    };
                     egui::ComboBox::from_id_salt("upscaling")
-                        .width(200.0)
-                        .selected_text(s.upscaler.label())
+                        .width(240.0)
+                        .selected_text(shown)
                         .show_ui(ui, |ui| {
                             for u in Upscaler::ALL {
-                                ui.selectable_value(&mut s.upscaler, u, u.label());
+                                if ui
+                                    .add(egui::Button::selectable(
+                                        !s.dlss && s.upscaler == u,
+                                        u.label(),
+                                    ))
+                                    .clicked()
+                                {
+                                    s.dlss = false;
+                                    s.upscaler = u;
+                                }
                             }
-                            ui.add_enabled(
-                                false,
-                                egui::Button::selectable(false, "NVIDIA DLSS (coming soon)"),
-                            );
+                            if ui
+                                .add(egui::Button::selectable(s.dlss, DLSS_LABEL))
+                                .clicked()
+                            {
+                                s.dlss = true;
+                            }
+                        });
+                },
+            );
+            if s.dlss {
+                Self::divider(ui);
+                Self::row(
+                    ui,
+                    "DLSS quality mode",
+                    "The share of the output size the game renders at before DLSS upscales it.",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("dlss-mode")
+                            .width(240.0)
+                            .selected_text(s.dlss_mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in DlssMode::ALL {
+                                    ui.selectable_value(&mut s.dlss_mode, m, m.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(DLAA_NOTE);
+                    },
+                );
+                Self::divider(ui);
+                Self::row(
+                    ui,
+                    "DLSS preset",
+                    "Which DLSS model preset to use. Leave it on Default unless you are comparing.",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("dlss-preset")
+                            .width(240.0)
+                            .selected_text(s.dlss_preset.label())
+                            .show_ui(ui, |ui| {
+                                for p in DlssPreset::ALL {
+                                    ui.selectable_value(&mut s.dlss_preset, p, p.label());
+                                }
+                            });
+                    },
+                );
+                Self::divider(ui);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| match &sdk {
+                    Some(dir) => {
+                        badge(ui, &sdk_badge_text(true), color::SUCCESS);
+                        ui.label(
+                            RichText::new(dir.display().to_string())
+                                .small()
+                                .color(color::TEXT_TERTIARY),
+                        );
+                        if ui.button("Open Folder").clicked() {
+                            open_sdk = true;
+                        }
+                    }
+                    None => badge(ui, &sdk_badge_text(false), AMBER),
+                });
+                if sdk.is_none() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let label = if downloading {
+                            "Downloading..."
+                        } else {
+                            "Download NVIDIA DLSS SDK"
+                        };
+                        let button = theme::accent_button(
+                            RichText::new(label).family(theme::strong()),
+                            accent,
+                        )
+                        .min_size(egui::vec2(220.0, 34.0));
+                        if ui.add_enabled(!downloading, button).clicked() {
+                            start_download = true;
+                        }
+                        if downloading {
+                            ui.add(egui::Spinner::new().size(16.0));
+                            ui.label(RichText::new(&status).small().color(color::TEXT_SECONDARY));
+                        }
+                    });
+                    if let Some(e) = &dl_error
+                        && !downloading
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Download failed: {e} Check your connection and try again."
+                                ))
+                                .small()
+                                .color(color::CRITICAL),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "The files come straight from NVIDIA's GitHub, under NVIDIA's licence, and are kept only if NVIDIA's signature checks out.",
+                            )
+                            .small()
+                            .color(color::TEXT_TERTIARY),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(4.0);
+            }
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "Title frame rate",
+                "The game's own frame and simulation rate (VICTORY_FPS)",
+                |ui| {
+                    egui::ComboBox::from_id_salt("fps")
+                        .width(200.0)
+                        .selected_text(s.fps.label())
+                        .show_ui(ui, |ui| {
+                            for f in FpsCap::ALL {
+                                ui.selectable_value(&mut s.fps, f, f.label());
+                            }
                         });
                 },
             );
             Self::divider(ui);
-            Self::row(ui, "Frame rate cap", "", |ui| {
-                egui::ComboBox::from_id_salt("fps")
-                    .width(200.0)
-                    .selected_text(s.fps.label())
-                    .show_ui(ui, |ui| {
-                        for f in FpsCap::ALL {
-                            ui.selectable_value(&mut s.fps, f, f.label());
-                        }
-                    });
-            });
+            Self::row(
+                ui,
+                "Frame rate limit",
+                "Caps the frames shown, however fast the card is. Uncapped unless you pick one.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("fps-limit")
+                        .width(200.0)
+                        .selected_text(s.fps_limit.label())
+                        .show_ui(ui, |ui| {
+                            for f in FpsLimit::ALL {
+                                ui.selectable_value(&mut s.fps_limit, f, f.label());
+                            }
+                        });
+                },
+            );
             Self::divider(ui);
-            Self::row(ui, "VSync / present mode", "", |ui| {
-                egui::ComboBox::from_id_salt("present")
-                    .width(200.0)
-                    .selected_text(s.present.label())
-                    .show_ui(ui, |ui| {
-                        for p in PresentMode::ALL {
-                            ui.selectable_value(&mut s.present, p, p.label());
-                        }
-                    });
-            });
+            Self::toggle_row(
+                ui,
+                accent,
+                "VSync",
+                "Waits for the display's refresh: no tearing, a little more delay.",
+                &mut s.vsync,
+            );
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "Present mode",
+                "How the swapchain queues frames (advanced). The VSync switch above is the simple choice.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("present")
+                        .width(200.0)
+                        .selected_text(s.present.label())
+                        .show_ui(ui, |ui| {
+                            for p in PresentMode::ALL {
+                                ui.selectable_value(&mut s.present, p, p.label());
+                            }
+                        });
+                },
+            );
             Self::divider(ui);
             Self::toggle_row(
                 ui,
                 accent,
                 "FPS overlay",
-                "Frame rate and stats card in the corner (F8 toggles in-game)",
+                "Frame rate and stats card in the corner (F8 toggles, Shift+F8 cycles detail)",
                 &mut s.fps_overlay,
             );
         });
+        if start_download {
+            self.start_dlss_download(ctx);
+        }
+        if open_sdk && let Some(dir) = &sdk {
+            open_path(dir);
+        }
+    }
+
+    fn controls_card(&mut self, ui: &mut egui::Ui) {
+        self.section_title(ui, "Controls");
+        let accent = self.theme.accent;
+        let mut edit = false;
+        let s = &mut self.s;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::row(
+                ui,
+                "Generic HID controllers",
+                "Reads joysticks, flight sticks, wheels and pads that XInput does not list. Turn it off if one of them interferes with the keyboard.",
+                |ui| {
+                    let r = theme::toggle(ui, &mut s.generic_hid_pads, accent);
+                    r.on_hover_text(HID_NOTE);
+                    ui.label(if s.generic_hid_pads { "On" } else { "Off" });
+                },
+            );
+            Self::divider(ui);
+            Self::row(
+                ui,
+                "Keyboard & mouse bindings",
+                "Your own keys, mouse buttons and look sensitivity, in %LOCALAPPDATA%\\victory\\bindings.ini. Edit while the game is closed.",
+                |ui| {
+                    if ui
+                        .button("Edit bindings.ini")
+                        .on_hover_text(BINDINGS_NOTE)
+                        .clicked()
+                    {
+                        edit = true;
+                    }
+                },
+            );
+        });
+        if edit {
+            self.edit_bindings();
+        }
     }
 
     fn lighting_card(&mut self, ui: &mut egui::Ui) {
@@ -1056,11 +1393,7 @@ impl App {
                         .selected_text(g.anisotropic_filtering.label())
                         .show_ui(ui, |ui| {
                             for af in graphics::AnisotropicFiltering::ALL {
-                                ui.selectable_value(
-                                    &mut g.anisotropic_filtering,
-                                    af,
-                                    af.label(),
-                                );
+                                ui.selectable_value(&mut g.anisotropic_filtering, af, af.label());
                             }
                         });
                 },
@@ -1619,6 +1952,54 @@ fn open_path(p: &Path) {
     let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
 }
 
+/// Opens a text file in Notepad, else in whatever Windows opens it with.
+fn open_in_editor(p: &Path) {
+    if std::process::Command::new("notepad.exe")
+        .arg(p)
+        .spawn()
+        .is_err()
+    {
+        open_path(p);
+    }
+}
+
+/// A rounded status tag: `text` on a faint wash of `tone`.
+fn badge(ui: &mut egui::Ui, text: &str, tone: egui::Color32) {
+    egui::Frame::new()
+        .fill(tone.gamma_multiply(0.16))
+        .stroke(egui::Stroke::new(1.0, tone.gamma_multiply(0.6)))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(tone));
+        });
+}
+
+/// The Upscaler choice that is DLSS.
+const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
+
+const DLAA_NOTE: &str = "DLAA renders at the full output size, so it is the sharpest and the heaviest. On Xbox Series S, and on Series X above a 1440p output, the game falls back to Quality.";
+
+const HID_NOTE: &str =
+    "Uncheck if a flight stick, wheel, or joystick interferes with keyboard controls";
+
+const BINDINGS_NOTE: &str = "One `Control = Key, Key` per line.\nShipped: F = Enter Vehicle. Mouse4 and Mouse5 (the side buttons) can be bound to any control, and the wheel too.\nSensitivity sets how fast mouse look turns (shipped 0.135).\nOpens in Notepad; the file is read when the game starts.";
+
+/// Amber, for "not there yet".
+const AMBER: egui::Color32 = egui::Color32::from_rgb(0xff, 0xb9, 0x00);
+
+/// The SDK badge's two texts.
+fn sdk_badge_text(found: bool) -> String {
+    if found {
+        format!(
+            "NVIDIA Streamline SDK v{} installed",
+            dlss::STREAMLINE_VERSION
+        )
+    } else {
+        "NVIDIA DLSS SDK not installed (~70 MB download from NVIDIA GitHub)".to_owned()
+    }
+}
+
 /// `decorationResolutionShift` as a size.
 fn shift_label(shift: u32) -> String {
     match shift {
@@ -1687,7 +2068,8 @@ impl eframe::App for App {
                                     }
                                     Tab::Settings => {
                                         self.preset_card(ui);
-                                        self.display_card(ui);
+                                        self.display_card(ui, &ctx);
+                                        self.controls_card(ui);
                                         self.lighting_card(ui);
                                         self.detail_card(ui);
                                         self.effects_card(ui);
@@ -1734,5 +2116,14 @@ mod tests {
         assert_eq!(clock(3723), "1:02:03");
         assert_eq!(shift_label(0), "Full (0)");
         assert_eq!(shift_label(2), "Quarter (2)");
+    }
+
+    #[test]
+    fn the_sdk_badge_names_the_version() {
+        assert_eq!(
+            sdk_badge_text(true),
+            "NVIDIA Streamline SDK v2.14.16 installed"
+        );
+        assert!(sdk_badge_text(false).starts_with("NVIDIA DLSS SDK not installed"));
     }
 }

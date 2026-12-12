@@ -44,7 +44,7 @@ impl Upscaler {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Upscaler::Title => "Title built-in (6)",
+            Upscaler::Title => "TAAU (Native, title built-in)",
             Upscaler::FidelityFx => "AMD FidelityFX (7)",
         }
     }

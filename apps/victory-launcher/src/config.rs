@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dlss::{DlssMode, DlssPreset};
 use crate::graphics::{
     DEFAULT_RENDER_SCALE_PCT, Graphics, GraphicsPreset, RENDER_SCALE_PCT, Upscaler,
 };
@@ -124,6 +125,55 @@ impl FpsCap {
     }
 }
 
+/// `VICTORY_FPS_LIMIT`: the cap on presented frames (the flip's pacer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FpsLimit {
+    /// No cap: the variable is left unset.
+    #[default]
+    Uncapped,
+    Fps30,
+    Fps40,
+    Fps48,
+    Fps60,
+    Fps90,
+    Fps120,
+}
+
+impl FpsLimit {
+    pub const ALL: [FpsLimit; 7] = [
+        FpsLimit::Uncapped,
+        FpsLimit::Fps30,
+        FpsLimit::Fps40,
+        FpsLimit::Fps48,
+        FpsLimit::Fps60,
+        FpsLimit::Fps90,
+        FpsLimit::Fps120,
+    ];
+    /// The cap in frames per second; `None` when uncapped.
+    pub fn fps(self) -> Option<u32> {
+        match self {
+            FpsLimit::Uncapped => None,
+            FpsLimit::Fps30 => Some(30),
+            FpsLimit::Fps40 => Some(40),
+            FpsLimit::Fps48 => Some(48),
+            FpsLimit::Fps60 => Some(60),
+            FpsLimit::Fps90 => Some(90),
+            FpsLimit::Fps120 => Some(120),
+        }
+    }
+    pub fn label(self) -> String {
+        match self.fps() {
+            Some(n) => format!("{n} FPS"),
+            None => "Uncapped".into(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresentMode {
@@ -233,6 +283,28 @@ pub struct Settings {
     /// launch (off: the file is left as it is).
     pub apply_game_settings: bool,
     pub fps_overlay: bool,
+    /// Upscale with NVIDIA DLSS Super Resolution (`VICTORY_DLSS=1`) instead
+    /// of the title's own upscaler. Needs NVIDIA's Streamline files
+    /// ([`crate::dlss`]); without them the game says so in its log and
+    /// upscales as before.
+    #[serde(default)]
+    pub dlss: bool,
+    /// `VICTORY_DLSS_MODE`.
+    #[serde(default)]
+    pub dlss_mode: DlssMode,
+    /// `VICTORY_DLSS_PRESET` (`default` leaves the variable unset).
+    #[serde(default)]
+    pub dlss_preset: DlssPreset,
+    /// `VICTORY_VSYNC=1`: the flip waits for the display's vertical blank.
+    #[serde(default)]
+    pub vsync: bool,
+    /// `VICTORY_FPS_LIMIT`.
+    #[serde(default)]
+    pub fps_limit: FpsLimit,
+    /// Read HID joysticks, wheels and pads XInput does not list
+    /// (`VICTORY_GENERIC_PADS=0` turns it off).
+    #[serde(default = "yes")]
+    pub generic_hid_pads: bool,
     /// Vulkan compile threads; 0 = automatic.
     pub compile_threads: u32,
     /// `KEY=VALUE` lines applied last (they win over every default).
@@ -266,6 +338,12 @@ impl Default for Settings {
             upscaler: Upscaler::default(),
             apply_game_settings: true,
             fps_overlay: true,
+            dlss: false,
+            dlss_mode: DlssMode::default(),
+            dlss_preset: DlssPreset::default(),
+            vsync: false,
+            fps_limit: FpsLimit::default(),
+            generic_hid_pads: true,
             compile_threads: 0,
             extra_env: String::new(),
             preset: Preset::default(),
@@ -471,6 +549,12 @@ mod tests {
             upscaler: Upscaler::FidelityFx,
             apply_game_settings: false,
             fps_overlay: false,
+            dlss: true,
+            dlss_mode: DlssMode::Performance,
+            dlss_preset: DlssPreset::K,
+            vsync: true,
+            fps_limit: FpsLimit::Fps90,
+            generic_hid_pads: false,
             compile_threads: 7,
             extra_env: "VICTORY_X=1\n# note\nVICTORY_Y = two words\n".into(),
             preset: Preset::Custom,
@@ -492,6 +576,9 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let t: toml::Table = text.parse().unwrap();
         assert_eq!(t["upscaler"].as_str(), Some("fidelity-fx"));
+        assert_eq!(t["dlss_mode"].as_str(), Some("performance"));
+        assert_eq!(t["dlss_preset"].as_str(), Some("k"));
+        assert_eq!(t["fps_limit"].as_str(), Some("fps90"));
         assert_eq!(t["graphics"]["grass_lod"].as_float(), Some(0.85));
         assert_eq!(
             t["graphics"]["water_reflection_res"].as_str(),
@@ -538,6 +625,14 @@ mod tests {
         assert_eq!(s.render_scale_pct, DEFAULT_RENDER_SCALE_PCT);
         assert_eq!(s.upscaler, Upscaler::Title);
         assert!(s.apply_game_settings);
+        // The DLSS and presentation choices it never had: off, quality,
+        // uncapped, and the engine's own default of reading generic pads.
+        assert!(!s.dlss);
+        assert_eq!(s.dlss_mode, DlssMode::Quality);
+        assert_eq!(s.dlss_preset, DlssPreset::Default);
+        assert!(!s.vsync);
+        assert_eq!(s.fps_limit, FpsLimit::Uncapped);
+        assert!(s.generic_hid_pads);
         assert_eq!(s.graphics, Graphics::default());
         // 1080p with RT off matches no preset: shown as Custom, nothing lost.
         assert_eq!(s.graphics_preset(), GraphicsPreset::Custom);
@@ -549,7 +644,10 @@ mod tests {
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), s);
         let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(saved.contains("preset = \"prologue-early-openworld\""), "{saved}");
+        assert!(
+            saved.contains("preset = \"prologue-early-openworld\""),
+            "{saved}"
+        );
     }
 
     #[test]
@@ -572,7 +670,10 @@ mod tests {
             Preset::PrologueEarlyOpenWorld
         );
         std::fs::write(&path, "shader_mode = \"translate\"\n").unwrap();
-        assert_eq!(Settings::load(&path).unwrap().shader_mode, ShaderMode::Translate);
+        assert_eq!(
+            Settings::load(&path).unwrap().shader_mode,
+            ShaderMode::Translate
+        );
     }
 
     #[test]
@@ -588,6 +689,30 @@ mod tests {
         assert!(Settings::load(&path).is_err());
         std::fs::write(&path, "render_scale_pct = 80\n").unwrap();
         assert_eq!(Settings::load(&path).unwrap().render_scale_pct, 80);
+    }
+
+    #[test]
+    fn the_new_choices_load_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            "dlss = true\ndlss_mode = \"ultra-performance\"\nfps_limit = \"fps48\"\ngeneric_hid_pads = false\n",
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(s.dlss && !s.generic_hid_pads);
+        assert_eq!(s.dlss_mode, DlssMode::UltraPerformance);
+        assert_eq!(s.fps_limit.fps(), Some(48));
+        // What the file leaves out keeps its default, the pads included.
+        assert!(!s.vsync);
+        assert_eq!(s.dlss_preset, DlssPreset::Default);
+        std::fs::write(&path, "vsync = true\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(s.vsync && s.generic_hid_pads && !s.dlss);
+        assert_eq!(s.fps_limit, FpsLimit::Uncapped);
+        assert_eq!(FpsLimit::Uncapped.label(), "Uncapped");
+        assert_eq!(FpsLimit::Fps120.label(), "120 FPS");
     }
 
     #[test]

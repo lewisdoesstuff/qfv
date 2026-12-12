@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{GAME_EXE, Settings};
+use crate::dlss::DlssPreset;
 use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 
 /// The validated Vulkan profile (runs 2077/2082/2087/2089, after wave 20): every switch the launcher
@@ -110,16 +111,26 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     if let Some((w, h)) = s.output_mode() {
         set(&mut env, "VICTORY_OUTPUT", format!("{w}x{h}"));
     }
-    // The title's own upscaler by default: FidelityFX, the Series S default,
-    // renders black.
-    set(&mut env, "VICTORY_UPSCALER", s.upscaler.env());
-    // Left unset at the title's own 2/3.
-    if s.render_scale_pct != DEFAULT_RENDER_SCALE_PCT {
-        set(
-            &mut env,
-            "VICTORY_RENDER_SCALE",
-            format!("{:.2}", s.render_scale()),
-        );
+    if s.dlss {
+        // DLSS does the upscaling at its mode's scale: the title's own
+        // upscaler and the render scale are ignored by the engine then.
+        set(&mut env, "VICTORY_DLSS", "1");
+        set(&mut env, "VICTORY_DLSS_MODE", s.dlss_mode.env());
+        if s.dlss_preset != DlssPreset::Default {
+            set(&mut env, "VICTORY_DLSS_PRESET", s.dlss_preset.env());
+        }
+    } else {
+        // The title's own upscaler by default: FidelityFX, the Series S
+        // default, renders black.
+        set(&mut env, "VICTORY_UPSCALER", s.upscaler.env());
+        // Left unset at the title's own 2/3.
+        if s.render_scale_pct != DEFAULT_RENDER_SCALE_PCT {
+            set(
+                &mut env,
+                "VICTORY_RENDER_SCALE",
+                format!("{:.2}", s.render_scale()),
+            );
+        }
     }
     // Force minimum anisotropic filtering on linear mip-mapped samplers when
     // enabled (the console build often ignores <anisotropicFiltering> in XML).
@@ -129,6 +140,17 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     }
     set(&mut env, "VICTORY_FPS", s.fps.env());
     set(&mut env, "VICTORY_VK_PRESENT_MODE", s.present.env());
+    // Unset unless chosen: the engine's own defaults are no vertical sync,
+    // no cap and generic HID pads read.
+    if s.vsync {
+        set(&mut env, "VICTORY_VSYNC", "1");
+    }
+    if let Some(fps) = s.fps_limit.fps() {
+        set(&mut env, "VICTORY_FPS_LIMIT", fps.to_string());
+    }
+    if !s.generic_hid_pads {
+        set(&mut env, "VICTORY_GENERIC_PADS", "0");
+    }
     set(
         &mut env,
         "VICTORY_VK_HW_RT",
@@ -243,7 +265,11 @@ pub fn translate_args(
         );
     }
     args.extend(["--warm".into(), "all".into(), "--vk".into()]);
-    args.extend(["--prioritize".into(), "--jobs".into(), jobs.max(1).to_string()]);
+    args.extend([
+        "--prioritize".into(),
+        "--jobs".into(),
+        jobs.max(1).to_string(),
+    ]);
     for l in lists {
         args.push("--priority-list".into());
         args.push(l.to_string_lossy().into_owned());
@@ -311,7 +337,8 @@ pub fn powershell_command(exe: &Path, args: &[String], env: &[(String, String)])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Console, FpsCap, PresentMode, Resolution};
+    use crate::config::{Console, FpsCap, FpsLimit, PresentMode, Resolution};
+    use crate::dlss::DlssMode;
     use crate::graphics::{GraphicsPreset, Upscaler};
 
     fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -341,6 +368,12 @@ mod tests {
             "VICTORY_FPS_COUNTER",
             "VICTORY_STATS",
             "VICTORY_VK_COMPILE_THREADS",
+            "VICTORY_DLSS",
+            "VICTORY_DLSS_MODE",
+            "VICTORY_DLSS_PRESET",
+            "VICTORY_VSYNC",
+            "VICTORY_FPS_LIMIT",
+            "VICTORY_GENERIC_PADS",
         ] {
             assert!(!keys.contains(&own), "{own}");
         }
@@ -468,6 +501,124 @@ mod tests {
         assert!(args[1].ends_with(GAME_EXE));
         assert_eq!(&args[2..], ["--execute", "--console", "series-s"]);
         assert_eq!(game_args(&Settings::default())[4], "series-x");
+    }
+
+    const NEW_SWITCHES: [&str; 6] = [
+        "VICTORY_DLSS",
+        "VICTORY_DLSS_MODE",
+        "VICTORY_DLSS_PRESET",
+        "VICTORY_VSYNC",
+        "VICTORY_FPS_LIMIT",
+        "VICTORY_GENERIC_PADS",
+    ];
+
+    #[test]
+    fn the_default_settings_set_none_of_the_new_switches() {
+        let env = environment(&Settings::default(), 12);
+        for k in NEW_SWITCHES {
+            assert_eq!(get(&env, k), None, "{k}");
+        }
+        assert_eq!(get(&env, "VICTORY_UPSCALER"), Some("6"));
+    }
+
+    #[test]
+    fn dlss_quality_with_preset_k() {
+        let s = Settings {
+            dlss: true,
+            dlss_mode: DlssMode::Quality,
+            dlss_preset: DlssPreset::K,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_DLSS_MODE"), Some("quality"));
+        assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), Some("k"));
+        // The engine ignores these under DLSS: not passed.
+        assert_eq!(get(&env, "VICTORY_UPSCALER"), None);
+        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), None);
+        for k in ["VICTORY_VSYNC", "VICTORY_FPS_LIMIT", "VICTORY_GENERIC_PADS"] {
+            assert_eq!(get(&env, k), None, "{k}");
+        }
+    }
+
+    #[test]
+    fn dlss_performance_with_the_default_preset_leaves_the_preset_unset() {
+        let s = Settings {
+            dlss: true,
+            dlss_mode: DlssMode::Performance,
+            dlss_preset: DlssPreset::Default,
+            render_scale_pct: 80,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_DLSS"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_DLSS_MODE"), Some("performance"));
+        assert_eq!(get(&env, "VICTORY_DLSS_PRESET"), None);
+        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), None);
+        // Every mode and preset is passed by its engine name.
+        for m in DlssMode::ALL {
+            let s = Settings {
+                dlss: true,
+                dlss_mode: m,
+                ..Settings::default()
+            };
+            assert_eq!(
+                get(&environment(&s, 12), "VICTORY_DLSS_MODE"),
+                Some(m.env())
+            );
+        }
+        // Chosen but switched off: nothing of DLSS reaches the game, and
+        // the title's upscaler and render scale work as before.
+        let s = Settings {
+            dlss: false,
+            dlss_mode: DlssMode::Performance,
+            dlss_preset: DlssPreset::K,
+            render_scale_pct: 80,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        for k in ["VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET"] {
+            assert_eq!(get(&env, k), None, "{k}");
+        }
+        assert_eq!(get(&env, "VICTORY_RENDER_SCALE"), Some("0.80"));
+    }
+
+    #[test]
+    fn vsync_the_cap_and_the_generic_pads() {
+        let s = Settings {
+            vsync: true,
+            fps_limit: FpsLimit::Fps60,
+            generic_hid_pads: false,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_VSYNC"), Some("1"));
+        assert_eq!(get(&env, "VICTORY_FPS_LIMIT"), Some("60"));
+        assert_eq!(get(&env, "VICTORY_GENERIC_PADS"), Some("0"));
+        assert_eq!(get(&env, "VICTORY_DLSS"), None);
+        for (l, n) in [
+            (FpsLimit::Fps30, "30"),
+            (FpsLimit::Fps40, "40"),
+            (FpsLimit::Fps48, "48"),
+            (FpsLimit::Fps90, "90"),
+            (FpsLimit::Fps120, "120"),
+        ] {
+            let s = Settings {
+                fps_limit: l,
+                ..Settings::default()
+            };
+            assert_eq!(get(&environment(&s, 12), "VICTORY_FPS_LIMIT"), Some(n));
+        }
+        // The user's extras still win.
+        let s = Settings {
+            fps_limit: FpsLimit::Fps60,
+            extra_env: "VICTORY_FPS_LIMIT=75\nVICTORY_GENERIC_PADS=1".into(),
+            generic_hid_pads: false,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_FPS_LIMIT"), Some("75"));
+        assert_eq!(get(&env, "VICTORY_GENERIC_PADS"), Some("1"));
     }
 
     #[test]
@@ -711,7 +862,12 @@ mod tests {
             7
         );
         // The stop file, last.
-        let a = warm_args(&Settings::default(), Path::new("l.txt"), 4, Some(Path::new(r"C:\l\w.stop")));
+        let a = warm_args(
+            &Settings::default(),
+            Path::new("l.txt"),
+            4,
+            Some(Path::new(r"C:\l\w.stop")),
+        );
         assert_eq!(&a[a.len() - 2..], ["--stop-file", r"C:\l\w.stop"]);
     }
 
@@ -723,7 +879,10 @@ mod tests {
         };
         let a = translate_args(
             &s,
-            &[PathBuf::from(r"C:\p\open.txt.gz"), PathBuf::from(r"C:\c\vk-warm.txt")],
+            &[
+                PathBuf::from(r"C:\p\open.txt.gz"),
+                PathBuf::from(r"C:\c\vk-warm.txt"),
+            ],
             8,
             Some(Path::new(r"C:\l\t.stop")),
         );
@@ -751,7 +910,10 @@ mod tests {
     fn stop_files_belong_to_this_run() {
         let f = stop_file(Path::new(r"C:\logs"), "warm");
         let name = f.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("warm-") && name.ends_with(".stop"), "{name}");
+        assert!(
+            name.starts_with("warm-") && name.ends_with(".stop"),
+            "{name}"
+        );
         assert!(name.contains(&std::process::id().to_string()));
     }
 
