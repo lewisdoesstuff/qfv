@@ -481,6 +481,13 @@ pub struct StagePush {
     /// bits cleared): the recorder writes its descriptor at set 2 binding
     /// `base / 8 + i` instead of reading the push slot (which stays).
     pub bounded: u32,
+    /// Wave 30: bit `i` = root view `i` is room-checked
+    /// (`RootLayout::room_views`): the recorder writes its room word (in
+    /// view order) from `rooms_at`, then the sink address.
+    pub rooms: u32,
+    /// Wave 30: byte offset of the stage's first room word in the push
+    /// block (`push_base + RootLayout::rooms_at`; 0 without `rooms`).
+    pub rooms_at: u16,
 }
 
 /// A program ready to bind.
@@ -611,11 +618,20 @@ impl Layouts {
             ) else {
                 return Err(Error::Other(format!("the {stage:?} part is too large")));
             };
+            let rooms = root.room_views();
+            let rooms_at = if rooms == 0 {
+                0
+            } else {
+                // Inside the part, which ends at or before MAX_PUSH (above).
+                (start + root.rooms_at()) as u16
+            };
             push[i] = StagePush {
                 base,
                 root_views,
                 user_words,
                 bounded: root.bounded_views(),
+                rooms,
+                rooms_at,
             };
             spans[i] = Some((start, end));
             total = total.max(end);
@@ -1918,12 +1934,14 @@ fn gfx_stats(sh: &Shared, j: &GfxJob) -> Option<String> {
 /// Whether `stage`'s program reads a bounded root view (D3): its stage gets
 /// `robustness(true)`.
 fn stage_robust(push: &[StagePush; 6], stage: Stage) -> bool {
-    push[stage as usize].bounded != 0
+    let p = &push[stage as usize];
+    // Wave 30: a room-checked view keeps the stage robust (its heap SSBOs).
+    p.bounded != 0 || p.rooms != 0
 }
 
 /// Whether any stage is robust (`Pipeline::robust`).
 fn any_robust(push: &[StagePush; 6]) -> bool {
-    push.iter().any(|p| p.bounded != 0)
+    push.iter().any(|p| p.bounded != 0 || p.rooms != 0)
 }
 
 /// `VICTORY_VK_ROBUST_NARROW=1` (T3.4 P3, default off): a stage whose program
@@ -2789,6 +2807,7 @@ mod tests {
             push_base: base,
             static_samplers: Vec::new(),
             bounded: 0,
+            bda_rooms: 0,
         }
     }
 
@@ -2854,6 +2873,8 @@ mod tests {
                 root_views: 0,
                 user_words: 2,
                 bounded: 0,
+                rooms: 0,
+                rooms_at: 0,
             }
         );
         assert_eq!(
@@ -2863,6 +2884,8 @@ mod tests {
                 root_views: 0,
                 user_words: 4,
                 bounded: 0,
+                rooms: 0,
+                rooms_at: 0,
             }
         );
         assert_eq!(push[Stage::Compute as usize], StagePush::default());
@@ -2883,6 +2906,8 @@ mod tests {
                 root_views: 1,
                 user_words: 1,
                 bounded: 0,
+                rooms: 0,
+                rooms_at: 0,
             }
         );
         assert_eq!(total, 32 + 8 + 4 + 4);
@@ -2948,6 +2973,8 @@ mod tests {
                 root_views: 1,
                 user_words: 2,
                 bounded: 0,
+                rooms: 0,
+                rooms_at: 0,
             }
         );
         assert_eq!(pool.get(t).unwrap().unwrap(), p, "get gives what wait gave");

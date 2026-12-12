@@ -2177,6 +2177,41 @@ struct StageArgs {
     words: [u32; MAX_WORDS],
 }
 
+/// Wave 30: writes stage `sp`'s room words into `block` (the push block's
+/// bytes): each room-checked view's length in 32-bit words, as a bounded
+/// descriptor's `OpArrayLength` would be (its range cut to the card's
+/// `limit`; a null view, or an empty range, 0), in view order from
+/// `sp.rooms_at`, then the `sink` address. False (nothing written) if they
+/// would pass the block.
+fn put_rooms(
+    block: &mut [u8],
+    part: &StageArgs,
+    sp: &crate::shader::pipeline::StagePush,
+    limit: u64,
+    sink: u64,
+) -> bool {
+    let mut at = usize::from(sp.rooms_at);
+    let n = sp.rooms.count_ones() as usize;
+    if at + n * 4 + 8 > block.len() {
+        debug_assert!(false, "a stage's room words pass the push block");
+        return false;
+    }
+    let mut bits = sp.rooms;
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let room = if i >= MAX_VIEWS || part.views[i] == 0 {
+            0
+        } else {
+            u32::try_from(part.ranges[i].min(limit) / 4).unwrap_or(u32::MAX)
+        };
+        block[at..][..4].copy_from_slice(&room.to_le_bytes());
+        at += 4;
+    }
+    block[at..][..8].copy_from_slice(&sink.to_le_bytes());
+    true
+}
+
 impl Default for StageArgs {
     fn default() -> Self {
         StageArgs {
@@ -2831,6 +2866,15 @@ pub struct Recorder {
     rv_fast: bool,
     /// Wave 28A: this recording's [`W28A_COUNTS`], added at drop.
     w28a_counts: [u64; W28A_N],
+    /// Wave 30 (`VICTORY_VK_W30_BDA_ROOTS` on and a sink made): pipelines
+    /// may have room-checked root views (`StagePush::rooms`), whose room
+    /// words and sink [`Self::push_block`] writes; a pipeline without
+    /// bounded views takes no set-2 record, and while the arena has no set-2
+    /// ring and the pipeline needs none, only the two heaps are bound
+    /// ([`Self::bind_heaps`]). Off: exactly as before.
+    w30: bool,
+    /// Wave 30: this recording's [`W30_COUNTS`], added at drop.
+    w30_counts: [u64; W30_N],
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
     /// Wave 17B: a list of the title's compute queue ([`Recorder::begin_on`]
@@ -2925,6 +2969,37 @@ pub fn take_w28a_counts() -> [u64; W28A_N] {
     std::array::from_fn(|i| W28A_COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
+/// Wave 30 counters ([`take_w30_counts`], the `vk w30 rec (10 s)` line):
+/// draws and dispatches whose pipeline has room-checked root views; draws
+/// and dispatches whose pipeline needed no set-2 record (the
+/// `root_views_ready` early outs, set-2 ring untouched); set-2 records made
+/// and bindings written (as `ListCounters`); the Vulkan commands the
+/// recorder's draw and dispatch paths issued (state, binds, pushes and the
+/// call itself); draws (mesh dispatches included) and dispatches.
+pub const W30_BDA_CALLS: usize = 0;
+pub const W30_RV_SKIPPED: usize = 1;
+pub const W30_RV_SETS: usize = 2;
+pub const W30_RV_WRITES: usize = 3;
+pub const W30_VK_CMDS: usize = 4;
+pub const W30_DRAWS: usize = 5;
+pub const W30_DISPATCHES: usize = 6;
+pub const W30_N: usize = 7;
+pub const W30_NAMES: [&str; W30_N] = [
+    "bda_roots",
+    "rv_skipped_nonrobust",
+    "rv_sets",
+    "rv_writes",
+    "vk_cmds",
+    "draws",
+    "dispatches",
+];
+pub static W30_COUNTS: [AtomicU64; W30_N] = [const { AtomicU64::new(0) }; W30_N];
+
+/// Wave 30: the counters since the last call.
+pub fn take_w30_counts() -> [u64; W30_N] {
+    std::array::from_fn(|i| W30_COUNTS[i].swap(0, Ordering::Relaxed))
+}
+
 /// Wave 12B: heap binds that set offsets only (the buffers were bound on the
 /// command buffer already), and those that bound the buffers (with the
 /// texture-header flush). A 10 s log line's counts.
@@ -2948,6 +3023,12 @@ impl Drop for Recorder {
         let reserved = self.w28a_counts[W28A_RV_RESERVED];
         if reserved != 0 {
             rv_ring::RECORD_BYTES.fetch_add(reserved, Ordering::Relaxed);
+        }
+        // Wave 30: one add a recording.
+        for (c, &n) in W30_COUNTS.iter().zip(&self.w30_counts) {
+            if n != 0 {
+                c.fetch_add(n, Ordering::Relaxed);
+            }
         }
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
@@ -3092,6 +3173,8 @@ impl Recorder {
             w28a: w28a_default(),
             rv_fast: w28a_default() && rv_fast_ok(&heaps.root_views),
             w28a_counts: [0; W28A_N],
+            w30: crate::shader::layout::w30_bda_roots() != 0 && heaps.root_views.sink != 0,
+            w30_counts: [0; W30_N],
             fail: None,
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
@@ -3603,6 +3686,13 @@ impl Recorder {
     /// record is in a ring other than the one bound; only the bindings that
     /// differ are written.
     fn root_views_ready(&mut self, b: usize, p: &Pipeline) -> bool {
+        // Wave 30: a pipeline that reads no set-2 record returns before the
+        // ring is asked for (`bind_heaps` asks for it, when it binds it).
+        if !self.needs_rv(p) {
+            self.w30_counts[W30_RV_SKIPPED] += 1;
+            return self.arena.is_some()
+                || self.failed(Error::Other("recorder already finished".into()));
+        }
         if self.w28a {
             return self.root_views_ready_w28a(b, p);
         }
@@ -3613,9 +3703,6 @@ impl Recorder {
         };
         if let Err(e) = arena.rv_address(dev, layout.size) {
             return self.failed(e);
-        }
-        if !p.robust {
-            return true;
         }
         if self.rv_clean[b] && self.rv[b].have && self.rv[b].ring == arena.rv_key() {
             // Nothing the loop below reads has changed since it last found
@@ -3675,7 +3762,17 @@ impl Recorder {
         self.rv_clean[b] = true;
         self.counters.root_view_sets += 1;
         self.counters.root_view_writes += n as u32;
+        self.w30_counts[W30_RV_SETS] += 1;
+        self.w30_counts[W30_RV_WRITES] += n as u64;
         true
+    }
+
+    /// Whether pipeline `p` reads a set-2 record (D3): it is robust and (with
+    /// Wave 30, whose room-checked views keep a stage robust without set 2)
+    /// some stage has a bounded view. Off: `p.robust`, as before.
+    #[inline]
+    fn needs_rv(&self, p: &Pipeline) -> bool {
+        p.robust && (!self.w30 || p.push.iter().any(|s| s.bounded != 0))
     }
 
     /// Wave 28A: [`Self::root_views_ready`] in one pass: each bounded view
@@ -3695,9 +3792,6 @@ impl Recorder {
         };
         if let Err(e) = arena.rv_address(dev, self.heaps.root_views.size) {
             return self.failed(e);
-        }
-        if !p.robust {
-            return true;
         }
         let key = arena.rv_key();
         let rec = &mut self.rv[b];
@@ -3783,6 +3877,8 @@ impl Recorder {
         self.rv_clean[b] = true;
         self.counters.root_view_sets += 1;
         self.counters.root_view_writes += n;
+        self.w30_counts[W30_RV_SETS] += 1;
+        self.w30_counts[W30_RV_WRITES] += u64::from(n);
         let c = &mut self.w28a_counts;
         c[W28A_RV_SETS] += 1;
         c[W28A_RV_COPIED] += (hi - lo) as u64;
@@ -3796,9 +3892,48 @@ impl Recorder {
     fn bind_heaps(&mut self, b: usize, p: &Pipeline) -> bool {
         let dev = self.dev_ref.get();
         let size = self.heaps.root_views.size;
+        let needs_rv = !self.w30 || self.needs_rv(p);
         let Some(arena) = self.arena.as_mut() else {
             return self.failed(Error::Other("recorder already finished".into()));
         };
+        if !needs_rv && arena.rv_rings.is_empty() {
+            // Wave 30: no set-2 record is read and the arena has no set-2
+            // ring: bind the two heaps only (`st.rv_buf == Some(0)`: bound
+            // without buffer 2), so the ring is never made. A pipeline that
+            // reads set 2 later binds all three (`rv_buf` differs).
+            if self.st.heap_layout[b] != Some(p.layout) || self.st.rv_buf != Some(0) {
+                if self.record_opt && self.st.rv_buf == Some(0) && record_opt_rebind_ok() {
+                    // As Wave 12B's path below: the heaps are bound on this
+                    // command buffer; a layout change sets their offsets.
+                    // SAFETY: `cb` is recording; buffers 0 and 1 are the
+                    // heaps `bind` bound on it, both read at offset 0.
+                    unsafe {
+                        self.dbuf.cmd_set_descriptor_buffer_offsets(
+                            self.cb,
+                            p.bind_point,
+                            p.layout,
+                            0,
+                            &[0, 1],
+                            &[0, 0],
+                        );
+                    }
+                    self.heap_binds[0] += 1;
+                    self.w30_counts[W30_VK_CMDS] += 1;
+                } else {
+                    self.heap_binds[1] += 1;
+                    self.heaps.bind(&self.dbuf, self.cb, p.layout, p.bind_point);
+                    self.st.rv_buf = Some(0);
+                    self.st.heap_layout[1 - b] = None;
+                    self.st.rv_bound = [None; 2];
+                    self.w30_counts[W30_VK_CMDS] += 2;
+                }
+                self.st.heap_layout[b] = Some(p.layout);
+            }
+            if p.robust {
+                self.counters.robust_calls += 1;
+            }
+            return true;
+        }
         let ring = match arena.rv_address(dev, size) {
             Ok(a) => a,
             Err(e) => return self.failed(e),
@@ -3832,6 +3967,7 @@ impl Recorder {
             }
             self.st.heap_layout[b] = Some(p.layout);
             self.heap_binds[0] += 1;
+            self.w30_counts[W30_VK_CMDS] += 1;
         } else if self.st.heap_layout[b] != Some(p.layout) || self.st.rv_buf != Some(ring) {
             self.heap_binds[1] += 1;
             self.heaps
@@ -3843,13 +3979,19 @@ impl Recorder {
             // point: set them again there too.
             self.st.heap_layout[1 - b] = None;
             self.st.rv_bound = [None; 2];
+            self.w30_counts[W30_VK_CMDS] += 2;
         }
         if p.robust {
-            let at = self.rv[b].at;
-            if self.st.rv_bound[b] != Some((p.layout, at)) {
-                self.heaps
-                    .set_root_views(&self.dbuf, self.cb, p.layout, p.bind_point, at);
-                self.st.rv_bound[b] = Some((p.layout, at));
+            // Wave 30: only a pipeline that reads set 2 points it at its
+            // record (off: every robust one, as before).
+            if needs_rv {
+                let at = self.rv[b].at;
+                if self.st.rv_bound[b] != Some((p.layout, at)) {
+                    self.heaps
+                        .set_root_views(&self.dbuf, self.cb, p.layout, p.bind_point, at);
+                    self.st.rv_bound[b] = Some((p.layout, at));
+                    self.w30_counts[W30_VK_CMDS] += 1;
+                }
             }
             self.counters.robust_calls += 1;
         }
@@ -3868,6 +4010,7 @@ impl Recorder {
                 .cmd_bind_pipeline(self.cb, p.bind_point, p.pipeline)
         };
         self.st.pipe_dirty[b] = false;
+        self.w30_counts[W30_VK_CMDS] += 1;
     }
 
     /// Pushes the whole block of bind point `b` laid out for `p`, unless the
@@ -3893,6 +4036,10 @@ impl Recorder {
             for (i, w) in part.words[..words].iter().enumerate() {
                 block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
             }
+            if sp.rooms != 0 {
+                let sink = self.heaps.root_views.sink;
+                put_rooms(&mut block[..size], part, sp, self.rv_limit, sink);
+            }
         }
         // SAFETY: recording; `p.layout` has one `ALL` range of at least
         // `p.push_bytes` bytes (Layouts::for_push_bytes).
@@ -3907,6 +4054,7 @@ impl Recorder {
         };
         self.st.args_dirty[b] = false;
         self.st.push_owner = Some(b);
+        self.w30_counts[W30_VK_CMDS] += 1;
     }
 
     /// Everything a draw needs on the command buffer: the pass, pipeline,
@@ -3928,26 +4076,33 @@ impl Recorder {
         let (d, cb) = (&self.dev, self.cb);
         let st = &mut self.st;
         let m = st.dirty;
+        // Wave 30: Vulkan commands issued here (the `vk w30 rec` line).
+        let mut cmds = 0u64;
         // SAFETY: recording; every pipeline has these states dynamic
         // (`DYNAMIC_STATES`), and the buffers are alive until the list has
         // run (the frontend names them).
         unsafe {
             if m & D_VIEWPORT != 0 && !st.viewports.is_empty() {
                 d.cmd_set_viewport_with_count(cb, &st.viewports);
+                cmds += 1;
             }
             if m & D_SCISSOR != 0 && !st.scissors.is_empty() {
                 d.cmd_set_scissor_with_count(cb, &st.scissors);
+                cmds += 1;
             }
             if m & D_TOPOLOGY != 0 {
                 d.cmd_set_primitive_topology(cb, st.topology);
+                cmds += 1;
             }
             let restart = restarts(p.strip_cut, st.topology);
             if st.restart != Some(restart) {
                 d.cmd_set_primitive_restart_enable(cb, restart);
+                cmds += 1;
                 st.restart = Some(restart);
             }
             if m & D_BLEND != 0 {
                 d.cmd_set_blend_constants(cb, &st.blend);
+                cmds += 1;
             }
             if m & D_STENCIL != 0 {
                 d.cmd_set_stencil_reference(
@@ -3955,14 +4110,17 @@ impl Recorder {
                     vk::StencilFaceFlags::FRONT_AND_BACK,
                     st.stencil_ref,
                 );
+                cmds += 1;
             }
             if m & D_BOUNDS != 0 {
                 d.cmd_set_depth_bounds(cb, st.depth_bounds.0, st.depth_bounds.1);
+                cmds += 1;
             }
             st.dirty &= D_INDEX | D_VERTEX;
             if indexed && st.dirty & D_INDEX != 0 {
                 if let Some((buffer, offset, _len, ty)) = st.index {
                     d.cmd_bind_index_buffer(cb, buffer, offset, ty);
+                    cmds += 1;
                     st.dirty &= !D_INDEX;
                 } else {
                     debug_assert!(false, "an indexed draw without an index buffer");
@@ -4001,12 +4159,29 @@ impl Recorder {
                         Some(&sizes[..n]),
                         Some(&strides[..n]),
                     );
+                    cmds += 1;
                 }
                 st.dirty &= !D_VERTEX;
             }
         }
+        self.w30_counts[W30_VK_CMDS] += cmds;
         self.pass_work += 1;
+        self.w30_call(GFX);
         true
+    }
+
+    /// Wave 30: counts one draw (`GFX`) or dispatch (`CMP`) about to be
+    /// recorded with the bound pipeline: the call itself is a Vulkan command.
+    #[inline]
+    fn w30_call(&mut self, b: usize) {
+        let rooms =
+            self.w30 && self.st.pipeline[b].is_some_and(|p| p.push.iter().any(|s| s.rooms != 0));
+        let c = &mut self.w30_counts;
+        c[if b == CMP { W30_DISPATCHES } else { W30_DRAWS }] += 1;
+        c[W30_VK_CMDS] += 1;
+        if rooms {
+            c[W30_BDA_CALLS] += 1;
+        }
     }
 
     /// Everything a dispatch needs: no pass, the pipeline, heaps and push block.
@@ -4022,6 +4197,7 @@ impl Recorder {
             return false;
         }
         self.push_block(CMP, &p);
+        self.w30_call(CMP);
         true
     }
 
@@ -4088,6 +4264,10 @@ impl Recorder {
         if args.ranges[i] != RANGE_UNKNOWN {
             args.ranges[i] = RANGE_UNKNOWN;
             self.rv_clean[b] = false;
+            // Wave 30: a room word is in the push block.
+            if self.w30 {
+                self.st.args_dirty[b] = true;
+            }
         }
     }
 
@@ -4129,6 +4309,10 @@ impl Recorder {
         if args.ranges[i] != range {
             args.ranges[i] = range;
             self.rv_clean[b] = false;
+            // Wave 30: a room word is in the push block.
+            if self.w30 {
+                self.st.args_dirty[b] = true;
+            }
         }
     }
 
@@ -6037,6 +6221,61 @@ mod tests {
         let mut a = WrittenPages::new();
         a.add(Range::new(0, 128 << 20));
         assert!(a.may_hit(Range::new(0x7000_0000, 16)));
+    }
+
+    #[test]
+    fn vk_cpu_w30_room_words_follow_the_layout_and_null_views_get_none() {
+        // Wave 30: a stage with views (0 CBV) (1 SRV) (2 UAV) (3 SRV), the
+        // SRVs and the UAV room-checked, its rooms after the addresses and 2
+        // user words at 64: each room word is the view's range in words cut
+        // to the card's limit (a null view, an unknown range cut to it),
+        // then the sink.
+        use crate::shader::layout::RootLayout;
+        let mut root = RootLayout::for_title(&[0], &[1, 3], &[2], 2, true);
+        root.use_bda_rooms(1);
+        root.push_base = 64;
+        let (push, total) =
+            crate::shader::pipeline::Layouts::plan(&[(Stage::Compute, &root)]).unwrap();
+        let sp = push[Stage::Compute as usize];
+        assert_eq!(sp.rooms, 0b1110);
+        assert_eq!(u32::from(sp.rooms_at), 64 + 4 * 8 + 2 * 4);
+        assert_eq!(total, 64 + 4 * 8 + 2 * 4 + 3 * 4 + 8);
+        let mut part = StageArgs::default();
+        part.views[1] = 0x1000;
+        part.ranges[1] = 4 * 10 + 3; // 10 words and a part word
+        part.views[2] = 0; // a null UAV
+        part.ranges[2] = 64;
+        part.views[3] = 0x2000; // `set_root_view`: unknown range
+        let limit = 1 << 20;
+        let mut block = [0u8; PUSH_BLOCK];
+        assert!(put_rooms(
+            &mut block[..total as usize],
+            &part,
+            &sp,
+            limit,
+            0xABCD_0000
+        ));
+        let at = usize::from(sp.rooms_at);
+        let word = |b: &[u8], o: usize| u32::from_le_bytes(b[at + o..][..4].try_into().unwrap());
+        assert_eq!(
+            [word(&block, 0), word(&block, 4), word(&block, 8)],
+            [10, 0, (limit / 4) as u32]
+        );
+        assert_eq!(
+            u64::from_le_bytes(block[at + 12..][..8].try_into().unwrap()),
+            0xABCD_0000
+        );
+        assert_eq!(at + 20, total as usize, "the part ends with the sink");
+        // A range past 16 GiB saturates.
+        part.ranges[1] = u64::MAX - 1;
+        assert!(put_rooms(
+            &mut block[..total as usize],
+            &part,
+            &sp,
+            u64::MAX,
+            1
+        ));
+        assert_eq!(word(&block, 0), u32::MAX);
     }
 
     use super::*;

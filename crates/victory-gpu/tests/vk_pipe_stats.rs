@@ -170,6 +170,7 @@ fn dump_compute_pipeline_stats() {
         push_base: 0,
         static_samplers,
         bounded: 0,
+        bda_rooms: 0,
         image_binding: if victory_vk::desc::image_array() {
             victory_vk::desc::IMAGE_BINDING
         } else {

@@ -709,6 +709,128 @@ impl Kit {
     }
 }
 
+/// Wave 30: one root view of [`Kit::dispatch_rooms`].
+pub struct RoomView {
+    /// The view's buffer contents; `None`: a null view (address 0).
+    pub data: Option<Vec<u32>>,
+    /// The room word pushed for it (32-bit words; for a room-checked view
+    /// it may be shorter than `data`, to test the check; ignored for others).
+    pub room_words: u32,
+}
+
+/// Wave 30: words of [`ROOM_GUARD`] after each [`RoomView`]'s data, and the
+/// value they and the sink start with (a write past a room would change them).
+pub const ROOM_PAD: usize = 64;
+pub const ROOM_GUARD: u32 = 0xA5A5_A5A5;
+
+impl Kit {
+    /// Wave 30: runs `p` once with no heap views and the push block of a
+    /// layout with room-checked root views (`RootLayout::bda_rooms`):
+    /// addresses, user data, the static base word (0), each room-checked
+    /// view's room word, then the sink's address. Each non-null view's buffer
+    /// holds its data and [`ROOM_PAD`] guard words after it. Returns each
+    /// view's buffer after the dispatch (data and guard; empty for a null
+    /// view) and the sink's first [`ROOM_PAD`] words.
+    pub fn dispatch_rooms(
+        &self,
+        p: &Program,
+        root_views: &[RoomView],
+        user_data: &[u32],
+        groups: [u32; 3],
+    ) -> Result<(Vec<Vec<u32>>, Vec<u32>), String> {
+        if root_views.len() != p.root.root_views.len() {
+            return Err(format!(
+                "{} root views given, {} expected",
+                root_views.len(),
+                p.root.root_views.len()
+            ));
+        }
+        let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut owned = Owned::default();
+        let r = self.dispatch_rooms_inner(p, root_views, user_data, groups, &mut owned);
+        owned.free(&self.dev);
+        let checked = self.vvl_check();
+        let r = r?;
+        checked?;
+        Ok(r)
+    }
+
+    fn dispatch_rooms_inner(
+        &self,
+        p: &Program,
+        root_views: &[RoomView],
+        user_data: &[u32],
+        groups: [u32; 3],
+        owned: &mut Owned,
+    ) -> Result<(Vec<Vec<u32>>, Vec<u32>), String> {
+        let dev = &self.dev;
+        let d = &dev.device;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let root = &p.root;
+        let size = root.push_bytes().max(4).next_multiple_of(4) as usize;
+        let mut push = vec![0u8; size];
+        let base = root.push_base as usize;
+        let mut bufs = Vec::new();
+        for (i, v) in root_views.iter().enumerate() {
+            let address = match &v.data {
+                Some(data) => {
+                    let b =
+                        owned.buf(dev.buffer(((data.len() + ROOM_PAD) * 4) as u64, usage, host)?);
+                    let words = owned.get(b).words();
+                    words.fill(ROOM_GUARD);
+                    words[..data.len()].copy_from_slice(data);
+                    bufs.push(Some(b));
+                    owned.get(b).address
+                }
+                None => {
+                    bufs.push(None);
+                    0
+                }
+            };
+            push[base + i * 8..][..8].copy_from_slice(&address.to_le_bytes());
+        }
+        let user = base + root.root_views.len() * 8;
+        for (i, w) in user_data
+            .iter()
+            .take(root.user_data_words as usize)
+            .enumerate()
+        {
+            push[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+        }
+        let sink = owned.buf(dev.buffer((ROOM_PAD * 4) as u64, usage, host)?);
+        owned.get(sink).words().fill(ROOM_GUARD);
+        if let Some(sink_at) = root.sink_at() {
+            let mut at = base + root.rooms_at() as usize;
+            let rooms = root.room_views();
+            for (i, v) in root_views.iter().enumerate() {
+                if i < 32 && rooms & (1 << i) != 0 {
+                    push[at..][..4].copy_from_slice(&v.room_words.to_le_bytes());
+                    at += 4;
+                }
+            }
+            debug_assert_eq!(at, base + sink_at as usize);
+            push[base + sink_at as usize..][..8]
+                .copy_from_slice(&owned.get(sink).address.to_le_bytes());
+        }
+        dev.once(|cb| {
+            // SAFETY: recording; the pipeline and every buffer its push block
+            // names are ours and alive.
+            unsafe {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipe);
+                d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+                d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+            }
+            dev.barrier(cb);
+        })?;
+        let views = bufs
+            .iter()
+            .map(|b| b.map_or_else(Vec::new, |b| owned.get(b).words().to_vec()))
+            .collect();
+        Ok((views, owned.get(sink).words().to_vec()))
+    }
+}
+
 fn full_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,

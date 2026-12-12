@@ -9,7 +9,9 @@
 //! - **compute**: the shader's translation (`Shader::translated`, the same
 //!   one the D3D12 host uses) is converted from DXIL to SPIR-V with the
 //!   root layout its [`victory_shader::emit::HostShader`] names
-//!   (`RootLayout::for_title`, bounded root views: D3, main 12-02), and the
+//!   (`RootLayout::for_title`, bounded root views: D3, main 12-02; with
+//!   `VICTORY_VK_W30_BDA_ROOTS` room-checked device addresses instead,
+//!   `RootLayout::bda_rooms`), and the
 //!   backend's compile pool is asked for the pipeline at once; the ticket
 //!   stays on the PSO ([`VkPso::compute_ticket`]).
 //! - **graphics**: every stage is converted at create, each at its own place
@@ -770,6 +772,15 @@ fn static_samplers(
 /// Stage 4A: how many programs the direct emitter has made (the progress line).
 static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
 
+/// Wave 30: the push block's bytes (`victory_vk`'s `MAX_PUSH`, the layouts'
+/// limit): a stage part with its room words must end inside it.
+const PUSH_BLOCK_BYTES: u32 = 256;
+/// Wave 30: stages translated with room-checked root views, and stages that
+/// kept their bounded views (D3) because their part would not fit or the
+/// emitter could not make them so (the `vk w30 rec (10 s)` line).
+pub(crate) static W30_STAGES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static W30_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
 fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvLayout {
     use victory_shader::emit_spirv::{SpirvLayout, SpirvRootViewKind};
     use victory_vk::shader::layout::RootViewKind;
@@ -790,6 +801,7 @@ fn root_to_spirv_layout(root: &RootLayout) -> victory_shader::emit_spirv::SpirvL
         push_base: root.push_base,
         static_samplers: root.static_samplers.clone(),
         bounded: root.bounded,
+        bda_rooms: root.room_views(),
         image_binding: if victory_vk::desc::image_array() {
             victory_vk::desc::IMAGE_BINDING
         } else {
@@ -967,11 +979,45 @@ fn prepare(
     );
     root.push_base = base;
     root.static_samplers = static_samplers(b, host)?;
-    let source = Source::Title {
+    let source = || Source::Title {
         container: &shader.container,
         dxil: &host.dxil,
     };
-    let (spirv, hash) = convert(b, source, stage, &root)?;
+    // Wave 30 (`VICTORY_VK_W30_BDA_ROOTS`, startup): the title's root
+    // SRV/UAVs read through their push-block addresses with a room check
+    // instead of set-2 descriptors (D3). A stage whose part would pass the
+    // push block with the room words, or that the emitter cannot make so,
+    // keeps its bounded views (D3, as before).
+    let w30 = if b.heap.root_views.layout.sink != 0 {
+        victory_vk::shader::layout::w30_bda_roots()
+    } else {
+        0
+    };
+    let mut rooms = root.clone();
+    rooms.use_bda_rooms(w30);
+    let (root, (spirv, hash)) = if rooms.room_views() == 0 {
+        let made = convert(b, source(), stage, &root)?;
+        (root, made)
+    } else if rooms.push_base + rooms.push_bytes() > PUSH_BLOCK_BYTES {
+        W30_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        let made = convert(b, source(), stage, &root)?;
+        (root, made)
+    } else {
+        match convert(b, source(), stage, &rooms) {
+            Ok(made) => {
+                W30_STAGES.fetch_add(1, Ordering::Relaxed);
+                (rooms, made)
+            }
+            Err(e) => {
+                let n = W30_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(shader = %shader.hash, error = %e, count = n, "vk W30: a stage keeps its bounded root views");
+                }
+                let made = convert(b, source(), stage, &root)?;
+                (root, made)
+            }
+        }
+    };
     // T3.4: names the program for `VICTORY_VK_PIPE_STATS_FILTER`.
     if victory_vk::shader::pipeline::stats::on() {
         let name = shader.program_name();
@@ -2214,6 +2260,8 @@ mod tests {
                 root_views: 1,
                 user_words: 4,
                 bounded: 1,
+                rooms: 0,
+                rooms_at: 0,
             }
         );
         // 8 (the address) + 16 (user data) + 4 (the static base word), rounded to 16.
