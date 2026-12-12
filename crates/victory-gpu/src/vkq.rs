@@ -1402,6 +1402,8 @@ mod coalesce {
                 let depth = super::env_u64("VICTORY_VK_PIPE_DEPTH", 8).clamp(1, 32) as usize;
                 match PipeQueue::new("vk-pipe-submit", depth, || {
                     super::IN_FLUSH.with(|c| c.set(true));
+                    // Wave 29: its kept core and priority from the start.
+                    crate::cores::place_current();
                 }) {
                     Ok(q) => {
                         // v2: the rank checker is on by default in
