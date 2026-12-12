@@ -14,45 +14,45 @@ use crate::{ArenaId, Class, Home, Kind, PAGE, PhysPage, PhysRange, Range, Sectio
 use std::sync::{Arc, Mutex};
 
 /// A small deterministic generator (xorshift64*).
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n.max(1)
     }
-    fn chance(&mut self, pct: u64) -> bool {
+    pub(crate) fn chance(&mut self, pct: u64) -> bool {
         self.below(100) < pct
     }
 }
 
-const POOL: Range = Range::new(1 << 34, 1 << 28);
+pub(crate) const POOL: Range = Range::new(1 << 34, 1 << 28);
 const POOL_PAGES: u64 = (1 << 28) / PAGE;
 const CLASS_A: Range = Range::new(0x1_0000_0000, 0x40_0000);
 const CLASS_C: Range = Range::new(0x2_0000_0000, 0x40_0000);
 
-fn ph(section: u32, page: u32) -> PhysPage {
+pub(crate) fn ph(section: u32, page: u32) -> PhysPage {
     PhysPage {
         section: SectionId(section),
         page,
     }
 }
 
-struct World {
-    ranges: RangeTable,
-    pages: PageTable,
-    tex: TextureIndex,
+pub(crate) struct World {
+    pub(crate) ranges: RangeTable,
+    pub(crate) pages: PageTable,
+    pub(crate) tex: TextureIndex,
 }
 
 /// A random world from `seed`: classes A and C, the class B pool split in
 /// several homes of different arenas (with gaps: homeless writes), physical
 /// pages of a few sections mapped at one to three addresses, some backed,
 /// and textures over all three classes (some spanning regions).
-fn world(seed: u64, textures: bool) -> World {
+pub(crate) fn world(seed: u64, textures: bool) -> World {
     let mut rng = Rng(seed | 1);
     let mut ranges = RangeTable::new();
     let h = |class, kind, arena| Home {
@@ -124,7 +124,7 @@ fn world(seed: u64, textures: bool) -> World {
 /// One random write: a title range (`record`) or physical runs
 /// (`record_phys`), with a producer of either exactness.
 #[derive(Clone)]
-enum W {
+pub(crate) enum W {
     Virt(Range, Producer),
     Phys(Vec<PhysRange>, Producer),
 }
@@ -138,7 +138,7 @@ fn producer(rng: &mut Rng) -> Producer {
     }
 }
 
-fn writes(seed: u64, n: usize, mapped_pages: u64) -> Vec<W> {
+pub(crate) fn writes(seed: u64, n: usize, mapped_pages: u64) -> Vec<W> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut out = Vec::with_capacity(n);
     let mut last: Option<(u64, u64)> = None;
@@ -189,14 +189,14 @@ fn writes(seed: u64, n: usize, mapped_pages: u64) -> Vec<W> {
     out
 }
 
-fn record(w: &World, log: &WriteLog, x: &W) -> u64 {
+pub(crate) fn record(w: &World, log: &WriteLog, x: &W) -> u64 {
     match x {
         W::Virt(r, p) => log.record(&w.ranges, &w.pages, *r, *p),
         W::Phys(runs, p) => log.record_phys(runs, *p),
     }
 }
 
-fn same(a: &Drained, b: &Drained, ctx: &str) {
+pub(crate) fn same(a: &Drained, b: &Drained, ctx: &str) {
     assert_eq!(a.pushes, b.pushes, "pushes differ: {ctx}");
     assert_eq!(
         a.dirty_textures, b.dirty_textures,

@@ -18,8 +18,10 @@
 //! unbind." Probe Q2 (12-02): 65,536 regions of 128 GiB in 1.47 s once,
 //! 0 MiB of card memory; afterwards 950 binds take 6.0 ms against 23.1.
 
+pub(crate) mod arm_async;
 pub mod bar;
 pub mod cardbase;
+pub(crate) mod claim_pool;
 pub mod coalesce;
 pub mod copyback;
 pub mod grace;

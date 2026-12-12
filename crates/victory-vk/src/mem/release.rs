@@ -530,6 +530,11 @@ fn reclaim_cold(
             sub_phases = %take_rel_sub_report(),
             "vk card memory by allocator"
         );
+        tracing::info!(
+            "vk w28b rel (10 s): {} {}",
+            victory_mem::w28b::report(),
+            take_w28b_pool_report()
+        );
     }
     let trigger = if cfg.reserve > 0 {
         cfg.reserve
@@ -876,6 +881,45 @@ fn take_w15b_report() -> String {
         m[1] / 1024,
         m[2],
         victory_mem::guard::take_nox_rebuilds()
+    )
+}
+
+/// Wave 28B (`victory_mem::w28b`): the release's fork-joins. On, the
+/// shares are claimed ([`super::claim_pool`]): `threads` x
+/// `VICTORY_VK_W28B_SHARES` (default 4) shares, at most `items`, run by the
+/// caller and whichever helpers are running, and the caller waits only for
+/// shares under way. Off: [`run_parallel`] as before.
+fn par_run<F: Fn(usize, usize) + Sync>(w28: bool, threads: usize, items: usize, f: F) {
+    if !w28 {
+        run_parallel(threads, f);
+        return;
+    }
+    static PER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let per = *PER.get_or_init(|| {
+        std::env::var("VICTORY_VK_W28B_SHARES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 64)
+    });
+    let shares = (threads * per).min(items).max(1);
+    let ran = super::claim_pool::run(shares, f);
+    W28B_POOL[0].fetch_add(1, Ordering::Relaxed);
+    W28B_POOL[1].fetch_add(shares as u64, Ordering::Relaxed);
+    W28B_POOL[2].fetch_add(ran.by_helpers, Ordering::Relaxed);
+    W28B_POOL[3].fetch_add(u64::from(ran.inline), Ordering::Relaxed);
+}
+
+/// [`par_run`]'s claimed calls since the last report: calls, shares, shares
+/// the helpers ran, calls run inline (busy pool).
+static W28B_POOL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `pool[calls=.. shares=.. by_helpers=.. inline=..]` since the last call.
+fn take_w28b_pool_report() -> String {
+    let c: [u64; 4] = std::array::from_fn(|i| W28B_POOL[i].swap(0, Ordering::Relaxed));
+    format!(
+        "pool[calls={} shares={} by_helpers={} inline={}]",
+        c[0], c[1], c[2], c[3]
     )
 }
 
@@ -1535,6 +1579,9 @@ impl MemRelease {
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
+        // Wave 28B (`victory_mem::w28b`), read once for this release.
+        let w28 = victory_mem::w28b::on();
+        let t_w28 = std::time::Instant::now();
         if skip_hot {
             REL_HASH_STATS[4].fetch_add(1, Ordering::Relaxed);
         }
@@ -1592,13 +1639,18 @@ impl MemRelease {
         // Guards before any byte is read: a CPU write after this point is
         // logged for the next release (module doc).
         let t_arm = std::time::Instant::now();
-        engine.arm(&plan);
+        // Wave 28B (`victory_mem::w28b`): with no page newly backed, the
+        // protect runs on the `vk-arm` helper while the binds and the copy
+        // plan are made below; `armed.wait()` comes before any byte is read.
+        let mut armed = super::arm_async::arm(&self.engine, &plan, w28);
         REL_SUB_NS[0].fetch_add(t_arm.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // VICTORY_VK_FINAL_CHECK: the final class's verifier (victory-mem
         // `final_class.rs`), outside the arm's time.
         if (victory_mem::final_class::final_chunks_on() || victory_mem::finals::hooked_on())
             && victory_mem::final_class::final_check_on()
         {
+            // It reads the final units' bytes: after the protect.
+            armed.wait();
             engine.check_final();
             report_final_violations(engine);
         }
@@ -1618,6 +1670,7 @@ impl MemRelease {
         let (binds, claims) = engine.take_binds_resolving(&writes);
         REL_SUB_NS[1].fetch_add(t_binds.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if super::copyback::verify_on() {
+            armed.wait();
             super::copyback::note_claim_sources(engine, &writes, frame);
         }
         counters.binds = binds.len() as u64;
@@ -1688,6 +1741,7 @@ impl MemRelease {
             (pages, idx)
         };
         REL_SUB_NS[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        victory_mem::w28b::add_since(w28, victory_mem::w28b::C_PREP_NS, t_prep);
 
         let mut sink = Sink {
             dev,
@@ -1701,6 +1755,9 @@ impl MemRelease {
         };
         let mut zeros: Vec<u64> = Vec::new();
         let mut gone = vec![false; pages.len()];
+        // Guards before bytes (module doc): the arm's protect is done before
+        // the first byte of this submission is read.
+        armed.wait();
         // Wave 33: fused single `with_page_bytes` pass — parallel hash into a
         // reusable TLS scratch buffer (zero 800 KB alloc/zero per sub), batch
         // `judge_prehashed_opt` inside the same closure (`XPageBytes::with`
@@ -1740,7 +1797,7 @@ impl MemRelease {
                 }
                 let nf = jobs.len();
                 if nf > 0 {
-                    run_parallel(threads.min(nf), |tid, nthreads| {
+                    par_run(w28, threads.min(nf), nf, |tid, nthreads| {
                         let step = nf.div_ceil(nthreads);
                         let lo = tid * step;
                         if lo >= nf {
@@ -1857,7 +1914,7 @@ impl MemRelease {
                         } else {
                             Vec::new()
                         };
-                        run_parallel(threads, |tid, nthreads| {
+                        par_run(w28, threads, n, |tid, nthreads| {
                             let (lo, hi) = if ends.is_empty() {
                                 let step = n.div_ceil(nthreads);
                                 ((tid * step).min(n), ((tid + 1) * step).min(n))
@@ -1950,7 +2007,7 @@ impl MemRelease {
                             }
                             let nc = jobs.len();
                             if nc > 0 {
-                                run_parallel(threads.min(nc), |tid, nthreads| {
+                                par_run(w28, threads.min(nc), nc, |tid, nthreads| {
                                     let step = nc.div_ceil(nthreads);
                                     let lo = tid * step;
                                     if lo >= nc {
@@ -2004,6 +2061,12 @@ impl MemRelease {
         REL_SUB_NS[3].fetch_add(par_hash_ns, Ordering::Relaxed);
         REL_SUB_NS[4].fetch_add(judge_ns, Ordering::Relaxed);
         REL_SUB_NS[5].fetch_add(copy_ns, Ordering::Relaxed);
+        victory_mem::w28b::add(w28, victory_mem::w28b::C_HASH_NS, par_hash_ns);
+        victory_mem::w28b::add(
+            w28,
+            victory_mem::w28b::C_WPB_NS,
+            wpb_total.saturating_sub(par_hash_ns + judge_ns + copy_ns),
+        );
         counters.filled_bytes = (fills.len() as u64) * PAGE;
         counters.gone_pages = gone.iter().filter(|g| **g).count() as u64;
         let t_post = std::time::Instant::now();
@@ -2117,6 +2180,8 @@ impl MemRelease {
         W14A_NS[2 + usize::from(!claims_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
         W15B_NS[2 + usize::from(!dense_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
         REL_SUB_NS[7].fetch_add(t_post.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        victory_mem::w28b::add(w28, victory_mem::w28b::C_RELEASES, 1);
+        victory_mem::w28b::add_since(w28, victory_mem::w28b::C_BEFORE_NS, t_w28);
 
         Ok(Prepared {
             base,
@@ -3089,6 +3154,67 @@ pub(crate) mod tests {
         );
         rig.submit(&prep);
         rig.after(prep, &[&list]);
+        rig.finish();
+    }
+
+    /// Wave 28B: a store fault opens a unit of a backed page; the next
+    /// release re-arms it with its protect on the `vk-arm` helper (no page
+    /// newly backed), and that protect still comes before the release reads
+    /// the page's bytes, both sides of the switch.
+    #[test]
+    fn vk_gpu_w28b_a_split_arm_protects_before_the_bytes_are_read() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 3, RING, true);
+        let p0 = rig.page_at(0, 0, 5);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        let prep = rig.before(&[&list]);
+        rig.submit(&prep);
+        rig.after(prep, &[&list]);
+        for (round, on) in [(0u8, true), (1, false), (2, true)] {
+            victory_mem::w28b::set_on(on);
+            rig.events.take();
+            // A title store faults on a unit (a new one each round: never
+            // hot) and opens it; its bytes change. Past the card rest, the
+            // next push arms it.
+            let unit = 1 + u32::from(round);
+            let at = (unit * 0x1000 + 8) as usize;
+            let hit = rig.engine.on_touch(p0, at as u32, true);
+            assert!(
+                matches!(hit, victory_mem::guard::Touch::Opened(_)),
+                "round {round}: {hit:?}"
+            );
+            rig.bytes.patch(p0, at, &pattern(7 + round, 0x40));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            rig.events.take();
+            let prep = rig.before(&[&list]);
+            let evs = rig.events.take();
+            let protect_at = evs
+                .iter()
+                .find(|(_, e)| {
+                    matches!(e, Ev::Protect(ops) if ops.iter().any(|o| o.page == p0
+                        && o.to == Protect::WriteGuard
+                        && o.units & (1 << unit) != 0))
+                })
+                .map(|(at, _)| *at)
+                .unwrap_or_else(|| panic!("round {round}: unit {unit} re-armed: {evs:?}"));
+            let read_at = evs
+                .iter()
+                .find(|(_, e)| matches!(e, Ev::Read(_)))
+                .map(|(at, _)| *at)
+                .unwrap_or_else(|| panic!("round {round}: the push read: {evs:?}"));
+            assert!(
+                protect_at < read_at,
+                "round {round}: read before the re-arm: {evs:?}"
+            );
+            rig.submit(&prep);
+            rig.after(prep, &[&list]);
+            assert_eq!(
+                rig.pool_read(rig.va(0) + at as u64, 0x40),
+                pattern(7 + round, 0x40),
+                "round {round}: the store reached the card"
+            );
+        }
+        victory_mem::w28b::set_on(true);
         rig.finish();
     }
 

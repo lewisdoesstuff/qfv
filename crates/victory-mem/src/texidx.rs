@@ -60,16 +60,24 @@ impl Inner {
         (extent.start >> REGION_SHIFT)..=((extent.end - 1) >> REGION_SHIFT)
     }
 
-    fn bucket(&mut self, t: TextureId, extent: Range) {
+    /// Adds `t` to the buckets of `extent`'s regions; `made(r)` for each
+    /// region whose bucket this makes.
+    fn bucket(&mut self, t: TextureId, extent: Range, mut made: impl FnMut(u64)) {
         if extent.is_empty() {
             return;
         }
         for r in Self::regions(extent) {
-            self.buckets.entry(r).or_default().push((t, extent));
+            let v = self.buckets.entry(r).or_default();
+            if v.is_empty() {
+                made(r);
+            }
+            v.push((t, extent));
         }
     }
 
-    fn unbucket(&mut self, t: TextureId, extent: Range) {
+    /// Takes `t` out of the buckets of `extent`'s regions; `dropped(r)` for
+    /// each region whose bucket this empties (and drops).
+    fn unbucket(&mut self, t: TextureId, extent: Range, mut dropped: impl FnMut(u64)) {
         if extent.is_empty() {
             return;
         }
@@ -78,6 +86,7 @@ impl Inner {
                 entries.retain(|&(id, _)| id != t);
                 if entries.is_empty() {
                     self.buckets.remove(&r);
+                    dropped(r);
                 }
             }
         }
@@ -90,6 +99,11 @@ pub struct TextureIndex {
     /// it (`Inner::cover` above 0). Written under `inner`'s lock, read
     /// without it ([`full_bits`](TextureIndex::full_bits)).
     full: Box<[AtomicU64]>,
+    /// Wave 28B: one bit per 64 KiB region below 2^37: `Inner::buckets` has
+    /// an entry for it (some watched extent touches it). Written under
+    /// `inner`'s lock with the bucket, read without it
+    /// ([`any_at`](TextureIndex::any_at)).
+    any: Box<[AtomicU64]>,
 }
 
 impl TextureIndex {
@@ -97,6 +111,59 @@ impl TextureIndex {
         TextureIndex {
             inner: Mutex::new(Inner::default()),
             full: (0..FULL_PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
+            any: (0..FULL_PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Wave 28B: whether some watched texture's extent touches the 64 KiB
+    /// region of `va` now (lock-free; a bucket that comes or goes meanwhile
+    /// may or may not be seen). Addresses at or past 2^37 always answer
+    /// `true` (no bit: look them up).
+    #[inline]
+    pub fn any_at(&self, va: u64) -> bool {
+        let region = va >> REGION_SHIFT;
+        if region >= FULL_PAGES {
+            return true;
+        }
+        self.any[(region / 64) as usize].load(Ordering::Acquire) >> (region % 64) & 1 != 0
+    }
+
+    /// Sets or clears `region`'s [`any_at`](TextureIndex::any_at) bit (under
+    /// `inner`'s lock, as its bucket is made or dropped).
+    fn mark_any(&self, region: u64, set: bool) {
+        if region >= FULL_PAGES {
+            return;
+        }
+        let (word, bit) = (&self.any[(region / 64) as usize], 1u64 << (region % 64));
+        if set {
+            word.fetch_or(bit, Ordering::Release);
+        } else {
+            word.fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    /// Tests: the `any` bits are the buckets' regions exactly.
+    #[cfg(test)]
+    pub(crate) fn check_any(&self) {
+        let g = self.lock();
+        for (w, word) in self.any.iter().enumerate() {
+            let mut bits = word.load(Ordering::Relaxed);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as u64;
+                bits &= bits - 1;
+                assert!(
+                    g.buckets.contains_key(&(w as u64 * 64 + b)),
+                    "an any bit without a bucket"
+                );
+            }
+        }
+        for &r in g.buckets.keys() {
+            if r < FULL_PAGES {
+                assert!(
+                    self.any[(r / 64) as usize].load(Ordering::Relaxed) >> (r % 64) & 1 != 0,
+                    "a bucket without its any bit"
+                );
+            }
         }
     }
 
@@ -151,11 +218,11 @@ impl TextureIndex {
     pub fn watch(&self, t: TextureId, extent: Range) {
         let mut g = self.lock();
         if let Some(old) = g.extents.remove(&t) {
-            g.unbucket(t, old);
+            g.unbucket(t, old, |r| self.mark_any(r, false));
             self.cover(&mut g, old, false);
         }
         g.extents.insert(t, extent);
-        g.bucket(t, extent);
+        g.bucket(t, extent, |r| self.mark_any(r, true));
         self.cover(&mut g, extent, true);
     }
 
@@ -163,7 +230,7 @@ impl TextureIndex {
     pub fn forget(&self, t: TextureId) {
         let mut g = self.lock();
         if let Some(old) = g.extents.remove(&t) {
-            g.unbucket(t, old);
+            g.unbucket(t, old, |r| self.mark_any(r, false));
             self.cover(&mut g, old, false);
         }
     }
