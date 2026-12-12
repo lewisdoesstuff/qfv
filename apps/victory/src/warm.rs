@@ -21,6 +21,13 @@ pub struct Options {
     /// The pipeline list to compile (a preset, `.txt` or `.txt.gz`)
     /// instead of the runs' record.
     pub list: Option<PathBuf>,
+    /// A file whose appearance asks the warm to stop where it is: what is
+    /// made is saved, and the command ends normally (`victory-launcher`'s
+    /// "Stop Warm & Play Now").
+    pub stop_file: Option<PathBuf>,
+    /// The number of records at the list's start that are its core (default:
+    /// the list's `# core <n>` header, else half the list).
+    pub core: Option<usize>,
 }
 
 /// Prints one line and flushes it: a launcher reading our piped stdout
@@ -152,17 +159,61 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", cores().to_string()) };
     }
     let started = std::time::Instant::now();
-    let said = victory_gpu::pipeline::warm_vk(&text, &|done, total, busy| {
-        let elapsed = started.elapsed().as_secs_f64();
-        let rate = done as f64 / elapsed.max(0.001);
-        let left = total.saturating_sub(done) as f64 / rate.max(1e-9);
+    let total = vk_list::records(&text).count();
+    let core = core_records(o.core, vk_list::core_marker(&text), total);
+    if core > 0 {
         say!(
-            "vk warm      {done}/{total} asked or made, pool busy {busy} ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
+            "vk core      the first {core} of {total} pipelines are the core: when they are made, the game can start"
         );
-    })
+    }
+    // The caller makes the file when it wants the warm to stop (and clears
+    // any older one before it starts us).
+    let stop_file = o.stop_file.clone();
+    let stop = || stop_file.as_ref().is_some_and(|f| f.exists());
+    let ctl = victory_gpu::pipeline::WarmControl {
+        stop: &stop,
+        core,
+        made: &|m| {
+            say!("{}", made_line(&m));
+            if m.core_ready && m.saved_blob.is_some() {
+                say!(
+                    "vk core      ready: the first {} pipelines are made and saved ({:.1} s)",
+                    m.core,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+        },
+    };
+    let said = victory_gpu::pipeline::warm_vk(
+        &text,
+        &|done, total, busy| {
+            let elapsed = started.elapsed().as_secs_f64();
+            let rate = done as f64 / elapsed.max(0.001);
+            let left = total.saturating_sub(done) as f64 / rate.max(1e-9);
+            say!(
+                "vk warm      {done}/{total} asked or made, pool busy {busy} ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
+            );
+        },
+        &ctl,
+    )
     .context("victory warm --vk")?;
     say!("vk warm      {said}");
     Ok(())
+}
+
+/// The line the launcher reads the warm's real progress from: records made
+/// (or refused) in the order of the list, and how many of the core.
+pub fn made_line(m: &victory_gpu::pipeline::WarmMade) -> String {
+    format!(
+        "vk made      {}/{} made, core {}/{}",
+        m.made, m.total, m.core_made, m.core
+    )
+}
+
+/// The core's size: the flag, else the list's header, else half the list;
+/// never more than the list.
+pub fn core_records(flag: Option<usize>, header: Option<usize>, total: usize) -> usize {
+    flag.or(header).unwrap_or(total / 2).min(total)
 }
 
 /// Where `victory warm --vk` looks for shaders its list names and the cache
@@ -330,4 +381,37 @@ pub fn running_games() -> Vec<String> {
         CloseHandle(snap);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_gpu::pipeline::WarmMade;
+
+    #[test]
+    fn the_core_is_the_flag_then_the_header_then_half() {
+        assert_eq!(core_records(Some(10), Some(20), 100), 10);
+        assert_eq!(core_records(None, Some(20), 100), 20);
+        assert_eq!(core_records(None, None, 101), 50);
+        // Never past the list.
+        assert_eq!(core_records(Some(500), None, 100), 100);
+        assert_eq!(core_records(None, Some(500), 100), 100);
+        assert_eq!(core_records(None, None, 0), 0);
+    }
+
+    #[test]
+    fn the_made_line_is_what_the_launcher_reads() {
+        let m = WarmMade {
+            made: 2840,
+            total: 5585,
+            core_made: 2793,
+            core: 2793,
+            core_ready: true,
+            saved_blob: None,
+        };
+        assert_eq!(
+            made_line(&m),
+            "vk made      2840/5585 made, core 2793/2793"
+        );
+    }
 }

@@ -7,7 +7,19 @@
 //! - `vk warm      <done>/<total> asked or made, pool busy <b> (<t> s, <r>/s, ~<eta> s left)`
 //!   (every ~2 s; a first pass asks for every pipeline, a second waits for
 //!   each to be made, so `done` starts again from 0)
+//! - `vk made      <made>/<total> made, core <core made>/<core>` (every ~2 s: the
+//!   pipelines really made, in the list's order; the first `core` of them are
+//!   the ones worth playing on)
+//! - `vk core      ready: ...` (once, when the core is made and saved)
 //! - `vk warm      records ...` (the summary, last)
+//!
+//! and `victory translate --warm all` (apps/victory/src/translate.rs):
+//! - `translate    found <n> shaders in <m> files...`
+//! - `translate    <c> of the <n> shaders in <file> are the core (...)`
+//! - `translate    <done>/<total> shaders (<n> new, <c> in the cache already, <f> do
+//!   not translate) (<t> s, <r>/s, ~<eta> s left)` (every ~2 s)
+//! - `translate    core ready: ...` (once, when the shaders most areas use are done)
+//! - `warm-up      <asked> hashes asked, ...` (the summary, last)
 
 /// One `asked or made` line.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -34,6 +46,36 @@ pub enum Event {
     },
     /// The closing summary.
     Summary(String),
+    /// `vk made`: pipelines made, of the list, and of its core.
+    Made {
+        made: usize,
+        total: usize,
+        core_made: usize,
+        core: usize,
+    },
+    /// `vk core ... ready`.
+    CoreReady,
+    /// `translate <done>/<total> shaders`.
+    Translated(TranslateTick),
+    /// `translate <n> of the <m> shaders ... are the core`.
+    TranslateCore(usize),
+    /// `translate found <n> shaders`.
+    TranslateFound(usize),
+    /// `translate core ready`.
+    TranslateCoreReady,
+}
+
+/// One `translate` progress line.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TranslateTick {
+    pub done: usize,
+    pub total: usize,
+    pub new: usize,
+    pub cached: usize,
+    pub failed: usize,
+    pub elapsed_s: f64,
+    pub rate: f64,
+    pub eta_s: f64,
 }
 
 fn num<T: std::str::FromStr>(s: &str) -> Option<T> {
@@ -43,6 +85,34 @@ fn num<T: std::str::FromStr>(s: &str) -> Option<T> {
 /// Parses one line of the warm's output; `None` for any other line.
 pub fn parse(line: &str) -> Option<Event> {
     let line = line.trim_end();
+    if let Some(rest) = line.strip_prefix("vk made") {
+        // `2840/5585 made, core 2793/2793`
+        let (counts, core) = rest.trim_start().split_once(" made, core ")?;
+        let (made, total) = counts.split_once('/')?;
+        let (core_made, core) = core.split_once('/')?;
+        return Some(Event::Made {
+            made: num(made)?,
+            total: num(total)?,
+            core_made: num(core_made)?,
+            core: num(core)?,
+        });
+    }
+    if let Some(rest) = line.strip_prefix("vk core") {
+        return rest
+            .trim_start()
+            .starts_with("ready:")
+            .then_some(Event::CoreReady);
+    }
+    if let Some(rest) = line.strip_prefix("translate") {
+        return parse_translate(rest.trim_start());
+    }
+    if let Some(rest) = line.strip_prefix("warm-up") {
+        // The summary; the "<n> shaders so far" lines are no summary.
+        let rest = rest.trim_start();
+        return rest
+            .contains(" hashes asked")
+            .then(|| Event::Summary(rest.to_owned()));
+    }
     if let Some(rest) = line.strip_prefix("vk warm") {
         let rest = rest.trim_start();
         if rest.starts_with("records ") {
@@ -87,6 +157,45 @@ pub fn parse(line: &str) -> Option<Event> {
     None
 }
 
+/// The part of a `translate` line after its label.
+fn parse_translate(rest: &str) -> Option<Event> {
+    if rest.starts_with("core ready:") {
+        return Some(Event::TranslateCoreReady);
+    }
+    if let Some(n) = rest.strip_prefix("found ") {
+        return Some(Event::TranslateFound(num(n.split_once(' ')?.0)?));
+    }
+    if rest.starts_with("stopping") {
+        return None;
+    }
+    // `1000/26503 shaders (900 new, 80 in the cache already, 20 do not
+    // translate) (50.0 s, 20.0/s, ~1275 s left)`
+    if let Some((counts, rest)) = rest.split_once(" shaders (") {
+        let (done, total) = counts.split_once('/')?;
+        let (new, rest) = rest.split_once(" new, ")?;
+        let (cached, rest) = rest.split_once(" in the cache already, ")?;
+        let (failed, rest) = rest.split_once(" do not translate) (")?;
+        let rest = rest.strip_suffix(" s left)")?;
+        let mut parts = rest.split(", ");
+        let elapsed = parts.next()?.strip_suffix(" s")?;
+        let rate = parts.next()?.strip_suffix("/s")?;
+        let eta = parts.next()?.strip_prefix('~')?;
+        return Some(Event::Translated(TranslateTick {
+            done: num(done)?,
+            total: num(total)?,
+            new: num(new)?,
+            cached: num(cached)?,
+            failed: num(failed)?,
+            elapsed_s: num(elapsed)?,
+            rate: num(rate)?,
+            eta_s: num(eta)?,
+        }));
+    }
+    // `5173 of the 26503 shaders in shaders.rpf are the core (...)`
+    let (n, rest) = rest.split_once(" of the ")?;
+    rest.contains(" are the core").then(|| num(n).map(Event::TranslateCore))?
+}
+
 /// A warm's state as its lines arrive.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Warm {
@@ -97,11 +206,38 @@ pub struct Warm {
     pub usable: Option<usize>,
     pub reading_archive: bool,
     pub summary: Option<String>,
+    /// The latest `vk made` line.
+    pub made: Option<Made>,
+    /// `vk core ... ready` was said.
+    pub core_said: bool,
+}
+
+/// How many pipelines are made, of the list and of its core.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Made {
+    pub made: usize,
+    pub total: usize,
+    pub core_made: usize,
+    pub core: usize,
 }
 
 impl Warm {
     pub fn feed(&mut self, line: &str) {
         match parse(line) {
+            Some(Event::Made {
+                made,
+                total,
+                core_made,
+                core,
+            }) => {
+                self.made = Some(Made {
+                    made,
+                    total,
+                    core_made,
+                    core,
+                })
+            }
+            Some(Event::CoreReady) => self.core_said = true,
             Some(Event::Tick(t)) => {
                 let restarted = self
                     .last
@@ -121,14 +257,36 @@ impl Warm {
                 self.usable = Some(usable);
             }
             Some(Event::Summary(s)) => self.summary = Some(s),
-            None => {}
+            _ => {}
         }
     }
 
-    /// The bar's fill, 0..=1: the first pass is the first half.
+    /// The core is made: the game can start with what is in the cache,
+    /// and the rest of the warm only adds to it. (The warm saves its blob at
+    /// that moment, so stopping it then loses nothing.)
+    pub fn core_ready(&self) -> bool {
+        self.summary.is_none()
+            && (self.core_said
+                || self
+                    .made
+                    .is_some_and(|m| m.core > 0 && m.core_made >= m.core))
+    }
+
+    /// Where the core ends on the bar, 0..1 (none before the first
+    /// `vk made` line, or for a list without a core).
+    pub fn core_mark(&self) -> Option<f32> {
+        let m = self.made?;
+        (m.core > 0 && m.total > 0).then(|| (m.core as f32 / m.total as f32).clamp(0.0, 1.0))
+    }
+
+    /// The bar's fill, 0..=1: the pipelines made, in the list's order (the
+    /// first pass is the first half until the first `vk made` line).
     pub fn fraction(&self) -> f32 {
         if self.summary.is_some() {
             return 1.0;
+        }
+        if let Some(m) = self.made.filter(|m| m.total > 0) {
+            return (m.made as f32 / m.total as f32).clamp(0.0, 1.0);
         }
         let Some(t) = self.last else { return 0.0 };
         let f = if t.total == 0 {
@@ -149,6 +307,28 @@ impl Warm {
         }
         if self.reading_archive {
             return "Reading shaders from your shaders.rpf...".into();
+        }
+        if let Some(m) = self.made {
+            let left = self
+                .last
+                .map(|t| t.elapsed_s)
+                .filter(|&e| e > 0.0 && m.made > 0)
+                .map(|e| m.total.saturating_sub(m.made) as f64 * e / m.made as f64);
+            let left = left.map(|s| format!(", about {} left", eta(s))).unwrap_or_default();
+            if self.core_ready() {
+                return format!(
+                    "{} / {} — Core shaders ready, you can Launch Now or let the rest finish{left}",
+                    group(m.made),
+                    group(m.total)
+                );
+            }
+            return format!(
+                "Compiling the core shaders first: {} / {} (then the rest: {} / {}{left})",
+                group(m.core_made),
+                group(m.core),
+                group(m.made),
+                group(m.total)
+            );
         }
         match self.last {
             Some(t) => {
@@ -172,6 +352,153 @@ impl Warm {
             },
         }
     }
+}
+
+/// A `victory translate --warm` run's state as its lines arrive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Translate {
+    pub found: Option<usize>,
+    /// The shaders most areas use: translated first.
+    pub core: Option<usize>,
+    pub last: Option<TranslateTick>,
+    pub core_ready: bool,
+    pub summary: Option<String>,
+}
+
+impl Translate {
+    pub fn feed(&mut self, line: &str) {
+        match parse(line) {
+            Some(Event::Translated(t)) => self.last = Some(t),
+            Some(Event::TranslateFound(n)) => self.found = Some(n),
+            Some(Event::TranslateCore(n)) => self.core = Some(n),
+            Some(Event::TranslateCoreReady) => self.core_ready = true,
+            Some(Event::Summary(s)) => self.summary = Some(s),
+            _ => {}
+        }
+    }
+
+    /// The most-used shaders are translated: the game can start, and the rest
+    /// only spares it a hitch later.
+    pub fn core_ready(&self) -> bool {
+        self.summary.is_none() && self.core_ready
+    }
+
+    /// Where the core ends on the bar.
+    pub fn core_mark(&self) -> Option<f32> {
+        let total = self.last.map(|t| t.total).or(self.found)?;
+        let core = self.core.filter(|&c| c > 0)?;
+        (total > 0).then(|| (core as f32 / total as f32).clamp(0.0, 1.0))
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.summary.is_some() {
+            return 1.0;
+        }
+        match self.last {
+            Some(t) if t.total > 0 => (t.done as f32 / t.total as f32).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    pub fn status(&self) -> String {
+        if let Some(s) = &self.summary {
+            return format!("Done: {s}");
+        }
+        match self.last {
+            Some(t) => {
+                let ready = if self.core_ready {
+                    " — Most-used shaders ready, you can Play Now or let the rest finish"
+                } else {
+                    ""
+                };
+                format!(
+                    "Translated {} / {} ({} new, {} already there, {}/s, about {} left){ready}",
+                    group(t.done),
+                    group(t.total),
+                    group(t.new),
+                    group(t.cached),
+                    t.rate.round(),
+                    eta(t.eta_s)
+                )
+            }
+            None => match self.found {
+                Some(n) => format!("Preparing {} shaders (most common first)...", group(n)),
+                None => "Reading shaders.rpf...".into(),
+            },
+        }
+    }
+}
+
+/// What the Shaders card is running or ran last.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    Warm(Warm),
+    Translate(Translate),
+}
+
+impl Job {
+    pub fn new(mode: crate::config::ShaderMode) -> Self {
+        match mode {
+            crate::config::ShaderMode::Warm => Job::Warm(Warm::default()),
+            crate::config::ShaderMode::Translate => Job::Translate(Translate::default()),
+        }
+    }
+    pub fn feed(&mut self, line: &str) {
+        match self {
+            Job::Warm(w) => w.feed(line),
+            Job::Translate(t) => t.feed(line),
+        }
+    }
+    pub fn fraction(&self) -> f32 {
+        match self {
+            Job::Warm(w) => w.fraction(),
+            Job::Translate(t) => t.fraction(),
+        }
+    }
+    pub fn status(&self) -> String {
+        match self {
+            Job::Warm(w) => w.status(),
+            Job::Translate(t) => t.status(),
+        }
+    }
+    pub fn core_ready(&self) -> bool {
+        match self {
+            Job::Warm(w) => w.core_ready(),
+            Job::Translate(t) => t.core_ready(),
+        }
+    }
+    pub fn core_mark(&self) -> Option<f32> {
+        match self {
+            Job::Warm(w) => w.core_mark(),
+            Job::Translate(t) => t.core_mark(),
+        }
+    }
+    pub fn summary(&self) -> Option<&str> {
+        match self {
+            Job::Warm(w) => w.summary.as_deref(),
+            Job::Translate(t) => t.summary.as_deref(),
+        }
+    }
+    /// Whether it has begun (its bar is not just starting up).
+    pub fn started(&self) -> bool {
+        match self {
+            Job::Warm(w) => w.last.is_some() || w.made.is_some(),
+            Job::Translate(t) => t.last.is_some(),
+        }
+    }
+}
+
+/// `5,173`-style thousands.
+pub fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `~3 min 20 s`.
@@ -274,5 +601,146 @@ mod tests {
         assert_eq!(eta(200.0), "3 min 20 s");
         assert_eq!(eta(3725.0), "1 h 02 min");
         assert_eq!(eta(f64::INFINITY), "?");
+    }
+
+    #[test]
+    fn reads_the_real_progress_and_the_core() {
+        assert_eq!(
+            parse("vk made      2840/5585 made, core 2793/2793"),
+            Some(Event::Made {
+                made: 2840,
+                total: 5585,
+                core_made: 2793,
+                core: 2793
+            })
+        );
+        assert_eq!(
+            parse("vk core      ready: the first 2793 pipelines are made and saved (310.2 s)"),
+            Some(Event::CoreReady)
+        );
+        // The announcement before the warm starts is no event.
+        assert_eq!(
+            parse("vk core      the first 2793 of 5585 pipelines are the core: when they are made, the game can start"),
+            None
+        );
+        assert_eq!(parse("vk made      x/5585 made, core 1/2"), None);
+    }
+
+    #[test]
+    fn the_core_threshold_enables_launch_now() {
+        let mut w = Warm::default();
+        assert!(!w.core_ready());
+        assert_eq!(w.core_mark(), None);
+        w.feed("vk list      l.txt: 5585 records, 4000 shaders, 0 not in c");
+        w.feed("vk warm      100/5585 asked or made, pool busy 3 (5.0 s, 10.0/s, ~5 s left)");
+        w.feed("vk made      1000/5585 made, core 1000/2793");
+        assert!(!w.core_ready());
+        assert!((w.fraction() - 1000.0 / 5585.0).abs() < 1e-6);
+        assert!((w.core_mark().unwrap() - 2793.0 / 5585.0).abs() < 1e-6);
+        assert!(w.status().starts_with("Compiling the core shaders first: 1,000 / 2,793"));
+        // One short of the core: not yet.
+        w.feed("vk made      2792/5585 made, core 2792/2793");
+        assert!(!w.core_ready());
+        // The core is made: the milestone message, and the rest still counts.
+        w.feed("vk made      2840/5585 made, core 2793/2793");
+        assert!(w.core_ready());
+        assert!(
+            w.status().starts_with("2,840 / 5,585 — Core shaders ready, you can Launch Now or let the rest finish"),
+            "{}",
+            w.status()
+        );
+        // The warm's own announcement counts too (the line may come first).
+        let mut v = Warm::default();
+        v.feed("vk core      ready: the first 2793 pipelines are made and saved (310.2 s)");
+        assert!(v.core_ready());
+        // Done: nothing left to stop.
+        w.feed("vk warm      records 5585 (broken 0), asked: compute 2734 graphics 2851, refused 0, failed 0; blob 120 MB; 21.0 s");
+        assert!(!w.core_ready());
+        assert_eq!(w.fraction(), 1.0);
+        // A list with no core never offers it.
+        let mut n = Warm::default();
+        n.feed("vk made      10/100 made, core 0/0");
+        assert!(!n.core_ready());
+        assert_eq!(n.core_mark(), None);
+    }
+
+    #[test]
+    fn reads_translate_progress() {
+        let line = "translate    1000/26503 shaders (900 new, 80 in the cache already, 20 do not translate) (50.0 s, 20.0/s, ~1275 s left)";
+        assert_eq!(
+            parse(line),
+            Some(Event::Translated(TranslateTick {
+                done: 1000,
+                total: 26503,
+                new: 900,
+                cached: 80,
+                failed: 20,
+                elapsed_s: 50.0,
+                rate: 20.0,
+                eta_s: 1275.0
+            }))
+        );
+        assert_eq!(
+            parse("translate    found 26503 shaders in 1 files; 5585 are on your pipeline lists"),
+            Some(Event::TranslateFound(26503))
+        );
+        assert_eq!(
+            parse("translate    9000 of the 26503 shaders in shaders.rpf are the core (on your lists, compute, or the systems every area draws)"),
+            Some(Event::TranslateCore(9000))
+        );
+        assert_eq!(
+            parse("translate    core ready: the first 9000 shaders are translated (210.0 s)"),
+            Some(Event::TranslateCoreReady)
+        );
+        assert_eq!(parse("translate    stopping: what is translated is kept"), None);
+        assert_eq!(parse("warm-up      4000 shaders so far"), None);
+        assert!(matches!(
+            parse("warm-up      all hashes asked, 26503 found: 900 translated now, 25000 in the cache already, 3 do not translate; 80.0 s on 8 threads"),
+            Some(Event::Summary(_))
+        ));
+    }
+
+    #[test]
+    fn follows_a_translate_run() {
+        let mut t = Translate::default();
+        assert_eq!(t.fraction(), 0.0);
+        assert!(t.status().starts_with("Reading shaders.rpf"));
+        t.feed("translate    found 100 shaders in 1 files; 10 are on your pipeline lists");
+        assert!(t.status().starts_with("Preparing 100 shaders"));
+        t.feed("translate    40 of the 100 shaders in shaders.rpf are the core (x)");
+        assert_eq!(t.core, Some(40));
+        t.feed("translate    20/100 shaders (20 new, 0 in the cache already, 0 do not translate) (10.0 s, 2.0/s, ~40 s left)");
+        assert!((t.fraction() - 0.2).abs() < 1e-6);
+        assert!((t.core_mark().unwrap() - 0.4).abs() < 1e-6);
+        assert!(!t.core_ready());
+        assert!(t.status().starts_with("Translated 20 / 100 (20 new"));
+        t.feed("translate    core ready: the first 40 shaders are translated (20.0 s)");
+        assert!(t.core_ready());
+        assert!(t.status().contains("Play Now"));
+        t.feed("translate    100/100 shaders (90 new, 5 in the cache already, 5 do not translate) (50.0 s, 2.0/s, ~0 s left)");
+        t.feed("warm-up      all hashes asked, 100 found: 90 translated now, 5 in the cache already, 5 do not translate; 50.0 s on 4 threads");
+        assert!(!t.core_ready());
+        assert_eq!(t.fraction(), 1.0);
+        assert!(t.status().starts_with("Done: all hashes asked"));
+    }
+
+    #[test]
+    fn a_job_follows_its_mode() {
+        use crate::config::ShaderMode;
+        let mut j = Job::new(ShaderMode::Translate);
+        j.feed("translate    core ready: the first 4 shaders are translated (2.0 s)");
+        assert!(j.core_ready());
+        let mut j = Job::new(ShaderMode::Warm);
+        // A warm ignores a translate line, and the other way round.
+        j.feed("translate    core ready: the first 4 shaders are translated (2.0 s)");
+        assert!(!j.core_ready());
+        assert!(!j.started());
+    }
+
+    #[test]
+    fn thousands_are_grouped() {
+        assert_eq!(group(5), "5");
+        assert_eq!(group(5173), "5,173");
+        assert_eq!(group(1_234_567), "1,234,567");
     }
 }

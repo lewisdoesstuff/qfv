@@ -16,6 +16,18 @@ use victory_shader::{
 use victory_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader_rank;
+
+/// Prints one line and flushes it: a launcher reading our piped stdout
+/// must see each progress line as it is written (`warm.rs` says why).
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, $($t)*);
+        let _ = out.flush();
+    }};
+}
 
 #[derive(Default)]
 struct Tally {
@@ -169,12 +181,113 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// What `translate --warm` is asked.
+pub struct WarmOptions {
+    pub paths: Vec<PathBuf>,
+    /// The file of hashes to translate, or `all`.
+    pub file: PathBuf,
+    pub jobs: Option<usize>,
+    /// Translate the shaders every area uses first ([`shader_rank`]).
+    pub prioritize: bool,
+    /// Pipeline lists (presets, `vk-warm.txt`) whose shaders go first, in
+    /// the lists' order; the run's own record is added when it exists.
+    pub priority_lists: Vec<PathBuf>,
+    /// A file whose appearance asks the run to stop: what is translated is
+    /// in the cache already, the command ends normally.
+    pub stop_file: Option<PathBuf>,
+    /// Make the vk backend first, so the translations are keyed as a vk
+    /// run's are (the card's wave size is part of the key).
+    pub vk: bool,
+}
+
+/// Text of a pipeline list (`.txt`, or `.txt.gz` where gzip is known).
+fn read_list(path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        Ok(victory_gpu::pipeline::vk_list::read(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(std::fs::read_to_string(path)?)
+    }
+}
+
+/// The shader hashes pipeline-list records name, in order of first
+/// appearance (a record's stages in the record's order). Comment lines are
+/// skipped.
+pub(crate) fn list_hashes(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let mut fields = line.split('\t');
+        if !matches!(fields.next(), Some("c" | "g")) {
+            continue;
+        }
+        for stage in fields.next().unwrap_or("").split(',') {
+            let hash = stage.rsplit(':').next().unwrap_or("");
+            if hash.len() == 16
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && seen.insert(hash.to_ascii_lowercase())
+            {
+                out.push(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Every shader's place in the order, by its record's name and kind and the
+/// lists' positions. A container is unpacked and hashed only when there are
+/// lists to look it up in.
+fn rank_all(
+    jobs: &[Source<'_>],
+    listed: &std::collections::HashMap<String, usize>,
+    threads: usize,
+) -> Vec<shader_rank::Rank> {
+    let plain = shader_rank::rank(None, None, None);
+    let mut keys = vec![plain; jobs.len()];
+    let chunk = jobs.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        for (c, ks) in keys.chunks_mut(chunk).enumerate() {
+            s.spawn(move || {
+                for (i, k) in ks.iter_mut().enumerate() {
+                    let job = &jobs[c * chunk + i];
+                    let (name, kind) = match job {
+                        Source::Packed(r) => (r.name, Some(r.kind)),
+                        Source::Raw { .. } => (None, None),
+                    };
+                    let at = if listed.is_empty() {
+                        None
+                    } else {
+                        job.bytes()
+                            .and_then(|b| listed.get(&blake3::hash(&b).to_hex()[..16]).copied())
+                    };
+                    *k = shader_rank::rank(name, kind, at);
+                }
+            });
+        }
+    });
+    keys
+}
+
 /// `translate --warm <file>`: the containers whose hash the file names are
 /// translated into the run's shader cache, on `jobs` threads; nothing is
 /// made on the GPU. A run of the title then finds them there instead of
 /// translating each at its first use.
-pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()> {
+///
+/// The shaders are taken in the order of [`shader_rank`] (the ones every
+/// area uses first, unless `prioritize` is off), so a run stopped early
+/// (the stop file, or `VICTORY_WARM_SECONDS`) has done the most useful part;
+/// each is stored whole, so a stop or a kill loses at most the shaders in
+/// flight. Progress lines (read by the launcher):
+///
+/// - `translate   found <n> shaders in <m> files; <c> of them are the core`
+/// - `translate   <done>/<total> shaders (<n> new, <c> in the cache already, <f> do not
+///   translate) (<t> s, <r>/s, ~<eta> s left)`, about every 2 s
+/// - `translate   core ready: <c> shaders (<t> s)`, once
+pub fn warm(o: WarmOptions) -> Result<()> {
     // `--warm all`: every container found, whatever its hash.
+    let file = o.file.as_path();
     let all = file.as_os_str() == "all";
     let mut wanted: HashSet<String> = HashSet::new();
     if !all {
@@ -199,56 +312,142 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
         .and_then(|v| v.trim().parse::<u64>().ok());
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let paths = crate::default_paths(paths)?;
-    let threads = jobs.unwrap_or(4).max(1);
+    if o.vk {
+        #[cfg(windows)]
+        victory_gpu::pipeline::init_vk_host().map_err(anyhow::Error::msg)?;
+        #[cfg(not(windows))]
+        anyhow::bail!("--vk needs Windows");
+    }
+    let paths = crate::default_paths(o.paths.clone())?;
+    let threads = o.jobs.unwrap_or(4).max(1);
+    // The pipeline lists whose shaders go first.
+    let mut lists = o.priority_lists.clone();
+    if o.prioritize
+        && let Ok(dir) = cfg.cache_subdir("pipelines")
+    {
+        let record = dir.join("vk").join("vk-warm.txt");
+        if record.is_file() && !lists.contains(&record) {
+            lists.push(record);
+        }
+    }
+    let mut listed: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if o.prioritize {
+        for list in &lists {
+            match read_list(list) {
+                Ok(text) => {
+                    for h in list_hashes(&text) {
+                        let at = listed.len();
+                        listed.entry(h).or_insert(at);
+                    }
+                }
+                Err(e) => say!("priority     {}: {e:#} (skipped)", list.display()),
+            }
+        }
+    }
+    let files: Vec<PathBuf> = paths
+        .iter()
+        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
+        .filter(|e| e.file_type().is_file() && e.metadata().map_or(0, |m| m.len()) <= MAX_FILE)
+        .map(|e| e.into_path())
+        .collect();
+    // How many shaders there are, so the progress has a total.
+    let mut total = 0usize;
+    for f in &files {
+        if let Ok(data) = std::fs::read(f) {
+            total += sources(&data).len();
+        }
+    }
+    say!(
+        "translate    found {total} shaders in {} files{}",
+        files.len(),
+        if o.prioritize {
+            format!("; {} are on your pipeline lists", listed.len())
+        } else {
+            String::new()
+        }
+    );
     let began = std::time::Instant::now();
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else {
-                                continue;
-                            };
-                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                            if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
-                                counts[3].fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
-                                continue;
-                            }
-                            let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
-                                println!(
-                                    "warm-up      {n} shaders so far, {:.0} s",
-                                    began.elapsed().as_secs_f64()
-                                );
-                            }
-                            let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
-                                Ok(true) => 0,
-                                Ok(false) => 1,
-                                Err(_) => 2,
-                            };
-                            counts[which].fetch_add(1, Ordering::Relaxed);
+    let processed = AtomicUsize::new(0);
+    let stopping = std::sync::atomic::AtomicBool::new(false);
+    let stop_asked = std::sync::atomic::AtomicBool::new(false);
+    let mut core_said = false;
+    for path in &files {
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let jobs = sources(&data);
+        let (keys, order): (Vec<shader_rank::Rank>, Vec<usize>) = if o.prioritize {
+            let keys = rank_all(&jobs, &listed, threads);
+            let order = shader_rank::order(&keys);
+            (keys, order)
+        } else {
+            (Vec::new(), (0..jobs.len()).collect())
+        };
+        let core = keys.iter().filter(|k| k.is_core()).count();
+        if o.prioritize && !core_said && core > 0 {
+            say!(
+                "translate    {core} of the {} shaders in {} are the core (on your lists, compute, or the systems every area draws)",
+                jobs.len(),
+                path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            );
+        }
+        let core_left = AtomicUsize::new(core);
+        let next = AtomicUsize::new(0);
+        let workers_left = AtomicUsize::new(threads.min(jobs.len()));
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    while !stopping.load(Ordering::Relaxed)
+                        && let Some(at) = order.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let job = &jobs[*at];
+                        let is_core = keys.get(*at).is_some_and(|k| k.is_core());
+                        if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
+                            counts[3].fetch_add(1, Ordering::Relaxed);
+                            stopping.store(true, Ordering::Relaxed);
+                            break;
                         }
-                    });
+                        translate_one(job, all, &wanted, &done, &counts);
+                        processed.fetch_add(1, Ordering::Relaxed);
+                        if is_core && core_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                            say!(
+                                "translate    core ready: the first {core} shaders are translated ({:.1} s)",
+                                began.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
+                    workers_left.fetch_sub(1, Ordering::Release);
+                });
+            }
+            let mut shown = std::time::Instant::now();
+            while workers_left.load(Ordering::Acquire) > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if !stopping.load(Ordering::Relaxed)
+                    && o.stop_file.as_ref().is_some_and(|f| f.exists())
+                {
+                    stop_asked.store(true, Ordering::Relaxed);
+                    stopping.store(true, Ordering::Relaxed);
+                    say!("translate    stopping: what is translated is kept");
                 }
-            });
+                if shown.elapsed() >= std::time::Duration::from_secs(2) {
+                    shown = std::time::Instant::now();
+                    say!(
+                        "{}",
+                        progress_line(
+                            processed.load(Ordering::Relaxed),
+                            total,
+                            [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed)),
+                            began.elapsed().as_secs_f64()
+                        )
+                    );
+                }
+            }
+        });
+        core_said |= core > 0;
+        if stopping.load(Ordering::Relaxed) {
+            break;
         }
     }
     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
@@ -259,15 +458,66 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     };
     let stopped = if counts[3].load(Ordering::Relaxed) > 0 {
         " (stopped at the time limit)"
+    } else if stop_asked.load(Ordering::Relaxed) {
+        " (stopped on request)"
     } else {
         ""
     };
-    println!(
+    say!(
+        "translate    {}",
+        progress_line(
+            processed.load(Ordering::Relaxed),
+            total,
+            [translated, there, failed],
+            began.elapsed().as_secs_f64()
+        )
+        .trim_start_matches("translate    ")
+    );
+    say!(
         "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
         translated + there + failed,
         began.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// One container: translated into the cache unless its hash is not wanted,
+/// was done already, or is there. Counts: 0 translated now, 1 in the cache,
+/// 2 do not translate.
+fn translate_one(
+    job: &Source<'_>,
+    all: bool,
+    wanted: &HashSet<String>,
+    done: &Mutex<HashSet<String>>,
+    counts: &[AtomicUsize; 5],
+) {
+    let Some(bytes) = job.bytes() else {
+        return;
+    };
+    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    if (!all && !wanted.contains(&hash)) || !lock(done).insert(hash) {
+        return;
+    }
+    let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_multiple_of(1000) {
+        say!("warm-up      {n} shaders so far");
+    }
+    let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => 2,
+    };
+    counts[which].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `translate    <done>/<total> shaders (...)`: what the launcher reads.
+pub(crate) fn progress_line(done: usize, total: usize, c: [usize; 3], secs: f64) -> String {
+    let rate = done as f64 / secs.max(0.001);
+    let left = total.saturating_sub(done) as f64 / rate.max(1e-9);
+    format!(
+        "translate    {done}/{total} shaders ({} new, {} in the cache already, {} do not translate) ({secs:.1} s, {rate:.1}/s, ~{left:.0} s left)",
+        c[0], c[1], c[2]
+    )
 }
 
 pub fn run(
@@ -1077,4 +1327,37 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+
+    #[test]
+    fn a_lists_hashes_come_in_order_of_first_appearance() {
+        let text = "# core 2\n\
+            c\tcompute:00000000000000aa\n\
+            g\tvertex:00000000000000bb,pixel:00000000000000CC\tdeadbeef\t28\t45\t1\t0\n\
+            c\tcompute:00000000000000aa\n\
+            g\tvertex:00000000000000bb,pixel:00000000000000dd\t00\t28\t45\t1\t0\n\
+            noise\n\
+            c\tcompute:short\n";
+        assert_eq!(
+            list_hashes(text),
+            [
+                "00000000000000aa",
+                "00000000000000bb",
+                "00000000000000cc",
+                "00000000000000dd"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_progress_line_is_what_the_launcher_reads() {
+        assert_eq!(
+            progress_line(1000, 26503, [900, 80, 20], 50.0),
+            "translate    1000/26503 shaders (900 new, 80 in the cache already, 20 do not translate) (50.0 s, 20.0/s, ~1275 s left)"
+        );
+    }
 }

@@ -160,19 +160,48 @@ impl PresentMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Preset {
+    /// The prologue and the early open world (the older "Intro & Canal",
+    /// which a settings file from before still names: it loads as this).
     #[default]
-    IntroCanal,
+    #[serde(rename = "prologue-early-openworld", alias = "intro-canal")]
+    PrologueEarlyOpenWorld,
     Recorded,
     Custom,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 3] = [Preset::IntroCanal, Preset::Recorded, Preset::Custom];
+    pub const ALL: [Preset; 3] = [
+        Preset::PrologueEarlyOpenWorld,
+        Preset::Recorded,
+        Preset::Custom,
+    ];
     pub fn label(self) -> &'static str {
         match self {
-            Preset::IntroCanal => "Intro & Canal (recommended)",
+            Preset::PrologueEarlyOpenWorld => "Prologue + Early Open World (recommended)",
             Preset::Recorded => "Recorded cache (vk-warm.txt)",
             Preset::Custom => "Custom shader list...",
+        }
+    }
+}
+
+/// What the Shaders card runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShaderMode {
+    /// Compile the pipelines of the chosen list (`victory warm`).
+    #[default]
+    Warm,
+    /// Translate every shader of `shaders.rpf`, the commonest first
+    /// (`victory translate --warm all`).
+    Translate,
+}
+
+impl ShaderMode {
+    pub const ALL: [ShaderMode; 2] = [ShaderMode::Warm, ShaderMode::Translate];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderMode::Warm => "Warm Pipelines",
+            ShaderMode::Translate => "Pre-translate shaders.rpf (all shaders)",
         }
     }
 }
@@ -211,6 +240,8 @@ pub struct Settings {
     pub preset: Preset,
     /// The list for [`Preset::Custom`].
     pub custom_list: String,
+    /// Warm pipelines, or pre-translate `shaders.rpf`.
+    pub shader_mode: ShaderMode,
     /// The game's own graphics switches (`settings.xml`). Last: a TOML table.
     pub graphics: Graphics,
 }
@@ -237,8 +268,9 @@ impl Default for Settings {
             fps_overlay: true,
             compile_threads: 0,
             extra_env: String::new(),
-            preset: Preset::IntroCanal,
+            preset: Preset::default(),
             custom_list: String::new(),
+            shader_mode: ShaderMode::default(),
             graphics: Graphics::default(),
         };
         GraphicsPreset::SeriesX.apply(&mut s);
@@ -443,6 +475,7 @@ mod tests {
             extra_env: "VICTORY_X=1\n# note\nVICTORY_Y = two words\n".into(),
             preset: Preset::Custom,
             custom_list: r"C:\lists\mine.txt.gz".into(),
+            shader_mode: ShaderMode::Translate,
             graphics: Graphics {
                 grass_lod: 0.85,
                 manual_mip_bias: -0.75,
@@ -508,9 +541,38 @@ mod tests {
         assert_eq!(s.graphics, Graphics::default());
         // 1080p with RT off matches no preset: shown as Custom, nothing lost.
         assert_eq!(s.graphics_preset(), GraphicsPreset::Custom);
+        // The older "Intro & Canal" choice is the upgraded preset now, and
+        // the shader mode it never had is Warm.
+        assert_eq!(s.preset, Preset::PrologueEarlyOpenWorld);
+        assert_eq!(s.shader_mode, ShaderMode::Warm);
         // Saving it keeps the choices and adds the new keys.
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), s);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("preset = \"prologue-early-openworld\""), "{saved}");
+    }
+
+    #[test]
+    fn every_preset_name_ever_written_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        for (name, preset) in [
+            ("intro-canal", Preset::PrologueEarlyOpenWorld),
+            ("prologue-early-openworld", Preset::PrologueEarlyOpenWorld),
+            ("recorded", Preset::Recorded),
+            ("custom", Preset::Custom),
+        ] {
+            std::fs::write(&path, format!("preset = \"{name}\"\n")).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().preset, preset, "{name}");
+        }
+        // Nothing said: the recommended one.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().preset,
+            Preset::PrologueEarlyOpenWorld
+        );
+        std::fs::write(&path, "shader_mode = \"translate\"\n").unwrap();
+        assert_eq!(Settings::load(&path).unwrap().shader_mode, ShaderMode::Translate);
     }
 
     #[test]
