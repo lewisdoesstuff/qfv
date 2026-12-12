@@ -248,6 +248,24 @@ fn writes(a: vk::AccessFlags2) -> vk::AccessFlags2 {
         | A::ACCELERATION_STRUCTURE_WRITE_KHR)
 }
 
+/// On unless `VICTORY_VK_GLOBAL_SHADER_WRITES=0` (main 12-12): an
+/// enhanced barrier whose before-scope has shader stages and whose access
+/// after is a shader read and write (a UAV) makes earlier shader writes
+/// available and visible,
+/// whatever its `access_before` (see [`Tracker::dependency`]). Tests see it
+/// on.
+pub fn global_shader_writes_on() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_GLOBAL_SHADER_WRITES").as_deref() != Ok("0");
+        tracing::info!(on, "vk VICTORY_VK_GLOBAL_SHADER_WRITES (enhanced barriers make earlier shader writes visible)");
+        on
+    })
+}
+
 /// The stages of an enhanced barrier's sync bits. Ray tracing, video and
 /// unknown bits, and `SPLIT` (one half of a split barrier: waited for in
 /// full), are every stage; `NONE` is none.
@@ -459,9 +477,35 @@ impl Tracker {
                     {
                         exec = true;
                     }
+                    let s0 = support(sync_scope(sync_before), a0);
+                    // The console's shader writes reach the coherent L2
+                    // whatever `access_before` says, and an enhanced
+                    // barrier with an access after drops the shader caches
+                    // for it: a later read sees every earlier shader write
+                    // in the sync scope. The title leans on that (main
+                    // 12-12: its exposure histogram is filled by atomics,
+                    // then read after a SHADER_RESOURCE -> UNORDERED_ACCESS
+                    // barrier; as an execution dependency only, the read
+                    // hit stale cached zeros on ~10% of frames, the DLSS
+                    // brightness flash). So such a barrier makes shader
+                    // writes available too (`global_shader_writes_on`), when
+                    // what follows reads and writes in shaders (a UAV): a
+                    // barrier that orders the work already (writes after),
+                    // made a memory dependency. Not for reads after only:
+                    // those were no barrier at all (read to read), and
+                    // making them one cost ~1.7 ms p50 at the house (runs
+                    // 2210/2212 against 2208/2211).
+                    let shader_writes = if global_shader_writes_on()
+                        && a1.contains(A::SHADER_READ | A::SHADER_WRITE)
+                        && s0.intersects(SHADERS)
+                    {
+                        A::SHADER_WRITE
+                    } else {
+                        A::NONE
+                    };
                     (
-                        support(sync_scope(sync_before), a0),
-                        writes(a0),
+                        s0,
+                        writes(a0) | shader_writes,
                         support(sync_scope(sync_after), a1),
                         a1,
                     )
@@ -1593,6 +1637,54 @@ mod tests {
             Tracker::dependency(&[g(BS::COPY, BA::COPY_DEST, BS::COPY, BA::UNORDERED_ACCESS)])
                 .unwrap();
         assert!(ds.contains(S::COPY) && ds.intersects(SHADERS));
+    }
+
+    #[test]
+    fn vk_cpu_enhanced_shader_read_to_uav_makes_shader_writes_visible() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // The exposure histogram (main 12-12): atomics, then a
+        // SHADER_RESOURCE -> UNORDERED_ACCESS barrier, then the read.
+        let (ss, sa, ds, da) = Tracker::dependency(&[g(
+            BS::ALL_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::ALL_SHADING,
+            BA::UNORDERED_ACCESS,
+        )])
+        .unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER));
+        assert!(sa.contains(A::SHADER_WRITE));
+        assert!(ds.contains(S::COMPUTE_SHADER));
+        assert!(da.contains(A::SHADER_READ));
+        // Shader reads -> shader reads: still no barrier (read to read).
+        assert_eq!(
+            Tracker::dependency(&[g(
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            )]),
+            None
+        );
+        // Shader reads -> render target: the target's writes wait for the
+        // reads, nothing to make visible.
+        let (_, sa, ..) = Tracker::dependency(&[g(
+            BS::ALL_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::RENDER_TARGET,
+            BA::RENDER_TARGET,
+        )])
+        .unwrap();
+        assert!(!sa.contains(A::SHADER_WRITE));
+        // A copy before (no shader stage): no shader writes to make visible.
+        let (_, sa, ..) = Tracker::dependency(&[g(
+            BS::COPY,
+            BA::COPY_SOURCE,
+            BS::COPY,
+            BA::COPY_DEST,
+        )])
+        .unwrap();
+        assert!(!sa.contains(A::SHADER_WRITE));
     }
 
     #[test]
