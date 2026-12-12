@@ -14,6 +14,7 @@
 // No console window behind the launcher in a release build.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bar;
 mod bindings;
 mod config;
 mod dlss;

@@ -2667,6 +2667,7 @@ dependencies = [
 name = "victory-launcher"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "eframe",
  "raw-window-handle",
  "rfd",

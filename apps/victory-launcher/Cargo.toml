@@ -29,7 +29,12 @@ rfd = { version = "0.18.0", default-features = false }
 # The window's HWND, for the dark title bar (already in the tree via winit).
 raw-window-handle = "0.6.2"
 # Dark title bar (DWM) and the user's accent colour (registry).
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry"] }
+# Resizable BAR / Above 4G Decoding check (`bar`): the card's PCI memory
+# ranges through Configuration Manager.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Devices_DeviceAndDriverInstallation"] }
+# The same check's driver view: Vulkan's memory heaps (the loader is loaded
+# at run time; no build-time Vulkan SDK).
+ash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

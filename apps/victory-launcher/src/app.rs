@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, RichText};
 
+use crate::bar;
 use crate::bindings;
 use crate::config::{
     self, FpsCap, FpsLimit, PresentMode, Preset, Resolution, Settings, ShaderMode,
@@ -89,6 +90,9 @@ pub struct App {
     /// The folder holding the DLSS files, as of `sdk_checked`.
     sdk: Option<PathBuf>,
     sdk_checked: Option<Instant>,
+    /// The Resizable BAR check's verdict, once its thread has answered.
+    bar: Option<bar::Verdict>,
+    bar_rx: Option<std::sync::mpsc::Receiver<bar::Verdict>>,
 }
 
 impl App {
@@ -128,7 +132,21 @@ impl App {
             dlss_error: None,
             sdk: None,
             sdk_checked: None,
+            bar: None,
+            bar_rx: Some(Self::start_bar_check(&cc.egui_ctx)),
         }
+    }
+
+    /// The Resizable BAR / Above 4G Decoding check, on a thread (it loads
+    /// Vulkan and asks Windows for the card's resources).
+    fn start_bar_check(ctx: &egui::Context) -> std::sync::mpsc::Receiver<bar::Verdict> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(bar::check());
+            ctx.request_repaint();
+        });
+        rx
     }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
@@ -523,6 +541,15 @@ impl App {
 
     /// Takes the children's new lines and notices when they end.
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.bar_rx
+            && let Ok(v) = rx.try_recv()
+        {
+            self.bar_rx = None;
+            if let Some(w) = v.warning() {
+                self.say(Tone::Warning, w);
+            }
+            self.bar = Some(v);
+        }
         let mut lines = Vec::new();
         let mut warm_ended = None;
         if let Some(job) = &mut self.warm {
@@ -812,6 +839,23 @@ impl App {
                     };
                     ui.label(RichText::new(text).small().color(c));
                     ui.add_space(12.0);
+                }
+                // Resizable BAR / Above 4G Decoding (`bar`).
+                if let Some((ok, what)) = self.bar.as_ref().and_then(bar::Verdict::badge) {
+                    let (glyph, c) = if ok {
+                        (icon::CHECK, color::SUCCESS)
+                    } else {
+                        (icon::WARNING, color::CAUTION)
+                    };
+                    let text = if self.theme.icons {
+                        format!("{glyph} {what}")
+                    } else {
+                        what
+                    };
+                    let label = ui.label(RichText::new(text).small().color(c));
+                    if let Some(w) = self.bar.as_ref().and_then(bar::Verdict::warning) {
+                        label.on_hover_text(w);
+                    }
                 }
             });
             Self::divider(ui);
