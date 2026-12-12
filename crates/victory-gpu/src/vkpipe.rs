@@ -855,6 +855,16 @@ fn rect_key_program(vs: &[u8], ps: Option<&[u8]>) -> Vec<u8> {
 /// and its kin) still hits; the emitter has these behaviours built in.
 const LEGACY_OPTIONS_KEY: &str = "extra=19,52,56";
 
+/// [`revision`] without the emitter's options: what `victory warm`'s stamp
+/// (`pipeline::warm_stamp`) compares, with no backend made. The options
+/// part is not: its float controls come from the device
+/// (`emit_spirv::options::module_float_controls`), and `revision` keeps the
+/// first value it is asked for, so asking before the backend would key
+/// every translation wrongly. The stamp's switches and card stand for it.
+pub fn revision_base() -> String {
+    format!("{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12")
+}
+
 /// The translation cache's revision string: [`CONVERTER_REV`], the legacy
 /// options key, then the direct emitter's own revision. Character for character what the
 /// cache was made with (the BDA-records mode's ` bda-rec-v2` segment is gone with the mode).
@@ -862,7 +872,8 @@ fn revision() -> &'static str {
     static REV: OnceLock<String> = OnceLock::new();
     REV.get_or_init(|| {
         format!(
-            "{CONVERTER_REV} {LEGACY_OPTIONS_KEY} direct-spv-v12{}",
+            "{}{}",
+            revision_base(),
             // T3.4 P2/P3/P4 (empty with them off)
             victory_shader::emit_spirv::options::options_key()
         )
