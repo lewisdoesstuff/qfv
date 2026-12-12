@@ -81,6 +81,12 @@ pub fn on_window_close(f: fn()) {
     let _ = ON_CLOSE.set(f);
 }
 
+/// Whether a user close of our window ends the title ([`on_window_close`]
+/// was set): not yet while the splash is up before the title's modules.
+pub(crate) fn close_handled() -> bool {
+    ON_CLOSE.get().is_some()
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,

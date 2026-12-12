@@ -14,7 +14,8 @@
 //! Keys while a step asks for them ([`hint`]): Enter or Esc asks to skip
 //! ([`skip_asked`]). A close while a step before the title holds the window
 //! ([`gate`]) asks to end ([`close_asked`]); after it, a close ends the
-//! title as before (`window::on_window_close`).
+//! title as before (`window::on_window_close`), or the process when the
+//! title's modules are not up yet.
 //!
 //! Off with `VICTORY_SPLASH=0` (the window is then made at the first flip,
 //! as before) and with `VICTORY_WINDOW_HIDDEN=1`. Pattern after Luna's
@@ -233,9 +234,19 @@ pub(crate) fn handle(hwnd: isize, message: u32, wparam: usize) -> Option<isize> 
             SKIP.store(true, Relaxed);
             Some(0)
         }
-        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize && GATE.load(Relaxed) => {
-            CLOSE.store(true, Relaxed);
-            Some(0)
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => {
+            if GATE.load(Relaxed) {
+                CLOSE.store(true, Relaxed);
+                return Some(0);
+            }
+            if !crate::window::close_handled() {
+                // Closed before the title's modules are up: nothing of it
+                // runs yet, and a destroyed window would leave the first
+                // flip without one.
+                std::process::exit(0);
+            }
+            // The title's own close (`window::on_window_close`).
+            None
         }
         _ => None,
     }
