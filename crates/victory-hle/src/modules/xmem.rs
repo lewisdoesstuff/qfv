@@ -590,8 +590,19 @@ impl Section {
     /// `alias`), whole pages, each once while the view lives: a system call
     /// per write was most of the cost of a write through it.
     fn commit_in_alias(&self, alias: usize, to: usize, n: usize) -> bool {
-        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
         let mut committed = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        Self::commit_locked(&mut committed, alias, to, n)
+    }
+
+    /// [`commit_in_alias`](Section::commit_in_alias)'s body, under the
+    /// caller's hold of the committed set.
+    fn commit_locked(
+        committed: &mut std::collections::HashSet<usize>,
+        alias: usize,
+        to: usize,
+        n: usize,
+    ) -> bool {
+        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
         let pages = (first - alias) / PAGE..(last - alias) / PAGE;
         if !pages.clone().all(|p| committed.contains(&p)) {
             if !commit(first, last - first) {
@@ -600,6 +611,26 @@ impl Section {
             committed.extend(pages);
         }
         true
+    }
+
+    /// Wave 28B (`victory_mem::w28b`): [`commit_in_alias`](Section::commit_in_alias)
+    /// of the whole pages `pages` (page numbers in the section) under one
+    /// hold of the lock, in order: `f(k, ok)` for `pages[k]`.
+    fn commit_pages_in_alias(
+        &self,
+        alias: usize,
+        pages: impl Iterator<Item = u32>,
+        mut f: impl FnMut(bool),
+    ) {
+        let mut committed = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        for p in pages {
+            f(Self::commit_locked(
+                &mut committed,
+                alias,
+                alias + p as usize * PAGE,
+                PAGE,
+            ));
+        }
     }
 }
 

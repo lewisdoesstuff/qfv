@@ -717,6 +717,9 @@ struct Inner {
     /// This table's [`crate::w23b::on`] rule for the sequential run-open
     /// (tests; `None`: the process-wide switch, off in unit tests).
     w23b_force: Option<bool>,
+    /// This table's [`crate::w28b::on`] rule for `after_push` (tests;
+    /// `None`: the process-wide switch).
+    w28b_force: Option<bool>,
     /// This table's [`crate::finals::finals_armed`] rule (tests).
     armed_final_force: Option<bool>,
     /// How texture guards follow remaps ([`RemapModes`]).
@@ -1250,6 +1253,7 @@ impl GuardTable {
                 finalized: Vec::new(),
                 keep_force: None,
                 w23b_force: None,
+                w28b_force: None,
                 armed_final_force: None,
                 remap: remap_modes_env(),
                 rest_pages: HashSet::default(),
@@ -1270,6 +1274,12 @@ impl GuardTable {
     /// the process-wide switch is (tests).
     pub fn force_w23b(&self, on: bool) {
         self.lock().w23b_force = Some(on);
+    }
+
+    /// This table's Wave 28B `after_push` ([`crate::w28b`]), whatever the
+    /// process-wide switch is (tests).
+    pub fn force_w28b(&self, on: bool) {
+        self.lock().w28b_force = Some(on);
     }
 
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
@@ -1601,8 +1611,10 @@ impl GuardTable {
             armed_final_force,
             rest_pages,
             rest_ticks,
+            w28b_force,
             ..
         } = &mut *inner;
+        let w28 = w28b_force.unwrap_or_else(crate::w28b::on);
         let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
         let arm_finals = armed_final_force.unwrap_or_else(crate::finals::finals_armed);
         let rest_ticks = *rest_ticks;
@@ -1708,14 +1720,13 @@ impl GuardTable {
         }
 
         // Pushed runs: re-arm the open units (whole units, whatever part of
-        // them the run covered) unless they just turned hot.
-        for r in pushed {
+        // them the run covered) unless they just turned hot. Each run on its
+        // own, in order (`push_run`); Wave 28B finds the page once for the
+        // runs of it that come together.
+        let mut push_run = |g: &mut PageGuard, r: &PhysRange| {
             let mask = unit_mask(r.offset, r.len);
-            let Some(g) = pages.get_mut(&r.page) else {
-                continue;
-            };
             if mask == 0 || g.protect != Protect::WriteGuard {
-                continue;
+                return;
             }
             // Final-pending units this push carries are final now: they
             // stay open and are never hot (`final_class.rs`). A watched
@@ -1756,7 +1767,7 @@ impl GuardTable {
             }
             let mut open = mask & !g.armed & !g.hot & !g.fin.fin;
             if open == 0 {
-                continue;
+                return;
             }
             g.roll(now);
             let mut arm = 0u16;
@@ -1796,6 +1807,32 @@ impl GuardTable {
             if arm != 0 {
                 g.armed |= arm;
                 raw.push((r.page, arm));
+            }
+        };
+        if w28 {
+            let mut reused = 0u64;
+            let mut i = 0;
+            while i < pushed.len() {
+                let page = pushed[i].page;
+                let mut j = i + 1;
+                while j < pushed.len() && pushed[j].page == page {
+                    j += 1;
+                }
+                if let Some(g) = pages.get_mut(&page) {
+                    for r in &pushed[i..j] {
+                        push_run(g, r);
+                    }
+                    reused += (j - i - 1) as u64;
+                }
+                i = j;
+            }
+            crate::w28b::add(true, crate::w28b::C_TABLE_REUSED, reused);
+        } else {
+            for r in pushed {
+                let Some(g) = pages.get_mut(&r.page) else {
+                    continue;
+                };
+                push_run(g, r);
             }
         }
 
@@ -2029,23 +2066,18 @@ impl GuardTable {
         out.clear();
         out.reserve(runs.len());
         let mut inner = self.lock();
-        let Inner { pages, sub, c, .. } = &mut *inner;
-        for slot in runs {
-            let Some(r) = slot else {
-                out.push(false);
-                continue;
-            };
-            if r.run.len == 0 {
-                out.push(false);
-                continue;
-            }
-            if r.partial == u16::MAX {
-                out.push(true);
-                continue;
-            }
-            let g = pages
-                .entry(r.run.page)
-                .or_insert_with(|| PageGuard::new(*sub));
+        let Inner {
+            pages,
+            sub,
+            c,
+            w28b_force,
+            ..
+        } = &mut *inner;
+        // Wave 28B: the page entry found once for the judged runs of it that
+        // come together (each run is still judged on its own, in order).
+        let w28 = w28b_force.unwrap_or_else(crate::w28b::on);
+        let judged = |r: &PrehashedRun| r.run.len != 0 && r.partial != u16::MAX;
+        let judge = |g: &mut PageGuard, r: &PrehashedRun, c: &mut GuardCounters| -> bool {
             g.hashed &= !r.partial;
             let mut differs = r.partial != 0;
             for u in (r.first as usize)..(r.end as usize) {
@@ -2060,7 +2092,37 @@ impl GuardTable {
             if !differs {
                 c.same_value_drops += (r.end - r.first) as u64;
             }
-            out.push(differs);
+            differs
+        };
+        let mut i = 0;
+        while i < runs.len() {
+            let Some(r) = &runs[i] else {
+                out.push(false);
+                i += 1;
+                continue;
+            };
+            i += 1;
+            if r.run.len == 0 {
+                out.push(false);
+                continue;
+            }
+            if r.partial == u16::MAX {
+                out.push(true);
+                continue;
+            }
+            let g = pages
+                .entry(r.run.page)
+                .or_insert_with(|| PageGuard::new(*sub));
+            out.push(judge(g, r, c));
+            if w28 {
+                while let Some(Some(r2)) = runs.get(i)
+                    && r2.run.page == r.run.page
+                    && judged(r2)
+                {
+                    out.push(judge(g, r2, c));
+                    i += 1;
+                }
+            }
         }
     }
 

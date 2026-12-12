@@ -759,6 +759,45 @@ impl PageBytes for XPageBytes {
             }
         }
         let mut bytes: Vec<Option<NonNull<u8>>> = Vec::with_capacity(pages.len());
+        // Wave 28B (`victory_mem::w28b`): each run of pages of one section
+        // checks (and commits) them under one hold of its committed set.
+        if victory_mem::w28b::on() {
+            let mut i = 0;
+            while i < pages.len() {
+                let sid = pages[i].section.0;
+                let mut j = i + 1;
+                while j < pages.len() && pages[j].section.0 == sid {
+                    j += 1;
+                }
+                let resolved = unique_secs
+                    .iter()
+                    .find(|(id, _)| *id == sid)
+                    .and_then(|(_, s)| s.as_ref());
+                match resolved {
+                    Some((section, alias)) => {
+                        let mut k = i;
+                        section.commit_pages_in_alias(
+                            *alias,
+                            pages[i..j].iter().map(|p| p.page),
+                            |ok| {
+                                let at = *alias + pages[k].page as usize * PAGE;
+                                bytes.push(ok.then(|| NonNull::new(at as *mut u8)).flatten());
+                                k += 1;
+                            },
+                        );
+                    }
+                    None => bytes.extend(std::iter::repeat_n(None, j - i)),
+                }
+                i = j;
+            }
+            f(&bytes);
+            bury(
+                unique_secs
+                    .into_iter()
+                    .filter_map(|(_, s)| s.map(|(sec, _)| sec)),
+            );
+            return;
+        }
         let mut cur_idx = 0usize;
         for p in pages {
             let sid = p.section.0;

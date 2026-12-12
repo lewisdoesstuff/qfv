@@ -560,6 +560,18 @@ impl WriteLog {
         self.drain_as(ranges, pages, textures, crate::w23b::on())
     }
 
+    /// Tests: the fast drain with Wave 28B's texture filter as asked.
+    #[cfg(test)]
+    pub(crate) fn drain_fast_as(
+        &self,
+        ranges: &RangeTable,
+        pages: &PageTable,
+        textures: &TextureIndex,
+        w28: bool,
+    ) -> Drained {
+        self.drain_fast(ranges, pages, textures, w28)
+    }
+
     /// [`drain`](Self::drain) by the path asked for (`fast`: Wave 23B's).
     pub fn drain_as(
         &self,
@@ -569,7 +581,7 @@ impl WriteLog {
         fast: bool,
     ) -> Drained {
         if fast {
-            return self.drain_fast(ranges, pages, textures);
+            return self.drain_fast(ranges, pages, textures, crate::w28b::on());
         }
         // One drain at a time; the lock also holds the spare vector.
         let mut spare = relock(&self.drain);
@@ -707,11 +719,17 @@ impl WriteLog {
     /// - a page with one run giving its span as is (no sort);
     /// - the texture look-up keeping the last region's bucket;
     /// - the scratch vectors kept with their capacity between drains.
+    ///
+    /// `w28` (Wave 28B, [`crate::w28b`]): a page's written bytes are listed
+    /// for the texture look-up only at the aliases whose 64 KiB region a
+    /// watched texture touches ([`TextureIndex::any_at`]); the dirty
+    /// textures are the same (the module doc of `w28b`).
     fn drain_fast(
         &self,
         ranges: &RangeTable,
         pages: &PageTable,
         textures: &TextureIndex,
+        w28: bool,
     ) -> Drained {
         let mut spare = relock(&self.drain);
         let t0 = std::time::Instant::now();
@@ -784,6 +802,17 @@ impl WriteLog {
             Some(h.arena)
         };
         let mut alias_start = 0usize;
+        let (mut tex_kept, mut tex_skipped) = (0u64, 0u64);
+        // Wave 28B: an alias whose region no texture touches finds nothing.
+        let wanted = |va: u64, kept: &mut u64, skipped: &mut u64| -> bool {
+            if !w28 || textures.any_at(va) {
+                *kept += 1;
+                true
+            } else {
+                *skipped += 1;
+                false
+            }
+        };
         for (k, &(lo, hi)) in groups.iter().enumerate() {
             let group = &items[lo as usize..hi as usize];
             let alias_end = alias_ends[k] as usize;
@@ -808,12 +837,15 @@ impl WriteLog {
                 // As `drain`: the page's written bytes at every alias.
                 if let [it] = group {
                     for &va in list {
+                        if !wanted(va, &mut tex_kept, &mut tex_skipped) {
+                            continue;
+                        }
                         tex.push(Range {
                             start: va + it.start,
                             end: va + it.end,
                         });
                     }
-                } else {
+                } else if !w28 || list.iter().any(|&va| textures.any_at(va)) {
                     spans.clear();
                     spans.extend(group.iter().map(|it| Range {
                         start: it.start,
@@ -821,11 +853,16 @@ impl WriteLog {
                     }));
                     union_ranges(spans);
                     for &va in list {
+                        if !wanted(va, &mut tex_kept, &mut tex_skipped) {
+                            continue;
+                        }
                         tex.extend(spans.iter().map(|s| Range {
                             start: va + s.start,
                             end: va + s.end,
                         }));
                     }
+                } else {
+                    tex_skipped += list.len() as u64;
                 }
             }
         }
@@ -863,6 +900,13 @@ impl WriteLog {
         drop(sc);
 
         homeless.sort_by_key(|h| h.0); // stable: record order
+        {
+            use crate::w28b::{C_DRAIN_SORT_NS, C_DRAIN_TEX_NS, C_TEX_KEPT, C_TEX_SKIPPED, add};
+            add(w28, C_DRAIN_SORT_NS, (t2 - t1).as_nanos() as u64);
+            add(w28, C_DRAIN_TEX_NS, t2.elapsed().as_nanos() as u64);
+            add(w28, C_TEX_KEPT, tex_kept);
+            add(w28, C_TEX_SKIPPED, tex_skipped);
+        }
         drain_counts(true, [n_items, n_groups, n_tex], [t0, t1, t2]);
         Drained {
             pushes,

@@ -111,6 +111,11 @@ fn sync_switches() {
     if let Some(b) = *W23B.get_or_init(|| bit("VICTORY_VK_W23B_OPT")) {
         victory_mem::w23b::set_on(on(b));
     }
+    // Wave 28B: the release's serial CPU (read per release, drain and arm).
+    static W28B: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(b) = *W28B.get_or_init(|| bit("VICTORY_VK_W28B_REL_OPT")) {
+        victory_mem::w28b::set_on(on(b));
+    }
     // Wave 22A: victory-vk's arena resets (read per reset).
     #[cfg(feature = "vk")]
     {

@@ -267,6 +267,29 @@ pub struct SubmissionPlan {
     pub free: Vec<(PhysPage, Backing)>,
 }
 
+/// Wave 28B: the protections an [`Engine::arm_split`] left to
+/// [`Engine::arm_protect`].
+pub struct ArmOps {
+    ops: Vec<GuardOp>,
+    /// [`crate::w28b::on`] when the arm was split (its counters' side).
+    on: bool,
+}
+
+impl ArmOps {
+    /// Ops to protect as an arm's (tests of a caller's helper).
+    pub fn for_tests(ops: Vec<GuardOp>) -> ArmOps {
+        ArmOps {
+            ops,
+            on: crate::w28b::on(),
+        }
+    }
+
+    /// The page ops to protect.
+    pub fn ops(&self) -> &[GuardOp] {
+        &self.ops
+    }
+}
+
 /// Sets protections on every CPU view of physical pages (xmem in
 /// victory-hle registers it; WP-M7). Called on the submitting thread
 /// (`arm`, `end_submission`), on faulting threads (`on_touch`) and from
@@ -354,9 +377,21 @@ thread_local! {
 /// `VirtualProtect`), counted for the source whose call is under way.
 #[inline]
 pub fn note_os_protects(n: u64) {
+    OS_ON_THREAD.with(|c| c.set(c.get() + n));
     OS_PROTECTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     let s = OS_SOURCE.with(|c| c.get()) as usize;
     OS_BY_SOURCE[s.min(VP_SOURCES)].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    /// OS protection calls made on this thread so far (Wave 28B's per-arm
+    /// count, [`os_protects_now`]).
+    static OS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The OS protection calls this thread has made so far.
+fn os_protects_now() -> u64 {
+    OS_ON_THREAD.with(std::cell::Cell::get)
 }
 
 thread_local! {
@@ -1622,9 +1657,22 @@ impl Engine {
         let t1 = std::time::Instant::now();
         let (ops, hot) = self.guards.after_push(&backed, &plan.push.runs);
         let t2 = std::time::Instant::now();
+        let os0 = os_protects_now();
         protector.protect_as(Vp::Arm, &ops);
         drop(_p);
         let t3 = std::time::Instant::now();
+        {
+            // Wave 28B's counters (`crate::w28b`): an inline arm, either side.
+            use crate::w28b::{
+                C_ARM_INLINE, C_ARM_OPS, C_ARM_OS, C_ARM_TABLE_NS, C_ARM_VP_NS, add,
+            };
+            let on = crate::w28b::on();
+            add(on, C_ARM_INLINE, 1);
+            add(on, C_ARM_OPS, ops.len() as u64);
+            add(on, C_ARM_OS, os_protects_now().saturating_sub(os0));
+            add(on, C_ARM_TABLE_NS, (t2 - t1).as_nanos() as u64);
+            add(on, C_ARM_VP_NS, (t3 - t2).as_nanos() as u64);
+        }
         // Wave 23B's counters (`crate::w23b`): the arm's parts.
         {
             use crate::w23b::{A_CALLS, A_LOCK_NS, A_OPS, A_TABLE_NS, A_VP_NS, ARM, add, side};
@@ -1636,6 +1684,64 @@ impl Engine {
             add(k, A_VP_NS, (t3 - t2).as_nanos() as u64);
         }
         locked(&self.carry).hot = hot;
+    }
+
+    /// Wave 28B ([`crate::w28b`]): [`arm`](Engine::arm)'s table step alone,
+    /// when it may leave its protect to another thread: no page was newly
+    /// backed (`arm` holds those pages' protect shards from before the table
+    /// step to after the protect, so a racing fault never sees the one
+    /// without the other) and a protector is set. Then the guard table is
+    /// updated, the hot units are carried as `arm` carries them, and the
+    /// returned ops are what `arm` would protect: pass them to
+    /// [`arm_protect`](Engine::arm_protect) (any thread) **before any byte
+    /// of this submission is read**. `None`: nothing was done; call `arm`.
+    /// `on`: the side Wave 28B's counters go to (the caller's read of
+    /// [`crate::w28b::on`]).
+    pub fn arm_split(&self, plan: &SubmissionPlan, on: bool) -> Option<ArmOps> {
+        {
+            let carry = locked(&self.carry);
+            if !carry.backed.is_empty() {
+                return None;
+            }
+        }
+        self.protector.get()?;
+        let t1 = std::time::Instant::now();
+        let (ops, hot) = self.guards.after_push(&[], &plan.push.runs);
+        let t2 = std::time::Instant::now();
+        {
+            use crate::w23b::{A_CALLS, A_OPS, A_TABLE_NS, ARM, add, side};
+            let k = &ARM[side(crate::w23b::on())];
+            add(k, A_CALLS, 1);
+            add(k, A_OPS, ops.len() as u64);
+            add(k, A_TABLE_NS, (t2 - t1).as_nanos() as u64);
+        }
+        crate::w28b::add(on, crate::w28b::C_ARM_TABLE_NS, (t2 - t1).as_nanos() as u64);
+        crate::w28b::add(on, crate::w28b::C_ARM_OPS, ops.len() as u64);
+        locked(&self.carry).hot = hot;
+        Some(ArmOps { ops, on })
+    }
+
+    /// Wave 28B: the protect of an [`arm_split`](Engine::arm_split) (on
+    /// any thread; the protector's own locks order it against faults and
+    /// other protects, as when `arm` calls it on the submitting thread).
+    pub fn arm_protect(&self, ops: &ArmOps) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let t2 = std::time::Instant::now();
+        let os0 = os_protects_now();
+        protector.protect_as(Vp::Arm, &ops.ops);
+        let ns = t2.elapsed().as_nanos() as u64;
+        {
+            use crate::w23b::{A_VP_NS, ARM, add, side};
+            add(&ARM[side(crate::w23b::on())], A_VP_NS, ns);
+        }
+        crate::w28b::add(ops.on, crate::w28b::C_ARM_VP_NS, ns);
+        crate::w28b::add(
+            ops.on,
+            crate::w28b::C_ARM_OS,
+            os_protects_now().saturating_sub(os0),
+        );
     }
 
     /// The final class's verifier (`VICTORY_VK_FINAL_CHECK=1`; the backend

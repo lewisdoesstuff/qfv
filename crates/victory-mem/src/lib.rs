@@ -86,6 +86,9 @@ pub mod texidx;
 pub mod w23b;
 #[cfg(all(test, not(loom)))]
 mod w23b_tests;
+pub mod w28b;
+#[cfg(all(test, not(loom)))]
+mod w28b_tests;
 
 pub use budget::{Budget, Headroom, Watermarks};
 pub use copy::{CopyPlan, Refused};
