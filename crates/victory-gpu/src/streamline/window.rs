@@ -12,6 +12,7 @@
 //! stands wait for it ([`wait_open`], called by `xmem`'s allocator); only
 //! with `VICTORY_DLSS=1` is anything here ever used.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -22,9 +23,14 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
-/// The title's window under vk: from 4 GiB (below is kept for its 32-bit
-/// requests) to 2^40, the reach `xmem` gives its reservations.
-pub const TITLE: (usize, usize) = (1 << 32, (1 << 40) - 1);
+/// The title's window to fence around CUDA init: `[4 GiB, 2^37)` (124 GiB,
+/// matching SandBar). Under vk the title's sparse placeholders live in
+/// `[2^34, 2^37)`, and CUDA's fixed 36 GB + 16 GB reservations sit inside
+/// `[4 GiB, 2^37)` (`0xf_0000_0000`, `0x18_0000_0000`). Fencing up to `2^40`
+/// (1 TiB) starves `cuInit(0)` with `CUDA_ERROR_OUT_OF_MEMORY (2)`; fencing
+/// `[4 GiB, 2^37)` forces CUDA cleanly above `2^37` while letting `cuInit`
+/// succeed.
+pub const TITLE: (usize, usize) = (1 << 32, (1 << 37) - 1);
 
 /// The system's allocation granularity, the least alignment of a reservation.
 const GRANULARITY: usize = 64 << 10;
@@ -36,6 +42,23 @@ static FENCED_BY: AtomicU32 = AtomicU32::new(0);
 /// A fence was ever made: only then do title reservations look at [`FENCE`].
 static EVER: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// How many [`OpenGuard`]s this thread currently holds, so `fence_title`
+    /// never self-deadlocks upgrading a read lock on the same thread.
+    static READ_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Guard returned by [`wait_open`], tracking per-thread read-lock depth.
+pub struct OpenGuard {
+    _guard: RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        READ_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 fn current_thread() -> u32 {
     // SAFETY: plain call.
     unsafe { GetCurrentThreadId() }
@@ -45,11 +68,13 @@ fn current_thread() -> u32 {
 /// thread, waits for it and holds it open until the guard goes. `None`
 /// (nothing taken) unless DLSS ever fenced, so a run without it is as
 /// before.
-pub fn wait_open() -> Option<RwLockReadGuard<'static, ()>> {
+pub fn wait_open() -> Option<OpenGuard> {
     if !EVER.load(Relaxed) || FENCED_BY.load(Relaxed) == current_thread() {
         return None;
     }
-    Some(FENCE.read().unwrap_or_else(|e| e.into_inner()))
+    let guard = FENCE.read().unwrap_or_else(|e| e.into_inner());
+    READ_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    Some(OpenGuard { _guard: guard })
 }
 
 /// The regions of `[from, highest]`: (start, length, free).
@@ -106,6 +131,12 @@ pub fn fence_title() -> Option<Fence> {
     if !crate::toggled!("VICTORY_FENCE_DLSS_START", on) {
         return None;
     }
+    if READ_DEPTH.with(Cell::get) > 0 {
+        tracing::warn!(
+            "DLSS: fence_title called while this thread already holds wait_open; skipping fence to avoid self-deadlock"
+        );
+        return None;
+    }
     EVER.store(true, Relaxed);
     let held = FENCE.write().unwrap_or_else(|e| e.into_inner());
     FENCED_BY.store(current_thread(), Relaxed);
@@ -134,7 +165,7 @@ pub fn fence_title() -> Option<Fence> {
     tracing::info!(
         pieces = pieces.len(),
         gb = bytes >> 30,
-        "DLSS: the title's window [4 GiB, 2^40) held, so that CUDA reserves its own room above it (VICTORY_FENCE_DLSS_START=0: not)"
+        "DLSS: the title's window [4 GiB, 2^37) held, so that CUDA reserves its own room above it (VICTORY_FENCE_DLSS_START=0: not)"
     );
     Some(Fence {
         pieces,
