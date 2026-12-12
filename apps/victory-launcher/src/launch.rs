@@ -173,6 +173,11 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     if !s.fps_overlay {
         set(&mut env, "VICTORY_STATS", "0");
     }
+    // The launcher prepares the shaders itself before Play (`prepare_args`);
+    // with that off, the game's own pre-warm gate is off too.
+    if !s.auto_prepare {
+        set(&mut env, "VICTORY_PREWARM", "0");
+    }
     let threads = match s.compile_threads {
         0 => auto_compile_threads(cores),
         n => n,
@@ -234,6 +239,70 @@ pub fn warm_args(s: &Settings, list: &Path, jobs: usize, stop_file: Option<&Path
     }
     push_stop_file(&mut args, stop_file);
     args
+}
+
+/// `victory.exe`'s arguments for "Prepare shaders": every compute
+/// pipeline of the game's archive and the `lists` (the chosen list, then
+/// the runs' own record), in child batches that a driver crash cannot end
+/// and that resume where a stopped one got to (`--all-compute` batches by
+/// default). The first list's core and the compute are the core: "Launch
+/// Now" is offered when they are made.
+pub fn prepare_args(
+    s: &Settings,
+    lists: &[PathBuf],
+    jobs: usize,
+    stop_file: Option<&Path>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "warm".into(),
+        "--force".into(),
+        "--vk".into(),
+        "--all-compute".into(),
+    ];
+    for l in lists {
+        args.push("--list".into());
+        args.push(l.to_string_lossy().into_owned());
+    }
+    args.push("--jobs".into());
+    args.push(jobs.max(1).to_string());
+    if !s.game_dir.trim().is_empty() {
+        args.push("--rpf".into());
+        args.push(
+            Path::new(s.game_dir.trim())
+                .join("shaders.rpf")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    push_stop_file(&mut args, stop_file);
+    args
+}
+
+/// The lists "Prepare shaders" warms: the chosen one if it is a file, then
+/// the runs' own record (`record`) if it is one and another file.
+pub fn prepare_lists(chosen: Option<&Path>, record: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = chosen
+        .filter(|p| p.is_file())
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    if let Some(r) = record.filter(|r| r.is_file())
+        && !out.iter().any(|c| c == r)
+    {
+        out.push(r.to_path_buf());
+    }
+    out
+}
+
+/// `victory.exe`'s arguments for the shader cache's check (`victory warm
+/// --status`): with lists to prepare, a list's core must be warm too.
+pub fn status_args(with_lists: bool) -> Vec<String> {
+    vec![
+        "warm".into(),
+        "--status".into(),
+        "--require".into(),
+        if with_lists { "full" } else { "compute" }.into(),
+    ]
 }
 
 fn push_stop_file(args: &mut Vec<String>, stop_file: Option<&Path>) {
@@ -869,6 +938,86 @@ mod tests {
             Some(Path::new(r"C:\l\w.stop")),
         );
         assert_eq!(&a[a.len() - 2..], ["--stop-file", r"C:\l\w.stop"]);
+    }
+
+    #[test]
+    fn prepare_args_warm_all_compute_and_the_lists() {
+        let mut s = Settings {
+            game_dir: r"D:\Games\Title".into(),
+            ..Settings::default()
+        };
+        let lists = [
+            PathBuf::from(r"C:\vl\p.txt.gz"),
+            PathBuf::from(r"D:\c\vk-warm.txt"),
+        ];
+        let a = prepare_args(&s, &lists, 8, Some(Path::new(r"C:\logs\warm-1.stop")));
+        assert_eq!(
+            a,
+            [
+                "warm",
+                "--force",
+                "--vk",
+                "--all-compute",
+                "--list",
+                r"C:\vl\p.txt.gz",
+                "--list",
+                r"D:\c\vk-warm.txt",
+                "--jobs",
+                "8",
+                "--rpf",
+                r"D:\Games\Title\shaders.rpf",
+                "--stop-file",
+                r"C:\logs\warm-1.stop",
+            ]
+        );
+        // No game folder: the configured archive; no lists: compute only.
+        s.game_dir.clear();
+        let a = prepare_args(&s, &[], 0, None);
+        assert_eq!(
+            a,
+            ["warm", "--force", "--vk", "--all-compute", "--jobs", "1"]
+        );
+    }
+
+    #[test]
+    fn prepare_lists_are_the_chosen_then_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("p.txt");
+        let record = dir.path().join("vk-warm.txt");
+        assert!(prepare_lists(Some(&chosen), Some(&record)).is_empty());
+        std::fs::write(&record, "c\tcompute:0123456789abcdef\n").unwrap();
+        assert_eq!(
+            prepare_lists(Some(&chosen), Some(&record)),
+            [record.clone()]
+        );
+        std::fs::write(&chosen, "c\tcompute:0123456789abcdef\n").unwrap();
+        assert_eq!(
+            prepare_lists(Some(&chosen), Some(&record)),
+            [chosen.clone(), record.clone()]
+        );
+        // The record chosen as the list: once.
+        assert_eq!(
+            prepare_lists(Some(&record), Some(&record)),
+            [record.clone()]
+        );
+        assert_eq!(prepare_lists(None, None), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn the_status_check_asks_what_prepare_makes() {
+        assert_eq!(status_args(true), ["warm", "--status", "--require", "full"]);
+        assert_eq!(
+            status_args(false),
+            ["warm", "--status", "--require", "compute"]
+        );
+    }
+
+    #[test]
+    fn auto_prepare_off_turns_the_games_gate_off_too() {
+        let mut s = Settings::default();
+        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), None);
+        s.auto_prepare = false;
+        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("0"));
     }
 
     #[test]

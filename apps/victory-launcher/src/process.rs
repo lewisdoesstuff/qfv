@@ -74,6 +74,75 @@ pub fn clean(line: &str) -> String {
     out.trim_end_matches('\r').to_owned()
 }
 
+/// `exe` with `args` in `cwd`, with only the switches of `env` (none left
+/// over from the environment the launcher was started in), no console
+/// window and no input.
+fn command(exe: &Path, args: &[String], env: &[(String, String)], cwd: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("VICTORY_")
+        {
+            cmd.env_remove(name);
+        }
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Runs `exe` as [`spawn`] would start it and waits for it, at most
+/// `limit` (then it is ended): its exit code (None if it had none) and
+/// its standard output. For short checks (`victory warm --status`).
+pub fn run_captured(
+    exe: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    limit: Duration,
+) -> std::io::Result<(Option<i32>, String)> {
+    let mut cmd = command(exe, args, env, cwd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let mut out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(o) = out.as_mut() {
+            let _ = o.read_to_string(&mut text);
+        }
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break Some(s);
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = reader.join().unwrap_or_default();
+    match status {
+        Some(s) => Ok((s.code(), text)),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{} did not answer in {} s", exe.display(), limit.as_secs()),
+        )),
+    }
+}
+
 /// Starts `spec`; `notify` is called after each line (to repaint).
 pub fn spawn(spec: &Spec, notify: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Running> {
     if let Some(dir) = spec.log.parent() {
@@ -93,10 +162,7 @@ pub fn spawn(spec: &Spec, notify: Arc<dyn Fn() + Send + Sync>) -> std::io::Resul
     }
     let mut file = std::fs::File::create(&spec.log)?;
     let _ = writeln!(file, "# {} {}", spec.exe.display(), spec.args.join(" "));
-    let mut cmd = Command::new(spec.exe);
-    cmd.args(spec.args)
-        .current_dir(spec.cwd)
-        .stdin(Stdio::null());
+    let mut cmd = command(spec.exe, spec.args, spec.env, spec.cwd);
     match spec.output {
         Output::Pipe => {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -104,25 +170,6 @@ pub fn spawn(spec: &Spec, notify: Arc<dyn Fn() + Send + Sync>) -> std::io::Resul
         Output::File => {
             cmd.stdout(file.try_clone()?).stderr(file.try_clone()?);
         }
-    }
-    // Only the switches chosen here: none left over from the environment
-    // the launcher was started in.
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("VICTORY_")
-        {
-            cmd.env_remove(name);
-        }
-    }
-    for (k, v) in spec.env {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn()?;
     let (tx, rx) = channel();

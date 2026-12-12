@@ -16,6 +16,7 @@
 
 mod bar;
 mod bindings;
+mod cache_check;
 mod config;
 mod dlss;
 mod game_settings;
