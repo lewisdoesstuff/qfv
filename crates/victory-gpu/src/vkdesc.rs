@@ -6534,6 +6534,9 @@ pub(crate) fn w20a_log(reason: &str) {
             freed_forced = h::RELEASED_FORCED.load(Relaxed),
             tic_reuses = h::REUSES.load(Relaxed),
             tics_tracked = h::TICS_NOW.load(Relaxed),
+            w35 = %h::w35_report(),
+            w35_idle_ticks = victory_vk::mem::image_arena::IDLE_TICKS.load(Relaxed),
+            w35_idle_busy = victory_vk::mem::image_arena::IDLE_BUSY.load(Relaxed),
             "vk w24a texture-header hold (VICTORY_VK_W24A_TIC_HOLD): image memory kept until its views' headers are reused"
         );
     }

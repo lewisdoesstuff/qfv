@@ -528,6 +528,13 @@ fn reclaim_cold(
             rv_ring = %crate::list::rv_ring::report(frame),
             class_c_tex = %t32_class_c(engine),
             sub_phases = %take_rel_sub_report(),
+            w35 = %format_args!(
+                "{} held_mb={} idle_ticks={} idle_busy={}",
+                crate::desc::tic_hold::w35_report(),
+                crate::desc::tic_hold::HELD_MB_NOW.load(Ordering::Relaxed),
+                super::image_arena::IDLE_TICKS.load(Ordering::Relaxed),
+                super::image_arena::IDLE_BUSY.load(Ordering::Relaxed),
+            ),
             "vk card memory by allocator"
         );
         tracing::info!(

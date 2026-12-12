@@ -212,6 +212,93 @@ fn quarantine_ms() -> u64 {
     })
 }
 
+/// W35: the device and arena [`idle_tick`] judges ([`register_idle`]).
+type IdleRef = (
+    std::sync::Weak<Device>,
+    std::sync::Weak<std::sync::Mutex<ImageArena>>,
+);
+
+fn idle_ref() -> &'static std::sync::Mutex<Option<IdleRef>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<Option<IdleRef>>> = std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// W35: the backend's device and image arena, for [`idle_tick`].
+pub fn register_idle(dev: &std::sync::Arc<Device>, arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>) {
+    *idle_ref().lock().unwrap_or_else(|e| e.into_inner()) = Some((
+        std::sync::Arc::downgrade(dev),
+        std::sync::Arc::downgrade(arena),
+    ));
+}
+
+/// W35 idle ticks that judged the quarantine, and ones that found the arena
+/// busy (its owner sweeps it then anyway).
+pub static IDLE_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IDLE_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often [`idle_tick`] judges at most.
+const IDLE_TICK_MS: u64 = 250;
+
+/// W35 (`VICTORY_VK_W35_VRAM_FIX`, `desc::tic_hold` "W35"): called at each
+/// flip the card finished (`Submitter::present`'s retire). At most every
+/// [`IDLE_TICK_MS`], without waiting for the arena's lock: reads the card's
+/// budget (the cheap figure), and judges the quarantine ([`ImageArena::
+/// tick`]) with the excess over the low mark when the fill is over the high
+/// mark (`VICTORY_VK_RES_HIGH` / `_LOW`, the residency's marks).
+pub fn idle_tick() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::desc::tic_hold::w35_on() {
+        return;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let next = NEXT_MS.load(Relaxed);
+    if now_ms < next
+        || NEXT_MS
+            .compare_exchange(next, now_ms + IDLE_TICK_MS, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some((dev, arena)) = idle_ref()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(d, a)| Some((d.upgrade()?, a.upgrade()?)))
+    else {
+        return;
+    };
+    let over = if crate::desc::tic_hold::on() {
+        static MARKS: std::sync::OnceLock<victory_mem::Watermarks> = std::sync::OnceLock::new();
+        let marks = MARKS.get_or_init(|| {
+            victory_mem::Watermarks::from_percent(
+                std::env::var("VICTORY_VK_RES_HIGH").ok().as_deref(),
+                std::env::var("VICTORY_VK_RES_LOW").ok().as_deref(),
+            )
+        });
+        over_low(&super::budget_fast(&dev), marks)
+    } else {
+        0
+    };
+    let Ok(mut a) = arena.try_lock() else {
+        IDLE_BUSY.fetch_add(1, Relaxed);
+        return;
+    };
+    IDLE_TICKS.fetch_add(1, Relaxed);
+    a.tick(&dev.device, over);
+}
+
+/// The card's bytes over the low mark when its fill is over the high mark
+/// (0 otherwise, or with no figure).
+fn over_low(b: &victory_mem::Budget, marks: &victory_mem::Watermarks) -> u64 {
+    if b.device_budget == 0 || b.device_fill() <= marks.high {
+        return 0;
+    }
+    let low = (b.device_budget as f64 * marks.low) as u64;
+    b.device_usage.saturating_sub(low)
+}
+
 impl ImageArena {
     pub fn new(block_bytes: u64) -> ImageArena {
         assert!(block_bytes > 0, "ImageArena: zero-byte blocks");
@@ -288,9 +375,11 @@ impl ImageArena {
                 crate::desc::tic_hold::on()
                     && match q.held {
                         Held::Memory(m, bytes) => {
-                            crate::desc::tic_hold::keep(vk::Handle::as_raw(m), bytes)
+                            crate::desc::tic_hold::keep_at(vk::Handle::as_raw(m), bytes, now)
                         }
-                        Held::Image(img) => crate::desc::tic_hold::keep(vk::Handle::as_raw(img), 0),
+                        Held::Image(img) => {
+                            crate::desc::tic_hold::keep_at(vk::Handle::as_raw(img), 0, now)
+                        }
                     }
             };
             if q.stamp.passed(now, frames_now, wait, frames) && !keep() {
@@ -308,6 +397,47 @@ impl ImageArena {
             }
         }
         ready
+    }
+
+    /// W35 (`desc::tic_hold`, "W35"): the quarantine judged without an
+    /// `alloc` or `free` (the title can go minutes without either, at a hold
+    /// screen), with the card's excess over the budget's low mark (`over`,
+    /// bytes; 0 under the high mark) handed to the texture-header hold's
+    /// [`plan`](crate::desc::tic_hold::plan) first. Called by [`idle_tick`].
+    pub fn tick(&mut self, dev: &ash::Device, over: u64) {
+        if self.quarantine.is_empty() {
+            return;
+        }
+        let ready = self.tick_take(std::time::Instant::now(), grace::frames_done(), over);
+        for h in ready {
+            match h {
+                Held::Memory(m, bytes) => release(dev, m, bytes),
+                // SAFETY: as in `sweep_at`: retired at its last epoch, held
+                // since, no work of ours names it.
+                Held::Image(image) => unsafe { dev.destroy_image(image, None) },
+            }
+        }
+    }
+
+    /// `tick` without the driver: the hold's plan, then `take_ready`.
+    fn tick_take(&mut self, now: std::time::Instant, frames_now: u64, over: u64) -> Vec<Held> {
+        if crate::desc::tic_hold::on() {
+            let keys: Vec<u64> = self
+                .quarantine
+                .iter()
+                .map(|q| match q.held {
+                    Held::Memory(m, _) => vk::Handle::as_raw(m),
+                    Held::Image(img) => vk::Handle::as_raw(img),
+                })
+                .collect();
+            crate::desc::tic_hold::plan(&keys, over, now);
+        }
+        self.take_ready(
+            now,
+            frames_now,
+            std::time::Duration::from_millis(quarantine_ms()),
+            grace::quarantine_frames(),
+        )
     }
 
     /// Puts `held` in the quarantine from now.
@@ -1430,6 +1560,102 @@ mod tests {
             arena.take_ready(s(5), 1000, wait, 0),
             vec![super::Held::Image(vk::Image::from_raw(7))]
         );
+    }
+
+    /// W35, the 12-12 intro -> prologue stuck state (16.1 GB used of a 14.8
+    /// GB budget, 1.85 GB of dead image memory held by the texture-header
+    /// hold, no texture made or released for minutes): with no `alloc` or
+    /// `free`, the idle tick judges the quarantine. Under pressure, memory
+    /// held 30 s past its quarantine goes; memory still in its quarantine
+    /// (time or frames), or held less than that, stays whatever the
+    /// pressure; with no pressure, memory goes once its indices are reused
+    /// past the margin, as before.
+    #[test]
+    fn vk_cpu_w35_idle_tick_frees_held_memory_with_no_alloc_or_free() {
+        use crate::desc::tic_hold as h;
+        use std::time::Duration;
+        let _g = h::test_guard();
+        h::reset_for_tests();
+        h::set_enabled_for_tests(true);
+        let mut arena = ImageArena::new(16 << 20);
+        let size = dedicated_min().max(8 << 20);
+        let (m1, m2) = (
+            vk::DeviceMemory::from_raw(0x35_0000_0001),
+            vk::DeviceMemory::from_raw(0x35_0000_0002),
+        );
+        let mut next = [m2, m1].to_vec();
+        let mut alloc = |a: &mut ImageArena| {
+            let p = a
+                .alloc_with(0, size, 4096, |_, _| Ok(next.pop().unwrap()))
+                .unwrap();
+            a.give_place(p).expect("a dedicated place gives its memory")
+        };
+        let (g1, g2) = (alloc(&mut arena), alloc(&mut arena));
+        assert_eq!((g1.0, g2.0), (m1, m2));
+        let t0 = std::time::Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // Two retired textures' views (indices 0x501, 0x502) went at t0;
+        // their images lived in m1 and m2.
+        for (k, img, view, tic) in [(m1, 0x35_11u64, 0x35_21u64, 0x501u64), (m2, 0x35_12, 0x35_22, 0x502)] {
+            h::leaving(vk::ImageView::from_raw(view), vk::Image::from_raw(img), Some(tic));
+            h::destroyed_at(vk::ImageView::from_raw(view), s(0));
+            h::lived_in(k.as_raw(), vk::Image::from_raw(img));
+        }
+        // m1 let go at t0 (frame 1000), m2 at 28 s (frame 2000).
+        for (m, at, f) in [(m1, 0, 1000), (m2, 28_000, 2000)] {
+            arena.quarantine.push(super::Quarantined {
+                held: super::Held::Memory(m, size),
+                stamp: super::grace::Stamp::at(s(at), f),
+                gated: false,
+            });
+        }
+        let gb = 1u64 << 30;
+        // 10 s, no pressure: m1 is past its quarantine and held (its index
+        // is not reused); m2 is in its quarantine.
+        assert!(arena.tick_take(s(10_000), 1100, 0).is_empty());
+        assert!(h::held_for_tests(m1.as_raw()).0);
+        // 30 s, 1 GB over the low mark: m1 held 20 s (under the 30 s
+        // floor), m2 still in its quarantine: nothing goes.
+        assert!(arena.tick_take(s(30_000), 2010, gb).is_empty());
+        // 41 s: m1 held 31 s goes for the budget. m2's time is up but its
+        // frames are not (2010 < 2030): held by the gate, whatever the
+        // pressure.
+        assert_eq!(
+            arena.tick_take(s(41_000), 2010, gb),
+            vec![super::Held::Memory(m1, size)]
+        );
+        assert_eq!(arena.quarantine.len(), 1);
+        // The frames pass: m2 is held now (its index not reused), and young.
+        assert!(arena.tick_take(s(41_500), 2030, gb).is_empty());
+        assert_eq!(h::held_for_tests(m2.as_raw()), (true, size));
+        // No pressure; m2's index is reused at 42 s; 30 s later it goes.
+        h::born_at(0x502, s(42_000));
+        assert!(arena.tick_take(s(60_000), 3000, 0).is_empty());
+        assert_eq!(
+            arena.tick_take(s(72_500), 3000, 0),
+            vec![super::Held::Memory(m2, size)]
+        );
+        assert!(arena.quarantine.is_empty());
+        assert_eq!(arena.counters().0, 0, "both blocks went back");
+        assert_eq!(h::held_for_tests(m2.as_raw()), (false, 0));
+        h::set_enabled_for_tests(false);
+        h::reset_for_tests();
+    }
+
+    /// W35's excess: over the high mark only, measured to the low mark (the
+    /// 12-12 log: 16,097 MB of 14,839 MB at 90/84 %).
+    #[test]
+    fn vk_cpu_w35_over_low_is_the_excess_over_the_low_mark() {
+        let marks = victory_mem::Watermarks::DEFAULT;
+        let b = |usage_mb: u64, budget_mb: u64| victory_mem::Budget {
+            device_usage: usage_mb << 20,
+            device_budget: budget_mb << 20,
+            ..Default::default()
+        };
+        let over = super::over_low(&b(16_097, 14_839), &marks) >> 20;
+        assert!((3_630..=3_635).contains(&over), "{over}");
+        assert_eq!(super::over_low(&b(13_000, 14_839), &marks), 0, "under the high mark");
+        assert_eq!(super::over_low(&b(13_000, 0), &marks), 0, "no figure");
     }
 
     /// vk-fix-early-world-lost on the card: a dedicated block's memory and a
