@@ -686,6 +686,13 @@ static RETRIES: AtomicU64 = AtomicU64::new(0);
 /// Uses of a handle with no image yet ([`texture`]).
 static NULLS: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of streamed texture levels the title has had read into our memory
+/// so far (`read_mb` of the periodic line, exact): the stats overlay's `TEX`
+/// rate is the difference of two looks. One load.
+pub(crate) fn read_bytes_total() -> u64 {
+    READ_BYTES.load(Relaxed)
+}
+
 // ---- where the time goes ------------------------------------------------------
 
 macro_rules! spots {

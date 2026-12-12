@@ -79,6 +79,9 @@ pub(crate) fn glyph(c: char) -> [u8; 7] {
         '/' => [
             0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000,
         ],
+        '>' => [
+            0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000,
+        ],
         '(' => [
             0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
         ],
@@ -153,7 +156,7 @@ mod tests {
 
     #[test]
     fn rows_are_five_dots_wide_and_the_status_dot_is_round() {
-        for c in ('A'..='Z').chain("0123456789.%/:-+_()".chars()) {
+        for c in ('A'..='Z').chain("0123456789.%/:-+_()>".chars()) {
             assert!(glyph(c).iter().all(|&r| r < 32), "{c}");
         }
         assert!(DOT.iter().all(|&r| r < 32));
