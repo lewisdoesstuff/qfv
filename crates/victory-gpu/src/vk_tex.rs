@@ -375,7 +375,22 @@ pub(crate) fn texture_desc(
         && victory_decode::format::STAND_INS
             .iter()
             .any(|&(f, to)| f == victory_decode::format::pc_format(desc.format) && to == dxgi);
-    let why = if !s.addressable || stood_in {
+    // Main 12-12 (a crash in the detile of a 128x1 texture at
+    // 0x10000000b, read 64 KiB past a small class A block into reserved
+    // memory): the card takes a texture's base in 256-byte units, so a base
+    // off that grid is no texture the title's memory holds (0x100000001,
+    // 0x100000008 in the same run): nothing is read for it.
+    let off_grid = address % 256 != 0;
+    if off_grid {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                "vk: a texture whose base is off the card's 256-byte grid: made without a source, nothing read"
+            );
+        }
+    }
+    let why = if !s.addressable || stood_in || off_grid {
         Some(NoSource::NotAddressable)
     } else if s.planes > 1 {
         Some(NoSource::Planes)
