@@ -81,6 +81,10 @@ pub(crate) mod bindless;
 #[path = "vkdesc_slot_audit.rs"]
 mod slot_audit;
 
+/// Wave 31: the page sync's scan (`VICTORY_VK_W31_DESC_OPT`).
+#[path = "vkdesc_w31.rs"]
+pub(crate) mod w31;
+
 /// B4's 10 s line and CHECK pass (nothing with the card path off), and
 /// T3.1's (nothing with `VICTORY_VK_BINDLESS_VIEWS` off).
 pub(crate) fn gpu_log_10s() {
@@ -1221,6 +1225,10 @@ pub(crate) fn sync_page_fast(
     let Some(b) = active() else {
         return (0, 0);
     };
+    // Wave 31: the switch's state for this page, and the page's cycles by
+    // it (the 10 s line's per-variant cost).
+    let w31_t0 = tsc();
+    let w31_want = w31::on();
     let cyc_on = sync_cyc_on();
     let page_t0 = if cyc_on { tsc() } else { 0 };
     let samplers = heap.samplers();
@@ -1312,7 +1320,84 @@ pub(crate) fn sync_page_fast(
     if cyc_on {
         m.page[m.variant][2] = tsc().wrapping_sub(page_t0);
     }
-    'records: for index in indices {
+    // Wave 31: the page's unchanged, empty and lazy records first, in one
+    // tight pass ([`w31::scan`]); the loop below runs over the others only.
+    // Views of the CPU path (B4's card path and the split's timers: as
+    // before).
+    let mut w31_list = [const { std::mem::MaybeUninit::<u32>::uninit() }; w31::LIST];
+    let w31_scan = if w31_want && !samplers && !timed && card.is_none() {
+        let t_scan = if cyc_on { tsc() } else { 0 };
+        let s = w31::scan(
+            t,
+            page_bytes,
+            from,
+            start,
+            step,
+            indices.clone(),
+            resid,
+            frame,
+            lazy_not_ours,
+            &mut w31_list,
+        );
+        if let Some(s) = s {
+            unch_n += s.unch + s.empty + s.lazy;
+            m.paths[P_UNCH] += s.unch;
+            m.paths[P_EMPTY] += s.empty;
+            m.paths[P_LAZY] += s.lazy;
+            if cyc_on {
+                // The pass's cycles, shared out by its records.
+                let cyc = tsc().wrapping_sub(t_scan);
+                let done = s.unch + s.empty + s.lazy;
+                for (p, n) in [(P_UNCH, s.unch), (P_EMPTY, s.empty), (P_LAZY, s.lazy)] {
+                    m.cyc[m.variant][p] += cyc * n / done.max(1);
+                    m.cyc_n[m.variant][p] += n;
+                }
+            }
+            // The metas are read; the listed slots' shadow lines are
+            // prefetched `w31::SHADOW_AHEAD` listed records ahead.
+            meta_pf = meta_end;
+            shadow_pf = true;
+            if heap_pf {
+                for k in 0..s.n.min(w31::SHADOW_AHEAD) {
+                    // SAFETY: the scan wrote the first `s.n` entries.
+                    let slot = unsafe { w31_list[k].assume_init() };
+                    b.heap.prefetch_slot(slot);
+                    if side_pf {
+                        prefetch_side(b, slot);
+                    }
+                }
+            }
+        }
+        s
+    } else {
+        None
+    };
+    let w31_n = w31_scan.map(|s| s.n);
+    let rounds = w31_n.unwrap_or((indices.end - indices.start) as usize);
+    'records: for round in 0..rounds {
+        let index = match w31_n {
+            // SAFETY: the scan wrote the first `n` entries.
+            Some(n) => {
+                let k = round + w31::SHADOW_AHEAD;
+                if heap_pf && k < n {
+                    // SAFETY: as above (`k < n`).
+                    let ahead = unsafe { w31_list[k].assume_init() };
+                    b.heap.prefetch_slot(ahead);
+                    if side_pf {
+                        prefetch_side(b, ahead);
+                    }
+                }
+                if pf_ahead != 0 && round + (pf_ahead as usize) < n {
+                    // SAFETY: as above.
+                    let ahead =
+                        u64::from(unsafe { w31_list[round + pf_ahead as usize].assume_init() });
+                    prefetch_listed(t, page_bytes, from, start + ahead * step, ahead, xlat2_tex);
+                }
+                // SAFETY: `round < n`.
+                u64::from(unsafe { w31_list[round].assume_init() })
+            }
+            None => indices.start + round as u64,
+        };
         if cyc_on {
             m.t0 = tsc();
         }
@@ -1326,7 +1411,7 @@ pub(crate) fn sync_page_fast(
             }
             meta_pf += META_PER_LINE;
         }
-        if pf_ahead != 0 && index + pf_ahead < pf_end {
+        if pf_ahead != 0 && w31_n.is_none() && index + pf_ahead < pf_end {
             prefetch_ahead(
                 t,
                 page_bytes,
@@ -1763,6 +1848,32 @@ pub(crate) fn sync_page_fast(
     if refused_n != 0 {
         count(REFUSED, refused_n);
     }
+    let cyc = tsc().wrapping_sub(w31_t0);
+    let slots = unch_n + chg_n;
+    match w31_scan {
+        Some(s) => w31::add(&[
+            (w31::PAGES_ON, 1),
+            (w31::CYC_ON, cyc),
+            (w31::SLOTS_ON, slots),
+            (w31::UNCH, s.unch),
+            (w31::EMPTY, s.empty),
+            (w31::LAZY, s.lazy),
+            (w31::LISTED, s.n as u64),
+            (w31::USES, s.uses),
+            (w31::USE_REPEATS, s.use_repeats),
+        ]),
+        None if w31_want => w31::add(&[
+            (w31::PAGES_ON, 1),
+            (w31::CYC_ON, cyc),
+            (w31::SLOTS_ON, slots),
+            (w31::FALLBACK, 1),
+        ]),
+        None => w31::add(&[
+            (w31::PAGES_OFF, 1),
+            (w31::CYC_OFF, cyc),
+            (w31::SLOTS_OFF, slots),
+        ]),
+    }
     (unch_n, chg_n)
 }
 
@@ -2031,6 +2142,41 @@ fn prefetch_ahead(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index:
             // An image slot asks the texture cache first; the others the
             // buffer one.
             if tex && matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2) {
+                XLAT2_TEX.prefetch(at, key);
+            } else {
+                XLAT2.prefetch(at, key);
+            }
+            crate::descriptor::prefetch_live(i);
+        }
+        Some(at @ xlat2::At::Hashed) => {
+            XLAT2.prefetch(at, crate::descriptor::record_key(words));
+        }
+        None => {}
+    }
+}
+
+/// Wave 31: [`prefetch_ahead`] of a record the scan listed ([`w31::scan`]):
+/// it is known not to be the one seen there, so its meta's `seen` is not
+/// read and its words are not hashed again.
+#[inline(always)]
+fn prefetch_listed(t: &Table, page_bytes: &[u8], from: usize, handle: u64, index: u64, tex: bool) {
+    let Some(off) = (handle as usize).checked_sub(from) else {
+        return;
+    };
+    let Some(words) = page_bytes.get(off..off + 12).and_then(words_of) else {
+        return;
+    };
+    if words[0] != crate::descriptor::VIEW_TAG {
+        return;
+    }
+    match xlat2_at(words) {
+        Some(at @ xlat2::At::Dense(i)) => {
+            let key = crate::descriptor::record_key(words);
+            let image = tex
+                && t.slots
+                    .get(index as usize)
+                    .is_some_and(|meta| matches!(meta.kind.load(Relaxed) & 0x07, 1 | 2));
+            if image {
                 XLAT2_TEX.prefetch(at, key);
             } else {
                 XLAT2.prefetch(at, key);

@@ -1199,6 +1199,11 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                     ),
                     "vk w27a sync (10 s)"
                 );
+                // Wave 31: the page sync's scan, its cost a page by the
+                // switch's state, and the heap's untag filter.
+                if let Some(line) = crate::vkdesc::w31::line() {
+                    tracing::info!("vk w31 desc (10 s) {line}");
+                }
                 // Wave 28A: the recorders' set-2 records (summed at each
                 // recording's end) and the stage binds that took the plan.
                 {
@@ -1327,7 +1332,26 @@ fn sync_pages(pages: &[SyncPage]) {
     // vk-desc-micro-opt: one write-combined batch over the run's pages
     // (`VICTORY_VK_DESC_WC_RUN`), settled when this returns.
     let _wc_run = crate::vkdesc::wc_run();
-    let mut stack_buf = [0u8; crate::watch::PAGE];
+    // Wave 31 (`VICTORY_VK_W31_DESC_OPT`): the page buffer is this thread's,
+    // kept from call to call, not 4 KiB zeroed on the stack each call (WPR
+    // 2160: ~5% of the page sync's time was that `memset`, its lines cold).
+    // Every page's bytes are read into it before they are used.
+    let w31 = crate::vkdesc::w31::on();
+    victory_vk::desc::heap::set_w31(w31);
+    let mut kept = if w31 {
+        SYNC_BUF.try_with(std::cell::Cell::take).ok().flatten()
+    } else {
+        None
+    };
+    let mut zeroed;
+    let stack_buf: &mut [u8; crate::watch::PAGE] = match kept.as_deref_mut() {
+        Some(b) => b,
+        None if w31 => kept.insert(Box::new([0u8; crate::watch::PAGE])),
+        None => {
+            zeroed = [0u8; crate::watch::PAGE];
+            &mut zeroed
+        }
+    };
     let mut heap_buf: Vec<u8> = Vec::new();
     let mut snap = crate::vkdesc::addr_snapshot();
     let (mut read_ns, mut unch_ns, mut chg_ns, mut unch_n, mut chg_n) =
@@ -1456,6 +1480,17 @@ fn sync_pages(pages: &[SyncPage]) {
     SYNC_PAGE_SPLIT[2].fetch_add(chg_ns, Relaxed);
     SYNC_PAGE_SPLIT[3].fetch_add(unch_n, Relaxed);
     SYNC_PAGE_SPLIT[4].fetch_add(chg_n, Relaxed);
+    // Wave 31: the buffer back for this thread's next run.
+    if kept.is_some() {
+        let _ = SYNC_BUF.try_with(|c| c.set(kept));
+    }
+}
+
+#[cfg(all(windows, feature = "vk"))]
+std::thread_local! {
+    /// Wave 31: this thread's [`sync_pages`] page buffer between runs.
+    static SYNC_BUF: std::cell::Cell<Option<Box<[u8; crate::watch::PAGE]>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// B1 (Neon 12-03): a heap range a sync could not read, kept for the next
