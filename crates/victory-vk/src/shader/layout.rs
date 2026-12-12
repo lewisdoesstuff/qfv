@@ -93,6 +93,37 @@ pub struct RootLayout {
     /// index, with robustBufferAccess2 (zeros past the view's end). Its push
     /// slot stays (unused by the program). Clear bits stay device addresses.
     pub bounded: u32,
+    /// Wave 30 (`VICTORY_VK_W30_BDA_ROOTS`): bit `i` set = root view `i` (an
+    /// SRV or UAV, not bounded) is the title's and is read through its push
+    /// slot's device address with a room check in the SPIR-V: the stage's
+    /// part ends with one room word per such view (the view's length in
+    /// 32-bit words, `min(range, maxStorageBufferRange) / 4`; 0 = null) and
+    /// then the 64-bit **sink** address ([`Self::rooms_at`],
+    /// [`Self::sink_at`]). An access past the room goes to the sink (a
+    /// load gives 0, a store or atomic is dropped), as robustBufferAccess2
+    /// does for a bounded descriptor (D3), with no set-2 record per draw.
+    /// The stage stays robust ([`Self::robust`]) for its heap SSBOs.
+    pub bda_rooms: u32,
+}
+
+/// Wave 30: `VICTORY_VK_W30_BDA_ROOTS` (startup switch, default `0`): `1`
+/// reads every title root SRV/UAV through its device address with a room
+/// check ([`RootLayout::bda_rooms`]) instead of a bounded set-2 descriptor
+/// (D3); `2` does so for root SRVs only (root UAVs stay bounded). `0`: as
+/// before (the cache keys are unchanged).
+pub fn w30_bda_roots() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_VK_W30_BDA_ROOTS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        }
+    })
 }
 
 /// The set of bounded root views (D3): one storage-buffer binding per root
@@ -134,11 +165,63 @@ impl RootLayout {
         root
     }
 
-    /// Whether the stage reads a bounded root view: it is made robust
-    /// (`VK_EXT_pipeline_robustness`, storage buffers), every other stage
-    /// has robustness disabled.
+    /// Wave 30: moves the bounded root views `mode` names
+    /// ([`w30_bda_roots`]: 1 every one, 2 the SRVs) to [`Self::bda_rooms`].
+    /// Mode 0 (or no bounded view) changes nothing.
+    pub fn use_bda_rooms(&mut self, mode: u32) {
+        if mode == 0 {
+            return;
+        }
+        let moved = self
+            .root_views
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(_, k))| {
+                i < 32
+                    && self.bounded & (1 << i) != 0
+                    && (k == RootViewKind::Srv || (mode == 1 && k == RootViewKind::Uav))
+            })
+            .fold(0u32, |m, (i, _)| m | 1 << i);
+        self.bounded &= !moved;
+        self.bda_rooms |= moved;
+    }
+
+    /// Whether the stage reads a title root SRV/UAV (bounded, or with a
+    /// room check): it is made robust (`VK_EXT_pipeline_robustness`,
+    /// storage buffers), every other stage has robustness disabled.
     pub fn robust(&self) -> bool {
-        self.bounded_views() != 0
+        self.bounded_views() != 0 || self.room_views() != 0
+    }
+
+    /// Wave 30: `bda_rooms` with only the bits of SRV/UAV root views that
+    /// exist and are not bounded.
+    pub fn room_views(&self) -> u32 {
+        if self.bda_rooms == 0 {
+            return 0;
+        }
+        self.root_views
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(_, k))| {
+                k != RootViewKind::Cbv
+                    && i < 32
+                    && self.bda_rooms & (1 << i) != 0
+                    && self.bounded & (1 << i) == 0
+            })
+            .fold(0, |m, (i, _)| m | 1 << i)
+    }
+
+    /// Wave 30: byte offset (from `push_base`) of the first room word: after
+    /// the addresses, the user data and the static base word.
+    pub fn rooms_at(&self) -> u32 {
+        self.root_views.len() as u32 * 8 + self.root_constant_words() * 4
+    }
+
+    /// Wave 30: byte offset (from `push_base`) of the sink address, after
+    /// the room words; `None` without room-checked views.
+    pub fn sink_at(&self) -> Option<u32> {
+        let n = self.room_views().count_ones();
+        (n != 0).then(|| self.rooms_at() + n * 4)
     }
 
     /// `bounded` with only the bits of SRV/UAV root views that exist.
@@ -153,9 +236,13 @@ impl RootLayout {
     }
 
     /// Bytes of this stage's part of the push block (from `push_base`):
-    /// addresses, user data, then the static base word if any.
+    /// addresses, user data, then the static base word if any, then (Wave
+    /// 30) the room words and the sink address.
     pub fn push_bytes(&self) -> u32 {
-        self.root_views.len() as u32 * 8 + self.root_constant_words() * 4
+        match self.sink_at() {
+            Some(sink) => sink + 8,
+            None => self.root_views.len() as u32 * 8 + self.root_constant_words() * 4,
+        }
     }
 
     /// The root constants of the stage's part: the user data, plus the
@@ -181,6 +268,7 @@ impl RootLayout {
             push_base,
             static_samplers,
             bounded,
+            bda_rooms,
         } = self;
         // /2: push padding and static samplers in the sampler heap (task 2).
         // /3: bounded root views (D3).
@@ -205,6 +293,12 @@ impl RootLayout {
             put(slot);
         }
         put(*bounded);
+        // Wave 30: only when set, so a layout without room-checked views
+        // keys exactly as before (the warm cache stays valid).
+        if *bda_rooms != 0 {
+            out.extend_from_slice(b"W30rooms");
+            out.extend_from_slice(&bda_rooms.to_le_bytes());
+        }
         out
     }
 }
@@ -366,6 +460,7 @@ mod tests {
             push_base: 16,
             static_samplers: vec![(0, 2040), (5, 2047)],
             bounded: 0,
+            bda_rooms: 0,
         };
         // The base word follows the user data and is counted in the stage's part.
         assert_eq!(root.root_constant_words(), 4);
@@ -382,5 +477,44 @@ mod tests {
         // cache stays valid across the dxil-spirv removal).
         let k = RootLayout::default().key_bytes();
         assert!(k.starts_with(b"RootLayout/6"));
+    }
+
+    #[test]
+    fn vk_cpu_w30_rooms_move_bounded_views_and_extend_the_part() {
+        // Wave 30: mode 1 moves every bounded SRV/UAV to the room check, mode
+        // 2 the SRVs only; the part grows by a room word a view and the sink.
+        let d3 = RootLayout::for_title(&[2, 0], &[1, 3], &[0], 2, true);
+        // Views: (0 Cbv) (0 Uav) (1 Srv) (2 Cbv) (3 Srv).
+        assert_eq!(d3.bounded, 0b10110);
+        let mut all = d3.clone();
+        all.use_bda_rooms(1);
+        assert_eq!((all.bounded, all.bda_rooms), (0, 0b10110));
+        assert_eq!(all.bounded_views(), 0);
+        assert_eq!(all.room_views(), 0b10110);
+        assert!(all.robust(), "heap SSBOs keep their robustness");
+        assert_eq!(all.rooms_at(), 5 * 8 + 2 * 4);
+        assert_eq!(all.sink_at(), Some(5 * 8 + 2 * 4 + 3 * 4));
+        assert_eq!(all.push_bytes(), 5 * 8 + 2 * 4 + 3 * 4 + 8);
+        let mut srvs = d3.clone();
+        srvs.use_bda_rooms(2);
+        assert_eq!((srvs.bounded, srvs.bda_rooms), (0b00010, 0b10100));
+        assert_eq!(srvs.push_bytes(), 5 * 8 + 2 * 4 + 2 * 4 + 8);
+        // Mode 0 and a CBV-only layout: nothing moves, the key is as before.
+        let mut off = d3.clone();
+        off.use_bda_rooms(0);
+        assert_eq!(off, d3);
+        assert_eq!(off.key_bytes(), d3.key_bytes());
+        let mut cbv = RootLayout::for_title(&[0], &[], &[], 1, true);
+        let before = cbv.key_bytes();
+        cbv.use_bda_rooms(1);
+        assert_eq!(cbv.key_bytes(), before, "no room view, the same key");
+        assert_eq!(cbv.sink_at(), None);
+        // A room view changes the key.
+        assert_ne!(all.key_bytes(), d3.key_bytes());
+        assert_ne!(all.key_bytes(), srvs.key_bytes());
+        // The static base word comes before the rooms.
+        let mut s = all.clone();
+        s.static_samplers = vec![(0, 7)];
+        assert_eq!(s.rooms_at(), 5 * 8 + 3 * 4);
     }
 }

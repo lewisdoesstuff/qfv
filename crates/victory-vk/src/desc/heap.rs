@@ -211,7 +211,16 @@ pub struct RootViewLayout {
     /// Wave 28A: binding offsets rise with the binding number (checked
     /// when the layout is made, not assumed): [`Self::span`]'s shortcut.
     pub ordered: bool,
+    /// Wave 30: the device address of the sink, a small card buffer that a
+    /// room-checked root view's accesses past its room go to
+    /// (`RootLayout::bda_rooms`; never read for a result). 0: none was made
+    /// (no stage is then translated with room-checked views).
+    pub sink: vk::DeviceAddress,
 }
+
+/// Wave 30: bytes of the sink ([`RootViewLayout::sink`]): one access of up to
+/// 16 bytes at its start, with room to spare.
+pub const ROOT_VIEW_SINK_BYTES: u64 = 256;
 
 /// Wave 28A (`VICTORY_VK_W28A_REC_OPT`): a bounded root view's storage
 /// descriptor packed directly (the heap's verified `FastBufDesc` packing),
@@ -465,6 +474,8 @@ impl RootViewLayout {
 pub struct RootViewSet {
     pub set_layout: vk::DescriptorSetLayout,
     pub layout: RootViewLayout,
+    /// Wave 30: the sink's buffer ([`RootViewLayout::sink`]).
+    sink: Option<crate::device::Buf>,
 }
 
 impl RootViewSet {
@@ -508,7 +519,25 @@ impl RootViewSet {
             }
         }
         layout.ordered = layout.offsets.windows(2).all(|w| w[0] < w[1]);
-        Ok(RootViewSet { set_layout, layout })
+        // Wave 30: the sink (256 bytes of card memory; without it no stage is
+        // translated with room-checked root views).
+        let sink = match dev.buffer(
+            ROOT_VIEW_SINK_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(error = %e, "vk W30: no root-view sink; root views stay bounded");
+                None
+            }
+        };
+        layout.sink = sink.as_ref().map_or(0, |b| b.address);
+        Ok(RootViewSet {
+            set_layout,
+            layout,
+            sink,
+        })
     }
 
     pub fn destroy(self, dev: &Device) {
@@ -518,6 +547,9 @@ impl RootViewSet {
             dev.device
                 .destroy_descriptor_set_layout(self.set_layout, None)
         };
+        if let Some(b) = &self.sink {
+            dev.free(b);
+        }
     }
 }
 

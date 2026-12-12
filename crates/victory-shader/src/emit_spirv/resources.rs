@@ -550,11 +550,18 @@ fn create_handle_from_binding(ctx: &mut EmitCtx<'_>, inst_v: V, args: &[V]) -> R
             let bounded = push_slot < 32
                 && (ctx.layout.bounded >> push_slot) & 1 != 0
                 && kind != SpirvRootViewKind::Cbv;
+            // Wave 30: an SRV/UAV read through its address with a room check.
+            let room_at = if bounded {
+                None
+            } else {
+                ctx.layout.room_at(push_slot)
+            };
             HandleKind::RootView {
                 reg,
                 kind,
                 push_slot,
                 bounded,
+                room_at,
             }
         }
         _ => {
@@ -830,6 +837,21 @@ enum Access {
     },
     /// 64-bit device address of the first word.
     Bda { addr0: u32, wide: bool },
+    /// Wave 30: a room-checked root view. `addr0` is the first word's device address,
+    /// `idx0` its index (`byte >> 2`, or `>> 3` for the 64-bit view, as a bounded
+    /// view's), `len` the view's length in those units (the room word, halved for the
+    /// 64-bit view) and `sink` the stage's sink address: word `idx0 + delta` is reached
+    /// at its own address when `idx0 + delta < len`, else at the sink (a load then gives
+    /// 0, a store or atomic lands in the sink), as robustBufferAccess2 treats a bounded
+    /// descriptor (D3). No access ever reaches past the room, a null view (room 0)
+    /// included.
+    BdaRoom {
+        addr0: u32,
+        idx0: u32,
+        len: u32,
+        sink: u32,
+        wide: bool,
+    },
 }
 
 /// Byte offset of an access: `index * stride + elementOffset` (stride 1 for raw views).
@@ -902,6 +924,39 @@ fn begin_access(
                 widx0,
                 wide,
                 bounded: true,
+            })
+        }
+        HandleKind::RootView {
+            bounded: false,
+            push_slot,
+            room_at: Some(room_at),
+            ..
+        } => {
+            let sink_at = ctx
+                .layout
+                .sink_at()
+                .ok_or_else(|| format!("`{fname}`: a room-checked root view without a sink"))?;
+            let base = ctx.load_push_u64(ctx.layout.push_base + push_slot * 8);
+            let sink = ctx.load_push_u64(sink_at);
+            let words = ctx.load_push_u32(room_at / 4);
+            let addr0 = bda_addr(ctx, base, byte);
+            let c = ctx.w.const_u32(shift);
+            let idx0 = ctx
+                .w
+                .emit_res(spv::OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[byte, c]);
+            let len = if wide {
+                let one = ctx.w.const_u32(1);
+                ctx.w
+                    .emit_res(spv::OP_SHIFT_RIGHT_LOGICAL, u32_ty, &[words, one])
+            } else {
+                words
+            };
+            Ok(Access::BdaRoom {
+                addr0,
+                idx0,
+                len,
+                sink,
+                wide,
             })
         }
         HandleKind::RootView {
@@ -980,7 +1035,30 @@ fn word_ptr(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
             let addr = bda_addr_const(ctx, addr0, delta * step);
             bda_ptr(ctx, addr, wide)
         }
+        Access::BdaRoom { .. } => room_ptr(ctx, a, delta).0,
     }
+}
+
+/// Wave 30: the pointer word `delta` of a room-checked root view is reached through
+/// (its own address inside the room, else the sink) and whether it is inside.
+fn room_ptr(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> (u32, u32) {
+    let Access::BdaRoom {
+        addr0,
+        idx0,
+        len,
+        sink,
+        wide,
+    } = *a
+    else {
+        unreachable!("room_ptr of another access");
+    };
+    let (bool_ty, u64_ty) = (ctx.w.ty_bool(), ctx.w.ty_u64());
+    let idx = iadd_const(ctx, idx0, delta);
+    let inside = ctx.w.emit_res(spv::OP_U_LESS_THAN, bool_ty, &[idx, len]);
+    let step = if wide { 8 } else { 4 };
+    let own = bda_addr_const(ctx, addr0, delta * step);
+    let addr = ctx.w.emit_res(spv::OP_SELECT, u64_ty, &[inside, own, sink]);
+    (bda_ptr(ctx, addr, wide), inside)
 }
 
 /// T3.4 P3: word `delta` of a bounded root view as `robustBufferAccess2` reads it, without
@@ -1018,16 +1096,26 @@ fn load_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32) -> u32 {
         }
         ctx.narrow_unclamped = true;
     }
-    let ptr = word_ptr(ctx, a, delta);
     let u32_ty = ctx.w.ty_u32();
+    if let Access::BdaRoom { .. } = *a {
+        // Wave 30: zero past the room (the load itself reads the sink then).
+        let (ptr, inside) = room_ptr(ctx, a, delta);
+        let v = ctx
+            .w
+            .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4]);
+        let zero = ctx.w.const_u32(0);
+        return ctx.w.emit_res(spv::OP_SELECT, u32_ty, &[inside, v, zero]);
+    }
+    let ptr = word_ptr(ctx, a, delta);
     match *a {
         Access::Ssbo { nu, .. } => {
             let v = ctx.w.emit_res(spv::OP_LOAD, u32_ty, &[ptr]);
             mark_nu(ctx, v, nu)
         }
-        Access::Bda { .. } => ctx
-            .w
-            .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4]),
+        Access::Bda { .. } | Access::BdaRoom { .. } => {
+            ctx.w
+                .emit_res(spv::OP_LOAD, u32_ty, &[ptr, spv::MEM_OP_ALIGNED, 4])
+        }
     }
 }
 
@@ -1036,10 +1124,11 @@ fn store_word(ctx: &mut EmitCtx<'_>, a: &Access, delta: u32, value: u32) {
     if matches!(a, Access::Ssbo { bounded: true, .. }) {
         ctx.narrow_unclamped = true;
     }
+    // (Wave 30: a store past a room-checked view's room lands in the sink)
     let ptr = word_ptr(ctx, a, delta);
     match *a {
         Access::Ssbo { .. } => ctx.w.emit_void(spv::OP_STORE, &[ptr, value]),
-        Access::Bda { .. } => ctx
+        Access::Bda { .. } | Access::BdaRoom { .. } => ctx
             .w
             .emit_void(spv::OP_STORE, &[ptr, value, spv::MEM_OP_ALIGNED, 4]),
     }
@@ -1253,7 +1342,13 @@ fn buffer_atomic(
         ctx.narrow_unclamped = true;
     }
     let nu = matches!(access, Access::Ssbo { nu: true, .. });
-    let ptr = word_ptr(ctx, &access, 0);
+    // Wave 30: past the room the atomic works on the sink and gives 0.
+    let (ptr, inside) = if let Access::BdaRoom { .. } = access {
+        let (p, i) = room_ptr(ctx, &access, 0);
+        (p, Some(i))
+    } else {
+        (word_ptr(ctx, &access, 0), None)
+    };
     let res_ty = elem_spv(ctx, elem);
     let scope = ctx.w.const_u32(spv::SCOPE_DEVICE);
     let sem = ctx.w.const_u32(spv::MEM_SEM_NONE);
@@ -1285,6 +1380,14 @@ fn buffer_atomic(
         ctx.w.emit_res(op, res_ty, &[ptr, scope, sem, value])
     };
     mark_nu(ctx, id, nu);
+    if let Some(inside) = inside {
+        let zero = ctx.w.const_null(res_ty);
+        return Ok(Some(Some(ctx.w.emit_res(
+            spv::OP_SELECT,
+            res_ty,
+            &[inside, id, zero],
+        ))));
+    }
     Ok(Some(Some(id)))
 }
 
@@ -1327,6 +1430,16 @@ fn buffer_get_dimensions(
             let binding = ctx.layout.push_base / 8 + push_slot;
             let var = ensure_bounded_var(ctx, binding, false, kind == SpirvRootViewKind::Srv);
             let dwords = ctx.w.emit_res(OP_ARRAY_LENGTH, u32_ty, &[var, 0]);
+            let c4 = ctx.w.const_u32(4);
+            ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[dwords, c4])
+        }
+        HandleKind::RootView {
+            bounded: false,
+            room_at: Some(room_at),
+            ..
+        } => {
+            // Wave 30: the room in bytes, as a bounded view's length (D3).
+            let dwords = ctx.load_push_u32(room_at / 4);
             let c4 = ctx.w.const_u32(4);
             ctx.w.emit_res(spv::OP_I_MUL, u32_ty, &[dwords, c4])
         }

@@ -1396,6 +1396,11 @@ fn emit_pixel_constant_color() {
 /// set-2 bounded SSBOs; otherwise both root views are 64-bit addresses in
 /// push constants.
 fn compute_add_buffer(bounded: bool) -> Vec<u32> {
+    compute_add_buffer_with(if bounded { 0b11 } else { 0 }, 0)
+}
+
+/// [`compute_add_buffer`] with the layout's `bounded` and (Wave 30) `bda_rooms` bits.
+fn compute_add_buffer_with(bounded: u32, bda_rooms: u32) -> Vec<u32> {
     let mut s = Shader::new(false);
     s.threads = Some([64, 1, 1]);
     s.user_data = 4;
@@ -1454,10 +1459,318 @@ fn compute_add_buffer(bounded: bool) -> Vec<u32> {
         root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
         push_base: 0,
         static_samplers: Vec::new(),
-        bounded: if bounded { 0b11 } else { 0 },
+        bounded,
+        bda_rooms,
         ..Default::default()
     };
     compile(&mut s, &layout)
+}
+
+/// Wave 30: `old = atomicAdd(uav0[tid], 1)` (32-bit, or 64-bit with `wide`, element
+/// `tid`), then `uav1[tid] = old` (its low word) and `uav1[64 + tid] = srv2[tid]`; the
+/// three root views are room-checked (`bda_rooms`) or bounded.
+fn atomic_rooms_program(wide: bool, bda_rooms: u32, bounded: u32) -> Vec<u32> {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    s.user_data = 1;
+    let e = s.entry;
+    let (i32t, void, res) = (s.t.i32, s.t.void, s.t.res_ret);
+    let zero = s.m.i32(0);
+    let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+    let two = s.m.i32(2);
+    let byte4 = s.m.bin(e, Bin::Shl, tid, two);
+    let counters = s.root_uav_handle(0);
+    let out = s.root_uav_handle(1);
+    let src = s.root_srv_handle(2);
+    let undef = s.m.undef(i32t);
+    let add = s.m.i32(0);
+    let old32 = if wide {
+        let i64t = s.m.int(64);
+        let three = s.m.i32(3);
+        let byte8 = s.m.bin(e, Bin::Shl, tid, three);
+        let one = s.m.int_const(i64t, 1);
+        let old = s.op(
+            e,
+            "atomicBinOp.i64",
+            Attr::NoUnwind,
+            i64t,
+            78,
+            &[counters, add, byte8, undef, undef, one],
+        );
+        s.m.cast(e, Cast::Trunc, old, i32t)
+    } else {
+        let one = s.m.i32(1);
+        s.op(
+            e,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[counters, add, byte4, undef, undef, one],
+        )
+    };
+    let mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    s.op(
+        e,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[out, byte4, undef, old32, undef, undef, undef, mask, align],
+    );
+    let load = s.op(
+        e,
+        "rawBufferLoad.i32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[src, byte4, undef, mask, align],
+    );
+    let x = s.m.extract(e, load, 0);
+    let c256 = s.m.i32(256);
+    let byte_hi = s.m.bin(e, Bin::Add, byte4, c256);
+    s.op(
+        e,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[out, byte_hi, undef, x, undef, undef, undef, mask, align],
+    );
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        user_data_words: 1,
+        root_views: vec![
+            (0, SpirvRootViewKind::Uav),
+            (1, SpirvRootViewKind::Uav),
+            (2, SpirvRootViewKind::Srv),
+        ],
+        bounded,
+        bda_rooms,
+        ..Default::default()
+    };
+    compile(&mut s, &layout)
+}
+
+/// Wave 30 (`VICTORY_VK_W30_BDA_ROOTS`): room-checked root views are reached through their
+/// push-block addresses; every access compares its word against the room word and selects
+/// the sink past it (loads then select 0), with no set-2 descriptor; the push block grows
+/// by a room word a view and the sink. Without the bits the program is exactly as before.
+#[test]
+fn w30_room_checked_root_views_select_the_sink_past_the_room() {
+    let plain = compute_add_buffer_with(0, 0);
+    assert_eq!(
+        plain,
+        compute_add_buffer(false),
+        "no bits: the program of before"
+    );
+    let words = compute_add_buffer_with(0, 0b11);
+    assert_eq!(entry_model(&words), Some(EXEC_GL_COMPUTE));
+    assert!(
+        !has_decoration(&words, DEC_DESCRIPTOR_SET, ROOT_VIEW_SET),
+        "no set 2"
+    );
+    assert!(count_op(&words, OP_CONVERT_U_TO_PTR) >= 2, "addresses");
+    // One load and one store, each checked: a compare and an address select each, and the
+    // load's value select.
+    assert!(
+        count_op(&words, OP_U_LESS_THAN) >= 2,
+        "a room compare an access"
+    );
+    assert!(
+        count_op(&words, OP_SELECT) >= 3,
+        "address selects and the zero select"
+    );
+    assert_ne!(words, plain);
+    spirv_val(&words);
+    // Bits on CBVs or on bounded views are ignored: bounded wins.
+    let bounded = compute_add_buffer_with(0b11, 0b11);
+    assert_eq!(bounded, compute_add_buffer(true));
+    // The push block: 2 addresses, 4 user words, 2 rooms, the sink.
+    let layout = SpirvLayout {
+        user_data_words: 4,
+        root_views: vec![(0, SpirvRootViewKind::Srv), (1, SpirvRootViewKind::Uav)],
+        bda_rooms: 0b11,
+        ..Default::default()
+    };
+    assert_eq!(layout.room_at(0), Some(16 + 16));
+    assert_eq!(layout.room_at(1), Some(16 + 16 + 4));
+    assert_eq!(layout.sink_at(), Some(16 + 16 + 8));
+    let cbv = SpirvLayout {
+        root_views: vec![(0, SpirvRootViewKind::Cbv)],
+        bda_rooms: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        (cbv.room_views(), cbv.room_at(0), cbv.sink_at()),
+        (0, None, None)
+    );
+}
+
+/// Wave 30: 32- and 64-bit atomics, stores and loads on room-checked views are valid SPIR-V
+/// (`spirv-val`): an atomic past the room works on the sink and gives 0.
+#[test]
+fn w30_room_checked_atomics_loads_and_stores_validate() {
+    for wide in [false, true] {
+        let words = atomic_rooms_program(wide, 0b111, 0);
+        assert!(
+            !has_decoration(&words, DEC_DESCRIPTOR_SET, ROOT_VIEW_SET),
+            "wide {wide}"
+        );
+        assert!(count_op(&words, OP_ATOMIC_I_ADD) >= 1, "wide {wide}");
+        // atomic, two stores, one load: four compares.
+        assert!(count_op(&words, OP_U_LESS_THAN) >= 4, "wide {wide}");
+        spirv_val(&words);
+        // Mixed: the counters bounded, the rest room-checked.
+        let mixed = atomic_rooms_program(wide, 0b110, 0b001);
+        assert!(
+            has_decoration(&mixed, DEC_DESCRIPTOR_SET, ROOT_VIEW_SET),
+            "wide {wide}"
+        );
+        spirv_val(&mixed);
+    }
+}
+
+/// Wave 30 on the card: loads past the room (or from a null view) read 0, stores and
+/// atomics past it land in the sink, and nothing past a room is touched (the guard words
+/// after each view's data stay). Run through gpu-test.sh (`VICTORY_GPU_LOCK=1`).
+#[test]
+fn vk_gpu_w30_room_checked_root_views_stay_inside_their_rooms() {
+    use victory_vk::shader::layout::{RootLayout, RootViewKind};
+    use victory_vk::testkit::{Kit, ROOM_GUARD, ROOM_PAD, RoomView};
+
+    let Some(kit) = Kit::for_test() else {
+        eprintln!("no Vulkan device (set VICTORY_GPU_LOCK=1); skipped");
+        return;
+    };
+    let f = |x: f32| x.to_bits();
+    // out[tid] = in[tid] + 7.0 over 64 threads.
+    let add = kit
+        .compute_spirv(
+            &compute_add_buffer_with(0, 0b11),
+            &RootLayout {
+                user_data_words: 4,
+                root_views: vec![(0, RootViewKind::Srv), (1, RootViewKind::Uav)],
+                bda_rooms: 0b11,
+                ..Default::default()
+            },
+        )
+        .expect("the room-checked program");
+    let src: Vec<u32> = (0..64).map(|i| f(i as f32)).collect();
+    let run = |src: Option<Vec<u32>>, src_room: u32, dst_room: u32, dst_null: bool| {
+        let views = [
+            RoomView {
+                data: src,
+                room_words: src_room,
+            },
+            RoomView {
+                data: (!dst_null).then(|| vec![0u32; 64]),
+                room_words: dst_room,
+            },
+        ];
+        kit.dispatch_rooms(&add, &views, &[f(7.0), 0, 0, 0], [1, 1, 1])
+            .expect("the dispatch")
+    };
+    let guard = vec![ROOM_GUARD; ROOM_PAD];
+    // Whole rooms: every thread reads and writes its own word.
+    let (v, sink) = run(Some(src.clone()), 64, 64, false);
+    let want: Vec<u32> = (0..64).map(|i| f(i as f32 + 7.0)).collect();
+    assert_eq!(v[1][..64], want[..]);
+    assert_eq!(v[1][64..], guard[..], "nothing past the view");
+    assert_eq!(v[0][64..], guard[..]);
+    assert_eq!(sink, guard, "the sink untouched");
+    // A source room of 4 words: threads 4.. read 0. A destination room of 8: threads 8..
+    // write the sink, not the view.
+    let (v, sink) = run(Some(src.clone()), 4, 8, false);
+    for i in 0..64usize {
+        let x = if i < 4 { i as f32 } else { 0.0 };
+        let want = if i < 8 { f(x + 7.0) } else { 0 };
+        assert_eq!(v[1][i], want, "thread {i}");
+    }
+    assert_eq!(v[1][64..], guard[..]);
+    assert_ne!(sink[0], ROOM_GUARD, "stores past the room land in the sink");
+    assert_eq!(sink[1..], guard[1..], "at the sink's first word only");
+    // A null source (address 0, room 0) and a null destination: no fault.
+    let (v, _) = run(None, 0, 64, false);
+    assert!(
+        v[1][..64].iter().all(|&w| w == f(7.0)),
+        "a null view reads 0"
+    );
+    let (v, sink) = run(Some(src.clone()), 64, 0, true);
+    assert!(v[1].is_empty());
+    assert!(
+        (0..64).any(|i| sink[0] == f(i as f32 + 7.0)),
+        "the sink took the null view's stores: {:#x}",
+        sink[0]
+    );
+
+    // Atomics: 32- and 64-bit, with the counters' room cut to half.
+    for wide in [false, true] {
+        let prog = kit
+            .compute_spirv(
+                &atomic_rooms_program(wide, 0b111, 0),
+                &RootLayout {
+                    user_data_words: 1,
+                    root_views: vec![
+                        (0, RootViewKind::Uav),
+                        (1, RootViewKind::Uav),
+                        (2, RootViewKind::Srv),
+                    ],
+                    bda_rooms: 0b111,
+                    ..Default::default()
+                },
+            )
+            .expect("the atomic program");
+        let per: usize = if wide { 2 } else { 1 };
+        // 32 elements of room (64 or 128 words of data): threads 32.. use the sink.
+        let counters: Vec<u32> = (0..64 * per)
+            .map(|i| (i / per * 10) as u32 * u32::from(i % per == 0))
+            .collect();
+        let views = [
+            RoomView {
+                data: Some(counters.clone()),
+                room_words: (32 * per) as u32,
+            },
+            RoomView {
+                data: Some(vec![0; 128]),
+                room_words: 128,
+            },
+            RoomView {
+                data: Some((100..164).collect()),
+                room_words: 16,
+            },
+        ];
+        let (v, sink) = kit
+            .dispatch_rooms(&prog, &views, &[0], [1, 1, 1])
+            .expect("the atomic dispatch");
+        for i in 0..64usize {
+            let before = (i * 10) as u32;
+            if i < 32 {
+                assert_eq!(v[0][i * per], before + 1, "wide {wide}: element {i} added");
+                assert_eq!(
+                    v[1][i], before,
+                    "wide {wide}: element {i} returned its old value"
+                );
+            } else {
+                assert_eq!(
+                    v[0][i * per],
+                    counters[i * per],
+                    "wide {wide}: element {i} untouched"
+                );
+                assert_eq!(v[1][i], 0, "wide {wide}: an atomic past the room gives 0");
+            }
+            let want = if i < 16 { 100 + i as u32 } else { 0 };
+            assert_eq!(v[1][64 + i], want, "wide {wide}: load {i}");
+        }
+        assert_eq!(v[0][64 * per..], guard[..], "wide {wide}");
+        assert_eq!(v[1][128..], guard[..], "wide {wide}");
+        assert_ne!(
+            sink[0], ROOM_GUARD,
+            "wide {wide}: the atomics past the room hit the sink"
+        );
+    }
+    kit.vvl_check().expect("Vulkan validation error");
 }
 
 #[test]
@@ -1728,6 +2041,7 @@ fn vk_gpu_direct_spirv_runs_on_nvidia() {
         push_base: 0,
         static_samplers: Vec::new(),
         bounded: 0,
+        bda_rooms: 0,
     };
     let prog = kit
         .compute_spirv(&words, &vk_root)
@@ -1785,6 +2099,7 @@ fn corpus_check_eaaf3a4f() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
+            bda_rooms: vk_root.bda_rooms,
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
@@ -1866,6 +2181,7 @@ fn corpus_sweep_200() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
+            bda_rooms: vk_root.bda_rooms,
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,
@@ -2544,6 +2860,7 @@ fn hot_shader_report() {
             push_base: 0,
             static_samplers: (0..host.samplers.len() as u32).map(|i| (i, i)).collect(),
             bounded: vk_root.bounded,
+            bda_rooms: vk_root.bda_rooms,
             image_binding: 2,
             texel_binding: 1,
             cbv_ssbo: false,

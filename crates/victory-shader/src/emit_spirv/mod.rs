@@ -57,6 +57,12 @@ pub struct SpirvLayout {
     pub static_samplers: Vec<(u32, u32)>,
     /// Bitmask: bit `i` set => root view `i` (SRV/UAV) uses bounded SSBO at set 2 binding `i`.
     pub bounded: u32,
+    /// Wave 30: bit `i` set => root view `i` (SRV/UAV, not bounded) is read
+    /// through its push-block address with a room check: the stage's part
+    /// ends with one room word per such view (in view order, its length in
+    /// 32-bit words), then the 64-bit sink address that accesses past the
+    /// room go to (`victory_vk::shader::layout::RootLayout::bda_rooms`).
+    pub bda_rooms: u32,
     /// Set 0 binding for sampled/storage textures (`IMAGE_BINDING = 2` when `image_array()` is on, else 0).
     pub image_binding: u32,
     /// Set 0 binding for typed texel buffers (`TEXEL_BINDING = 1` when `texel_array()` is on, else 0).
@@ -65,6 +71,51 @@ pub struct SpirvLayout {
     pub cbv_ssbo: bool,
     /// Non-zero clamp ceiling for resource-heap indices (`NULL_VIEW_SLOT = 1_245_184`).
     pub view_heap_limit: u32,
+}
+
+impl SpirvLayout {
+    /// Wave 30: `bda_rooms` with only the bits of SRV/UAV root views that exist
+    /// and are not bounded.
+    pub fn room_views(&self) -> u32 {
+        if self.bda_rooms == 0 {
+            return 0;
+        }
+        self.root_views
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(_, k))| {
+                k != SpirvRootViewKind::Cbv
+                    && i < 32
+                    && self.bda_rooms & (1 << i) != 0
+                    && self.bounded & (1 << i) == 0
+            })
+            .fold(0, |m, (i, _)| m | 1 << i)
+    }
+
+    /// Wave 30: push-block byte offset of root view `slot`'s room word, if it is
+    /// room-checked: after the stage's addresses, user data and static base word,
+    /// in view order.
+    pub fn room_at(&self, slot: u32) -> Option<u32> {
+        let rooms = self.room_views();
+        if slot >= 32 || rooms & (1 << slot) == 0 {
+            return None;
+        }
+        let k = (rooms & ((1u32 << slot) - 1)).count_ones();
+        Some(self.rooms_at() + k * 4)
+    }
+
+    /// Wave 30: push-block byte offset of the first room word.
+    fn rooms_at(&self) -> u32 {
+        let extra = u32::from(!self.static_samplers.is_empty());
+        self.push_base + self.root_views.len() as u32 * 8 + (self.user_data_words + extra) * 4
+    }
+
+    /// Wave 30: push-block byte offset of the sink address (after the room words);
+    /// `None` without room-checked views.
+    pub fn sink_at(&self) -> Option<u32> {
+        let n = self.room_views().count_ones();
+        (n != 0).then(|| self.rooms_at() + n * 4)
+    }
 }
 
 /// Decoded provenance of a `dx.types.Handle` SSA value.
@@ -80,6 +131,9 @@ pub(crate) enum HandleKind {
         push_slot: u32,
         /// True when bound as a bounded SSBO at set 2 binding `push_slot + push_base / 8`.
         bounded: bool,
+        /// Wave 30: the push-block byte offset of the view's room word (the sink
+        /// address follows the last room word); `None`: no room check.
+        room_at: Option<u32>,
     },
     /// Immediate static sampler (`s<reg>, space 0`) -> fixed slot in sampler heap (set 1).
     StaticSampler { slot: u32 },
@@ -297,7 +351,11 @@ impl<'a> EmitCtx<'a> {
     pub(crate) fn push_words(&self) -> u32 {
         let base = self.layout.push_base / 4 + self.layout.root_views.len() as u32 * 2;
         let extra = u32::from(!self.layout.static_samplers.is_empty());
-        let words = base + self.layout.user_data_words + extra;
+        let mut words = base + self.layout.user_data_words + extra;
+        // Wave 30: the room words and the sink address (none: as before).
+        if let Some(sink) = self.layout.sink_at() {
+            words = sink / 4 + 2;
+        }
         words.clamp(1, 64)
     }
 
