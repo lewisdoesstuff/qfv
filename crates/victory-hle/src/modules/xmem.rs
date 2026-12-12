@@ -19,7 +19,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MEM_FREE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
@@ -103,6 +104,170 @@ pub fn pre_reserve_low_32bit() {
         }
     }
     tracing::warn!("xmem: could not pre-reserve low 32-bit VA at startup");
+}
+
+/// The free parts of the vk pool window `[2^34, 2^37)` held at start-up as
+/// placeholders (`pre_reserve_window`), half-open and sorted. The title's
+/// placeholders are carved out of them (`window_take`).
+static WINDOW_RESERVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Windows' allocation granularity: reservations start on it.
+const GRANULE: usize = 64 << 10;
+
+/// Main 12-12 (a tester's 4080 PC, Discord running): something in the
+/// process took address space in `[64 GiB, 128 GiB)` before the title
+/// asked, so its third pool placeholder (6.1 GB) found no room in the vk
+/// pool window and the title stopped on its own breakpoint at start-up.
+/// Under vk the window's free parts are held from the start, before images,
+/// Vulkan or injected overlays load, and the title's placeholders are carved
+/// out of them (lowest address first, as Windows placed them before).
+/// `VICTORY_VK_WINDOW_RESERVE=0` turns it off.
+pub fn pre_reserve_window() {
+    if std::env::var("VICTORY_VK_WINDOW_RESERVE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let Some((lo, hi)) = victory_gpu::vk_placeholder_window(1 << 32, (1usize << 40) - 1) else {
+        return;
+    };
+    let (start, end) = (lo, hi + 1);
+    let mut held = WINDOW_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.is_empty() {
+        return;
+    }
+    let mut at = start;
+    let mut taken = 0usize;
+    while at < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process into a local.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
+        if info.State == MEM_FREE {
+            let s = at.next_multiple_of(GRANULE);
+            let e = region_end / GRANULE * GRANULE;
+            if e > s {
+                // SAFETY: an unbacked placeholder over free address space.
+                let p = unsafe {
+                    VirtualAlloc2(
+                        GetCurrentProcess(),
+                        s as *mut c_void,
+                        e - s,
+                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                        PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if p as usize == s {
+                    held.push((s, e));
+                    taken += e - s;
+                }
+            }
+        }
+        at = region_end;
+    }
+    tracing::info!(
+        parts = held.len(),
+        gb = taken >> 30,
+        window_gb = (end - start) >> 30,
+        "xmem: the vk pool window's free address space held for the title's placeholders (VICTORY_VK_WINDOW_RESERVE)"
+    );
+}
+
+/// An address of `size` bytes (aligned to `align`, inside `[lowest,
+/// highest]`) carved out of the held window and given back to Windows, for
+/// the caller to reserve at once; `None` if no held part fits.
+fn window_take(size: usize, align: usize, lowest: usize, highest: usize) -> Option<usize> {
+    let align = align.max(GRANULE);
+    let size = size.next_multiple_of(GRANULE);
+    let mut held = WINDOW_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..held.len() {
+        let (s, e) = held[i];
+        let at = s.max(lowest).next_multiple_of(align);
+        let Some(last) = at.checked_add(size) else {
+            continue;
+        };
+        if last > e || last - 1 > highest {
+            continue;
+        }
+        // SAFETY: `[s, e)` is one placeholder of ours; each split keeps both
+        // parts placeholders, then the carved part is released.
+        let ok = unsafe {
+            (s == at || VirtualFree(s as *mut c_void, at - s, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0)
+                && (last == e
+                    || VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0)
+                && VirtualFree(at as *mut c_void, 0, MEM_RELEASE) != 0
+        };
+        if !ok {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                size,
+                "xmem: a part of the held vk pool window could not be split off; left to Windows"
+            );
+            return None;
+        }
+        let mut rest = Vec::with_capacity(2);
+        if s < at {
+            rest.push((s, at));
+        }
+        if last < e {
+            rest.push((last, e));
+        }
+        held.splice(i..=i, rest);
+        return Some(at);
+    }
+    None
+}
+
+/// What holds the vk pool window, for the log when a placeholder found no
+/// room in it: the regions that are not free, largest first.
+fn log_window_users() {
+    let Some((lo, hi)) = victory_gpu::vk_placeholder_window(1 << 32, (1usize << 40) - 1) else {
+        return;
+    };
+    let mut regions: Vec<(usize, usize, u32, u32)> = Vec::new();
+    let mut at = lo;
+    while at <= hi {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process into a local.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        if info.State != MEM_FREE {
+            regions.push((info.AllocationBase as usize, info.RegionSize, info.State, info.Type));
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    let held: Vec<(usize, usize)> = WINDOW_RESERVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    regions.sort_by_key(|r| std::cmp::Reverse(r.1));
+    for (base, len, state, ty) in regions.iter().take(24) {
+        let ours = held.iter().any(|&(s, e)| *base >= s && *base < e);
+        tracing::warn!(
+            allocation_base = format_args!("{base:#x}"),
+            mb = len >> 20,
+            state = format_args!("{state:#x}"),
+            kind = format_args!("{ty:#x}"),
+            held_window = ours,
+            "xmem: the vk pool window is held here"
+        );
+    }
 }
 
 // Console additions to the host's flags.
@@ -298,6 +463,34 @@ fn virtual_alloc(
         } else {
             std::ptr::null_mut()
         };
+    // A placeholder in the vk pool window: carved out of the window held at
+    // start-up (`pre_reserve_window`), then reserved there at once.
+    if at.is_null()
+        && constrained
+        && placeholder
+        && forced.is_none()
+        && let Some(w) = window_take(size, requirements.Alignment, lowest, highest)
+    {
+        // SAFETY: the title's arguments at an address just given back.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                w as *mut c_void,
+                size,
+                kind,
+                protect,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if at.is_null() {
+            tracing::warn!(
+                at = format_args!("{w:#x}"),
+                size,
+                "xmem: a placeholder's carved address was taken before it was reserved; left to Windows"
+            );
+        }
+    }
     if at.is_null() {
         at = allocate(&mut parameter);
     }
@@ -322,6 +515,7 @@ fn virtual_alloc(
     }
     if at.is_null() && constrained && placeholder {
         victory_gpu::vk_placeholder_refused(size);
+        log_window_users();
     }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);

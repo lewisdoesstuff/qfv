@@ -21,6 +21,8 @@ pub fn run(
     // Hold a contiguous placeholder below 4 GiB before loading images/Vulkan so
     // the title's 185 MiB 32-bit graphics heap never fails with at=0x0.
     victory_hle::modules::xmem::pre_reserve_low_32bit();
+    // And the vk pool window, before anything else in the process takes part of it.
+    victory_hle::modules::xmem::pre_reserve_window();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
