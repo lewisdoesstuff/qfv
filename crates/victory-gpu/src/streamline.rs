@@ -1136,6 +1136,29 @@ pub(crate) fn used(up: &Upscale, i: usize) -> bool {
 /// A recorded evaluation, counted and (the first, and on a change) logged.
 pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
     let all = EVALUATED.fetch_add(1, Relaxed) + 1;
+    // Main 12-12 (the DLSS brightness sawtooth): how often the title asks
+    // for a history reset, and whether its jitter moves, every 10 s.
+    {
+        use std::sync::Mutex;
+        static WINDOW: Mutex<Option<(std::time::Instant, u64, u64, u64)>> = Mutex::new(None);
+        let mut w = WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (since, evals, resets, still) = w.get_or_insert((std::time::Instant::now(), 0, 0, 0));
+        *evals += 1;
+        *resets += u64::from(up.camera.reset);
+        *still += u64::from(up.camera.jitter == [0.0, 0.0]);
+        if since.elapsed() >= std::time::Duration::from_secs(10) {
+            tracing::info!(
+                evaluations = *evals,
+                resets = *resets,
+                zero_jitter = *still,
+                jitter = ?up.camera.jitter,
+                passed = plan::reset_passed(),
+                pre_exposure = up.pre_exposure,
+                "DLSS: history resets the title asked for (10 s; VICTORY_DLSS_RESET=0 keeps them from DLSS)"
+            );
+            *w = None;
+        }
+    }
     if code == abi::RESULT_WARN_OUT_OF_VRAM {
         once!(
             warn,

@@ -389,7 +389,7 @@ impl Camera {
             depth_inverted: abi::boolean(self.depth_inverted()),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset),
+            reset: abi::boolean(self.reset && reset_passed()),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(
@@ -398,6 +398,16 @@ impl Camera {
             min_relative_linear_depth_object_separation: 40.0,
         }
     }
+}
+
+/// Main 12-12 (the user's DLSS brightness sawtooth: a jump, then a drift
+/// over 8-18 frames, every 0.1-0.3 s; gone under the title's TAAU, not
+/// changed by `VICTORY_DLSS_AUTO_EXPOSURE=1`): whether the title's history
+/// reset reaches DLSS. `VICTORY_DLSS_RESET=0` keeps it from DLSS (a test
+/// switch; how often the title asks is in the "DLSS: history resets" line).
+pub fn reset_passed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DLSS_RESET").map_or(true, |v| v != "0"))
 }
 
 pub const IDENTITY: abi::Float4x4 = [
