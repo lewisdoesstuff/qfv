@@ -198,6 +198,9 @@ mod capture;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Wave 29: CPU topology and thread placement (`VICTORY_VK_W29_CORES`).
+#[cfg(windows)]
+mod cores;
 #[cfg(windows)]
 mod cpu_groups;
 #[cfg(feature = "mimalloc")]

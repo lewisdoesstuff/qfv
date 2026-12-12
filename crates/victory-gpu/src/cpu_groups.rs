@@ -98,6 +98,7 @@ pub(crate) fn line(frames: f64) {
         return;
     };
     crate::placement::tick(&seen);
+    crate::cores::tick(&seen);
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
     let first = threads.is_empty();
     for t in threads.iter_mut() {
