@@ -279,6 +279,190 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the depth and stencil
+/// tests (and the depth write) run before the program, as HLSL's `[earlydepthstencil]` asks.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
+/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+/// `DB_SHADER_CONTROL`'s KILL_ENABLE: the program may kill (discard) pixels.
+pub(crate) const KILL_ENABLE: u32 = 1 << 6;
+/// `DB_SHADER_CONTROL`'s MASK_EXPORT_ENABLE: the program writes its own coverage.
+pub(crate) const MASK_EXPORT_ENABLE: u32 = 1 << 8;
+
+#[cfg(test)]
+thread_local! {
+    /// [`early_depth`] for the tests of one thread.
+    pub(crate) static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`early_depth_coverage_late`] and [`early_depth_kill_late`] for the tests of one thread.
+    pub(crate) static EARLY_DEPTH_GUARDS_FOR_TESTS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a pixel program whose console code tests depth and stencil before it runs
+/// ([`DEPTH_BEFORE_SHADER`]) gets the host's early depth-stencil test too: DXIL shader flag
+/// ForceEarlyDepthStencil, and on the direct SPIR-V route `OpExecutionMode EarlyFragmentTests`
+/// (`emit_spirv/stages.rs`). Without it the host tests after the program wherever the program
+/// writes to unordered views or discards, and its writes to unordered views land for pixels
+/// the depth test then rejects. The title's transparent pass (glass) keeps its nearest depth
+/// and motion with 64-bit atomics into a texture that a later full-screen draw writes into
+/// the scene depth and motion vectors with the depth test off: glass behind a character's head
+/// took the head's place there, and the passes that pick their effect by each pixel's distance
+/// read those pixels at the glass's distance; in play, objects showed through characters'
+/// heads and hair (vk Bug 2, video 1000001830.mp4).
+/// Programs that write depth or stencil themselves keep the late test, and so, by default,
+/// do those the two guards name ([`early_depth_coverage_late`], [`early_depth_kill_late`]).
+/// From trustno1-coder/VIctory-NVIDIA 41b4a056 and this project's 96a082ae1 (the D3D12
+/// tree's port, with the guards), ported to the vk tree. On by default; `VICTORY_EARLY_DEPTH=0`
+/// gives every program the late test, as before. Read once: part of the translation
+/// ([`translation_settings`]' ` early-depth=<rule>`, only when on).
+pub fn early_depth() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program that writes its coverage (`DB_SHADER_CONTROL`'s
+/// [`MASK_EXPORT_ENABLE`], or `SV_Coverage` in its outputs) keeps the late test under
+/// [`early_depth`]. With the early test the host writes the depth of every covered sample
+/// before the program runs, so the samples the program then drops from its coverage (alpha to
+/// coverage as hair, foliage and fences use it) would keep a depth and lose their colour.
+/// From trustno1-coder/VIctory-NVIDIA PR #2043 (NotADonky43, merge 1683d1699d), adapted there
+/// from fxceless/victory-fork#907 (6f358fc6). On by default;
+/// `VICTORY_EARLY_DEPTH_COVERAGE_LATE=0` gives these programs the early test too. Read once;
+/// part of the translation ([`early_depth_rule`]).
+pub fn early_depth_coverage_late() -> bool {
+    #[cfg(test)]
+    if let Some((coverage, _)) = EARLY_DEPTH_GUARDS_FOR_TESTS.with(std::cell::Cell::get) {
+        return coverage;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH_COVERAGE_LATE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program that may discard ([`KILL_ENABLE`]) and writes no unordered views
+/// keeps the late test under [`early_depth`]. With the early test the host writes depth before
+/// the program runs, so a pixel the program then discards keeps its depth and loses its
+/// colour: the title fades models in with a dither as they come into view, and every model
+/// the camera turned to showed black holes for about half a second. The console tests before
+/// the program and writes after its kills; with no unordered views the late test differs from
+/// that in speed only. Glass, which writes its depth and motion with atomics, keeps the early
+/// test and with it the hair fix. From duckey-dev/VIctory-Duckey e762481474. On by default;
+/// `VICTORY_EARLY_DEPTH_KILL_LATE=0` gives these programs the early test too. Read once; part
+/// of the translation ([`early_depth_rule`]).
+pub fn early_depth_kill_late() -> bool {
+    #[cfg(test)]
+    if let Some((_, kill)) = EARLY_DEPTH_GUARDS_FOR_TESTS.with(std::cell::Cell::get) {
+        return kill;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH_KILL_LATE").is_none_or(|v| v != "0"))
+}
+
+/// The switches [`early_depth_of`] decides by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EarlyDepthRule {
+    /// [`early_depth`]
+    pub on: bool,
+    /// [`early_depth_coverage_late`]
+    pub coverage_late: bool,
+    /// [`early_depth_kill_late`]
+    pub kill_late: bool,
+}
+
+impl EarlyDepthRule {
+    /// The rule this run translates by.
+    pub(crate) fn now() -> Self {
+        Self { on: early_depth(), coverage_late: early_depth_coverage_late(), kill_late: early_depth_kill_late() }
+    }
+
+    /// One bit a switch: 1 [`early_depth`], 2 [`early_depth_coverage_late`], 4
+    /// [`early_depth_kill_late`]; 0 whenever [`early_depth`] is off (the guards then change
+    /// nothing).
+    pub(crate) fn bits(self) -> u8 {
+        if !self.on {
+            return 0;
+        }
+        1 | (u8::from(self.coverage_late) << 1) | (u8::from(self.kill_late) << 2)
+    }
+}
+
+/// The early depth rule this run translates by ([`EarlyDepthRule::bits`]): 7 by default, 0
+/// with `VICTORY_EARLY_DEPTH=0`. [`translation_settings`] keys on it.
+pub fn early_depth_rule() -> u8 {
+    EarlyDepthRule::now().bits()
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    /// The console code tests after the program (or it is no pixel program).
+    NotAsked,
+    /// The host's early test ([`early_depth`] on).
+    Given,
+    /// The late test: [`early_depth`] is off.
+    Off,
+    /// The late test: the program writes depth or stencil, which the early test would not take.
+    Exports,
+    /// The late test: the program writes its coverage ([`early_depth_coverage_late`]).
+    Coverage,
+    /// The late test: the program may discard and writes no unordered views
+    /// ([`early_depth_kill_late`]).
+    Discards,
+}
+
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these outputs, which writes
+/// to unordered views or not (`writes_uavs`, `lower::writes_uavs`), under `rule`. Pure, for
+/// testing.
+pub(crate) fn early_depth_of(
+    db_shader_control: u32,
+    outputs: &[container::SigElement],
+    writes_uavs: bool,
+    rule: EarlyDepthRule,
+) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // (SV_Depth, SV_DepthGreaterEqual, SV_DepthLessEqual, SV_StencilRef)
+        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    {
+        EarlyDepth::Exports
+    } else if !rule.on {
+        EarlyDepth::Off
+    } else if rule.coverage_late
+        // (SV_Coverage)
+        && (db_shader_control & MASK_EXPORT_ENABLE != 0 || outputs.iter().any(|o| o.kind == 14))
+    {
+        EarlyDepth::Coverage
+    } else if rule.kill_late && db_shader_control & KILL_ENABLE != 0 && !writes_uavs {
+        EarlyDepth::Discards
+    } else {
+        EarlyDepth::Given
+    }
+}
+
+/// [`early_depth_counts`] (index 0) and [`early_depth_counts_spirv`] (index 1).
+static EARLY_DEPTH_COUNTS: [[std::sync::atomic::AtomicU64; 5]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+
+/// Pixel programs translated to DXIL since the start whose console code tests depth before
+/// them ([`early_depth`]): given the host's early test, left with the late one because the
+/// switch is off, because they write depth or stencil, because they write their coverage
+/// ([`early_depth_coverage_late`]), because they may discard and write no unordered views
+/// ([`early_depth_kill_late`]). (Translations served from the shader cache are not counted.)
+pub fn early_depth_counts() -> [u64; 5] {
+    EARLY_DEPTH_COUNTS[0].each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`early_depth_counts`] of the translations for the direct SPIR-V emitter
+/// (`emit_spirv::translate_spirv`, the vk route): `given` is the modules declaring
+/// `EarlyFragmentTests`. (Those served from the SPIR-V cache are not counted.)
+pub fn early_depth_counts_spirv() -> [u64; 5] {
+    EARLY_DEPTH_COUNTS[1].each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt`], for its thread only.
@@ -688,6 +872,11 @@ pub fn translation_settings() -> String {
         // host's keys are unchanged.
         0 => String::new(),
         m => format!(" memory-limit={m}"),
+    } + &match early_depth_rule() {
+        // vk Bug 2: on by default, so unset keys apart from before; `VICTORY_EARLY_DEPTH=0`
+        // adds nothing (the translation as before, byte for byte, whatever the guards).
+        0 => String::new(),
+        rule => format!(" early-depth={rule}"),
     } + match (hw_rt(), hw_rt_lift()) {
         // Hardware ray tracing: only when on, so every other key is unchanged.
         (false, _) => "",
@@ -1785,6 +1974,13 @@ fn emit_program(
         _ => 0,
     };
     let geometry = geometry_state(c, native)?;
+    // (as `lower` decides it, counted for a program that translates)
+    let early = match &native.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            early_depth_of(*db_shader_control, &outputs, lower::writes_uavs(p), EarlyDepthRule::now())
+        }
+        _ => EarlyDepth::NotAsked,
+    };
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -1797,6 +1993,18 @@ fn emit_program(
         mesh_stride,
         geometry,
     })?;
+    let counted = match early {
+        EarlyDepth::NotAsked => None,
+        EarlyDepth::Given => Some(0),
+        EarlyDepth::Off => Some(1),
+        EarlyDepth::Exports => Some(2),
+        EarlyDepth::Coverage => Some(3),
+        EarlyDepth::Discards => Some(4),
+    };
+    if let Some(n) = counted {
+        let route = usize::from(crate::emit_spirv::capturing());
+        EARLY_DEPTH_COUNTS[route][n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -2054,6 +2262,10 @@ mod tests {
             "VICTORY_SHADER_NAN_SCRUB",
             // Wave 21A: ` fctrl=<mask>` when not the default (`emit_spirv::options_key`).
             "VICTORY_SHADER_W21A_FCTRL",
+            // vk Bug 2: ` early-depth=<rule>` when on (`early_depth_rule`).
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_EARLY_DEPTH_COVERAGE_LATE",
+            "VICTORY_EARLY_DEPTH_KILL_LATE",
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
@@ -2131,6 +2343,264 @@ mod tests {
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    /// Which pixel programs keep the console's early depth test: those whose
+    /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
+    /// stencil, with the switch on (trustno1-coder/VIctory-NVIDIA 41b4a056),
+    /// less those the guards keep late: a coverage export (PR #2043) and a
+    /// program that may discard and writes no unordered views
+    /// (duckey-dev/VIctory-Duckey e762481474). Ported from 96a082ae1.
+    #[test]
+    fn early_depth_is_given_where_the_console_tests_before_the_program() {
+        let el = |kind| SigElement {
+            name: String::new(),
+            index: 0,
+            kind,
+            comp: 0,
+            interp: 0,
+            row: None,
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let rule = |on, coverage_late, kill_late| EarlyDepthRule { on, coverage_late, kill_late };
+        let all = rule(true, true, true);
+        let none = rule(true, false, false);
+        let off = rule(false, true, true);
+        let target = [el(16)];
+        // The title's transparent pass: early Z then late Z, kill, run for
+        // no-op colour writes, depth before the program; it writes its depth
+        // and motion with atomics (unordered views).
+        let glass = 0x1450;
+        for r in [all, none] {
+            assert_eq!(early_depth_of(glass, &target, true, r), EarlyDepth::Given, "{r:?}");
+        }
+        assert_eq!(early_depth_of(glass, &target, true, off), EarlyDepth::Off);
+        assert_eq!(early_depth_of(glass, &target, false, rule(false, false, false)), EarlyDepth::Off);
+        // Plain opaque: depth before the program, no kill, no views written.
+        let opaque = 0x1410;
+        assert_eq!(early_depth_of(opaque, &target, false, all), EarlyDepth::Given);
+        assert_eq!(early_depth_of(opaque, &target, false, off), EarlyDepth::Off);
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        assert_eq!(early_depth_of(0x50, &target, false, all), EarlyDepth::NotAsked);
+        assert_eq!(early_depth_of(0, &target, false, all), EarlyDepth::NotAsked);
+        // A depth or stencil export keeps the late test, whatever the switches.
+        for r in [all, none, off] {
+            for flag in [1, 2, 4] {
+                assert_eq!(early_depth_of(glass | flag, &target, true, r), EarlyDepth::Exports, "{flag} {r:?}");
+            }
+            for kind in 17..=20 {
+                assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true, r), EarlyDepth::Exports, "{kind} {r:?}");
+            }
+        }
+        // A coverage export (MASK_EXPORT_ENABLE or SV_Coverage) keeps the late
+        // test with its guard, also where it writes views; without the guard,
+        // the early test as before.
+        let coverage = [el(16), el(14)];
+        for (control, outputs) in [(opaque | MASK_EXPORT_ENABLE, &target[..]), (opaque, &coverage[..])] {
+            for uavs in [false, true] {
+                assert_eq!(early_depth_of(control, outputs, uavs, all), EarlyDepth::Coverage, "{control:#x}");
+                assert_eq!(early_depth_of(control, outputs, uavs, rule(true, true, false)), EarlyDepth::Coverage);
+                assert_eq!(early_depth_of(control, outputs, uavs, none), EarlyDepth::Given);
+                assert_eq!(early_depth_of(control, outputs, uavs, off), EarlyDepth::Off);
+            }
+        }
+        // A program that may discard and writes no unordered views (the
+        // dither fade-in) keeps the late test with its guard; one that writes
+        // views (glass) keeps the early one; without the guard, early as before.
+        let dither = opaque | KILL_ENABLE;
+        assert_eq!(dither, glass);
+        assert_eq!(early_depth_of(dither, &target, false, all), EarlyDepth::Discards);
+        assert_eq!(early_depth_of(dither, &target, false, rule(true, false, true)), EarlyDepth::Discards);
+        assert_eq!(early_depth_of(dither, &target, true, all), EarlyDepth::Given);
+        assert_eq!(early_depth_of(dither, &target, false, none), EarlyDepth::Given);
+        assert_eq!(early_depth_of(dither, &target, false, off), EarlyDepth::Off);
+        // A coverage export that may discard counts as a coverage export.
+        assert_eq!(early_depth_of(dither | MASK_EXPORT_ENABLE, &target, false, all), EarlyDepth::Coverage);
+    }
+
+    /// The rule's cache-key bits, and [`translation_settings`]' ` early-depth=` part: 7 by
+    /// default, nothing at all with `VICTORY_EARLY_DEPTH=0` (the key as before, whatever
+    /// the guards).
+    #[test]
+    fn the_early_depth_rule_is_keyed_only_when_on() {
+        let rule = |on, coverage_late, kill_late| EarlyDepthRule { on, coverage_late, kill_late };
+        assert_eq!(rule(true, true, true).bits(), 7);
+        assert_eq!(rule(true, false, true).bits(), 5);
+        assert_eq!(rule(true, true, false).bits(), 3);
+        assert_eq!(rule(true, false, false).bits(), 1);
+        for (c, k) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(rule(false, c, k).bits(), 0);
+        }
+        let settings = |on, guards| {
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(on));
+            EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(guards));
+            let s = translation_settings();
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+            EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(None));
+            s
+        };
+        let on = settings(Some(true), Some((true, true)));
+        assert!(on.contains(" early-depth=7"), "{on}");
+        assert!(settings(Some(true), Some((false, true))).contains(" early-depth=5"));
+        for guards in [Some((true, true)), Some((false, false))] {
+            let off = settings(Some(false), guards);
+            assert!(!off.contains("early-depth"), "{off}");
+            assert_eq!(off, on.replace(" early-depth=7", ""));
+        }
+    }
+
+    /// A pixel program whose console code tests depth before it declares
+    /// the host's early depth-stencil test (ShaderFlags bit 3; SPIR-V
+    /// `EarlyFragmentTests`) with `VICTORY_EARLY_DEPTH` on, and not with it off
+    /// nor where the console tests after it; with the guards on, not for a
+    /// program that may discard and writes no unordered views nor for a
+    /// coverage export (whose translation is then the one the switch off
+    /// gives); dxil.dll, where there is one, takes the declaration. Ported
+    /// from 96a082ae1, plus the direct SPIR-V route.
+    #[test]
+    fn the_consoles_early_depth_test_is_declared_with_the_switch() {
+        // (spirv: through `emit_spirv`'s capture, as `translate_spirv` lowers)
+        let translate = |db_shader_control: u32, on: bool, spirv: bool| {
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(on)));
+            let words = [
+                0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+                0xF800_180F,
+                0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+                0xBF81_0000,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 1,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            let lowered = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs,
+                prims: vec![],
+                mesh_stride: 0,
+                geometry: None,
+            })
+            .unwrap();
+            let route = |spirv| if spirv { early_depth_counts_spirv() } else { early_depth_counts() };
+            let before = route(spirv);
+            let (dxil, words) = if spirv {
+                let (out, words) = crate::emit_spirv::capture_for_test(&Default::default(), || {
+                    emit(&c, &native, &p, &st, &io, &res)
+                });
+                out.unwrap();
+                (Vec::new(), words.unwrap().0)
+            } else {
+                (emit(&c, &native, &p, &st, &io, &res).unwrap().dxil, Vec::new())
+            };
+            let after = route(spirv);
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+            (lowered.early_depth, dxil, words, before, after)
+        };
+        // (This program writes no unordered views.)
+        let guarded = |db_shader_control: u32, on: bool, guards: Option<(bool, bool)>| {
+            EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(guards));
+            let (early, dxil, _, before, after) = translate(db_shader_control, on, false);
+            EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(None));
+            (early, dxil, before, after)
+        };
+        let both = Some((true, true));
+        // Plain opaque: depth before the program, early Z then late Z, no kill.
+        let (given, dxil, before, after) = guarded(0x1410, true, both);
+        assert!(given, "asked for and switched on: declared");
+        assert!(after[0] > before[0], "counted as given");
+        // With kill: the late test for its discards (the dither fade-in).
+        let (discards, _, before, after) = guarded(0x1450, true, both);
+        assert!(!discards, "may discard, writes no unordered views: the late test");
+        assert!(after[4] > before[4], "counted as left late for its discards");
+        let (kill_early, _, _, _) = guarded(0x1450, true, Some((true, false)));
+        assert!(kill_early, "VICTORY_EARLY_DEPTH_KILL_LATE=0: the early test, as before");
+        // A coverage export: the late test, and the translation the switch off gives.
+        let (coverage, mask_dxil, before, after) = guarded(0x1510, true, both);
+        assert!(!coverage, "a coverage export keeps the late test");
+        assert!(after[3] > before[3], "counted as left late for its coverage");
+        let (_, off_dxil, _, _) = guarded(0x1510, false, both);
+        assert_eq!(mask_dxil, off_dxil, "a coverage export's translation changed with the switch");
+        let (coverage_early, _, _, _) = guarded(0x1510, true, Some((false, true)));
+        assert!(coverage_early, "VICTORY_EARLY_DEPTH_COVERAGE_LATE=0: the early test, as before");
+        let (off, off_opaque, before, after) = guarded(0x1410, false, both);
+        assert!(!off, "switched off: the late test, as before");
+        assert!(after[1] > before[1], "counted as left late");
+        assert_ne!(dxil, off_opaque, "the declaration is in the DXIL (so in vkpipe's SPIR-V key)");
+        let (late, _, _, _) = guarded(0, true, both);
+        assert!(!late, "the console tests after the program: the late test");
+        // The direct SPIR-V route: `OpExecutionMode %main EarlyFragmentTests` exactly where
+        // the flag is, counted apart.
+        let early_fragment_tests = |words: &[u32]| {
+            let mut at = 5;
+            let mut n = 0;
+            while at < words.len() {
+                let (len, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+                // (OpExecutionMode, mode 9)
+                if op == 16 && words.get(at + 2) == Some(&9) {
+                    assert_eq!(len, 3, "EarlyFragmentTests takes no operands");
+                    n += 1;
+                }
+                at += len.max(1);
+            }
+            n
+        };
+        EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(both));
+        let (given, _, words, before, after) = translate(0x1410, true, true);
+        assert!(given);
+        assert_eq!(early_fragment_tests(&words), 1, "opaque: EarlyFragmentTests");
+        assert!(after[0] > before[0], "counted as given on the SPIR-V route");
+        crate::emit_spirv::tests::validate_spirv_structure(&words).unwrap();
+        crate::emit_spirv::tests::spirv_val(&words);
+        for (control, on) in [(0x1410, false), (0x1450, true), (0x1510, true), (0, true)] {
+            let (early, _, words, _, _) = translate(control, on, true);
+            assert!(!early, "{control:#x} {on}");
+            assert_eq!(early_fragment_tests(&words), 0, "{control:#x} {on}: late");
+        }
+        EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(None));
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut dxil.clone()).unwrap();
+            v.validate(&mut mask_dxil.clone()).unwrap();
+        }
+        let _ = (dxil, mask_dxil);
+    }
 
     /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).
     /// DXC sets ShaderFlags.StencilRef (bit 11) for a pixel shader whose

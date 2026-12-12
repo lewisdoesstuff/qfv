@@ -403,6 +403,13 @@ pub(crate) fn setup_stage(ctx: &mut EmitCtx<'_>) -> Result<(), String> {
                     ctx.w.exec_mode(spv::MODE_DEPTH_GREATER, &[]);
                 }
             }
+            // The console's early depth test (`emit::early_depth`, vk Bug 2): DXIL's
+            // ForceEarlyDepthStencil. The rule never gives it to a program that writes depth
+            // or stencil; the check here keeps `EarlyFragmentTests` off a module with
+            // `DepthReplacing` (or a stencil export) whatever sets the flag.
+            if shader.flags & flags::EARLY_DEPTH_STENCIL != 0 && !kinds(17..=20) {
+                ctx.w.exec_mode(spv::MODE_EARLY_FRAGMENT_TESTS, &[]);
+            }
         }
         spv::EXEC_GL_COMPUTE => {
             let [x, y, z] = shader

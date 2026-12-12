@@ -420,6 +420,9 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
         }
+        // vk Bug 2: which pixel programs got the console's early depth test.
+        #[cfg(windows)]
+        crate::shader_cache::early_depth_line();
     }
     // The `capture-now` trigger (a picture after a timed run).
     #[cfg(windows)]
