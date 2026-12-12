@@ -431,6 +431,14 @@ impl Backend {
                 Err(e) => tracing::warn!(error = %e, "vk w24a: no layout for the prelude flush"),
             }
         }
+        let images = Arc::new(std::sync::Mutex::new(ImageArena::new(image_block())));
+        // W35 (`VICTORY_VK_W35_VRAM_FIX`): the arena's quarantine is judged
+        // at finished flips too, not only at its allocs and frees.
+        crate::mem::image_arena::register_idle(&dev, &images);
+        tracing::info!(
+            w35 = %crate::desc::tic_hold::w35_report(),
+            "vk w35: idle quarantine tick and budget-aware texture-header hold (VICTORY_VK_W35_VRAM_FIX)"
+        );
         Ok(Backend {
             dev,
             engine,
@@ -443,7 +451,7 @@ impl Backend {
             layouts,
             compile,
             cache,
-            images: Arc::new(std::sync::Mutex::new(ImageArena::new(image_block()))),
+            images,
             policy: victory_mem::ResidencyPolicy::new(),
             residency,
             sparse,

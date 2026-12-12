@@ -2967,6 +2967,9 @@ impl Submitter {
                 *e,
                 Box::new(move || {
                     crate::mem::grace::frame_done();
+                    // W35: the quarantine is judged while the title idles
+                    // (at most every 250 ms; never waits for the arena).
+                    crate::mem::image_arena::idle_tick();
                     drop(keep);
                 }),
             );

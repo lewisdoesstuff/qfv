@@ -118,6 +118,13 @@ static OS_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// factory per call). Cheap enough to look at before the full [`budget`];
 /// 0.0 without a figure.
 pub fn device_fill_fast(dev: &Device) -> f64 {
+    budget_fast(dev).device_fill()
+}
+
+/// [`device_fill_fast`]'s figures: the card's usage and budget (the budget
+/// the smaller of Vulkan's and the WDDM one [`budget`] last read). Host
+/// figures are left at zero.
+pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
     let mut mb = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut mb);
     // SAFETY: a plain query on our physical device; `mb` outlives the call.
@@ -143,5 +150,5 @@ pub fn device_fill_fast(dev: &Device) -> f64 {
             out.device_budget.min(os)
         };
     }
-    out.device_fill()
+    out
 }
