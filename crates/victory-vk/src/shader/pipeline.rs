@@ -1322,6 +1322,15 @@ impl CompilePool {
         q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize
     }
 
+    /// As [`CompilePool::busy`], but never waits for the queues' lock: `None`
+    /// if a worker or a title thread holds it just now. For the stats
+    /// overlay's sampler, which asks four times a second and keeps its last
+    /// count on a `None`; a title thread never waits behind it.
+    pub fn busy_try(&self) -> Option<usize> {
+        let q = self.shared.queues.try_lock().ok()?;
+        Some(q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize)
+    }
+
     /// Advances the pool's frame clock and destroys superseded `slot.fast`
     /// pipelines (after `VICTORY_VK_PIPE_RETIRE_FRAMES`, default 30 frames)
     /// plus idle GPL libraries once all graphics links and fast pipelines
@@ -1595,12 +1604,23 @@ fn spirv_hash(s: &Spirv) -> [u8; 32] {
 /// Jobs a worker has taken and not finished (`CompilePool::busy`).
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 
+/// Jobs the workers have finished since the process began (pipelines and
+/// optimising links made, failed ones too): what the stats overlay's
+/// `BUILT` shows. One relaxed add a job.
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// Compile jobs finished so far ([`FINISHED`]).
+pub fn jobs_finished() -> u64 {
+    FINISHED.load(Ordering::Relaxed)
+}
+
 fn worker(sh: Arc<Shared>, urgent_only: bool) {
     while let Some(job) = sh.next_job(urgent_only) {
         let id = job.ticket();
         RUNNING.fetch_add(1, Ordering::Relaxed);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&sh, job)));
         RUNNING.fetch_sub(1, Ordering::Relaxed);
+        FINISHED.fetch_add(1, Ordering::Relaxed);
         if ran.is_err() {
             // A waiter must never hang on a ticket whose compile panicked.
             sh.publish(id, Err(Error::Other("a pipeline compile panicked".into())));

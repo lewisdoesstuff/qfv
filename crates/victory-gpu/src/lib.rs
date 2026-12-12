@@ -537,6 +537,7 @@ mod cpu_split;
 mod gpu_class;
 pub mod list;
 pub mod object;
+pub mod io_meter;
 #[cfg(windows)]
 mod res_meter;
 #[cfg(windows)]

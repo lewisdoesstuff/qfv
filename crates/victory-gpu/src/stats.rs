@@ -21,8 +21,16 @@
 //!
 //! `VICTORY_STATS` (where the overlay starts): unset (or empty) 3, the
 //! default; `0` hidden; 1 a pill with the frame rate and the frame time; 2 a
-//! card with the frame-time graph, CPU, GPU, RAM and VRAM; 3 adds the PC's free
-//! RAM and draws a frame. In the game **F8** shows or hides it (back at the
+//! slim everyday card: the frame rate, frame time and 1% low, the frame-time
+//! graph and three rows (GPU and VRAM, CPU and RAM, resolution and the
+//! active modes); 3 the full telemetry card: P99, longest frame and the
+//! hitches of the last 10 s, the mode badges (console, RT), GPU and
+//! timing (busy, queued and idle ms a frame, wait, prepare), workload
+//! (draws and dispatches a frame, pipelines compiling and built, DirectStorage
+//! and texture streaming MB/s) and memory (RAM, commit, free, VRAM with a
+//! fill bar, shared). The new counters are all atomics the code already
+//! keeps or adds one relaxed add to (`io_meter`), read by the sampler's
+//! thread. In the game **F8** shows or hides it (back at the
 //! level it had; level 3 if it started hidden) and **Shift+F8** steps the
 //! level 1, 2, 3, 1 (`Osd`, `hotkey`; the keys are read by
 //! `window_mode`). Hidden, nothing is drawn or noted and the sampler's thread
@@ -284,6 +292,23 @@ pub(crate) enum F {
     /// `width * 65536 + height` (0: not known; `res_meter`).
     ResIn,
     ResOut,
+    /// Frames over 50 ms and over 100 ms among the frames of the last 10 s
+    /// (a frame over 100 ms is in both).
+    Hitch50,
+    Hitch100,
+    /// Compute dispatches a frame the title recorded.
+    Dispatches,
+    /// Pipeline compile jobs queued or being made now, and finished so far.
+    PipesBusy,
+    PipesBuilt,
+    /// MB a second read through DirectStorage, and of streamed texture
+    /// levels the engine had read into our memory.
+    IoMbs,
+    TexMbs,
+    /// What the run is set to: 1 for a Series S (0 a Series X), and 1 with
+    /// the structure builder on the card's RT cores.
+    SeriesS,
+    RtOn,
     Count,
 }
 
@@ -402,6 +427,9 @@ pub(crate) struct Point {
     pub(crate) overlay_frames: u64,
     pub(crate) overlay_text_ns: u64,
     pub(crate) overlay_text_writes: u64,
+    pub(crate) dispatches: u64,
+    pub(crate) io_bytes: u64,
+    pub(crate) tex_bytes: u64,
 }
 
 /// Rates between two points.
@@ -417,6 +445,9 @@ pub(crate) struct Rates {
     pub(crate) overlay_ms: f64,
     pub(crate) overlay_text_ms: f64,
     pub(crate) text_writes: f64,
+    pub(crate) dispatches: f64,
+    pub(crate) io_mbs: f64,
+    pub(crate) tex_mbs: f64,
 }
 
 /// The rates from `old` to `new`; zeros where nothing happened to divide by.
@@ -460,6 +491,10 @@ pub(crate) fn rates(old: &Point, new: &Point) -> Rates {
         } else {
             0.0
         },
+        dispatches: per_frame(old.dispatches, new.dispatches, 1.0),
+        // Bytes a second as MB (10^6, as DirectStorage's own log line says).
+        io_mbs: new.io_bytes.saturating_sub(old.io_bytes) as f64 / dt,
+        tex_mbs: new.tex_bytes.saturating_sub(old.tex_bytes) as f64 / dt,
     }
 }
 
@@ -469,6 +504,8 @@ pub(crate) struct History {
     points: std::collections::VecDeque<Point>,
     /// Samples taken, for the log line every fifth second.
     ticks: u32,
+    /// The compile pool's queue as last counted (kept when its lock was busy).
+    pipes_busy: usize,
 }
 
 impl History {
@@ -567,6 +604,9 @@ fn sample(source: &Source, history: &mut History) {
         overlay_frames: source.overlay_frames.load(Relaxed),
         overlay_text_ns: source.overlay_text_ns.load(Relaxed),
         overlay_text_writes: source.overlay_text_writes.load(Relaxed),
+        dispatches: dispatches_total(),
+        io_bytes: crate::io_meter::total_read(),
+        tex_bytes: tex_bytes_total(),
     };
     let r = history.note(point);
     // The frames of the last WINDOW_S seconds (or the ring's, if they are
@@ -575,6 +615,7 @@ fn sample(source: &Source, history: &mut History) {
     let n = source
         .ring
         .last_since(&mut lengths, source.fresh_from.load(Relaxed));
+    let (hitch50, hitch100) = hitches(&lengths[..n], WINDOW_S * 1_000_000);
     let (usual, p99, max, graph_max) = recent(&mut lengths[..n], WINDOW_S * 1_000_000);
     // SAFETY: plain data the call fills in, and our own process.
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
@@ -607,6 +648,19 @@ fn sample(source: &Source, history: &mut History) {
     let [(iw, ih), (ow, oh)] = crate::res_meter::last();
     s[F::ResIn as usize] = f64::from(iw << 16 | ih);
     s[F::ResOut as usize] = f64::from(ow << 16 | oh);
+    s[F::Hitch50 as usize] = f64::from(hitch50);
+    s[F::Hitch100 as usize] = f64::from(hitch100);
+    s[F::Dispatches as usize] = r.dispatches;
+    let (busy, built) = compile_load(history.pipes_busy);
+    history.pipes_busy = busy;
+    s[F::PipesBusy as usize] = busy as f64;
+    s[F::PipesBuilt as usize] = built as f64;
+    s[F::IoMbs as usize] = r.io_mbs;
+    s[F::TexMbs as usize] = r.tex_mbs;
+    s[F::SeriesS as usize] = f64::from(u8::from(
+        crate::console::current() == crate::console::Console::SeriesS,
+    ));
+    s[F::RtOn as usize] = f64::from(u8::from(crate::vkrt::requested()));
     source.snap.publish(&s);
     // For a run's log (and its check against the frame-rate line's and the
     // memory line's own numbers): the snapshot, every fifth second.
@@ -634,6 +688,59 @@ fn sample(source: &Source, history: &mut History) {
             g(F::OverlayTextMs),
             g(F::TextWrites),
         );
+    }
+}
+
+/// Frames over 50 ms and over 100 ms (`stats_draw::SLOW_US`, `SPIKE_US`) among
+/// the newest of `lengths` (microseconds, oldest first) that ended within
+/// `window_us` (as [`within`]); a frame over 100 ms is in both counts.
+pub(crate) fn hitches(lengths: &[u32], window_us: u64) -> (u32, u32) {
+    within(lengths, window_us)
+        .iter()
+        .fold((0, 0), |(slow, spike), &us| {
+            (
+                slow + u32::from(us > crate::stats_draw::SLOW_US),
+                spike + u32::from(us > crate::stats_draw::SPIKE_US),
+            )
+        })
+}
+
+/// Compute dispatches the title has recorded (vk; 0 without it).
+fn dispatches_total() -> u64 {
+    #[cfg(all(windows, feature = "vk"))]
+    {
+        crate::vklist::dispatches()
+    }
+    #[cfg(not(all(windows, feature = "vk")))]
+    {
+        0
+    }
+}
+
+/// Bytes of streamed texture levels the engine has had read into our memory
+/// (vk with the engine hooks; 0 without).
+fn tex_bytes_total() -> u64 {
+    #[cfg(all(windows, feature = "vk"))]
+    {
+        crate::vk_tex::mips::read_bytes_total()
+    }
+    #[cfg(not(all(windows, feature = "vk")))]
+    {
+        0
+    }
+}
+
+/// Pipeline compile jobs queued or being made (`last` when the pool's lock is
+/// busy just now), and jobs finished so far (vk; zeros without it).
+fn compile_load(last: usize) -> (usize, u64) {
+    #[cfg(all(windows, feature = "vk"))]
+    {
+        crate::vkpipe::compile_load(last)
+    }
+    #[cfg(not(all(windows, feature = "vk")))]
+    {
+        let _ = last;
+        (0, 0)
     }
 }
 
@@ -944,6 +1051,9 @@ mod tests {
             overlay_frames: 10,
             overlay_text_ns: 500,
             overlay_text_writes: 4,
+            dispatches: 500,
+            io_bytes: 10_000_000,
+            tex_bytes: 1_000_000,
         };
         let new = Point {
             at_us: 2_000_000,
@@ -957,8 +1067,14 @@ mod tests {
             overlay_frames: 22,
             overlay_text_ns: 500 + 12 * 30_000,
             overlay_text_writes: 4 + 18,
+            dispatches: 500 + 12 * 300,
+            io_bytes: 10_000_000 + 125_000_000,
+            tex_bytes: 1_000_000 + 14_500_000,
         };
         let r = rates(&old, &new);
+        assert!((r.dispatches - 300.0).abs() < 1e-9, "300 dispatches a frame");
+        assert!((r.io_mbs - 125.0).abs() < 1e-9, "125 MB over the second");
+        assert!((r.tex_mbs - 14.5).abs() < 1e-9);
         assert!(
             (r.overlay_text_ms - 0.03).abs() < 1e-9,
             "30 us of the 50 us a frame is the text"
@@ -1062,6 +1178,22 @@ mod tests {
     }
 
     #[test]
+    fn hitches_are_the_frames_over_50_and_over_100_ms_of_the_window_only() {
+        // Exactly 50 ms and 100 ms are not over; a 120 ms frame is in both.
+        let frames = [16_000u32, 50_000, 50_001, 100_000, 100_001, 120_000, 16_000];
+        assert_eq!(hitches(&frames, 10_000_000), (4, 2));
+        assert_eq!(hitches(&[], 10_000_000), (0, 0));
+        assert_eq!(hitches(&[16_700; 600], 10_000_000), (0, 0));
+        // 1 s frames: only the last ten are in the window; a slow one older than
+        // that is out.
+        let mut v = vec![60_000u32; 1];
+        v.extend(vec![16_000u32; 700]);
+        assert_eq!(hitches(&v, 10_000_000), (0, 0), "ended long before");
+        v.push(60_000);
+        assert_eq!(hitches(&v, 10_000_000), (1, 0));
+    }
+
+    #[test]
     fn a_stall_is_in_the_numbers_for_ten_seconds_after_it_ended_and_then_gone() {
         // A 40 s load among 56 ms frames (the screenshot: P99 1125 ms and the
         // longest 40,295 ms were of the last frames, however long ago).
@@ -1123,13 +1255,13 @@ mod tests {
     fn the_full_font_has_ink_for_what_the_text_uses() {
         for c in ('A'..='Z')
             .filter(|c| !"F P S".contains(*c))
-            .chain("0123456789.%/:-".chars())
+            .chain("0123456789.%/:-+>".chars())
         {
             assert_ne!(crate::fpsbox::glyph(c), [0; 7], "{c}");
         }
         assert_eq!(crate::fpsbox::glyph(' '), [0; 7]);
         // Rows are five dots wide.
-        for c in ('A'..='Z').chain("0123456789.%/:-".chars()) {
+        for c in ('A'..='Z').chain("0123456789.%/:->+".chars()) {
             assert!(crate::fpsbox::glyph(c).iter().all(|&r| r < 32), "{c}");
         }
     }

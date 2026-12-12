@@ -2735,6 +2735,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     prof::add(Phase::Read, started.elapsed(), out.len());
     w27b::add(w27b::C::ReadBytes, done as u64);
+    // The stats overlay's `IO` (one relaxed add).
+    victory_gpu::io_meter::note_read(done as u64);
     result
 }
 

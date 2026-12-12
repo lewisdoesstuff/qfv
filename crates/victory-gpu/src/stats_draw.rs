@@ -22,6 +22,16 @@
 //! guides at 16.7 ms (60 fps) and 33.3 ms (30 fps) and spikes in amber (over
 //! 50 ms) and red (over 100 ms).
 //!
+//! **Three tiers.** Level 1 is the pill. Level 2 is the everyday card: the
+//! headline (frame rate, frame time, 1% low), the graph and three rows (GPU
+//! busy and VRAM, CPU and RAM, resolution), no
+//! footer. Level 3 is the telemetry card: the headline and the peaks (P99,
+//! longest, the hitches over 50 and 100 ms in the last 10 s), the graph, the
+//! mode chips (console, RT), the resolution, and three groups,
+//! GPU / TIMING, WORKLOAD (draws and dispatches, pipelines compiling, disk and
+//! texture streaming) and MEMORY, then the keys. All of it is in the part
+//! that is made four times a second; a frame only draws the graph.
+//!
 //! The cost is held down by splitting the card. Everything but the graph's
 //! bars (changes four times a second, with the sampler's snapshot of the
 //! numbers) is drawn once for a snapshot (`Overlay::version`) and kept; a
@@ -153,18 +163,42 @@ enum Item {
     Headline,
     /// 99th percentile and longest frame.
     Peak,
+    /// Frames over 50 ms and over 100 ms in the last 10 s.
+    Hitch,
     /// A one pixel rule across.
     Rule,
     /// `FRAME TIME` and the graph's scale.
     GraphHead,
     /// The frame-time graph.
     Graph,
-    Gpu,
-    Cpu,
-    Mem,
-    Vram,
+    /// The console and ray tracing as chips.
+    Badges,
+    /// `RES` the frame's render size and the presented one.
     Res,
+    /// A group's name, with a rule running on from it (`SECTIONS`).
+    Section(u8),
+    /// Full: GPU busy and the submitter's wait for the card.
+    Gpu,
+    /// Full: cores busy and ms a frame preparing submissions.
+    Cpu,
+    /// Full: ms a frame the card had work of ours queued, and idle.
+    Queue,
+    /// Full: draws and dispatches a frame.
+    Work,
+    /// Full: pipelines compiling now and made so far.
+    Pipes,
+    /// Full: DirectStorage reads and streamed texture levels, MB a second.
+    Io,
+    /// Full: the process's working set and commit.
+    Mem,
+    /// Full: the PC's free RAM and the card's memory shared with it.
     Free,
+    /// Full: the card's memory, in numbers and as a bar.
+    Vram,
+    /// Medium: GPU busy and the card's memory.
+    MedGpu,
+    /// Medium: cores busy and RAM.
+    MedCpu,
     /// Line `n` of the A/B run's status.
     Ab(u8),
     /// The keys.
@@ -173,47 +207,70 @@ enum Item {
 
 use Item::*;
 
-/// Level 2 (medium), level 3 (full), and each with an A/B run's two lines.
-const MEDIUM: &[Item] = &[
-    Headline, Peak, Rule, GraphHead, Graph, Rule, Gpu, Cpu, Mem, Vram, Res,
-];
+/// The names of the full card's groups.
+const SECTIONS: [&str; 3] = ["GPU / TIMING", "WORKLOAD", "MEMORY"];
+
+/// Level 2 (medium: the everyday card, three rows under its graph), level 3
+/// (full: the whole telemetry card), and each with an A/B run's two lines.
+const MEDIUM: &[Item] = &[Headline, GraphHead, Graph, Rule, MedGpu, MedCpu, Res];
 const FULL: &[Item] = &[
-    Headline, Peak, Rule, GraphHead, Graph, Rule, Gpu, Cpu, Mem, Vram, Res, Rule, Free, Hint,
-];
-const MEDIUM_AB: &[Item] = &[
     Headline,
     Peak,
+    Hitch,
     Rule,
     GraphHead,
     Graph,
     Rule,
+    Badges,
+    Res,
+    Section(0),
     Gpu,
     Cpu,
+    Queue,
+    Section(1),
+    Work,
+    Pipes,
+    Io,
+    Section(2),
     Mem,
+    Free,
     Vram,
-    Res,
     Rule,
-    Ab(0),
-    Ab(1),
+    Hint,
+];
+const MEDIUM_AB: &[Item] = &[
+    Headline, GraphHead, Graph, Rule, MedGpu, MedCpu, Res, Rule, Ab(0), Ab(1),
 ];
 const FULL_AB: &[Item] = &[
     Headline,
     Peak,
+    Hitch,
     Rule,
     GraphHead,
     Graph,
     Rule,
+    Badges,
+    Res,
+    Section(0),
     Gpu,
     Cpu,
+    Queue,
+    Section(1),
+    Work,
+    Pipes,
+    Io,
+    Section(2),
     Mem,
-    Vram,
-    Res,
-    Rule,
     Free,
+    Vram,
+    Rule,
     Ab(0),
     Ab(1),
     Hint,
 ];
+
+/// Dots a chip is high: the text and a dot above and below.
+const CHIP_D: u32 = 9;
 
 /// Pixels an item is high, and the space under it, for dots of `t` pixels.
 fn item_h(item: Item, t: u32) -> u32 {
@@ -221,6 +278,9 @@ fn item_h(item: Item, t: u32) -> u32 {
         Headline => 15 * t,
         Rule => 1,
         Graph => GRAPH_D * t,
+        Badges => CHIP_D * t,
+        // A group's name has two dots of air above it.
+        Section(_) => 9 * t,
         _ => 7 * t,
     }
 }
@@ -228,7 +288,7 @@ fn item_h(item: Item, t: u32) -> u32 {
 fn item_after(item: Item, t: u32) -> u32 {
     match item {
         Headline => 4 * t,
-        GraphHead => 2 * t,
+        GraphHead | Section(_) => 2 * t,
         Hint => 0,
         _ => 3 * t,
     }
@@ -412,10 +472,22 @@ impl Canvas<'_> {
             return;
         }
         let (x0, x1) = (x0 as usize, x1 as usize);
-        for row in y0 as usize..y1 as usize {
+        let (r0, r1) = (y0 as usize, y1 as usize);
+        let bytes = (x1 - x0) * 4;
+        // The first row a pixel at a time; in a wide rectangle (the card's
+        // ground) the rows under it are copies of it, a move of bytes.
+        let first = r0 * self.pitch + x0 * 4;
+        for px in self.px[first..first + bytes].chunks_exact_mut(4) {
+            px.copy_from_slice(&c);
+        }
+        for row in r0 + 1..r1 {
             let from = row * self.pitch + x0 * 4;
-            for px in self.px[from..from + (x1 - x0) * 4].chunks_exact_mut(4) {
-                px.copy_from_slice(&c);
+            if bytes >= 256 {
+                self.px.copy_within(first..first + bytes, from);
+            } else {
+                for px in self.px[from..from + bytes].chunks_exact_mut(4) {
+                    px.copy_from_slice(&c);
+                }
             }
         }
     }
@@ -484,8 +556,8 @@ pub(crate) const NORMAL: u8 = 0;
 pub(crate) const SLOW: u8 = 1;
 pub(crate) const SPIKE: u8 = 2;
 /// Frames over this many microseconds are [`SLOW`], over the next [`SPIKE`].
-const SLOW_US: u32 = 50_000;
-const SPIKE_US: u32 = 100_000;
+pub(crate) const SLOW_US: u32 = 50_000;
+pub(crate) const SPIKE_US: u32 = 100_000;
 
 /// The bars for `lengths` (microseconds, oldest first; the newest at the
 /// right edge): each one's height in pixels of a graph `graph_h` high whose
@@ -692,6 +764,85 @@ fn draw_pill(c: &mut Canvas, sh: &Shape, snap: &Snap) {
     c.text(cell(12 + n + 1), y, "MS", t, colour::LABEL);
 }
 
+/// A frame size as the card prints it: `1440P` for a 16 by 9 one, else
+/// `WIDTHXHEIGHT`.
+fn size_text(w: u32, h: u32) -> String {
+    if u64::from(w) * 9 == u64::from(h) * 16 {
+        format!("{h}P")
+    } else {
+        format!("{w}X{h}")
+    }
+}
+
+/// The `RES` text and its colour: the render size, and `->` the presented
+/// one when they differ (`1440P -> 2160P`); `--` when not known.
+fn res_text(snap: &Snap) -> (String, Px) {
+    let ((iw, ih), (ow, oh)) = (
+        stats::unpack(snap[F::ResIn as usize]),
+        stats::unpack(snap[F::ResOut as usize]),
+    );
+    match (iw != 0, ow != 0) {
+        (true, true) if (iw, ih) != (ow, oh) => (
+            format!("{} -> {}", size_text(iw, ih), size_text(ow, oh)),
+            colour::VALUE,
+        ),
+        (true, _) => (size_text(iw, ih), colour::VALUE),
+        (false, true) => (size_text(ow, oh), colour::VALUE),
+        (false, false) => ("--".to_string(), colour::LABEL),
+    }
+}
+
+/// How full the card's memory is, 0 to 1 (0 when the budget is not known).
+fn vram_full(snap: &Snap) -> f64 {
+    let (used, budget) = (snap[F::VramUsedMb as usize], snap[F::VramBudgetMb as usize]);
+    if budget > 0.0 {
+        (used / budget).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The card's memory near its budget is what lost the device in runs 277
+/// and 279 (90 and 92 hundredths of it).
+fn vram_tone(full: f64) -> Px {
+    match full {
+        f if f >= 0.95 => colour::CORAL,
+        f if f >= 0.85 => colour::AMBER,
+        _ => colour::VALUE,
+    }
+}
+
+/// The PC's free RAM turns amber under 1.5 GB and coral under 0.75 (0 is
+/// "not known").
+fn free_tone(free_mb: f64) -> Px {
+    match free_mb {
+        f if f <= 0.0 || f.is_nan() => colour::VALUE,
+        f if f < 768.0 => colour::CORAL,
+        f if f < 1536.0 => colour::AMBER,
+        _ => colour::VALUE,
+    }
+}
+
+/// Pixels a chip with `text` is wide, for dots of `t`: the text, and three
+/// dots of room at each side.
+fn chip_w(text: &str, t: u32) -> u32 {
+    (text.chars().count() as u32 * CELL_D + 5) * t
+}
+
+/// A chip (a small tinted label) with `text` at (`x`, `y`) and its colour
+/// `fg`; the x it ends at.
+fn chip(c: &mut Canvas, x: i64, y: i64, text: &str, t: u32, fg: Px) -> i64 {
+    let (w, h) = (chip_w(text, t), CHIP_D * t);
+    c.rect(x, y, w, h, mix(colour::CARD, fg, 96));
+    c.rect(x + 1, y + 1, w.saturating_sub(2), h - 2, mix(colour::CARD, fg, 34));
+    c.glyphs(x + i64::from(3 * t), y + i64::from(t), text, t, fg);
+    x + i64::from(w)
+}
+
+/// Character column of the medium card's right group: its label; its numbers
+/// end at [`R_END`] and its unit is at [`R_UNIT`], as the full card's.
+const M_LABEL: u32 = 16;
+
 /// Everything of the card but the graph's bars, from `snap` and the A/B
 /// lines `ab`; the graph's rows have what is behind the bars.
 fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
@@ -734,6 +885,17 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 Some(("MAX", &format!("{:.1}", g(F::MaxMs)), "MS")),
                 colour::VALUE,
             ),
+            Hitch => {
+                // Frames over 50 ms and over 100 ms among those of the last
+                // 10 s: amber and coral when there are any.
+                let (slow, spike) = (g(F::Hitch50), g(F::Hitch100));
+                let tone = |n: f64, hot: Px| if n > 0.0 { hot } else { colour::VALUE };
+                put(c, l, y, 0, "HITCH", colour::LABEL);
+                put(c, l, y, 6, ">50MS", colour::LABEL);
+                put_num(c, l, y, 14, &format!("{slow:.0}"), tone(slow, colour::AMBER));
+                put(c, l, y, R_LABEL, ">100MS", colour::LABEL);
+                put_num(c, l, y, R_END, &format!("{spike:.0}"), tone(spike, colour::CORAL));
+            }
             Rule => c.rect(
                 i64::from(l.left()),
                 i64::from(y),
@@ -747,6 +909,34 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 put_num(c, l, y, stats::COLS, &scale, colour::LABEL);
             }
             Graph => draw_graph_back(c, sh, y, g(F::GraphMaxUs) as u32),
+            Badges => {
+                // The console and ray tracing, as chips.
+                let (y, gap) = (i64::from(y), i64::from(3 * t));
+                let console = if g(F::SeriesS) > 0.5 { "SERIES S" } else { "SERIES X" };
+                let x = chip(c, i64::from(l.left()), y, console, t, colour::SKY) + gap;
+                let (rt, tone) = if g(F::RtOn) > 0.5 {
+                    ("RT ON", colour::GOOD)
+                } else {
+                    ("RT OFF", colour::LABEL)
+                };
+                chip(c, x, y, rt, t, tone);
+            }
+            Res => {
+                let (text, tone) = res_text(snap);
+                put(c, l, y, 0, "RES", colour::LABEL);
+                put(c, l, y, L_TEXT, &text, tone);
+            }
+            Section(n) => {
+                let name = SECTIONS[usize::from(n).min(SECTIONS.len() - 1)];
+                let (y, tone) = (y + 2 * t, mix(colour::SKY, colour::CARD, 150));
+                let end = c.text(i64::from(l.left()), i64::from(y), name, t, tone);
+                // A rule runs on from the name to the card's text edge.
+                let from = end + i64::from(4 * t);
+                let right = i64::from(l.left() + INNER_D * t);
+                if right > from {
+                    c.rect(from, i64::from(y + 3 * t), (right - from) as u32, 1, colour::RULE);
+                }
+            }
             Gpu => pair(
                 c,
                 l,
@@ -763,56 +953,100 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
                 Some(("PREP", &format!("{:.1}", g(F::PrepMs)), "MS")),
                 colour::VALUE,
             ),
+            Queue => {
+                // Of each frame, the time the card had work of ours queued,
+                // and the time it had none (the CPU's or the title's wait).
+                let busy = (g(F::GpuBusy) / 100.0).clamp(0.0, 1.0);
+                let queued = g(F::Ms).max(0.0) * busy;
+                let idle = g(F::Ms).max(0.0) - queued;
+                let tone = if known && idle >= 0.5 * g(F::Ms) {
+                    colour::AMBER
+                } else {
+                    colour::VALUE
+                };
+                put(c, l, y, 0, "QUEUED", colour::LABEL);
+                put_num(c, l, y, 11, &format!("{queued:.1}"), colour::VALUE);
+                put(c, l, y, 12, "MS", colour::LABEL);
+                put(c, l, y, R_LABEL, "IDLE", colour::LABEL);
+                put_num(c, l, y, R_END, &format!("{idle:.1}"), tone);
+                put(c, l, y, R_UNIT, "MS", colour::LABEL);
+            }
+            Work => pair(
+                c,
+                l,
+                y,
+                ("DRAWS", &format!("{:.0}", g(F::Draws)), "/F"),
+                Some(("DISP", &format!("{:.0}", g(F::Dispatches)), "/F")),
+                colour::VALUE,
+            ),
+            Pipes => {
+                let busy = g(F::PipesBusy);
+                let tone = if busy > 0.5 { colour::AMBER } else { colour::VALUE };
+                pair(
+                    c,
+                    l,
+                    y,
+                    ("PIPES", &format!("{busy:.0}"), "COMP"),
+                    Some(("BUILT", &format!("{:.0}", g(F::PipesBuilt)), "")),
+                    tone,
+                );
+            }
+            Io => {
+                put(c, l, y, 0, "IO", colour::LABEL);
+                put_num(c, l, y, L_END, &format!("{:.1}", g(F::IoMbs)), colour::VALUE);
+                put(c, l, y, L_UNIT, "MB/S", colour::LABEL);
+                put(c, l, y, R_LABEL, "TEX", colour::LABEL);
+                put_num(c, l, y, 26, &format!("{:.1}", g(F::TexMbs)), colour::VALUE);
+                put(c, l, y, 27, "MB/S", colour::LABEL);
+            }
             Mem => pair(
                 c,
                 l,
                 y,
-                ("MEM", &stats::gb(g(F::RamMb)), "GB"),
+                ("RAM", &stats::gb(g(F::RamMb)), "GB"),
                 Some(("COMMIT", &stats::gb(g(F::CommitMb)), "GB")),
                 colour::VALUE,
             ),
-            Vram => {
-                // The card's memory near its budget is what lost the device
-                // in runs 277 and 279 (90 and 92 hundredths of it).
-                let full = if g(F::VramBudgetMb) > 0.0 {
-                    g(F::VramUsedMb) / g(F::VramBudgetMb)
-                } else {
-                    0.0
-                };
-                let tone = match full {
-                    f if f >= 0.95 => colour::CORAL,
-                    f if f >= 0.85 => colour::AMBER,
-                    _ => colour::VALUE,
-                };
-                let used = format!("{}/{}", stats::gb(g(F::VramUsedMb)), stats::gb(g(F::VramBudgetMb)));
-                put(c, l, y, 0, "VRAM", colour::LABEL);
-                put(c, l, y, L_TEXT, &used, tone);
-                put(c, l, y, L_TEXT + used.chars().count() as u32 + 1, "GB", colour::LABEL);
-                put(c, l, y, R_LABEL, "SHARED", colour::LABEL);
-                put_num(c, l, y, R_END, &stats::gb(g(F::SharedMb)), colour::VALUE);
-                put(c, l, y, R_UNIT, "GB", colour::LABEL);
-            }
-            Res => {
-                let ((iw, ih), (ow, oh)) = (stats::unpack(g(F::ResIn)), stats::unpack(g(F::ResOut)));
-                let (text, tone) = match (iw != 0, ow != 0) {
-                    (true, true) if (iw, ih) != (ow, oh) => {
-                        (format!("{iw}X{ih} TO {ow}X{oh}"), colour::VALUE)
-                    }
-                    (true, _) => (format!("{iw}X{ih}"), colour::VALUE),
-                    (false, true) => (format!("{ow}X{oh}"), colour::VALUE),
-                    (false, false) => ("--".to_string(), colour::LABEL),
-                };
-                put(c, l, y, 0, "RES", colour::LABEL);
-                put(c, l, y, L_TEXT, &text, tone);
-            }
             Free => pair(
                 c,
                 l,
                 y,
                 ("FREE", &stats::gb(g(F::FreeMb)), "GB"),
-                Some(("DRAWS", &format!("{:.0}", g(F::Draws)), "")),
-                colour::VALUE,
+                Some(("SHARED", &stats::gb(g(F::SharedMb)), "GB")),
+                free_tone(g(F::FreeMb)),
             ),
+            Vram => {
+                let full = vram_full(snap);
+                let tone = vram_tone(full);
+                let used = format!("{}/{}", stats::gb(g(F::VramUsedMb)), stats::gb(g(F::VramBudgetMb)));
+                put(c, l, y, 0, "VRAM", colour::LABEL);
+                put(c, l, y, L_TEXT, &used, tone);
+                put(c, l, y, L_TEXT + used.chars().count() as u32 + 1, "GB", colour::LABEL);
+                // How full it is, as a bar over the right group's columns.
+                let x = cell_x(l, R_LABEL);
+                let w = ((stats::COLS - R_LABEL) * CELL_D - 1) * t;
+                let fill = (full * f64::from(w)).round() as u32;
+                let bar = if tone == colour::VALUE { colour::SKY } else { tone };
+                c.rect(x, i64::from(y + 2 * t), w, 3 * t, colour::RULE);
+                c.rect(x, i64::from(y + 2 * t), fill, 3 * t, bar);
+            }
+            MedGpu => {
+                put(c, l, y, 0, "GPU", colour::LABEL);
+                put_num(c, l, y, 8, &format!("{:.0}%", g(F::GpuBusy)), colour::VALUE);
+                put(c, l, y, 9, "BUSY", colour::LABEL);
+                let used = format!("{}/{}", stats::gb(g(F::VramUsedMb)), stats::gb(g(F::VramBudgetMb)));
+                put(c, l, y, M_LABEL, "VRAM", colour::LABEL);
+                put_num(c, l, y, R_END, &used, vram_tone(vram_full(snap)));
+                put(c, l, y, R_UNIT, "GB", colour::LABEL);
+            }
+            MedCpu => {
+                put(c, l, y, 0, "CPU", colour::LABEL);
+                put_num(c, l, y, 8, &format!("{:.1}", g(F::Cores)), colour::VALUE);
+                put(c, l, y, 9, "CORES", colour::LABEL);
+                put(c, l, y, M_LABEL, "RAM", colour::LABEL);
+                put_num(c, l, y, R_END, &stats::gb(g(F::RamMb)), colour::VALUE);
+                put(c, l, y, R_UNIT, "GB", colour::LABEL);
+            }
             Ab(n) => {
                 if let Some(line) = ab.get(usize::from(n)) {
                     let tone = match line.tone {
@@ -1137,8 +1371,20 @@ mod tests {
         s[F::SharedMb as usize] = 1.2 * 1024.0;
         s[F::FreeMb as usize] = 3.1 * 1024.0;
         s[F::Draws as usize] = 4200.4;
-        s[F::ResIn as usize] = f64::from(1920u32 << 16 | 1080);
+        s[F::ResIn as usize] = f64::from(2560u32 << 16 | 1440);
         s[F::ResOut as usize] = f64::from(3840u32 << 16 | 2160);
+        // A Series X run with ray tracing: a few
+        // hitches in the last 10 s, two pipelines compiling, the title
+        // streaming.
+        s[F::Hitch50 as usize] = 7.0;
+        s[F::Hitch100 as usize] = 3.0;
+        s[F::Dispatches as usize] = 312.4;
+        s[F::PipesBusy as usize] = 2.0;
+        s[F::PipesBuilt as usize] = 1843.0;
+        s[F::IoMbs as usize] = 186.4;
+        s[F::TexMbs as usize] = 24.7;
+        s[F::SeriesS as usize] = 0.0;
+        s[F::RtOn as usize] = 1.0;
         s
     }
 
@@ -1565,6 +1811,157 @@ mod tests {
         assert_eq!(count(colour::AMBER), 0);
     }
 
+    // ---- the three tiers
+
+    /// How many pixels of colour `col` the rows of `item` have, in a card
+    /// drawn from `s` at `level` (dots of 3 pixels).
+    fn ink_of(level: u8, s: &Snap, item: Item, col: Px) -> u32 {
+        let (p, data, _) = render(level, 3, &source_with(&game_frames(100), s));
+        let l = Layout::new(level, 3);
+        let (_, y) = l.rows().find(|&(i, _)| i == item).expect("the card has it");
+        let mut n = 0;
+        for yy in y..y + item_h(item, 3) {
+            for xx in l.left()..l.left() + INNER_D * 3 {
+                n += u32::from(pixel(&p, &data, xx, yy) == col);
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn the_medium_card_is_much_slimmer_than_the_full_one() {
+        for scale in 1..=5 {
+            let h = |level| Layout::new(level, scale).height();
+            assert!(h(1) < h(2), "{scale}");
+            assert!(2 * h(2) < h(3), "medium {} full {} at {scale}", h(2), h(3));
+        }
+        // Medium: the headline, the graph and three rows; nothing of the
+        // developer numbers.
+        let m = Layout::new(2, 2);
+        let items: Vec<Item> = m.rows().map(|(i, _)| i).collect();
+        assert_eq!(items.iter().filter(|&&i| matches!(i, MedGpu | MedCpu | Res)).count(), 3);
+        for dev in [Peak, Hitch, Badges, Gpu, Cpu, Queue, Work, Pipes, Io, Mem, Free, Vram, Hint] {
+            assert!(!items.contains(&dev), "{dev:?} is for the full card");
+        }
+        assert!(items.contains(&Headline) && items.contains(&Graph));
+        // Full: every group the design names.
+        let f = Layout::new(3, 2);
+        let items: Vec<Item> = f.rows().map(|(i, _)| i).collect();
+        for want in [
+            Headline, Peak, Hitch, Graph, Badges, Res, Gpu, Cpu, Queue, Work, Pipes, Io, Mem, Free, Vram, Hint,
+        ] {
+            assert!(items.contains(&want), "{want:?}");
+        }
+        assert_eq!(items.iter().filter(|i| matches!(i, Section(_))).count(), SECTIONS.len());
+        // The A/B run's two lines go on both.
+        for level in [2, 3] {
+            let ab = Layout::with_ab(level, 2, true);
+            assert_eq!(ab.rows().filter(|(i, _)| matches!(i, Ab(_))).count(), 2);
+        }
+    }
+
+    #[test]
+    fn hitches_are_amber_over_50_ms_and_coral_over_100_ms_when_there_are_any() {
+        let mut s = snap();
+        s[F::Hitch50 as usize] = 0.0;
+        s[F::Hitch100 as usize] = 0.0;
+        assert_eq!(ink_of(3, &s, Hitch, colour::AMBER), 0);
+        assert_eq!(ink_of(3, &s, Hitch, colour::CORAL), 0);
+        s[F::Hitch50 as usize] = 5.0;
+        assert!(ink_of(3, &s, Hitch, colour::AMBER) > 50);
+        assert_eq!(ink_of(3, &s, Hitch, colour::CORAL), 0);
+        s[F::Hitch100 as usize] = 2.0;
+        assert!(ink_of(3, &s, Hitch, colour::CORAL) > 50);
+    }
+
+    #[test]
+    fn pipelines_compiling_are_amber_and_idle_ones_are_not() {
+        let mut s = snap();
+        s[F::PipesBusy as usize] = 0.0;
+        assert_eq!(ink_of(3, &s, Pipes, colour::AMBER), 0);
+        s[F::PipesBusy as usize] = 3.0;
+        assert!(ink_of(3, &s, Pipes, colour::AMBER) > 50);
+    }
+
+    #[test]
+    fn the_badges_show_the_console_and_ray_tracing_on_the_full_card_only() {
+        let mut s = snap();
+        // Series X, RT on: two chips.
+        assert!(ink_of(3, &s, Badges, colour::SKY) > 100, "the console");
+        assert!(ink_of(3, &s, Badges, colour::GOOD) > 100, "RT ON");
+        // RT off: a muted chip, none of the green.
+        s[F::RtOn as usize] = 0.0;
+        assert_eq!(ink_of(3, &s, Badges, colour::GOOD), 0);
+        assert!(ink_of(3, &s, Badges, colour::LABEL) > 50, "RT OFF");
+        // The medium card has no chips: its RES row is text alone, whatever
+        // the modes are.
+        for rt in [0.0, 1.0] {
+            let mut s = snap();
+            s[F::RtOn as usize] = rt;
+            assert_eq!(ink_of(2, &s, Res, colour::GOOD), 0, "no RT chip on medium");
+        }
+        let items: Vec<Item> = Layout::new(2, 2).rows().map(|(i, _)| i).collect();
+        assert!(!items.contains(&Badges));
+    }
+
+    #[test]
+    fn the_resolution_reads_render_arrow_output_and_is_not_made_up() {
+        let mut s = [0.0; FIELDS];
+        let pack = |w: u32, h: u32| f64::from(w << 16 | h);
+        assert_eq!(res_text(&s), ("--".to_string(), colour::LABEL));
+        s[F::ResIn as usize] = pack(2560, 1440);
+        s[F::ResOut as usize] = pack(3840, 2160);
+        assert_eq!(res_text(&s).0, "1440P -> 2160P");
+        s[F::ResIn as usize] = pack(1920, 1200);
+        assert_eq!(res_text(&s).0, "1920X1200 -> 2160P", "not 16 by 9: whole");
+        s[F::ResIn as usize] = pack(3840, 2160);
+        assert_eq!(res_text(&s).0, "2160P", "the same in and out");
+        s[F::ResIn as usize] = 0.0;
+        assert_eq!(res_text(&s).0, "2160P", "only the output is known");
+        s[F::ResOut as usize] = 0.0;
+        s[F::ResIn as usize] = pack(1280, 720);
+        assert_eq!(res_text(&s).0, "720P");
+        // Sizes that would overflow a sum are fine.
+        assert_eq!(size_text(u32::MAX, u32::MAX), format!("{0}X{0}", u32::MAX));
+    }
+
+    #[test]
+    fn memory_and_the_idle_card_warn_before_they_hurt() {
+        assert_eq!(vram_tone(0.5), colour::VALUE);
+        assert_eq!(vram_tone(0.85), colour::AMBER);
+        assert_eq!(vram_tone(0.95), colour::CORAL);
+        let mut s = snap();
+        s[F::VramUsedMb as usize] = 10.0 * 1024.0;
+        s[F::VramBudgetMb as usize] = 0.0;
+        assert_eq!(vram_full(&s), 0.0, "no budget known: not full");
+        s[F::VramBudgetMb as usize] = 11.0 * 1024.0;
+        assert!((vram_full(&s) - 10.0 / 11.0).abs() < 1e-9);
+        s[F::VramUsedMb as usize] = 99.0 * 1024.0;
+        assert_eq!(vram_full(&s), 1.0, "over the budget: the bar is full");
+        // The PC's free RAM: 0 is not known, not none.
+        assert_eq!(free_tone(0.0), colour::VALUE);
+        assert_eq!(free_tone(3.1 * 1024.0), colour::VALUE);
+        assert_eq!(free_tone(1200.0), colour::AMBER);
+        assert_eq!(free_tone(500.0), colour::CORAL);
+        // The VRAM bar's fill grows with the memory used.
+        let (mut lo, mut hi) = (snap(), snap());
+        lo[F::VramUsedMb as usize] = 2.0 * 1024.0;
+        hi[F::VramUsedMb as usize] = 10.5 * 1024.0;
+        let bar = |s: &Snap| {
+            [colour::SKY, colour::AMBER, colour::CORAL]
+                .iter()
+                .map(|&c| ink_of(3, s, Vram, c))
+                .sum::<u32>()
+        };
+        assert!(bar(&hi) > 3 * bar(&lo) / 2, "{} against {}", bar(&hi), bar(&lo));
+        // A card idler than busy is amber (the CPU is the limit).
+        let mut s = snap();
+        s[F::GpuBusy as usize] = 30.0;
+        assert!(ink_of(3, &s, Queue, colour::AMBER) > 30);
+        s[F::GpuBusy as usize] = 94.0;
+        assert_eq!(ink_of(3, &s, Queue, colour::AMBER), 0);
+    }
+
     // ---- the overlay
 
     /// Every byte of the visible card is written, whatever the buffer held.
@@ -1906,6 +2303,20 @@ mod tests {
             let per_frame = began.elapsed() / n;
             eprintln!("level {level}: {per_frame:?} a frame");
             assert!(per_frame < std::time::Duration::from_millis(5), "{per_frame:?}");
+            // The frame that has a new snapshot (four times a second): the
+            // text of the whole card made again, into a buffer of its own.
+            let mut snap = snap();
+            let began = Instant::now();
+            for i in 0..n {
+                snap[F::Fps as usize] = 30.0 + f64::from(i);
+                source.snap.publish(&snap);
+                let f = overlay.place(&source, &cfg(None), level, (1920, 1080)).unwrap();
+                overlay.fill(&source, &mut buf, held);
+                Overlay::count(&source, &f, 0);
+            }
+            let per_new = began.elapsed() / n;
+            eprintln!("level {level}: {per_new:?} a frame with a new snapshot");
+            assert!(per_new < std::time::Duration::from_millis(20), "{per_new:?}");
         }
     }
 
@@ -2019,10 +2430,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (fw, fh) = (1920u32, 1080u32);
         let source = source_with(&game_frames(400), &snap());
-        for (name, level, crop) in [
-            ("preview_full", 3u8, (440u32, 400u32)),
-            ("preview_medium", 2, (440, 340)),
-            ("preview_compact", 1, (340, 60)),
+        // The 2x images of the medium and the full card, for the side by side one.
+        let mut pair: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        for (name, level) in [
+            ("preview_full", 3u8),
+            ("preview_medium", 2),
+            ("preview_compact", 1),
         ] {
             let mut overlay = Overlay::default();
             let config = Config {
@@ -2035,7 +2448,9 @@ mod tests {
             overlay.fill(&source, &mut data, None);
             let mut back = backdrop(fw, fh);
             composite(&mut back, fw, &frame.placed, &data);
-            let (cw, ch) = crop;
+            // The card and its margin, from the frame's corner.
+            let m = Layout::with_ab(level, Layout::scale_for(&config, fh), false).margin();
+            let (cw, ch) = (frame.placed.x + frame.placed.width + m, frame.placed.y + frame.placed.height + m);
             let mut rgb = Vec::new();
             for y in 0..ch {
                 for x in 0..cw {
@@ -2050,7 +2465,25 @@ mod tests {
                 }
             }
             std::fs::write(dir.join(format!("{name}_2x.png")), png(cw * 2, ch * 2, &big)).unwrap();
+            if level >= 2 {
+                pair.push((cw * 2, ch * 2, big));
+            }
             eprintln!("wrote {name}: {}x{} at ({}, {})", frame.placed.width, frame.placed.height, frame.placed.x, frame.placed.y);
         }
+        // Medium (left) and full (right), side by side on a plain ground.
+        pair.reverse();
+        let gap = 24u32;
+        let w = pair.iter().map(|p| p.0).sum::<u32>() + gap * (pair.len() as u32 + 1);
+        let h = pair.iter().map(|p| p.1).max().unwrap_or(0);
+        let mut rgb: Vec<u8> = [16u8, 20, 28].repeat((w * h) as usize);
+        let mut x0 = gap;
+        for (cw, ch, img) in &pair {
+            for y in 0..*ch {
+                let (from, to) = (((y * w + x0) * 3) as usize, (y * cw * 3) as usize);
+                rgb[from..from + (*cw * 3) as usize].copy_from_slice(&img[to..to + (*cw * 3) as usize]);
+            }
+            x0 += cw + gap;
+        }
+        std::fs::write(dir.join("preview_medium_vs_full_2x.png"), png(w, h, &rgb)).unwrap();
     }
 }

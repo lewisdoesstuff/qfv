@@ -85,6 +85,20 @@ fn active() -> Option<&'static Backend> {
     crate::backend::vk()
 }
 
+/// The pipeline compile pool's load, for the stats overlay: compile jobs
+/// queued or being made (the last count if the pool's lock is busy just now:
+/// `busy_try` never waits) and jobs finished so far. `(0, 0)` without a
+/// backend. Looked at four times a second, by the sampler's thread.
+pub(crate) fn compile_load(last_busy: usize) -> (usize, u64) {
+    match active() {
+        Some(b) => (
+            b.compile.busy_try().unwrap_or(last_busy),
+            victory_vk::shader::pipeline::jobs_finished(),
+        ),
+        None => (0, 0),
+    }
+}
+
 /// Whether this process runs on vk (the stream's state is only read then).
 pub(crate) fn wanted() -> bool {
     crate::backend::selected() == crate::backend::Backend::Vk

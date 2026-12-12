@@ -446,6 +446,12 @@ pub(crate) fn counts() -> Counts {
     }
 }
 
+/// Dispatches the title recorded so far ([`Counts::dispatches`]) with one
+/// load, not the whole table: what the stats overlay's `DISP` reads.
+pub(crate) fn dispatches() -> u64 {
+    COUNTS[C::Dispatches as usize].load(Relaxed)
+}
+
 /// The counters as a line, once per 600 frames (at an Execute).
 fn log_now() {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
