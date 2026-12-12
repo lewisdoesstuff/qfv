@@ -465,7 +465,12 @@ impl Side {
         }
 
         let id = sl::next_id();
-        let auto_exposure = get(sl::EXPOSURE).is_none();
+        // On Vulkan Streamline 2.14.16 / NGX 310.9.16, enabling SL auto-exposure
+        // on the title's pre-exposed HDR colour buffer (`pre_exposure=1.0`)
+        // overexposes outdoor scenes by ~2-3 stops (runs 2148/2149 vs 2152/2153/2154).
+        // Default off; `VICTORY_DLSS_AUTO_EXPOSURE=1` re-enables it.
+        let auto_exposure = get(sl::EXPOSURE).is_none()
+            && std::env::var_os("VICTORY_DLSS_AUTO_EXPOSURE").is_some_and(|v| v == "1");
         let p = sl::prepare(cam, up.pre_exposure, auto_exposure, id).map_err(|why| {
             sl::once!(warn, "DLSS: an upscaling was left to the title: {why}");
             "DLSS's options or constants were refused"

@@ -44,6 +44,7 @@ once and the title's own upscaling runs as before.
 | `VICTORY_DLSS_JITTER` | two factors (`x,y`) on the jitter, e.g. `-1,1` | `1,1` |
 | `VICTORY_DLSS_MV` | two factors on the motion vector scale | `1,1` |
 | `VICTORY_DLSS_REACTIVE` | `0`: the reactive mask is not given to DLSS | given |
+| `VICTORY_DLSS_AUTO_EXPOSURE` | `1`: enable Streamline auto-exposure (off by default on Vulkan to avoid outdoor overexposure) | off |
 | `VICTORY_STREAMLINE_LOG` | a folder for Streamline's own verbose log | none |
 | `VICTORY_CUDA_PRELOAD` | `0`: CUDA starts with DLSS, not before the title | before |
 

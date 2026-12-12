@@ -1152,7 +1152,9 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
             preset = asked.as_ref().map_or("?", |a| plan::preset_name(plan::resolve(a.preset, p.mode))),
             hdr = up.camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = up.camera.depth_inverted(),
-            auto_exposure = !used(up, EXPOSURE),
+            auto_exposure = !used(up, EXPOSURE)
+                && std::env::var_os("VICTORY_DLSS_AUTO_EXPOSURE").is_some_and(|v| v == "1"),
+            pre_exposure = up.pre_exposure,
             reactive = used(up, REACTIVE),
             display_motion_vectors = up.camera.display_motion_vectors(),
             jitter = ?p.constants.jitter_offset,
