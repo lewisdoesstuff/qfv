@@ -908,8 +908,84 @@ struct AccelTags {
     /// The CPU's copy of `buf` (read before a clear, so a slot without a tag
     /// costs no write-combined store).
     mirror: Box<[AtomicU32]>,
+    /// Wave 31: one bit a slot, set (for good) before the slot's first
+    /// nonzero tag: a slot whose bit is clear has a 0 in `mirror`. 152 KiB
+    /// instead of `mirror`'s 4.75 MiB, so [`Heap::untag`]'s check of a slot
+    /// never tagged (nearly all) reads a line in cache.
+    ever: Box<[AtomicU64]>,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
+}
+
+// ---- Wave 31 (`VICTORY_VK_W31_DESC_OPT`, read in victory-gpu) -------------
+
+/// Wave 31's switch as victory-gpu last set it ([`set_w31`]; on by default).
+static W31_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets Wave 31's switch (victory-gpu's `VICTORY_VK_W31_DESC_OPT`, read a
+/// page sync at a time so a lap A/B flips it). Stores only a change.
+#[inline]
+pub fn set_w31(on: bool) {
+    if W31_ON.load(Ordering::Relaxed) != on {
+        W31_ON.store(on, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn w31() -> bool {
+    W31_ON.load(Ordering::Relaxed)
+}
+
+/// The heap's Wave 31 counters ([`w31_take`]).
+pub const W31_NAMES: [&str; 2] = ["untag_skips", "untag_reads"];
+
+static W31_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    static W31_HERE: std::cell::Cell<([u32; 2], u32)> = const { std::cell::Cell::new(([0; 2], 0)) };
+}
+
+/// Counts one [`Heap::untag`] (its tag check skipped by `ever`, or read),
+/// this thread's sums added to the shared ones every 4096.
+#[inline]
+fn w31_count(skipped: bool) {
+    let _ = W31_HERE.try_with(|c| {
+        let (mut v, mut n) = c.get();
+        v[usize::from(!skipped)] += 1;
+        n += 1;
+        if n >= 4096 {
+            for (g, x) in W31_COUNTS.iter().zip(&mut v) {
+                g.fetch_add(u64::from(std::mem::take(x)), Ordering::Relaxed);
+            }
+            n = 0;
+        }
+        c.set((v, n));
+    });
+}
+
+/// The heap's Wave 31 counters since the last call ([`W31_NAMES`]).
+pub fn w31_take() -> [u64; 2] {
+    std::array::from_fn(|i| W31_COUNTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Whether `slot` may hold a tag ([`AccelTags::ever`]; `true` past the
+/// bits: the mirror says).
+#[inline]
+fn ever_has(ever: &[AtomicU64], slot: u32) -> bool {
+    ever.get(slot as usize / 64)
+        .is_none_or(|w| w.load(Ordering::Relaxed) & (1u64 << (slot % 64)) != 0)
+}
+
+/// `slot` is about to hold a tag: its bit is set (for good; a load first,
+/// so a slot tagged again costs no locked instruction).
+#[inline]
+fn ever_mark(ever: &[AtomicU64], slot: u32) {
+    if let Some(w) = ever.get(slot as usize / 64) {
+        let bit = 1u64 << (slot % 64);
+        if w.load(Ordering::Relaxed) & bit == 0 {
+            w.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
 }
 
 /// `[slots tagged, tags cleared by a tag write of 0, tags cleared before a
@@ -1006,6 +1082,7 @@ impl AccelTags {
                 buf,
                 vram,
                 mirror: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+                ever: zeroed_atomics((slots as usize).div_ceil(64)),
                 pipeline: p[0],
                 layout,
             }),
@@ -1932,6 +2009,15 @@ impl Heap {
         let Some(t) = &self.tags else {
             return;
         };
+        // Wave 31: a slot never tagged has a 0 in the mirror; its bit says so
+        // without the mirror's line (a miss of a 4.75 MiB array a store).
+        if w31() {
+            let ever = ever_has(&t.ever, slot);
+            w31_count(!ever);
+            if !ever {
+                return;
+            }
+        }
         let m = &t.mirror[slot as usize];
         if m.load(Ordering::Relaxed) == 0 {
             return;
@@ -1968,6 +2054,9 @@ impl Heap {
             return;
         }
         if tag != 0 {
+            // Wave 31: the slot's `ever` bit before its mirror holds a tag
+            // (whatever the switch, so it is whole when the switch flips on).
+            ever_mark(&t.ever, slot);
             if self.gpu.is_none() {
                 let i = slot as usize * 2;
                 let lo = self.shadow[i].load(Ordering::Relaxed);
@@ -4127,6 +4216,68 @@ mod tests {
             want[..usize::from(len)].copy_from_slice(&bytes[..usize::from(len)]);
             assert_eq!(got, Some(want), "len {len}");
         }
+    }
+
+    /// Wave 31: `Heap::tag`/`Heap::untag`'s mirror and `ever` bits as they
+    /// use them, with or without the filter: a slot whose bit is clear has
+    /// a 0 in the mirror, so the filtered untag clears exactly the tags the
+    /// plain one does. Four threads on disjoint slots (title threads write
+    /// disjoint slots) sharing the bits' words, as on a heap.
+    #[test]
+    fn vk_cpu_w31_untag_filter_clears_what_the_mirror_says() {
+        const SLOTS: u32 = 4096;
+        let mirror: Vec<AtomicU32> = (0..SLOTS).map(|_| AtomicU32::new(0)).collect();
+        let plain: Vec<AtomicU32> = (0..SLOTS).map(|_| AtomicU32::new(0)).collect();
+        let ever = zeroed_atomics((SLOTS as usize).div_ceil(64));
+        let skips = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let (mirror, plain, ever, skips) = (&mirror, &plain, &ever, &skips);
+                s.spawn(move || {
+                    let mut x = 0x9E37_79B9u32.wrapping_mul(t + 1) | 1;
+                    for _ in 0..200_000 {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        // Slot `4k + t`: thread `t`'s own; their bit words
+                        // are shared with the other threads'.
+                        let slot = (x % (SLOTS / 4)) * 4 + t;
+                        let i = slot as usize;
+                        if x % 7 == 0 {
+                            // `tag(slot, n)`, n != 0 (or 0: a clear).
+                            let tag = (x >> 8) % 3;
+                            if tag != 0 {
+                                ever_mark(ever, slot);
+                            }
+                            mirror[i].store(tag, Ordering::Relaxed);
+                            plain[i].store(tag, Ordering::Relaxed);
+                        } else {
+                            // `untag(slot)`: filtered, and as before.
+                            if ever_has(ever, slot) {
+                                mirror[i].store(0, Ordering::Relaxed);
+                            } else {
+                                assert_eq!(mirror[i].load(Ordering::Relaxed), 0, "slot {slot}");
+                                skips.fetch_add(1, Ordering::Relaxed);
+                            }
+                            plain[i].store(0, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        for i in 0..SLOTS as usize {
+            assert_eq!(
+                mirror[i].load(Ordering::Relaxed),
+                plain[i].load(Ordering::Relaxed),
+                "slot {i}"
+            );
+            if mirror[i].load(Ordering::Relaxed) != 0 {
+                assert!(ever_has(&ever, i as u32), "slot {i}: tagged, bit clear");
+            }
+        }
+        assert!(skips.load(Ordering::Relaxed) > 0);
+        // Past the bits, the mirror decides.
+        assert!(ever_has(&ever, SLOTS * 64));
     }
 
     /// Binding 1's (`image: false`) or 2's slot `slot`, read from the
