@@ -97,8 +97,14 @@ libraries) is kept under the cache folder (default
 
 ### Input
 
-XInput pads work. While no pad is connected, the keyboard acts as one when the
-title's window has focus:
+XInput pads work, and so do pads XInput does not list, read from HID in the
+slots XInput leaves free: PlayStation DualShock 4, DualSense and DualSense
+Edge (USB or Bluetooth, with rumble; `VICTORY_DUALSENSE=0` off, `=1` beside
+XInput pads), Stadia controllers (`VICTORY_HID_PADS=0` off), and any other HID
+gamepad or joystick ("PC Controller", Switch Pro over Bluetooth; `victory
+pads` shows the button numbers a pad sends, `VICTORY_PAD_BUTTONS` sets its
+layout, `VICTORY_GENERIC_PADS=0` off). While no pad is connected, the keyboard
+acts as one when the title's window has focus:
 
 | Keys | Pad |
 |------|-----|
@@ -108,6 +114,16 @@ title's window has focus:
 | Q / E, Z / C | shoulders, triggers |
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
+
+A left click in the window captures the mouse for look (the right stick; left
+button = right trigger, right button = left trigger, middle = stick click);
+F10, Alt+Tab or Alt+Enter let go (`VICTORY_MNK=0` off). To bind your own keys,
+mouse buttons and the wheel, and set the look's sensitivity, copy
+[`bindings.ini`](bindings.ini) (`F` gets in a vehicle there) to
+`%LOCALAPPDATA%\victory\bindings.ini` (or beside the exe, or the working
+directory, or name it with `VICTORY_MNK_BINDINGS`) and edit it while the game
+is closed. Without the file nothing changes; a file that does not parse is
+logged and left out.
 
 ## Commands
 

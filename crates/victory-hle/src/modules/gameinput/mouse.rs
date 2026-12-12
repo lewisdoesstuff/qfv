@@ -15,13 +15,15 @@
 //! `VICTORY_MNK=auto` (default: on unless `VICTORY_BENCH` runs a route),
 //! `=0` off, `=1` on. `VICTORY_MOUSE_SENS` (1.0), `VICTORY_MOUSE_INVERT_Y=1`.
 //! A bench route's pad always wins: no look is applied while it runs.
+//! With a `bindings.ini` ([`super::mnk`]) the buttons (all five), the wheel
+//! and the keyboard are bound as the file says, and its `Sensitivity` sets
+//! the look; without one the buttons are the ones above.
 //!
 //! The look curve (velocity filter and radial dead-zone clear), the centre
 //! lock and the release rules are derived from LarpCity `larp`,
 //! `crates/larp-hle/src/modules/gameinput/mouse.rs` (commit 323edde:
 //! `smooth_mouse_stick`, `clip_cursor_to_client_center`, the capture and
-//! release rules), GPL-3.0-or-later. A small subset: no bindings file,
-//! wheel, map mouse or menus.
+//! release rules), GPL-3.0-or-later. A small subset: no map mouse or menus.
 
 use super::{PadState, RIGHT_STICK};
 
@@ -58,12 +60,32 @@ pub(super) struct Look {
     pub left_trigger: f32,
     pub right_trigger: f32,
     pub buttons: u32,
+    /// The mouse buttons held (bits [`LEFT`] to [`X2`]), for the bindings.
+    pub held: u32,
+    /// The wheel's pseudo key pressed now (`mnk::WHEEL_UP`, `WHEEL_DOWN`).
+    pub wheel: Option<u8>,
 }
 
 /// Mouse buttons held (bits).
 pub(super) const LEFT: u32 = 1;
 pub(super) const RIGHT: u32 = 2;
 pub(super) const MIDDLE: u32 = 4;
+/// The side buttons (Mouse4 and Mouse5 in the bindings).
+pub(super) const X1: u32 = 8;
+pub(super) const X2: u32 = 16;
+
+/// The bit of the mouse button with virtual-key code `vk` (1 left, 2 right,
+/// 4 middle, 5 and 6 the side buttons).
+pub(super) fn bit_of_key(vk: u8) -> Option<u32> {
+    match vk {
+        1 => Some(LEFT),
+        2 => Some(RIGHT),
+        4 => Some(MIDDLE),
+        5 => Some(X1),
+        6 => Some(X2),
+        _ => None,
+    }
+}
 
 impl Look {
     pub(super) fn new(stick: (f32, f32), held: u32) -> Look {
@@ -74,6 +96,17 @@ impl Look {
             right_trigger: on(LEFT),
             left_trigger: on(RIGHT),
             buttons: if held & MIDDLE != 0 { RIGHT_STICK } else { 0 },
+            held,
+            wheel: None,
+        }
+    }
+
+    /// Whether the mouse holds `vk` at this poll: a button's key code, or
+    /// a wheel notch's pseudo key.
+    pub(super) fn holds(&self, vk: u8) -> bool {
+        match vk {
+            super::mnk::WHEEL_UP | super::mnk::WHEEL_DOWN => self.wheel == Some(vk),
+            _ => bit_of_key(vk).is_some_and(|bit| self.held & bit != 0),
         }
     }
 }
@@ -93,18 +126,24 @@ pub(super) fn look_overlay(pad: &mut PadState, look: Look) {
 /// A raw mouse packet's button flags (`usButtonFlags`) over the buttons held.
 pub(super) fn fold_buttons(held: u32, flags: u16) -> u32 {
     let flags = u32::from(flags);
-    // (down, up) flag bits: left, right, middle.
-    [(0x1, 0x2, LEFT), (0x4, 0x8, RIGHT), (0x10, 0x20, MIDDLE)]
-        .iter()
-        .fold(held, |h, &(down, up, bit)| {
-            if flags & down != 0 {
-                h | bit
-            } else if flags & up != 0 {
-                h & !bit
-            } else {
-                h
-            }
-        })
+    // (down, up) flag bits: left, right, middle, side 1, side 2.
+    [
+        (0x1, 0x2, LEFT),
+        (0x4, 0x8, RIGHT),
+        (0x10, 0x20, MIDDLE),
+        (0x40, 0x80, X1),
+        (0x100, 0x200, X2),
+    ]
+    .iter()
+    .fold(held, |h, &(down, up, bit)| {
+        if flags & down != 0 {
+            h | bit
+        } else if flags & up != 0 {
+            h & !bit
+        } else {
+            h
+        }
+    })
 }
 
 /// A real pad being used (it takes the look back from the mouse).
@@ -189,6 +228,7 @@ mod os {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     use windows_sys::core::w;
 
+    use super::super::mnk::Wheel;
     use super::*;
 
     /// A key went down or up since the poll last looked.
@@ -202,6 +242,10 @@ mod os {
     static RAW_DX: AtomicI32 = AtomicI32::new(0);
     static RAW_DY: AtomicI32 = AtomicI32::new(0);
     static RAW_BUTTONS: AtomicU32 = AtomicU32::new(0);
+    /// The wheel's counts since the poll last looked (`WHEEL_DELTA` a notch).
+    static RAW_WHEEL: AtomicI32 = AtomicI32::new(0);
+    /// `usButtonFlags` bit: `usButtonData` holds a wheel delta (a signed word).
+    const RI_MOUSE_WHEEL: u16 = 0x0400;
     /// The message-only window raw input goes to (0 before it is made).
     static RAW_HWND: AtomicUsize = AtomicUsize::new(0);
 
@@ -238,6 +282,7 @@ mod os {
         })
     }
 
+    /// `VICTORY_MOUSE_SENS`, else the bindings' `Sensitivity`, else 1.0.
     fn sens() -> f32 {
         static S: OnceLock<f32> = OnceLock::new();
         *S.get_or_init(|| {
@@ -245,6 +290,11 @@ mod os {
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .filter(|s| s.is_finite())
+                .or_else(|| {
+                    super::super::mnk::active()
+                        .and_then(|b| b.sensitivity)
+                        .map(|s| s * super::super::mnk::SENSITIVITY_UNIT)
+                })
                 .map_or(1.0, |s| s.clamp(0.05, 20.0))
         })
     }
@@ -306,6 +356,12 @@ mod os {
                 if flags != 0 {
                     let held = RAW_BUTTONS.load(Relaxed);
                     RAW_BUTTONS.store(fold_buttons(held, flags), Relaxed);
+                }
+                if flags & RI_MOUSE_WHEEL != 0 {
+                    // SAFETY: the button half of the union, as above; the
+                    // wheel's delta is its signed data word.
+                    let delta = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
+                    RAW_WHEEL.fetch_add(i32::from(delta), Relaxed);
                 }
             }
             _ => {}
@@ -493,6 +549,14 @@ mod os {
         /// The left button was down at the last look (a capture needs a
         /// new click).
         was_down: bool,
+        /// The wheel's notches, played as presses ([`Wheel`]).
+        wheel: Wheel,
+    }
+
+    /// Milliseconds since the first look, the wheel's clock.
+    fn clock() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
     }
 
     /// How often a captured window's centre is looked at again (moved or
@@ -543,7 +607,15 @@ mod os {
                     .replace(now)
                     .map_or(0.001, |t| now.duration_since(t).as_secs_f32());
                 let stick = look_stick(&mut self.filter, dx, dy, dt, sens(), invert_y());
-                return Some(Look::new(stick, RAW_BUTTONS.load(Relaxed)));
+                let notches = RAW_WHEEL.swap(0, Relaxed);
+                if notches != 0 {
+                    self.wheel.scroll(notches);
+                }
+                let wheel = self.wheel.poll(clock());
+                return Some(Look {
+                    wheel,
+                    ..Look::new(stick, RAW_BUTTONS.load(Relaxed))
+                });
             }
             // SAFETY: a plain query.
             let down = foreground != 0 && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
@@ -569,6 +641,7 @@ mod os {
             }
             RAW_DX.store(0, Relaxed);
             RAW_DY.store(0, Relaxed);
+            RAW_WHEEL.store(0, Relaxed);
             // The capturing click came before the registration: it is not
             // a trigger pull.
             RAW_BUTTONS.store(0, Relaxed);
@@ -596,6 +669,7 @@ mod os {
             victory_gpu::window_mode::set_cursor_hidden(false);
             RAW_DX.store(0, Relaxed);
             RAW_DY.store(0, Relaxed);
+            RAW_WHEEL.store(0, Relaxed);
             RAW_BUTTONS.store(0, Relaxed);
             *self = Capture {
                 // A button still held does not capture again at once.
@@ -633,6 +707,16 @@ mod tests {
         let held = fold_buttons(held, 0x2 | 0x4); // left up, right down
         assert_eq!(held, MIDDLE | RIGHT);
         assert_eq!(fold_buttons(held, 0), held);
+        // Each button is its own bit: the side ones, and two triggers at once.
+        let held = fold_buttons(held, 0x1 | 0x40 | 0x100); // left, side 1, side 2 down
+        assert_eq!(held, MIDDLE | RIGHT | LEFT | X1 | X2);
+        let held = fold_buttons(held, 0x80 | 0x200 | 0x2); // sides and left up
+        assert_eq!(held, MIDDLE | RIGHT);
+        let held = fold_buttons(0, 0x1 | 0x4);
+        let look = Look::new((0.0, 0.0), held);
+        assert_eq!((look.left_trigger, look.right_trigger), (1.0, 1.0));
+        assert!(look.holds(1) && look.holds(2) && !look.holds(4) && !look.holds(5));
+        assert!(!look.holds(b'W'), "a key is not a mouse button");
         let look = Look::new((0.5, -0.25), RIGHT | MIDDLE);
         assert_eq!(
             (look.left_trigger, look.right_trigger, look.buttons),

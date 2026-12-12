@@ -311,6 +311,8 @@ pub(crate) fn write_pgo_profile() {
 fn end() {
     // Mouse look's cursor clip does not outlive the title.
     super::gameinput::release_mouse();
+    // A PlayStation pad read over HID would rumble on until switched off.
+    super::gameinput::stop_rumble();
     // WP-M21: under vk, the host-memory and texture-source lines once more.
     #[cfg(windows)]
     victory_gpu::log_vk_memory_at_exit();

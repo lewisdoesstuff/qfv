@@ -1,14 +1,18 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! (host slots 0-3), then from HID for the slots XInput leaves free
+//! ([`playstation`]: DualShock 4, DualSense, DualSense Edge; [`generic`]: any
+//! other HID joystick or gamepad; `stadia`: Google's Stadia controller);
+//! while none is connected, the keyboard drives one stand-in gamepad
+//! (`FALLBACK_BUTTONS`, or the keys of a `bindings.ini`, [`mnk`]). The
+//! keyboard is a device of its own too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 //!
 //! The poll runs every `VICTORY_INPUT_POLL_MS` (default 1; it was a fixed
 //! 8 ms, up to 8 ms of input age before the title read it; `=8` is the old
 //! pace). The keyboard is swept every 8 ms and at once when a key goes
 //! down or up (raw input wakes the poll, [`mouse`]), so the faster poll
-//! adds no key sweeps. Mouse look (`VICTORY_MNK`) is in [`mouse`].
+//! adds no key sweeps. Mouse look (`VICTORY_MNK`) is in [`mouse`]; the
+//! optional `bindings.ini` that sets its keys, buttons and wheel is [`mnk`].
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -63,7 +67,54 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
+/// `bindings.ini`: customizable mouse and keyboard controls (optional).
+#[path = "mnk.rs"]
+mod mnk;
 mod mouse;
+
+// PlayStation pads (DualShock 4, DualSense, DualSense Edge) read straight
+// from HID, USB or Bluetooth; any other HID pad; the Stadia controller.
+#[cfg(any(windows, test))]
+mod generic;
+#[cfg(any(windows, test))]
+mod playstation;
+#[cfg(windows)]
+mod stadia;
+
+/// `victory pads`: the pads XInput lists, then what each generic HID pad
+/// sends for `seconds` (its button numbers, for `VICTORY_PAD_BUTTONS`).
+#[cfg(windows)]
+pub fn monitor_pads(seconds: u64) {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    let xinput: Vec<String> = (0..PADS as u32)
+        .filter(|&slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            unsafe { XInputGetState(slot, &mut state) == 0 }
+        })
+        .map(|slot| slot.to_string())
+        .collect();
+    if xinput.is_empty() {
+        println!("XInput pads: none.");
+    } else {
+        println!("XInput pads (read first) in slots {}.", xinput.join(", "));
+    }
+    if !generic::enabled() {
+        println!("Generic HID pads: off (VICTORY_GENERIC_PADS=0).");
+        return;
+    }
+    generic::monitor(seconds);
+}
+
+/// Stops the motors of the PlayStation pads read over HID, before the
+/// process ends (XInput pads stop by themselves when it does).
+pub(crate) fn stop_rumble() {
+    #[cfg(windows)]
+    if playstation::stop_rumble() {
+        // Their readers send it with their next report.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// Readings kept per device for next/previous lookups (about two seconds
 /// of a pad that changes every poll).
@@ -137,6 +188,10 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
     /// What mouse look adds to the pad this poll (after `pad` and `keys`).
     fn mouse(&mut self) -> Option<mouse::Look> {
+        None
+    }
+    /// The `bindings.ini` in use, when mouse look is on and there is one.
+    fn bindings(&self) -> Option<&'static mnk::Bindings> {
         None
     }
 }
@@ -501,13 +556,13 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, look) = {
+        let (pads, keys, look, bindings) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
-            (pads, keys, source.mouse())
+            (pads, keys, source.mouse(), source.bindings())
         };
-        let events = self.state().poll(&self.devices, pads, keys, look);
+        let events = self.state().poll(&self.devices, pads, keys, look, bindings);
         self.deliver(events);
     }
 
@@ -593,6 +648,7 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         look: Option<mouse::Look>,
+        bindings: Option<&mnk::Bindings>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -603,11 +659,17 @@ impl State {
         // Mouse look goes on the pad the title reads (the first real one,
         // else the stand-in), and never while a bench route drives.
         let look = look.filter(|_| route.is_none());
+        // A `bindings.ini` sets which of the mouse's buttons and wheel are
+        // which controls, and the keys of the stand-in pad.
+        let bindings = bindings.filter(|_| route.is_none());
         let mut pads = pads;
         if let Some(look) = look
             && let Some(pad) = pads.iter_mut().flatten().next()
         {
-            mouse::look_overlay(pad, look);
+            match bindings {
+                Some(b) => b.overlay(pad, look),
+                None => mouse::look_overlay(pad, look),
+            }
         }
         if let Some(pad) = pads[0].as_mut() {
             bench_overlay(pad, route);
@@ -616,10 +678,16 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let mut pad = fallback(&keys);
-            if let Some(look) = look {
-                mouse::look_overlay(&mut pad, look);
-            }
+            let mut pad = match bindings {
+                Some(b) => b.stand_in(&keys, look),
+                None => {
+                    let mut pad = fallback(&keys);
+                    if let Some(look) = look {
+                        mouse::look_overlay(&mut pad, look);
+                    }
+                    pad
+                }
+            };
             bench_overlay(&mut pad, route);
             Value::Pad(pad)
         });
@@ -1305,6 +1373,15 @@ mod host {
 
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The pads of the last refresh (at slot 0): XInput's, then the HID
+        /// ones in the slots it leaves free.
+        pads: [Option<PadState>; PADS],
+        /// The HID pad (a connection id) each slot of `pads` holds, if one:
+        /// its rumble goes there, and it keeps its slot while it is there.
+        hid_slots: [Option<u64>; PADS],
+        /// The keys a `bindings.ini` binds, swept besides the stand-in pad's
+        /// under `VICTORY_QUIET_SYSCALLS` (empty without one).
+        bound_keys: Vec<u8>,
         /// Our foreground window at the last `keys` (0: not ours).
         foreground: usize,
         /// The keys the last sweep found held, and when it ran.
@@ -1321,6 +1398,9 @@ mod host {
         fn default() -> Host {
             Host {
                 empty_until: Default::default(),
+                pads: Default::default(),
+                hid_slots: Default::default(),
+                bound_keys: super::mnk::active().map_or_else(Vec::new, |b| b.keys()),
                 foreground: 0,
                 swept: Vec::new(),
                 swept_at: None,
@@ -1345,7 +1425,19 @@ mod host {
                 // were 1.35 ms a frame of kernel time, run 961). The title
                 // then sees no other key held.
                 let all: Vec<u8> = if victory_gpu::quiet_syscalls() {
-                    QUIET_KEYS.to_vec()
+                    // A bound Shift, Ctrl or Alt is read as its left and
+                    // right keys, as the devices report them.
+                    let sides = |vk: u8| match vk {
+                        16 => [0xA0, 0xA1],
+                        17 => [0xA2, 0xA3],
+                        18 => [0xA4, 0xA5],
+                        _ => [vk, vk],
+                    };
+                    let mut all = QUIET_KEYS.to_vec();
+                    all.extend(self.bound_keys.iter().flat_map(|&vk| sides(vk)));
+                    all.sort_unstable();
+                    all.dedup();
+                    all
                 } else {
                     (0x08..=0xFE_u8).collect()
                 };
@@ -1360,6 +1452,67 @@ mod host {
             &self.swept
         }
 
+        /// XInput's pad in host slot `slot`; `None` when it is empty (and
+        /// not asked again for [`EMPTY_SLOT_RECHECK`]).
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
+            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+                return None;
+            }
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                return None;
+            }
+            self.empty_until[slot] = None;
+            Some(convert(&state.Gamepad))
+        }
+
+        /// Reads every pad: XInput's, then HID ones in the slots left free,
+        /// then a Stadia controller in the first slot still free
+        /// (`VICTORY_HID_PADS=0`: not).
+        fn refresh_pads(&mut self) {
+            use super::playstation::{Mode, mode, pads, slots};
+            let xinput: [Option<PadState>; PADS] = std::array::from_fn(|slot| self.xinput(slot));
+            let sony = mode();
+            let generic = super::generic::enabled();
+            let hid_mode = if sony == Mode::Off && generic {
+                Mode::Auto
+            } else {
+                sony
+            };
+            self.pads = slots(hid_mode, xinput, &mut self.hid_slots, || {
+                let mut found = if sony == Mode::Off {
+                    Vec::new()
+                } else {
+                    pads()
+                };
+                if generic {
+                    found.extend(super::generic::pads());
+                }
+                found
+            });
+            if let Some(stadia) = super::stadia::latest()
+                && let Some(free) = self.pads.iter_mut().find(|p| p.is_none())
+            {
+                *free = Some(stadia);
+            }
+            self.pad_used = self.pads.iter().flatten().any(super::mouse::deliberate);
+            // The scripted keys (`VICTORY_KEYS`) also press the first
+            // pad's buttons, by the stand-in pad's table: with a real pad
+            // connected the stand-in is not there, and a title that listens
+            // to the pad (the title's start screen) saw nothing.
+            if let Some(pad) = self.pads[0].as_mut() {
+                for vk in scripted() {
+                    if let Some(&(_, button)) =
+                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                    {
+                        pad.buttons |= button;
+                    }
+                }
+            }
+        }
+
         fn scan(&mut self, vk: u8) -> u32 {
             let s = &mut self.scans[usize::from(vk)];
             if *s == 0 {
@@ -1372,36 +1525,15 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // XInput first; HID pads take the slots XInput leaves free:
+            // PlayStation pads (PS4 and PS5; `VICTORY_DUALSENSE`: 0 off, 1
+            // both) and generic ones (no-name USB pads and the like;
+            // `VICTORY_GENERIC_PADS=0` off), which follow `VICTORY_DUALSENSE`'s
+            // 1 too. All slots are read at slot 0, as one poll.
             if slot == 0 {
-                self.pad_used = false;
+                self.refresh_pads();
             }
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
-            let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
-            }
-            self.empty_until[slot] = None;
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
-            self.pad_used |= super::mouse::deliberate(&pad);
-            // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
-            if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) =
-                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
-                    {
-                        pad.buttons |= button;
-                    }
-                }
-            }
-            Some(pad)
+            self.pads[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1438,7 +1570,19 @@ mod host {
             self.look.poll(self.foreground, self.pad_used)
         }
 
+        fn bindings(&self) -> Option<&'static super::mnk::Bindings> {
+            super::mnk::active()
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A slot a HID pad has is one XInput left empty. Generic pads
+            // do not rumble.
+            if let Some(id) = self.hid_slots[slot] {
+                if id & super::generic::ID == 0 {
+                    super::playstation::rumble(id, low, high);
+                }
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
@@ -1583,6 +1727,7 @@ mod tests {
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
         look: Option<mouse::Look>,
+        bindings: Option<&'static mnk::Bindings>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1600,6 +1745,90 @@ mod tests {
         fn mouse(&mut self) -> Option<mouse::Look> {
             self.0.lock().unwrap().look
         }
+        fn bindings(&self) -> Option<&'static mnk::Bindings> {
+            self.0.lock().unwrap().bindings
+        }
+    }
+
+    /// The shipped `bindings.ini`, parsed once for the tests.
+    fn shipped() -> &'static mnk::Bindings {
+        static B: LazyLock<mnk::Bindings> =
+            LazyLock::new(|| mnk::parse(include_str!("../../../../bindings.ini")).unwrap());
+        &B
+    }
+
+    /// With a `bindings.ini` the stand-in pad takes its keys from the file
+    /// (`F` is Y, get in a vehicle, not the stock stick click), the mouse's
+    /// buttons are the file's and two triggers can be held at once; the
+    /// stock keys that are not in the file do nothing.
+    #[test]
+    fn a_bindings_file_drives_the_stand_in_pad() {
+        let (hub, host) = fake();
+        host.lock().unwrap().bindings = Some(shipped());
+        host.lock().unwrap().keys = vec![key(b'F'), key(b'W'), key(b'Z'), key(b'L')];
+        host.lock().unwrap().look =
+            Some(mouse::Look::new((0.5, -0.25), mouse::LEFT | mouse::RIGHT));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(
+            pad(r),
+            PadState {
+                buttons: Y,
+                left_trigger: 1.0,
+                right_trigger: 1.0,
+                left_y: 1.0,
+                right_x: 0.5,
+                right_y: -0.25,
+                ..Default::default()
+            }
+        );
+        release(r);
+        // The wheel notch is a press of the file's key for it.
+        let wheeled = mnk::parse("X = WheelUp").unwrap();
+        host.lock().unwrap().bindings = Some(Box::leak(Box::new(wheeled)));
+        host.lock().unwrap().keys = Vec::new();
+        host.lock().unwrap().look = Some(mouse::Look {
+            wheel: Some(mnk::WHEEL_UP),
+            ..Default::default()
+        });
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, X);
+        release(r);
+    }
+
+    /// A real pad keeps its own state under the file: the mouse adds its
+    /// look and the buttons the file gives it, and the keyboard does nothing.
+    #[test]
+    fn a_real_pad_keeps_its_state_under_a_bindings_file() {
+        let (hub, host) = fake();
+        host.lock().unwrap().bindings = Some(shipped());
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            left_x: -0.5,
+            ..Default::default()
+        });
+        host.lock().unwrap().keys = vec![key(b'F'), key(b'D')];
+        host.lock().unwrap().look = Some(mouse::Look::new((0.1, 0.2), mouse::RIGHT));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(
+            pad(r),
+            PadState {
+                buttons: B,
+                left_x: -0.5,
+                left_trigger: 1.0,
+                right_x: 0.1,
+                right_y: 0.2,
+                ..Default::default()
+            }
+        );
+        release(r);
+        // No stand-in pad beside a real one.
+        assert_eq!(
+            current(hub, GAMEPAD_KIND, FALLBACK),
+            Err(DEVICE_DISCONNECTED)
+        );
     }
 
     /// Mouse look turns the stand-in pad's right stick, or the first real
