@@ -20,10 +20,11 @@
 //! frame, and it is a diagnostics build's.
 //!
 //! `VICTORY_STATS` (where the overlay starts): unset (or empty) 3, the
-//! default; `0` hidden; 1 a pill with the frame rate and the frame time; 2 a
+//! default; `0` hidden; 1 a pill with the frame rate and the frame time (and
+//! `PIPES n`, the pipelines compiling, while n > 0); 2 a
 //! slim everyday card: the frame rate, frame time and 1% low, the frame-time
 //! graph and three rows (GPU and VRAM, CPU and RAM, resolution and the
-//! active modes); 3 the full telemetry card: P99, longest frame and the
+//! active modes, and `PIPES n` at its right end while n > 0); 3 the full telemetry card: P99, longest frame and the
 //! hitches of the last 10 s, the mode badges (console, RT), GPU and
 //! timing (busy, queued and idle ms a frame, wait, prepare), workload
 //! (draws and dispatches a frame, pipelines compiling and built, DirectStorage

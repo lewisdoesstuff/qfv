@@ -25,7 +25,11 @@
 //! **Three tiers.** Level 1 is the pill. Level 2 is the everyday card: the
 //! headline (frame rate, frame time, 1% low), the graph and three rows (GPU
 //! busy and VRAM, CPU and RAM, resolution), no
-//! footer. Level 3 is the telemetry card: the headline and the peaks (P99,
+//! footer. Pipelines compiling (the compile pool's busy count) show at every
+//! level while there are any: `PIPES 3` after the pill's text (the pill is
+//! that much wider, `Layout::pipes`), `PIPES 3` at the right end of the
+//! medium card's resolution row (the card keeps its size), the full card's
+//! `Pipes` row. Level 3 is the telemetry card: the headline and the peaks (P99,
 //! longest, the hitches over 50 and 100 ms in the last 10 s), the graph, the
 //! mode chips (console, RT), the resolution, and three groups,
 //! GPU / TIMING, WORKLOAD (draws and dispatches, pipelines compiling, disk and
@@ -153,6 +157,27 @@ const GRAPH_D: u32 = 18;
 const PILL_CELLS: u32 = 21;
 /// Dots across the pill: its status dot, a gap, and the text.
 const PILL_INNER_D: u32 = 5 + 3 + PILL_CELLS * CELL_D - 1;
+/// Characters the pipelines compiling take after the pill's text while there
+/// are any: a gap, `PIPES ` and the count's digits (`Layout::pipes`).
+const PIPES_GAP_CELLS: u32 = 1;
+const PIPES_LABEL_CELLS: u32 = 6;
+
+/// The pipeline pool's busy count (`F::PipesBusy`) as the pill and the medium
+/// card show it: whole, at most 999, and none while nothing is compiling
+/// (the full card's `Pipes` row uses the same `> 0.5` test).
+fn pipes_count(busy: f64) -> Option<u32> {
+    (busy > 0.5).then(|| (busy.round().max(1.0) as u32).min(999))
+}
+
+/// Digits of [`pipes_count`]: 0 when it is not shown.
+fn pipes_digits(busy: f64) -> u8 {
+    match pipes_count(busy) {
+        None => 0,
+        Some(n) if n >= 100 => 3,
+        Some(n) if n >= 10 => 2,
+        Some(_) => 1,
+    }
+}
 /// Most pixels a corner is rounded by (and rows of it: `Placed::inset`).
 const MAX_CORNER: u32 = 8;
 
@@ -173,7 +198,9 @@ enum Item {
     Graph,
     /// The console and ray tracing as chips.
     Badges,
-    /// `RES` the frame's render size and the presented one.
+    /// `RES` the frame's render size and the presented one; on the medium
+    /// card, `PIPES n` (the compile pool's busy count) at its right end
+    /// while `n > 0`.
     Res,
     /// A group's name, with a rule running on from it (`SECTIONS`).
     Section(u8),
@@ -310,6 +337,11 @@ pub(crate) struct Layout {
     pub(crate) scale: u32,
     pub(crate) level: u8,
     pub(crate) ab: bool,
+    /// Digits of the pipelines-compiling count the pill carries after its
+    /// text (`PIPES 3`), 0 when it carries none: the pill is that much wider.
+    /// Always 0 on a card, whose size does not change (the medium card's
+    /// count goes in its `Res` row).
+    pub(crate) pipes: u8,
 }
 
 impl Layout {
@@ -324,6 +356,23 @@ impl Layout {
             scale: scale.clamp(1, 8),
             level: level.clamp(1, 3),
             ab,
+            pipes: 0,
+        }
+    }
+
+    /// As it is, with `digits` of the pipelines compiling after the pill's
+    /// text (see [`Layout::pipes`]); a card takes none.
+    pub(crate) fn with_pipes(mut self, digits: u8) -> Layout {
+        self.pipes = if self.pill() { digits.min(3) } else { 0 };
+        self
+    }
+
+    /// Dots the pill's pipelines-compiling text adds to its width.
+    fn pipes_d(&self) -> u32 {
+        if self.pipes == 0 {
+            0
+        } else {
+            (PIPES_GAP_CELLS + PIPES_LABEL_CELLS + u32::from(self.pipes)) * CELL_D
         }
     }
 
@@ -383,7 +432,11 @@ impl Layout {
     }
 
     pub(crate) fn width(&self) -> u32 {
-        let inner = if self.pill() { PILL_INNER_D } else { INNER_D };
+        let inner = if self.pill() {
+            PILL_INNER_D + self.pipes_d()
+        } else {
+            INNER_D
+        };
         2 * Self::BORDER + (inner + 2 * PAD_X_D) * self.scale
     }
 
@@ -608,7 +661,7 @@ const GUIDE_30_US: u32 = 33_300;
 /// Everything that depends on the level, the dot size and the A/B lines:
 /// computed once, kept.
 struct Shape {
-    key: (u8, u32, bool),
+    key: (u8, u32, bool, u8),
     layout: Layout,
     /// The card's height, pixels (`layout.height()`, kept).
     height: u32,
@@ -619,11 +672,11 @@ struct Shape {
 }
 
 impl Shape {
-    fn new(level: u8, scale: u32, ab: bool) -> Shape {
-        let layout = Layout::with_ab(level, scale, ab);
+    fn new(level: u8, scale: u32, ab: bool, pipes: u8) -> Shape {
+        let layout = Layout::with_ab(level, scale, ab).with_pipes(pipes);
         let cap = [colour::SKY, colour::AMBER, colour::CORAL];
         Shape {
-            key: (level, scale, ab),
+            key: (level, scale, ab, layout.pipes),
             layout,
             height: layout.height(),
             // Rows start 256 bytes apart (the old texture row alignment; the
@@ -762,6 +815,15 @@ fn draw_pill(c: &mut Canvas, sh: &Shape, snap: &Snap) {
     let n = ms.chars().count() as u32;
     c.text(cell(12), y, ms, t, if known { colour::VALUE } else { colour::LABEL });
     c.text(cell(12 + n + 1), y, "MS", t, colour::LABEL);
+    // The pipelines compiling, after the text, while there are any (the
+    // pill is as wide as that needs: `Layout::pipes`).
+    if l.pipes > 0
+        && let Some(n) = pipes_count(g(F::PipesBusy))
+    {
+        c.text(cell(PILL_CELLS + PIPES_GAP_CELLS), y, "PIPES", t, colour::LABEL);
+        let at = PILL_CELLS + PIPES_GAP_CELLS + PIPES_LABEL_CELLS;
+        c.text(cell(at), y, &n.to_string(), t, colour::AMBER);
+    }
 }
 
 /// A frame size as the card prints it: `1440P` for a 16 by 9 one, else
@@ -924,7 +986,23 @@ fn draw_card(c: &mut Canvas, sh: &Shape, snap: &Snap, ab: &[Line]) {
             Res => {
                 let (text, tone) = res_text(snap);
                 put(c, l, y, 0, "RES", colour::LABEL);
-                put(c, l, y, L_TEXT, &text, tone);
+                // The medium card's size does not change, so the pipelines
+                // compiling take the right end of this row while there are
+                // any (`PIPES 3`), and the size text gives way to them.
+                let pipes = if l.level == 2 {
+                    pipes_count(g(F::PipesBusy)).map(|n| n.to_string())
+                } else {
+                    None
+                };
+                match pipes {
+                    Some(num) => {
+                        let start = stats::COLS - PIPES_LABEL_CELLS - num.len() as u32;
+                        put(c, l, y, L_TEXT, clip(&text, start - 1 - L_TEXT), tone);
+                        put(c, l, y, start, "PIPES", colour::LABEL);
+                        put_num(c, l, y, stats::COLS, &num, colour::AMBER);
+                    }
+                    None => put(c, l, y, L_TEXT, &text, tone),
+                }
             }
             Section(n) => {
                 let name = SECTIONS[usize::from(n).min(SECTIONS.len() - 1)];
@@ -1215,24 +1293,8 @@ impl Overlay {
         }
         let level = level.min(3);
         let scale = Layout::scale_for(config, height).clamp(1, 8);
-        if self
-            .shape
-            .as_ref()
-            .is_none_or(|s| s.key != (level, scale, config.ab))
-        {
-            let shape = Shape::new(level, scale, config.ab);
-            self.static_px.clear();
-            self.static_px.resize(shape.size(), 0);
-            self.static_ver = None;
-            self.lengths.resize(SAMPLES, 0);
-            self.heights.resize(SAMPLES, 0);
-            self.class.resize(SAMPLES, NORMAL);
-            self.version = self.version.wrapping_add(1);
-            self.shape = Some(shape);
-        }
-        let shape = self.shape.as_ref()?;
-        let (x, y) = shape.layout.origin(config.corner, width, height)?;
-        // The numbers, again for a new snapshot.
+        // The numbers, again for a new snapshot: before the shape, as the
+        // pill's width follows the pipelines compiling.
         let mut text_ns = 0u64;
         let generation = source.snap.generation();
         if self.built != Some(generation) {
@@ -1244,6 +1306,28 @@ impl Overlay {
             self.version = self.version.wrapping_add(1);
             text_ns += text_began.elapsed().as_nanos() as u64;
         }
+        let pipes = if level == 1 {
+            pipes_digits(self.snap[F::PipesBusy as usize])
+        } else {
+            0
+        };
+        if self
+            .shape
+            .as_ref()
+            .is_none_or(|s| s.key != (level, scale, config.ab, pipes))
+        {
+            let shape = Shape::new(level, scale, config.ab, pipes);
+            self.static_px.clear();
+            self.static_px.resize(shape.size(), 0);
+            self.static_ver = None;
+            self.lengths.resize(SAMPLES, 0);
+            self.heights.resize(SAMPLES, 0);
+            self.class.resize(SAMPLES, NORMAL);
+            self.version = self.version.wrapping_add(1);
+            self.shape = Some(shape);
+        }
+        let shape = self.shape.as_ref()?;
+        let (x, y) = shape.layout.origin(config.corner, width, height)?;
         Some(Frame {
             placed: Placed {
                 x,
@@ -1564,7 +1648,7 @@ mod tests {
         for level in 1..=3u8 {
             for scale in 1..=8 {
                 let l = Layout::new(level, scale);
-                let sh = Shape::new(level, scale, false);
+                let sh = Shape::new(level, scale, false, 0);
                 let (w, h) = (l.width(), l.height());
                 assert_eq!(victory_vk::device::present::CORNER_ROWS, sh.insets.len());
                 let (bands, n) = victory_vk::device::present::overlay_bands(w, h, &sh.insets);
@@ -1881,6 +1965,95 @@ mod tests {
         assert_eq!(ink_of(3, &s, Pipes, colour::AMBER), 0);
         s[F::PipesBusy as usize] = 3.0;
         assert!(ink_of(3, &s, Pipes, colour::AMBER) > 50);
+    }
+
+    #[test]
+    fn the_medium_card_shows_pipelines_compiling_only_while_there_are_any_and_keeps_its_size() {
+        let mut s = snap();
+        s[F::PipesBusy as usize] = 0.0;
+        assert_eq!(ink_of(2, &s, Res, colour::AMBER), 0);
+        let idle = render(2, 3, &source_with(&game_frames(100), &s)).0;
+        for busy in [1.0, 7.0, 42.0, 1234.0] {
+            s[F::PipesBusy as usize] = busy;
+            assert!(ink_of(2, &s, Res, colour::AMBER) > 20, "{busy}");
+            // The card is not taller, wider or laid out otherwise.
+            let on = render(2, 3, &source_with(&game_frames(100), &s)).0;
+            assert_eq!(on, idle, "{busy}");
+        }
+        // Under a half is not busy (as the full card's row).
+        s[F::PipesBusy as usize] = 0.4;
+        assert_eq!(ink_of(2, &s, Res, colour::AMBER), 0);
+        // The size text gives way to the count: a long one does not run over it.
+        s[F::PipesBusy as usize] = 12.0;
+        s[F::ResIn as usize] = f64::from(3000u32 << 16 | 1700);
+        s[F::ResOut as usize] = f64::from(3840u32 << 16 | 2160);
+        let (p, data, _) = render(2, 3, &source_with(&game_frames(100), &s));
+        let l = Layout::new(2, 3);
+        let (_, y) = l.rows().find(|&(i, _)| i == Res).unwrap();
+        let from = l.left() + (stats::COLS - PIPES_LABEL_CELLS - 2 - 1) * CELL_D * 3;
+        let mut value = 0;
+        for yy in y..y + 7 * 3 {
+            for xx in from..from + CELL_D * 3 {
+                value += u32::from(pixel(&p, &data, xx, yy) == colour::VALUE);
+            }
+        }
+        assert_eq!(value, 0, "the size text stops a character short of PIPES");
+        // The full card is as it was: its own row, and no `PIPES` in RES.
+        assert_eq!(ink_of(3, &s, Res, colour::AMBER), 0);
+    }
+
+    #[test]
+    fn the_pill_shows_pipelines_compiling_only_while_there_are_any_and_is_wider_for_it() {
+        let mut s = snap();
+        // Amber is not in the pill but for the count: the dot is the frame
+        // rate's colour (sky blue at 35 fps).
+        let amber = |s: &Snap| {
+            let (p, data, _) = render(1, 3, &source_with(&game_frames(100), s));
+            let mut n = 0;
+            for y in 0..p.height {
+                for x in 0..p.width {
+                    n += u32::from(pixel(&p, &data, x, y) == colour::AMBER);
+                }
+            }
+            (n, p)
+        };
+        s[F::PipesBusy as usize] = 0.0;
+        let (none, idle) = amber(&s);
+        assert_eq!(none, 0);
+        assert_eq!(idle.width, Layout::new(1, 3).width());
+        let mut last = idle.width;
+        for (busy, digits) in [(3.0, 1u32), (25.0, 2), (400.0, 3), (9999.0, 3)] {
+            s[F::PipesBusy as usize] = busy;
+            let (n, p) = amber(&s);
+            assert!(n > 20, "{busy}");
+            let extra = (PIPES_GAP_CELLS + PIPES_LABEL_CELLS + digits) * CELL_D * 3;
+            assert_eq!(p.width, idle.width + extra, "{busy}");
+            assert_eq!(p.height, idle.height, "{busy}");
+            assert!(p.width >= last);
+            last = p.width;
+        }
+        s[F::PipesBusy as usize] = 0.4;
+        assert_eq!(amber(&s).0, 0);
+        // Going from busy to idle on one overlay: the shape follows, and the
+        // buffer is drawn again (a new version).
+        let source = source_with(&game_frames(100), &s);
+        let mut overlay = Overlay::default();
+        s[F::PipesBusy as usize] = 5.0;
+        source.snap.publish(&s);
+        let busy = overlay.place(&source, &cfg(Some(3)), 1, (1920, 1080)).unwrap().placed;
+        let v = overlay.version();
+        s[F::PipesBusy as usize] = 0.0;
+        source.snap.publish(&s);
+        let idle = overlay.place(&source, &cfg(Some(3)), 1, (1920, 1080)).unwrap().placed;
+        assert!(busy.width > idle.width);
+        assert_ne!(overlay.version(), v);
+        let mut out = vec![0u8; idle.size];
+        overlay.fill(&source, &mut out, Some(v));
+        let ambers = out
+            .chunks_exact(4)
+            .filter(|px| *px == &colour::AMBER[..])
+            .count();
+        assert_eq!(ambers, 0, "nothing of the count is left");
     }
 
     #[test]
