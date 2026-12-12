@@ -203,9 +203,235 @@ pub struct RootViewLayout {
     pub desc_size: usize,
     /// `descriptorBufferOffsetAlignment`: a set's offset in its buffer.
     pub align: u64,
+    /// Wave 28A: the verified direct packing of a binding's storage
+    /// descriptor ([`RootViewFast`]); `None` when the heap's
+    /// `FastBufDesc` probe or the root views' own probe failed (every
+    /// write then asks the driver, as before).
+    pub fast: Option<RootViewFast>,
+    /// Wave 28A: binding offsets rise with the binding number (checked
+    /// when the layout is made, not assumed): [`Self::span`]'s shortcut.
+    pub ordered: bool,
+}
+
+/// Wave 28A (`VICTORY_VK_W28A_REC_OPT`): a bounded root view's storage
+/// descriptor packed directly (the heap's verified `FastBufDesc` packing),
+/// without `vkGetDescriptorEXT`: the recorder wrote one per changed root
+/// view per draw through the driver. Verified at start
+/// ([`RootViewFast::probe`]: bit-exact against the driver over aligned and
+/// unaligned addresses and ranges up to `maxStorageBufferRange`), and
+/// sampled again in the game (`Recorder::root_views_ready`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootViewFast {
+    lo_mask: u64,
+    hi_mask: u64,
+    len_sub: u64,
+    /// The null storage descriptor (range 0), as the driver gives it.
+    null: [u8; 16],
+    /// Addresses that are not 16-byte aligned packed the same too.
+    unaligned: bool,
+    /// The largest range verified.
+    max_range: u64,
+}
+
+impl RootViewFast {
+    /// The packing of the heap's `fast` storage packer, verified for root
+    /// views: `None` unless every aligned case matches the driver's bytes
+    /// (`desc_size` of them, the rest zero).
+    fn probe(
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        fast: FastBufDesc,
+        desc_size: usize,
+        max_range: u64,
+    ) -> Option<RootViewFast> {
+        if desc_size == 0 || desc_size > 16 {
+            return None;
+        }
+        // Synthetic addresses and ranges: not validated
+        // (`crate::device::unvalidated`).
+        let driver = |address: u64, range: u64| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            crate::device::unvalidated(|| {
+                driver_storage_desc(dbuf, address, range, &mut out[..desc_size])
+            });
+            out
+        };
+        let null = driver(0, 0);
+        let max_range = max_range.min(u64::from(u32::MAX));
+        const ADDRESSES: [u64; 5] = [
+            0x0000_0010_0000_0000,
+            0x0000_0001_2345_6780,
+            0x0000_0000_0002_0010,
+            0x0000_00ff_ffff_fff0,
+            0x0000_0023_4567_89c0,
+        ];
+        let lens = [
+            1u64,
+            4,
+            0x10,
+            0x44,
+            0x1000,
+            0x1_0000,
+            0x1_2345,
+            0x4000_0000,
+            max_range.saturating_sub(1).max(1),
+            max_range.max(1),
+        ];
+        // Only `desc_size` bytes are ever copied into a set.
+        let same = |address: u64, range: u64| {
+            fast.pack(address, range)
+                .is_some_and(|b| b[..desc_size] == driver(address, range)[..desc_size])
+        };
+        for &a in &ADDRESSES {
+            for &l in &lens[..8] {
+                if !same(a, l) {
+                    return None;
+                }
+            }
+        }
+        // The large ranges (robust reads past the view's end): when one
+        // differs, ranges are packed up to 1 GiB only.
+        let max_ok = if ADDRESSES
+            .iter()
+            .all(|&a| lens[8..].iter().all(|&l| same(a, l)))
+        {
+            max_range.max(0x4000_0000)
+        } else {
+            0x4000_0000
+        };
+        let unaligned = ADDRESSES.iter().all(|&a| {
+            [4u64, 8, 12]
+                .iter()
+                .all(|&d| [4u64, 0x44, 0x1_2345].iter().all(|&l| same(a + d, l)))
+        });
+        Some(RootViewFast {
+            lo_mask: fast.lo_mask,
+            hi_mask: fast.hi_mask,
+            len_sub: fast.len_sub,
+            null,
+            unaligned,
+            max_range: max_ok,
+        })
+    }
+
+    /// The descriptor bytes for `[address, address + range)` (`range` 0:
+    /// the null), when this packing covers them.
+    #[inline]
+    pub fn pack(&self, address: u64, range: u64) -> Option<[u8; 16]> {
+        if range == 0 {
+            return Some(self.null);
+        }
+        if range > self.max_range || (!self.unaligned && address % 16 != 0) {
+            return None;
+        }
+        FastBufDesc {
+            lo_mask: self.lo_mask,
+            hi_mask: self.hi_mask,
+            len_sub: self.len_sub,
+        }
+        .pack(address, range)
+    }
+
+    /// Whether unaligned addresses and ranges up to `maxStorageBufferRange`
+    /// are packed too (the probe's findings, for the log).
+    pub fn coverage(&self) -> (bool, u64) {
+        (self.unaligned, self.max_range)
+    }
+}
+
+/// Wave 28A: whether the last heap made verified [`RootViewFast`] (the
+/// `vk w28a rec (10 s)` line).
+static ROOT_VIEW_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wave 28A: whether root-view descriptors are packed directly (verified).
+pub fn root_view_fast_verified() -> bool {
+    ROOT_VIEW_FAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The driver's storage-buffer descriptor for `[address, address + range)`
+/// (`range` 0: the null descriptor) into `out` (the driver's size).
+fn driver_storage_desc(
+    dbuf: &ash::ext::descriptor_buffer::Device,
+    address: vk::DeviceAddress,
+    range: u64,
+    out: &mut [u8],
+) {
+    let info = vk::DescriptorAddressInfoEXT::default()
+        .address(address)
+        .range(range);
+    let get = vk::DescriptorGetInfoEXT::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .data(vk::DescriptorDataEXT {
+            p_storage_buffer: if range > 0 { &info } else { std::ptr::null() },
+        });
+    // SAFETY: valid get info (`info` lives past the call; a null pointer
+    // is the null descriptor, nullDescriptor is on); `out` is the driver's
+    // size (the caller's contract).
+    unsafe { dbuf.get_descriptor(&get, out) };
 }
 
 impl RootViewLayout {
+    /// Wave 28A: writes binding `binding` as [`Self::write`] does, from the
+    /// verified packing when it covers (`address`, `range`) (no driver
+    /// call; true), else through the driver (false).
+    #[inline]
+    pub fn write_fast(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        set: &mut [u8],
+        binding: u32,
+        address: vk::DeviceAddress,
+        range: u64,
+    ) -> bool {
+        if let Some(bytes) = self.fast.as_ref().and_then(|f| f.pack(address, range)) {
+            let at = self.offsets[binding as usize] as usize;
+            set[at..at + self.desc_size].copy_from_slice(&bytes[..self.desc_size]);
+            return true;
+        }
+        self.write(dbuf, set, binding, address, range);
+        false
+    }
+
+    /// Wave 28A: the driver's bytes for (`address`, `range`) (the sampled
+    /// check of [`Self::write_fast`]).
+    pub fn driver_bytes(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        address: vk::DeviceAddress,
+        range: u64,
+    ) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let n = self.desc_size.min(16);
+        driver_storage_desc(dbuf, address, range, &mut out[..n]);
+        out
+    }
+
+    /// Wave 28A: the byte span `[lo, hi)` of a set that holds the bindings
+    /// of `mask` (bit `i` = binding `i`); `None` for an empty mask.
+    #[inline]
+    pub fn span(&self, mask: u32) -> Option<(usize, usize)> {
+        if mask == 0 {
+            return None;
+        }
+        let first = mask.trailing_zeros() as usize;
+        let last = 31 - mask.leading_zeros() as usize;
+        if self.ordered {
+            return Some((
+                self.offsets[first] as usize,
+                self.offsets[last] as usize + self.desc_size,
+            ));
+        }
+        let mut lo = usize::MAX;
+        let mut hi = 0;
+        let mut bits = mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            lo = lo.min(self.offsets[i] as usize);
+            hi = hi.max(self.offsets[i] as usize + self.desc_size);
+        }
+        Some((lo, hi))
+    }
+
     /// Writes binding `binding`'s storage-buffer descriptor for
     /// `[address, address + range)` into `set` (one set's `size` bytes of a
     /// host-visible descriptor buffer). Reads past `range` return zero in a
@@ -281,6 +507,7 @@ impl RootViewSet {
                 *o = dbuf.get_descriptor_set_layout_binding_offset(set_layout, i as u32);
             }
         }
+        layout.ordered = layout.offsets.windows(2).all(|w| w[0] < w[1]);
         Ok(RootViewSet { set_layout, layout })
     }
 
@@ -876,8 +1103,11 @@ impl FastBufDesc {
                 }
             };
             let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
-            // SAFETY: valid get info; `size <= 16`.
-            unsafe { dbuf.get_descriptor(&get, &mut got[i][..size]) };
+            // SAFETY: valid get info; `size <= 16`. (Synthetic addresses:
+            // not validated, `crate::device::unvalidated`.)
+            crate::device::unvalidated(|| unsafe {
+                dbuf.get_descriptor(&get, &mut got[i][..size])
+            });
         }
         let lo0 = u64::from_le_bytes(got[0][..8].try_into().unwrap());
         let hi0 = u64::from_le_bytes(got[0][8..].try_into().unwrap());
@@ -1212,6 +1442,42 @@ impl Heap {
             FastBufDesc::probe(dbuf, vk::DescriptorType::STORAGE_BUFFER, sizes.storage);
         let (fast_uniform, u_sample) =
             FastBufDesc::probe(dbuf, vk::DescriptorType::UNIFORM_BUFFER, sizes.uniform);
+        // Wave 28A: the root views' packing, verified for their addresses
+        // and ranges (`RootViewFast::probe`).
+        let mut root_views = root_views;
+        root_views.layout.fast = fast_storage.and_then(|f| {
+            RootViewFast::probe(
+                dbuf,
+                f,
+                root_views.layout.desc_size,
+                u64::from(dev.props.limits.max_storage_buffer_range),
+            )
+        });
+        ROOT_VIEW_FAST.store(
+            root_views.layout.fast.is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let fast = root_views.layout.fast;
+            SAID.call_once(|| {
+                let cover = fast.map(|f| f.coverage());
+                tracing::info!(
+                    verified = fast.is_some(),
+                    coverage = ?cover,
+                    "vk: root-view descriptor packing (W28A, VICTORY_VK_W28A_REC_OPT)"
+                );
+                eprintln!(
+                    "victory-vk: W28A root-view descriptor packing: {}",
+                    match cover {
+                        Some((unaligned, max)) => format!(
+                            "verified (unaligned addresses {unaligned}, ranges up to {max:#x})"
+                        ),
+                        None => "not verified: root views ask the driver".to_string(),
+                    }
+                );
+            });
+        }
         let mut heap = Heap {
             root_views,
             address: buf.address,
@@ -4012,6 +4278,137 @@ mod tests {
         dev.free(&buf);
         heap.destroy(dev);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_w28a_root_view_packing_is_the_drivers_bytes() {
+        // Wave 28A: every root-view descriptor `RootViewLayout::write_fast`
+        // packs directly is bit-exact `vkGetDescriptorEXT`'s (what
+        // `RootViewLayout::write` gives): nulls, a real buffer's addresses,
+        // 4-aligned addresses, every range class up to
+        // maxStorageBufferRange, in every binding.
+        let Some(k) = Kit::for_test() else { return };
+        // Earlier tests' messages are theirs.
+        let _ = k.vvl_check();
+        let dev = &k.dev;
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        let dbuf = dev.dbuf.as_ref().unwrap();
+        let layout = heap.root_views.layout;
+        eprintln!("root-view packing: {:?}", layout.fast);
+        let buf = dev.buffer(1 << 20, usage(), host()).unwrap();
+        let max = u64::from(dev.props.limits.max_storage_buffer_range);
+        let mut cases: Vec<(u64, u64)> = vec![
+            (0, 0),
+            (buf.address, 0),
+            (buf.address, 1),
+            (buf.address, 16),
+            (buf.address + 16, 1 << 20),
+            (buf.address + 4, 12),
+            (buf.address + 8, 100),
+            (buf.address + 12, 0xFFFF),
+            (buf.address, max),
+            (buf.address, max - 1),
+            (buf.address + 64, 1 << 16),
+        ];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..20_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let align = if i % 2 == 0 { 16 } else { 4 };
+            let address = (x & 0x0000_00FF_FFFF_FFFF) / align * align;
+            let range = match i % 5 {
+                0 => (x >> 40) & 0xFF,
+                1 => (x >> 32) & 0xF_FFFF,
+                2 => ((x >> 20) & 0xFFFF_FFFF).min(max),
+                3 => max,
+                _ => 16 * ((x >> 50) & 0x3FF),
+            };
+            cases.push((if range == 0 { 0 } else { address }, range));
+        }
+        let (mut fast, mut total) = (0usize, 0usize);
+        for (i, &(address, range)) in cases.iter().enumerate() {
+            let binding = (i % crate::shader::layout::ROOT_VIEW_BINDINGS as usize) as u32;
+            let mut want = vec![0xAAu8; layout.size as usize];
+            let mut got = want.clone();
+            // Synthetic addresses and ranges past the buffer: the driver
+            // packs them; VVL would report them (as for the heap's probes).
+            let (direct, again) = crate::device::unvalidated(|| {
+                layout.write(dbuf, &mut want, binding, address, range);
+                (
+                    layout.write_fast(dbuf, &mut got, binding, address, range),
+                    layout.driver_bytes(dbuf, address, range),
+                )
+            });
+            assert_eq!(
+                got, want,
+                "binding {binding} address {address:#x} range {range:#x} (direct {direct})"
+            );
+            assert_eq!(
+                again[..layout.desc_size],
+                want[layout.offsets[binding as usize] as usize..][..layout.desc_size]
+            );
+            fast += usize::from(direct);
+            total += 1;
+        }
+        eprintln!("root-view packing: {fast} of {total} packed directly, all bit-exact");
+        if layout.fast.is_some() {
+            assert!(fast * 2 > total, "most root views are packed directly");
+        }
+        dev.free(&buf);
+        heap.destroy(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_w28a_root_view_span_and_packing() {
+        // Wave 28A: a record's copied span covers exactly its bindings, and
+        // the packing's limits send the rest to the driver.
+        let mut l = RootViewLayout {
+            size: 512,
+            desc_size: 16,
+            align: 64,
+            ordered: true,
+            ..Default::default()
+        };
+        for (i, o) in l.offsets.iter_mut().enumerate() {
+            *o = i as u64 * 16;
+        }
+        assert_eq!(l.span(0), None);
+        assert_eq!(l.span(0b1), Some((0, 16)));
+        assert_eq!(l.span(0b1010_0000), Some((80, 128)));
+        assert_eq!(l.span(1 << 31), Some((496, 512)));
+        // Unordered offsets: the loop finds the same span.
+        l.ordered = false;
+        l.offsets.swap(5, 7);
+        assert_eq!(l.span(0b1010_0000), Some((80, 128)));
+        assert_eq!(l.span(0b0010_0000), Some((112, 128)));
+        let f = RootViewFast {
+            lo_mask: 0,
+            hi_mask: 0x0000_0001_0000_0000,
+            len_sub: 0,
+            null: [7; 16],
+            unaligned: false,
+            max_range: 0x4000_0000,
+        };
+        assert_eq!(f.pack(0x1234_0000, 0), Some([7; 16]), "range 0: the null");
+        assert_eq!(f.pack(0x1234_0004, 16), None, "unaligned: the driver");
+        assert_eq!(
+            f.pack(0x1234_0000, 0x4000_0001),
+            None,
+            "past the verified range"
+        );
+        let b = f.pack(0x1234_0000, 0x40).unwrap();
+        assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 0x1234_0000);
+        assert_eq!(
+            u64::from_le_bytes(b[8..].try_into().unwrap()),
+            0x0000_0001_0000_0040
+        );
+        let f = RootViewFast {
+            unaligned: true,
+            ..f
+        };
+        assert!(f.pack(0x1234_0004, 16).is_some());
     }
 
     #[test]

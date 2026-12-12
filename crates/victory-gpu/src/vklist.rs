@@ -773,6 +773,34 @@ pub(crate) fn record_opt_on() -> bool {
     crate::toggled!("VICTORY_VK_RECORD_OPT", on)
 }
 
+/// Wave 28A (`VICTORY_VK_W28A_REC_OPT`, on unless `0`; read through
+/// `toggled!` at each recording's begin, so `VICTORY_BENCH_AB` /
+/// `VICTORY_AB` flip it between recordings): the recorder's set-2 records
+/// (`Recorder::set_w28a`: root-view descriptors packed directly, no
+/// `vkGetDescriptorEXT`; only the written span copied into the ring; counts
+/// added once a recording) and `bind_stage`'s root views from the shader's
+/// [`StageFacts::views`] plan. Off: as at `bd5960526`.
+pub(crate) fn w28a_rec_opt() -> bool {
+    crate::toggled!("VICTORY_VK_W28A_REC_OPT", on)
+}
+
+/// Wave 28A: stage binds that took the [`StageFacts::views`] plan (the
+/// `vk w28a rec (10 s)` line; added from each thread's count every 64).
+pub(crate) static W28A_PLAN_BINDS: AtomicU64 = AtomicU64::new(0);
+
+/// Wave 28A: one root view of a stage's plan ([`StageFacts::views`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewPlan {
+    kind: RootViewKind,
+    slot: u8,
+    /// [`StageFacts::biased`] of the slot, found once.
+    biased: bool,
+    /// The slot may be one `bind_stage` gives itself (the memory path's,
+    /// a lifted ray query's TLAS, a host slot): the full per-slot tests run.
+    /// Clear: a title root view ([`Args::bind_view`]) whatever the switches.
+    special: bool,
+}
+
 /// Wave 12B: what a stage's binding reads of its translation at every
 /// bind, found once per translation (`Shader::vk_facts`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -791,6 +819,12 @@ pub(crate) struct StageFacts {
     pub(crate) table_uavs: Box<[(u8, u32)]>,
     /// [`uav_table_roots`] of this shader alone.
     pub(crate) uav_roots: u64,
+    /// Wave 28A: the stage's root views in `bind_stage`'s order
+    /// ([`view_slots`]), each with its bias and class found once.
+    pub(crate) views: Box<[ViewPlan]>,
+    /// Wave 28A: every root view is a title slot or the strides table, so
+    /// [`host_views`] passes whatever the switches (not asked per bind).
+    pub(crate) plain_views: bool,
 }
 
 impl StageFacts {
@@ -818,14 +852,33 @@ impl StageFacts {
         let uav_roots = table_uavs
             .iter()
             .fold(0, |m, &(slot, _)| m | root_bit(usize::from(slot)));
-        StageFacts {
+        let mut facts = StageFacts {
             uses_memory: uses_memory(host),
             roots: stage_roots(host),
             bias,
             bias_high,
             table_uavs,
             uav_roots,
-        }
+            views: Box::new([]),
+            plain_views: false,
+        };
+        facts.views = view_slots(host)
+            .into_iter()
+            .flat_map(|(kind, slots)| slots.iter().map(move |&slot| (kind, slot)))
+            .map(|(kind, slot)| ViewPlan {
+                kind,
+                slot,
+                biased: facts.biased(host, slot),
+                special: slot == victory_shader::emit::SLOT_MEMORY
+                    || slot == victory_shader::emit::SLOT_FAULTS
+                    || crate::vkrt::is_tlas_slot(slot)
+                    || slot >= HOST_SLOTS,
+            })
+            .collect();
+        facts.plain_views = view_slots(host)
+            .iter()
+            .all(|(_, slots)| slots.iter().all(|&s| s < HOST_SLOTS || s == SLOT_STRIDES));
+        facts
     }
 
     /// Whether the view of root slot `slot` is given biased (as `bind_stage`
@@ -1242,6 +1295,8 @@ pub(crate) struct Side {
     time_tick: u32,
     /// Wave 12B: [`record_opt_on`] for this recording (read at its begin).
     opt: bool,
+    /// Wave 28A: [`w28a_rec_opt`] for this recording (read at its begin).
+    w28a: bool,
     /// Wave 12B: this recording's graphics and compute pipelines
     /// ([`PipeCache`]; with `opt`).
     gfx_pipes: PipeCache<GfxKey>,
@@ -1499,6 +1554,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         scratch_twin: (Vec::new(), Vec::new()),
         holds_cap: 0,
         w17a: false,
+        w28a: false,
         twin_pending: Vec::new(),
         twin_fresh: Vec::new(),
         rt_pending: None,
@@ -1647,6 +1703,7 @@ impl Side {
         // empty (the pipelines and shaders of the last one need not be
         // alive any more).
         self.opt = record_opt_on();
+        self.w28a = w28a_rec_opt();
         self.gfx_pipes.clear();
         self.cmp_pipes.clear();
         self.stage_shaders = None;
@@ -1662,6 +1719,7 @@ impl Side {
         }
         let heaps = self.b.heap.addrs(&self.b.samplers);
         let opt = self.opt;
+        let w28a = self.w28a;
         self.phase = match Recorder::begin_on(
             &self.b.dev,
             &self.b.arenas,
@@ -1671,6 +1729,7 @@ impl Side {
         ) {
             Ok(mut r) => {
                 r.set_record_opt(opt);
+                r.set_w28a(w28a);
                 Phase::Open(r)
             }
             Err(e) => {
@@ -2096,6 +2155,7 @@ impl Side {
             memo,
             pend,
             opt,
+            w28a,
             cmp_pipes,
             scratch_twin,
             w17a,
@@ -2104,6 +2164,7 @@ impl Side {
             ..
         } = self;
         let w17a = *w17a;
+        let w28a = *w28a;
         let b: &'static Backend = *b;
         let opt = *opt;
         let Phase::Open(rec) = phase else {
@@ -2233,6 +2294,7 @@ impl Side {
                 bind: Bind::Compute,
                 missed: Default::default(),
                 opt,
+                w28a,
             };
             if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
                 skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
@@ -2596,6 +2658,7 @@ impl Side {
             last_used,
             pend,
             opt,
+            w28a,
             gfx_pipes,
             stage_shaders,
             bake_pipe,
@@ -2603,6 +2666,7 @@ impl Side {
         } = self;
         let b: &'static Backend = *b;
         let opt = *opt;
+        let w28a = *w28a;
         let Phase::Open(rec) = phase else {
             skip(Skip::Failed, "draw on a list that is not recording");
             return;
@@ -2805,6 +2869,7 @@ impl Side {
                 bind: Bind::Graphics,
                 missed: Default::default(),
                 opt,
+                w28a,
             };
             // Wave 12B: each stage's shader, found when the pipeline changes.
             let found = if opt && stages.len() <= MEMO_STAGES {
@@ -4305,6 +4370,9 @@ struct Args<'a> {
     /// Wave 12B: the recording's [`record_opt_on`] (the shader's
     /// [`StageFacts`] are read, not its translation walked).
     opt: bool,
+    /// Wave 28A: the recording's [`w28a_rec_opt`] (root views from
+    /// [`StageFacts::views`]).
+    w28a: bool,
 }
 
 impl Args<'_> {
@@ -4410,7 +4478,12 @@ impl Args<'_> {
         } else {
             None
         };
-        host_views(host, memory.is_some())?;
+        // Wave 28A: the plan of a stage with only title root views (and the
+        // strides table) passes `host_views` whatever the switches.
+        let plan = if self.w28a { facts } else { None };
+        if !plan.is_some_and(|f| f.plain_views) {
+            host_views(host, memory.is_some())?;
+        }
         self.note_unwritten_tables(host);
         if rec.crumbs_on() || victory_vk::list::card_time::on() {
             // Run 1117: a fault report names the call's shader (for a draw,
@@ -4446,97 +4519,50 @@ impl Args<'_> {
             self.missed.set(true);
         }
         rec.set_user_data(self.bind, stage, 0, &words.words);
-        for (kind, slots) in view_slots(host) {
-            for &slot in slots {
-                let Some(index) = view_index(layout, slot, kind) else {
+        if let Some(f) = plan {
+            // Wave 28A: the shader's root views as found once: a title root
+            // view goes straight to `bind_view` with its bias; the others
+            // take the same tests as below.
+            std::thread_local! {
+                static PLANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            }
+            add_batched(&W28A_PLAN_BINDS, &PLANNED, 64);
+            for v in f.views.iter() {
+                let Some(index) = view_index(layout, v.slot, v.kind) else {
                     continue;
                 };
-                if let Some(m) = memory {
-                    if slot == victory_shader::emit::SLOT_MEMORY {
-                        rec.set_root_view_range(
-                            self.bind,
-                            stage,
-                            index,
-                            m.directory,
-                            crate::vk_mempath::DIRECTORY_BYTES,
-                        );
-                        continue;
-                    }
-                    if slot == victory_shader::emit::SLOT_FAULTS {
-                        rec.set_root_view_range(
-                            self.bind,
-                            stage,
-                            index,
-                            m.faults,
-                            crate::vk_mempath::FAULTS_BYTES,
-                        );
-                        continue;
-                    }
-                }
-                if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
-                    // A root SRV of a lifted ray query is the host TLAS device
-                    // address in the push block. Resolve the console TLAS VA
-                    // from the descriptor table slot named by `tlas_srvs`.
-                    let console_va = shader
-                        .tlas_srvs()
-                        .iter()
-                        .find(|&&(tlas_slot, _, _)| tlas_slot == slot)
-                        .and_then(|&(_, table_root, table_dword)| {
-                            let Root::Table(table) = *self.roots.get(usize::from(table_root))?
-                            else {
-                                return None;
-                            };
-                            let view = crate::descriptor::view(table + u64::from(table_dword) * 4)?;
-                            match &view {
-                                crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11 => {
-                                    Some(u64::from(d[4]) | (u64::from(d[5]) << 32))
-                                }
-                                other => crate::descriptor::buffer_range(other).map(|(a, _)| a),
-                            }
-                        })
-                        .unwrap_or(0);
-                    let host_va = crate::vkrt::tlas_address(console_va);
-                    static LOGGED: AtomicU64 = AtomicU64::new(0);
-                    if console_va != 0 {
-                        let n = LOGGED.fetch_add(1, Relaxed) + 1;
-                        if n.is_power_of_two() && n <= 4096 {
-                            tracing::info!(
-                                count = n,
-                                slot,
-                                console_va = %format_args!("{console_va:#x}"),
-                                host_va = %format_args!("{host_va:#x}"),
-                                shader = %shader.hash,
-                                "vk RT: bound lifted ray-query TLAS root SRV"
-                            );
-                        }
-                    }
-                    rec.set_root_view(self.bind, stage, index, host_va);
+                if v.special && self.bind_special(rec, stage, shader, index, v.slot, memory) {
                     continue;
                 }
-                if slot >= HOST_SLOTS {
-                    // T3.1 (`host_views` let these by only with the switch):
-                    // the view heap's records on the card (or the zero
-                    // page), and the verify counters.
-                    let (address, bytes) = if slot == victory_shader::emit::SLOT_RECORDS {
-                        crate::vkdesc::bindless::records_view()
-                    } else if slot == victory_shader::emit::SLOT_RECORD_VERIFY {
-                        crate::vkdesc::bindless::verify_view()
-                    } else {
-                        // The strides table (and the view table's records
-                        // after it, with the switch).
-                        (self.b.strides.address, self.b.strides.bytes())
+                self.bind_view(
+                    snap,
+                    rec,
+                    stage,
+                    index,
+                    v.slot,
+                    v.kind,
+                    v.biased,
+                    &shader.hash,
+                );
+            }
+        } else {
+            for (kind, slots) in view_slots(host) {
+                for &slot in slots {
+                    let Some(index) = view_index(layout, slot, kind) else {
+                        continue;
                     };
-                    rec.set_root_view_range(self.bind, stage, index, address, bytes);
-                    continue;
+                    if self.bind_special(rec, stage, shader, index, slot, memory) {
+                        continue;
+                    }
+                    let biased = match facts {
+                        Some(f) => f.biased(host, slot),
+                        None => host
+                            .user_data
+                            .iter()
+                            .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS)),
+                    };
+                    self.bind_view(snap, rec, stage, index, slot, kind, biased, &shader.hash);
                 }
-                let biased = match facts {
-                    Some(f) => f.biased(host, slot),
-                    None => host
-                        .user_data
-                        .iter()
-                        .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS)),
-                };
-                self.bind_view(snap, rec, stage, index, slot, kind, biased, &shader.hash);
             }
         }
         if memory.is_some() {
@@ -4569,6 +4595,98 @@ impl Args<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The root views `bind_stage` gives itself rather than from the root
+    /// array: the memory path's directory and faults, a lifted ray query's
+    /// TLAS, a host slot (records, verify counters, strides). True: given.
+    fn bind_special(
+        &self,
+        rec: &mut Recorder,
+        stage: Stage,
+        shader: &Shader,
+        index: u32,
+        slot: u8,
+        memory: Option<crate::vk_mempath::Ready>,
+    ) -> bool {
+        if let Some(m) = memory {
+            if slot == victory_shader::emit::SLOT_MEMORY {
+                rec.set_root_view_range(
+                    self.bind,
+                    stage,
+                    index,
+                    m.directory,
+                    crate::vk_mempath::DIRECTORY_BYTES,
+                );
+                return true;
+            }
+            if slot == victory_shader::emit::SLOT_FAULTS {
+                rec.set_root_view_range(
+                    self.bind,
+                    stage,
+                    index,
+                    m.faults,
+                    crate::vk_mempath::FAULTS_BYTES,
+                );
+                return true;
+            }
+        }
+        if crate::vkrt::is_tlas_slot(slot) && crate::vkrt::requested() {
+            // A root SRV of a lifted ray query is the host TLAS device
+            // address in the push block. Resolve the console TLAS VA
+            // from the descriptor table slot named by `tlas_srvs`.
+            let console_va = shader
+                .tlas_srvs()
+                .iter()
+                .find(|&&(tlas_slot, _, _)| tlas_slot == slot)
+                .and_then(|&(_, table_root, table_dword)| {
+                    let Root::Table(table) = *self.roots.get(usize::from(table_root))? else {
+                        return None;
+                    };
+                    let view = crate::descriptor::view(table + u64::from(table_dword) * 4)?;
+                    match &view {
+                        crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11 => {
+                            Some(u64::from(d[4]) | (u64::from(d[5]) << 32))
+                        }
+                        other => crate::descriptor::buffer_range(other).map(|(a, _)| a),
+                    }
+                })
+                .unwrap_or(0);
+            let host_va = crate::vkrt::tlas_address(console_va);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if console_va != 0 {
+                let n = LOGGED.fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() && n <= 4096 {
+                    tracing::info!(
+                        count = n,
+                        slot,
+                        console_va = %format_args!("{console_va:#x}"),
+                        host_va = %format_args!("{host_va:#x}"),
+                        shader = %shader.hash,
+                        "vk RT: bound lifted ray-query TLAS root SRV"
+                    );
+                }
+            }
+            rec.set_root_view(self.bind, stage, index, host_va);
+            return true;
+        }
+        if slot >= HOST_SLOTS {
+            // T3.1 (`host_views` let these by only with the switch):
+            // the view heap's records on the card (or the zero
+            // page), and the verify counters.
+            let (address, bytes) = if slot == victory_shader::emit::SLOT_RECORDS {
+                crate::vkdesc::bindless::records_view()
+            } else if slot == victory_shader::emit::SLOT_RECORD_VERIFY {
+                crate::vkdesc::bindless::verify_view()
+            } else {
+                // The strides table (and the view table's records
+                // after it, with the switch).
+                (self.b.strides.address, self.b.strides.bytes())
+            };
+            rec.set_root_view_range(self.bind, stage, index, address, bytes);
+            return true;
+        }
+        false
     }
 
     /// Root view `index` of `stage` (the title's slot `slot`) from the root
@@ -8470,6 +8588,77 @@ mod tests {
         let mut h = host_shader(Vec::new(), user_data, srvs, Vec::new());
         h.root_cbvs = cbvs;
         h
+    }
+
+    // Wave 28A: a stage's view plan is `bind_stage`'s walk of its root views (CBVs, SRVs,
+    // UAVs, in order), each with the bias `bind_stage` finds and `special` on every slot it
+    // gives itself (memory path, TLAS, host slots); `plain_views` exactly when `host_views`
+    // passes whatever the switches.
+    #[test]
+    fn vk_cpu_w28a_view_plan_is_bind_stages_walk() {
+        let walk = |t: &Translated, f: &StageFacts| -> Vec<(RootViewKind, u8, bool, bool)> {
+            view_slots(&t.host)
+                .into_iter()
+                .flat_map(|(k, s)| s.iter().map(move |&s| (k, s)))
+                .map(|(k, s)| {
+                    let special = s == victory_shader::emit::SLOT_MEMORY
+                        || s == victory_shader::emit::SLOT_FAULTS
+                        || crate::vkrt::is_tlas_slot(s)
+                        || s >= HOST_SLOTS;
+                    (k, s, f.biased(&t.host, s), special)
+                })
+                .collect()
+        };
+        let plan = |f: &StageFacts| -> Vec<(RootViewKind, u8, bool, bool)> {
+            f.views
+                .iter()
+                .map(|v| (v.kind, v.slot, v.biased, v.special))
+                .collect()
+        };
+        let mut h = stage_host(
+            vec![
+                user(0, 2, RootType::Other(USER_VIEW_BIAS), 0),
+                user(1, 70, RootType::Other(USER_VIEW_BIAS), 0),
+                user(2, 3, RootType::Constants, 0),
+            ],
+            vec![1],
+            vec![2, SLOT_STRIDES, 70],
+        );
+        h.root_uavs = vec![5];
+        let t = Translated {
+            host: h,
+            used: Vec::new(),
+            stores: false,
+        };
+        let f = StageFacts::of(&t);
+        assert_eq!(plan(&f), walk(&t, &f));
+        assert_eq!(
+            plan(&f),
+            vec![
+                (RootViewKind::Cbv, 1, false, false),
+                (RootViewKind::Srv, 2, true, false),
+                (RootViewKind::Srv, SLOT_STRIDES, false, true),
+                (RootViewKind::Srv, 70, true, false),
+                (RootViewKind::Uav, 5, false, false),
+            ]
+        );
+        assert!(f.plain_views);
+        assert!(host_views(&t.host, false).is_ok());
+        for slots in [
+            vec![victory_shader::emit::SLOT_MEMORY],
+            vec![victory_shader::emit::SLOT_RECORDS],
+            vec![HOST_SLOTS + 1],
+        ] {
+            let t = Translated {
+                host: stage_host(Vec::new(), Vec::new(), slots.clone()),
+                used: Vec::new(),
+                stores: false,
+            };
+            let f = StageFacts::of(&t);
+            assert!(!f.plain_views, "{slots:?}");
+            assert_eq!(plan(&f), walk(&t, &f));
+            assert!(f.views.iter().all(|v| v.special), "{slots:?}");
+        }
     }
 
     // A stage's mask holds every root slot its user data and root views read; the strides

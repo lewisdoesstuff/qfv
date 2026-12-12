@@ -1199,6 +1199,29 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                     ),
                     "vk w27a sync (10 s)"
                 );
+                // Wave 28A: the recorders' set-2 records (summed at each
+                // recording's end) and the stage binds that took the plan.
+                {
+                    use victory_vk::list as vl;
+                    let w = vl::take_w28a_counts();
+                    let plan = crate::vklist::W28A_PLAN_BINDS.swap(0, Relaxed);
+                    tracing::info!(
+                        on = u8::from(crate::vklist::w28a_rec_opt()),
+                        rv_fast_verified = u8::from(victory_vk::desc::root_view_fast_verified()),
+                        rv_fast_broken = u8::from(vl::RV_FAST_BROKEN.load(Relaxed)),
+                        counts = %format_args!(
+                            "{}={} {}={} {}={} {}={} {}={} {}={} {}={} stage_binds_fast={plan}",
+                            vl::W28A_NAMES[0], w[0],
+                            vl::W28A_NAMES[1], w[1],
+                            vl::W28A_NAMES[2], w[2],
+                            vl::W28A_NAMES[3], w[3],
+                            vl::W28A_NAMES[4], w[4],
+                            vl::W28A_NAMES[5], w[5],
+                            vl::W28A_NAMES[6], w[6],
+                        ),
+                        "vk w28a rec (10 s)"
+                    );
+                }
                 tracing::info!(
                     bg_wait_ms = %format_args!("{bgw:.0}"),
                     take_ms = %format_args!("{tk:.0}"),
