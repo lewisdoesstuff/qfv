@@ -947,10 +947,11 @@ fn word(b: &[u8; 64], i: usize) -> u64 {
 unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
     use std::arch::x86_64::*;
     unsafe {
-        let mut a = _mm256_loadu_si256(SEEDS.as_ptr().cast());
-        let mut b = _mm256_loadu_si256(SEEDS.as_ptr().add(4).cast());
-        let mut c = _mm256_xor_si256(a, _mm256_set1_epi64x(0x517c_c1b7_2722_0a95u64 as i64));
-        let mut d = _mm256_xor_si256(b, _mm256_set1_epi64x(0x94d0_49bb_1331_11ebu64 as i64));
+        let k0 = _mm256_loadu_si256(SEEDS.as_ptr().cast());
+        let k1 = _mm256_loadu_si256(SEEDS.as_ptr().add(4).cast());
+        let k2 = _mm256_xor_si256(k0, _mm256_set1_epi64x(0x517c_c1b7_2722_0a95u64 as i64));
+        let k3 = _mm256_xor_si256(k1, _mm256_set1_epi64x(0x94d0_49bb_1331_11ebu64 as i64));
+        let (mut a, mut b, mut c, mut d) = (k0, k1, k2, k3);
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
         while p < end {
@@ -960,12 +961,16 @@ unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
             d = _mm256_aesenc_epi128(d, _mm256_loadu_si256(p.add(96).cast()));
             p = p.add(128);
         }
-        // Extra rounds so even the last 128 bytes get 3+ full AES rounds of diffusion.
-        let k = _mm256_loadu_si256(SEEDS.as_ptr().cast());
-        a = _mm256_aesenc_epi128(a, c);
-        b = _mm256_aesenc_epi128(b, d);
-        a = _mm256_aesenc_epi128(a, b);
-        a = _mm256_aesenc_epi128(a, k);
+        // Wave 32: give each lane 2 keyed rounds before keyed folds + final round
+        // so the last 128 bytes diffuse across all lanes (fixes 38/200k tail collisions).
+        a = _mm256_aesenc_epi128(_mm256_aesenc_epi128(a, k1), k2);
+        b = _mm256_aesenc_epi128(_mm256_aesenc_epi128(b, k2), k3);
+        c = _mm256_aesenc_epi128(_mm256_aesenc_epi128(c, k3), k0);
+        d = _mm256_aesenc_epi128(_mm256_aesenc_epi128(d, k0), k1);
+        a = _mm256_aesenc_epi128(_mm256_xor_si256(a, c), k3);
+        b = _mm256_aesenc_epi128(_mm256_xor_si256(b, d), k2);
+        a = _mm256_aesenc_epi128(_mm256_xor_si256(a, b), k1);
+        a = _mm256_aesenc_epi128(a, k0);
         let mut lanes = [0u64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr().cast(), a);
         let mut h = 0u64;
@@ -983,10 +988,11 @@ unsafe fn hash_unit_vaes(unit: &[u8]) -> u64 {
 unsafe fn hash_unit_aes(unit: &[u8]) -> u64 {
     use std::arch::x86_64::*;
     unsafe {
-        let mut a = _mm_loadu_si128(SEEDS.as_ptr().cast());
-        let mut b = _mm_loadu_si128(SEEDS.as_ptr().add(2).cast());
-        let mut c = _mm_loadu_si128(SEEDS.as_ptr().add(4).cast());
-        let mut d = _mm_loadu_si128(SEEDS.as_ptr().add(6).cast());
+        let k0 = _mm_loadu_si128(SEEDS.as_ptr().cast());
+        let k1 = _mm_loadu_si128(SEEDS.as_ptr().add(2).cast());
+        let k2 = _mm_loadu_si128(SEEDS.as_ptr().add(4).cast());
+        let k3 = _mm_loadu_si128(SEEDS.as_ptr().add(6).cast());
+        let (mut a, mut b, mut c, mut d) = (k0, k1, k2, k3);
         let mut p = unit.as_ptr();
         let end = p.add(unit.len());
         while p < end {
@@ -996,11 +1002,14 @@ unsafe fn hash_unit_aes(unit: &[u8]) -> u64 {
             d = _mm_aesenc_si128(d, _mm_loadu_si128(p.add(48).cast()));
             p = p.add(64);
         }
-        let k = _mm_loadu_si128(SEEDS.as_ptr().cast());
-        a = _mm_aesenc_si128(a, c);
-        b = _mm_aesenc_si128(b, d);
-        a = _mm_aesenc_si128(a, b);
-        a = _mm_aesenc_si128(a, k);
+        a = _mm_aesenc_si128(_mm_aesenc_si128(a, k1), k2);
+        b = _mm_aesenc_si128(_mm_aesenc_si128(b, k2), k3);
+        c = _mm_aesenc_si128(_mm_aesenc_si128(c, k3), k0);
+        d = _mm_aesenc_si128(_mm_aesenc_si128(d, k0), k1);
+        a = _mm_aesenc_si128(_mm_xor_si128(a, c), k3);
+        b = _mm_aesenc_si128(_mm_xor_si128(b, d), k2);
+        a = _mm_aesenc_si128(_mm_xor_si128(a, b), k1);
+        a = _mm_aesenc_si128(a, k0);
         let mut lanes = [0u64; 2];
         _mm_storeu_si128(lanes.as_mut_ptr().cast(), a);
         fmix(lanes[0] ^ fmix(lanes[1]))
