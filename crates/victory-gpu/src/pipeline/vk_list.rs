@@ -181,9 +181,30 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
     }
 }
 
-/// The list's records: its non-empty lines.
+/// The list's records: its non-empty lines, but for `#` comments (a
+/// preset's header, [`core_marker`]).
 pub fn records(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().map(str::trim_end).filter(|l| !l.is_empty())
+    text.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// A preset's `# core <n>` header line: its first `n` records (in list
+/// order) are the ones worth playing on, so a warm says when they are made
+/// (`victory warm --vk`'s `vk core` lines; the launcher's "Launch Now").
+/// `None` if there is none (a recorded list, an older preset).
+pub fn core_marker(text: &str) -> Option<usize> {
+    text.lines()
+        .map(str::trim)
+        .take_while(|l| l.is_empty() || l.starts_with('#'))
+        .find_map(|l| {
+            l.strip_prefix('#')?
+                .trim()
+                .strip_prefix("core ")?
+                .trim()
+                .parse()
+                .ok()
+        })
 }
 
 /// Every container hash the list's readable records name.
@@ -303,6 +324,20 @@ mod tests {
         assert_eq!(read(&plain).unwrap(), text);
         assert_eq!(read(&packed).unwrap(), text);
         assert!(read(&dir.path().join("none.txt")).is_err());
+    }
+
+    #[test]
+    fn a_preset_header_is_no_record() {
+        let text = "# prologue + early open world\n# core 2\nc\tcompute:0123456789abcdef\n\ng\tx\n";
+        assert_eq!(records(text).count(), 2);
+        assert_eq!(core_marker(text), Some(2));
+        // Only in the header: a later "# core" line is no marker.
+        assert_eq!(
+            core_marker("c\tcompute:0123456789abcdef\n# core 9\n"),
+            None
+        );
+        assert_eq!(core_marker("c\tcompute:0123456789abcdef\n"), None);
+        assert_eq!(core_marker("# core many\n"), None);
     }
 
     #[test]

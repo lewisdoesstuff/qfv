@@ -188,7 +188,10 @@ pub fn game_args(s: &Settings) -> Vec<String> {
 /// `victory.exe`'s arguments for warming `list`, on `jobs` threads.
 /// `--force`: the launcher itself is no game (and nothing else runs one
 /// from here while a warm does).
-pub fn warm_args(s: &Settings, list: &Path, jobs: usize) -> Vec<String> {
+///
+/// `stop_file`: the file the launcher makes to ask the warm to stop where
+/// it is, keeping what is made ("Stop Warm & Play Now").
+pub fn warm_args(s: &Settings, list: &Path, jobs: usize, stop_file: Option<&Path>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "warm".into(),
         "--force".into(),
@@ -207,7 +210,52 @@ pub fn warm_args(s: &Settings, list: &Path, jobs: usize) -> Vec<String> {
                 .into_owned(),
         );
     }
+    push_stop_file(&mut args, stop_file);
     args
+}
+
+fn push_stop_file(args: &mut Vec<String>, stop_file: Option<&Path>) {
+    if let Some(f) = stop_file {
+        args.push("--stop-file".into());
+        args.push(f.to_string_lossy().into_owned());
+    }
+}
+
+/// `victory.exe`'s arguments for pre-translating the game's `shaders.rpf`
+/// on `jobs` threads: every shader, the ones `lists` name first, then
+/// compute and the systems every area draws (`--prioritize`), keyed as a
+/// Vulkan run's are (`--vk`). Stops, keeping what is translated, when
+/// `stop_file` appears.
+pub fn translate_args(
+    s: &Settings,
+    lists: &[PathBuf],
+    jobs: usize,
+    stop_file: Option<&Path>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["translate".into()];
+    // Without a game folder `victory translate` takes its configured one.
+    if !s.game_dir.trim().is_empty() {
+        args.push(
+            Path::new(s.game_dir.trim())
+                .join("shaders.rpf")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    args.extend(["--warm".into(), "all".into(), "--vk".into()]);
+    args.extend(["--prioritize".into(), "--jobs".into(), jobs.max(1).to_string()]);
+    for l in lists {
+        args.push("--priority-list".into());
+        args.push(l.to_string_lossy().into_owned());
+    }
+    push_stop_file(&mut args, stop_file);
+    args
+}
+
+/// The file a stop is asked with: unique to this launcher run and job, in
+/// the logs folder, so an older run's file never stops a newer one.
+pub fn stop_file(logs: &Path, job: &str) -> PathBuf {
+    logs.join(format!("{job}-{}.stop", std::process::id()))
 }
 
 /// The `victory.exe` to start: the chosen one, else one beside the launcher.
@@ -643,7 +691,7 @@ mod tests {
             game_dir: r"D:\Games\Title".into(),
             ..Settings::default()
         };
-        let a = warm_args(&s, Path::new(r"C:\p\intro.txt.gz"), 12);
+        let a = warm_args(&s, Path::new(r"C:\p\intro.txt.gz"), 12, None);
         assert_eq!(
             &a[..7],
             [
@@ -659,9 +707,52 @@ mod tests {
         assert_eq!(a[7], "--rpf");
         assert!(a[8].ends_with("shaders.rpf"));
         assert_eq!(
-            warm_args(&Settings::default(), Path::new("l.txt"), 0).len(),
+            warm_args(&Settings::default(), Path::new("l.txt"), 0, None).len(),
             7
         );
+        // The stop file, last.
+        let a = warm_args(&Settings::default(), Path::new("l.txt"), 4, Some(Path::new(r"C:\l\w.stop")));
+        assert_eq!(&a[a.len() - 2..], ["--stop-file", r"C:\l\w.stop"]);
+    }
+
+    #[test]
+    fn translate_args_name_the_archive_the_lists_and_the_stop_file() {
+        let s = Settings {
+            game_dir: r"D:\Games\Title".into(),
+            ..Settings::default()
+        };
+        let a = translate_args(
+            &s,
+            &[PathBuf::from(r"C:\p\open.txt.gz"), PathBuf::from(r"C:\c\vk-warm.txt")],
+            8,
+            Some(Path::new(r"C:\l\t.stop")),
+        );
+        assert_eq!(a[0], "translate");
+        assert!(a[1].ends_with("shaders.rpf") && a[1].starts_with(r"D:\Games\Title"));
+        assert_eq!(&a[2..5], ["--warm", "all", "--vk"]);
+        assert!(a.windows(2).any(|w| w == ["--jobs", "8"]));
+        assert!(a.contains(&"--prioritize".to_owned()));
+        let lists: Vec<&String> = a
+            .iter()
+            .zip(a.iter().skip(1))
+            .filter(|(k, _)| *k == "--priority-list")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(lists, [r"C:\p\open.txt.gz", r"C:\c\vk-warm.txt"]);
+        assert_eq!(&a[a.len() - 2..], ["--stop-file", r"C:\l\t.stop"]);
+        // No game folder: the command's own configured one; no stop file.
+        let a = translate_args(&Settings::default(), &[], 0, None);
+        assert_eq!(a[..4], ["translate", "--warm", "all", "--vk"]);
+        assert!(a.windows(2).any(|w| w == ["--jobs", "1"]));
+        assert!(!a.contains(&"--stop-file".to_owned()));
+    }
+
+    #[test]
+    fn stop_files_belong_to_this_run() {
+        let f = stop_file(Path::new(r"C:\logs"), "warm");
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("warm-") && name.ends_with(".stop"), "{name}");
+        assert!(name.contains(&std::process::id().to_string()));
     }
 
     #[test]

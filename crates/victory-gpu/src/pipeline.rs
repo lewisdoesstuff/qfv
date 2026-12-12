@@ -579,16 +579,29 @@ pub mod vk_warm;
 
 /// `victory warm --vk`: compiles the vk pipelines of a list ([`vk_list`]:
 /// the last vk runs' record or a preset) into the driver's blob
-/// ([`vk_warm::run`]), and says what it did. Needs `VICTORY_BACKEND=vk` set
-/// before anything asks for the backend, and the shader and pipeline
-/// folders set. A build without `vk` refuses.
+/// ([`vk_warm::run`]), and says what it did. `ctl` can stop it early (what
+/// is made is kept) and hears of the list's core records. Needs
+/// `VICTORY_BACKEND=vk` set before anything asks for the backend, and the
+/// shader and pipeline folders set. A build without `vk` refuses.
 #[cfg(windows)]
-pub fn warm_vk(text: &str, progress: &dyn Fn(usize, usize, usize)) -> std::io::Result<String> {
+pub fn warm_vk(
+    text: &str,
+    progress: &dyn Fn(usize, usize, usize),
+    ctl: &WarmControl,
+) -> std::io::Result<String> {
     #[cfg(feature = "vk")]
     {
-        let r = vk_warm::run(text, progress)?;
+        let r = vk_warm::run(text, progress, ctl)?;
+        let stopped = if r.stopped {
+            format!(
+                "; stopped early at {}/{} (what was made is kept)",
+                r.made, r.records
+            )
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "records {} (broken {}), asked: compute {} graphics {}, refused {}, failed {}; blob {} MB; {:.1} s",
+            "records {} (broken {}), asked: compute {} graphics {}, refused {}, failed {}; blob {} MB; {:.1} s{stopped}",
             r.records,
             r.broken,
             r.compute,
@@ -601,11 +614,51 @@ pub fn warm_vk(text: &str, progress: &dyn Fn(usize, usize, usize)) -> std::io::R
     }
     #[cfg(not(feature = "vk"))]
     {
-        let _ = (text, progress);
+        let _ = (text, progress, ctl);
         Err(std::io::Error::other(
             "this build has no vk backend (--features victory-gpu/vk)",
         ))
     }
+}
+
+/// Makes the vk backend now (a command that translates shaders offline
+/// calls it, so the translator's host settings, the card's wave size, are
+/// what a run's are and its translations are keyed the same). Needs
+/// `VICTORY_BACKEND=vk` and the pipeline folder set first.
+#[cfg(windows)]
+pub fn init_vk_host() -> Result<(), String> {
+    #[cfg(feature = "vk")]
+    {
+        crate::backend::vk()
+            .map(|_| ())
+            .ok_or_else(|| "no vk backend (VICTORY_BACKEND=vk, and a card that makes it)".into())
+    }
+    #[cfg(not(feature = "vk"))]
+    {
+        Err("this build has no vk backend (--features victory-gpu/vk)".into())
+    }
+}
+
+/// What a caller can say to a warm ([`warm_vk`]) and hear from it.
+#[cfg(all(windows, feature = "vk"))]
+pub use vk_warm::{Control as WarmControl, Made as WarmMade};
+
+/// Stand-ins for a build without `vk`: [`warm_vk`] refuses it anyway.
+#[cfg(all(windows, not(feature = "vk")))]
+pub struct WarmControl<'a> {
+    pub stop: &'a dyn Fn() -> bool,
+    pub core: usize,
+    pub made: &'a dyn Fn(WarmMade),
+}
+#[cfg(all(windows, not(feature = "vk")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmMade {
+    pub made: usize,
+    pub total: usize,
+    pub core_made: usize,
+    pub core: usize,
+    pub core_ready: bool,
+    pub saved_blob: Option<usize>,
 }
 
 #[cfg(test)]

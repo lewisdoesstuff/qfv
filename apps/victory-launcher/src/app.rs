@@ -8,13 +8,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, RichText};
 
-use crate::config::{self, FpsCap, PresentMode, Preset, Resolution, Settings};
+use crate::config::{self, FpsCap, PresentMode, Preset, Resolution, Settings, ShaderMode};
 use crate::game_settings;
 use crate::graphics::{self, GraphicsPreset, Upscaler, WaterReflectionRes};
 use crate::launch;
 use crate::preset;
 use crate::process::{self, Output, Running};
-use crate::progress;
+use crate::progress::{self, group};
 use crate::theme::{self, Theme, color, icon};
 
 /// Output lines kept for the console.
@@ -39,9 +39,24 @@ enum Tab {
     Settings,
 }
 
+/// How long a stopped warm or translation gets to save what it has made
+/// before it is ended.
+const STOP_GRACE: Duration = Duration::from_secs(120);
+
 struct WarmJob {
     run: Running,
-    state: progress::Warm,
+    state: progress::Job,
+    mode: ShaderMode,
+    /// The file that asks the child to stop where it is, saving what it has.
+    stop_file: PathBuf,
+    /// A stop was asked and the child is saving.
+    stopping: Option<Stop>,
+}
+
+struct Stop {
+    at: Instant,
+    /// Start the game once the child has ended ("Stop & Play Now").
+    then_play: bool,
 }
 
 pub struct App {
@@ -56,7 +71,7 @@ pub struct App {
     message: Option<Message>,
     warm: Option<WarmJob>,
     /// The last warm's state, kept to show how it ended.
-    last_warm: Option<progress::Warm>,
+    last_warm: Option<progress::Job>,
     game: Option<Running>,
     log: VecDeque<String>,
     log_title: String,
@@ -168,46 +183,84 @@ impl App {
         Arc::new(move || ctx.request_repaint_after(Duration::from_millis(100)))
     }
 
-    fn start_warm(&mut self, ctx: &egui::Context) {
+    /// Starts what the Shaders card is set to: a warm of the chosen list, or
+    /// the pre-translation of `shaders.rpf`.
+    fn start_shader_job(&mut self, ctx: &egui::Context) {
         if self.game.is_some() {
             self.say(Tone::Warning, "Stop the game before warming shaders.");
             return;
         }
+        let mode = self.s.shader_mode;
         let cache = self.cache_dir();
-        let Some(list) = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref()) else {
-            self.say(Tone::Error, "Choose a shader list first.");
-            return;
-        };
-        if !list.is_file() {
-            self.say(
-                Tone::Error,
-                format!("Shader list not found: {}", list.display()),
-            );
-            return;
+        let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
+        if mode == ShaderMode::Warm {
+            let Some(list) = &list else {
+                self.say(Tone::Error, "Choose a shader list first.");
+                return;
+            };
+            if !list.is_file() {
+                self.say(
+                    Tone::Error,
+                    format!("Shader list not found: {}", list.display()),
+                );
+                return;
+            }
         }
         let Some((exe, cwd)) = self.prepare() else {
             return;
         };
+        let logs = self.logs_dir();
+        let _ = std::fs::create_dir_all(&logs);
+        // Ours alone, and gone before the child starts: an older file would
+        // stop it at once.
+        let stop_file = launch::stop_file(&logs, if mode == ShaderMode::Warm { "warm" } else { "translate" });
+        let _ = std::fs::remove_file(&stop_file);
         let env = launch::environment(&self.s, self.cores);
-        let args = launch::warm_args(&self.s, &list, self.cores);
+        let (args, log, title) = match mode {
+            ShaderMode::Warm => (
+                launch::warm_args(
+                    &self.s,
+                    list.as_deref().unwrap_or(Path::new("")),
+                    self.cores,
+                    Some(&stop_file),
+                ),
+                "victory-warm-latest.log",
+                "Shader warm output",
+            ),
+            // The chosen list's shaders go first (the run's own record is
+            // added by the command).
+            ShaderMode::Translate => (
+                launch::translate_args(
+                    &self.s,
+                    &preset::priority_lists(list.as_deref()),
+                    self.cores,
+                    Some(&stop_file),
+                ),
+                "victory-translate-latest.log",
+                "Shader translation output",
+            ),
+        };
         let spec = process::Spec {
             exe: &exe,
             args: &args,
             env: &env,
             cwd: &cwd,
-            log: self.logs_dir().join("victory-warm-latest.log"),
+            log: logs.join(log),
             output: Output::Pipe,
         };
         match process::spawn(&spec, Self::notifier(ctx)) {
             Ok(run) => {
                 self.log.clear();
-                self.log_title = "Shader warm output".into();
+                self.log_title = title.into();
                 self.output_open = true;
                 self.message = None;
                 self.last_warm = None;
                 self.warm = Some(WarmJob {
                     run,
-                    state: progress::Warm::default(),
+                    state: progress::Job::new(mode),
+                    mode,
+                    stop_file,
+                    stopping: None,
                 });
             }
             Err(e) => self.say(
@@ -217,13 +270,46 @@ impl App {
         }
     }
 
+    /// Asks the running warm or translation to stop where it is. It saves
+    /// what it has made and ends by itself, which [`App::poll`] notices;
+    /// `then_play` starts the game then.
+    fn request_stop(&mut self, then_play: bool) {
+        let Some(job) = &mut self.warm else {
+            return;
+        };
+        match &mut job.stopping {
+            Some(stop) => stop.then_play |= then_play,
+            None => {
+                job.stopping = Some(Stop {
+                    at: Instant::now(),
+                    then_play,
+                });
+                // No way to ask: end it (what it saved already stays).
+                if std::fs::write(&job.stop_file, b"stop").is_err() {
+                    job.run.stop();
+                }
+            }
+        }
+        self.say(
+            Tone::Info,
+            if then_play {
+                "Stopping the shader job and saving what it made; the game starts next..."
+            } else {
+                "Stopping the shader job and saving what it made..."
+            },
+        );
+    }
+
+    /// Ends the child now. What it saved already stays; the pipelines it was
+    /// compiling are lost.
     fn cancel_warm(&mut self) {
         if let Some(mut job) = self.warm.take() {
             job.run.stop();
-            self.push_log("--- cancelled ---".into());
+            let _ = std::fs::remove_file(&job.stop_file);
+            self.push_log("--- ended ---".into());
             self.say(
                 Tone::Warning,
-                "Shader warm cancelled. What finished stays; run it again to complete it.",
+                "Ended. What was saved stays; run it again to complete it.",
             );
         }
     }
@@ -232,7 +318,7 @@ impl App {
         if self.warm.is_some() {
             self.say(
                 Tone::Warning,
-                "Wait for the shader warm to finish (or cancel it) first.",
+                "Wait for the shader job to finish (or stop it) first.",
             );
             return;
         }
@@ -308,13 +394,17 @@ impl App {
     }
 
     /// Takes the children's new lines and notices when they end.
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let mut lines = Vec::new();
         let mut warm_ended = None;
         if let Some(job) = &mut self.warm {
             while let Ok(l) = job.run.lines.try_recv() {
                 job.state.feed(&l);
                 lines.push(l);
+            }
+            // A stopped job that does not end by itself is ended.
+            if job.stopping.as_ref().is_some_and(|s| s.at.elapsed() > STOP_GRACE) {
+                job.run.stop();
             }
             if let Some(status) = job.run.finished() {
                 // The last lines may still be in the pipe.
@@ -338,22 +428,38 @@ impl App {
         for l in lines {
             self.push_log(l);
         }
+        let mut play = false;
         if let Some(status) = warm_ended
             && let Some(job) = self.warm.take()
         {
-            if status.success() {
-                let s = job.state.summary.clone().unwrap_or_default();
-                self.say(Tone::Success, format!("Shaders warmed. {s}"));
+            let _ = std::fs::remove_file(&job.stop_file);
+            let stopped = job.stopping.is_some();
+            play = job.stopping.as_ref().is_some_and(|s| s.then_play);
+            let what = match job.mode {
+                ShaderMode::Warm => "Shaders warmed",
+                ShaderMode::Translate => "shaders.rpf translated",
+            };
+            let summary = job.state.summary().unwrap_or_default().to_owned();
+            if status.success() && stopped {
+                self.say(
+                    Tone::Success,
+                    format!("Stopped early; what was made is saved. {summary}"),
+                );
+            } else if status.success() {
+                self.say(Tone::Success, format!("{what}. {summary}"));
             } else {
                 self.say(
                     Tone::Error,
                     format!(
-                        "Shader warm failed ({status}). See the output below or {}",
+                        "Shader job ended ({status}). See the output below or {}",
                         job.run.log.display()
                     ),
                 );
             }
             self.last_warm = Some(job.state);
+        }
+        if play {
+            self.start_game(ctx);
         }
         if let Some(status) = game_ended
             && let Some(run) = self.game.take()
@@ -1041,21 +1147,52 @@ impl App {
     }
 
     fn shaders_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.section_title(ui, "Shaders");
+        self.section_title(ui, "Shader warming");
         let cache = self.cache_dir();
         let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
-        let count = list.as_deref().map(|p| self.counter.get(p));
+        let info = list.as_deref().map(|p| self.counter.get(p));
         let warming = self.warm.is_some();
+        let mode = self.warm.as_ref().map_or(self.s.shader_mode, |w| w.mode);
+        let stopping = self.warm.as_ref().is_some_and(|w| w.stopping.is_some());
         let mut start = false;
-        let mut cancel = false;
+        let mut stop = false;
+        let mut play = false;
+        let mut force = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let s = &mut self.s;
+            // What to run.
+            Self::row(
+                ui,
+                "Mode",
+                match s.shader_mode {
+                    ShaderMode::Warm => "Compile the list's pipelines now, so the game doesn't stall compiling them",
+                    ShaderMode::Translate => TRANSLATE_HELP,
+                },
+                |ui| {
+                    ui.add_enabled_ui(!warming, |ui| {
+                        egui::ComboBox::from_id_salt("shader_mode")
+                            .width(300.0)
+                            .selected_text(s.shader_mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in ShaderMode::ALL {
+                                    ui.selectable_value(&mut s.shader_mode, m, m.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(TRANSLATE_HELP);
+                    });
+                },
+            );
+            Self::divider(ui);
             let mut pick = false;
             Self::row(
                 ui,
                 "Shader list",
-                "Pipelines to compile before playing, so the game doesn't stall compiling them",
+                match s.shader_mode {
+                    ShaderMode::Warm => "Pipelines to compile before playing",
+                    ShaderMode::Translate => "Shaders on this list are translated first",
+                },
                 |ui| {
                     if s.preset == Preset::Custom {
                         let b = self.theme.with_icon(icon::FOLDER, "Choose...");
@@ -1065,7 +1202,7 @@ impl App {
                     }
                     ui.add_enabled_ui(!warming, |ui| {
                         egui::ComboBox::from_id_salt("preset")
-                            .width(260.0)
+                            .width(300.0)
                             .selected_text(s.preset.label())
                             .show_ui(ui, |ui| {
                                 for p in Preset::ALL {
@@ -1082,20 +1219,21 @@ impl App {
                 s.custom_list = p;
             }
             // What the list is.
-            let (what, tone) = match (&list, &count) {
+            let (what, tone) = match (&list, &info) {
                 (None, _) => ("No list chosen".to_owned(), color::TEXT_TERTIARY),
                 (Some(p), Some(Err(e))) => (
                     format!("{}: {e}", p.display()),
-                    if s.preset == Preset::Recorded {
+                    if s.preset == Preset::Recorded || s.shader_mode == ShaderMode::Translate {
                         color::TEXT_TERTIARY
                     } else {
                         color::CRITICAL
                     },
                 ),
-                (Some(_), Some(Ok(n))) => (
+                (Some(_), Some(Ok(i))) => (
                     format!(
-                        "{} pipelines. The whole game has about {}k: warming an area first is recommended.",
-                        group(*n),
+                        "{} pipelines; the first {} are the core you can start playing on. The whole game has about {}k: warming an area first is recommended.",
+                        group(i.records),
+                        group(i.core_records()),
                         preset::FULL_GAME / 1000
                     ),
                     color::TEXT_SECONDARY,
@@ -1107,31 +1245,78 @@ impl App {
             ui.label(RichText::new(status).small().color(color::TEXT_TERTIARY));
             Self::divider(ui);
 
+            let state = self
+                .warm
+                .as_ref()
+                .map(|w| &w.state)
+                .or(self.last_warm.as_ref());
+            let ready = self.warm.is_some() && state.is_some_and(|j| j.core_ready());
+            let play_label = match mode {
+                ShaderMode::Warm => "Stop Warm & Play Now",
+                ShaderMode::Translate => "Stop & Play Now",
+            };
             ui.horizontal(|ui| {
                 if warming {
-                    let b = self.theme.with_icon(icon::CANCEL, "Cancel");
-                    if ui.add(egui::Button::new(b).min_size(egui::vec2(120.0, 34.0))).clicked() {
-                        cancel = true;
+                    if stopping {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Stopping...").min_size(egui::vec2(120.0, 34.0)),
+                        );
+                        if ui
+                            .button("End now")
+                            .on_hover_text("Ends it without waiting for what it is saving")
+                            .clicked()
+                        {
+                            force = true;
+                        }
+                    } else {
+                        let b = self.theme.with_icon(icon::CANCEL, "Cancel");
+                        if ui
+                            .add(egui::Button::new(b).min_size(egui::vec2(120.0, 34.0)))
+                            .on_hover_text("Stops and keeps everything made so far")
+                            .clicked()
+                        {
+                            stop = true;
+                        }
+                        if ready {
+                            let b = RichText::new(self.theme.with_icon(icon::PLAY, play_label))
+                                .family(theme::strong());
+                            if ui
+                                .add(
+                                    theme::accent_button(b, self.theme.accent)
+                                        .min_size(egui::vec2(200.0, 34.0)),
+                                )
+                                .on_hover_text("Stops here, keeping everything made so far, and starts the game")
+                                .clicked()
+                            {
+                                play = true;
+                            }
+                        }
                     }
                 } else {
-                    let b = self.theme.with_icon(icon::FLASH, "Warm Shaders");
-                    let enabled = self.game.is_none() && count.as_ref().is_some_and(|c| c.is_ok());
+                    let label = match self.s.shader_mode {
+                        ShaderMode::Warm => "Warm Shaders",
+                        ShaderMode::Translate => "Pre-translate shaders.rpf",
+                    };
+                    let b = self.theme.with_icon(icon::FLASH, label);
+                    let enabled = self.game.is_none()
+                        && (self.s.shader_mode == ShaderMode::Translate
+                            || info.as_ref().is_some_and(|c| c.is_ok()));
                     if ui
                         .add_enabled(
                             enabled,
                             theme::accent_button(b, self.theme.accent)
-                                .min_size(egui::vec2(160.0, 34.0)),
+                                .min_size(egui::vec2(200.0, 34.0)),
                         )
+                        .on_hover_text(match self.s.shader_mode {
+                            ShaderMode::Warm => "Compiles the list's pipelines. Safe to stop early: progress is saved.",
+                            ShaderMode::Translate => TRANSLATE_HELP,
+                        })
                         .clicked()
                     {
                         start = true;
                     }
                 }
-                let state = self
-                    .warm
-                    .as_ref()
-                    .map(|w| &w.state)
-                    .or(self.last_warm.as_ref());
                 if let Some(state) = state {
                     ui.vertical(|ui| {
                         let mut bar = egui::ProgressBar::new(state.fraction())
@@ -1139,13 +1324,30 @@ impl App {
                             .fill(self.theme.accent)
                             .corner_radius(egui::CornerRadius::same(4));
                         if warming {
-                            bar = bar.animate(state.last.is_none());
+                            bar = bar.animate(!state.started());
                         }
-                        ui.add(bar);
+                        let resp = ui.add(bar);
+                        // The core's end: from there the game can start.
+                        if let Some(mark) = state.core_mark() {
+                            let r = resp.rect;
+                            let x = r.left() + r.width() * mark;
+                            let tone = if state.core_ready() || state.fraction() >= mark {
+                                color::SUCCESS
+                            } else {
+                                color::TEXT
+                            };
+                            ui.painter().line_segment(
+                                [egui::pos2(x, r.top() - 3.0), egui::pos2(x, r.bottom() + 3.0)],
+                                egui::Stroke::new(2.0, tone),
+                            );
+                            resp.on_hover_text(
+                                "Core shaders: once the bar passes this mark the game can start; the rest only adds to what is ready",
+                            );
+                        }
                         ui.label(
                             RichText::new(state.status())
                                 .small()
-                                .color(color::TEXT_SECONDARY),
+                                .color(if ready { color::SUCCESS } else { color::TEXT_SECONDARY }),
                         );
                     });
                 } else if self.game.is_some() {
@@ -1157,11 +1359,17 @@ impl App {
                 }
             });
         });
-        if cancel {
+        if force {
             self.cancel_warm();
         }
+        if stop {
+            self.request_stop(false);
+        }
+        if play {
+            self.request_stop(true);
+        }
         if start {
-            self.start_warm(ctx);
+            self.start_shader_job(ctx);
         }
     }
 
@@ -1245,7 +1453,8 @@ impl App {
                         let dir = self.logs_dir();
                         let game = dir.join("victory-latest.log");
                         let warm = dir.join("victory-warm-latest.log");
-                        let newest = [game, warm]
+                        let translate = dir.join("victory-translate-latest.log");
+                        let newest = [game, warm, translate]
                             .into_iter()
                             .filter(|p| p.is_file())
                             .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
@@ -1358,18 +1567,35 @@ impl App {
                         self.say(Tone::Info, "Game stopped.");
                     }
                 } else {
-                    let b = RichText::new(self.theme.with_icon(icon::PLAY, "Launch Game"))
+                    let ready = self
+                        .warm
+                        .as_ref()
+                        .is_some_and(|w| w.stopping.is_none() && w.state.core_ready());
+                    let stopping = self.warm.as_ref().is_some_and(|w| w.stopping.is_some());
+                    let label = match self.warm.as_ref().map(|w| w.mode) {
+                        Some(ShaderMode::Translate) if ready => "Stop & Play Now",
+                        Some(_) if ready => "Stop Warm & Play Now",
+                        Some(_) if stopping => "Stopping...",
+                        _ => "Launch Game",
+                    };
+                    let b = RichText::new(self.theme.with_icon(icon::PLAY, label))
                         .size(16.0)
                         .family(theme::strong());
-                    if ui
+                    let r = ui
                         .add_enabled(
-                            self.warm.is_none(),
+                            self.warm.is_none() || ready,
                             theme::accent_button(b, self.theme.accent)
-                                .min_size(egui::vec2(200.0, 42.0)),
+                                .min_size(egui::vec2(240.0, 42.0)),
                         )
-                        .clicked()
-                    {
-                        self.start_game(ctx);
+                        .on_disabled_hover_text(
+                            "Available once the core shaders are ready, or when the shader job ends",
+                        );
+                    if r.clicked() {
+                        if self.warm.is_some() {
+                            self.request_stop(true);
+                        } else {
+                            self.start_game(ctx);
+                        }
                     }
                 }
             });
@@ -1384,6 +1610,9 @@ enum PathField {
     Cache,
     Data,
 }
+
+/// What the pre-translation does, in a line.
+const TRANSLATE_HELP: &str = "Scans your shaders.rpf and pre-translates its shaders (most common first) so new areas don't hitch on first visit. Safe to stop early: progress is saved.";
 
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {
@@ -1400,19 +1629,6 @@ fn shift_label(shift: u32) -> String {
     }
 }
 
-/// `5,173`-style thousands.
-fn group(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// `1:02:03` / `2:03`.
 fn clock(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
@@ -1424,8 +1640,8 @@ fn clock(secs: u64) -> String {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
         self.autosave();
     }
 
@@ -1489,10 +1705,18 @@ impl eframe::App for App {
         if self.s != self.saved {
             let _ = self.s.save(&self.settings_path);
         }
-        // A warm writes the cache's blob: not left running headless. A
+        // A warm writes the cache's blob: not left running headless. It is
+        // asked to save what it has made first, and ended if it is slow. A
         // game writes its own log file and keeps running.
         if let Some(mut job) = self.warm.take() {
+            if job.stopping.is_none() && std::fs::write(&job.stop_file, b"stop").is_ok() {
+                let until = Instant::now() + Duration::from_secs(15);
+                while job.run.finished().is_none() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
             job.run.stop();
+            let _ = std::fs::remove_file(&job.stop_file);
         }
     }
 }

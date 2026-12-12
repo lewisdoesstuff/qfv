@@ -1322,6 +1322,38 @@ impl CompilePool {
         q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize
     }
 
+    /// Drops every job still queued (not those being compiled): each of
+    /// their tickets reads as an error (`cancelled`), so a `wait` on one
+    /// returns. For `victory warm --vk` stopped early: what is made stays
+    /// in the driver's cache, which the caller then saves. Returns how many
+    /// jobs were dropped.
+    pub fn cancel_queued(&self) -> usize {
+        let jobs: Vec<Job> = {
+            let mut q = lock(&self.shared.queues);
+            let mut jobs: Vec<Job> = q.urgent.drain(..).collect();
+            jobs.extend(q.fast.drain(..));
+            jobs.extend(q.opt.drain(..));
+            // A queued graphics job (first or optimising) counted itself
+            // active when it was queued.
+            let gfx = jobs
+                .iter()
+                .filter(|j| matches!(j, Job::Graphics(_) | Job::Optimise(_)))
+                .count();
+            q.gfx_active = q.gfx_active.saturating_sub(gfx);
+            if q.gfx_active == 0 {
+                q.last_gfx_done = Some(Instant::now());
+            }
+            jobs
+        };
+        for j in &jobs {
+            // A ticket whose first pipeline exists keeps it (`publish`
+            // sets the slot once).
+            self.shared
+                .publish(j.ticket(), Err(Error::Other("cancelled".into())));
+        }
+        jobs.len()
+    }
+
     /// As [`CompilePool::busy`], but never waits for the queues' lock: `None`
     /// if a worker or a title thread holds it just now. For the stats
     /// overlay's sampler, which asks four times a second and keeps its last

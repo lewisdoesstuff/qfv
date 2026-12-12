@@ -10,6 +10,7 @@ mod inspect;
 mod replay;
 mod run;
 mod shader;
+mod shader_rank;
 mod translate;
 mod vk_env;
 #[cfg(windows)]
@@ -108,6 +109,35 @@ enum Command {
         /// `VICTORY_MEMORY_VIEW_LIMIT` under vk: its `memory-limit=`).
         #[arg(long)]
         warm: Option<PathBuf>,
+        /// With --warm: translate the shaders every area uses first (those
+        /// on a pipeline list, then compute programs, then the systems
+        /// every area draws: characters, vehicles, terrain, water, sky,
+        /// ...; studio and cutscene programs last), so a run stopped early
+        /// has done the part that matters most. On by default;
+        /// `--prioritize=false` takes the archive's order. The run's own
+        /// record (`vk/vk-warm.txt`) counts as a list when it exists.
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_name = "BOOL"
+        )]
+        prioritize: bool,
+        /// With --warm: a pipeline list (a preset, `.txt` or `.txt.gz`, or a
+        /// run's `vk-warm.txt`) whose shaders go first, in its order.
+        /// May be repeated.
+        #[arg(long, value_name = "FILE")]
+        priority_list: Vec<PathBuf>,
+        /// With --warm: stop where it is (what is translated is in the
+        /// cache, the command ends normally) when this file appears.
+        #[arg(long, value_name = "FILE")]
+        stop_file: Option<PathBuf>,
+        /// With --warm: key the translations as a vk run's are (opens the
+        /// vk backend first: the card's wave size is part of the key).
+        #[arg(long)]
+        vk: bool,
     },
     /// DXIL quality of a sample: size, module shape and (with
     /// --time-pipelines) the host driver's pipeline compile time per program.
@@ -201,6 +231,15 @@ enum Command {
         /// folder), then from the game folder's own .exe and .dll files.
         #[arg(long, value_name = "FILE")]
         list: Option<PathBuf>,
+        /// Stop where it is (what is made is saved, the command ends
+        /// normally) when this file appears.
+        #[arg(long, value_name = "FILE")]
+        stop_file: Option<PathBuf>,
+        /// How many records at the list's start are its core: when they are
+        /// made the warm says so (`vk core ... ready`) and saves the blob.
+        /// Default: the list's `# core <n>` header, else half the list.
+        #[arg(long, value_name = "N")]
+        core: Option<usize>,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -280,7 +319,16 @@ fn main() -> Result<()> {
             host_lanes,
             only,
             warm,
+            prioritize,
+            priority_list,
+            stop_file,
+            vk,
         } => {
+            if vk && warm.is_some() {
+                // The same defaults a run has (the backend, hardware RT),
+                // before anything reads them: they are part of the key.
+                vk_env::export_defaults();
+            }
             // `--host-lanes MIN-MAX`: the most lanes a host wave has
             if let Some(max) = host_lanes
                 .as_deref()
@@ -312,7 +360,15 @@ fn main() -> Result<()> {
                 victory_shader::emit::set_host_max_wave(n);
             }
             if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs);
+                return translate::warm(translate::WarmOptions {
+                    paths,
+                    file,
+                    jobs,
+                    prioritize,
+                    priority_lists: priority_list,
+                    stop_file,
+                    vk,
+                });
             }
             translate::run(paths, validate, pipelines, list, jobs, only)
         }
@@ -377,6 +433,8 @@ fn main() -> Result<()> {
             force,
             vk: _,
             list,
+            stop_file,
+            core,
         } => warm::run(warm::Options {
             out,
             rpf,
@@ -385,6 +443,8 @@ fn main() -> Result<()> {
             dry_run,
             force,
             list,
+            stop_file,
+            core,
         }),
         #[cfg(not(windows))]
         Command::Warm { .. } => anyhow::bail!("victory warm needs Windows"),
