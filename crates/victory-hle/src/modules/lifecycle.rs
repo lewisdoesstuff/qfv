@@ -59,6 +59,35 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+// The window the player sees is never the title's. The title makes one
+// top-level window (its project name is the text, `Americas`) for a swap
+// chain it would present to, but the presenters here flip into the window
+// of their own (`victory_gpu`'s `window`), so the title's would sit next to
+// it as a second, blank window. A top-level title window is made
+// message-only instead: never shown, no taskbar button, not in the focus
+// order. It stays a real window of the title's thread, with its size
+// (fitted), its procedure and its messages, so the title can still query it,
+// pump it and subclass it. The title's input comes from GameInput (polled,
+// not window messages), which looks at the process's foreground window, now
+// ours. Set `VICTORY_TITLE_WINDOW=1` to show the title's own window as well.
+
+/// The parent to make a window of the title's with: the message-only
+/// parent for a top-level window (no parent, not a child), else `parent`.
+fn parent_for(parent: HWND, style: u32) -> HWND {
+    if parent.is_null() && style & wm::WS_CHILD == 0 && !title_window_shown() {
+        wm::HWND_MESSAGE
+    } else {
+        parent
+    }
+}
+
+/// `VICTORY_TITLE_WINDOW=1`: the title's own top-level window is made as it
+/// asks (shown beside ours), for a look at what the title does with it.
+fn title_window_shown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_WINDOW").is_some_and(|v| v == "1"))
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -74,10 +103,22 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size fitted, a
+    // top-level window made message-only).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style,
+            class,
+            name,
+            style,
+            x,
+            y,
+            width,
+            height,
+            parent_for(parent, style),
+            menu,
+            instance,
+            param,
         )
     };
     hook(hwnd);
@@ -100,10 +141,22 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size fitted, a
+    // top-level window made message-only).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style,
+            class,
+            name,
+            style,
+            x,
+            y,
+            width,
+            height,
+            parent_for(parent, style),
+            menu,
+            instance,
+            param,
         )
     };
     hook(hwnd);
@@ -377,6 +430,81 @@ mod tests {
             fit_into(&area, wm::CW_USEDEFAULT, 0),
             (wm::CW_USEDEFAULT, 0)
         );
+    }
+
+    #[test]
+    fn only_top_level_windows_are_made_message_only() {
+        let owner = 0x1234 as HWND;
+        assert_eq!(
+            parent_for(
+                std::ptr::null_mut(),
+                wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE
+            ),
+            wm::HWND_MESSAGE
+        );
+        assert_eq!(
+            parent_for(std::ptr::null_mut(), wm::WS_POPUP),
+            wm::HWND_MESSAGE
+        );
+        // A child, an owned window and a message-only one are the title's own.
+        assert_eq!(parent_for(owner, wm::WS_POPUP), owner);
+        assert_eq!(parent_for(owner, wm::WS_CHILD), owner);
+        assert_eq!(parent_for(wm::HWND_MESSAGE, 0), wm::HWND_MESSAGE);
+        assert!(parent_for(std::ptr::null_mut(), wm::WS_CHILD).is_null());
+    }
+
+    /// `EnumWindows` callback: notes in `(window, found)` that `window` came by.
+    unsafe extern "system" fn lists(window: HWND, data: LPARAM) -> i32 {
+        // SAFETY: `data` is the `(HWND, bool)` the caller passed.
+        let (wanted, found) = unsafe { &mut *(data as *mut (HWND, bool)) };
+        *found |= window == *wanted;
+        1
+    }
+
+    /// The title's `Americas` window is not a top-level window (the flip's
+    /// is the one the player sees, and the one `Process.MainWindowHandle`
+    /// finds), yet still answers the title's queries with its size.
+    #[test]
+    fn the_title_window_is_not_a_top_level_window() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("victory.test.title-window"),
+            wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE,
+            0,
+            0,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread.
+        unsafe {
+            // It is among the message-only windows, and not among the
+            // top-level ones the system enumerates, even after a `ShowWindow`.
+            wm::ShowWindow(hwnd, wm::SW_SHOW);
+            let found = wm::FindWindowExW(
+                wm::HWND_MESSAGE,
+                null,
+                std::ptr::null(),
+                w!("victory.test.title-window"),
+            );
+            assert_eq!(found, hwnd);
+            let mut listed = (hwnd, false);
+            wm::EnumWindows(Some(lists), (&raw mut listed) as LPARAM);
+            assert!(
+                !listed.1,
+                "the top-level windows (taskbar, MainWindowHandle) list it"
+            );
+            let mut rect = RECT::default();
+            assert_ne!(wm::GetClientRect(hwnd, &mut rect), 0);
+            assert!(rect.right > 0 && rect.bottom > 0);
+            wm::DestroyWindow(hwnd);
+        }
     }
 
     #[test]
