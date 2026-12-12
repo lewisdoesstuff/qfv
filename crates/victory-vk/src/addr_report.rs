@@ -404,7 +404,10 @@ mod tests {
     #[test]
     fn vk_gpu_the_driver_reports_a_buffers_card_range_bound_and_unbound() {
         FORCE.store(true, Ordering::Relaxed);
-        let made = crate::device::Device::new(crate::device::Options { heap: false });
+        let made = crate::device::Device::new(crate::device::Options {
+            heap: false,
+            ..Default::default()
+        });
         FORCE.store(false, Ordering::Relaxed);
         let d = match made {
             Ok(d) => d,

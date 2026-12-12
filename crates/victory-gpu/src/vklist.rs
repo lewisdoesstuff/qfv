@@ -82,6 +82,8 @@ impl Held {
 
 /// Copies, clears, resolves and barriers (P6).
 pub(crate) mod copies;
+/// DLSS Super Resolution in place of the title's FidelityFX upscale.
+pub(crate) mod dlss;
 /// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
 /// Value writes and waits, ExecuteIndirect and queries (P7).

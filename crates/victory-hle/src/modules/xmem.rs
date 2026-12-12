@@ -253,6 +253,11 @@ fn virtual_alloc(
         trace::release_guard(f);
         (lowest, highest) = (f, f + size);
     }
+    // DLSS's start may hold the title's window (CUDA's reservations,
+    // `victory_gpu::streamline::window`): wait here (after `vk_placeholder_window`
+    // and placeholder-split hooks, which may initialise `backend::vk()` and
+    // trigger Streamline's hand-over fence on the same thread).
+    let _open = victory_gpu::streamline::window::wait_open();
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {

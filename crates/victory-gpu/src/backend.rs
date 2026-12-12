@@ -171,10 +171,30 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
             staging_slab: 64 << 20,
             staging_slabs: 8,
             fence_slots: 4096,
+            // What DLSS (Streamline) needs of the device; empty without
+            // `VICTORY_DLSS=1`, and then the device is made as before.
+            device_extra: crate::streamline::device_extra(),
         };
-        match std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&cfg)) {
+        let made = std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&cfg));
+        // The card lacks what DLSS asked for: made without it, DLSS off.
+        let made = match made {
+            Ok(Err(e))
+                if !cfg.device_extra.is_empty()
+                    && e.to_string().contains(victory_vk::device::extra::REFUSED) =>
+            {
+                crate::streamline::device_refused(&e.to_string());
+                let plain = victory_vk::backend::Config {
+                    device_extra: Default::default(),
+                    ..cfg.clone()
+                };
+                std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&plain))
+            }
+            other => other,
+        };
+        match made {
             Ok(Ok(b)) => {
                 set_host_wave(&b);
+                crate::streamline::device_made(&b.dev);
                 Some(b)
             }
             Ok(Err(e)) => {

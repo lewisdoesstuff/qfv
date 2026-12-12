@@ -133,6 +133,23 @@ pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate:
         .map(|side| side.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Whether `this`, a pointer a title module handed us as a command list
+/// (FidelityFX's dispatch), is one of our lists: its table is a list table
+/// or the traced copy of one.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn is_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the first word of any of our objects is its table; the title
+    // passes a command list it got from us.
+    let table = unsafe { *this.cast::<*const *const ()>() };
+    [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS].iter().any(|t| {
+        let own = t.slots().0;
+        table == own || (crate::trace::on() && crate::trace::methods::traced_of(own) == Some(table))
+    })
+}
+
 /// A block of upload memory (`allocate_upload`), kept by its list until
 /// its submission has run or its reset.
 /// Under vk the block is the title heap's (`heap`: its address, WP-M18),

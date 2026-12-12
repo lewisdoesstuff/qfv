@@ -153,7 +153,9 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let found =
+            host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return title_lookup(module, name, found);
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -173,6 +175,27 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             std::ptr::null_mut()
         }
     }
+}
+
+/// A lookup by name in one of the title's own images (`found`): the
+/// FidelityFX API is served as its imports are (`fidelityfx::wrap`, DLSS).
+#[cfg(windows)]
+fn title_lookup(module: *mut c_void, name: *const u8, found: *mut c_void) -> *mut c_void {
+    if found.is_null() || (name as usize) < 0x1_0000 || !victory_gpu::streamline::serving() {
+        return found;
+    }
+    let Some(path) = runtime::image_path(module as usize) else {
+        return found;
+    };
+    let Some(file) = path.file_name().map(|f| f.to_string_lossy().into_owned()) else {
+        return found;
+    };
+    super::fidelityfx::wrap(&file, &narrow(name), found as usize) as *mut c_void
+}
+
+#[cfg(not(windows))]
+fn title_lookup(_: *mut c_void, _: *const u8, found: *mut c_void) -> *mut c_void {
+    found
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding

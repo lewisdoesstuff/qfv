@@ -31,6 +31,7 @@
 //! Started from victory-vk-probe's context (local/vk-probe c4de01ffb).
 
 pub mod cq;
+pub mod extra;
 pub mod present;
 pub mod queues;
 
@@ -615,6 +616,10 @@ pub struct Device {
     /// Wave 18A: `VK_KHR_push_descriptor`, for the twin programs' image
     /// descriptors (`list::twin_copy`).
     pub push_desc: Option<ash::khr::push_descriptor::Device>,
+    /// What [`Options::extra`] asked for and got (empty by default), and
+    /// where its queues are.
+    pub extra: extra::Extra,
+    pub extra_queues: extra::ExtraQueues,
 }
 
 /// The fixed device extension set (M0): the plan's list plus what the title's
@@ -682,9 +687,14 @@ pub fn max_resource_descriptor_buffer_bindings(
     props.max_resource_descriptor_buffer_bindings
 }
 
+#[derive(Default)]
 pub struct Options {
     /// Also turn on VK_EXT_descriptor_heap (and its feature).
     pub heap: bool,
+    /// Extensions, features and queues beyond the fixed set (empty: none;
+    /// [`extra`]). Anything the card lacks fails `new` with
+    /// [`extra::REFUSED`].
+    pub extra: extra::Extra,
 }
 
 impl Device {
@@ -732,6 +742,30 @@ impl Device {
             if inst_have.contains(n.as_ref()) && !inst_exts.contains(&name.as_ptr()) {
                 inst_exts.push(name.as_ptr());
                 surface |= name == ash::khr::surface::NAME;
+            }
+        }
+        // `Options::extra`'s instance extensions (DLSS), each one the loader has.
+        let lacking = extra::missing(&o.extra.instance_exts, &|n| inst_have.contains(n));
+        if !lacking.is_empty() {
+            return Err(format!(
+                "{} the Vulkan loader has no instance extension {}",
+                extra::REFUSED,
+                lacking.join(", ")
+            ));
+        }
+        let extra_inst: Vec<CString> = o
+            .extra
+            .instance_exts
+            .iter()
+            .filter_map(|n| CString::new(n.as_str()).ok())
+            .collect();
+        for name in &extra_inst {
+            if !inst_exts.iter().any(|&p| {
+                // SAFETY: every entry is a NUL-terminated static or `extra_inst` name.
+                let have = unsafe { CStr::from_ptr(p) };
+                have == name.as_c_str()
+            }) {
+                inst_exts.push(name.as_ptr());
             }
         }
         let app = vk::ApplicationInfo::default()
@@ -843,6 +877,16 @@ impl Device {
             )
         };
         let mut feats = Feats::allowed(&have_feats);
+        // `Options::extra`'s features (DLSS), each one the card has.
+        extra::apply_features(&mut feats, &have_feats, &o.extra)?;
+        let lacking = extra::missing(&o.extra.device_exts, &has);
+        if !lacking.is_empty() {
+            return Err(format!(
+                "{} the card has no device extension {}",
+                extra::REFUSED,
+                lacking.join(", ")
+            ));
+        }
         let dropped_features = Feats::dropped(&have_feats, &feats);
         let head = feats.link(&has, o.heap);
         let mut enabled: Vec<String> = WANTED
@@ -872,6 +916,13 @@ impl Device {
         if pipe_stats {
             enabled.push("VK_KHR_pipeline_executable_properties".into());
         }
+        // `Options::extra`'s device extensions (outside `WANTED`: empty by
+        // default, so the fixed set the caches key on is unchanged).
+        for n in &o.extra.device_exts {
+            if !enabled.iter().any(|e| e == n) {
+                enabled.push(n.clone());
+            }
+        }
         let mut pipe_stats_feat =
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
                 .pipeline_executable_info(true);
@@ -885,9 +936,28 @@ impl Device {
         // background compute queue on the compute-only family at priority
         // 0.0; `queues` module notes).
         let mode = queues::Mode::from_env();
-        let plan =
+        let mut plan =
             queues::Queues::plan(&instance, pdev, mode).map_err(|e| format!("queues: {e}"))?;
         let family = plan.family;
+        // `Options::extra`'s queues (DLSS), after the backend's own in the
+        // graphics family and the compute timeline's family.
+        let extra_queues = {
+            // SAFETY: plain query.
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+            let count = |f: u32| families.get(f as usize).map_or(0, |p| p.queue_count);
+            let g = extra::add_queues(
+                &mut plan.create,
+                family,
+                o.extra.graphics_queues,
+                count(family),
+            )?;
+            let cf = plan.compute.0;
+            let c = extra::add_queues(&mut plan.create, cf, o.extra.compute_queues, count(cf))?;
+            extra::ExtraQueues {
+                graphics: (family, g),
+                compute: (cf, c),
+            }
+        };
         tracing::info!(
             mode = mode.name(),
             graphics = ?plan.graphics,
@@ -1063,6 +1133,8 @@ impl Device {
             crumbs,
             pipe_exec,
             push_desc,
+            extra: o.extra,
+            extra_queues,
         })
     }
 

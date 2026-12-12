@@ -37,6 +37,7 @@
 pub mod card_time;
 pub mod indirect;
 mod programs;
+pub mod rgb9e5;
 pub mod rv_ring;
 #[cfg(test)]
 mod test_shaders;
@@ -5768,6 +5769,28 @@ impl Recorder {
         Some(out)
     }
 
+    /// [`Self::external`] for a foreign library's commands (DLSS through
+    /// Streamline, which with manual hooking leaves the command buffer's
+    /// state to us): it may bind pipelines, descriptor sets and push
+    /// constants on either bind point, which also unbinds our descriptor
+    /// buffers. Every piece of state is emitted again before the next command
+    /// that needs it (as on a new command buffer), and a full barrier orders
+    /// everything `f` wrote before everything after it.
+    pub fn external_foreign<R>(&mut self, f: impl FnOnce(vk::CommandBuffer) -> R) -> Option<R> {
+        let out = self.external(f)?;
+        self.st.reemit_all();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        self.queue_barrier(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        );
+        self.flush_barrier();
+        Some(out)
+    }
+
     /// The card's timestamp (64-bit) into `dst` (the frontend resolved the
     /// title address): a timestamp query then a copy of its result.
     pub fn write_timestamp(&mut self, dst: (vk::Buffer, u64)) {
@@ -6031,6 +6054,9 @@ mod tests {
 
     // Wave 19A: whole-target clears as the next pass's load op.
     mod fast_clear_tests;
+
+    // DLSS on Vulkan: RGBA16F packed into an R9G9B9E5 image (`rgb9e5`).
+    mod rgb9e5_tests;
 
     /// Wave 22A (`ARENA`): a reused arena's pool is reset keeping its
     /// memory (the default `release` mode would release it), and the
