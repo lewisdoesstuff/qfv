@@ -47,6 +47,31 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// vk Bug 2: logs the pixel programs translated so far whose console code tests depth before
+/// them, by what they got (`victory_shader::emit::early_depth_counts`), when the counts
+/// changed since the last line. The SPIR-V route's counts (`given` = modules declaring
+/// `EarlyFragmentTests`) where it translated any, else the DXIL route's.
+pub(crate) fn early_depth_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let spirv = victory_shader::emit::early_depth_counts_spirv();
+    let dxil = victory_shader::emit::early_depth_counts();
+    let (route, counts) = if spirv.iter().sum::<u64>() > 0 { ("spirv", spirv) } else { ("dxil", dxil) };
+    let [given, off, exports, coverage, discards] = counts;
+    let total = spirv.iter().sum::<u64>() + dxil.iter().sum::<u64>();
+    if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {
+        tracing::info!(
+            route,
+            rule = victory_shader::emit::early_depth_rule(),
+            given,
+            off,
+            exports,
+            coverage,
+            discards,
+            "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH, on by default; SPIR-V EarlyFragmentTests), left with the late test (switch =0), left with it as they write depth or stencil, as they write their coverage (VICTORY_EARLY_DEPTH_COVERAGE_LATE), as they may discard and write no unordered views (VICTORY_EARLY_DEPTH_KILL_LATE)"
+        );
+    }
+}
+
 /// What a translation is keyed by besides its container: the translator's
 /// fingerprint (`victory_shader::TRANSLATOR_FINGERPRINT`: its sources, the
 /// locked versions of its dependencies, the compiler and the target, made

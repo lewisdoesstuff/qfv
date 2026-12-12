@@ -133,6 +133,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether the program declares the host's early depth-stencil test.
+    #[cfg(test)]
+    pub early_depth: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -459,6 +462,20 @@ struct Lower<'a> {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Whether the title's program `p` writes to unordered views: stores or atomics to images or
+/// buffers, or through flat global addresses (title memory, through a view of ours too). Only
+/// the title's own instructions count: the views the translation adds (diagnostic counters,
+/// verify slots) are not in `p`. Decides `VICTORY_EARLY_DEPTH_KILL_LATE`
+/// ([`super::early_depth_of`]), as 96a082ae1's `writes_uavs` does. (The lowering's own
+/// `writes_uavs`, for its barriers, still leaves flat addresses and lifted ray-query
+/// traversals out, so translations with `VICTORY_EARLY_DEPTH=0` are unchanged.)
+pub(super) fn writes_uavs(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+            && (i.name().contains("store") || i.name().contains("atomic"))
+    })
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1664,6 +1681,15 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         s.geometry = x.geometry;
+        // The console's early depth test, where it asks for one and the rule gives it
+        // (`VICTORY_EARLY_DEPTH` and its guards, [`super::early_depth_of`]): DXIL's
+        // ForceEarlyDepthStencil, SPIR-V's `EarlyFragmentTests`.
+        if let StageIo::Ps { db_shader_control, .. } = &x.native.io
+            && super::early_depth_of(*db_shader_control, &s.outputs, writes_uavs(p), super::EarlyDepthRule::now())
+                == super::EarlyDepth::Given
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         // (with ray queries lifted: what the program still runs, not the
         // traversal loops it no longer has, [`rayquery::Plan::is_eliminated`])
         let rq_ref = &rq;
@@ -3071,6 +3097,8 @@ impl<'a> Lower<'a> {
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let early_depth = self.s.flags & flags::EARLY_DEPTH_STENCIL != 0;
         let captured = crate::emit_spirv::maybe_capture_spirv(&mut self.s);
         // Wave 13B tests: the direct SPIR-V of a program built in the test.
         #[cfg(test)]
@@ -3092,6 +3120,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles,
             #[cfg(test)]
             wave_ops,
+            #[cfg(test)]
+            early_depth,
             dxil,
             user_data,
             samplers: self.samplers,

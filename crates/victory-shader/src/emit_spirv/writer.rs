@@ -110,6 +110,9 @@ pub mod spv {
     // Execution Modes
     pub const MODE_INVOCATIONS: u32 = 0;
     pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+    /// DXIL's ForceEarlyDepthStencil (`flags::EARLY_DEPTH_STENCIL`); never with
+    /// `DepthReplacing`.
+    pub const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
     pub const MODE_DEPTH_REPLACING: u32 = 12;
     pub const MODE_DEPTH_GREATER: u32 = 14;
     pub const MODE_DEPTH_LESS: u32 = 15;

@@ -178,6 +178,8 @@ mod reg {
     pub const EXEC_GL_COMPUTE: u32 = 5;
 
     pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+    pub const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
+    pub const MODE_DEPTH_REPLACING: u32 = 12;
     pub const MODE_LOCAL_SIZE: u32 = 17;
     pub const MODE_SUBGROUP_SIZE: u32 = 35;
 
@@ -2805,5 +2807,126 @@ fn packed_f16_is_native_f16vec2_math() {
             1 => assert!(count_op(&words, OP_F_MUL) >= 1 && ext >= 1, "mul + clamp"),
             _ => assert!(ext >= 1, "fma"),
         }
+    }
+}
+
+// ---- Early depth (vk Bug 2) ----
+
+/// `spirv-val --target-env vulkan1.3` over `words`, where a `spirv-val` is on `PATH` (t3's
+/// `~/vb/vktools`; none on this PC): panics with its message if it rejects the module, and
+/// does nothing without one (the structural checks above still run).
+pub(crate) fn spirv_val(words: &[u32]) {
+    use std::io::Write;
+    let child = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        eprintln!("spirv-val not on PATH: only the structural checks ran");
+        return;
+    };
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "spirv-val rejected the module: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("spirv-val: module valid");
+}
+
+fn early_fragment_tests(words: &[u32]) -> usize {
+    insts_of(words)
+        .iter()
+        .filter(|i| i.op == OP_EXECUTION_MODE && i.words.get(2) == Some(&MODE_EARLY_FRAGMENT_TESTS))
+        .inspect(|i| assert_eq!(i.words.len(), 3, "EarlyFragmentTests takes no operands"))
+        .count()
+}
+
+/// The title's glass, as the host sees it: a pixel program that discards (a condition on an
+/// input: `OpDemoteToHelperInvocation`), keeps a value with an atomic on root UAV 1 (its
+/// depth and motion), and writes a colour; `early` sets `flags::EARLY_DEPTH_STENCIL` as the
+/// lowering does under `VICTORY_EARLY_DEPTH`. `depth` adds an `SV_Depth` export.
+fn glass_program(early: bool, depth: bool, bounded: bool) -> Vec<u32> {
+    use crate::emit::shader::flags;
+    let mut s = Shader::new(true);
+    s.inputs
+        .push(sig("TEXCOORD", 0, KIND_ARBITRARY, COMP_F32, 1, 0b1));
+    s.outputs
+        .push(sig("SV_Target", 0, KIND_TARGET, COMP_F32, 4, 0b1111));
+    if depth {
+        s.outputs.push(sig("SV_Depth", 1, 17, COMP_F32, 1, 0b1));
+    }
+    if early {
+        s.flags |= flags::EARLY_DEPTH_STENCIL;
+    }
+    let e = s.entry;
+    let (f32t, i32t, void) = (s.t.f32, s.t.i32, s.t.void);
+    let x = load_input(&mut s, e, f32t, 0, 0);
+    let half = s.m.f32(F32_HALF);
+    let kill = s.m.cmp(e, pred::OLT, x, half);
+    s.op(e, "discard", Attr::NoUnwind, void, 82, &[kill]);
+    let uav = s.root_uav_handle(1);
+    let add = s.m.i32(0);
+    let byte = s.m.i32(0);
+    let undef = s.m.undef(i32t);
+    let one = s.m.i32(1);
+    s.op(
+        e,
+        "atomicBinOp.i32",
+        Attr::NoUnwind,
+        i32t,
+        78,
+        &[uav, add, byte, undef, undef, one],
+    );
+    for col in 0..4 {
+        store_output(&mut s, e, 0, col, x);
+    }
+    if depth {
+        store_output(&mut s, e, 1, 0, x);
+    }
+    s.m.terminate(e, Term::Ret);
+    let layout = SpirvLayout {
+        root_views: vec![(1, SpirvRootViewKind::Uav)],
+        bounded: if bounded { 0b10 } else { 0 },
+        ..Default::default()
+    };
+    compile(&mut s, &layout)
+}
+
+/// `flags::EARLY_DEPTH_STENCIL` (DXIL ForceEarlyDepthStencil) is
+/// `OpExecutionMode %main EarlyFragmentTests` on the direct route, also with a discard
+/// (demote) and an atomic to a view in the same program: the title's glass, whose atomics
+/// must not land for pixels behind characters' heads (vk Bug 2).
+#[test]
+fn early_depth_flag_emits_early_fragment_tests() {
+    for bounded in [false, true] {
+        let words = glass_program(true, false, bounded);
+        assert_eq!(entry_model(&words), Some(EXEC_FRAGMENT));
+        assert_eq!(early_fragment_tests(&words), 1, "bounded {bounded}");
+        assert_eq!(exec_mode_literals(&words, MODE_DEPTH_REPLACING), None);
+        assert!(count_op(&words, OP_DEMOTE_TO_HELPER_INVOCATION) >= 1, "the discard");
+        assert!(count_op(&words, OP_ATOMIC_I_ADD) >= 1, "the atomic");
+        spirv_val(&words);
+    }
+}
+
+/// Without the flag, no `EarlyFragmentTests` (the late test, as before); and never beside
+/// `DepthReplacing`, which SPIR-V for Vulkan does not allow with it, even if the flag were set
+/// on a program that writes depth.
+#[test]
+fn early_fragment_tests_only_with_the_flag_and_never_with_depth_replacing() {
+    let late = glass_program(false, false, true);
+    assert_eq!(early_fragment_tests(&late), 0);
+    spirv_val(&late);
+    for early in [false, true] {
+        let words = glass_program(early, true, true);
+        assert_eq!(early_fragment_tests(&words), 0, "early {early}");
+        assert_eq!(exec_mode_literals(&words, MODE_DEPTH_REPLACING), Some(vec![]));
+        spirv_val(&words);
     }
 }
