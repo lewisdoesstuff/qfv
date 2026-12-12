@@ -128,6 +128,11 @@ pub(super) struct Accumulator {
     /// Additional SSA values inside `L` (e.g. post-`tri_commit_merge` copies)
     /// that resolve to this accumulator outside `L`.
     pub out_vals: Vec<Value>,
+    /// A running minimum of candidate distances (`acc = min(acc, t)`, or
+    /// `acc = t` under `t < acc`): see [`accumulator_is_min_t`]. With
+    /// `emit::hw_rt_min_t`, after `Proceed()` such a value is kept only if it is
+    /// below the committed `T` (the ray's `TMax` on a miss).
+    pub min_t: bool,
 }
 
 /// An inlined non-opaque candidate callback subgraph inside a lifted BVH loop.
@@ -4970,11 +4975,21 @@ fn classify_live_outs(
                         expand_forward_in_loop(ir, hp, header, loop_blocks)
                             .into_iter()
                             .collect();
+                    let min_t = accumulator_is_min_t(
+                        ir,
+                        hp,
+                        &in_loop_vals,
+                        next_val,
+                        cb.cand_t,
+                        &callback_sites(ir.p, cb),
+                        loop_blocks,
+                    );
                     accumulators.push(Accumulator {
                         header_phi: hp,
                         in_loop_vals,
                         next_val,
                         out_vals: vec![v],
+                        min_t,
                     });
                     idx
                 };
@@ -5066,11 +5081,21 @@ fn classify_live_outs(
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
                         let in_loop_vals: Vec<Value> = expanded.into_iter().collect();
+                        let min_t = accumulator_is_min_t(
+                            ir,
+                            hp,
+                            &in_loop_vals,
+                            next_val,
+                            cb.cand_t,
+                            &callback_sites(ir.p, cb),
+                            loop_blocks,
+                        );
                         accumulators.push(Accumulator {
                             header_phi: hp,
                             in_loop_vals,
                             next_val,
                             out_vals: Vec::new(),
+                            min_t,
                         });
                         break;
                     }
@@ -5182,6 +5207,137 @@ fn is_only_exec_or_dead_outside(ir: &IrIndex<'_>, v: Value, loop_blocks: &HashSe
         }
     }
     true
+}
+
+/// Whether the callback accumulator `hp` (copies `old`, next value `next_val`)
+/// is a running minimum of candidate distances: every value it can take is
+/// its old value, the candidate's `t` (`cand_t`) or `v_min_f32` of those
+/// (through `v_mov_b32`, `v_cndmask_b32` without modifiers and PHIs inside the
+/// loop), and it is either a `v_min_f32` or a `t` taken under a `t < acc`
+/// compare among the callback's instructions (`cb_sites`).
+///
+/// The console walks the structure nearest box first and stops looking past
+/// a committed hit, so such a minimum ends up holding the candidates nearer
+/// than the final hit and nothing behind it. DXR and `SPV_KHR_ray_query`
+/// present every candidate nearer than the current committed `t`, but in an
+/// order of their own: one behind the final hit can be seen before the hit is
+/// committed, and the minimum then depends on the host's order. Keeping it
+/// only when it is below the final committed `T` gives, in any order, the
+/// minimum over the candidates nearer than the final hit, the value the
+/// console's order gives. Ported from local 03cdd3b1c (Darner 33ceb0a, Darner
+/// #214).
+fn accumulator_is_min_t(
+    ir: &IrIndex<'_>,
+    hp: Value,
+    old: &[Value],
+    next_val: Value,
+    cand_t: Value,
+    cb_sites: &[Site],
+    loop_blocks: &HashSet<usize>,
+) -> bool {
+    let is_old = |v: Value| v == hp || old.contains(&v);
+    let mut t_vals: HashSet<Value> = HashSet::from([cand_t]);
+    let (mut saw_t, mut saw_min) = (false, false);
+    let mut seen = HashSet::new();
+    let mut work = vec![next_val];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) || is_old(v) {
+            continue;
+        }
+        if v == cand_t {
+            saw_t = true;
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            let inst = ir.inst(site);
+            let Fields::Valu(val) = &inst.fields else {
+                return false;
+            };
+            if !loop_blocks.contains(&site.0)
+                || val.neg != 0
+                || val.abs != 0
+                || val.clamp
+                || val.omod != 0
+                || val.sdwa.is_some()
+                || val.dpp.is_some()
+            {
+                return false;
+            }
+            let n = match inst.name() {
+                "v_mov_b32" => 1,
+                "v_cndmask_b32" => 2,
+                "v_min_f32" => {
+                    saw_min = true;
+                    2
+                }
+                _ => return false,
+            };
+            if val.src.len() < n {
+                return false;
+            }
+            for op in &val.src[..n] {
+                let Some(x) = read_op(inst, op) else {
+                    return false;
+                };
+                if inst.name() == "v_mov_b32" && x == cand_t {
+                    t_vals.insert(v);
+                }
+                work.push(x);
+            }
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                return false;
+            }
+            work.extend(ir.p.blocks[pb].phis[pi].args.iter().copied());
+        } else {
+            return false;
+        }
+    }
+    if !saw_t {
+        return false;
+    }
+    if saw_min {
+        return true;
+    }
+    // `acc = t` only under `t < acc` (`v_cmp[x]_lt_f32 t, acc` / `_gt_f32 acc, t`).
+    cb_sites.iter().any(|&site| {
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else {
+            return false;
+        };
+        if val.neg != 0 || val.abs != 0 || val.src.len() < 2 {
+            return false;
+        }
+        let (a, b) = (read_op(inst, &val.src[0]), read_op(inst, &val.src[1]));
+        let (Some(a), Some(b)) = (a, b) else {
+            return false;
+        };
+        match inst.name() {
+            "v_cmp_lt_f32" | "v_cmpx_lt_f32" => t_vals.contains(&a) && is_old(b),
+            "v_cmp_gt_f32" | "v_cmpx_gt_f32" => is_old(a) && t_vals.contains(&b),
+            _ => false,
+        }
+    })
+}
+
+/// Tests: [`accumulator_is_min_t`] over the whole of `p` (every block in the
+/// loop, every instruction in the callback).
+#[cfg(test)]
+pub(in crate::emit) fn test_accumulator_is_min_t(
+    p: &Program,
+    hp: Value,
+    next_val: Value,
+    cand_t: Value,
+) -> bool {
+    let ir = IrIndex::build(p);
+    let loop_blocks: HashSet<usize> = (0..p.blocks.len()).collect();
+    let sites: Vec<Site> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, blk)| (0..blk.insts.len()).map(move |i| (b, i)))
+        .collect();
+    accumulator_is_min_t(&ir, hp, &[], next_val, cand_t, &sites, &loop_blocks)
 }
 
 /// Given a header PHI `hp` and its loop-exit/back-edge value `out_v`, traces
@@ -7768,13 +7924,51 @@ impl<'a> Lower<'a> {
         // is committed, each live-out a join of the hit's value and the miss's; the
         // query's own code ends at that join (`rq_end`).
         let kinds: Vec<LiveOutKind> = q.live_outs.iter().map(|&(_, k, _)| k).collect();
-        let (rq_end, rq_live_vals) = match &misses {
-            Some(m) => committed_live_outs(&mut self.s, rq, done_blk, &kinds, &m.live, &acc_phis),
-            None => (
-                done_blk,
-                committed_live_outs_unguarded(&mut self.s, rq, done_blk, &kinds, &acc_phis),
-            ),
+        // `VICTORY_HWRT_MIN_T=1` (off by default; local 03cdd3b1c, Darner 33ceb0a, Darner
+        // #214): a running minimum of hit distances keeps only those nearer than the
+        // committed hit, as the console's pruned walk gives it. With the guard the
+        // committed `T` it compares with is read only on a hit (the ray's `TMax` on a
+        // miss), as the live-outs' own.
+        let min_t: Vec<bool> = if super::super::hw_rt_min_t() {
+            q.accumulators.iter().map(|a| a.min_t).collect()
+        } else {
+            Vec::new()
         };
+        let want_t = min_t.iter().any(|&m| m);
+        let (rq_end, mut rq_live_vals, committed_t) = match &misses {
+            Some(m) => committed_live_outs_with_t(
+                &mut self.s,
+                rq,
+                done_blk,
+                &kinds,
+                &m.live,
+                &acc_phis,
+                want_t.then_some(tmax_i32),
+            ),
+            None => {
+                let vals =
+                    committed_live_outs_unguarded(&mut self.s, rq, done_blk, &kinds, &acc_phis);
+                let t = want_t.then(|| {
+                    let f = self
+                        .s
+                        .ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+                    int_of(&mut self.s, done_blk, f)
+                });
+                (done_blk, vals, t)
+            }
+        };
+        if let Some(t) = committed_t {
+            clamp_min_t(
+                &mut self.s,
+                rq_end,
+                t,
+                &kinds,
+                &mut rq_live_vals,
+                &acc_phis,
+                &acc_inits,
+                &min_t,
+            );
+        }
 
         // If `active_guard` wrapped the query, merge `rq_end` with `entry_blk` in `merge_blk`!
         let final_blk = if let Some((_, merge_blk, live_inits)) = active_guard {
@@ -8259,7 +8453,9 @@ pub(in crate::emit) fn committed_live_outs_unguarded(
 /// live-out is the join of the hit's value and its `miss` entry (what the console's
 /// software loop leaves on a miss: the ray's `TMax`, or the loop's initial value).
 /// Returns the block the query's code goes on in (the join, or `done_blk` if nothing
-/// committed is read) and, per `kinds` entry, its value.
+/// committed is read) and, per `kinds` entry, its value. (`emit_ray_query` calls
+/// [`committed_live_outs_with_t`]; the tests compare the two.)
+#[cfg(test)]
 pub(in crate::emit) fn committed_live_outs(
     s: &mut Shader,
     rq: V,
@@ -8268,6 +8464,24 @@ pub(in crate::emit) fn committed_live_outs(
     miss: &[Option<V>],
     acc_phis: &[V],
 ) -> (usize, Vec<V>) {
+    let (join, vals, _) = committed_live_outs_with_t(s, rq, done_blk, kinds, miss, acc_phis, None);
+    (join, vals)
+}
+
+/// [`committed_live_outs`], and with `t_miss` (the ray's `TMax`, as an `i32`) also the
+/// committed `T` as the join of `CommittedRayT` (read only in the hit block, as the
+/// live-outs' getters) and `t_miss` on a miss: for `VICTORY_HWRT_MIN_T`'s clamp
+/// ([`clamp_min_t`]), which must not read the getter where nothing is committed.
+/// Without `t_miss` it is [`committed_live_outs`] exactly (the third value `None`).
+pub(in crate::emit) fn committed_live_outs_with_t(
+    s: &mut Shader,
+    rq: V,
+    done_blk: usize,
+    kinds: &[LiveOutKind],
+    miss: &[Option<V>],
+    acc_phis: &[V],
+    t_miss: Option<V>,
+) -> (usize, Vec<V>, Option<V>) {
     let slot_of = |kind: LiveOutKind| match kind {
         LiveOutKind::CommittedRayT => Some(0),
         LiveOutKind::CommittedBaryU => Some(1),
@@ -8276,7 +8490,7 @@ pub(in crate::emit) fn committed_live_outs(
         _ => None,
     };
     let zero = s.m.i32(0);
-    let needs_hit = kinds.iter().any(|&k| slot_of(k).is_some());
+    let needs_hit = t_miss.is_some() || kinds.iter().any(|&k| slot_of(k).is_some());
     let needs_status = needs_hit
         || kinds
             .iter()
@@ -8286,6 +8500,7 @@ pub(in crate::emit) fn committed_live_outs(
         return (
             done_blk,
             committed_live_outs_unguarded(s, rq, done_blk, kinds, acc_phis),
+            None,
         );
     }
     let st_i = s.ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
@@ -8299,7 +8514,7 @@ pub(in crate::emit) fn committed_live_outs(
         _ => zero,
     };
     if !needs_hit {
-        return (done_blk, kinds.iter().map(|&k| other(k)).collect());
+        return (done_blk, kinds.iter().map(|&k| other(k)).collect(), None);
     }
     let hit_blk = s.m.new_block();
     let join = s.m.new_block();
@@ -8307,7 +8522,8 @@ pub(in crate::emit) fn committed_live_outs(
     // The hit's values, each getter once, in `hit_blk` (which only a committed
     // triangle reaches).
     let mut got: [Option<V>; 4] = [None; 4];
-    for &kind in kinds {
+    let t_slot = t_miss.map(|_| LiveOutKind::CommittedRayT);
+    for &kind in kinds.iter().chain(&t_slot) {
         let Some(slot) = slot_of(kind) else { continue };
         if got[slot].is_some() {
             continue;
@@ -8362,7 +8578,51 @@ pub(in crate::emit) fn committed_live_outs(
         };
         vals.push(v);
     }
-    (join, vals)
+    let t = t_miss.map(|miss_v| {
+        let hit_v = got[0].expect("read in hit_blk");
+        *joined.entry((hit_v, miss_v)).or_insert_with(|| {
+            let phi = s.m.phi(join, i32t);
+            s.m.set_phi(phi, vec![(hit_v, hit_blk), (miss_v, done_blk)]);
+            phi
+        })
+    });
+    (join, vals, t)
+}
+
+/// `VICTORY_HWRT_MIN_T=1` ([`super::super::hw_rt_min_t`]): in `blk` (where `committed_t`,
+/// the committed `T` as an `i32`, is defined), each live-out of an accumulator `i` with
+/// `min_t[i]` ([`Accumulator::min_t`]) becomes its value where that is below
+/// `committed_t` (ordered), and its initial value `acc_inits[i]` otherwise. Ported from
+/// local 03cdd3b1c (Darner 33ceb0a, Darner #214). `committed_t` must be a value that is
+/// defined on a miss too (Wave 25A's join with the ray's `TMax`, or, with the guard off,
+/// the getter read as before).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::emit) fn clamp_min_t(
+    s: &mut Shader,
+    blk: usize,
+    committed_t: V,
+    kinds: &[LiveOutKind],
+    vals: &mut [V],
+    acc_phis: &[V],
+    acc_inits: &[V],
+    min_t: &[bool],
+) {
+    let f32t = s.t.f32;
+    let t_f = s.m.cast(blk, Cast::Bitcast, committed_t, f32t);
+    let mut outs: HashMap<usize, V> = HashMap::new();
+    for (k, &kind) in kinds.iter().enumerate() {
+        let LiveOutKind::Accumulator(i) = kind else {
+            continue;
+        };
+        if !min_t.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        vals[k] = *outs.entry(i).or_insert_with(|| {
+            let acc_f = s.m.cast(blk, Cast::Bitcast, acc_phis[i], f32t);
+            let nearer = s.m.cmp(blk, pred::OLT, acc_f, t_f);
+            s.m.select(blk, nearer, acc_phis[i], acc_inits[i])
+        });
+    }
 }
 
 /// A callback's committed-so-far inputs ([`committed_so_far`]).

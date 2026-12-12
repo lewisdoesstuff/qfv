@@ -760,7 +760,20 @@ pub(crate) const R_W17_MERGED: usize = 43;
 pub(crate) const R_W17_BATCHES: usize = 44;
 /// Wave 17A: title ops seen by the merge (folded or not, copies included).
 pub(crate) const R_W17_OPS_IN: usize = 45;
-const R_N: usize = 46;
+/// Triangle geometries built whose descriptor names a `Transform3x4`
+/// (counted with `VICTORY_VK_RT_TRANSFORM` off too: does the title use
+/// them?); of those, with the switch on, the matrices read where they are
+/// (`direct`), copied into the build's scratch (`staged`), and unreadable or
+/// not finite (the geometry left inactive, `missing`).
+pub(crate) const R_TX_SEEN: usize = 46;
+pub(crate) const R_TX_DIRECT: usize = 47;
+pub(crate) const R_TX_STAGED: usize = 48;
+pub(crate) const R_TX_MISSING: usize = 49;
+/// Triangle geometries with the winding-flip bit (bit 15 of the vertex
+/// stride) on an indexed geometry that is not a meshlet one (where only the
+/// meshlet decoder applies it).
+pub(crate) const R_FLIP_NON_MESHLET: usize = 50;
+const R_N: usize = 51;
 
 /// [`R_VB_CLASS`]'s slot of a vertex buffer's home class (`None`: it did
 /// not resolve).
@@ -966,12 +979,27 @@ mod host {
         true
     }
 
-    /// Always on (runs 2072..2089): the title's `ALLOW_UPDATE`
-    /// BLASes are built updatable and its `PERFORM_UPDATE` requests are
-    /// refits (`UPDATE` mode) of their source, in place when the source is
-    /// the destination, instead of full builds.
+    /// `VICTORY_VK_RT_REFIT` (default on, runs 2072..2089): the title's
+    /// `ALLOW_UPDATE` BLASes are built updatable and its `PERFORM_UPDATE`
+    /// requests are refits (`UPDATE` mode) of their source, in place when the
+    /// source is the destination, instead of full builds. `=0`: every BLAS is
+    /// built non-updatable and a `PERFORM_UPDATE` request is a full build (in
+    /// place when the destination holds one of the same shape): sandbar
+    /// 2ebfc2b95 found skinned BLAS refits left stale RT self-shadows and
+    /// lighting stuck to characters.
     fn refit_on() -> bool {
-        true
+        crate::toggled!("VICTORY_VK_RT_REFIT", on)
+    }
+
+    /// `VICTORY_VK_RT_TRANSFORM` (default on; `=0` the descriptor's
+    /// `Transform3x4` is ignored, as before): a triangle geometry whose
+    /// console descriptor names a 3x4 matrix is built with it
+    /// (`transformData`): read where it is when the card can (16-byte
+    /// aligned, resolved), else copied from title memory into the build's
+    /// scratch; a matrix that cannot be read, or is not finite, leaves the
+    /// geometry inactive rather than at the BLAS origin (sandbar 18f73068e).
+    fn transform_on() -> bool {
+        crate::toggled!("VICTORY_VK_RT_TRANSFORM", on)
     }
 
     /// Always on:
@@ -1035,6 +1063,8 @@ mod host {
             g.indices.map(|(_, t)| t.as_raw()).hash(&mut h);
             g.triangles.hash(&mut h);
             g.opaque.hash(&mut h);
+            // (an update keeps whether there is a transform, not its address)
+            g.transform.is_some().hash(&mut h);
         }
         h.finish()
     }
@@ -1871,6 +1901,15 @@ mod host {
                     mb(c[R_VB_CLASS_B + 2]),
                     c[R_VB_CLASS + 3]
                 ),
+                tx = %format_args!(
+                    "seen={} direct={} staged={} missing={}",
+                    c[R_TX_SEEN],
+                    c[R_TX_DIRECT],
+                    c[R_TX_STAGED],
+                    c[R_TX_MISSING]
+                ),
+                tx_opt = u8::from(transform_on()),
+                flip_non_meshlet = c[R_FLIP_NON_MESHLET],
                 "vk RT: 10 s"
             );
         }
@@ -3078,6 +3117,7 @@ mod host {
             indices: None,
             triangles: 0,
             opaque: false,
+            transform: None,
         }
     }
 
@@ -3123,6 +3163,7 @@ mod host {
         };
         let OwnedGeometry::Triangles {
             flags,
+            transform3x4,
             index_format,
             vertex_format: console_vfmt,
             index_count,
@@ -3130,7 +3171,6 @@ mod host {
             index_buffer,
             vertex_buffer,
             vertex_stride,
-            ..
         } = *g
         else {
             note(W_GEOM_AABB);
@@ -3142,6 +3182,9 @@ mod host {
         }
         // Bit 15 of vertex_stride is the title's winding-flip flag for meshlet IBs.
         let flip_winding = (vertex_stride & 0x8000) != 0;
+        if record_why && flip_winding && index_count > 0 && index_format != TITLE_MESHLET_IFMT {
+            rt10(R_FLIP_NON_MESHLET, 1);
+        }
         let (vertices, stride, vk_vfmt, vb_content) = if console_vfmt == TITLE_QUANT24_VFMT {
             let Some(d) = decode.as_deref_mut() else {
                 note(W_GEOM_VFMT16);
@@ -3206,7 +3249,48 @@ mod host {
             note(W_GEOM_RESOLVE);
             return (None, None);
         }
+        // `VICTORY_VK_RT_TRANSFORM`: the descriptor's 3x4 matrix, where the
+        // card reads it (16-byte aligned and resolved), else copied from title
+        // memory into the build's scratch; unreadable or not finite: inactive
+        // (not the untransformed geometry at the BLAS origin).
+        let transform = if transform3x4 != 0 {
+            if record_why {
+                rt10(R_TX_SEEN, 1);
+            }
+            if transform_on() {
+                let direct = if transform3x4 % 16 == 0 {
+                    resolve(transform3x4, 48)
+                } else {
+                    None
+                };
+                let (at, which) = match direct {
+                    Some(at) => (Some(at), R_TX_DIRECT),
+                    None => match decode
+                        .as_deref_mut()
+                        .and_then(|d| d.transform3x4(transform3x4))
+                    {
+                        Some(at) => (Some(at), R_TX_STAGED),
+                        None => (None, R_TX_MISSING),
+                    },
+                };
+                if record_why {
+                    rt10(which, 1);
+                }
+                let Some(at) = at else {
+                    note(W_GEOM_RESOLVE);
+                    return (None, None);
+                };
+                Some(at)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let token = match (vb_content, ib_content) {
+            // A matrix the card reads as it is (or one copied now) may change
+            // with the same vertices: never "the same build".
+            _ if transform.is_some() => None,
             (Some(v), Some(i)) => Some(v ^ i.rotate_left(64) ^ u128::from(triangles) << 1),
             _ => None,
         };
@@ -3219,6 +3303,7 @@ mod host {
                 indices,
                 triangles,
                 opaque: flags & 1 != 0,
+                transform,
             }),
             token,
         )
@@ -3232,6 +3317,7 @@ mod host {
             .map(|g| {
                 let OwnedGeometry::Triangles {
                     flags,
+                    transform3x4,
                     index_format,
                     vertex_format: console_vfmt,
                     index_count,
@@ -3272,6 +3358,8 @@ mod host {
                     indices,
                     triangles,
                     opaque: flags & 1 != 0,
+                    // The size query reads only whether there is one.
+                    transform: (transform3x4 != 0 && transform_on()).then_some(16),
                 })
             })
             .collect();
@@ -3563,6 +3651,7 @@ mod tests {
             indices: Some((0x2000, IndexType::UINT16)),
             triangles: 40,
             opaque: true,
+            transform: None,
         };
         let key = |g: Geometry, up| host::shape_key(&[g, g], up);
         let base = key(g, false);
@@ -3572,6 +3661,16 @@ mod tests {
             ..g
         };
         assert_eq!(key(moved, false), base, "addresses are not the shape");
+        let tx = |at| Geometry {
+            transform: Some(at),
+            ..g
+        };
+        assert_ne!(key(tx(0x4000), false), base, "having a transform is");
+        assert_eq!(
+            key(tx(0x4000), false),
+            key(tx(16), false),
+            "its address is not"
+        );
         assert_ne!(key(g, true), base, "updatable is");
         assert_ne!(key(Geometry { triangles: 41, ..g }, false), base);
         assert_ne!(
@@ -3752,5 +3851,72 @@ mod tests {
             vertex_stride: 12,
         };
         assert_eq!(host::resolve_geometry_token(&quant), (None, None));
+    }
+
+    /// `VICTORY_VK_RT_TRANSFORM` (on by default): a descriptor's
+    /// `Transform3x4` is given to the builder where the card reads it (16-byte
+    /// aligned, resolved: its 48 bytes asked for, so the recording names
+    /// them); one that cannot be had leaves the geometry inactive, not
+    /// untransformed. A geometry with one has no content token (the matrix
+    /// may change with the same vertices).
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn a_transform3x4_is_read_where_it_is_or_leaves_the_geometry_inactive() {
+        if std::env::var_os("VICTORY_VK_RT_TRANSFORM").is_some_and(|v| v == "0") {
+            eprintln!("VICTORY_VK_RT_TRANSFORM=0: skipped");
+            return;
+        }
+        let tri = |tx, icount| OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: tx,
+            index_format: 57,
+            vertex_format: 6,
+            index_count: icount,
+            vertex_count: 3,
+            index_buffer: 0x2000,
+            vertex_buffer: 0x3000,
+            vertex_stride: 12,
+        };
+        let mut asked = Vec::new();
+        let g = host::resolve_geometry(&tri(0x4010, 3), |a, n| {
+            asked.push((a, n));
+            Some(a + 0x1_0000_0000)
+        })
+        .expect("resolved");
+        assert_eq!(g.transform, Some(0x1_0000_4010));
+        assert!(asked.contains(&(0x4010, 48)), "{asked:?}");
+        let g = host::resolve_geometry(&tri(0, 3), |a, _| Some(a)).unwrap();
+        assert_eq!(g.transform, None, "no matrix named");
+        // Unaligned, or not resolved, and no copy to be had (no decoder here).
+        assert!(host::resolve_geometry(&tri(0x4008, 3), |a, _| Some(a)).is_none());
+        assert!(
+            host::resolve_geometry(&tri(0x4010, 3), |a, _| (a != 0x4010).then_some(a)).is_none()
+        );
+        // No indices (known content 0) but float vertices read as they are:
+        // no token either way; the matrix keeps it so.
+        assert_eq!(host::resolve_geometry_token(&tri(0x4010, 0)).1, None);
+    }
+
+    /// The staged copy's source: 48 readable bytes, every value finite and
+    /// at most 1e10 in magnitude.
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn a_transform3x4_copy_needs_finite_readable_values() {
+        let mut m: Box<[f32; 13]> = Box::new([
+            1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, -3.0, 0.0, 0.0, 1.0, 1e10, 0.0,
+        ]);
+        // (unaligned too: one float in)
+        let at = |m: &[f32; 13], k: usize| m.as_ptr() as u64 + 4 * k as u64;
+        let mut want = [0f32; 12];
+        want.copy_from_slice(&m[..12]);
+        assert_eq!(decode::read_transform3x4(at(&m, 0)), Some(want));
+        assert!(decode::read_transform3x4(at(&m, 1)).is_some());
+        m[5] = f32::NAN;
+        assert_eq!(decode::read_transform3x4(at(&m, 0)), None);
+        m[5] = f32::INFINITY;
+        assert_eq!(decode::read_transform3x4(at(&m, 0)), None);
+        m[5] = 2e10;
+        assert_eq!(decode::read_transform3x4(at(&m, 0)), None);
+        assert_eq!(decode::read_transform3x4(0), None, "null");
     }
 }

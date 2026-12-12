@@ -54,6 +54,23 @@ fn cache_cap() -> u64 {
 // What may be read
 // ---------------------------------------------------------------------------
 
+/// The 12 `f32` of a geometry's `Transform3x4` at title address `va`, if
+/// all 48 bytes can be read and every value is finite and at most `1e10` in
+/// magnitude (a matrix of garbage leaves the geometry inactive).
+pub(super) fn read_transform3x4(va: u64) -> Option<[f32; 12]> {
+    if readable_len(va, 48) < 48 {
+        return None;
+    }
+    let mut m = [0f32; 12];
+    for (i, x) in m.iter_mut().enumerate() {
+        // SAFETY: 48 bytes at `va` are readable (checked above).
+        *x = unsafe { (va as *const f32).add(i).read_unaligned() };
+    }
+    m.iter()
+        .all(|x| x.is_finite() && x.abs() <= 1e10)
+        .then_some(m)
+}
+
 /// Readable byte length starting at `addr` (up to `max_bytes`): committed,
 /// not `PAGE_NOACCESS` or `PAGE_GUARD`, region by region.
 pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
@@ -757,6 +774,19 @@ impl Decoder<'_> {
             }
         };
         Some((at, Some(content)))
+    }
+
+    /// `VICTORY_VK_RT_TRANSFORM`: the card address of a copy of the geometry
+    /// descriptor's `Transform3x4` at `va` (row-major 3x4 `f32`, 48 bytes)
+    /// in the build's scratch (16-byte aligned, as `transformData` must be),
+    /// for a matrix the card cannot read where it is. `None`: not readable
+    /// whole, not finite or too large ([`read_transform3x4`]), or no scratch.
+    pub(super) fn transform3x4(&mut self, va: u64) -> Option<vk::DeviceAddress> {
+        let m = read_transform3x4(va)?;
+        let (at, ptr) = self.scratch.stage(self.dev, 48, 16).ok()?;
+        // SAFETY: the block holds 48 bytes, 16-byte aligned, host-mapped.
+        unsafe { std::ptr::copy_nonoverlapping(m.as_ptr(), ptr.cast::<f32>(), 12) };
+        Some(at)
     }
 
     /// The card address of `ib`'s indices decoded (`UINT16`), its triangle

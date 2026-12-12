@@ -55,6 +55,12 @@ pub struct Geometry {
     pub indices: Option<(vk::DeviceAddress, vk::IndexType)>,
     pub triangles: u32,
     pub opaque: bool,
+    /// The card address of a row-major 3x4 `f32` matrix (48 bytes, 16-byte
+    /// aligned) the builder applies to the vertices (`transformData`), or
+    /// `None` for none (a null address). Whether there is one is part of the
+    /// structure's shape: the size query reads only that (any nonzero address
+    /// does there), and an update must keep it.
+    pub transform: Option<vk::DeviceAddress>,
 }
 
 /// One TLAS instance (the console record, decoded).
@@ -1164,6 +1170,9 @@ fn triangle_geometries(
                         .index_type(index_type)
                         .index_data(vk::DeviceOrHostAddressConstKHR {
                             device_address: index_data,
+                        })
+                        .transform_data(vk::DeviceOrHostAddressConstKHR {
+                            device_address: g.transform.unwrap_or(0),
                         }),
                 })
         })
@@ -1314,7 +1323,7 @@ pub static SIZES_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SizesKey {
     flags: u32,
-    geoms: Vec<(i32, u64, u32, i32, u32, bool)>,
+    geoms: Vec<(i32, u64, u32, i32, u32, bool, bool)>,
 }
 
 impl SizesKey {
@@ -1333,6 +1342,7 @@ impl SizesKey {
                             .as_raw(),
                         g.triangles,
                         g.opaque,
+                        g.transform.is_some(),
                     )
                 })
                 .collect(),
@@ -2248,6 +2258,7 @@ mod tests {
             indices: Some((0x2000, vk::IndexType::UINT16)),
             triangles: 40,
             opaque: true,
+            transform: None,
         };
         let f = BLAS_STATIC_FLAGS;
         let k = |g: Geometry| SizesKey::new(f, &[g]);
@@ -2257,7 +2268,20 @@ mod tests {
             ..g
         };
         assert!(k(g) == k(moved));
+        let with_tx = Geometry {
+            transform: Some(0x3000),
+            ..g
+        };
+        assert!(
+            k(with_tx)
+                == k(Geometry {
+                    transform: Some(16),
+                    ..g
+                }),
+            "a transform's address is not the shape"
+        );
         for other in [
+            with_tx,
             Geometry { triangles: 41, ..g },
             Geometry {
                 max_vertex: 100,
@@ -2396,6 +2420,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            transform: None,
         }];
         let instances: Vec<Instance> = (0..3u32)
             .map(|i| Instance {
@@ -2529,6 +2554,165 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// A geometry's `transformData` (a row-major 3x4 matrix, the console
+    /// descriptor's `Transform3x4`): the triangle (0,0,0) (1,0,0) (0,1,0) of
+    /// one identity instance, its BLAS built with a translation (+2, 0, +1),
+    /// answers only the ray of cell 1 (x = 2.25), at t = 9 (the triangle at
+    /// z = 1), and cell 0 (where the untransformed triangle is) misses. A
+    /// refit with the matrix moved to (0, +2, +1) answers cell 2 instead.
+    #[test]
+    fn vk_gpu_blas_transform3x4_moves_hit_point() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            eprintln!("SKIPPED: no ray query on this card");
+            return;
+        }
+        let d = &dev.device;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::STORAGE_BUFFER;
+        let vb = dev.buffer(36, input, host).unwrap();
+        let v = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
+        for (w, f) in vb.words().iter_mut().zip(v) {
+            *w = f.to_bits();
+        }
+        let tx = dev.buffer(48, input, host).unwrap();
+        assert_eq!(tx.address % 16, 0, "transformData is 16-byte aligned");
+        let set_tx = |dx: f32, dy: f32, dz: f32| {
+            let m = [
+                1.0, 0.0, 0.0, dx, //
+                0.0, 1.0, 0.0, dy, //
+                0.0, 0.0, 1.0, dz,
+            ];
+            for (w, f) in tx.words().iter_mut().zip(m) {
+                *w = f32::to_bits(f);
+            }
+        };
+        set_tx(2.0, 0.0, 1.0);
+        let geometry = [Geometry {
+            vertices: vb.address,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_vertex: 2,
+            indices: None,
+            triangles: 1,
+            opaque: true,
+            transform: Some(tx.address),
+        }];
+        let instance = Instance {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            custom_index: 7,
+            contribution: 0,
+            mask: 0xff,
+            flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
+            blas: 0,
+        };
+        let out = dev
+            .buffer(4 * 8, vk::BufferUsageFlags::STORAGE_BUFFER, host)
+            .unwrap();
+        let words = rayq_spv::RAYQ_COMP;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let module = dev.shader_module(&bytes).unwrap();
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<Push>() as u32)];
+        let mut rob = crate::shader::pipeline::robustness(false);
+        // SAFETY: valid create infos; `rob` and the module outlive the call.
+        let (layout, pipe) = unsafe {
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                    None,
+                )
+                .unwrap();
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main")
+                        .push_next(&mut rob),
+                )
+                .layout(layout)];
+            let pipe = d
+                .create_compute_pipelines(vk::PipelineCache::null(), &ci, None)
+                .map_err(|(_, e)| e)
+                .unwrap()[0];
+            (layout, pipe)
+        };
+        const T9: u32 = 9.0f32.to_bits();
+
+        let mut scratch = BuildScratch::new(dev);
+        let mut built = None;
+        dev.once(|cb| {
+            built = Some((|| -> Result<(Accel, Accel)> {
+                let blas = build_blas(dev, cb, &mut scratch, &geometry)?;
+                barrier(dev, cb);
+                let inst = [Instance {
+                    blas: blas.address,
+                    ..instance
+                }];
+                let tlas = build_tlas(dev, cb, &mut scratch, &inst)?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas, &out);
+                Ok((blas, tlas))
+            })());
+        })
+        .unwrap();
+        let (blas, tlas) = built.unwrap().unwrap();
+        assert_eq!(
+            results(&out),
+            [MISS, (0, T9), MISS, MISS],
+            "translated by (+2, 0, +1): only cell 1 hits, at t = 9; cell 0 (untransformed) misses"
+        );
+        scratch.reset();
+
+        // A refit reads the matrix again.
+        set_tx(0.0, 2.0, 1.0);
+        out.words().fill(0);
+        let mut done = None;
+        dev.once(|cb| {
+            done = Some((|| -> Result<()> {
+                refit_blas(dev, cb, &mut scratch, &blas, &geometry)?;
+                barrier(dev, cb);
+                let inst = [Instance {
+                    blas: blas.address,
+                    ..instance
+                }];
+                rebuild_tlas(dev, cb, &mut scratch, &tlas, &inst)?;
+                barrier(dev, cb);
+                trace(dev, cb, pipe, layout, &tlas, &out);
+                Ok(())
+            })());
+        })
+        .unwrap();
+        done.unwrap().unwrap();
+        assert_eq!(
+            results(&out),
+            [MISS, MISS, (0, T9), MISS],
+            "after the refit with (0, +2, +1): only cell 2 hits"
+        );
+
+        destroy(dev, tlas);
+        destroy(dev, blas);
+        scratch.destroy(dev);
+        // SAFETY: the card is idle (`once` waits).
+        unsafe {
+            d.destroy_pipeline(pipe, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_shader_module(module, None);
+        }
+        dev.free(&out);
+        dev.free(&tx);
+        dev.free(&vb);
+        k.vvl_check().unwrap();
+    }
+
     /// Wave 16A: build input in card memory. The triangle's positions and
     /// indices are written by the host into [`BuildScratch::stage_bar`]
     /// blocks (resizable BAR); one TLAS reads its instance records from a
@@ -2630,6 +2814,7 @@ mod tests {
                     indices: Some((i_at, vk::IndexType::UINT16)),
                     triangles: 1,
                     opaque: true,
+                    transform: None,
                 }];
                 let blas = build_blas(dev, cb, &mut scratch, &geometry)?;
                 barrier(dev, cb);
@@ -2755,6 +2940,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            transform: None,
         }];
         let instances = |blas: vk::DeviceAddress| -> Vec<Instance> {
             (0..3u32)

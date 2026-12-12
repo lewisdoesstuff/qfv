@@ -362,6 +362,31 @@ pub fn rq_miss_guard() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_SHADER_RQ_MISS_GUARD").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_min_t`], for its thread only.
+    pub(crate) static TEST_HW_RT_MIN_T: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HWRT_MIN_T=1` (off by default; unset or any other value: off): a lifted
+/// ray query's running minimum of hit distances (`lower/rayquery.rs`'s
+/// `accumulator_is_min_t`) is kept only below the committed hit's `T` (the ray's
+/// `TMax` on a miss), as the console's nearest-first, pruned walk leaves it; else it
+/// is the loop's initial value. With [`rq_miss_guard`] the committed `T` it compares
+/// with is read only on a hit. Ported from local 03cdd3b1c (Darner 33ceb0a, Darner
+/// #214: interior flicker with hardware RT). Part of the translation: with [`hw_rt`]
+/// lifting, [`translation_settings`] names it only when on (`hw-rt-min-t=1`), so the
+/// key is unchanged unset or `=0` (not in [`TRANSLATION_SWITCHES`], which would key
+/// `=0` too).
+pub fn hw_rt_min_t() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_MIN_T.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`]
 /// ([`ray_queries`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -671,6 +696,12 @@ pub fn translation_settings() -> String {
         (true, true) if rq_miss_guard() => " hw-rt=1 rq-miss-guard=1",
         (true, true) => " hw-rt=1",
         (true, false) => " hw-rt=1 hw-rt-lift=0",
+    } + if hw_rt() && hw_rt_lift() && hw_rt_min_t() {
+        // `VICTORY_HWRT_MIN_T=1`: only when on and lifting, so every other key is
+        // unchanged (unset and `=0` alike).
+        " hw-rt-min-t=1"
+    } else {
+        ""
     } + &overrides::settings_key()
         // Wave 13B: only when on (unset and `=0` keep every key), so not in
         // `TRANSLATION_SWITCHES`, which would key `=0` too.
@@ -2015,6 +2046,8 @@ mod tests {
             "VICTORY_VK_HW_RT",
             "VICTORY_BACKEND",
             "VICTORY_HW_RT_LIFT",
+            // ` hw-rt-min-t=1` when on with lifting (`hw_rt_min_t`).
+            "VICTORY_HWRT_MIN_T",
             // T3.4 P4: ` overrides=<hash of the file>` (`overrides::settings_key`).
             "VICTORY_SHADER_OVERRIDES",
             // Wave 13B: ` nan-scrub=1` when on (`lower::nan_scrub::settings_key`).

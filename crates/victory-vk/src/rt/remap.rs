@@ -1200,6 +1200,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            transform: None,
         }];
         let src = dev
             .buffer(
@@ -1399,6 +1400,7 @@ mod tests {
             indices: None,
             triangles: 1,
             opaque: true,
+            transform: None,
         }];
         let src_buf = |n: u32| {
             dev.buffer(
