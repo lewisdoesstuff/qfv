@@ -3099,6 +3099,7 @@ fn handle_texture(key: TexKey, image: Arc<TexImage>) -> Arc<VkTexture> {
         last_upload_frame: AtomicU32::new(u32::MAX),
         needs_rearm: AtomicBool::new(false),
         hash_misses: AtomicU32::new(0),
+        stream_write: AtomicU32::new(0),
         partial_dense: AtomicU32::new(0),
         superseded: AtomicBool::new(false),
         superseded_unslotted: AtomicBool::new(false),

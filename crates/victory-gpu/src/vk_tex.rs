@@ -237,6 +237,7 @@ pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
 mod retire;
 pub(crate) mod sparse_dup;
+mod stream_write;
 pub(crate) mod twin;
 use presence::Grow;
 
@@ -1564,6 +1565,9 @@ pub(crate) struct VkTexture {
     /// Re-upload hash gate ([`hash_gate`]): hashed re-uploads in a row that
     /// skipped nothing (the bytes really changed each time). Reset by a skip.
     hash_misses: AtomicU32,
+    /// W39-1 ([`stream_write`]): the wasted-hash streak, or the bypass run
+    /// under way.
+    stream_write: AtomicU32,
     /// vk-dirty-stripe-upload ([`partial_offer`]): hashed changes in a row
     /// that were offered the image's stripes but changed too much to go in
     /// part (staged whole after a read of their own). Reset by a partial
@@ -1977,6 +1981,8 @@ struct BatchItem {
     /// subresources asked, when offered ([`partial_offer`]).
     prev_stripes: Vec<(u32, Vec<u64>)>,
     offered: bool,
+    /// W39-1: a hashed mode dropped for [`stream_write`] (`mode` is `None`).
+    bypass: bool,
 }
 
 impl BatchItem {
@@ -2209,6 +2215,10 @@ struct TexHookStats {
     hash_skip_subs: AtomicU64,
     /// Bytes hashed (skipped or uploaded after all).
     hashed_bytes: AtomicU64,
+    /// W39-1 ([`stream_write`]): re-upload visits not hashed because the
+    /// texture's hashes kept finding new bytes, and the bytes they staged.
+    hash_bypass_n: AtomicU64,
+    hash_bypass_bytes: AtomicU64,
     /// vk-reup-narrow: bytes read for [`tex::Narrow`] subresources, their
     /// whole size, and the visits made `First` for it.
     narrow_bytes: AtomicU64,
@@ -2278,12 +2288,16 @@ struct HotTex {
     /// staged whole (dense).
     part: u32,
     pdense: u32,
+    /// W39-1: visits not hashed for [`stream_write`].
+    bypass: u32,
 }
 
 /// What one visit of the hook did, for [`TexHookStats::record_visit`].
 struct Visit {
     bytes: u64,
     mode: Option<tex::HashMode>,
+    /// Not hashed for [`stream_write`].
+    bypass: bool,
     skips: u32,
     after_copy: u32,
     dirty: bool,
@@ -2323,6 +2337,8 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     hash_skip_bytes: AtomicU64::new(0),
     hash_skip_subs: AtomicU64::new(0),
     hashed_bytes: AtomicU64::new(0),
+    hash_bypass_n: AtomicU64::new(0),
+    hash_bypass_bytes: AtomicU64::new(0),
     narrow_bytes: AtomicU64::new(0),
     narrow_full_bytes: AtomicU64::new(0),
     narrow_first: AtomicU64::new(0),
@@ -2351,6 +2367,7 @@ impl TexHookStats {
             &Visit {
                 bytes,
                 mode: None,
+                bypass: false,
                 skips: 0,
                 after_copy: 0,
                 dirty: false,
@@ -2397,6 +2414,7 @@ impl TexHookStats {
             e.tot += v.chg.1;
             e.part += v.part.0;
             e.pdense += v.part.1;
+            e.bypass += u32::from(v.bypass);
         }
     }
 
@@ -2440,6 +2458,8 @@ impl TexHookStats {
         let hash_skip_mb = self.hash_skip_bytes.swap(0, Relaxed) >> 20;
         let hash_skip_n = self.hash_skip_subs.swap(0, Relaxed);
         let hashed_mb = self.hashed_bytes.swap(0, Relaxed) >> 20;
+        let hash_bypass_n = self.hash_bypass_n.swap(0, Relaxed);
+        let hash_bypass_mb = self.hash_bypass_bytes.swap(0, Relaxed) >> 20;
         let narrow_mb = self.narrow_bytes.swap(0, Relaxed) >> 20;
         let narrow_full_mb = self.narrow_full_bytes.swap(0, Relaxed) >> 20;
         let narrow_first = self.narrow_first.swap(0, Relaxed);
@@ -2485,13 +2505,14 @@ impl TexHookStats {
         // The bytes' prefix as before; then (vk-reup-killer) the source
         // class, visits by hash mode First/Fused/CopyOnly/none, skips (and
         // of them found by the copy), the miss streak, card-written,
-        // aliased, dirty/pending visits, stripes changed/compared.
+        // aliased, dirty/pending visits, stripes changed/compared; (W39-1)
+        // visits not hashed for `stream_write`.
         let top_str: Vec<String> = top
             .into_iter()
             .take(8)
             .map(|(id, e)| {
                 format!(
-                    "#{id}:{}MB({}x,{}x{}m{}f{},so={},sup={},unsl={},c={},hm={}/{}/{}/{},sk={}/{},mi={},cw={},al={},dp={}/{},chg={}/{},pt={}/{})",
+                    "#{id}:{}MB({}x,{}x{}m{}f{},so={},sup={},unsl={},c={},hm={}/{}/{}/{},sk={}/{},mi={},cw={},al={},dp={}/{},chg={}/{},pt={}/{},bp={})",
                     e.bytes >> 20,
                     e.cnt,
                     e.w,
@@ -2517,6 +2538,7 @@ impl TexHookStats {
                     e.tot,
                     e.part,
                     e.pdense,
+                    e.bypass,
                 )
             })
             .collect();
@@ -2545,6 +2567,9 @@ impl TexHookStats {
             hash_skip_mb,
             hash_skip_n,
             hashed_mb,
+            hash_adaptive = stream_write::on(),
+            hash_bypass_n,
+            hash_bypass_mb,
             narrow_mb,
             narrow_full_mb,
             narrow_first,
@@ -3305,11 +3330,37 @@ pub(crate) fn hash_class_ok(class: SourceClass) -> bool {
     class != SourceClass::ClassC
 }
 
-/// How `t`'s upload of `subs` into `cur` is hashed ([`hash_mode`]). With
+/// W39-1: whether a re-upload (`reupload`) that would be hashed is let
+/// through unhashed ([`stream_write`]; `on`: [`stream_write::on`]). Moves
+/// the texture's bypass run on when it is.
+fn hash_bypass(on: bool, state: &AtomicU32, reupload: bool) -> bool {
+    on && reupload && stream_write::step(state) == stream_write::Step::Bypass
+}
+
+/// How `t`'s upload of `subs` into `cur` is hashed ([`hash_mode`]), and
+/// whether a hashed mode was dropped for [`stream_write`] (W39-1). With
 /// the 12-07 gate (`VICTORY_VK_REUP_FUSED=0`), an eligible upload let
 /// through unhashed (backing off) moves the streak on, so the probe comes
 /// round.
 fn hash_decide(
+    card: &dyn TexCard,
+    t: &VkTexture,
+    cur: &TexImage,
+    subs: &[u32],
+) -> (Option<tex::HashMode>, bool) {
+    let mode = hash_decide_mode(card, t, cur, subs);
+    // `First` / `Fused` are re-uploads (a first upload is `CopyOnly`); the
+    // 12-07 gate backs off on its own.
+    let hashed_reup = matches!(mode, Some(tex::HashMode::First | tex::HashMode::Fused));
+    if reup_fused_on() && hash_bypass(stream_write::on(), &t.stream_write, hashed_reup) {
+        TEX_HOOK_STATS.hash_bypass_n.fetch_add(1, Relaxed);
+        return (None, true);
+    }
+    (mode, false)
+}
+
+/// [`hash_decide`] before the W39-1 bypass.
+fn hash_decide_mode(
     card: &dyn TexCard,
     t: &VkTexture,
     cur: &TexImage,
@@ -4107,6 +4158,7 @@ impl Textures {
             last_upload_frame: AtomicU32::new(u32::MAX),
             needs_rearm: AtomicBool::new(false),
             hash_misses: AtomicU32::new(0),
+            stream_write: AtomicU32::new(0),
             partial_dense: AtomicU32::new(0),
             superseded: AtomicBool::new(false),
             superseded_unslotted: AtomicBool::new(false),
@@ -5793,55 +5845,55 @@ impl Textures {
         // the plan, the narrows, the partial offer and `after_upload` look
         // up nothing else, and an array texture keeps thousands.
         let asked = |s: &u32| subs.binary_search(s).is_ok();
-        let (prev_hashes, mode, narrow, prev_stripes, offered) =
-            match hash_decide(card, &t, &cur, &subs) {
-                Some(m) => {
-                    let prev: Vec<(u32, u64)> = lock(&cur.hashes)
+        let (decided, bypass) = hash_decide(card, &t, &cur, &subs);
+        let (prev_hashes, mode, narrow, prev_stripes, offered) = match decided {
+            Some(m) => {
+                let prev: Vec<(u32, u64)> = lock(&cur.hashes)
+                    .iter()
+                    .filter(|(s, _)| asked(s))
+                    .copied()
+                    .collect();
+                let kept: Vec<(u32, Vec<u64>)> = if reup_narrow_on() || tex::partial::on() {
+                    lock(&cur.stripes)
                         .iter()
                         .filter(|(s, _)| asked(s))
-                        .copied()
-                        .collect();
-                    let kept: Vec<(u32, Vec<u64>)> = if reup_narrow_on() || tex::partial::on() {
-                        lock(&cur.stripes)
-                            .iter()
-                            .filter(|(s, _)| asked(s))
-                            .cloned()
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    // vk-reup-narrow: the subresources only marks name,
-                    // hashed only where they were marked ([`tex::Narrow`]).
-                    // When every one is, hash first (a skip reads a stripe
-                    // or two) rather than while copying (a skip copies it
-                    // all to find out).
-                    let narrow = if reup_narrow_on() {
-                        narrow_plan(&cur, &subs, &whole, &item.ranges, &kept)
-                    } else {
-                        Vec::new()
-                    };
-                    let m = if m == tex::HashMode::Fused
-                        && !narrow.is_empty()
-                        && narrow.len() == subs.len()
-                    {
-                        TEX_HOOK_STATS.narrow_first.fetch_add(1, Relaxed);
-                        tex::HashMode::First
-                    } else {
-                        m
-                    };
-                    // vk-dirty-stripe-upload: the kept stripes of the large
-                    // subresources asked, for `tex` to stage only what
-                    // changed.
-                    let offered = partial_offer(&t, m);
-                    let prev_stripes = if offered {
-                        partial_stripes(kept, &subs)
-                    } else {
-                        Vec::new()
-                    };
-                    (Some(prev), Some(m), narrow, prev_stripes, offered)
-                }
-                None => (None, None, Vec::new(), Vec::new(), false),
-            };
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // vk-reup-narrow: the subresources only marks name,
+                // hashed only where they were marked ([`tex::Narrow`]).
+                // When every one is, hash first (a skip reads a stripe
+                // or two) rather than while copying (a skip copies it
+                // all to find out).
+                let narrow = if reup_narrow_on() {
+                    narrow_plan(&cur, &subs, &whole, &item.ranges, &kept)
+                } else {
+                    Vec::new()
+                };
+                let m = if m == tex::HashMode::Fused
+                    && !narrow.is_empty()
+                    && narrow.len() == subs.len()
+                {
+                    TEX_HOOK_STATS.narrow_first.fetch_add(1, Relaxed);
+                    tex::HashMode::First
+                } else {
+                    m
+                };
+                // vk-dirty-stripe-upload: the kept stripes of the large
+                // subresources asked, for `tex` to stage only what
+                // changed.
+                let offered = partial_offer(&t, m);
+                let prev_stripes = if offered {
+                    partial_stripes(kept, &subs)
+                } else {
+                    Vec::new()
+                };
+                (Some(prev), Some(m), narrow, prev_stripes, offered)
+            }
+            None => (None, None, Vec::new(), Vec::new(), false),
+        };
         TEX_HOOK_STATS
             .plan_cpu_ns
             .fetch_add(t_plan.elapsed().as_nanos() as u64, Relaxed);
@@ -5857,6 +5909,7 @@ impl Textures {
             narrow,
             prev_stripes,
             offered,
+            bypass,
         })
     }
 
@@ -5896,6 +5949,7 @@ impl Textures {
             cur_frame,
             prev_hashes,
             offered,
+            bypass,
             ..
         } = b;
         let o = match outcome {
@@ -5960,6 +6014,18 @@ impl Textures {
             &hash_skipped,
             hash_skipped_b,
         );
+        // W39-1: what this hash bought, for the texture's bypass streak.
+        if mode.is_some() && reup_fused_on() && stream_write::on() {
+            let missed = compared.is_some_and(|prev| {
+                fresh_hashes
+                    .iter()
+                    .any(|(s, _)| prev.iter().any(|(p, _)| p == s))
+            });
+            stream_write::note(
+                &t.stream_write,
+                stream_write::seen_of(hash_skipped.len(), part_subs, missed),
+            );
+        }
         keep_stripes(&cur, &subs, &done, fresh_stripes, &hash_skipped);
         // WP-M20a: first upload of a subresource, or another.
         {
@@ -6000,6 +6066,11 @@ impl Textures {
                 }
                 TEX_HOOK_STATS.items.fetch_add(1, Relaxed);
                 TEX_HOOK_STATS.bytes.fetch_add(actual_bytes, Relaxed);
+                if bypass {
+                    TEX_HOOK_STATS
+                        .hash_bypass_bytes
+                        .fetch_add(actual_bytes, Relaxed);
+                }
                 if t.superseded() {
                     TEX_HOOK_STATS.super_bytes.fetch_add(actual_bytes, Relaxed);
                     if t.sup_same.load(Relaxed) {
@@ -6020,6 +6091,7 @@ impl Textures {
                 &Visit {
                     bytes: actual_bytes,
                     mode,
+                    bypass,
                     skips: hash_skipped.len() as u32,
                     after_copy,
                     dirty,

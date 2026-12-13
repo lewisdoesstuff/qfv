@@ -253,8 +253,12 @@ fn bytes_that_change_every_time_are_hashed_while_copied_and_skip_once_they_stop(
         card.digests.lock().unwrap().insert(0, digest);
         mark(&t, &a, 0);
     }
-    // Every one uploaded, every one hashed: the first re-upload first (no
-    // miss yet), every one after a miss while copied. No back-off.
+    if stream_write::on() {
+        return streaming_write_bypass_then_skip_once_they_stop(&t, &card, &a, n);
+    }
+    // `VICTORY_VK_TEX_HASH_ADAPTIVE=0`: every one uploaded, every one
+    // hashed: the first re-upload first (no miss yet), every one after a
+    // miss while copied. No back-off.
     assert_eq!(uploads_to(&card, image_of(&a)).len(), 1 + n as usize);
     let m = modes(&card);
     assert_eq!(m.len(), 1 + n as usize);
@@ -269,6 +273,51 @@ fn bytes_that_change_every_time_are_hashed_while_copied_and_skip_once_they_stop(
     mark(&t, &a, 0);
     assert_eq!(modes(&card).last(), Some(&First));
     assert_eq!(uploads_to(&card, image_of(&a)).len(), 1 + n as usize);
+}
+
+/// W39-1 (`VICTORY_VK_TEX_HASH_ADAPTIVE`, on): the same texture, its bytes
+/// new at each of `n` re-uploads after its first upload. Every change still
+/// reaches the image; after [`stream_write::WASTE_LIMIT`] wasted hashes a
+/// run goes unhashed. Once the bytes stop changing, a re-upload skips
+/// within one bypass run and its probe (a baseline, then the compare), and
+/// skipping goes on from there.
+fn streaming_write_bypass_then_skip_once_they_stop(
+    t: &Textures,
+    card: &FakeCard,
+    a: &VkTexture,
+    n: u32,
+) {
+    use tex::HashMode::*;
+    let ups = || uploads_to(card, image_of(a)).len();
+    assert_eq!(
+        ups(),
+        1 + n as usize,
+        "every change uploaded, hashed or not"
+    );
+    let m = modes(card);
+    assert_eq!(&m[..2], &[CopyOnly, First]);
+    assert!(
+        m.len() > stream_write::WASTE_LIMIT as usize,
+        "hashed until the streak: {m:?}"
+    );
+    assert!(m.len() < 1 + n as usize, "then bypassed: {m:?}");
+    // The bytes stop changing.
+    let mut extra = 0usize;
+    loop {
+        let before = ups();
+        mark(t, a, 0);
+        if ups() == before {
+            break;
+        }
+        extra += 1;
+        assert!(
+            extra <= stream_write::BYPASS_RUN as usize + 1,
+            "no skip within a run and its probe"
+        );
+    }
+    assert_eq!(a.stream_write.load(Relaxed), 0, "a skip ends the streak");
+    mark(t, a, 0);
+    assert_eq!(ups(), 1 + n as usize + extra, "and it keeps skipping");
 }
 
 #[test]
