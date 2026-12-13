@@ -553,6 +553,8 @@ fn small_texel(format: vk::Format) -> Option<u32> {
         F::R32G32B32A32_SFLOAT => Some(16),
         F::R32_SFLOAT | F::R16G16_SFLOAT | F::R32_UINT | F::B10G11R11_UFLOAT_PACK32 => Some(4),
         F::R16_SFLOAT => Some(2),
+        // Capture-only formats (`VICTORY_VK_CAPTURE_TARGET_IDS`): not for the probe.
+        F::R32G32_UINT | F::R8_UNORM => None,
         _ => texel_bytes(format),
     }
 }
@@ -1308,10 +1310,10 @@ pub(super) fn texel_bytes(format: vk::Format) -> Option<u32> {
         | F::R16G16_SFLOAT
         | F::R32_SFLOAT
         | F::R32_UINT => Some(4),
-        F::R8_UINT => Some(1),
+        F::R8_UINT | F::R8_UNORM => Some(1),
         F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => Some(4),
         F::R16_SFLOAT => Some(2),
-        F::R16G16B16A16_SFLOAT => Some(8),
+        F::R16G16B16A16_SFLOAT | F::R32G32_UINT => Some(8),
         _ => None,
     }
 }
@@ -1410,6 +1412,24 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
                 [c, c, c, 255]
             })
             .collect(),
+        // `VICTORY_VK_CAPTURE_TARGET_IDS`: a grayscale byte as itself.
+        F::R8_UNORM => texels.flat_map(|t| [t[0], t[0], t[0], 255]).collect(),
+        // `VICTORY_VK_CAPTURE_TARGET_IDS`: a `[lo, hi]` pair of words (the
+        // visibility buffer); R and G the top two bytes of `hi`, B any bit
+        // set. The exact words go to a `.bin` beside it ([`save_raw`]).
+        F::R32G32_UINT => texels
+            .flat_map(|t| {
+                let lo = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                let hi = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+                let any = if lo != 0 || hi != 0 { 255 } else { 0 };
+                [
+                    ((hi >> 24) & 0xff) as u8,
+                    ((hi >> 16) & 0xff) as u8,
+                    any,
+                    255,
+                ]
+            })
+            .collect(),
         F::R16_SFLOAT => texels
             .flat_map(|t| {
                 let c = unorm8(half_to_f32(u16::from_le_bytes([t[0], t[1]])));
@@ -1458,6 +1478,16 @@ fn capture(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) {
 /// `t`'s first level as RGBA8 once `after` has passed, or `None` (said
 /// once per reason).
 fn read_rgba(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) -> Option<Vec<u8>> {
+    read_rgba_raw(b, t, after, frame).map(|e| e.0)
+}
+
+/// [`read_rgba`], and the read-back's exact bytes too.
+fn read_rgba_raw(
+    b: &Backend,
+    t: &VkTexture,
+    after: GpuEpoch,
+    frame: u64,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let tex = t.texture();
     let extent = extent_of(t);
     let (width, height) = (extent.width, extent.height);
@@ -1501,7 +1531,37 @@ fn read_rgba(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) -> Option<
         not_saved("the read-back is short");
         return None;
     }
-    Some(rgba)
+    Some((rgba, bytes))
+}
+
+/// `VICTORY_VK_CAPTURE_TARGET_IDS=a,b,..` (comma-separated decimal texture
+/// ids): these textures are read back on every capture frame, also when
+/// no draw wrote them (a depth buffer, a UAV). Unset: empty.
+pub(crate) fn capture_target_ids() -> &'static [u32] {
+    static IDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        std::env::var("VICTORY_VK_CAPTURE_TARGET_IDS")
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Of a target picked by id, its exact texels beside the picture, no
+/// quantisation: `<name>-r32g32u.bin` (`[lo, hi]` words of an R32G32_UINT,
+/// little endian) or `<name>-d32f.bin` (`f32` depth), full size, tight rows.
+fn save_raw(format: vk::Format, name: &str, bytes: &[u8]) {
+    let ext = match format {
+        vk::Format::R32G32_UINT => "r32g32u",
+        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => "d32f",
+        _ => return,
+    };
+    let Some(folder) = crate::capture::folder() else {
+        return;
+    };
+    let path = folder.join(format!("{name}-{ext}.bin"));
+    if let Err(e) = std::fs::write(&path, bytes) {
+        tracing::warn!(error = %e, path = %path.display(), "vk: the raw texels were not saved");
+    }
 }
 
 /// Of RGBA8 texels: how many in a thousand have some colour, and how many
@@ -1696,19 +1756,30 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         .take(8)
         .copied()
         .collect();
+    let ids = capture_target_ids();
     let tagged = picks
         .into_iter()
         .map(|id| (id, "t"))
+        .chain(ids.iter().map(|id| u64::from(*id)).map(|id| (id, "t")))
         .chain(bakes.into_iter().map(|id| (id, "bake")));
+    let mut done: Vec<u64> = Vec::new();
     for (id, tag) in tagged {
         let Ok(tid) = u32::try_from(id) else {
             continue;
         };
+        // An id both picked and named is read once.
+        let named = tag == "t" && ids.contains(&tid);
+        if named {
+            if done.contains(&id) {
+                continue;
+            }
+            done.push(id);
+        }
         let Some(t) = crate::vk_tex::global().by_id(victory_mem::TextureId(tid)) else {
             tracing::info!(frame, id, "vk: a drawn target is gone; not read back");
             continue;
         };
-        let Some(rgba) = read_rgba(b, &t, after, frame) else {
+        let Some((rgba, bytes)) = read_rgba_raw(b, &t, after, frame) else {
             continue;
         };
         // The title resource object, as the D3D12 dump names its files
@@ -1733,6 +1804,10 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         };
         say_texels(&name, &rgba);
         crate::capture::save_as(&name, e.width, e.height, e.width as usize * 4, false, &rgba);
+        if named {
+            let raw_name = format!("frame-{frame}-t{id}-{}x{}", e.width, e.height);
+            save_raw(t.texture().format, &raw_name, &bytes);
+        }
     }
 }
 
