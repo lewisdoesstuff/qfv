@@ -2112,6 +2112,26 @@ fn tex_par_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_VK_CLASS_C_REFRESH_INTERVAL` (`class_c_refresh::CPU_INTERVAL`):
+/// frames between `class_c_refresh` reads of a texture (diagnostic; at least 1).
+fn class_c_refresh_interval() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_VK_CLASS_C_REFRESH_INTERVAL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(class_c_refresh::CPU_INTERVAL, |n| n.max(1))
+    })
+}
+
+/// `VICTORY_VK_CLASS_C_REFRESH_ALL=1` (off): `class_c_refresh` also covers class C
+/// textures that are not sampled-only, and every class C texture is logged
+/// (diagnostic).
+fn class_c_refresh_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CLASS_C_REFRESH_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `VICTORY_VK_TEX_PAR_THREADS` (6): threads preparing a batch.
 fn tex_par_threads() -> usize {
     #[cfg(test)]
@@ -4074,8 +4094,21 @@ impl Textures {
         // class C is re-read from the card while in use (its CPU writes cannot
         // be seen).
         let sampled_only = tex::residency_eligible(td.usage);
+        if class == SourceClass::ClassC && class_c_refresh_all() {
+            tracing::info!(
+                id = engine_id,
+                dxgi = td.dxgi,
+                w = td.extent.width,
+                h = td.extent.height,
+                mips = td.mips,
+                flags = format_args!("{:#x}", desc.flags),
+                sampled_only,
+                has_source = td.source.is_some(),
+                "vk class_c_refresh: class C texture"
+            );
+        }
         if class == SourceClass::ClassC
-            && sampled_only
+            && (sampled_only || class_c_refresh_all())
             && class_c_refresh::on()
             && let Some(h) = td.source.as_ref().and_then(class_c_refresh::hull)
         {
@@ -4838,7 +4871,7 @@ impl Textures {
             return Vec::new();
         }
         let frame = crate::frame::current() as u32;
-        let interval = class_c_refresh::CPU_INTERVAL;
+        let interval = class_c_refresh_interval();
         let mut due = self.class_c_refresh.due(frame, interval, |ids| {
             residency_on().then(|| card.policy().last_uses(ids))
         });

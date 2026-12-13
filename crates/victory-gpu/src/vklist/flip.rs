@@ -395,7 +395,7 @@ fn table_log_takes(dispatch: bool) -> bool {
 /// Main 12-13 (run 2242: the G-buffer t2198/t2200-t2203 is exact zero on
 /// the wet shoreline): any draw into a texture named in
 /// `VICTORY_VK_WRITERS_OF` (engine texture ids, comma separated) is logged
-/// too, with its shaders and tables (the first 64 a capture frame).
+/// too, with its shaders and tables (the first 512 a capture frame).
 pub(crate) fn draw_log_wanted(targets: &[Target]) -> bool {
     let watched = writers_of();
     if !watched.is_empty() && targets.iter().any(|t| watched.contains(&t.id)) {
@@ -430,7 +430,7 @@ fn writers_log_takes() -> bool {
         *g = (frame, 0);
     }
     g.1 += 1;
-    g.1 <= 64
+    g.1 <= 512
 }
 
 /// `(frame, other draws logged)` of the r1n picture log.
