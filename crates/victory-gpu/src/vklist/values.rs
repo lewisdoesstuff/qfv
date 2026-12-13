@@ -27,6 +27,15 @@
 //!   pass, so nothing depends on a first-use rule. A query is resolved only if
 //!   a recording has ended it (else a wait for its availability could never end):
 //!   the rest of the range resolves to zero.
+//!
+//!   **All visible** ([`all_queries_visible`], on): as on the D3D12 path, every
+//!   occlusion and binary occlusion query resolves visible (`1 << 20`, `1`:
+//!   `victory_decode::misc::resolved`) and none runs on the card (no reset,
+//!   begin or end, no pool). The card query was opened inside a render pass,
+//!   and a pass break while it was open (a barrier, copy or inline clamp) ended
+//!   the pass with the query active, which Vulkan leaves undefined: results of
+//!   0 culled whole groups of objects for a frame. Timestamps and pipeline
+//!   statistics are as before.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -82,6 +91,8 @@ enum C {
     Resets,
     Resolves,
     StatsZeros,
+    AllVisible,
+    VisibleResolved,
     Unwritten,
 }
 const COUNTERS: usize = C::Unwritten as usize + 1;
@@ -113,6 +124,8 @@ fn name(which: C) -> &'static str {
         C::Resets => "query resets",
         C::Resolves => "query ranges resolved",
         C::StatsZeros => "results written as zeros",
+        C::AllVisible => "occlusion queries begun with no card query (all resolve visible)",
+        C::VisibleResolved => "occlusion queries resolved visible (all resolve visible)",
         C::Unwritten => "queries resolved as zero (never ended)",
     }
 }
@@ -183,6 +196,11 @@ pub(crate) struct Counts {
     pub resolves: u64,
     /// Resolves of pipeline statistics (and unknown types) that wrote zeros.
     pub stats_zeros: u64,
+    /// Occlusion queries begun with no card query under
+    /// [`all_queries_visible`] (they resolve visible).
+    pub all_visible: u64,
+    /// Occlusion queries resolved visible under [`all_queries_visible`].
+    pub visible_resolved: u64,
     /// Queries a resolve asked for that no recording had ended (zero).
     pub unwritten: u64,
 }
@@ -214,6 +232,8 @@ pub(crate) fn counts() -> Counts {
         resets: c(C::Resets),
         resolves: c(C::Resolves),
         stats_zeros: c(C::StatsZeros),
+        all_visible: c(C::AllVisible),
+        visible_resolved: c(C::VisibleResolved),
         unwritten: c(C::Unwritten),
     }
 }
@@ -323,6 +343,8 @@ pub(crate) fn log_now() {
         resolves = n.resolves,
         stats_zeros = n.stats_zeros,
         unwritten = n.unwritten,
+        all_visible = n.all_visible,
+        visible_resolved = n.visible_resolved,
         "vk values, indirect and queries (per 600 frames)"
     );
 }
@@ -482,6 +504,12 @@ impl Heap {
         let bits = self.ended.lock().unwrap_or_else(|e| e.into_inner());
         get_bit(&bits, index)
     }
+
+    /// Whether the heap's pool was made for a family other than `fam` (a
+    /// heap of another kind); no pool is made here.
+    fn other_family(&self, fam: Family) -> bool {
+        matches!(self.pool.get(), Some(Some((f, _))) if *f != fam)
+    }
 }
 
 fn set_bit(bits: &mut [u64], index: u32, on: bool) {
@@ -535,6 +563,50 @@ pub(crate) struct State {
 fn skipped_query_visible() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_SKIPPED_QUERY_VISIBLE").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_VK_ALL_QUERIES_VISIBLE` (on unless `0`; `VICTORY_AB` can flip it):
+/// every occlusion and binary occlusion query resolves visible, as on D3D12,
+/// and none runs on the card (module notes). Off: one card query at a time,
+/// nested ones visible ([`skipped_query_visible`]).
+#[inline]
+fn all_queries_visible() -> bool {
+    crate::toggled!("VICTORY_VK_ALL_QUERIES_VISIBLE", on)
+}
+
+/// Whether a BeginQuery of `kind` opens a card query: not an occlusion or
+/// binary occlusion one under `all_visible`.
+fn query_runs(kind: u32, all_visible: bool) -> bool {
+    !(all_visible && family(kind) == Some(Family::Occlusion))
+}
+
+/// What a resolve writes for a run of queries of one kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fill {
+    /// The pool's results.
+    Copy,
+    /// This value in every query's first 8 bytes.
+    Value(u64),
+    Zero,
+}
+
+/// [`Fill`] of a run of queries of `kind` that a recording has `ended` or
+/// not: occlusion ones the visible value under `all_visible`; else ended ones
+/// the pool's results; never-ended occlusion ones visible under
+/// `skipped_visible` ([`skipped_query_visible`]); the rest zero.
+fn resolve_fill(kind: u32, ended: bool, all_visible: bool, skipped_visible: bool) -> Fill {
+    let visible = match victory_decode::misc::resolved(kind).0 {
+        victory_decode::misc::Resolved::Value(v) if family(kind) == Some(Family::Occlusion) => {
+            Some(v)
+        }
+        _ => None,
+    };
+    match visible {
+        Some(v) if all_visible => Fill::Value(v),
+        _ if ended => Fill::Copy,
+        Some(v) if skipped_visible => Fill::Value(v),
+        _ => Fill::Zero,
+    }
 }
 
 #[inline]
@@ -941,6 +1013,21 @@ impl Side {
             bad(C::BadQuery, "BeginQuery of a type that is not an occlusion");
             return;
         }
+        if !query_runs(kind, all_queries_visible()) {
+            // All visible: no card query (no pool, no reset, no pass end).
+            // An end of an earlier frame no longer counts.
+            if h.other_family(Family::Occlusion) {
+                bad(C::BadQuery, "BeginQuery on a heap of another kind");
+                return;
+            }
+            if index >= h.count {
+                bad(C::OutOfRange, "BeginQuery");
+                return;
+            }
+            h.clear_ended(index);
+            count(C::AllVisible, 1);
+            return;
+        }
         let Some(pool) = h.pool(kind) else {
             bad(C::BadQuery, "BeginQuery on a heap of another kind");
             return;
@@ -976,11 +1063,17 @@ impl Side {
         };
         match family(kind) {
             Some(Family::Occlusion) => {
+                let open = st.open == Some((heap as usize, index));
+                if !open && !query_runs(kind, all_queries_visible()) {
+                    // All visible: its begin opened no card query. (One
+                    // opened before a `VICTORY_AB` flip is still ended.)
+                    return;
+                }
                 let Some(pool) = h.pool(kind) else {
                     bad(C::BadQuery, "EndQuery on a heap of another kind");
                     return;
                 };
-                if st.open != Some((heap as usize, index)) {
+                if !open {
                     bad(C::Unmatched, "EndQuery of a query not begun");
                     return;
                 }
@@ -1076,6 +1169,23 @@ impl Side {
         rec.note_cb_write();
         let cb = rec.cb();
         match h {
+            Some(h) if !query_runs(kind, all_queries_visible()) => {
+                // All visible: the D3D12 path's value for every query, with
+                // no pool (none ran on the card).
+                if h.other_family(Family::Occlusion) {
+                    bad(C::BadQuery, "ResolveQueryData on a heap of another kind");
+                    return;
+                }
+                if first.checked_add(queries).is_none_or(|end| end > h.count) {
+                    bad(C::OutOfRange, "ResolveQueryData");
+                    return;
+                }
+                match resolve_fill(kind, false, true, false) {
+                    Fill::Value(v) => visible(b, cb, r.buffer, r.offset, len, v),
+                    Fill::Copy | Fill::Zero => zero(b, cb, r.buffer, r.offset, len),
+                }
+                count(C::VisibleResolved, u64::from(queries));
+            }
             Some(h) => {
                 let Some(pool) = h.pool(kind) else {
                     bad(C::BadQuery, "ResolveQueryData on a heap of another kind");
@@ -1090,20 +1200,20 @@ impl Side {
                 }
                 for (from, n, ended) in runs(|i| h.is_ended(i), first, queries) {
                     let to = r.offset + u64::from(from - first) * bytes;
-                    if ended {
-                        pool.record_resolve(&b.dev, cb, from, n, (r.buffer, to));
-                        count(C::Resolves, 1);
-                    } else {
-                        let span = u64::from(n) * bytes;
-                        match victory_decode::misc::resolved(kind).0 {
-                            victory_decode::misc::Resolved::Value(v)
-                                if fam == Some(Family::Occlusion) && skipped_query_visible() =>
-                            {
-                                visible(b, cb, r.buffer, to, span, v);
-                            }
-                            _ => zero(b, cb, r.buffer, to, span),
+                    let span = u64::from(n) * bytes;
+                    match resolve_fill(kind, ended, false, skipped_query_visible()) {
+                        Fill::Copy => {
+                            pool.record_resolve(&b.dev, cb, from, n, (r.buffer, to));
+                            count(C::Resolves, 1);
                         }
-                        count(C::Unwritten, u64::from(n));
+                        Fill::Value(v) => {
+                            visible(b, cb, r.buffer, to, span, v);
+                            count(C::Unwritten, u64::from(n));
+                        }
+                        Fill::Zero => {
+                            zero(b, cb, r.buffer, to, span);
+                            count(C::Unwritten, u64::from(n));
+                        }
                     }
                 }
             }
@@ -1882,6 +1992,62 @@ mod tests {
         assert!(!get_bit(&bits, 500));
     }
 
+    // `VICTORY_VK_ALL_QUERIES_VISIBLE` on: occlusion (0) and binary occlusion (1) queries open no
+    // card query and resolve to the D3D12 path's values (1 << 20 and 1), ended or not;
+    // timestamps (2) and pipeline statistics (3) are as with it off.
+    #[test]
+    fn vk_cpu_all_queries_visible_resolves_occlusion_as_d3d12() {
+        const BINARY: u32 = victory_decode::misc::BINARY;
+        for skipped in [false, true] {
+            for ended in [false, true] {
+                assert_eq!(
+                    resolve_fill(OCCLUSION, ended, true, skipped),
+                    Fill::Value(1 << 20)
+                );
+                assert_eq!(resolve_fill(BINARY, ended, true, skipped), Fill::Value(1));
+                assert_eq!(
+                    resolve_fill(TIMESTAMP, ended, true, skipped),
+                    resolve_fill(TIMESTAMP, ended, false, skipped),
+                    "timestamps unchanged"
+                );
+            }
+            assert_eq!(resolve_fill(TIMESTAMP, true, true, skipped), Fill::Copy);
+            assert_eq!(resolve_fill(TIMESTAMP, false, true, skipped), Fill::Zero);
+            assert_eq!(resolve_fill(STATISTICS, false, true, skipped), Fill::Zero);
+        }
+        assert!(!query_runs(OCCLUSION, true));
+        assert!(!query_runs(BINARY, true));
+        assert!(query_runs(TIMESTAMP, true), "a timestamp still runs");
+        // Default on (nothing in the test's environment names it).
+        if std::env::var_os("VICTORY_VK_ALL_QUERIES_VISIBLE").is_none()
+            && std::env::var_os("VICTORY_AB").is_none()
+        {
+            assert!(all_queries_visible());
+        }
+    }
+
+    // `VICTORY_VK_ALL_QUERIES_VISIBLE=0`: as before, ended queries copy the pool's results and
+    // never-ended occlusion ones are visible only under `VICTORY_VK_SKIPPED_QUERY_VISIBLE`.
+    #[test]
+    fn vk_cpu_all_queries_visible_off_keeps_the_card_queries() {
+        const BINARY: u32 = victory_decode::misc::BINARY;
+        for kind in [OCCLUSION, BINARY, TIMESTAMP] {
+            assert!(query_runs(kind, false), "kind {kind} runs on the card");
+            for skipped in [false, true] {
+                assert_eq!(resolve_fill(kind, true, false, skipped), Fill::Copy);
+            }
+        }
+        assert_eq!(
+            resolve_fill(OCCLUSION, false, false, true),
+            Fill::Value(1 << 20)
+        );
+        assert_eq!(resolve_fill(BINARY, false, false, true), Fill::Value(1));
+        assert_eq!(resolve_fill(OCCLUSION, false, false, false), Fill::Zero);
+        assert_eq!(resolve_fill(BINARY, false, false, false), Fill::Zero);
+        assert_eq!(resolve_fill(TIMESTAMP, false, false, true), Fill::Zero);
+        assert_eq!(resolve_fill(STATISTICS, false, false, true), Fill::Zero);
+    }
+
     #[test]
     fn visible_qwords_are_little_endian_and_chunked_by_the_caller() {
         let d = qwords(1 << 20, 24);
@@ -1898,15 +2064,26 @@ mod tests {
 
     /// Runs the test in a child with the vk backend (latched once per process). `true` in the
     /// child, where the test does its work. Run through `gpu-test.sh` (it sets
-    /// `VICTORY_GPU_LOCK`, which the child inherits).
+    /// `VICTORY_GPU_LOCK`, which the child inherits). The `gpu_vk_` tests run the card's
+    /// occlusion queries (`VICTORY_VK_ALL_QUERIES_VISIBLE=0`); the `gpu_vkvis_` ones, in a
+    /// child of their own, the default (all visible).
     fn in_vk(test: &str) -> bool {
         if crate::backend::selected() == crate::backend::Backend::Vk {
             return true;
         }
+        let (group, filter, visible) = if test.starts_with("gpu_vkvis_") {
+            ("vkvalues-visible", "vklist::values::tests::gpu_vkvis_", "1")
+        } else {
+            ("vkvalues", "vklist::values::tests::gpu_vk_", "0")
+        };
         crate::test_child::run_in_child(
-            "vkvalues",
-            &["vklist::values::tests::gpu_vk_"],
-            &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
+            group,
+            &[filter],
+            &[
+                ("VICTORY_BACKEND", "vk"),
+                ("VICTORY_VK_VVL", "1"),
+                ("VICTORY_VK_ALL_QUERIES_VISIBLE", visible),
+            ],
             &format!("{test}: the backend is chosen once per process"),
         );
         false
@@ -2531,6 +2708,66 @@ mod tests {
         assert_eq!(after.nested, before.nested);
         assert_eq!(after.unmatched, before.unmatched);
         assert_eq!(after.heap_refused, before.heap_refused);
+        for o in [l, a, pso, rt, heap, results] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // `VICTORY_VK_ALL_QUERIES_VISIBLE` (default on): the same occlusion and binary queries around
+    // draws, an empty one and one never ended all resolve to the D3D12 path's values (1 << 20,
+    // 1) with no card query: no begin, end or reset, no pool. VVL clean.
+    #[test]
+    fn gpu_vkvis_occlusion_queries_resolve_visible_with_no_card_query() {
+        if !in_vk("gpu_vkvis_occlusion_queries_resolve_visible_with_no_card_query") {
+            return;
+        }
+        backend();
+        let base = title();
+        let at = base + 0xa000;
+        put_words(at, &[0xdead_beef; 16]);
+        let results = buffer_at(at, 64);
+        let heap = query_heap(0, 4);
+        let (rt, mut rtv_memory) = (render_target(28), Vec::new());
+        let handle = make_rtv(rt, Some([28, 4, 0, 0, 0, 0]), &mut rtv_memory);
+        let pso = triangle_pso("p7 all visible");
+        let a = allocator();
+        let l = new_list(a, pso);
+        let before = counts();
+        set_targets(l, &handle);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        set_pipeline(l, pso);
+        graphics_constants(l, 1, &color(1.0, 0.0, 0.0, 1.0));
+        graphics_constants(l, 0, &[0]);
+        begin_query(l, heap, 0, 0);
+        draw(l, 3);
+        end_query(l, heap, 0, 0);
+        begin_query(l, heap, 1, 1);
+        draw(l, 3);
+        end_query(l, heap, 1, 1);
+        begin_query(l, heap, 0, 2);
+        end_query(l, heap, 0, 2);
+        resolve_query_data(l, heap, 0, 0, 1, results, 0);
+        resolve_query_data(l, heap, 1, 1, 1, results, 8);
+        resolve_query_data(l, heap, 0, 2, 2, results, 16);
+        assert_eq!(close(l), S_OK);
+        run_on(0, &[l]);
+        assert_eq!(get_u64(at), 1 << 20, "occlusion: visible, as on D3D12");
+        assert_eq!(get_u64(at + 8), 1, "binary occlusion: visible");
+        assert_eq!(get_u64(at + 16), 1 << 20, "around no draw: visible");
+        assert_eq!(get_u64(at + 24), 1 << 20, "never ended: visible");
+        assert_eq!(get_words(at + 32, 8), [0xdead_beef; 8], "and no more");
+        let after = counts();
+        assert_eq!(after.all_visible - before.all_visible, 3);
+        assert_eq!(after.visible_resolved - before.visible_resolved, 4);
+        assert_eq!(after.begins, before.begins, "no card query begun");
+        assert_eq!(after.ends, before.ends);
+        assert_eq!(after.resets, before.resets);
+        assert_eq!(after.resolves, before.resolves);
+        assert_eq!(after.unmatched, before.unmatched, "no end is unmatched");
+        assert_eq!(after.nested, before.nested);
         for o in [l, a, pso, rt, heap, results] {
             assert_eq!(release(o), 0);
         }
