@@ -543,14 +543,30 @@ fn direct_indirect_draws() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DRAWS").as_deref() != Ok("0"))
 }
 
-/// The draw kinds that may skip the clamp and read the title's records in
-/// place. Never `DispatchMesh`: the console's mesh arguments are X only (Y and
-/// Z are ignored there; terrain's `CS_CalcChunkOffsets` writes `(X, 0, 0, 0)`
-/// for `ST_DS_TerrainTransform`), and Vulkan runs X·Y·Z groups, so a direct
-/// call runs none. The clamp writes Y = Z = 1.
+/// Wave 38 (`VICTORY_VK_MESH_DIRECT`, on unless `0`; lap-flippable with
+/// `VICTORY_BENCH_AB=VICTORY_VK_MESH_DIRECT`): indirect mesh calls of
+/// pipelines with no `ST_DS_…` stage read the title's records in place, as
+/// before 69818f2a3. Off: every `DispatchMesh` goes through the clamp, as in
+/// 295ac0f99.
 #[inline]
-fn direct_draw_kind(kind: Indirect) -> bool {
-    matches!(kind, Indirect::Draw | Indirect::DrawIndexed)
+fn mesh_direct_on() -> bool {
+    crate::toggled!("VICTORY_VK_MESH_DIRECT", on)
+}
+
+/// The draw kinds that may skip the clamp and read the title's records in
+/// place. `DispatchMesh` only when `mesh_direct` ([`mesh_direct_on`]) and
+/// not `yz_fix` (the pipeline has an `ST_DS_…` stage,
+/// [`crate::pipeline::mesh_yz_fix`]): the console's mesh arguments are X
+/// only (Y and Z are ignored there; terrain's `CS_CalcChunkOffsets` writes
+/// `(X, 0, 0, 0)` for `ST_DS_TerrainTransform`), and Vulkan runs X·Y·Z
+/// groups, so a direct call of those runs none. The clamp writes Y = Z = 1.
+#[inline]
+fn direct_draw_kind(kind: Indirect, yz_fix: bool, mesh_direct: bool) -> bool {
+    match kind {
+        Indirect::Draw | Indirect::DrawIndexed => true,
+        Indirect::DispatchMesh => mesh_direct && !yz_fix,
+        Indirect::Dispatch | Indirect::DispatchSingle => false,
+    }
 }
 
 #[inline]
@@ -578,9 +594,21 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    /// The recorder's call.
-    pub(super) fn record(self, rec: &mut Recorder) {
-        let direct_draw = direct_indirect_draws() && direct_draw_kind(self.kind);
+    /// Whether it is an indirect mesh dispatch.
+    pub(super) fn is_mesh(&self) -> bool {
+        self.kind == Indirect::DispatchMesh
+    }
+
+    /// The recorder's call. `yz_fix`: an indirect mesh call whose records
+    /// are X only (an `ST_DS_…` pipeline, [`crate::pipeline::mesh_yz_fix`]):
+    /// clamped (Y = Z = 1), never direct.
+    pub(super) fn record(self, rec: &mut Recorder, yz_fix: bool) {
+        let direct_draw = direct_indirect_draws()
+            && direct_draw_kind(
+                self.kind,
+                yz_fix,
+                self.kind == Indirect::DispatchMesh && mesh_direct_on(),
+            );
         let direct_disp = direct_indirect_dispatch()
             && matches!(self.kind, Indirect::Dispatch | Indirect::DispatchSingle)
             && self.count_buf.is_none();
@@ -887,7 +915,7 @@ impl Side {
         match kind {
             Indirect::Dispatch | Indirect::DispatchSingle => {
                 super::count(super::C::Dispatches, 1);
-                self.dispatch_as(|rec| call.record(rec));
+                self.dispatch_as(|rec| call.record(rec, false));
             }
             _ => self.draw(Draw::Indirect(call)),
         }
@@ -1713,14 +1741,35 @@ mod tests {
     // arguments (constants 5, views 3, 4, 6-8), has no or two arguments, or is too tight, is
     // refused.
     // Objective 2 (12-13): the console's mesh arguments are X only (terrain writes (X, 0, 0, 0)),
-    // so `DispatchMesh` always goes through the clamp (Y = Z = 1), never the direct path.
+    // so an `ST_DS_…` pipeline's `DispatchMesh` always goes through the clamp (Y = Z = 1).
+    // Wave 38: other mesh calls go direct under `VICTORY_VK_MESH_DIRECT` (on); with it off every
+    // mesh call is clamped, as in 295ac0f99. Draws are direct and dispatches never (here) either way.
     #[test]
-    fn vk_cpu_mesh_indirect_never_takes_the_direct_path() {
-        assert!(!direct_draw_kind(Indirect::DispatchMesh));
-        assert!(direct_draw_kind(Indirect::Draw));
-        assert!(direct_draw_kind(Indirect::DrawIndexed));
-        assert!(!direct_draw_kind(Indirect::Dispatch));
-        assert!(!direct_draw_kind(Indirect::DispatchSingle));
+    fn vk_cpu_mesh_indirect_takes_the_direct_path_only_without_st_ds() {
+        for mesh_direct in [false, true] {
+            for yz_fix in [false, true] {
+                assert_eq!(
+                    direct_draw_kind(Indirect::DispatchMesh, yz_fix, mesh_direct),
+                    mesh_direct && !yz_fix,
+                    "mesh, yz_fix {yz_fix}, MESH_DIRECT {mesh_direct}"
+                );
+                assert!(direct_draw_kind(Indirect::Draw, yz_fix, mesh_direct));
+                assert!(direct_draw_kind(Indirect::DrawIndexed, yz_fix, mesh_direct));
+                assert!(!direct_draw_kind(Indirect::Dispatch, yz_fix, mesh_direct));
+                assert!(!direct_draw_kind(
+                    Indirect::DispatchSingle,
+                    yz_fix,
+                    mesh_direct
+                ));
+            }
+        }
+        // Default on (nothing in the test's environment names it).
+        if std::env::var_os("VICTORY_VK_MESH_DIRECT").is_none()
+            && std::env::var_os("VICTORY_AB").is_none()
+            && std::env::var_os("VICTORY_BENCH").is_none()
+        {
+            assert!(mesh_direct_on());
+        }
     }
 
     #[test]

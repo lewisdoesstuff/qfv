@@ -65,6 +65,10 @@ pub(crate) struct Shader {
     /// for on first asking.
     #[cfg(windows)]
     resolves_light: OnceLock<bool>,
+    /// Wave 38: an `ST_DS_…` program, whose indirect mesh records are X
+    /// only ([`Shader::is_st_ds`]); looked for on first asking.
+    #[cfg(all(windows, feature = "vk"))]
+    is_st_ds: OnceLock<bool>,
     /// Lifted hardware ray-query TLAS root SRVs `(tlas_root_slot, table_root_slot, table_dword)`.
     #[cfg(windows)]
     tlas_srvs: OnceLock<Vec<(u8, u8, u32)>>,
@@ -101,6 +105,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: slot::Slot::new(),
                 #[cfg(windows)]
                 resolves_light: OnceLock::new(),
+                #[cfg(all(windows, feature = "vk"))]
+                is_st_ds: OnceLock::new(),
                 #[cfg(windows)]
                 tlas_srvs: OnceLock::new(),
                 #[cfg(all(windows, feature = "vk"))]
@@ -156,6 +162,51 @@ impl Shader {
         })
     }
 
+    /// Wave 38 (`VICTORY_VK_MESH_DIRECT`): whether it is one of the
+    /// console's `ST_DS_…` programs (`ST_DS_TerrainTransform_…`,
+    /// `ST_DS_CascadeShadows_PNTriTexture_…`, ...), whose indirect mesh
+    /// records are one-dimensional: terrain's `CS_CalcChunkOffsets` writes
+    /// them as `(X, 0, 0, 0)`, so they need the clamp's Y = Z = 1. Its name
+    /// in the container, or the hash of one of the six
+    /// `ST_DS_TerrainTransform` shaders of Objective 2 (runs 2323/2326).
+    #[cfg(feature = "vk")]
+    pub(crate) fn is_st_ds(&self) -> bool {
+        *self
+            .is_st_ds
+            .get_or_init(|| is_st_ds_of(&self.hash, &self.container))
+    }
+}
+
+/// The 16-digit hash prefixes ([`Shader::hash`]) of the six
+/// `ST_DS_TerrainTransform` shaders (Objective 2, `VICTORY_VK_SKIP_PROGRAMS`
+/// in run 2323).
+#[cfg(all(windows, feature = "vk"))]
+const ST_DS_TERRAIN_HASHES: [&str; 6] = [
+    "b9ed861b", "1fa95eef", "56a84ca7", "795eb95b", "4e373e75", "08455ef9",
+];
+
+/// [`Shader::is_st_ds`] of a shader with `hash` and `container`.
+#[cfg(all(windows, feature = "vk"))]
+fn is_st_ds_of(hash: &str, container: &[u8]) -> bool {
+    container.windows(6).any(|w| w == b"ST_DS_")
+        || ST_DS_TERRAIN_HASHES.iter().any(|h| hash.starts_with(h))
+}
+
+/// Wave 38: whether title pipeline `this` has an `ST_DS_…` stage
+/// ([`Shader::is_st_ds`]): its indirect mesh calls go through the clamp
+/// (Y = Z = 1). Found once per pipeline.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn mesh_yz_fix(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    *p.yz_fix
+        .get_or_init(|| p.shaders.iter().any(|s| s.is_st_ds()))
+}
+
+#[cfg(windows)]
+impl Shader {
     /// Wave 12B: the vk recorder's facts of the translation
     /// ([`crate::vklist::StageFacts`]), found at first asking. `None`
     /// without a translation, or when the translation is no longer the one
@@ -305,6 +356,10 @@ struct Pipeline {
     /// none: they store through root views with no size).
     #[cfg(windows)]
     builder: bool,
+    /// Wave 38: it has an `ST_DS_…` stage ([`mesh_yz_fix`]); found on
+    /// first asking.
+    #[cfg(all(windows, feature = "vk"))]
+    yz_fix: OnceLock<bool>,
     /// Its translated stages and compile-pool tickets (`vkpipe`).
     #[cfg(feature = "vk")]
     vk: Option<crate::vkpipe::VkPso>,
@@ -397,6 +452,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         builder,
+        #[cfg(all(windows, feature = "vk"))]
+        yz_fix: OnceLock::new(),
         #[cfg(feature = "vk")]
         vk,
         shaders,
@@ -675,6 +732,31 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    // Wave 38: `ST_DS_…` programs by name in the container (terrain, cascade shadows, any other),
+    // or by the six terrain hashes; nothing else.
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn vk_cpu_st_ds_programs_are_found_by_name_or_terrain_hash() {
+        let other = "0123456789abcdef";
+        let named = |n: &[u8]| [&b"\0\0MS_"[..], n, b"\0more"].concat();
+        assert!(is_st_ds_of(other, &named(b"ST_DS_TerrainTransform_1a2b")));
+        assert!(is_st_ds_of(
+            other,
+            &named(b"ST_DS_CascadeShadows_PNTriTexture_99")
+        ));
+        assert!(is_st_ds_of(other, &named(b"ST_DS_Unseen")));
+        assert!(!is_st_ds_of(other, &named(b"MS_Grass_ST_D")));
+        assert!(!is_st_ds_of(other, &named(b"PS_TexturedDeferred_11edf958")));
+        assert!(!is_st_ds_of(other, b""));
+        for h in ST_DS_TERRAIN_HASHES {
+            assert!(is_st_ds_of(&format!("{h}00112233"), b"no name"), "{h}");
+        }
+        assert!(!is_st_ds_of("b9ed861c00112233", b"no name"));
+        // Memoized on the shader.
+        let s = shader("mesh", &named(b"ST_DS_TerrainTransform_w38test"));
+        assert!(s.is_st_ds() && s.is_st_ds());
     }
 
     #[test]

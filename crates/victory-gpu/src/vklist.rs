@@ -3124,7 +3124,13 @@ impl Side {
                 first_instance,
             } => rec.draw_indexed(indices, instances, first, base, first_instance),
             Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
-            Draw::Indirect(call) => call.record(rec),
+            // Wave 38: an indirect mesh call of an `ST_DS_…` pipeline is
+            // clamped (Y = Z = 1); found once per pipeline, asked of mesh
+            // calls only.
+            Draw::Indirect(call) => {
+                let yz_fix = call.is_mesh() && crate::pipeline::mesh_yz_fix(this);
+                call.record(rec, yz_fix)
+            }
         }
         // (Wave 12B: with `opt`, the diagnostics below are asked once a
         // draw whether they are on at all, not per target or shader.)

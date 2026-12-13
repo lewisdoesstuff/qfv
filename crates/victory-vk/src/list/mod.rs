@@ -3981,12 +3981,30 @@ impl Recorder {
     /// Wave 19A: a deferred clear of one of its attachments' views, over the
     /// pass's whole area and layers, is that attachment's `CLEAR` load op;
     /// the other deferred clears are recorded before the pass.
+    /// Wave 38: never a new part (see [`Self::ensure_pass_split`]).
+    #[inline]
     fn ensure_pass(&mut self) {
+        self.open_pass(false);
+    }
+
+    /// Wave 38: [`Self::ensure_pass`] for a clamped indirect call
+    /// ([`Self::indirect`]): the pass begins a new part when one is due
+    /// ([`Self::split_due`]), so the call's clamp runs batched before it.
+    /// Wave 37 split at every pass after a write, which for passes with no
+    /// clamped call was a command buffer, `StageTrack::START` and
+    /// `reemit_all` for nothing.
+    fn ensure_pass_split(&mut self) {
+        self.open_pass(true);
+    }
+
+    fn open_pass(&mut self, split: bool) {
         if self.pass_open {
             return;
         }
+        // The pass's clears are taken as load ops before the split's
+        // `emit_barrier` records the others in the old part (as in Wave 37).
         let loads = self.take_load_clears();
-        if self.split_due() {
+        if split && self.split_due() {
             self.split_part();
         }
         self.emit_barrier();
@@ -4014,7 +4032,8 @@ impl Recorder {
     /// indirect calls' clamps can run in one batch before it: something in
     /// `cb` may have written buffer memory (or value writes are queued), the
     /// list's clamps are no longer hoisted, and no query is open (a query
-    /// begins and ends in one command buffer).
+    /// begins and ends in one command buffer). Wave 38: asked only by a
+    /// clamped indirect call's pass ([`Self::ensure_pass_split`]).
     #[inline]
     fn split_due(&self) -> bool {
         (self.part_dirty || !self.deferred_values.is_empty())
@@ -5197,9 +5216,11 @@ impl Recorder {
     ///    open pass don't count): the row goes into the table too, in the
     ///    part's batch, which `finish` records in a command buffer of its own
     ///    that the segment's `run` puts just before the part. A draw's pass
-    ///    is begun first: a pass after such writes begins a new part
-    ///    ([`Self::ensure_pass`]), so its calls are batched with no pass
-    ///    break.
+    ///    is begun first: a pass the call begins after such writes begins a
+    ///    new part ([`Self::ensure_pass_split`]), so its calls are batched
+    ///    with no pass break. Wave 38: a pass begun by anything else (a
+    ///    plain draw) is never a new part, so a clamped call in it after
+    ///    such writes is inline.
     /// 6. The call reads the slot: count at `+0`, records at
     ///    `+ RING_HEADER`.
     ///    - `Draw`: `vkCmdDrawIndirectCount`, after `flush_graphics(false)`.
@@ -5221,8 +5242,9 @@ impl Recorder {
     /// `DispatchMesh`) directly against the title's resolved Vulkan buffers
     /// inside the active render pass — zero `end_pass`, zero `ALL_COMMANDS`
     /// full-GPU drain barrier, zero inline clamp compute dispatch, and zero
-    /// `begin_rendering` re-open. victory-gpu sends no `DispatchMesh` here
-    /// (12-13): the console's mesh arguments are X only (`(X, 0, 0)` from
+    /// `begin_rendering` re-open. victory-gpu sends no `DispatchMesh` of an
+    /// `ST_DS_…` pipeline here (12-13; Wave 38 `VICTORY_VK_MESH_DIRECT`
+    /// sends the others): those mesh arguments are X only (`(X, 0, 0)` from
     /// terrain), which Vulkan runs as no groups, so they go through the clamp.
     pub fn indirect_direct(
         &mut self,
@@ -5372,7 +5394,7 @@ impl Recorder {
         let parts = part_clamps_on();
         // Wave 37: a draw's pass begins here, as its `flush_graphics` below
         // would begin it, so the part it runs in is known (a pass after
-        // writes begins a new part).
+        // writes begins a new part; Wave 38: only here).
         if !hoisted
             && parts
             && !matches!(kind, Indirect::Dispatch | Indirect::DispatchSingle)
@@ -5380,7 +5402,7 @@ impl Recorder {
             && self.st.pipeline[GFX].is_some()
             && !(self.compute_list && self.compute_only)
         {
-            self.ensure_pass();
+            self.ensure_pass_split();
             if self.fail.is_some() {
                 return;
             }
@@ -8364,6 +8386,68 @@ mod tests {
                 );
             }
         }
+        dev.free(&args);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_part_split_only_for_a_clamped_calls_pass() {
+        // Wave 38: after a write, a pass a plain draw begins is not a new
+        // part (Wave 37 split there for nothing); a clamped indirect call
+        // with no pass open still begins its pass in a new part, batched;
+        // one in a pass that is already open after the write is inline.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "part-split-w38");
+        let args = args_buffer(dev);
+        args.words()[..4].fill(0);
+        args.words()[16..20].copy_from_slice(&[3, 1, 0, 0]);
+        let passes = |r: &Recorder| {
+            r.fence_log
+                .iter()
+                .filter(|e| matches!(e, FenceEv::Pass))
+                .count()
+        };
+
+        // 1. A copy, then a plain draw's pass: no split.
+        let mut r = w.recorder(dev);
+        r.copy_buffer((args.buffer, 1024), (args.buffer, 2048), 16);
+        setup(&mut r, &w, 0);
+        r.draw(3, 1, 0, 0);
+        assert_eq!(passes(&r), 1);
+        assert!(r.parts.is_empty(), "the draw's pass is not a new part");
+        let rec = r.finish().unwrap();
+        assert!(rec.clamps.is_empty());
+        assert!(rec.segments[0].run.is_empty(), "no part split, no batch");
+        run_clamped(&w, dev, rec);
+
+        // 2. A copy, then a clamped call with no pass open: its pass begins
+        //    a new part, its clamp batched before it.
+        let mut r = w.recorder(dev);
+        r.copy_buffer((args.buffer, 0), (args.buffer, 64), 16);
+        setup(&mut r, &w, 0);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        assert_eq!(passes(&r), 1);
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
+        run_clamped(&w, dev, rec);
+        let p = w.pixels(dev);
+        assert!(drawn(&p, 0, 0), "the batch saw the copied record");
+
+        // 3. A copy, a plain draw's pass, then a clamped call in it: inline
+        //    (the pass breaks for it), no part split.
+        let mut r = w.recorder(dev);
+        r.copy_buffer((args.buffer, 0), (args.buffer, 64), 16);
+        setup(&mut r, &w, 0);
+        r.draw(3, 1, 0, 0);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        assert_eq!(passes(&r), 2, "the inline clamp broke the pass");
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Inline);
+        assert!(rec.segments[0].run.is_empty(), "no part split, no batch");
+        run_clamped(&w, dev, rec);
         dev.free(&args);
         w.end(dev);
         k.vvl_check().unwrap();
