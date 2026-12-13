@@ -90,11 +90,12 @@ pub fn hit(what: &str) {
         let before: Vec<String> = s.0.drain(..).collect();
         if s.1 == 0 {
             say(&format!("---- {what}"));
-            for b in &before {
-                say(&format!("  before: {b}"));
-            }
         } else {
             say(&format!("  HIT: {what}"));
+        }
+        // Inside an after window too: whatever the ring holds.
+        for b in &before {
+            say(&format!("  before: {b}"));
         }
         s.1 = AFTER;
     });

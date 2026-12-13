@@ -4802,6 +4802,7 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        chain_trace::note(|| format!("indirect {kind:?} max {max_count} (direct)"));
         self.seg_work += 1;
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
@@ -4909,6 +4910,7 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
+        chain_trace::note(|| format!("indirect {kind:?} max {max_count}"));
         self.seg_work += 1;
         // T2.6b: as in `indirect_direct`.
         self.flush_values(FlushWhy::Indirect);
@@ -5715,7 +5717,11 @@ impl Recorder {
         chain_trace::note(|| {
             format!("title barrier {b:?} textures_only={textures_only} dirty={dirty} -> {dep:?}")
         });
-        let keep_values = textures_only && barrier_narrow_on();
+        // Objective 1: on the console a barrier with a `SyncBefore` blocks
+        // the ME behind the value-write packets before it, whatever its
+        // type, so a texture-only one keeps values queued only without one.
+        let keep_values =
+            textures_only && barrier_narrow_on() && !(flush && Tracker::has_source(b));
         // A read-to-read barrier records nothing: the pass stays open.
         if let Some((ss, sa, ds, da)) = dep {
             self.end_pass(PassEnd::Barrier);
@@ -5760,7 +5766,11 @@ impl Recorder {
         if self.fail.is_some() {
             return false;
         }
-        let values_ok = textures_only || self.deferred_values.is_empty();
+        // Queued value writes are never left behind a sourced barrier under
+        // the console flush (Objective 1, as in `barrier_scoped`).
+        let flush = crate::sync::console_block_on() && crate::sync::console_flush_on();
+        let values_ok = self.deferred_values.is_empty()
+            || (textures_only && !(flush && Tracker::has_source(b)));
         if barrier_opt_on()
             && values_ok
             && self.pending_barrier.is_none()
@@ -5932,6 +5942,14 @@ impl Recorder {
     /// dispatch, avoiding SM teardown, compute pipeline dirtying, and a
     /// post-write `ALL_COMMANDS` stall (~91 calls/frame on city-loop).
     pub fn write_value_buf(&mut self, w: ValueWrite, buffer: vk::Buffer, offset: u64) {
+        chain_trace::note(|| {
+            format!(
+                "value write {:#x} = {:#x} (queued {})",
+                w.address,
+                w.value,
+                self.deferred_values.len()
+            )
+        });
         if buffer == vk::Buffer::null() || offset % 4 != 0 {
             self.write_value(w);
             return;
@@ -8182,7 +8200,10 @@ mod tests {
         let vals = filled(dev, &[]);
         let out = filled(dev, &[]);
         out.words()[..8].fill(0xFFFF_FFFF);
-        let queued = value_defer_on() && barrier_narrow_on();
+        // Objective 1: under the console flush a sourced barrier (this RT
+        // one) flushes them, texture-only or not.
+        let flush = crate::sync::console_block_on() && crate::sync::console_flush_on();
+        let queued = value_defer_on() && barrier_narrow_on() && !flush;
         let texture_barrier = [ConsoleBarrier::Global {
             sync_before: BS::RENDER_TARGET,
             sync_after: BS::PIXEL_SHADING,
@@ -8195,6 +8216,9 @@ mod tests {
         r.barrier_scoped(&texture_barrier, true);
         if queued {
             assert_eq!(r.deferred_values.len(), 2, "kept past a texture barrier");
+        }
+        if flush {
+            assert!(r.deferred_values.is_empty(), "flushed by a sourced barrier");
         }
         r.alias_discard_images(&[(w.colors[0].image, vk::ImageAspectFlags::COLOR)]);
         if queued {

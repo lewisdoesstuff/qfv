@@ -418,6 +418,25 @@ fn dirty_in(dirty: u8, s0: vk::PipelineStageFlags2) -> u8 {
     out
 }
 
+/// The console's end-of-pipe drains (GDK `enhanced-barriers.md`, caches
+/// whitepaper), under [`console_block_on`] and [`console_flush_on`]: a
+/// source scope on render targets or depth ("Drain CB" / "Drain DB") waits
+/// for all earlier compute and graphics shader work, and one on copies
+/// drains compute and pixel shaders. Widens source stages `s0` to match, so
+/// outstanding shader writes ([`dirty_in`]) are drained and flushed too.
+fn eop_drain(s0: vk::PipelineStageFlags2) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    let mut out = s0;
+    if s0.intersects(S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS)
+    {
+        out |= S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::PRE_RASTERIZATION_SHADERS;
+    }
+    if s0.intersects(S::COPY | S::ALL_TRANSFER) {
+        out |= S::COMPUTE_SHADER | S::FRAGMENT_SHADER;
+    }
+    out
+}
+
 /// The dirty bits an emitted barrier `(ss, sa) -> ...` makes clean: its
 /// source covers the stages and makes shader (or all) writes available.
 pub fn shader_writes_covered(ss: vk::PipelineStageFlags2, sa: vk::AccessFlags2) -> u8 {
@@ -654,6 +673,9 @@ impl Tracker {
                 ConsoleBarrier::Transition { before, after, .. } => {
                     let (s0, a0) = state_scope(before);
                     let (s1, a1) = state_scope(after);
+                    // The console's EOP drains (render target, depth, copy
+                    // states) wait for earlier shader work too.
+                    let s0 = if block && flush { eop_drain(s0) } else { s0 };
                     let mut a0 = writes(a0);
                     if flush_dirty && dirty_in(dirty, s0) != 0 {
                         // Outstanding shader writes in the source stages:
@@ -727,7 +749,15 @@ impl Tracker {
                     {
                         exec = true;
                     }
-                    let s0 = support(sync_scope(sync_before), a0);
+                    let s0_title = support(sync_scope(sync_before), a0);
+                    // The console's EOP drains (`SYNC_RENDER_TARGET`,
+                    // `SYNC_DEPTH_STENCIL`, `SYNC_COPY`) wait for earlier
+                    // shader work too, so outstanding writes there drain.
+                    let s0 = if block && flush && sync_before != barrier_sync::NONE {
+                        eop_drain(s0_title)
+                    } else {
+                        s0_title
+                    };
                     // The console's shader writes reach the coherent L2
                     // whatever `access_before` says, and an enhanced
                     // barrier with an access after drops the shader caches
@@ -744,10 +774,11 @@ impl Tracker {
                     // made a memory dependency. Not for reads after only:
                     // those were no barrier at all (read to read), and
                     // making them one cost ~1.7 ms p50 at the house (runs
-                    // 2210/2212 against 2208/2211).
+                    // 2210/2212 against 2208/2211). The title's own stages
+                    // (not the EOP drain's): drained writes are `dirty`'s.
                     let shader_writes = if global_shader_writes_on()
                         && a1.contains(A::SHADER_READ | A::SHADER_WRITE)
-                        && s0.intersects(shader_cover)
+                        && s0_title.intersects(shader_cover)
                     {
                         A::SHADER_WRITE
                     } else {
@@ -2150,11 +2181,14 @@ mod tests {
             BA::SHADER_RESOURCE,
         )];
         assert_eq!(dep_flush(&cs, DIRTY_GFX_UAV), None);
-        // No shader stage before (a copy source): no SHADER_WRITE to name.
-        assert_eq!(
-            dep_flush(&[t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE)], BOTH),
-            None
-        );
+        // A copy source drains compute and pixel shaders on the console
+        // (`SYNC_COPY`, `eop_drain`): their writes are flushed; vertex-stage
+        // writes are not its to wait for.
+        let (ss, sa, _, _) =
+            dep_flush(&[t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE)], BOTH).unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER | S::FRAGMENT_SHADER));
+        assert!(!ss.intersects(S::PRE_RASTERIZATION_SHADERS));
+        assert_eq!(sa, A::SHADER_WRITE);
         // A UAV draw's writes are the pixel barrier's.
         let (ss, sa, ds, da) = dep_flush(&px, DIRTY_GFX_UAV).unwrap();
         assert!(ss.contains(S::FRAGMENT_SHADER));
@@ -2330,6 +2364,100 @@ mod tests {
                     Tracker::dependency_dirty(&[b], false, true, 0),
                     "{b:?} dirty {dirty}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_eop_drains_cover_compute() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Run 2268's chain: RT-sourced barriers between compute dispatches.
+        // Drain CB / Drain DB wait for every earlier shader, and SYNC_COPY
+        // drains CS and PS, so outstanding compute writes are flushed.
+        let cases = [
+            g(
+                BS::RENDER_TARGET,
+                BA::RENDER_TARGET,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::DEPTH_STENCIL,
+                BA::DEPTH_STENCIL_WRITE,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::COPY,
+                BA::COPY_DEST,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::COPY,
+                BA::COPY_SOURCE,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE),
+            t(state::DEPTH_WRITE, state::PIXEL_SHADER_RESOURCE),
+            t(state::COPY_DEST, state::PIXEL_SHADER_RESOURCE),
+            t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE),
+        ];
+        for b in cases {
+            let (ss, sa, ds, da) =
+                dep_flush(&[b], DIRTY_COMPUTE).unwrap_or_else(|| panic!("{b:?}"));
+            assert!(ss.contains(S::COMPUTE_SHADER | S::FRAGMENT_SHADER), "{b:?}");
+            assert!(sa.contains(A::SHADER_WRITE), "{b:?}");
+            assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY), "{b:?}");
+            assert_eq!(
+                shader_writes_covered(ss, sa) & DIRTY_COMPUTE,
+                DIRTY_COMPUTE,
+                "{b:?}"
+            );
+            // Graphics UAV writes drain too.
+            let (ss, sa, _, _) = dep_flush(&[b], DIRTY_GFX_UAV).unwrap();
+            assert_eq!(
+                shader_writes_covered(ss, sa) & DIRTY_GFX_UAV,
+                DIRTY_GFX_UAV,
+                "{b:?}"
+            );
+        }
+        // Render target and depth drains wait for vertex shading too.
+        for b in &cases[..2] {
+            let (ss, ..) = dep_flush(&[*b], 0).unwrap();
+            assert!(ss.contains(S::PRE_RASTERIZATION_SHADERS), "{b:?}");
+        }
+        // Nothing outstanding: the stages widen, no shader writes added.
+        for (b, w) in [
+            (cases[0], A::COLOR_ATTACHMENT_WRITE),
+            (cases[1], A::DEPTH_STENCIL_ATTACHMENT_WRITE),
+            (cases[2], A::TRANSFER_WRITE),
+            (cases[4], A::COLOR_ATTACHMENT_WRITE),
+        ] {
+            let (ss, sa, _, _) = dep_flush(&[b], 0).unwrap();
+            assert!(ss.contains(S::COMPUTE_SHADER), "{b:?}");
+            assert!(sa.contains(w), "{b:?}");
+            assert!(!sa.intersects(A::SHADER_WRITE), "{b:?}");
+        }
+        // A copy-source read with nothing outstanding stays read to read.
+        assert_eq!(dep_flush(&[cases[7]], 0), None);
+        // Without the flush (7312aa646): the title's stages only, and the
+        // compute writes are not drained.
+        let (ss, sa, _, _) =
+            Tracker::dependency_dirty(&cases[..1], true, false, DIRTY_COMPUTE).unwrap();
+        assert!(!ss.intersects(S::COMPUTE_SHADER));
+        assert_eq!(sa, A::COLOR_ATTACHMENT_WRITE);
+        for b in cases {
+            for dirty in [0, DIRTY_COMPUTE, DIRTY_GFX_UAV, BOTH] {
+                for block in [false, true] {
+                    assert_eq!(
+                        Tracker::dependency_dirty(&[b], block, false, dirty),
+                        Tracker::dependency_with(&[b], block),
+                        "{b:?} dirty {dirty} block {block}"
+                    );
+                }
             }
         }
     }
