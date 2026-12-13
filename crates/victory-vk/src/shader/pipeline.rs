@@ -526,8 +526,9 @@ pub struct Pipeline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket(pub u64);
 
-/// Wave 33 (`VICTORY_VK_W33_ONE_LAYOUT=1`; off when unset or any other
-/// value): every pipeline is made over **one** layout, whose push range is
+/// Wave 33 (`VICTORY_VK_W33_ONE_LAYOUT`; on unless `=0`, the default since
+/// the full-precompile work of 12-13: GPL shader libraries then depend on no
+/// program's push size): every pipeline is made over **one** layout, whose push range is
 /// the whole [`MAX_PUSH`] block, instead of one layout per rounded push
 /// size. Read once (a startup switch: every pipeline of the process is made
 /// over the layouts it chose).
@@ -551,7 +552,12 @@ pub struct Ticket(pub u64);
 /// pipeline reads them (its block ends at its `push_bytes`).
 pub fn one_layout() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_W33_ONE_LAYOUT").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| one_layout_from(std::env::var("VICTORY_VK_W33_ONE_LAYOUT").ok().as_deref()))
+}
+
+/// [`one_layout`]'s rule for the switch's value: on unless `0`.
+fn one_layout_from(v: Option<&str>) -> bool {
+    v.is_none_or(|v| v.trim() != "0")
 }
 
 /// Pipeline layouts, one per push-block size (Wave 33's switch: one).
@@ -818,27 +824,37 @@ struct Formats {
     stencil: vk::Format,
 }
 
-/// What each library depends on. Every library of a key also depends on
-/// whether strides are dynamic (`strides`: the key has vertex input), since
-/// the dynamic state list is the same in all four, and the shader libraries
-/// on the layout and the rendering formats.
+/// What each library depends on. The vertex input and output libraries also
+/// depend on whether strides are dynamic (`strides`: the key has vertex
+/// input; `VERTEX_INPUT_BINDING_STRIDE` is vertex input interface state).
+///
+/// The two shader libraries (pre-rasterization, fragment shader) are
+/// **format-free** (full precompile, 12-13): with dynamic rendering, a
+/// pre-rasterization or fragment shader library reads only `viewMask` of its
+/// `VkPipelineRenderingCreateInfo` (the formats belong to the fragment
+/// output interface), so they are made with [`rendering_info_none`] and
+/// keyed without the formats. One pre/frag pair then serves every format set
+/// it is drawn into, and a library made by `victory warm` (from the PSO
+/// book, whatever the formats at the draw) is the one a run asks the
+/// driver's cache for. Their dynamic states are [`DYNAMIC_STATES`] alone: a
+/// library's dynamic states count only for the state it holds (DXVK makes
+/// its vertex input library with the stride and its shader libraries
+/// without), so the stride is not part of their keys either.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct VertexLib {
     attrs: Vec<VertexAttr>,
     topology: vk::PrimitiveTopology,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PreLib {
     /// Per stage: its program's hash and whether the stage is robust (D3).
     programs: Vec<(Stage, [u8; 32], bool)>,
     raster: Raster,
-    formats: Formats,
     layout: vk::PipelineLayout,
-    strides: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FragLib {
     program: Option<[u8; 32]>,
     /// The fragment stage is robust (D3).
@@ -847,9 +863,7 @@ struct FragLib {
     samples: vk::SampleCountFlags,
     sample_mask: u32,
     alpha_to_coverage: bool,
-    formats: Formats,
     layout: vk::PipelineLayout,
-    strides: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -868,6 +882,196 @@ struct Libs {
     pre: LibMap<PreLib>,
     frag: LibMap<FragLib>,
     out: LibMap<OutLib>,
+}
+
+/// The shader libraries [`CompilePool::prime_graphics_libs`] has made (or
+/// taken on) in this process: each is compiled once, whatever number of
+/// PSOs share it.
+#[derive(Default)]
+struct PrimeSeen {
+    pre: std::collections::HashSet<PreLib>,
+    frag: std::collections::HashSet<FragLib>,
+}
+
+/// The two shader libraries of a graphics job ([`shader_lib_keys`]): their
+/// keys and the programs they are made of.
+struct ShaderLibs<'a> {
+    pre: PreLib,
+    frag: FragLib,
+    pre_programs: Vec<(Stage, &'a Spirv, bool)>,
+    pixel: Option<&'a Spirv>,
+}
+
+/// The pre-rasterization and fragment shader libraries of `key` made of
+/// `programs` (one per stage) with push block `push` over `layout`: the
+/// same keys whether the pool links a pipeline ([`build_graphics`]) or a
+/// warm primes the libraries alone ([`CompilePool::prime_graphics_libs`]).
+/// No formats in either ([`PreLib`]).
+fn shader_lib_keys<'a>(
+    push: &[StagePush; 6],
+    layout: vk::PipelineLayout,
+    key: &GraphicsKey,
+    programs: &'a [(Stage, Arc<Spirv>)],
+) -> Result<ShaderLibs<'a>> {
+    let in_pre = |s: Stage| {
+        matches!(
+            s,
+            Stage::Vertex | Stage::Geometry | Stage::Mesh | Stage::Amplification
+        )
+    };
+    let pre_programs: Vec<(Stage, &Spirv, bool)> = programs
+        .iter()
+        .filter(|(s, _)| in_pre(*s))
+        .map(|(s, p)| (*s, &**p, stage_robust_of(push, *s, p)))
+        .collect();
+    if pre_programs.is_empty() {
+        return Err(Error::Other(
+            "a graphics pipeline needs a pre-rasterization stage".into(),
+        ));
+    }
+    let pixel = programs
+        .iter()
+        .find(|(s, _)| *s == Stage::Pixel)
+        .map(|(_, p)| &**p);
+    let pre = PreLib {
+        programs: pre_programs
+            .iter()
+            .map(|&(s, p, r)| (s, spirv_hash(p), r))
+            .collect(),
+        raster: key.raster,
+        layout,
+    };
+    let frag = FragLib {
+        program: pixel.map(spirv_hash),
+        robust: pixel.is_some_and(|p| stage_robust_of(push, Stage::Pixel, p)),
+        depth_stencil: key.depth_stencil,
+        samples: key.samples,
+        sample_mask: key.sample_mask,
+        alpha_to_coverage: key.alpha_to_coverage,
+        layout,
+    };
+    Ok(ShaderLibs {
+        pre,
+        frag,
+        pre_programs,
+        pixel,
+    })
+}
+
+/// What `VkPipelineCreationFeedback` said of one create (core 1.3;
+/// `VK_EXT_pipeline_creation_feedback`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Feedback {
+    /// The driver filled it in.
+    pub valid: bool,
+    /// `APPLICATION_PIPELINE_CACHE_HIT`: the whole object came from the
+    /// `VkPipelineCache` (no compile).
+    pub hit: bool,
+    /// The driver's own time for the create, in ns.
+    pub ns: u64,
+}
+
+impl Feedback {
+    fn of(f: &vk::PipelineCreationFeedback) -> Feedback {
+        let valid = f.flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
+        Feedback {
+            valid,
+            hit: valid
+                && f.flags
+                    .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
+            ns: if valid { f.duration } else { 0 },
+        }
+    }
+}
+
+/// How a library is made: extra create flags (the GPU test's
+/// `FAIL_ON_PIPELINE_COMPILE_REQUIRED`) and, for a diagnostic only, the
+/// old-style explicit formats in a shader library (`None` everywhere in the
+/// pool: format-free).
+#[derive(Clone, Copy, Default)]
+struct How<'a> {
+    flags: vk::PipelineCreateFlags,
+    formats: Option<&'a Formats>,
+}
+
+/// One phase of a graphics job ([`Phases`]): its wall time, whether this
+/// job made the object (else another job's, shared) and the driver's
+/// feedback when it did.
+#[derive(Clone, Copy, Debug, Default)]
+struct Phase {
+    ms: f64,
+    made: Option<Feedback>,
+}
+
+impl Phase {
+    fn since(t: Instant, made: Option<Feedback>) -> Phase {
+        Phase {
+            ms: t.elapsed().as_secs_f64() * 1e3,
+            made,
+        }
+    }
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.1}", self.ms)?;
+        match self.made {
+            None => write!(f, "(shared)"),
+            Some(fb) if !fb.valid => write!(f, "(made)"),
+            Some(fb) => write!(
+                f,
+                "({} {:.1})",
+                if fb.hit { "hit" } else { "miss" },
+                fb.ns as f64 / 1e6
+            ),
+        }
+    }
+}
+
+/// Where a graphics job's time went (`say_slow_gfx`): the monolithic cache
+/// probe, then each library (`(shared)`: another job's; `(hit ms)` /
+/// `(miss ms)`: the driver's feedback and own time) and the fast link.
+#[derive(Clone, Copy, Debug, Default)]
+struct Phases {
+    mono: f64,
+    vertex: Option<Phase>,
+    pre: Phase,
+    frag: Phase,
+    out: Phase,
+    link: Phase,
+}
+
+impl std::fmt::Display for Phases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "mono={:.1}", self.mono)?;
+        if let Some(v) = &self.vertex {
+            write!(f, " vertex={v}")?;
+        }
+        write!(
+            f,
+            " pre={} frag={} out={} link={}",
+            self.pre, self.frag, self.out, self.link
+        )
+    }
+}
+
+/// What [`CompilePool::prime_graphics_libs`] did with one shader library.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Primed {
+    /// Already made or taken on in this process (by another PSO).
+    Seen,
+    /// Made into the driver's cache (and let go): its time, and whether the
+    /// driver found it in the cache already (`hit`).
+    Made { ms: f64, hit: bool },
+    /// The driver or the key refused it.
+    Failed(String),
+}
+
+/// [`CompilePool::prime_graphics_libs`]'s two libraries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrimeReport {
+    pub pre: Primed,
+    pub frag: Primed,
 }
 
 /// The requests the pool has seen, for "one pipeline per key".
@@ -968,6 +1172,8 @@ struct Shared {
     chunks: Box<[OnceLock<Box<[Slot]>>]>,
     seen: Mutex<Seen>,
     libs: Libs,
+    /// The shader libraries primed so far ([`CompilePool::prime_graphics_libs`]).
+    primed: Mutex<PrimeSeen>,
     queues: Mutex<Queues>,
     /// Latest presented frame number, updated by `CompilePool::on_frame`.
     frame: AtomicU64,
@@ -1194,6 +1400,7 @@ impl CompilePool {
             chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
             seen: Mutex::new(Seen::default()),
             libs: Libs::default(),
+            primed: Mutex::new(PrimeSeen::default()),
             queues: Mutex::new(Queues::default()),
             frame: AtomicU64::new(0),
             retire_fast: Mutex::new(Vec::new()),
@@ -1345,6 +1552,64 @@ impl CompilePool {
             Err(e) => sh.publish(id, Err(e)),
         }
         Ticket(id)
+    }
+
+    /// Full precompile (`victory warm --all-graphics`): makes the
+    /// format-free pre-rasterization and fragment shader libraries of `key`
+    /// and `programs` (what [`Self::graphics`] would link them from: the same
+    /// keys, [`shader_lib_keys`]) into the driver's `VkPipelineCache`, on
+    /// this thread, and destroys them at once, so a warm of tens of
+    /// thousands of PSOs holds no library. Each library is made once per
+    /// process ([`PrimeSeen`]): one another PSO primed already, or that the
+    /// pool holds live, is [`Primed::Seen`]; the two are primed apart (a PSO
+    /// whose pre library is seen still gets its new fragment library).
+    /// `Unsupported` without GPL.
+    pub fn prime_graphics_libs(
+        &self,
+        key: &GraphicsKey,
+        programs: &[(Stage, Arc<Spirv>, RootLayout)],
+    ) -> Result<PrimeReport> {
+        let sh = &self.shared;
+        if !sh.gpl {
+            return Err(Error::Unsupported("graphics pipeline libraries"));
+        }
+        let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
+        let (push, total) = Layouts::plan(&roots)?;
+        let layout = sh.layouts.for_push_bytes(&sh.device, total)?;
+        let spirv: Vec<(Stage, Arc<Spirv>)> =
+            programs.iter().map(|(s, p, _)| (*s, p.clone())).collect();
+        let k = shader_lib_keys(&push, layout, key, &spirv)?;
+        let (new_pre, new_frag) = {
+            let mut seen = lock(&sh.primed);
+            let pre = !lock(&sh.libs.pre).contains_key(&k.pre) && seen.pre.insert(k.pre.clone());
+            let frag =
+                !lock(&sh.libs.frag).contains_key(&k.frag) && seen.frag.insert(k.frag.clone());
+            (pre, frag)
+        };
+        let prime = |made: Result<(vk::Pipeline, Feedback)>, t: Instant| match made {
+            Ok((lib, fb)) => {
+                // SAFETY: made just now, by this thread; nothing else has it.
+                unsafe { sh.device.destroy_pipeline(lib, None) };
+                Primed::Made {
+                    ms: t.elapsed().as_secs_f64() * 1e3,
+                    hit: fb.hit,
+                }
+            }
+            Err(e) => Primed::Failed(e.to_string()),
+        };
+        let pre = if new_pre {
+            let t = Instant::now();
+            prime(pre_lib(sh, &k.pre, &k.pre_programs, How::default()), t)
+        } else {
+            Primed::Seen
+        };
+        let frag = if new_frag {
+            let t = Instant::now();
+            prime(frag_lib(sh, &k.frag, k.pixel, How::default()), t)
+        } else {
+            Primed::Seen
+        };
+        Ok(PrimeReport { pre, frag })
     }
 
     /// The pipeline, if made (the best one so far).
@@ -1856,22 +2121,31 @@ fn run(sh: &Shared, job: Job) {
             } else {
                 Ok(None)
             };
+            let mut phases = Phases {
+                mono: t0.elapsed().as_secs_f64() * 1e3,
+                ..Phases::default()
+            };
             match mono {
                 Ok(Some(p)) => {
                     sh.mono_hits.fetch_add(1, Ordering::Relaxed);
-                    say_slow_gfx(&j, t0, "monolithic");
+                    say_slow_gfx(&j, t0, "monolithic", None);
                     sh.publish_live(j.ticket, p, Some(RecreateSpec::MonolithicGfx(j)));
                     return;
                 }
                 Err(e) if force_monolithic() || !sh.gpl => {
-                    say_slow_gfx(&j, t0, "monolithic-failed");
+                    say_slow_gfx(&j, t0, "monolithic-failed", None);
                     sh.publish(j.ticket, Err(e));
                     return;
                 }
                 Ok(None) | Err(_) => {}
             }
-            let built = build_graphics(sh, &j);
-            say_slow_gfx(&j, t0, if built.is_ok() { "libraries" } else { "failed" });
+            let built = build_graphics(sh, &j, &mut phases);
+            say_slow_gfx(
+                &j,
+                t0,
+                if built.is_ok() { "libraries" } else { "failed" },
+                Some(&phases),
+            );
             match built {
                 Ok((fast, libs)) => {
                     sh.publish(j.ticket, Ok(fast));
@@ -1894,8 +2168,8 @@ fn run(sh: &Shared, job: Job) {
         }
         Job::Optimise(j) => {
             let _guard = GfxActiveGuard(sh);
-            match link(sh, &j.libs, j.layout, true) {
-                Ok(pipeline) => sh.publish_live(
+            match link(sh, &j.libs, j.layout, true, How::default()) {
+                Ok((pipeline, _)) => sh.publish_live(
                     j.ticket,
                     Pipeline {
                         pipeline,
@@ -1926,16 +2200,19 @@ fn spirv_short(spirv: &Spirv) -> String {
         .collect()
 }
 
-/// Wave 35: a graphics job that took at least [`SLOW_GFX_MS`] from its start
+/// Wave 35: a graphics job that took at least [`slow_gfx_ms`] from its start
 /// to its pipeline (`path`: how it was made) is said with its stages'
 /// program hashes, their SPIR-V hashes and its whole key's hash, so a slow
 /// compile in the middle of a run reads as a new variant (new hashes) or a
-/// key made again (hashes seen before).
-fn say_slow_gfx(j: &GfxJob, t0: std::time::Instant, path: &str) {
+/// key made again (hashes seen before). A job linked from libraries says
+/// where its time went too ([`Phases`]: the monolithic probe, each library
+/// with the driver's cache-hit bit, the link).
+fn say_slow_gfx(j: &GfxJob, t0: std::time::Instant, path: &str, phases: Option<&Phases>) {
     let ms = t0.elapsed().as_millis();
-    if ms < SLOW_GFX_MS {
+    if ms < slow_gfx_ms() {
         return;
     }
+    let phases = phases.map_or_else(String::new, ToString::to_string);
     use std::hash::{Hash, Hasher};
     let mut k = std::collections::hash_map::DefaultHasher::new();
     j.key.hash(&mut k);
@@ -1966,12 +2243,22 @@ fn say_slow_gfx(j: &GfxJob, t0: std::time::Instant, path: &str) {
         topology = ?j.key.topology_class,
         vertex_attrs = j.key.vertex_input.len(),
         rect_list = j.key.rect_list,
+        phases = %phases,
         "vk: a graphics pipeline took long to make (driver)"
     );
 }
 
-/// [`say_slow_gfx`]'s threshold.
-const SLOW_GFX_MS: u128 = 500;
+/// [`say_slow_gfx`]'s threshold: 500 ms, or `VICTORY_VK_SLOW_GFX_MS` (`0`
+/// says every graphics job, to see each live link's phases and cache hits).
+fn slow_gfx_ms() -> u128 {
+    static MS: OnceLock<u128> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_VK_SLOW_GFX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(500)
+    })
+}
 
 /// Shader modules made for one pipeline, destroyed when it is made.
 struct Modules<'a> {
@@ -2607,8 +2894,13 @@ fn build_graphics_monolithic(
 }
 
 /// The libraries of `j.key` and the fast link of them, plus the libraries
-/// in link order (for the optimising link).
-fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline>)> {
+/// in link order (for the optimising link). `phases` hears where the time
+/// went.
+fn build_graphics(
+    sh: &Shared,
+    j: &GfxJob,
+    phases: &mut Phases,
+) -> Result<(Pipeline, Vec<vk::Pipeline>)> {
     let key = &j.key;
     let strides = !key.vertex_input.is_empty();
     let formats = Formats {
@@ -2616,60 +2908,47 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         depth: key.depth_format,
         stencil: key.stencil_format,
     };
-    let in_pre = |s: Stage| {
-        matches!(
-            s,
-            Stage::Vertex | Stage::Geometry | Stage::Mesh | Stage::Amplification
-        )
-    };
-    let pre_programs: Vec<(Stage, &Spirv, bool)> = j
-        .programs
+    let shader = shader_lib_keys(&j.push, j.layout, key, &j.programs)?;
+    let mesh = shader
+        .pre_programs
         .iter()
-        .filter(|(s, _)| in_pre(*s))
-        .map(|(s, p)| (*s, &**p, stage_robust_of(&j.push, *s, p)))
-        .collect();
-    if pre_programs.is_empty() {
-        return Err(Error::Other(
-            "a graphics pipeline needs a pre-rasterization stage".into(),
-        ));
-    }
-    let mesh = pre_programs.iter().any(|(s, _, _)| *s == Stage::Mesh);
-    let pixel = j.programs.iter().find(|(s, _)| *s == Stage::Pixel);
+        .any(|(s, _, _)| *s == Stage::Mesh);
 
     let mut libs = Vec::with_capacity(4);
+    // Each library: made by this job (its feedback kept) or another's.
+    fn made_by(
+        made: &mut Option<Feedback>,
+        r: Result<(vk::Pipeline, Feedback)>,
+    ) -> Result<vk::Pipeline> {
+        let (lib, fb) = r?;
+        *made = Some(fb);
+        Ok(lib)
+    }
     // A mesh pipeline has no vertex input state.
     if !mesh {
         let k = VertexLib {
             attrs: key.vertex_input.clone(),
             topology: key.topology_class,
         };
-        libs.push(lib_of(&sh.libs.vertex, k, |k| vertex_lib(sh, k))?);
+        let (t, mut made) = (Instant::now(), None);
+        libs.push(lib_of(&sh.libs.vertex, k, |k| {
+            made_by(&mut made, vertex_lib(sh, k, How::default()))
+        })?);
+        phases.vertex = Some(Phase::since(t, made));
     }
-    let k = PreLib {
-        programs: pre_programs
-            .iter()
-            .map(|&(s, p, r)| (s, spirv_hash(p), r))
-            .collect(),
-        raster: key.raster,
-        formats: formats.clone(),
-        layout: j.layout,
-        strides,
-    };
-    libs.push(lib_of(&sh.libs.pre, k, |k| pre_lib(sh, k, &pre_programs))?);
-    let k = FragLib {
-        program: pixel.map(|(_, p)| spirv_hash(p)),
-        robust: pixel.is_some_and(|(_, p)| stage_robust_of(&j.push, Stage::Pixel, p)),
-        depth_stencil: key.depth_stencil,
-        samples: key.samples,
-        sample_mask: key.sample_mask,
-        alpha_to_coverage: key.alpha_to_coverage,
-        formats: formats.clone(),
-        layout: j.layout,
-        strides,
-    };
-    libs.push(lib_of(&sh.libs.frag, k, |k| {
-        frag_lib(sh, k, pixel.map(|(_, p)| &**p))
+    let (t, mut made) = (Instant::now(), None);
+    libs.push(lib_of(&sh.libs.pre, shader.pre, |k| {
+        made_by(
+            &mut made,
+            pre_lib(sh, k, &shader.pre_programs, How::default()),
+        )
     })?);
+    phases.pre = Phase::since(t, made);
+    let (t, mut made) = (Instant::now(), None);
+    libs.push(lib_of(&sh.libs.frag, shader.frag, |k| {
+        made_by(&mut made, frag_lib(sh, k, shader.pixel, How::default()))
+    })?);
+    phases.frag = Phase::since(t, made);
     let k = OutLib {
         formats,
         samples: key.samples,
@@ -2678,9 +2957,15 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         blend: effective_blend(sh, key),
         strides,
     };
-    libs.push(lib_of(&sh.libs.out, k, |k| out_lib(sh, k))?);
+    let (t, mut made) = (Instant::now(), None);
+    libs.push(lib_of(&sh.libs.out, k, |k| {
+        made_by(&mut made, out_lib(sh, k, How::default()))
+    })?);
+    phases.out = Phase::since(t, made);
 
-    let pipeline = link(sh, &libs, j.layout, false)?;
+    let t = Instant::now();
+    let (pipeline, fb) = link(sh, &libs, j.layout, false, How::default())?;
+    phases.link = Phase::since(t, Some(fb));
     let fast = Pipeline {
         pipeline,
         layout: j.layout,
@@ -2714,6 +2999,9 @@ fn dynamic_states(strides: bool) -> Vec<vk::DynamicState> {
     v
 }
 
+/// Makes one graphics pipeline or library through the driver's cache. A
+/// create with `FAIL_ON_PIPELINE_COMPILE_REQUIRED` (only [`How::flags`]
+/// asks for it) that would compile gives a null pipeline.
 fn create_graphics(sh: &Shared, ci: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<vk::Pipeline> {
     // SAFETY: a valid create info whose chained structures outlive the call.
     let made = unsafe {
@@ -2722,29 +3010,38 @@ fn create_graphics(sh: &Shared, ci: &vk::GraphicsPipelineCreateInfo<'_>) -> Resu
     };
     match made {
         Ok(v) => Ok(v[0]),
+        Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Ok(vk::Pipeline::null()),
         Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines", e)),
     }
 }
 
+/// Links `libs` (fast, or with link-time optimisation), with the driver's
+/// feedback.
 fn link(
     sh: &Shared,
     libs: &[vk::Pipeline],
     layout: vk::PipelineLayout,
     optimise: bool,
-) -> Result<vk::Pipeline> {
-    let mut flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    how: How<'_>,
+) -> Result<(vk::Pipeline, Feedback)> {
+    let mut flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | how.flags;
     if optimise {
         flags |= vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT;
     }
     let mut list = vk::PipelineLibraryCreateInfoKHR::default().libraries(libs);
+    let mut fb = vk::PipelineCreationFeedback::default();
+    let mut fb_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
     let ci = vk::GraphicsPipelineCreateInfo::default()
         .flags(flags)
         .layout(layout)
-        .push_next(&mut list);
-    create_graphics(sh, &ci)
+        .push_next(&mut list)
+        .push_next(&mut fb_info);
+    let p = create_graphics(sh, &ci)?;
+    Ok((p, Feedback::of(&fb)))
 }
 
-fn vertex_lib(sh: &Shared, k: &VertexLib) -> Result<vk::Pipeline> {
+fn vertex_lib(sh: &Shared, k: &VertexLib, how: How<'_>) -> Result<(vk::Pipeline, Feedback)> {
     let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
     let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = Vec::new();
     for a in &k.attrs {
@@ -2801,14 +3098,19 @@ fn vertex_lib(sh: &Shared, k: &VertexLib) -> Result<vk::Pipeline> {
     // Vertex inputs are never robust (D3): the library has no stage to carry
     // it, so it is chained on the library itself.
     let mut rob = robustness(false);
+    let mut fb = vk::PipelineCreationFeedback::default();
+    let mut fb_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
     let ci = vk::GraphicsPipelineCreateInfo::default()
-        .flags(LIB_FLAGS)
+        .flags(LIB_FLAGS | how.flags)
         .vertex_input_state(&vi)
         .input_assembly_state(&ia)
         .dynamic_state(&dynamic)
         .push_next(&mut lib)
-        .push_next(&mut rob);
-    create_graphics(sh, &ci)
+        .push_next(&mut rob)
+        .push_next(&mut fb_info);
+    let p = create_graphics(sh, &ci)?;
+    Ok((p, Feedback::of(&fb)))
 }
 
 fn stage_flag(s: Stage) -> vk::ShaderStageFlags {
@@ -2822,7 +3124,13 @@ fn stage_flag(s: Stage) -> vk::ShaderStageFlags {
     }
 }
 
-fn pre_lib(sh: &Shared, k: &PreLib, programs: &[(Stage, &Spirv, bool)]) -> Result<vk::Pipeline> {
+/// A format-free pre-rasterization shader library ([`PreLib`]).
+fn pre_lib(
+    sh: &Shared,
+    k: &PreLib,
+    programs: &[(Stage, &Spirv, bool)],
+    how: How<'_>,
+) -> Result<(vk::Pipeline, Feedback)> {
     let r = &k.raster;
     if r.conservative && !sh.conservative {
         return Err(Error::Unsupported(
@@ -2871,29 +3179,57 @@ fn pre_lib(sh: &Shared, k: &PreLib, programs: &[(Stage, &Spirv, bool)]) -> Resul
     }
     // The counts are 0: viewports and scissors are dynamic, with count.
     let viewport = vk::PipelineViewportStateCreateInfo::default();
-    let mut rendering = rendering_info(&k.formats);
-    let states = dynamic_states(k.strides);
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut rendering = shader_rendering_info(how);
+    // The shader libraries' dynamic states: never the vertex stride
+    // (vertex input interface state, [`PreLib`]).
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATES);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
+    let mut fb = vk::PipelineCreationFeedback::default();
+    let mut fb_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
     let ci = vk::GraphicsPipelineCreateInfo::default()
-        .flags(LIB_FLAGS)
+        .flags(LIB_FLAGS | how.flags)
         .stages(&stages)
         .viewport_state(&viewport)
         .rasterization_state(&raster)
         .dynamic_state(&dynamic)
         .layout(k.layout)
         .push_next(&mut lib)
-        .push_next(&mut rendering);
-    create_graphics(sh, &ci)
+        .push_next(&mut rendering)
+        .push_next(&mut fb_info);
+    let p = create_graphics(sh, &ci)?;
+    Ok((p, Feedback::of(&fb)))
 }
 
-/// The dynamic-rendering formats, the same in every shader library.
+/// The dynamic-rendering formats: the output library's and a monolithic
+/// pipeline's.
 fn rendering_info(f: &Formats) -> vk::PipelineRenderingCreateInfo<'_> {
     vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&f.colors)
         .depth_attachment_format(f.depth)
         .stencil_attachment_format(f.stencil)
+}
+
+/// The shader libraries' rendering info ([`PreLib`]): `viewMask` 0, no
+/// colour attachment, depth and stencil `UNDEFINED`. A pre-rasterization or
+/// fragment shader library reads only the view mask (the formats are the
+/// fragment output interface's), and every library of a link agrees on 0.
+fn rendering_info_none() -> vk::PipelineRenderingCreateInfo<'static> {
+    vk::PipelineRenderingCreateInfo::default()
+        .view_mask(0)
+        .color_attachment_formats(&[])
+        .depth_attachment_format(vk::Format::UNDEFINED)
+        .stencil_attachment_format(vk::Format::UNDEFINED)
+}
+
+/// A shader library's rendering info: [`rendering_info_none`], or the
+/// old-style formats a diagnostic asks for ([`How::formats`]).
+fn shader_rendering_info<'a>(how: How<'a>) -> vk::PipelineRenderingCreateInfo<'a> {
+    match how.formats {
+        Some(f) => rendering_info(f),
+        None => rendering_info_none(),
+    }
 }
 
 /// The sample mask words for `samples` (one per 32 samples).
@@ -2908,7 +3244,13 @@ fn mask_words(samples: vk::SampleCountFlags, mask: u32) -> [u32; 2] {
     ]
 }
 
-fn frag_lib(sh: &Shared, k: &FragLib, program: Option<&Spirv>) -> Result<vk::Pipeline> {
+/// A format-free fragment shader library ([`PreLib`]).
+fn frag_lib(
+    sh: &Shared,
+    k: &FragLib,
+    program: Option<&Spirv>,
+    how: How<'_>,
+) -> Result<(vk::Pipeline, Feedback)> {
     let mut modules = Modules::new(&sh.device);
     // The fragment stage's robustness (D3), alive past the create call.
     let mut rob = robustness(k.robust);
@@ -2959,24 +3301,29 @@ fn frag_lib(sh: &Shared, k: &FragLib, program: Option<&Spirv>) -> Result<vk::Pip
             }],
         )
         .alpha_to_coverage_enable(k.alpha_to_coverage);
-    let mut rendering = rendering_info(&k.formats);
-    let states = dynamic_states(k.strides);
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut rendering = shader_rendering_info(how);
+    // As the pre library's: never the vertex stride.
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATES);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
+    let mut fb = vk::PipelineCreationFeedback::default();
+    let mut fb_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
     let ci = vk::GraphicsPipelineCreateInfo::default()
-        .flags(LIB_FLAGS)
+        .flags(LIB_FLAGS | how.flags)
         .stages(&stages)
         .depth_stencil_state(&ds)
         .multisample_state(&ms)
         .dynamic_state(&dynamic)
         .layout(k.layout)
         .push_next(&mut lib)
-        .push_next(&mut rendering);
-    create_graphics(sh, &ci)
+        .push_next(&mut rendering)
+        .push_next(&mut fb_info);
+    let p = create_graphics(sh, &ci)?;
+    Ok((p, Feedback::of(&fb)))
 }
 
-fn out_lib(sh: &Shared, k: &OutLib) -> Result<vk::Pipeline> {
+fn out_lib(sh: &Shared, k: &OutLib, how: How<'_>) -> Result<(vk::Pipeline, Feedback)> {
     let attachments: Vec<_> = k
         .blend
         .iter()
@@ -3013,14 +3360,19 @@ fn out_lib(sh: &Shared, k: &OutLib) -> Result<vk::Pipeline> {
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
+    let mut fb = vk::PipelineCreationFeedback::default();
+    let mut fb_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
     let ci = vk::GraphicsPipelineCreateInfo::default()
-        .flags(LIB_FLAGS)
+        .flags(LIB_FLAGS | how.flags)
         .color_blend_state(&blend)
         .multisample_state(&ms)
         .dynamic_state(&dynamic)
         .push_next(&mut lib)
-        .push_next(&mut rendering);
-    create_graphics(sh, &ci)
+        .push_next(&mut rendering)
+        .push_next(&mut fb_info);
+    let p = create_graphics(sh, &ci)?;
+    Ok((p, Feedback::of(&fb)))
 }
 
 /// One blend per colour target as the pipeline bakes it: missing ones off,
@@ -3683,6 +4035,614 @@ mod tests {
         pool.destroy(dev);
         drop_targets(dev, tg);
         assert!(Cache::open(&w.dir).unwrap().pipeline_blob().is_some());
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// The triangle's programs (VS part at 0, PS part at 16) and their push
+    /// plan: (programs, push, push bytes).
+    fn tri_programs() -> (Vec<(Stage, Arc<Spirv>, RootLayout)>, [StagePush; 6], u32) {
+        let programs = vec![
+            (Stage::Vertex, spirv(TRI_VERT, 0), root(2, vec![], 0)),
+            (Stage::Pixel, spirv(TRI_FRAG, 0), root(4, vec![], 16)),
+        ];
+        let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
+        let (push, total) = Layouts::plan(&roots).unwrap();
+        (programs, push, total)
+    }
+
+    /// A one-target key of the triangle: `color` (blend off), `depth` (its
+    /// test off either way).
+    fn key_into(color: vk::Format, depth: vk::Format) -> GraphicsKey {
+        let mut k = key(false);
+        k.color_formats = vec![color];
+        k.blend.truncate(1);
+        k.blend[0].enable = false;
+        k.depth_format = depth;
+        k
+    }
+
+    #[test]
+    fn vk_cpu_gpl_shader_library_keys_are_format_free() {
+        // Full precompile (12-13): two keys that differ only in their formats
+        // (colour count and formats, depth, stencil) give the same
+        // pre-rasterization and fragment library keys, so one pair made by a
+        // warm serves every format set it is drawn into. The state the
+        // libraries hold still keys them apart.
+        let (programs, push, _) = tri_programs();
+        let spirv: Vec<(Stage, Arc<Spirv>)> =
+            programs.iter().map(|(s, p, _)| (*s, p.clone())).collect();
+        let layout = vk::PipelineLayout::null();
+        let a = key(true);
+        let mut b = a.clone();
+        b.color_formats = vec![vk::Format::R16G16B16A16_SFLOAT];
+        b.blend.truncate(1);
+        b.depth_format = vk::Format::D32_SFLOAT_S8_UINT;
+        b.stencil_format = vk::Format::D32_SFLOAT_S8_UINT;
+        let c = key_into(vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::D32_SFLOAT);
+        assert_ne!(a, b);
+        let ka = shader_lib_keys(&push, layout, &a, &spirv).unwrap();
+        for other in [&b, &c] {
+            let ko = shader_lib_keys(&push, layout, other, &spirv).unwrap();
+            assert_eq!(ka.pre, ko.pre, "pre library keyed by formats");
+            assert_eq!(ka.frag, ko.frag, "fragment library keyed by formats");
+        }
+        assert_eq!(ka.pre_programs.len(), 1);
+        assert!(ka.pixel.is_some());
+        // Raster state is the pre library's, depth-stencil and samples the
+        // fragment library's.
+        let mut r = a.clone();
+        r.raster.cull = vk::CullModeFlags::BACK;
+        let kr = shader_lib_keys(&push, layout, &r, &spirv).unwrap();
+        assert_ne!(ka.pre, kr.pre);
+        assert_eq!(ka.frag, kr.frag);
+        let mut d = a.clone();
+        d.depth_stencil.depth_test = true;
+        d.samples = vk::SampleCountFlags::TYPE_4;
+        let kd = shader_lib_keys(&push, layout, &d, &spirv).unwrap();
+        assert_eq!(ka.pre, kd.pre);
+        assert_ne!(ka.frag, kd.frag);
+        // Vertex input is not theirs either (the vertex input library's).
+        let mut v = a.clone();
+        v.vertex_input = vec![VertexAttr {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+            per_instance: false,
+            divisor: 1,
+        }];
+        let kv = shader_lib_keys(&push, layout, &v, &spirv).unwrap();
+        assert_eq!((&ka.pre, &ka.frag), (&kv.pre, &kv.frag));
+        // No pre-rasterization stage: refused.
+        let ps_only = vec![spirv[1].clone()];
+        assert!(shader_lib_keys(&push, layout, &a, &ps_only).is_err());
+    }
+
+    #[test]
+    fn vk_cpu_w30_and_w33_are_on_unless_turned_off() {
+        // 12-13: Wave 30's room-checked roots and Wave 33's one layout are
+        // the defaults (`vk_env` exports both as 1 when unset, so the keys
+        // are the explicit setting's).
+        use crate::shader::layout::w30_mode;
+        assert_eq!(w30_mode(None), 1);
+        assert_eq!(w30_mode(Some("1")), 1);
+        assert_eq!(w30_mode(Some(" 0 ")), 0);
+        assert_eq!(w30_mode(Some("2")), 2);
+        assert_eq!(w30_mode(Some("")), 1);
+        assert!(one_layout_from(None));
+        assert!(one_layout_from(Some("1")));
+        assert!(one_layout_from(Some("")));
+        assert!(!one_layout_from(Some("0")));
+        assert!(!one_layout_from(Some(" 0")));
+    }
+
+    /// A 4x4 image of `format` for `usage`, its memory and a view of
+    /// `aspect`.
+    fn image_4x4(
+        dev: &Device,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> (vk::Image, vk::DeviceMemory, vk::ImageView) {
+        let d = &dev.device;
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(usage);
+        // SAFETY: valid create infos; freed by the caller.
+        unsafe {
+            let image = d.create_image(&ci, None).unwrap();
+            let req = d.get_image_memory_requirements(image);
+            let ty = dev
+                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .unwrap();
+            let memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .unwrap();
+            d.bind_image_memory(image, memory, 0).unwrap();
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(aspect)
+                                .level_count(1)
+                                .layer_count(1),
+                        ),
+                    None,
+                )
+                .unwrap();
+            (image, memory, view)
+        }
+    }
+
+    /// Draws the triangle with `p` into one 4x4 `color` target (and a
+    /// cleared `depth` one unless `UNDEFINED`), and returns the colour
+    /// target's bytes (`bpp` per pixel).
+    fn draw_one(
+        dev: &Device,
+        p: &Pipeline,
+        color: vk::Format,
+        bpp: u64,
+        depth: vk::Format,
+    ) -> Vec<u8> {
+        let d = &dev.device;
+        let c = image_4x4(
+            dev,
+            color,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        );
+        let z = (depth != vk::Format::UNDEFINED).then(|| {
+            image_4x4(
+                dev,
+                depth,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::ImageAspectFlags::DEPTH,
+            )
+        });
+        let back = dev
+            .buffer(
+                16 * bpp,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        let mut push = vec![0u8; p.push_bytes as usize];
+        let vs = p.push[Stage::Vertex as usize];
+        let ps = p.push[Stage::Pixel as usize];
+        let vs_user = vs.base as usize + vs.root_views as usize * 8;
+        let ps_user = ps.base as usize + ps.root_views as usize * 8;
+        push[vs_user..vs_user + 4].copy_from_slice(&0.5f32.to_bits().to_le_bytes());
+        for (i, w) in [10u32, 200, 30, 0xDEAD_BEEF].into_iter().enumerate() {
+            push[ps_user + i * 4..ps_user + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        dev.once(|cb| {
+            let barrier = |image: vk::Image, aspect: vk::ImageAspectFlags| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(image)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(aspect)
+                            .level_count(1)
+                            .layer_count(1),
+                    )
+            };
+            let mut to_general = vec![barrier(c.0, vk::ImageAspectFlags::COLOR)];
+            if let Some(z) = &z {
+                to_general.push(barrier(z.0, vk::ImageAspectFlags::DEPTH));
+            }
+            let colour = [vk::RenderingAttachmentInfo::default()
+                .image_view(c.2)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue::default())];
+            let depth_at = z.as_ref().map(|z| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(z.2)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    })
+            });
+            let area = vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D {
+                    width: 4,
+                    height: 4,
+                },
+            };
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let mut rendering = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&colour);
+            if let Some(a) = &depth_at {
+                rendering = rendering.depth_attachment(a);
+            }
+            let to_copy = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            let r = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                })];
+            // SAFETY: recording; every object lives until `once` waits.
+            unsafe {
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_general),
+                );
+                d.cmd_begin_rendering(cb, &rendering);
+                d.cmd_bind_pipeline(cb, p.bind_point, p.pipeline);
+                d.cmd_set_viewport_with_count(cb, &[viewport]);
+                d.cmd_set_scissor_with_count(cb, &[area]);
+                d.cmd_set_primitive_topology(cb, vk::PrimitiveTopology::TRIANGLE_LIST);
+                d.cmd_set_blend_constants(cb, &[0.0; 4]);
+                d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                d.cmd_set_depth_bounds(cb, 0.0, 1.0);
+                d.cmd_set_primitive_restart_enable(cb, false);
+                d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push);
+                d.cmd_draw(cb, 3, 1, 0, 0);
+                d.cmd_end_rendering(cb);
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&to_copy),
+                );
+                d.cmd_copy_image_to_buffer(cb, c.0, vk::ImageLayout::GENERAL, back.buffer, &r);
+            }
+            dev.host_read_barrier(cb);
+        })
+        .unwrap();
+        let bytes: Vec<u8> = back
+            .words()
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take(16 * bpp as usize)
+            .collect();
+        dev.free(&back);
+        // SAFETY: idle (`once` waited); ours.
+        unsafe {
+            for (image, memory, view) in std::iter::once(c).chain(z) {
+                d.destroy_image_view(view, None);
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+            }
+        }
+        bytes
+    }
+
+    /// An IEEE half as f32 (normal numbers and zero: what the test reads).
+    fn half(h: u16) -> f32 {
+        let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exp = i32::from((h >> 10) & 0x1f);
+        let mant = f32::from(h & 0x3ff);
+        if exp == 0 {
+            return sign * mant * 2f32.powi(-24);
+        }
+        sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
+    }
+
+    /// Times `n` links of `libs` (each destroyed) and returns the median ms.
+    fn median_link_ms(
+        sh: &Shared,
+        libs: &[vk::Pipeline],
+        layout: vk::PipelineLayout,
+        lto: bool,
+        n: usize,
+    ) -> f64 {
+        let mut ms: Vec<f64> = (0..n)
+            .map(|_| {
+                let t = Instant::now();
+                let (p, _) = link(sh, libs, layout, lto, How::default()).unwrap();
+                let took = t.elapsed().as_secs_f64() * 1e3;
+                // SAFETY: never bound.
+                unsafe { sh.device.destroy_pipeline(p, None) };
+                took
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        ms[ms.len() / 2]
+    }
+
+    #[test]
+    fn vk_gpu_gpl_libraries_are_format_free_and_hit_the_cache() {
+        // Full precompile (12-13, audit §5): one format-free pre/frag library
+        // pair links with two output libraries of different formats and both
+        // draw the right pixels; the pair made into one VkPipelineCache comes
+        // back from a cache made of its saved blob with
+        // FAIL_ON_PIPELINE_COMPILE_REQUIRED (a hit, no compile). NVIDIA's own
+        // behaviour beyond that is printed, not asserted.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let d = &dev.device;
+        // 1. The card's GPL properties and driver.
+        let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut gpl);
+        // SAFETY: a plain query; `gpl` outlives it.
+        unsafe {
+            dev.instance
+                .get_physical_device_properties2(dev.pdev, &mut p2)
+        };
+        let (driver, name) = (
+            p2.properties.driver_version,
+            p2.properties
+                .device_name_as_c_str()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        eprintln!(
+            "gpl facts: {name} driver {driver:#x}: fast linking {}, independent interpolation decoration {}",
+            gpl.graphics_pipeline_library_fast_linking == vk::TRUE,
+            gpl.graphics_pipeline_library_independent_interpolation_decoration == vk::TRUE
+        );
+        let w = world(dev, "gpl-ff");
+        let pool0 = CompilePool::new(dev, w.layouts.clone(), w.cache.clone(), 1).unwrap();
+        if !pool0.shared.gpl {
+            eprintln!("gpl facts: no graphics pipeline libraries on this card: skipped");
+            pool0.destroy(dev);
+            w.end(dev);
+            return;
+        }
+        let (programs, push, total) = tri_programs();
+        let spirv: Vec<(Stage, Arc<Spirv>)> =
+            programs.iter().map(|(s, p, _)| (*s, p.clone())).collect();
+        let layout = w.layouts.for_push_bytes(d, total).unwrap();
+        let rgba8 = vk::Format::R8G8B8A8_UNORM;
+        let rgba16f = vk::Format::R16G16B16A16_SFLOAT;
+        let d32 = vk::Format::D32_SFLOAT;
+        let key_a = key_into(rgba8, vk::Format::UNDEFINED);
+        let key_b = key_into(rgba16f, d32);
+        let libs_of = |key: &GraphicsKey| shader_lib_keys(&push, layout, key, &spirv).unwrap();
+        let ka = libs_of(&key_a);
+        let kb = libs_of(&key_b);
+        assert_eq!((&ka.pre, &ka.frag), (&kb.pre, &kb.frag));
+        let formats_a = Formats {
+            colors: vec![rgba8],
+            depth: vk::Format::UNDEFINED,
+            stencil: vk::Format::UNDEFINED,
+        };
+        let formats_b = Formats {
+            colors: vec![rgba16f],
+            depth: d32,
+            stencil: vk::Format::UNDEFINED,
+        };
+        let out_key = |sh: &Shared, key: &GraphicsKey, formats: &Formats| OutLib {
+            formats: formats.clone(),
+            samples: key.samples,
+            sample_mask: key.sample_mask,
+            alpha_to_coverage: key.alpha_to_coverage,
+            blend: effective_blend(sh, key),
+            strides: false,
+        };
+        let vertex_key = VertexLib {
+            attrs: Vec::new(),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+        };
+        let say = |what: &str, fb: &Feedback, ms: f64| {
+            eprintln!(
+                "gpl facts: {what}: {ms:.2} ms (driver {:.2} ms), feedback valid {}, cache hit {}",
+                fb.ns as f64 / 1e6,
+                fb.valid,
+                fb.hit
+            );
+        };
+        let destroy = |sh: &Shared, libs: &[vk::Pipeline]| {
+            for &l in libs {
+                if l != vk::Pipeline::null() {
+                    // SAFETY: idle (every draw waited); made here.
+                    unsafe { sh.device.destroy_pipeline(l, None) };
+                }
+            }
+        };
+
+        // 2. An empty cache C0: the format-free pre and frag libraries.
+        let sh0 = &*pool0.shared;
+        let t = Instant::now();
+        let (pre, fb) = pre_lib(sh0, &ka.pre, &ka.pre_programs, How::default()).unwrap();
+        say(
+            "C0 pre lib (format-free)",
+            &fb,
+            t.elapsed().as_secs_f64() * 1e3,
+        );
+        let t = Instant::now();
+        let (frag, fb) = frag_lib(sh0, &ka.frag, ka.pixel, How::default()).unwrap();
+        say(
+            "C0 frag lib (format-free)",
+            &fb,
+            t.elapsed().as_secs_f64() * 1e3,
+        );
+        let (vertex, _) = vertex_lib(sh0, &vertex_key, How::default()).unwrap();
+        let (out_a, _) = out_lib(sh0, &out_key(sh0, &key_a, &formats_a), How::default()).unwrap();
+        let (out_b, _) = out_lib(sh0, &out_key(sh0, &key_b, &formats_b), How::default()).unwrap();
+
+        // 3. Two output libraries, one pre/frag pair: both draw right.
+        let as_pipeline = |pipeline: vk::Pipeline| Pipeline {
+            pipeline,
+            layout,
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
+            optimised: false,
+            push,
+            push_bytes: round_push(total),
+            robust: false,
+            strip_cut: false,
+            uav_writes: false,
+        };
+        let libs_a = [vertex, pre, frag, out_a];
+        let libs_b = [vertex, pre, frag, out_b];
+        let fast_a = median_link_ms(sh0, &libs_a, layout, false, 100);
+        let fast_b = median_link_ms(sh0, &libs_b, layout, false, 100);
+        eprintln!(
+            "gpl facts: fast link p50 of 100: {fast_a:.3} ms (RGBA8), {fast_b:.3} ms (RGBA16F + D32)"
+        );
+        let (link_a, _) = link(sh0, &libs_a, layout, false, How::default()).unwrap();
+        let (link_b, _) = link(sh0, &libs_b, layout, false, How::default()).unwrap();
+        let got_a = draw_one(dev, &as_pipeline(link_a), rgba8, 4, vk::Format::UNDEFINED);
+        let got_b = draw_one(dev, &as_pipeline(link_b), rgba16f, 8, d32);
+        k.vvl_check().unwrap();
+        for px in got_a.chunks_exact(4) {
+            assert_eq!(px, &[10u8, 200, 30, 255][..], "RGBA8 target");
+        }
+        let want = [10.0 / 255.0, 200.0 / 255.0, 30.0 / 255.0, 1.0];
+        for px in got_b.chunks_exact(8) {
+            for (c, &w) in px.chunks_exact(2).zip(&want) {
+                let v = half(u16::from_le_bytes([c[0], c[1]]));
+                assert!((v - w).abs() < 2e-3, "RGBA16F target: {v} for {w}");
+            }
+        }
+        destroy(sh0, &[link_a, link_b, vertex, pre, frag, out_a, out_b]);
+        // C0 -> blob (saved by the pool's teardown too).
+        let blob = pool0.save_blob().unwrap();
+        eprintln!("gpl facts: C0 blob {blob} bytes");
+        assert!(blob > 0);
+        pool0.destroy(dev);
+
+        // 4. C1 from C0's blob: the pair is a deterministic hit.
+        let pool1 = CompilePool::new(dev, w.layouts.clone(), w.cache.clone(), 1).unwrap();
+        let sh1 = &*pool1.shared;
+        if !sh1.cache_control {
+            eprintln!("gpl facts: no pipelineCreationCacheControl: the hit checks are skipped");
+            pool1.destroy(dev);
+            w.end(dev);
+            k.vvl_check().unwrap();
+            return;
+        }
+        let fail = How {
+            flags: vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            formats: None,
+        };
+        let t = Instant::now();
+        let (pre1, fb) = pre_lib(sh1, &ka.pre, &ka.pre_programs, fail).unwrap();
+        say("C1 pre lib, FAIL_ON", &fb, t.elapsed().as_secs_f64() * 1e3);
+        assert_ne!(
+            pre1,
+            vk::Pipeline::null(),
+            "the format-free pre library is in C1"
+        );
+        let t = Instant::now();
+        let (frag1, fb) = frag_lib(sh1, &ka.frag, ka.pixel, fail).unwrap();
+        say("C1 frag lib, FAIL_ON", &fb, t.elapsed().as_secs_f64() * 1e3);
+        assert_ne!(
+            frag1,
+            vk::Pipeline::null(),
+            "the format-free frag library is in C1"
+        );
+
+        // 5. Facts, printed. (i) Old-style libraries (explicit formats) from
+        // C1: does the driver's cache ignore their formats?
+        for (what, formats) in [("RGBA8", &formats_a), ("RGBA16F + D32", &formats_b)] {
+            let old = How {
+                formats: Some(formats),
+                ..fail
+            };
+            let (p, fb) = pre_lib(sh1, &ka.pre, &ka.pre_programs, old).unwrap();
+            eprintln!(
+                "gpl facts: (i) C1 pre lib with old-style {what} formats: {} (feedback hit {})",
+                if p == vk::Pipeline::null() {
+                    "miss (compile required)"
+                } else {
+                    "hit"
+                },
+                fb.hit
+            );
+            destroy(sh1, &[p]);
+            let (p, fb) = frag_lib(sh1, &ka.frag, ka.pixel, old).unwrap();
+            eprintln!(
+                "gpl facts: (i) C1 frag lib with old-style {what} formats: {} (feedback hit {})",
+                if p == vk::Pipeline::null() {
+                    "miss (compile required)"
+                } else {
+                    "hit"
+                },
+                fb.hit
+            );
+            destroy(sh1, &[p]);
+        }
+        // (ii)/(iii) An LTO link (timed against the fast link), then is a
+        // monolithic create of the same pipeline a hit in a cache made of the
+        // re-saved blob?
+        let (vertex1, _) = vertex_lib(sh1, &vertex_key, How::default()).unwrap();
+        let (out_a1, _) = out_lib(sh1, &out_key(sh1, &key_a, &formats_a), How::default()).unwrap();
+        let libs_a1 = [vertex1, pre1, frag1, out_a1];
+        let t = Instant::now();
+        let (lto, fb) = link(sh1, &libs_a1, layout, true, How::default()).unwrap();
+        let lto_ms = t.elapsed().as_secs_f64() * 1e3;
+        say("(iii) LTO link", &fb, lto_ms);
+        let fast1 = median_link_ms(sh1, &libs_a1, layout, false, 20);
+        eprintln!("gpl facts: (iii) link: fast p50 {fast1:.3} ms, LTO {lto_ms:.1} ms");
+        destroy(sh1, &[lto, vertex1, pre1, frag1, out_a1]);
+        pool1.save_blob().unwrap();
+        pool1.destroy(dev);
+        let pool2 = CompilePool::new(dev, w.layouts.clone(), w.cache.clone(), 1).unwrap();
+        let job = GfxJob {
+            ticket: 0,
+            key: key_a.clone(),
+            programs: spirv.clone(),
+            push,
+            push_bytes: round_push(total),
+            layout,
+        };
+        let sh2 = &*pool2.shared;
+        let t = Instant::now();
+        let mono = build_graphics_monolithic(sh2, &job, true).unwrap();
+        eprintln!(
+            "gpl facts: (ii) monolithic FAIL_ON after an LTO link (re-saved blob): {} ({:.2} ms)",
+            if mono.is_some() {
+                "hit"
+            } else {
+                "miss (compile required)"
+            },
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        if let Some(p) = mono {
+            destroy(sh2, &[p.pipeline]);
+        }
+        pool2.destroy(dev);
         w.end(dev);
         k.vvl_check().unwrap();
     }

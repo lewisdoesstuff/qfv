@@ -106,24 +106,26 @@ pub struct RootLayout {
     pub bda_rooms: u32,
 }
 
-/// Wave 30: `VICTORY_VK_W30_BDA_ROOTS` (startup switch, default `0`): `1`
-/// reads every title root SRV/UAV through its device address with a room
-/// check ([`RootLayout::bda_rooms`]) instead of a bounded set-2 descriptor
-/// (D3); `2` does so for root SRVs only (root UAVs stay bounded). `0`: as
-/// before (the cache keys are unchanged).
+/// Wave 30: `VICTORY_VK_W30_BDA_ROOTS` (startup switch, default `1` since
+/// 12-13; `victory`'s `vk_env` exports `1` when unset, so the keys are the
+/// ones the explicit setting made): `1` reads every title root SRV/UAV
+/// through its device address with a room check ([`RootLayout::bda_rooms`])
+/// instead of a bounded set-2 descriptor (D3); `2` does so for root SRVs only
+/// (root UAVs stay bounded); `0` keeps every root view bounded (D3, as
+/// before Wave 30).
 pub fn w30_bda_roots() -> u32 {
     static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        match std::env::var("VICTORY_VK_W30_BDA_ROOTS")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("1") => 1,
-            Some("2") => 2,
-            _ => 0,
-        }
-    })
+    *MODE.get_or_init(|| w30_mode(std::env::var("VICTORY_VK_W30_BDA_ROOTS").ok().as_deref()))
+}
+
+/// [`w30_bda_roots`]'s rule for the switch's value: `0` and `2` as named,
+/// anything else (unset included) `1`.
+pub(crate) fn w30_mode(v: Option<&str>) -> u32 {
+    match v.map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    }
 }
 
 /// The set of bounded root views (D3): one storage-buffer binding per root
