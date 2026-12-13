@@ -4077,9 +4077,19 @@ impl Textures {
         if class == SourceClass::ClassC
             && sampled_only
             && class_c_refresh::on()
-            && let Some(h) = td.source.as_ref().and_then(class_c_refresh::hull)
+            && let Some(source) = td.source.as_ref()
+            && let Some(h) = class_c_refresh::hull(source)
         {
-            self.class_c_refresh.register(TextureId(engine_id), h);
+            // Copied on the card out of the BAR arena (LINEAR, not 3D: the
+            // upload's `bar_copy`), so refreshed every frame; else read on
+            // the CPU, every `cpu_interval` frames.
+            let card = td.image_type != vk::ImageType::TYPE_3D
+                && class_c_refresh::on_card(
+                    source,
+                    victory_vk::vram::class_c_card_read(),
+                    |start, end| victory_vk::vram::bar_home_buffer(start, end).is_some(),
+                );
+            self.class_c_refresh.register(TextureId(engine_id), h, card);
         }
         Ok(Arc::new(VkTexture {
             id,
@@ -4831,14 +4841,16 @@ impl Textures {
 
     /// `class_c_refresh`: the sampled class C textures used lately, once a
     /// frame (the first release hook call of it), each over its whole
-    /// source. Textures gone from the table leave the set here. The BAR is read
-    /// on the CPU, at most every `CPU_INTERVAL` frames a texture.
+    /// source. Textures gone from the table leave the set here. One the card
+    /// copies out of the BAR every frame (`CARD_INTERVAL`); one whose BAR is
+    /// read on the CPU at most every `cpu_interval()` frames
+    /// (`CPU_INTERVAL`, or `VICTORY_VK_CLASS_C_REFRESH_INTERVAL`).
     fn class_c_refresh_due(&self, card: &dyn TexCard) -> Vec<(TextureId, Range)> {
         if !class_c_refresh::on() {
             return Vec::new();
         }
         let frame = crate::frame::current() as u32;
-        let interval = class_c_refresh::CPU_INTERVAL;
+        let interval = class_c_refresh::cpu_interval();
         let mut due = self.class_c_refresh.due(frame, interval, |ids| {
             residency_on().then(|| card.policy().last_uses(ids))
         });
@@ -4857,7 +4869,9 @@ impl Textures {
                 mb = bytes >> 20,
                 excluded,
                 now = due.len(),
-                interval,
+                on_card = self.class_c_refresh.on_card_now(),
+                card_interval = class_c_refresh::CARD_INTERVAL,
+                cpu_interval = interval,
                 bar_copy_subs = tex::BAR_COPY_SUBS.load(Relaxed),
                 bar_copy_mb = tex::BAR_COPY_BYTES.load(Relaxed) >> 20,
                 card_detile_subs = victory_vk::vram::CLASS_C_CARD_SUBS.load(Relaxed),

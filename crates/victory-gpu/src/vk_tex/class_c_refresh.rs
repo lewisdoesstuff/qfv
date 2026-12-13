@@ -19,12 +19,17 @@
 //! the registered textures that a heap slot or a list named in the last
 //! [`WINDOW`] frames (the residency policy's lock-free use stamps; all of
 //! them when residency is off) dirty in full, so the upload re-reads them.
-//! The read is on the card (`victory_vk::tex`'s class C branch: a tiled
-//! subresource's GPU detile reads the BAR arena's device address; a LINEAR
-//! one, the glyph cache, is a `vkCmdCopyBuffer` out of the arena's buffer),
-//! so no CPU read of the BAR. Without the GPU detile a refresh reads the BAR
-//! on the CPU, so it runs at most once every [`CPU_INTERVAL`] frames per
-//! texture.
+//! How the upload re-reads one decides how often: a LINEAR texture (the
+//! glyph cache) whose bytes lie in a placed BAR arena is copied on the card
+//! (`victory_vk::tex`'s class C branch: a `vkCmdCopyBuffer` out of the
+//! arena's buffer, `vram::class_c_card_read`), with no CPU read of the BAR,
+//! so it is refreshed every [`CARD_INTERVAL`] frame. A tiled one is read
+//! from the BAR on the CPU and detiled there (the GPU detile,
+//! `VICTORY_VK_GPU_DETILE`, is gone since 5568bde78), so it runs at most once
+//! every [`CPU_INTERVAL`] frames per texture
+//! (`VICTORY_VK_CLASS_C_REFRESH_INTERVAL=<frames>` overrides that, at least
+//! 1). Until 12-13 every texture waited [`CPU_INTERVAL`], the glyph cache
+//! too.
 //!
 //! Run 1831 (`uiglyph-alias47`): the cache's BAR bytes went from all zero
 //! (loading screen) to 22k non-zero bytes as world text appeared, and the
@@ -46,17 +51,72 @@ pub(crate) const WINDOW: u32 = 24;
 /// Frames between refreshes of one texture when they read the BAR on the CPU.
 pub(crate) const CPU_INTERVAL: u32 = 120;
 
+/// Frames between refreshes of one texture the card copies out of the BAR.
+pub(crate) const CARD_INTERVAL: u32 = 1;
+
 /// `VICTORY_VK_CLASS_C_REFRESH` (on; `=0` off). Read once.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_CLASS_C_REFRESH").as_deref() != Ok("0"))
 }
 
+/// `VICTORY_VK_CLASS_C_REFRESH_INTERVAL=<frames>` (default [`CPU_INTERVAL`],
+/// at least 1): frames between refreshes of a texture read on the CPU. Read
+/// once.
+pub(crate) fn cpu_interval() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        parse_interval(
+            std::env::var("VICTORY_VK_CLASS_C_REFRESH_INTERVAL")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// [`cpu_interval`] of the variable's value.
+fn parse_interval(v: Option<&str>) -> u32 {
+    v.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(CPU_INTERVAL, |n| n.max(1))
+}
+
+/// Whether the upload re-reads a texture of `source` on the card: LINEAR
+/// (tiling 0) with every non-empty subresource in a placed BAR arena
+/// (`in_arena`), when the class C card read is on (`card_read`). The upload
+/// then copies it out of the arena's buffer (`victory_vk::tex::bar_copy`);
+/// otherwise it reads the BAR on the CPU.
+pub(crate) fn on_card(
+    source: &victory_vk::tex::Source,
+    card_read: bool,
+    in_arena: impl Fn(u64, u64) -> bool,
+) -> bool {
+    card_read
+        && source.tiling == 0
+        && source
+            .subresources
+            .iter()
+            .filter(|&&(_, len)| len > 0)
+            .all(|&(o, len)| in_arena(source.address + o, source.address + o + len))
+}
+
+/// Frames between refreshes of a texture read on the card (`card`) or on the
+/// CPU (every `cpu_interval` frames).
+pub(crate) fn interval(card: bool, cpu_interval: u32) -> u32 {
+    if card {
+        CARD_INTERVAL
+    } else {
+        cpu_interval.max(1)
+    }
+}
+
 /// The registered textures and the counters (a field of `Textures`).
 #[derive(Default)]
 pub(crate) struct Refresh {
-    /// Registered: id → (source hull, frame of its last refresh + 1; 0 never).
-    live: Mutex<BTreeMap<TextureId, (Range, u32)>>,
+    /// Registered: id → (source hull, frame of its last refresh + 1 (0
+    /// never), read on the card ([`on_card`])).
+    live: Mutex<BTreeMap<TextureId, (Range, u32, bool)>>,
+    /// Registered textures read on the card.
+    card: AtomicUsize,
     /// `live`'s size, read without the lock.
     n: AtomicUsize,
     /// The frame [`Refresh::due`] last ran for, + 1 (0: never).
@@ -76,13 +136,35 @@ pub(crate) fn hull(source: &victory_vk::tex::Source) -> Option<Range> {
 }
 
 impl Refresh {
-    /// A sampled-only class C texture with its source's hull.
-    pub(crate) fn register(&self, id: TextureId, hull: Range) {
+    /// A sampled-only class C texture with its source's hull, read on the
+    /// card (`card`, [`on_card`]) or on the CPU.
+    pub(crate) fn register(&self, id: TextureId, hull: Range, card: bool) {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if g.insert(id, (hull, 0)).is_none() {
-            self.registered.fetch_add(1, Relaxed);
+        match g.insert(id, (hull, 0, card)) {
+            None => {
+                self.registered.fetch_add(1, Relaxed);
+            }
+            Some(old) if old.2 => {
+                self.card.fetch_sub(1, Relaxed);
+            }
+            Some(_) => {}
+        }
+        if card {
+            self.card.fetch_add(1, Relaxed);
         }
         self.n.store(g.len(), Relaxed);
+    }
+
+    /// Takes `id` out of the set; whether it was in it.
+    fn remove(&self, g: &mut BTreeMap<TextureId, (Range, u32, bool)>, id: TextureId) -> bool {
+        let Some(old) = g.remove(&id) else {
+            return false;
+        };
+        if old.2 {
+            self.card.fetch_sub(1, Relaxed);
+        }
+        self.n.store(g.len(), Relaxed);
+        true
     }
 
     /// Out of the set (released, or gone from the table).
@@ -91,8 +173,7 @@ impl Refresh {
             return;
         }
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(&id);
-        self.n.store(g.len(), Relaxed);
+        self.remove(&mut g, id);
     }
 
     /// The card wrote `id` (a copy into it): its BAR bytes are older than
@@ -102,21 +183,20 @@ impl Refresh {
             return;
         }
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if g.remove(&id).is_some() {
+        if self.remove(&mut g, id) {
             self.excluded.fetch_add(1, Relaxed);
         }
-        self.n.store(g.len(), Relaxed);
     }
 
     /// Once per `frame` (the first call in it; later calls return nothing):
     /// the registered textures to re-upload in full. `last_uses` gives each
     /// id's last use frame (`None` for the whole answer: residency off, all
-    /// count as used); a texture refreshed less than `interval` frames ago
-    /// waits.
+    /// count as used); a texture refreshed less than its [`interval`] ago
+    /// (one read on the CPU: `cpu_interval` frames) waits.
     pub(crate) fn due(
         &self,
         frame: u32,
-        interval: u32,
+        cpu_interval: u32,
         last_uses: impl FnOnce(&[TextureId]) -> Option<Vec<Option<u32>>>,
     ) -> Vec<(TextureId, Range)> {
         if self.n.load(Relaxed) == 0 {
@@ -143,7 +223,7 @@ impl Refresh {
                 continue;
             }
             let Some(e) = g.get_mut(id) else { continue };
-            if e.1 != 0 && frame.wrapping_sub(e.1 - 1) < interval.max(1) {
+            if e.1 != 0 && frame.wrapping_sub(e.1 - 1) < interval(e.2, cpu_interval) {
                 continue;
             }
             e.1 = tag;
@@ -163,6 +243,11 @@ impl Refresh {
             self.excluded.load(Relaxed),
         )
     }
+
+    /// Registered textures read on the card now.
+    pub(crate) fn on_card_now(&self) -> usize {
+        self.card.load(Relaxed)
+    }
 }
 
 #[cfg(test)]
@@ -177,8 +262,8 @@ mod tests {
     fn class_c_refresh_marks_used_textures_once_a_frame() {
         let f = Refresh::default();
         assert!(f.due(10, 1, |_| None).is_empty(), "nothing registered");
-        f.register(TextureId(5), r(0x1000, 0x400));
-        f.register(TextureId(7), r(0x8000, 0x100));
+        f.register(TextureId(5), r(0x1000, 0x400), false);
+        f.register(TextureId(7), r(0x8000, 0x100), false);
         // Residency off: all of them, once in frame 10.
         assert_eq!(
             f.due(10, 1, |_| None),
@@ -206,7 +291,7 @@ mod tests {
     #[test]
     fn class_c_refresh_waits_its_interval_and_wraps() {
         let f = Refresh::default();
-        f.register(TextureId(1), r(0, 64));
+        f.register(TextureId(1), r(0, 64), false);
         assert_eq!(f.due(u32::MAX - 1, 4, |_| None).len(), 1);
         assert!(f.due(u32::MAX, 4, |_| None).is_empty());
         assert!(
@@ -221,9 +306,9 @@ mod tests {
     #[test]
     fn class_c_refresh_drops_excluded_and_forgotten_textures() {
         let f = Refresh::default();
-        f.register(TextureId(1), r(0, 64));
-        f.register(TextureId(2), r(64, 64));
-        f.register(TextureId(3), r(128, 64));
+        f.register(TextureId(1), r(0, 64), false);
+        f.register(TextureId(2), r(64, 64), false);
+        f.register(TextureId(3), r(128, 64), false);
         f.exclude(TextureId(2));
         f.exclude(TextureId(9));
         f.forget(TextureId(3));
@@ -246,5 +331,76 @@ mod tests {
             subresources: vec![(0, 0)],
         };
         assert_eq!(hull(&empty), None);
+    }
+
+    // 12-13: a texture the card copies out of the BAR (LINEAR, in a placed arena) is refreshed
+    // every frame it is used; one read on the CPU (tiled) every `CPU_INTERVAL` frames (or the
+    // `VICTORY_VK_CLASS_C_REFRESH_INTERVAL` override, at least 1).
+    #[test]
+    fn class_c_refresh_card_reads_every_frame_cpu_reads_every_cpu_interval() {
+        assert_eq!(interval(true, CPU_INTERVAL), 1);
+        assert_eq!(interval(true, 7), CARD_INTERVAL);
+        assert_eq!(interval(false, CPU_INTERVAL), 120);
+        assert_eq!(interval(false, 0), 1, "at least 1");
+        let f = Refresh::default();
+        f.register(TextureId(1), r(0, 64), true);
+        f.register(TextureId(2), r(64, 64), false);
+        assert_eq!(f.on_card_now(), 1);
+        let ids =
+            |v: Vec<(TextureId, Range)>| v.into_iter().map(|(id, _)| id.0).collect::<Vec<_>>();
+        assert_eq!(
+            ids(f.due(100, CPU_INTERVAL, |_| None)),
+            [1, 2],
+            "both at first"
+        );
+        for frame in 101..220 {
+            assert_eq!(
+                ids(f.due(frame, CPU_INTERVAL, |_| None)),
+                [1],
+                "frame {frame}: the card one only"
+            );
+        }
+        assert_eq!(
+            ids(f.due(220, CPU_INTERVAL, |_| None)),
+            [1, 2],
+            "the CPU one again 120 frames on"
+        );
+        // Re-registered as a CPU one; then gone.
+        f.register(TextureId(1), r(0, 64), false);
+        assert_eq!(f.on_card_now(), 0);
+        f.register(TextureId(1), r(0, 64), true);
+        f.exclude(TextureId(1));
+        assert_eq!(f.on_card_now(), 0);
+        assert_eq!(f.counts().0, 1);
+    }
+
+    #[test]
+    fn class_c_refresh_interval_override_parses_and_clamps() {
+        assert_eq!(parse_interval(None), CPU_INTERVAL);
+        assert_eq!(parse_interval(Some("1")), 1);
+        assert_eq!(parse_interval(Some(" 30 ")), 30);
+        assert_eq!(parse_interval(Some("0")), 1, "at least 1");
+        assert_eq!(parse_interval(Some("x")), CPU_INTERVAL);
+        if std::env::var_os("VICTORY_VK_CLASS_C_REFRESH_INTERVAL").is_none() {
+            assert_eq!(cpu_interval(), CPU_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn class_c_refresh_on_card_is_linear_in_an_arena_with_the_card_read() {
+        let s = |tiling| victory_vk::tex::Source {
+            address: 0x10_0000,
+            tiling,
+            subresources: vec![(0x100, 0x200), (0, 0), (0x400, 0x40)],
+        };
+        let arena = |start: u64, end: u64| start >= 0x10_0000 && end <= 0x10_0440;
+        assert!(on_card(&s(0), true, arena));
+        assert!(!on_card(&s(0), false, arena), "card read off");
+        assert!(!on_card(&s(14), true, arena), "tiled: detiled on the CPU");
+        let small = |start: u64, end: u64| start >= 0x10_0000 && end <= 0x10_0400;
+        assert!(
+            !on_card(&s(0), true, small),
+            "a subresource out of the arena"
+        );
     }
 }
