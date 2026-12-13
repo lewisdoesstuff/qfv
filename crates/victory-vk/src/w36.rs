@@ -16,11 +16,6 @@
 //! - W36-4 (victory-gpu `vkrt::RtKeep`): the structure sets a retired
 //!   recording held are dropped on a background thread ([`drop_later`]),
 //!   not on the thread that retires the list.
-//! - W36-5 (`list`): deferred clears stay deferred across a barrier queued
-//!   after them, and become the next pass's load ops only if every one of
-//!   them does; otherwise they are recorded in title order, the barrier
-//!   after them. The 10 s line splits the clears recorded by what flushed
-//!   them ([`FLUSH_NAMES`]).
 //!
 //! Shader keys, `options_key()` and `vkpipe::revision()` are unchanged.
 
@@ -70,51 +65,16 @@ pub const TLAS_SIZE_MISSES: usize = 3;
 pub const KEEP_DROP_OFFLOADED: usize = 4;
 /// W36-4: ... dropped where they were retired (switch off, queue full).
 pub const KEEP_DROP_INLINE: usize = 5;
-/// W36-5: deferred clears kept across a barrier queued after them.
-pub const CLEAR_KEPT_ACROSS: usize = 6;
-/// W36-5: ... that then became load ops.
-pub const CLEAR_FOLDED_ACROSS: usize = 7;
-/// W36-5: ... that were recorded after all (not every one folded, or
-/// something else came first).
-pub const CLEAR_UNFOLDED_ACROSS: usize = 8;
-/// W36-5: the first of the clears recorded by what flushed them
-/// ([`FLUSH_NAMES`]).
-pub const FLUSH: usize = 9;
-/// Clears recorded at a barrier queued while they waited (W36 off).
-pub const FLUSH_BARRIER: usize = 0;
-/// ... before a command that is not a pass (a dispatch, copy, value write,
-/// query, segment end).
-pub const FLUSH_OP: usize = 1;
-/// ... at a pass that did not take them as load ops.
-pub const FLUSH_PASS: usize = 2;
-/// ... because another clear overlapped them or too many waited.
-pub const FLUSH_DEFER: usize = 3;
-/// ... at an aliasing discard.
-pub const FLUSH_DISCARD: usize = 4;
-/// ... at a barrier queued after them, another clear coming next (W36 on).
-pub const FLUSH_CLEAR_AFTER_BARRIER: usize = 5;
-/// The names of the flush reasons, in order.
-pub const FLUSH_NAMES: [&str; 6] = [
-    "barrier",
-    "op",
-    "pass",
-    "defer",
-    "discard",
-    "clear_after_bar",
-];
 /// Every counter.
-pub const N: usize = FLUSH + FLUSH_NAMES.len();
+pub const N: usize = 6;
 /// The counters' names for the 10 s line.
-pub const NAMES: [&str; FLUSH] = [
+pub const NAMES: [&str; N] = [
     "rt_barriers_saved",
     "rt_merged_runs",
     "tlas_size_hits",
     "tlas_size_misses",
     "keep_drop_offloaded",
     "keep_drop_inline",
-    "clear_kept_across_bar",
-    "clear_folded_across_bar",
-    "clear_unfolded_across_bar",
 ];
 
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -136,14 +96,6 @@ pub fn line(c: &[u64; N]) -> String {
     for (n, v) in NAMES.iter().zip(c) {
         s.push_str(&format!(" {n}={v}"));
     }
-    s.push_str(" clear_flush=[");
-    for (i, n) in FLUSH_NAMES.iter().enumerate() {
-        if i > 0 {
-            s.push(' ');
-        }
-        s.push_str(&format!("{n}={}", c[FLUSH + i]));
-    }
-    s.push(']');
     s
 }
 
@@ -377,10 +329,10 @@ mod tests {
     fn vk_cpu_w36_line_names_every_counter() {
         let mut c = [0u64; N];
         c[TLAS_SIZE_HITS] = 7;
-        c[FLUSH + FLUSH_PASS] = 3;
+        c[KEEP_DROP_INLINE] = 3;
         let l = line(&c);
         assert!(l.contains("tlas_size_hits=7"), "{l}");
-        assert!(l.contains("pass=3"), "{l}");
+        assert!(l.contains("keep_drop_inline=3"), "{l}");
         assert!(l.contains("rt_barriers_saved=0"), "{l}");
         assert!(l.contains("keep_drop_offloaded=0"), "{l}");
     }
