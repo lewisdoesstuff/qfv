@@ -99,6 +99,8 @@ pub(crate) mod bitcode;
 mod choice_tests;
 #[cfg(test)]
 mod compute_pair_tests;
+#[cfg(test)]
+mod cuts_tests;
 pub(crate) mod container;
 #[cfg(all(test, windows))]
 mod cube_level_tests;

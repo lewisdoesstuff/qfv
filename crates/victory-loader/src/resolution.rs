@@ -122,17 +122,34 @@ pub fn asked_ffx_scale() -> Option<f32> {
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
     let spec = std::env::var("VICTORY_UPSCALER").ok()?;
-    let kind = spec
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|k| matches!(k, 6 | 7));
-    if kind.is_none() {
+    let kind = parse_upscaler(&spec);
+    if kind.is_none() && !upscaler_not_chosen(&spec) {
         eprintln!(
             "VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)"
         );
     }
     kind
+}
+
+/// `VICTORY_UPSCALER`'s value as a kind: `6` or `taau` (the title's own,
+/// also `title`, `own`), `7` or `fsr` (FidelityFX, also `fidelityfx`,
+/// `ffx`); anything else `None`.
+pub fn parse_upscaler(spec: &str) -> Option<u32> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "6" | "taau" | "title" | "own" => Some(6),
+        "7" | "fsr" | "fidelityfx" | "ffx" => Some(7),
+        _ => None,
+    }
+}
+
+/// Values of `VICTORY_UPSCALER` that choose no kind and are no mistake: an
+/// empty value, `off` and `none` (the title's own pick stands), `dlss`
+/// (DLSS is `VICTORY_DLSS=1`'s to choose, not this switch's).
+pub fn upscaler_not_chosen(spec: &str) -> bool {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "" | "off" | "none" | "dlss"
+    )
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -568,6 +585,34 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    #[test]
+    fn upscaler_names_parse() {
+        for (spec, kind) in [
+            ("6", Some(6)),
+            (" 7 ", Some(7)),
+            ("taau", Some(6)),
+            ("TAAU", Some(6)),
+            ("title", Some(6)),
+            ("fsr", Some(7)),
+            ("FidelityFX", Some(7)),
+            ("5", None),
+            ("off", None),
+            ("dlss", None),
+            ("", None),
+            ("bogus", None),
+        ] {
+            assert_eq!(parse_upscaler(spec), kind, "{spec:?}");
+        }
+        // Off, none and dlss choose nothing and are no mistake to report;
+        // anything else that is no kind is.
+        for spec in ["", " ", "off", "OFF", "none", "dlss"] {
+            assert!(upscaler_not_chosen(spec), "{spec:?}");
+        }
+        for spec in ["6", "7", "taau", "bogus", "5"] {
+            assert!(!upscaler_not_chosen(spec), "{spec:?}");
+        }
     }
 
     /// The calls and loads in the bytes compared are the ones the

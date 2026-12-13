@@ -2825,26 +2825,26 @@ impl<'a> Lower<'a> {
     /// runs, in a thread group that does not fill its waves, and for each half-wave on its
     /// own (half a sum is no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
-        const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
+        const WHERE: Why = "a wave sum of sixteen-bit floats where not every lane runs";
         let threads = self
             .s
             .threads
-            .ok_or("a wave sum of 16-bit floats outside compute")?;
+            .ok_or("a wave sum of sixteen-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
-            return Err("a wave sum of 16-bit floats in a wave that is not full");
+            return Err("a wave sum of sixteen-bit floats in a wave that is not full");
         }
         if self.local {
-            return Err("a wave sum of 16-bit floats in a half-wave");
+            return Err("a wave sum of sixteen-bit floats in a half-wave");
         }
         if self.paired {
             // shortcut: the balanced tree over both halves is not followed in pairs yet
-            return Err("a wave sum of 16-bit floats in paired halves");
+            return Err("a wave sum of sixteen-bit floats in paired halves");
         }
         // two host waves of 32 that exchange, or one host wave of 64 lanes
         let halves = match (&self.exchange, self.s.wave_size) {
             (Some((_, false, _)), _) => true,
             (None, Some(64)) if self.x.p.wave64 => false,
-            _ => return Err("a wave sum of 16-bit floats on these waves"),
+            _ => return Err("a wave sum of sixteen-bit floats on these waves"),
         };
         let every = if halves {
             self.all_lanes(self.cur_ir)
@@ -3303,7 +3303,7 @@ impl<'a> Lower<'a> {
         if self.s.inputs[id].half {
             // shortcut: 16-bit vertex inputs (the fetch routine's) are not
             // unpacked; pixel inputs are (`interp`).
-            return Val::Missing("a 16-bit input");
+            return Val::Missing("a sixteen-bit input");
         }
         self.load_any_input(id, col)
     }
@@ -8460,7 +8460,7 @@ impl<'a> Lower<'a> {
                     .s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("a 16-bit result outside a VGPR");
+                    return Err("a sixteen-bit result outside a VGPR");
                 };
                 let r = self.low_half(inst, reg, r);
                 int(self, r)
@@ -9032,7 +9032,7 @@ impl<'a> Lower<'a> {
                 4 => {}
                 5 => high = true,
                 6 => {}
-                _ => return Err("a byte select on a 16-bit operation"),
+                _ => return Err("a byte select on a sixteen-bit operation"),
             }
         }
         let x = match self.src0 {
@@ -9078,7 +9078,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let Some(Operand::Vector { reg, .. }) = v.dst else {
-            return Err("a 16-bit result outside a VGPR");
+            return Err("a sixteen-bit result outside a VGPR");
         };
         let mut high = dpp_rev::half_opsel(inst, v.opsel) >> 3 & 1 != 0;
         // SDWA: the word written, the other one kept (preserve) or zero
@@ -9093,7 +9093,7 @@ impl<'a> Lower<'a> {
                 (_, 3) if halves::on() => return Err("a reserved SDWA dst_unused"),
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
-                _ => return Err("an SDWA destination of a 16-bit operation"),
+                _ => return Err("an SDWA destination of a sixteen-bit operation"),
             }
         }
         let c = self.cur;
@@ -9322,7 +9322,7 @@ impl<'a> Lower<'a> {
         }
         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
             if v.clamp || v.omod != 0 {
-                return Err("modifiers on a 16-bit integer operation");
+                return Err("modifiers on a sixteen-bit integer operation");
             }
             // Toward zero, saturating at the 16-bit range (infinities
             // included); NaN gives 0. Clamped in f32 first, where every
@@ -9346,14 +9346,14 @@ impl<'a> Lower<'a> {
         }
         if matches!(name, "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16") {
             if v.clamp || v.omod != 0 {
-                return Err("modifiers on a 16-bit integer operation");
+                return Err("modifiers on a sixteen-bit integer operation");
             }
             let r = self.cvt_norm16(inst, name == "v_cvt_norm_i16_f16")?;
             return self.write_half(inst, r, guard);
         }
         // 16-bit integers: computed on the low halves, the low 16 bits kept.
         if v.clamp || v.omod != 0 || v.abs != 0 || v.neg != 0 {
-            return Err("modifiers on a 16-bit integer operation");
+            return Err("modifiers on a sixteen-bit integer operation");
         }
         let r = {
             let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
@@ -9516,7 +9516,7 @@ impl<'a> Lower<'a> {
             "add_f16" | "mul_f16" | "min_f16" | "max_f16" | "add_u16" | "sub_u16" | "add_i16"
             | "sub_i16" | "mul_lo_u16" | "lshlrev_b16" | "lshrrev_b16" | "ashrrev_i16"
             | "max_u16" | "min_u16" | "max_i16" | "min_i16" => 2,
-            _ => return Err("a packed 16-bit operation"),
+            _ => return Err("a packed sixteen-bit operation"),
         };
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
@@ -10330,7 +10330,7 @@ impl<'a> Lower<'a> {
             })
         };
         let x = match packing {
-            None if f16 || attribute.high => return Err("a 16-bit read of a 32-bit input"),
+            None if f16 || attribute.high => return Err("a sixteen-bit read of a 32-bit input"),
             None => {
                 let x = total(self, attribute.row, attribute.channel)?;
                 self.as_int(x)
@@ -10379,7 +10379,7 @@ impl<'a> Lower<'a> {
                     let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
                     self.s.m.bin(c, Bin::Or, lo, hi)
                 } else {
-                    return Err("32-bit interpolation of a 16-bit input");
+                    return Err("32-bit interpolation of a sixteen-bit input");
                 }
             }
         };
@@ -10697,7 +10697,7 @@ impl<'a> Lower<'a> {
             .iter()
             .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
         {
-            return Err("a 16-bit output the stage data does not mark");
+            return Err("a sixteen-bit output the stage data does not mark");
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {

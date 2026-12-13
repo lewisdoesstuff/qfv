@@ -12,6 +12,31 @@
 //! An explicit value always wins: `VICTORY_BACKEND=d3d12` keeps the D3D12
 //! host (and then `VICTORY_VK_HW_RT` is left alone), `VICTORY_VK_HW_RT=0`
 //! turns ray tracing off.
+//!
+//! The actiVIty bench kit (`BENCH_RUN_CODE`, `BENCH_DATA_DIR`,
+//! `BENCH_CONSOLE` or `BENCH_ENV` set: [`bench_mode`]) starts the title with
+//! switches of its own naming and no hands on the keyboard; [`compat`] maps
+//! them onto what this build reads, again only where the variable asked for
+//! is unset:
+//!
+//! - always: `VICTORY_RESOLUTION` is also `VICTORY_OUTPUT` when it is one of
+//!   the title's sizes, and `VICTORY_DEVICE_TYPE` (`series_s`, `series_x`)
+//!   is `VICTORY_CONSOLE`;
+//! - on Series S or in a bench run, `VICTORY_UPSCALER=off` (or empty, or no
+//!   kind) is the title's own upscaler (6): the title's pick on Series S is
+//!   FidelityFX, which draws black. A value that names a kind (`6`, `7`,
+//!   `taau`, `fsr`) or `dlss` is left as it is, and so is a missing one;
+//! - in a bench run only: `VICTORY_STATS=0` (no stats card in the shots),
+//!   `VICTORY_MNK=0` (no `bindings.ini` from the repository or
+//!   `%LOCALAPPDATA%` taking the keys: the stock stand-in pad, W/A/S/D,
+//!   I/J/K/L, Enter), `VICTORY_VK_EXIT_ON_LOST=1` (a lost device ends the
+//!   run instead of hanging it), and `VICTORY_AMBIENT=0.6` when ray tracing is
+//!   off (`VICTORY_VK_HW_RT=0`), so the shots are not black or magenta
+//!   there. `VICTORY_VK_KEPT_MIPS_MB` is left as it is: the kept textures'
+//!   cap is a VRAM budget, and a bench run keeps the 1536 MB default's
+//!   stability.
+
+use victory_loader::resolution::{parse_output, parse_upscaler};
 
 /// What to set in the environment, given what is set: `(name, value)` pairs
 /// for the variables that are unset. A build without the `vk` feature sets
@@ -36,8 +61,9 @@ pub fn missing(
 
 /// Exports the defaults of [`missing`] into this process's environment.
 /// Call it first thing in a command that runs the title (before any thread
-/// of ours reads the environment).
-pub fn export_defaults() {
+/// of ours reads the environment). `series_s`: the command line asks for the
+/// Series S console.
+pub fn export_defaults(series_s: bool) {
     let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let backend = get("VICTORY_BACKEND");
     let vk_hw_rt = get("VICTORY_VK_HW_RT");
@@ -66,11 +92,134 @@ pub fn export_defaults() {
             }
         }
     }
+    // The bench kit's names and defaults, last: they read what is set now.
+    for (k, v, why) in compat(&|k| std::env::var(k).ok(), series_s) {
+        // SAFETY: same single-threaded startup window as above.
+        unsafe { std::env::set_var(k, &v) };
+        println!("env            {k}={v} ({why})");
+    }
+}
+
+/// The variables a bench run is known by.
+pub const BENCH_VARS: [&str; 4] = [
+    "BENCH_RUN_CODE",
+    "BENCH_DATA_DIR",
+    "BENCH_CONSOLE",
+    "BENCH_ENV",
+];
+
+/// The environment as [`compat`] reads it.
+type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// A variable's value when it is set to something.
+fn value(get: Get, name: &str) -> Option<String> {
+    get(name)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether this is a bench run: one of [`BENCH_VARS`] is set to something.
+pub fn bench_mode(get: Get) -> bool {
+    BENCH_VARS.iter().any(|k| value(get, k).is_some())
+}
+
+/// `VICTORY_DEVICE_TYPE` (`series_s`, `Series-X`, ...) as a console name.
+fn device_type_console(get: Get) -> Option<&'static str> {
+    match value(get, "VICTORY_DEVICE_TYPE")?
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .as_str()
+    {
+        "series-s" => Some("series-s"),
+        "series-x" => Some("series-x"),
+        _ => None,
+    }
+}
+
+/// What the bench kit's names and defaults ask for, as `(variable, value,
+/// why)` for the variables that are unset (see the module's notes).
+/// `series_s_flag`: `--console series-s`; `VICTORY_CONSOLE` (or its alias,
+/// `VICTORY_DEVICE_TYPE`) wins over it, as in `run`.
+pub fn compat(get: Get, series_s_flag: bool) -> Vec<(&'static str, String, &'static str)> {
+    let mut out = Vec::new();
+    let bench = bench_mode(get);
+    let unset = |k: &str| value(get, k).is_none();
+
+    // The console: `VICTORY_DEVICE_TYPE` is `VICTORY_CONSOLE`.
+    let named = value(get, "VICTORY_CONSOLE");
+    let alias = named.is_none().then(|| device_type_console(get)).flatten();
+    if let Some(console) = alias {
+        out.push(("VICTORY_CONSOLE", console.to_owned(), "VICTORY_DEVICE_TYPE"));
+    }
+    let series_s = match named.as_deref().or(alias) {
+        Some("series-s") => true,
+        Some("series-x") => false,
+        _ => series_s_flag,
+    };
+
+    // The output size: `VICTORY_RESOLUTION` when it is one of the title's.
+    if unset("VICTORY_OUTPUT")
+        && let Some(spec) = value(get, "VICTORY_RESOLUTION")
+        && let Some((w, h)) = parse_output(&spec)
+    {
+        out.push(("VICTORY_OUTPUT", format!("{w}x{h}"), "VICTORY_RESOLUTION"));
+    }
+
+    // The upscaler: no kind named (`off`, empty, anything else but `dlss`)
+    // is the title's own where the title's pick would be FidelityFX (black).
+    // DLSS (`VICTORY_DLSS=1`) ignores this switch.
+    let dlss = value(get, "VICTORY_DLSS").is_some_and(|v| v == "1");
+    if (series_s || bench)
+        && !dlss
+        && let Some(raw) = get("VICTORY_UPSCALER")
+        && parse_upscaler(&raw).is_none()
+        && !raw.trim().eq_ignore_ascii_case("dlss")
+    {
+        out.push((
+            "VICTORY_UPSCALER",
+            "6".to_owned(),
+            "no upscaler named: the title's own, not FidelityFX",
+        ));
+    }
+
+    if bench {
+        for (k, v, why) in [
+            (
+                "VICTORY_STATS",
+                "0",
+                "bench run: no stats card in the shots",
+            ),
+            (
+                "VICTORY_MNK",
+                "0",
+                "bench run: the stock keys, no bindings.ini",
+            ),
+            (
+                "VICTORY_VK_EXIT_ON_LOST",
+                "1",
+                "bench run: a lost device ends the run",
+            ),
+        ] {
+            if unset(k) {
+                out.push((k, v.to_owned(), why));
+            }
+        }
+        // Without rays the stand-in light keeps the shots from going black.
+        let hw_rt = value(get, "VICTORY_VK_HW_RT").or_else(|| value(get, "VICTORY_HW_RT"));
+        if hw_rt.as_deref() == Some("0") && unset("VICTORY_AMBIENT") {
+            out.push((
+                "VICTORY_AMBIENT",
+                "0.6".to_owned(),
+                "bench run without ray tracing",
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::missing;
+    use super::*;
 
     #[test]
     fn a_bare_run_gets_vulkan_with_ray_tracing() {
@@ -98,5 +247,302 @@ mod tests {
     #[test]
     fn without_the_vk_feature_nothing_is_set() {
         assert_eq!(missing(false, None, None), vec![]);
+    }
+
+    /// What `compat` gives for an environment of `vars` (name, value), as
+    /// (name, value) pairs.
+    fn asks(vars: &[(&str, &str)], series_s: bool) -> Vec<(&'static str, String)> {
+        let env: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        compat(&|k| env.get(k).cloned(), series_s)
+            .into_iter()
+            .map(|(k, v, _)| (k, v))
+            .collect()
+    }
+
+    fn has(asked: &[(&'static str, String)], name: &str) -> Option<String> {
+        asked
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn is_bench(vars: &[(&str, &str)]) -> bool {
+        let env: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        bench_mode(&|k| env.get(k).cloned())
+    }
+
+    #[test]
+    fn a_plain_run_changes_nothing() {
+        assert_eq!(asks(&[], false), vec![]);
+        assert_eq!(
+            asks(
+                &[("VICTORY_VK_HW_RT", "0"), ("VICTORY_UPSCALER", "off")],
+                false
+            ),
+            vec![],
+            "off on Series X outside a bench run stays as the title's own pick"
+        );
+    }
+
+    #[test]
+    fn any_of_the_bench_variables_is_a_bench_run() {
+        for k in BENCH_VARS {
+            assert!(is_bench(&[(k, "x")]), "{k}");
+            assert!(!is_bench(&[(k, "")]), "{k} empty");
+            assert!(!is_bench(&[(k, "  ")]), "{k} blank");
+        }
+        assert!(!is_bench(&[("VICTORY_STATS", "0")]));
+        assert!(!is_bench(&[]));
+    }
+
+    #[test]
+    fn the_resolution_is_the_output_in_every_run() {
+        for size in [
+            "1280x720",
+            "1664x936",
+            "1920x1080",
+            "2560x1440",
+            "3840x2160",
+        ] {
+            let asked = asks(&[("VICTORY_RESOLUTION", size)], false);
+            assert_eq!(has(&asked, "VICTORY_OUTPUT").as_deref(), Some(size));
+        }
+        let asked = asks(&[("VICTORY_RESOLUTION", " 1920X1080 ")], false);
+        assert_eq!(has(&asked, "VICTORY_OUTPUT").as_deref(), Some("1920x1080"));
+        // A size the title has no mode for is not passed on.
+        assert_eq!(
+            has(
+                &asks(&[("VICTORY_RESOLUTION", "1600x900")], true),
+                "VICTORY_OUTPUT"
+            ),
+            None
+        );
+        assert_eq!(
+            has(
+                &asks(&[("VICTORY_RESOLUTION", "big")], false),
+                "VICTORY_OUTPUT"
+            ),
+            None
+        );
+        // An output of its own wins (a blank one does not).
+        let asked = asks(
+            &[
+                ("VICTORY_RESOLUTION", "1920x1080"),
+                ("VICTORY_OUTPUT", "2560x1440"),
+            ],
+            false,
+        );
+        assert_eq!(has(&asked, "VICTORY_OUTPUT"), None);
+        let asked = asks(
+            &[("VICTORY_RESOLUTION", "1920x1080"), ("VICTORY_OUTPUT", " ")],
+            false,
+        );
+        assert_eq!(has(&asked, "VICTORY_OUTPUT").as_deref(), Some("1920x1080"));
+    }
+
+    #[test]
+    fn no_upscaler_on_series_s_or_in_a_bench_run_is_the_titles_own() {
+        for off in ["off", "OFF", "", "  ", "none", "garbage", "5"] {
+            // `--console series-s`
+            let asked = asks(&[("VICTORY_UPSCALER", off)], true);
+            assert_eq!(
+                has(&asked, "VICTORY_UPSCALER").as_deref(),
+                Some("6"),
+                "{off:?}"
+            );
+            // A bench run on either console
+            let asked = asks(&[("VICTORY_UPSCALER", off), ("BENCH_DATA_DIR", "d")], false);
+            assert_eq!(
+                has(&asked, "VICTORY_UPSCALER").as_deref(),
+                Some("6"),
+                "{off:?}"
+            );
+            // Series X outside a bench run: the title picks 6 itself.
+            let asked = asks(&[("VICTORY_UPSCALER", off)], false);
+            assert_eq!(has(&asked, "VICTORY_UPSCALER"), None, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_upscaler_is_left_alone() {
+        for kind in [
+            "6", "7", "taau", "TAAU", "fsr", "FSR", "dlss", "DLSS", " 7 ",
+        ] {
+            let asked = asks(&[("VICTORY_UPSCALER", kind), ("BENCH_ENV", "A=1")], true);
+            assert_eq!(has(&asked, "VICTORY_UPSCALER"), None, "{kind:?}");
+        }
+        // Not set at all: the title's pick stands, as before.
+        assert_eq!(
+            has(&asks(&[("BENCH_ENV", "A=1")], true), "VICTORY_UPSCALER"),
+            None
+        );
+        // With DLSS the switch is ignored by the run anyway.
+        let asked = asks(&[("VICTORY_UPSCALER", "off"), ("VICTORY_DLSS", "1")], true);
+        assert_eq!(has(&asked, "VICTORY_UPSCALER"), None);
+        let asked = asks(&[("VICTORY_UPSCALER", "off"), ("VICTORY_DLSS", "0")], true);
+        assert_eq!(has(&asked, "VICTORY_UPSCALER").as_deref(), Some("6"));
+    }
+
+    #[test]
+    fn the_console_of_the_environment_wins_over_the_flag() {
+        let off = ("VICTORY_UPSCALER", "off");
+        // `VICTORY_CONSOLE=series-x` beats `--console series-s`, as in `run`.
+        let asked = asks(&[off, ("VICTORY_CONSOLE", "series-x")], true);
+        assert_eq!(has(&asked, "VICTORY_UPSCALER"), None);
+        let asked = asks(&[off, ("VICTORY_CONSOLE", "series-s")], false);
+        assert_eq!(has(&asked, "VICTORY_UPSCALER").as_deref(), Some("6"));
+        // The kit's `VICTORY_DEVICE_TYPE` names the console when nothing else does.
+        for (device, console) in [
+            ("series_s", "series-s"),
+            ("Series-S", "series-s"),
+            ("series_x", "series-x"),
+        ] {
+            let asked = asks(&[("VICTORY_DEVICE_TYPE", device)], false);
+            assert_eq!(
+                has(&asked, "VICTORY_CONSOLE").as_deref(),
+                Some(console),
+                "{device}"
+            );
+        }
+        let asked = asks(&[off, ("VICTORY_DEVICE_TYPE", "series_s")], false);
+        assert_eq!(has(&asked, "VICTORY_UPSCALER").as_deref(), Some("6"));
+        let asked = asks(
+            &[
+                ("VICTORY_DEVICE_TYPE", "series_s"),
+                ("VICTORY_CONSOLE", "series-x"),
+            ],
+            false,
+        );
+        assert_eq!(has(&asked, "VICTORY_CONSOLE"), None);
+        assert_eq!(
+            has(
+                &asks(&[("VICTORY_DEVICE_TYPE", "xbox")], false),
+                "VICTORY_CONSOLE"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_bench_run_gets_its_defaults() {
+        for k in BENCH_VARS {
+            let asked = asks(&[(k, "x")], false);
+            assert_eq!(has(&asked, "VICTORY_STATS").as_deref(), Some("0"), "{k}");
+            assert_eq!(has(&asked, "VICTORY_MNK").as_deref(), Some("0"), "{k}");
+            assert_eq!(
+                has(&asked, "VICTORY_VK_EXIT_ON_LOST").as_deref(),
+                Some("1"),
+                "{k}"
+            );
+            // Ray tracing is on (unset is on): no stand-in light.
+            assert_eq!(has(&asked, "VICTORY_AMBIENT"), None, "{k}");
+        }
+        // Without a bench variable none of them is set.
+        let asked = asks(&[("VICTORY_VK_HW_RT", "0")], false);
+        for k in [
+            "VICTORY_STATS",
+            "VICTORY_MNK",
+            "VICTORY_VK_EXIT_ON_LOST",
+            "VICTORY_AMBIENT",
+        ] {
+            assert_eq!(has(&asked, k), None, "{k}");
+        }
+    }
+
+    #[test]
+    fn explicit_values_beat_the_bench_defaults() {
+        let asked = asks(
+            &[
+                ("BENCH_RUN_CODE", "ab12"),
+                ("VICTORY_STATS", "3"),
+                ("VICTORY_MNK", "1"),
+                ("VICTORY_VK_EXIT_ON_LOST", "0"),
+                ("VICTORY_VK_HW_RT", "0"),
+                ("VICTORY_AMBIENT", "floor:0.3"),
+            ],
+            false,
+        );
+        assert_eq!(asked, vec![]);
+        // A blank value is unset.
+        let asked = asks(&[("BENCH_RUN_CODE", "ab12"), ("VICTORY_STATS", " ")], false);
+        assert_eq!(has(&asked, "VICTORY_STATS").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn the_stand_in_light_is_for_the_ray_tracing_off_pass() {
+        // `VICTORY_VK_HW_RT=0`, or the kit's `VICTORY_HW_RT=0` (aliased to it).
+        for vars in [
+            [("BENCH_ENV", "VICTORY_HW_RT=0"), ("VICTORY_HW_RT", "0")],
+            [("BENCH_CONSOLE", "series-s"), ("VICTORY_VK_HW_RT", "0")],
+        ] {
+            let asked = asks(&vars, false);
+            assert_eq!(
+                has(&asked, "VICTORY_AMBIENT").as_deref(),
+                Some("0.6"),
+                "{vars:?}"
+            );
+        }
+        // On, or anything but 0: no light of ours.
+        for on in ["1", "on", "true"] {
+            let asked = asks(&[("BENCH_RUN_CODE", "x"), ("VICTORY_VK_HW_RT", on)], false);
+            assert_eq!(has(&asked, "VICTORY_AMBIENT"), None, "{on}");
+        }
+        // The vk variable wins over the alias, as in `vkrt::requested`.
+        let asked = asks(
+            &[
+                ("BENCH_RUN_CODE", "x"),
+                ("VICTORY_VK_HW_RT", "1"),
+                ("VICTORY_HW_RT", "0"),
+            ],
+            false,
+        );
+        assert_eq!(has(&asked, "VICTORY_AMBIENT"), None);
+    }
+
+    #[test]
+    fn the_kept_mips_cap_is_never_touched() {
+        let asked = asks(&[("BENCH_RUN_CODE", "x"), ("VICTORY_VK_HW_RT", "0")], true);
+        assert!(
+            asked.iter().all(|(k, _)| !k.contains("KEPT_MIPS")),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn what_a_bench_run_prints_is_not_a_shortcut_to_the_kits_check() {
+        // fair/cuts.json reads the log for these words.
+        let asked = compat(
+            &|k| match k {
+                "BENCH_RUN_CODE" => Some("x".to_owned()),
+                "VICTORY_VK_HW_RT" => Some("0".to_owned()),
+                "VICTORY_UPSCALER" => Some("off".to_owned()),
+                "VICTORY_RESOLUTION" => Some("1920x1080".to_owned()),
+                "VICTORY_DEVICE_TYPE" => Some("series_s".to_owned()),
+                _ => None,
+            },
+            false,
+        );
+        assert!(asked.len() >= 6);
+        for (k, v, why) in asked {
+            let line = format!("env            {k}={v} ({why})").to_ascii_lowercase();
+            for bad in [
+                "strips",
+                "leave_out",
+                "left out of",
+                "16-bit",
+                "native 16",
+                "shader_opt=",
+                "no dof",
+                "half precision",
+            ] {
+                assert!(!line.contains(bad), "{line}");
+            }
+        }
     }
 }

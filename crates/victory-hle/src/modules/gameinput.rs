@@ -1870,6 +1870,30 @@ mod tests {
         }
     }
 
+    /// `VICTORY_MNK=0` (what a bench run sets) leaves no `bindings.ini` in
+    /// use, and the stand-in pad is then the stock one: W/A/S/D the left
+    /// stick, I/J/K/L the right, Enter the A button. (A bench run's keys
+    /// are read from the keyboard like these.)
+    #[test]
+    fn the_stock_stand_in_pad_is_wasd_ijkl_and_enter() {
+        // No mouse look, no bindings: not even under a bench route (`auto`).
+        assert!(!mouse::mnk_wanted(mouse::mnk_mode(Some("0")), false));
+        assert!(!mouse::mnk_wanted(mouse::mnk_mode(Some("off")), true));
+        let pad = fallback(&[key(b'W'), key(b'D'), key(0x0D)]);
+        assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0));
+        assert_eq!(pad.buttons, A);
+        let pad = fallback(&[key(b'S'), key(b'A')]);
+        assert_eq!((pad.left_x, pad.left_y), (-1.0, -1.0));
+        // I up, K down, J left, L right on the right stick (the camera).
+        let pad = fallback(&[key(b'I'), key(b'L')]);
+        assert_eq!((pad.right_x, pad.right_y), (1.0, 1.0));
+        let pad = fallback(&[key(b'K'), key(b'J')]);
+        assert_eq!((pad.right_x, pad.right_y), (-1.0, -1.0));
+        // Opposite keys cancel; no key is a centred pad.
+        assert_eq!(fallback(&[key(b'W'), key(b'S')]).left_y, 0.0);
+        assert_eq!(fallback(&[]), PadState::default());
+    }
+
     fn slot<F: Copy, T>(object: *const T, offset: usize) -> F {
         // SAFETY: our objects start with their table, which has the slot.
         let f = unsafe { *(*(object as *const *const *const ())).add(offset / 8) };

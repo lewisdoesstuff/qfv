@@ -9,6 +9,7 @@ mod inspect;
 #[cfg(windows)]
 mod replay;
 mod run;
+mod settings_ini;
 mod shader;
 mod shader_rank;
 mod translate;
@@ -302,7 +303,14 @@ fn main() -> Result<()> {
         cli.command,
         Command::Run { .. } | Command::Replay { .. } | Command::Warm { .. }
     ) {
-        vk_env::export_defaults();
+        let series_s = matches!(
+            cli.command,
+            Command::Run {
+                console: Console::SeriesS,
+                ..
+            }
+        );
+        vk_env::export_defaults(series_s);
     }
     match cli.command {
         Command::Inspect {
@@ -338,7 +346,7 @@ fn main() -> Result<()> {
             if vk && warm.is_some() {
                 // The same defaults a run has (the backend, hardware RT),
                 // before anything reads them: they are part of the key.
-                vk_env::export_defaults();
+                vk_env::export_defaults(false);
             }
             // `--host-lanes MIN-MAX`: the most lanes a host wave has
             if let Some(max) = host_lanes
