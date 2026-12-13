@@ -44,6 +44,7 @@ pub mod rv_ring;
 mod test_shaders;
 pub mod twin_copy;
 pub mod w22a;
+pub mod w35;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -2192,6 +2193,7 @@ const MAX_VIEWS: usize = 32;
 const MAX_WORDS: usize = 64;
 /// The push block (Vulkan's guaranteed `maxPushConstantsSize`).
 const PUSH_BLOCK: usize = 256;
+const _: () = assert!(PUSH_BLOCK <= w35::MEMO_BYTES);
 
 /// One stage's root arguments as the title set them (raw words; laid out by
 /// the bound pipeline at draw time).
@@ -2403,6 +2405,9 @@ struct Shadow {
     /// Whose push block the command buffer's push constants hold (they are
     /// one block for every bind point).
     push_owner: Option<usize>,
+    /// Wave 35: the block and layout of the last push block this command
+    /// buffer was given (trusted only while `push_owner` is set).
+    push_memo: w35::PushMemo,
     /// The layout the heaps were last bound for, per bind point.
     heap_layout: [Option<vk::PipelineLayout>; 2],
     /// The device address bound as descriptor buffer 2 (the arena's set-2
@@ -2434,6 +2439,7 @@ impl Shadow {
             pipe_dirty: [true; 2],
             args_dirty: [true; 2],
             push_owner: None,
+            push_memo: w35::PushMemo::default(),
             heap_layout: [None; 2],
             rv_buf: None,
             rv_bound: [None; 2],
@@ -2448,6 +2454,7 @@ impl Shadow {
         self.pipe_dirty = [true; 2];
         self.args_dirty = [true; 2];
         self.push_owner = None;
+        self.push_memo.forget();
         self.heap_layout = [None; 2];
         self.rv_buf = None;
         self.rv_bound = [None; 2];
@@ -2909,6 +2916,8 @@ pub struct Recorder {
     w30: bool,
     /// Wave 30: this recording's [`W30_COUNTS`], added at drop.
     w30_counts: [u64; W30_N],
+    /// Wave 35: this recording's [`w35::COUNTS`], added at drop.
+    w35_counts: [u64; w35::N],
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
     /// Wave 17B: a list of the title's compute queue ([`Recorder::begin_on`]
@@ -3064,6 +3073,12 @@ impl Drop for Recorder {
                 c.fetch_add(n, Ordering::Relaxed);
             }
         }
+        // Wave 35: one add a recording.
+        for (c, &n) in w35::COUNTS.iter().zip(&self.w35_counts) {
+            if n != 0 {
+                c.fetch_add(n, Ordering::Relaxed);
+            }
+        }
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
         if let Some(mut a) = self.arena.take() {
@@ -3210,6 +3225,7 @@ impl Recorder {
             w28a_counts: [0; W28A_N],
             w30: crate::shader::layout::w30_bda_roots() != 0 && heaps.root_views.sink != 0,
             w30_counts: [0; W30_N],
+            w35_counts: [0; w35::N],
             fail: None,
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
@@ -4088,6 +4104,23 @@ impl Recorder {
                 put_rooms(&mut block[..size], part, sp, self.rv_limit, sink);
             }
         }
+        // Wave 35: the command buffer holds this bind point's block with
+        // these bytes under this layout already (pushed before a pipeline
+        // change that moved nothing): no push ([`w35`]).
+        let w35_on = w35::on();
+        if w35::push_skip(
+            w35_on,
+            self.st.push_owner,
+            b,
+            &self.st.push_memo,
+            p.layout,
+            &block[..size],
+        ) {
+            self.st.args_dirty[b] = false;
+            self.st.push_owner = Some(b);
+            self.w35_counts[w35::PUSH_SKIPPED] += 1;
+            return;
+        }
         // SAFETY: recording; `p.layout` has one `ALL` range of at least
         // `p.push_bytes` bytes (Layouts::for_push_bytes).
         unsafe {
@@ -4099,9 +4132,11 @@ impl Recorder {
                 &block[..size],
             )
         };
+        w35::pushed(w35_on, &mut self.st.push_memo, p.layout, &block[..size]);
         self.st.args_dirty[b] = false;
         self.st.push_owner = Some(b);
         self.w30_counts[W30_VK_CMDS] += 1;
+        self.w35_counts[w35::PUSHED] += 1;
     }
 
     /// Everything a draw needs on the command buffer: the pass, pipeline,

@@ -136,6 +136,12 @@ fn sync_switches() {
         if let Some(b) = *CONSOLE_FLUSH.get_or_init(|| bit("VICTORY_VK_CONSOLE_FLUSH")) {
             victory_vk::sync::set_console_flush(on(b));
         }
+        // Wave 35: victory-vk's push blocks (read per push block); the
+        // descriptor sync's half reads the same switch with `toggled!`.
+        static W35: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(b) = *W35.get_or_init(|| bit("VICTORY_VK_W35_OPT")) {
+            victory_vk::list::w35::set_on(on(b));
+        }
     }
 }
 

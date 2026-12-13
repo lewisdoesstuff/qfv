@@ -85,6 +85,11 @@ mod slot_audit;
 #[path = "vkdesc_w31.rs"]
 pub(crate) mod w31;
 
+/// Wave 35: constant views and lasting nulls without the full path
+/// (`VICTORY_VK_W35_OPT`).
+#[path = "vkdesc_w35.rs"]
+pub(crate) mod w35;
+
 /// B4's 10 s line and CHECK pass (nothing with the card path off), and
 /// T3.1's (nothing with `VICTORY_VK_BINDLESS_VIEWS` off).
 pub(crate) fn gpu_log_10s() {
@@ -1264,6 +1269,12 @@ pub(crate) fn sync_page_fast(
     if xlat2 && !victory_vk::addr::epoch::on() {
         victory_vk::addr::epoch::enable();
     }
+    // Wave 35: constant views written where they are decoded, lasting nulls
+    // kept by XLAT-2 ([`w35`]); off: as before. Its lasting nulls stay out
+    // of the way of XLAT-2's checker.
+    let w35_on = xlat_ok && xlat2 && w35::on();
+    let w35_nulls = w35_on && xlat2_check_every() == 0;
+    let mut w35c = [0u64; w35::N];
     // T3.1: kind-0 records the view table holds are skipped (one flag with
     // t251's binding); the table's queued work and remaps first.
     let vt_skip = !samplers && is_claimed && bindless::skip_kind0();
@@ -1527,8 +1538,18 @@ pub(crate) fn sync_page_fast(
             if (before_raw == code(NullKind::Uniform) || before_raw == 0)
                 && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
                 && size > 0
-                && let Some((card_addr, class)) =
+                && let Some((card_addr, class)) = if w35_on {
+                    // Wave 35: a home-less address answered per thread.
+                    w35::resolve(
+                        b,
+                        snap.as_deref_mut(),
+                        address,
+                        u64::from(size),
+                        &mut w35c[w35::NEG_HITS],
+                    )
+                } else {
                     resolve_with(b, snap.as_deref_mut(), address, u64::from(size))
+                }
                 && class != victory_mem::Class::Section
                 && b.heap
                     .write_cbv_ssbo_inline(index as u32, card_addr, u64::from(size))
@@ -1551,6 +1572,26 @@ pub(crate) fn sync_page_fast(
             m.hit(P_UNCLAIMED);
             continue;
         }
+        // Wave 35: a constant view the inline path did not take is written
+        // here as the full path writes it (`w35::cbv_slot`), without XLAT-2's
+        // hashed table (its ring addresses come back in other words).
+        if w35_on
+            && (index as u32) < b.heap.slots
+            && let Some((address, size)) = crate::descriptor::constant_addr_size(words)
+        {
+            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
+            let (after, wrote) = w35::cbv_slot(&mut ops, index as u32, before_raw, address, size);
+            meta.kind.store(after, std::sync::atomic::Ordering::Release);
+            w35c[w35::NEG_HITS] += ops.neg_hits;
+            w35c[w35::CBV_FAST] += 1;
+            if !wrote {
+                w35c[w35::CBV_NULL] += 1;
+            }
+            meta.seen.store(fp, Relaxed);
+            m.hit(P_SLOW_CBV);
+            continue;
+        }
         let xkey = (xlat_ok && words[0] == crate::descriptor::VIEW_TAG)
             .then(|| crate::descriptor::record_key(words));
         // XLAT-2: where the record's translation is kept; a hit the checker
@@ -1560,6 +1601,24 @@ pub(crate) fn sync_page_fast(
         } else {
             None
         };
+        // Wave 35: a lasting null kept for this entry, while the record
+        // still names its view: written as the full path writes it
+        // (`w35::null_slot`).
+        if w35_nulls
+            && let (Some(key), Some(at @ xlat2::At::Dense(_))) = (xkey, x2at)
+            && (index as u32) < b.heap.slots
+            && let Ok(n) = XLAT2.lookup::<w35::NullXlat>(at, key, w35::null_valid)
+            && crate::descriptor::record_still_names(words)
+        {
+            let before_raw = meta.kind.load(std::sync::atomic::Ordering::Acquire);
+            let mut ops = w35::BackendOps::new(b, snap.as_deref_mut());
+            let after = w35::null_slot(&mut ops, index as u32, before_raw, n.kind);
+            meta.kind.store(after, std::sync::atomic::Ordering::Release);
+            w35c[w35::NULL_FAST] += 1;
+            meta.seen.store(fp, Relaxed);
+            m.hit(P_NULL);
+            continue;
+        }
         let mut checking: Option<Xlat> = None;
         let mut checking_tex: Option<TexXlat> = None;
         // Texture views are kept for view table entries only (a placed
@@ -1721,6 +1780,13 @@ pub(crate) fn sync_page_fast(
             }
             v
         };
+        // Wave 35: a lasting null of a view table entry, kept below.
+        let w35_null = if w35_nulls && matches!(x2at, Some(xlat2::At::Dense(_))) {
+            view.as_ref().and_then(w35::lasting_null)
+        } else {
+            None
+        };
+        let w35_no_view = view.is_none();
         let look_ns = t_look.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
         let t_viewed = if cyc_on { st(S_SLOW_VIEW, t_slow) } else { 0 };
         let mut t_written = 0u64;
@@ -1798,6 +1864,21 @@ pub(crate) fn sync_page_fast(
                 });
                 xlat_fills += 1;
             }
+            // Wave 35: the full path's nulls of view records; a lasting one
+            // is kept in its entry's XLAT-2 line while the record still
+            // names its view.
+            if w35_on && bucket == 3 {
+                if let (Some(kind), Some(at)) = (w35_null, x2at)
+                    && crate::descriptor::record_still_names(words)
+                    && XLAT2.put(at, key, w35::NULL_VER, &w35::NullXlat { kind })
+                {
+                    w35c[w35::NULL_FILLS] += 1;
+                } else if w35_no_view {
+                    w35c[w35::NULL_NOVIEW] += 1;
+                } else if w35_null.is_none() {
+                    w35c[w35::NULL_OTHER] += 1;
+                }
+            }
         } else {
             bucket = write_view(b, index as u32, view, snap.as_deref_mut());
             if cyc_on {
@@ -1839,6 +1920,7 @@ pub(crate) fn sync_page_fast(
         XLAT_COUNTS[1].fetch_add(xlat_fills, Relaxed);
     }
     flush_meters(&m);
+    w35::add(&w35c);
     if chg_n != 0 {
         count(RAW_SLOTS, chg_n);
     }

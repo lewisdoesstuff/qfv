@@ -1821,10 +1821,16 @@ fn run(sh: &Shared, job: Job) {
             // Main 12-03 (run 1185): title threads waited 1-3.4 s per
             // compute pipeline at the world load; the driver's part.
             if ms >= 300 {
+                // Wave 35: which program (its SPIR-V's hash: the same hash
+                // again later is the same program made again, a new one a
+                // new variant) and the layout it was made with.
                 tracing::warn!(
                     ticket = j.ticket,
                     ms,
                     spirv_words = j.spirv.words.len(),
+                    spirv_hash = %spirv_short(&j.spirv),
+                    wave = j.spirv.wave_size,
+                    push_bytes = j.push_bytes,
                     "vk: a compute pipeline took long to make (driver)"
                 );
             }
@@ -1835,6 +1841,9 @@ fn run(sh: &Shared, job: Job) {
         }
         Job::Graphics(j) => {
             let guard = GfxActiveGuard(sh);
+            // Wave 35: a graphics pipeline the title waits for over half a
+            // second is said with its key ([`say_slow_gfx`]).
+            let t0 = std::time::Instant::now();
             // Fast path (mirrors DXVK / vkd3d-proton): if monolithic is forced
             // (e.g. `warm --vk`) or `VkPipelineCache` already has a monolithic
             // hit (`FAIL_ON_PIPELINE_COMPILE_REQUIRED`), skip GPL libraries and
@@ -1850,16 +1859,20 @@ fn run(sh: &Shared, job: Job) {
             match mono {
                 Ok(Some(p)) => {
                     sh.mono_hits.fetch_add(1, Ordering::Relaxed);
+                    say_slow_gfx(&j, t0, "monolithic");
                     sh.publish_live(j.ticket, p, Some(RecreateSpec::MonolithicGfx(j)));
                     return;
                 }
                 Err(e) if force_monolithic() || !sh.gpl => {
+                    say_slow_gfx(&j, t0, "monolithic-failed");
                     sh.publish(j.ticket, Err(e));
                     return;
                 }
                 Ok(None) | Err(_) => {}
             }
-            match build_graphics(sh, &j) {
+            let built = build_graphics(sh, &j);
+            say_slow_gfx(&j, t0, if built.is_ok() { "libraries" } else { "failed" });
+            match built {
                 Ok((fast, libs)) => {
                     sh.publish(j.ticket, Ok(fast));
                     sh.handoff_to_opt(
@@ -1903,6 +1916,62 @@ fn run(sh: &Shared, job: Job) {
         }
     }
 }
+
+/// Wave 35: a program's [`spirv_hash`] as the slow-compile warnings name it
+/// (its first 8 bytes in hex; only made on those).
+fn spirv_short(spirv: &Spirv) -> String {
+    spirv_hash(spirv)[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Wave 35: a graphics job that took at least [`SLOW_GFX_MS`] from its start
+/// to its pipeline (`path`: how it was made) is said with its stages'
+/// program hashes, their SPIR-V hashes and its whole key's hash, so a slow
+/// compile in the middle of a run reads as a new variant (new hashes) or a
+/// key made again (hashes seen before).
+fn say_slow_gfx(j: &GfxJob, t0: std::time::Instant, path: &str) {
+    let ms = t0.elapsed().as_millis();
+    if ms < SLOW_GFX_MS {
+        return;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut k = std::collections::hash_map::DefaultHasher::new();
+    j.key.hash(&mut k);
+    let stages: Vec<String> = j
+        .key
+        .stages
+        .iter()
+        .map(|(s, h)| {
+            let short: String = h[..8].iter().map(|b| format!("{b:02x}")).collect();
+            format!("{s:?}:{short}")
+        })
+        .collect();
+    let spirv: Vec<String> = j
+        .programs
+        .iter()
+        .map(|(s, p)| format!("{s:?}:{}", spirv_short(p)))
+        .collect();
+    tracing::warn!(
+        ticket = j.ticket,
+        ms,
+        path,
+        key_hash = %format_args!("{:016x}", k.finish()),
+        stages = %stages.join(" "),
+        spirv = %spirv.join(" "),
+        colors = ?j.key.color_formats,
+        depth = ?j.key.depth_format,
+        samples = j.key.samples.as_raw(),
+        topology = ?j.key.topology_class,
+        vertex_attrs = j.key.vertex_input.len(),
+        rect_list = j.key.rect_list,
+        "vk: a graphics pipeline took long to make (driver)"
+    );
+}
+
+/// [`say_slow_gfx`]'s threshold.
+const SLOW_GFX_MS: u128 = 500;
 
 /// Shader modules made for one pipeline, destroyed when it is made.
 struct Modules<'a> {

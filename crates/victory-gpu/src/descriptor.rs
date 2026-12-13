@@ -1204,6 +1204,11 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 if let Some(line) = crate::vkdesc::w31::line() {
                     tracing::info!("vk w31 desc (10 s) {line}");
                 }
+                // Wave 35: constant views and lasting nulls off the full
+                // path, and the recorders' push blocks left out.
+                if let Some(line) = crate::vkdesc::w35::line() {
+                    tracing::info!("vk w35 (10 s) {line}");
+                }
                 // Wave 28A: the recorders' set-2 records (summed at each
                 // recording's end) and the stage binds that took the plan.
                 {
