@@ -347,6 +347,18 @@ pub(crate) fn log_now() {
         visible_resolved = n.visible_resolved,
         "vk values, indirect and queries (per 600 frames)"
     );
+    if super::mesh_audit::on() {
+        let (audited, hits, pipelines, st_ds) = super::mesh_audit::totals();
+        tracing::info!(
+            audited,
+            hits,
+            pipelines,
+            st_ds,
+            not_st_ds = pipelines - st_ds,
+            "vk mesh_yz_audit totals: indirect mesh calls audited, calls with X>0 and Y or Z = 0, \
+             their pipelines (VICTORY_VK_MESH_YZ_AUDIT)"
+        );
+    }
 }
 
 // ---- pure helpers ---------------------------------------------------------
@@ -626,17 +638,19 @@ fn mesh_direct_on() -> bool {
 }
 
 /// The draw kinds that may skip the clamp and read the title's records in
-/// place. `DispatchMesh` only when `mesh_direct` ([`mesh_direct_on`]) and
-/// not `yz_fix` (the pipeline has an `ST_DS_…` stage,
-/// [`crate::pipeline::mesh_yz_fix`]): the console's mesh arguments are X
-/// only (Y and Z are ignored there; terrain's `CS_CalcChunkOffsets` writes
-/// `(X, 0, 0, 0)` for `ST_DS_TerrainTransform`), and Vulkan runs X·Y·Z
-/// groups, so a direct call of those runs none. The clamp writes Y = Z = 1.
+/// place. `DispatchMesh` only when `mesh_direct` ([`mesh_direct_on`]), not
+/// `yz_fix` (the pipeline has an `ST_DS_…` stage,
+/// [`crate::pipeline::mesh_yz_fix`]) and not `audit`
+/// ([`super::mesh_audit`]: every mesh call is clamped and audited): the
+/// console's mesh arguments are X only (Y and Z are ignored there; terrain's
+/// `CS_CalcChunkOffsets` writes `(X, 0, 0, 0)` for `ST_DS_TerrainTransform`),
+/// and Vulkan runs X·Y·Z groups, so a direct call of those runs none. The
+/// clamp writes Y = Z = 1.
 #[inline]
-fn direct_draw_kind(kind: Indirect, yz_fix: bool, mesh_direct: bool) -> bool {
+fn direct_draw_kind(kind: Indirect, yz_fix: bool, mesh_direct: bool, audit: bool) -> bool {
     match kind {
         Indirect::Draw | Indirect::DrawIndexed => true,
-        Indirect::DispatchMesh => mesh_direct && !yz_fix,
+        Indirect::DispatchMesh => mesh_direct && !yz_fix && !audit,
         Indirect::Dispatch | Indirect::DispatchSingle => false,
     }
 }
@@ -673,13 +687,16 @@ impl Call {
 
     /// The recorder's call. `yz_fix`: an indirect mesh call whose records
     /// are X only (an `ST_DS_…` pipeline, [`crate::pipeline::mesh_yz_fix`]):
-    /// clamped (Y = Z = 1), never direct.
-    pub(super) fn record(self, rec: &mut Recorder, yz_fix: bool) {
+    /// clamped (Y = Z = 1), never direct. `audit`: a mesh call's tag under
+    /// `VICTORY_VK_MESH_YZ_AUDIT` ([`super::mesh_audit`]): clamped and
+    /// audited, never direct.
+    pub(super) fn record(self, rec: &mut Recorder, yz_fix: bool, audit: Option<u64>) {
         let direct_draw = direct_indirect_draws()
             && direct_draw_kind(
                 self.kind,
                 yz_fix,
                 self.kind == Indirect::DispatchMesh && mesh_direct_on(),
+                audit.is_some(),
             );
         let direct_disp = direct_indirect_dispatch()
             && matches!(self.kind, Indirect::Dispatch | Indirect::DispatchSingle)
@@ -700,13 +717,14 @@ impl Call {
             // touch what the clamp reads (an inline clamp costs a barrier).
             let clear = rec.title_range_clear(self.title_args)
                 && self.title_count.is_none_or(|c| rec.title_range_clear(c));
-            rec.indirect(
+            rec.indirect_audited(
                 self.kind,
                 self.args,
                 self.stride,
                 self.max,
                 self.count_at,
                 clear,
+                audit,
             );
         }
     }
@@ -987,7 +1005,7 @@ impl Side {
         match kind {
             Indirect::Dispatch | Indirect::DispatchSingle => {
                 super::count(super::C::Dispatches, 1);
-                self.dispatch_as(|rec| call.record(rec, false));
+                self.dispatch_as(|rec| call.record(rec, false, None));
             }
             _ => self.draw(Draw::Indirect(call)),
         }
@@ -1856,21 +1874,22 @@ mod tests {
     // mesh call is clamped, as in 295ac0f99. Draws are direct and dispatches never (here) either way.
     #[test]
     fn vk_cpu_mesh_indirect_takes_the_direct_path_only_without_st_ds() {
-        for mesh_direct in [false, true] {
-            for yz_fix in [false, true] {
-                assert_eq!(
-                    direct_draw_kind(Indirect::DispatchMesh, yz_fix, mesh_direct),
-                    mesh_direct && !yz_fix,
-                    "mesh, yz_fix {yz_fix}, MESH_DIRECT {mesh_direct}"
-                );
-                assert!(direct_draw_kind(Indirect::Draw, yz_fix, mesh_direct));
-                assert!(direct_draw_kind(Indirect::DrawIndexed, yz_fix, mesh_direct));
-                assert!(!direct_draw_kind(Indirect::Dispatch, yz_fix, mesh_direct));
-                assert!(!direct_draw_kind(
-                    Indirect::DispatchSingle,
-                    yz_fix,
-                    mesh_direct
-                ));
+        // `VICTORY_VK_MESH_YZ_AUDIT` (audit): every mesh call is clamped; draws and
+        // dispatches are as without it.
+        for audit in [false, true] {
+            for mesh_direct in [false, true] {
+                for yz_fix in [false, true] {
+                    assert_eq!(
+                        direct_draw_kind(Indirect::DispatchMesh, yz_fix, mesh_direct, audit),
+                        mesh_direct && !yz_fix && !audit,
+                        "mesh, yz_fix {yz_fix}, MESH_DIRECT {mesh_direct}, audit {audit}"
+                    );
+                    let k = |kind| direct_draw_kind(kind, yz_fix, mesh_direct, audit);
+                    assert!(k(Indirect::Draw));
+                    assert!(k(Indirect::DrawIndexed));
+                    assert!(!k(Indirect::Dispatch));
+                    assert!(!k(Indirect::DispatchSingle));
+                }
             }
         }
         // Default on (nothing in the test's environment names it).

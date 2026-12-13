@@ -2022,7 +2022,7 @@ impl Shared {
                             (S::COMPUTE_SHADER, A::SHADER_READ),
                         );
                         let clamp = self.arenas.clamp(dev)?;
-                        clamp.record_batch(d, cb, h.table, h.rows, h.most);
+                        clamp.record_batch(d, cb, h.table, h.rows, h.most, h.audit);
                         end(d, cb)?;
                         extra[i] = cb;
                     }

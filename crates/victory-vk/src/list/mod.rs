@@ -1073,6 +1073,11 @@ pub struct CmdArena {
     /// the current recording wrote into it.
     table: Option<crate::device::Buf>,
     table_rows: u32,
+    /// The mesh audit's slots (`indirect` module notes): host-visible, made
+    /// at the first audited call (`VICTORY_VK_MESH_YZ_AUDIT`, else never),
+    /// and the tag of each slot the current recording took.
+    audit: Option<crate::device::Buf>,
+    audit_tags: Vec<u64>,
     /// The arena's set-2 rings (D3, main 12-02): host-visible buffers of
     /// root-view records ([`Recorder`]'s bounded root views, one
     /// `RootViewLayout::size` each), made on demand; `rv_at` is the one new
@@ -1171,6 +1176,8 @@ impl CmdArena {
             ring_at: 0,
             table: None,
             table_rows: 0,
+            audit: None,
+            audit_tags: Vec::new(),
             rv_rings: Vec::new(),
             rv_at: 0,
             rv_global: None,
@@ -1426,6 +1433,57 @@ impl CmdArena {
         Ok(table.address)
     }
 
+    /// A mesh audit slot for a call tagged `tag` (1-based; 0 when all
+    /// [`indirect::AUDIT_SLOTS`] are taken), zeroed. The slots' buffer is
+    /// made at the first call.
+    fn audit_slot(&mut self, dev: &crate::device::Device, tag: u64) -> Result<u32> {
+        if self.audit.is_none() {
+            let bytes = u64::from(indirect::AUDIT_SLOTS) * indirect::AUDIT_SLOT;
+            let buf = dev
+                .buffer(
+                    bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .map_err(Error::Other)?;
+            buf.words().fill(0);
+            self.audit = Some(buf);
+        }
+        let Some(buf) = self.audit.as_ref() else {
+            return Err(Error::Other("mesh audit slots missing".into()));
+        };
+        let i = self.audit_tags.len();
+        if i >= indirect::AUDIT_SLOTS as usize {
+            indirect::AUDIT_FULL.fetch_add(1, Ordering::Relaxed);
+            return Ok(0);
+        }
+        buf.words()[i * 4..i * 4 + 4].fill(0);
+        self.audit_tags.push(tag);
+        indirect::AUDITED.fetch_add(1, Ordering::Relaxed);
+        Ok(i as u32 + 1)
+    }
+
+    /// The mesh audit slots' device address (0: none made).
+    fn audit_base(&self) -> vk::DeviceAddress {
+        self.audit.as_ref().map_or(0, |b| b.address)
+    }
+
+    /// The list the arena served has run: its audited calls' hits go to the
+    /// sink (`indirect::report_hits`), and the slots are free again.
+    fn audit_drain(&mut self) {
+        if self.audit_tags.is_empty() {
+            return;
+        }
+        let tags = std::mem::take(&mut self.audit_tags);
+        if let Some(buf) = self.audit.as_ref() {
+            let words = buf.words();
+            let hits = indirect::audit_hits(&words[..tags.len() * 4], &tags);
+            if !hits.is_empty() {
+                indirect::report_hits(hits);
+            }
+        }
+    }
+
     /// The next command buffer of the pool (allocated on first use, reused
     /// after a pool reset).
     fn next_cb(&mut self, d: &ash::Device) -> Result<vk::CommandBuffer> {
@@ -1525,6 +1583,9 @@ fn destroy_arena(dev: &crate::device::Device, mut a: CmdArena) {
         r.destroy(dev);
     }
     if let Some(t) = &a.table {
+        dev.free(t);
+    }
+    if let Some(t) = &a.audit {
         dev.free(t);
     }
     for r in &a.rv_rings {
@@ -1994,6 +2055,8 @@ impl CmdArenaPool {
                     }
                     a.ring_at = 0;
                     a.table_rows = 0;
+                    // The previous list has run: its mesh audit is read.
+                    a.audit_drain();
                     // The previous list has run: its set-2 records are free.
                     // Global mode: its chunks went back at `give_back`; its
                     // own (overflow) rings go now, so the next recording
@@ -2049,6 +2112,8 @@ impl CmdArenaPool {
             ring_at: 0,
             table: None,
             table_rows: 0,
+            audit: None,
+            audit_tags: Vec::new(),
             rv_rings: Vec::new(),
             rv_at: 0,
             rv_global: self.rv_global(dev),
@@ -2285,13 +2350,15 @@ pub struct ListCounters {
 /// A list's hoisted clamps (WP-10): `rows` [`indirect::ClampRow`]s at
 /// `table` (host-visible memory of the list's arena, written at `finish`),
 /// the largest `max_count` among them being `most`. Submit records
-/// `ClampProgram::record_batch(table, rows, most)` after a barrier that makes
-/// earlier submissions' writes visible to compute reads.
+/// `ClampProgram::record_batch(table, rows, most, audit)` after a barrier that
+/// makes earlier submissions' writes visible to compute reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoistedClamps {
     pub table: vk::DeviceAddress,
     pub rows: u32,
     pub most: u32,
+    /// The arena's mesh audit slots (0: none; `indirect` module notes).
+    pub audit: vk::DeviceAddress,
 }
 
 /// Wave 37: one part's batched clamp on `cb` (its own command buffer, run
@@ -2312,7 +2379,7 @@ fn record_part_clamps(
         .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
     // SAFETY: `cb` is recording, outside a pass.
     unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb)) };
-    clamp.record_batch(d, cb, h.table, h.rows, h.most);
+    clamp.record_batch(d, cb, h.table, h.rows, h.most, h.audit);
 }
 
 /// Wave 37: the batches of a list's [`indirect::ClampAt::Part`] clamps, as
@@ -5362,6 +5429,24 @@ impl Recorder {
         count_at: Option<vk::DeviceAddress>,
         range_clear: bool,
     ) {
+        self.indirect_audited(kind, args, stride, max_count, count_at, range_clear, None);
+    }
+
+    /// [`Self::indirect`], with the mesh audit (`indirect` module notes):
+    /// a `DispatchMesh` call with an `audit` tag gets a slot in the arena's
+    /// audit buffer, and its hits reach the sink tagged so once the list has
+    /// run. `None` (and any other kind): exactly [`Self::indirect`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn indirect_audited(
+        &mut self,
+        kind: Indirect,
+        args: vk::DeviceAddress,
+        stride: u32,
+        max_count: u32,
+        count_at: Option<vk::DeviceAddress>,
+        range_clear: bool,
+        audit: Option<u64>,
+    ) {
         live!(self);
         if max_count == 0 {
             return;
@@ -5390,6 +5475,17 @@ impl Recorder {
                 return;
             }
         };
+        let audit_slot = match audit {
+            Some(tag) if kind == Indirect::DispatchMesh => match arena.audit_slot(dev, tag) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    self.fail = Some(e);
+                    return;
+                }
+            },
+            _ => 0,
+        };
+        let audit_base = arena.audit_base();
         let hoisted = !self.may_write && !(hoist_ranges_on() && !range_clear);
         let parts = part_clamps_on();
         // Wave 37: a draw's pass begins here, as its `flush_graphics` below
@@ -5423,6 +5519,7 @@ impl Recorder {
             count_at,
             at,
             ring,
+            audit: audit_slot,
         };
         if at == indirect::ClampAt::Inline {
             self.end_pass(PassEnd::Indirect);
@@ -5444,7 +5541,7 @@ impl Recorder {
                     return;
                 }
             };
-            clamp.record_inline(&self.dev, self.cb, &entry);
+            clamp.record_inline(&self.dev, self.cb, &entry, audit_base);
             // The clamp bound its own compute pipeline and pushed its own
             // block: the title's compute state and push constants are gone.
             self.st.pipe_dirty[CMP] = true;
@@ -6864,11 +6961,13 @@ impl Recorder {
                 .as_mut()
                 .ok_or_else(|| Error::Other("recorder already finished".into()))?;
             let table = arena.write_table(dev, &rows)?;
+            let audit = arena.audit_base();
             if hoisted_rows > 0 {
                 hoisted = Some(HoistedClamps {
                     table,
                     rows: hoisted_rows,
                     most,
+                    audit,
                 });
             }
             if !batches.is_empty() {
@@ -6885,6 +6984,7 @@ impl Recorder {
                                 + u64::from(first) * size_of::<indirect::ClampRow>() as u64,
                             rows: n,
                             most,
+                            audit,
                         },
                     );
                     // SAFETY: recording, no pass open.
@@ -8063,7 +8163,7 @@ mod tests {
                         &vk::DependencyInfo::default().memory_barriers(&mb),
                     )
                 };
-                clamp.record_batch(&dev.device, cb, h.table, h.rows, h.most);
+                clamp.record_batch(&dev.device, cb, h.table, h.rows, h.most, h.audit);
             })
             .unwrap();
         }
@@ -8491,6 +8591,7 @@ mod tests {
             count_at: None,
             at,
             ring: 0x2000,
+            audit: 0,
         };
         use indirect::ClampAt as A;
         let clamps = [

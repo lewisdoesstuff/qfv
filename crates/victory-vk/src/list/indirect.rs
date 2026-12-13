@@ -42,6 +42,18 @@
 //! U6 (12-02): strides draw 16, draw indexed 20, dispatch 12, mesh 12,
 //! `0x69` 12; no signature carries root constants or root views, so a
 //! record is just the arguments (the clamp copies any words past them).
+//!
+//! **The mesh audit** (victory-gpu's `VICTORY_VK_MESH_YZ_AUDIT=1`, off by
+//! default): a mesh entry with an audit slot ([`ClampEntry::audit`], 1-based;
+//! 0 none) counts its records with X > 0 and Y or Z = 0 into that slot of
+//! the arena's host-visible audit buffer ([`AUDIT_SLOT`] bytes: such records,
+//! then the first one's X, Y, Z), whose address is in the push block. The
+//! arena reads the slots when it is checked out again (the list has run) and
+//! hands each hit to the sink ([`set_mesh_yz_sink`]). Without a slot (the
+//! switch off) the program writes nothing more and nothing is read back.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
 
@@ -107,6 +119,9 @@ pub struct ClampEntry {
     pub at: ClampAt,
     /// The ring slot's address (header, then records); the call reads it.
     pub ring: vk::DeviceAddress,
+    /// The mesh audit slot in the arena's audit buffer, 1-based (0: not
+    /// audited; module notes).
+    pub audit: u32,
 }
 
 impl ClampEntry {
@@ -119,7 +134,69 @@ impl ClampEntry {
             kind: self.kind.kind(),
             stride: self.stride,
             max_count: self.max_count,
-            pad: 0,
+            audit: self.audit,
+        }
+    }
+}
+
+// ---- the mesh audit ---------------------------------------------------------
+
+/// Bytes of one audit slot: records with X > 0 and Y or Z = 0, then the
+/// first such record's X, Y, Z (u32s).
+pub const AUDIT_SLOT: u64 = 16;
+/// Audit slots in an arena's buffer (64 KiB); a list's mesh calls past them
+/// are not audited ([`AUDIT_FULL`]).
+pub const AUDIT_SLOTS: u32 = 4096;
+
+/// A mesh call the audit caught: `tag` is the frontend's (its pipeline),
+/// `records` how many of its records had X > 0 with Y or Z = 0, and the first
+/// one's arguments as the title wrote them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshYzHit {
+    pub tag: u64,
+    pub records: u32,
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+/// Mesh calls given an audit slot, and those that found none free.
+pub static AUDITED: AtomicU64 = AtomicU64::new(0);
+pub static AUDIT_FULL: AtomicU64 = AtomicU64::new(0);
+/// Audited mesh calls that had such a record.
+pub static AUDIT_HITS: AtomicU64 = AtomicU64::new(0);
+
+static SINK: OnceLock<fn(MeshYzHit)> = OnceLock::new();
+
+/// Where the audit's hits go (set once; the first call wins). Called on the
+/// thread that checks the arena out, after the list ran.
+pub fn set_mesh_yz_sink(sink: fn(MeshYzHit)) {
+    let _ = SINK.set(sink);
+}
+
+/// The hits among slots `words` (4 words a slot) of the calls `tags`, in slot
+/// order.
+pub(crate) fn audit_hits(words: &[u32], tags: &[u64]) -> Vec<MeshYzHit> {
+    tags.iter()
+        .zip(words.chunks_exact(4))
+        .filter(|(_, w)| w[0] != 0)
+        .map(|(&tag, w)| MeshYzHit {
+            tag,
+            records: w[0],
+            x: w[1],
+            y: w[2],
+            z: w[3],
+        })
+        .collect()
+}
+
+/// Hands `hits` to the sink (counted; a warning each when there is none).
+pub(crate) fn report_hits(hits: Vec<MeshYzHit>) {
+    AUDIT_HITS.fetch_add(hits.len() as u64, Relaxed);
+    for hit in hits {
+        match SINK.get() {
+            Some(sink) => sink(hit),
+            None => tracing::warn!(?hit, "vk mesh_yz_audit: a hit with no sink"),
         }
     }
 }
@@ -138,7 +215,8 @@ pub struct ClampRow {
     pub kind: u32,
     pub stride: u32,
     pub max_count: u32,
-    pub pad: u32,
+    /// [`ClampEntry::audit`].
+    pub audit: u32,
 }
 
 const _: () = assert!(size_of::<ClampRow>() == 40);
@@ -152,12 +230,14 @@ impl ClampRow {
         b[24..28].copy_from_slice(&self.kind.to_le_bytes());
         b[28..32].copy_from_slice(&self.stride.to_le_bytes());
         b[32..36].copy_from_slice(&self.max_count.to_le_bytes());
+        b[36..40].copy_from_slice(&self.audit.to_le_bytes());
         b
     }
 }
 
-/// Push block: a row, the table address, the batched flag (and padding).
-const CLAMP_PUSH: u32 = 56;
+/// Push block: a row, the table address, the batched flag (and padding), the
+/// audit slots' address (0: none).
+const CLAMP_PUSH: u32 = 64;
 
 /// The clamp program (vk-lead): one pipeline, used inline (one entry in the
 /// push block) or batched (a table of [`ClampRow`]s, one per workgroup row).
@@ -227,22 +307,32 @@ impl ClampProgram {
 
     /// Records one entry's clamp, then the dependency that makes the slot
     /// readable as indirect arguments (and its count). Outside a render
-    /// pass; the caller re-binds its own compute state after.
-    pub fn record_inline(&self, dev: &ash::Device, cb: vk::CommandBuffer, e: &ClampEntry) {
+    /// pass; the caller re-binds its own compute state after. `audit`: the
+    /// arena's audit slots (0: none), used when the entry has one.
+    pub fn record_inline(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        e: &ClampEntry,
+        audit: vk::DeviceAddress,
+    ) {
+        let audit = if e.audit != 0 { audit } else { 0 };
         let mut push = [0u8; CLAMP_PUSH as usize];
         push[..40].copy_from_slice(&e.row().bytes());
+        push[56..64].copy_from_slice(&audit.to_le_bytes());
         // SAFETY: recording outside a render pass (the caller's contract).
         unsafe {
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             dev.cmd_dispatch(cb, e.max_count.div_ceil(64).max(1), 1, 1);
         }
-        Self::to_indirect(dev, cb);
+        Self::to_indirect(dev, cb, audit != 0);
     }
 
     /// Records the batched clamp of `rows` entries whose rows are at
     /// `table` (device address, 8-aligned; written before this runs), then
     /// the same dependency. `most` is the largest `max_count` among them.
+    /// `audit`: the arena's audit slots (0: none; the rows' slots index it).
     pub fn record_batch(
         &self,
         dev: &ash::Device,
@@ -250,6 +340,7 @@ impl ClampProgram {
         table: vk::DeviceAddress,
         rows: u32,
         most: u32,
+        audit: vk::DeviceAddress,
     ) {
         if rows == 0 {
             return;
@@ -257,22 +348,34 @@ impl ClampProgram {
         let mut push = [0u8; CLAMP_PUSH as usize];
         push[40..48].copy_from_slice(&table.to_le_bytes());
         push[48..52].copy_from_slice(&1u32.to_le_bytes());
+        push[56..64].copy_from_slice(&audit.to_le_bytes());
         // SAFETY: as `record_inline`.
         unsafe {
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
             dev.cmd_dispatch(cb, most.div_ceil(64).max(1), rows, 1);
         }
-        Self::to_indirect(dev, cb);
+        Self::to_indirect(dev, cb, audit != 0);
     }
 
-    /// Clamp writes → indirect reads (and shader reads of the count).
-    fn to_indirect(dev: &ash::Device, cb: vk::CommandBuffer) {
+    /// Clamp writes → indirect reads (and shader reads of the count); with
+    /// `host` (an audit) → host reads of the audit slots too.
+    fn to_indirect(dev: &ash::Device, cb: vk::CommandBuffer, host: bool) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let (stages, access) = if host {
+            (
+                S::DRAW_INDIRECT | S::HOST,
+                A::INDIRECT_COMMAND_READ | A::HOST_READ,
+            )
+        } else {
+            (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ)
+        };
         let mb = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
+            .src_stage_mask(S::COMPUTE_SHADER)
+            .src_access_mask(A::SHADER_WRITE)
+            .dst_stage_mask(stages)
+            .dst_access_mask(access)];
         // SAFETY: recording (the caller's contract).
         unsafe {
             dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb))
@@ -339,6 +442,51 @@ mod tests {
     use crate::testkit::Kit;
 
     #[test]
+    fn mesh_audit_slot_rides_in_the_rows_last_word() {
+        let e = ClampEntry {
+            kind: Indirect::DispatchMesh,
+            args: 0x1000,
+            stride: 12,
+            max_count: 3,
+            count_at: None,
+            at: ClampAt::Hoisted,
+            ring: 0x2000,
+            audit: 0,
+        };
+        let off = e.row().bytes();
+        assert_eq!(&off[36..40], &[0; 4], "not audited: the word is 0");
+        let on = ClampEntry { audit: 7, ..e }.row().bytes();
+        assert_eq!(&on[36..40], &7u32.to_le_bytes());
+        assert_eq!(off[..36], on[..36], "the rest is the same");
+    }
+
+    #[test]
+    fn mesh_audit_hits_are_the_slots_with_records() {
+        let words = [0, 0, 0, 0, 3, 8, 0, 1, 0, 9, 9, 9, 1, 4, 2, 0];
+        assert_eq!(
+            audit_hits(&words, &[10, 11, 12, 13]),
+            vec![
+                MeshYzHit {
+                    tag: 11,
+                    records: 3,
+                    x: 8,
+                    y: 0,
+                    z: 1
+                },
+                MeshYzHit {
+                    tag: 13,
+                    records: 1,
+                    x: 4,
+                    y: 2,
+                    z: 0
+                },
+            ]
+        );
+        assert!(audit_hits(&words, &[]).is_empty(), "no calls, no hits");
+        assert!(audit_hits(&words[..2], &[10]).is_empty(), "a short slot");
+    }
+
+    #[test]
     fn vk_gpu_clamp_program_bounds_every_kind_inline_and_batched() {
         // vk-lead's program, alone: each kind's bounds, the count, the words
         // past the arguments, inline and batched (two rows) alike.
@@ -381,6 +529,7 @@ mod tests {
             count_at,
             at: ClampAt::Inline,
             ring: r + slot,
+            audit: 0,
         };
         let draws = e(Indirect::DrawIndexed, a, 20, 3, None, 0);
         let dispatches = e(Indirect::Dispatch, a + 256, 12, 4, None, 256);
@@ -392,7 +541,13 @@ mod tests {
             Some(a + 1000),
             512,
         );
-        let mesh = e(Indirect::DispatchMesh, a + 512, 12, 4, None, 768);
+        // The mesh call is audited, in slot 2 (1-based) of `audit`.
+        let mesh = ClampEntry {
+            audit: 2,
+            ..e(Indirect::DispatchMesh, a + 512, 12, 4, None, 768)
+        };
+        let audit = dev.buffer(AUDIT_SLOT * 4, usage, host).unwrap();
+        audit.words().fill(0);
         // Inline: draws and the counted one. Batched: dispatches and mesh.
         let rows = [dispatches.row(), mesh.row()];
         for (i, row) in rows.iter().enumerate() {
@@ -402,9 +557,10 @@ mod tests {
             }
         }
         dev.once(|cb| {
-            p.record_inline(&dev.device, cb, &draws);
-            p.record_inline(&dev.device, cb, &counted);
-            p.record_batch(&dev.device, cb, table.address, 2, 4);
+            // The inline ones have no slot: the address is not used.
+            p.record_inline(&dev.device, cb, &draws, audit.address);
+            p.record_inline(&dev.device, cb, &counted, audit.address);
+            p.record_batch(&dev.device, cb, table.address, 2, 4, audit.address);
             dev.host_read_barrier(cb);
         })
         .unwrap();
@@ -451,7 +607,22 @@ mod tests {
         );
         assert_eq!(rec(768, 2, 3), vec![0, 1, 1]);
         assert_eq!(rec(768, 3, 3), vec![5, 1, 1]);
-        for b in [&src, &ring, &table] {
+        // The audit: only (5, 0, 0) has X > 0 with Y or Z = 0 ((0, 0, 0) runs
+        // nothing either way); in slot 2, nothing in the others.
+        let aw = audit.words();
+        assert_eq!(&aw[4..8], &[1, 5, 0, 0], "mesh slot: one record, (5, 0, 0)");
+        assert!(aw[..4].iter().chain(&aw[8..16]).all(|&w| w == 0));
+        assert_eq!(
+            audit_hits(&aw[..8], &[7, 9]),
+            vec![MeshYzHit {
+                tag: 9,
+                records: 1,
+                x: 5,
+                y: 0,
+                z: 0
+            }]
+        );
+        for b in [&src, &ring, &table, &audit] {
             dev.free(b);
         }
         p.destroy(dev);

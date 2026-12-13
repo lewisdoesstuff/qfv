@@ -86,6 +86,8 @@ pub(crate) mod copies;
 pub(crate) mod dlss;
 /// PresentX: the flip into the title's window and the capture (P8).
 pub(crate) mod flip;
+/// `VICTORY_VK_MESH_YZ_AUDIT`: which mesh programs run X-only indirect records.
+pub(crate) mod mesh_audit;
 /// Value writes and waits, ExecuteIndirect and queries (P7).
 pub(crate) mod values;
 
@@ -3126,10 +3128,12 @@ impl Side {
             Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
             // Wave 38: an indirect mesh call of an `ST_DS_…` pipeline is
             // clamped (Y = Z = 1); found once per pipeline, asked of mesh
-            // calls only.
+            // calls only. `VICTORY_VK_MESH_YZ_AUDIT`: every indirect mesh
+            // call is clamped and audited, tagged with its shaders.
             Draw::Indirect(call) => {
                 let yz_fix = call.is_mesh() && crate::pipeline::mesh_yz_fix(this);
-                call.record(rec, yz_fix)
+                let audit = (call.is_mesh() && mesh_audit::on()).then(|| mesh_audit::tag(shaders));
+                call.record(rec, yz_fix, audit)
             }
         }
         // (Wave 12B: with `opt`, the diagnostics below are asked once a
