@@ -1014,16 +1014,6 @@ mod host {
         true
     }
 
-    /// `VICTORY_VK_W36_OPT` (Wave 36; on unless `0`, lap-flippable with
-    /// `VICTORY_BENCH_AB` / `VICTORY_AB`, which set victory-vk's switch in
-    /// `ab::sync_switches`): fewer barriers per structure build op
-    /// (`build_tlas_batch`), cached TLAS sizes (`rt::tlas_sizes`) and
-    /// retired structure sets dropped off the retiring thread
-    /// (`RtKeep::drop`). `=0`: as 24341385d. Read once per op.
-    pub(crate) fn w36_on() -> bool {
-        victory_vk::w36::on()
-    }
-
     /// `VICTORY_VK_RT_TLAS_INPLACE` (default on; `=0` a new structure every
     /// build, as before): a TLAS build at a console address whose host TLAS
     /// has room for the instances rebuilds that structure in place, as the
@@ -2165,17 +2155,13 @@ mod host {
                     rt::set_static_fast_trace(
                         crate::vkrt::w19a_bits() & crate::vkrt::W19A_STATIC_TRACE != 0,
                     );
-                    // The op's barriers (`rt::OpBarriers`). Wave 36 (W36-1):
-                    // a TLAS run after BLAS builds records its remap
-                    // dispatches before their barrier, which then orders
-                    // both before its builds (`build_tlas_batch`).
-                    let dev = &self.b.dev;
-                    let mut bars = rt::OpBarriers::new(w36_on() && tlas_batch_on());
+                    let mut blas_dirty = false;
                     let mut i = 0;
                     while i < builds.len() {
                         if builds[i].is_tlas {
-                            if let Some(b) = bars.tlas_run_begins() {
-                                b.record(dev, cb);
+                            if blas_dirty {
+                                rt::barrier(&self.b.dev, cb);
+                                blas_dirty = false;
                             }
                             if tlas_batch_on() {
                                 let run = tlas_run(&builds[i..]);
@@ -2186,14 +2172,7 @@ mod host {
                                     keep,
                                     &builds[i..i + run],
                                     &mut done,
-                                    &mut bars,
                                 );
-                                // W36: a run that recorded no TLAS build left
-                                // the BLAS barrier to come: now, before what
-                                // follows (as at the run's start without W36).
-                                if let Some(b) = bars.tlas_run_ends() {
-                                    b.record(dev, cb);
-                                }
                                 i += run;
                                 continue;
                             }
@@ -2215,12 +2194,12 @@ mod host {
                                 &mut done,
                             );
                             if built > 0 {
-                                bars.blas_built();
+                                blas_dirty = true;
                             }
                         }
                     }
-                    if let Some(b) = bars.op_ends() {
-                        b.record(dev, cb);
+                    if blas_dirty {
+                        rt::barrier(&self.b.dev, cb);
                     }
                 }
                 VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
@@ -2851,19 +2830,6 @@ mod host {
         /// descriptor slots in title order behind one slot barrier. A build
         /// that cannot be prepared is skipped alone (as before); a failed
         /// build call skips the run.
-        ///
-        /// The barriers come from the op's `bars` ([`rt::OpBarriers`]). Wave
-        /// 36 (W36-1): no pre-barrier (the op's entry barrier,
-        /// `Recorder::external`, already orders the title's instance writes
-        /// and every earlier reader of an in-place TLAS, and nothing the op
-        /// recorded since writes either: BLAS builds, earlier runs' remaps,
-        /// TLAS builds and slot refreshes write only host structures, fresh
-        /// scratch blocks and the descriptor heap); and when the op's BLAS
-        /// builds wait for their barrier, one barrier
-        /// ([`rt::W36_MERGED_BARRIER`]) after the remap dispatches orders
-        /// both before the TLAS builds. A run that records no build leaves
-        /// the BLAS barrier to the caller.
-        #[allow(clippy::too_many_arguments)]
         fn build_tlas_batch(
             &self,
             snap: &mut Arc<AddrTable>,
@@ -2872,7 +2838,6 @@ mod host {
             keep: &RtKeep,
             builds: &[OwnedBuild],
             done: &mut Executed,
-            bars: &mut rt::OpBarriers,
         ) {
             let skip = |n: usize| {
                 for _ in 0..n {
@@ -2981,11 +2946,21 @@ mod host {
             }
             // The title's card-written instance records before every remap
             // dispatch, and every earlier reader of an in-place TLAS before
-            // the builds (as `build_tlas`, once for the run;
-            // `rt::PRE_REMAP_BARRIER`). Wave 36: the op's entry barrier is
-            // that barrier (this function's doc).
-            if let Some(b) = bars.before_remaps() {
-                b.record(dev, cb);
+            // the builds (as `build_tlas`, once for the run).
+            let pre = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                )
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+            // SAFETY: `cb` is recording outside a render pass.
+            unsafe {
+                dev.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&pre),
+                );
             }
             let mut i = 0;
             while i < pending.len() {
@@ -3011,9 +2986,7 @@ mod host {
             if pending.is_empty() {
                 return;
             }
-            // The remap barrier (Wave 36, after BLAS builds: the BLAS
-            // barrier and it as one).
-            bars.after_remaps().record(dev, cb);
+            RemapPass::barrier(dev, cb);
             let all: Vec<rt::TlasFromBuffer<'_>> = pending
                 .iter()
                 .map(|p| rt::TlasFromBuffer {

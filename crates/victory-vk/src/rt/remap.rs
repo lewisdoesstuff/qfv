@@ -44,18 +44,6 @@ use ash::vk;
 
 use super::Accel;
 use crate::device::Device;
-
-/// [`RemapPass::barrier`]'s dependency: the remap dispatches' writes before
-/// the TLAS builds read them.
-pub const REMAP_BARRIER: super::Dep = (
-    vk::PipelineStageFlags2::COMPUTE_SHADER,
-    vk::AccessFlags2::SHADER_WRITE,
-    vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-    vk::AccessFlags2::from_raw(
-        vk::AccessFlags2::SHADER_READ.as_raw()
-            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw(),
-    ),
-);
 use crate::error::{Error, Result};
 
 /// Slots a lookup (the builder's and the shader's) looks at before it calls
@@ -819,7 +807,18 @@ impl RemapPass {
     /// Makes the records [`RemapPass::record`] wrote visible to the TLAS build
     /// (`COMPUTE_SHADER` write -> `ACCELERATION_STRUCTURE_BUILD_KHR` read).
     pub fn barrier(dev: &Device, cb: vk::CommandBuffer) {
-        super::record_dep(dev, cb, REMAP_BARRIER);
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+            .dst_access_mask(
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+            )];
+        // SAFETY: recording command buffer.
+        unsafe {
+            dev.device
+                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb))
+        };
     }
 
     /// Frees the pipeline and layout. The card must be past its last use (queue

@@ -150,10 +150,9 @@ fn sync_switches() {
         if let Some(b) = *W35.get_or_init(|| bit("VICTORY_VK_W35_OPT")) {
             victory_vk::list::w35::set_on(on(b));
         }
-        // Wave 36: victory-vk's switch, which victory-gpu's structure builds
-        // read too (`vkrt::w36_on`): the RT barriers, TLAS sizes and drops
-        // (read per op / query / retired recording) and the recorders'
-        // deferred clears (read at each recording's begin).
+        // Wave 36: victory-vk's switch (`victory_vk::w36::on`): the TLAS
+        // sizes and the retired structure sets' drops (read per query /
+        // retired recording).
         static W36: OnceLock<Option<u32>> = OnceLock::new();
         sync_w36(*W36.get_or_init(|| bit(W36_SWITCH)));
     }
