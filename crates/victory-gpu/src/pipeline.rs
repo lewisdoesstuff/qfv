@@ -576,6 +576,9 @@ mod slot;
 pub mod vk_list;
 #[cfg(all(windows, feature = "vk"))]
 pub mod vk_warm;
+/// What the pipeline blob was warmed for (`victory warm --status`).
+#[cfg(windows)]
+pub mod warm_stamp;
 
 /// `victory warm --vk`: compiles the vk pipelines of a list ([`vk_list`]:
 /// the last vk runs' record or a preset) into the driver's blob

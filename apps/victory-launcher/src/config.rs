@@ -309,6 +309,13 @@ pub struct Settings {
     pub compile_threads: u32,
     /// `KEY=VALUE` lines applied last (they win over every default).
     pub extra_env: String,
+    /// Before Play, when `victory warm --status` says the shader cache is
+    /// not warm for this exe and these settings, prepare it first (every
+    /// compute pipeline, the list's core and the runs' record; Launch Now
+    /// at the core). Off: `VICTORY_PREWARM=0` too, so the game does not do
+    /// it either.
+    #[serde(default = "yes")]
+    pub auto_prepare: bool,
     pub preset: Preset,
     /// The list for [`Preset::Custom`].
     pub custom_list: String,
@@ -346,6 +353,7 @@ impl Default for Settings {
             generic_hid_pads: true,
             compile_threads: 0,
             extra_env: String::new(),
+            auto_prepare: true,
             preset: Preset::default(),
             custom_list: String::new(),
             shader_mode: ShaderMode::default(),
@@ -557,6 +565,7 @@ mod tests {
             generic_hid_pads: false,
             compile_threads: 7,
             extra_env: "VICTORY_X=1\n# note\nVICTORY_Y = two words\n".into(),
+            auto_prepare: false,
             preset: Preset::Custom,
             custom_list: r"C:\lists\mine.txt.gz".into(),
             shader_mode: ShaderMode::Translate,
@@ -633,6 +642,8 @@ mod tests {
         assert!(!s.vsync);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);
+        // Shaders are prepared before Play unless turned off.
+        assert!(s.auto_prepare);
         assert_eq!(s.graphics, Graphics::default());
         // 1080p with RT off matches no preset: shown as Custom, nothing lost.
         assert_eq!(s.graphics_preset(), GraphicsPreset::Custom);

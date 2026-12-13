@@ -650,6 +650,14 @@ pub fn ray_queries(container: &[u8]) -> RayQueries {
     }
 }
 
+/// The names of the `VICTORY_*` switches [`translation_settings`] keys on
+/// (for `victory warm`'s stamp, which compares a run's environment with the
+/// warm's without a backend; the host's wave size and view limits, set by
+/// the backend, are not among them).
+pub fn translation_switches() -> &'static [&'static str] {
+    TRANSLATION_SWITCHES
+}
+
 /// The `VICTORY_*` switches, read while translating, that change what is
 /// emitted (beyond the loop limit and [`group_sync`], whose values
 /// [`translation_settings`] lists itself).

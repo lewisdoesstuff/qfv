@@ -13,8 +13,45 @@ use windows::core::{PCWSTR, w};
 /// The dark title bar and the icon.
 pub(crate) mod chrome;
 
-/// A window of the given client size, owned by its own message thread.
+/// A window of the given client size, owned by its own message thread. The
+/// window the splash made at process start (`crate::splash`) if there is
+/// one: sized for the flip (a framed window takes the source's client size)
+/// and no longer painted by the splash.
 pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    if let Some(early) = crate::splash::taken() {
+        let hwnd = HWND(early as *mut _);
+        let p = placement(width, height)?;
+        if !p.borderless {
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if p.x == CW_USEDEFAULT {
+                flags |= SWP_NOMOVE;
+            }
+            // SAFETY: our window; its thread pumps the messages this sends.
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, p.x, p.y, p.w, p.h, flags);
+            }
+        }
+        return Ok(hwnd);
+    }
+    spawn_window(width, height)
+}
+
+/// The flip window made now, before the title, for the splash: at the
+/// output's size (`VICTORY_OUTPUT`, else 1920x1080) until the first flip
+/// sizes it (a borderless window covers the monitor either way).
+pub(crate) fn open_early() -> windows::core::Result<isize> {
+    let (w, h) = std::env::var("VICTORY_OUTPUT")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .filter(|&(w, h): &(u32, u32)| w >= 64 && h >= 64 && w <= 16384 && h <= 16384)
+        .unwrap_or((1920, 1080));
+    spawn_window(w, h).map(|h| h.0 as isize)
+}
+
+fn spawn_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("victory-window".into())
@@ -44,12 +81,22 @@ pub fn on_window_close(f: fn()) {
     let _ = ON_CLOSE.set(f);
 }
 
+/// Whether a user close of our window ends the title ([`on_window_close`]
+/// was set): not yet while the splash is up before the title's modules.
+pub(crate) fn close_handled() -> bool {
+    ON_CLOSE.get().is_some()
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The splash at process start: its paint, keys and close, while it is up.
+    if let Some(r) = crate::splash::handle(hwnd.0 as isize, message, wparam.0) {
+        return LRESULT(r);
+    }
     if message == WM_SYSCOMMAND
         && wparam.0 & 0xFFF0 == SC_CLOSE as usize
         && let Some(f) = ON_CLOSE.get()
@@ -65,29 +112,25 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
-    // SAFETY: registers our class once and creates a window of it.
+/// Where a flip window of client size `width` x `height` goes, and how.
+struct Placement {
+    style: WINDOW_STYLE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    borderless: bool,
+}
+
+fn placement(width: u32, height: u32) -> windows::core::Result<Placement> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    // SAFETY: plain queries; `rect` is ours.
     unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: CLASS,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        // `VICTORY_WINDOW_HIDDEN=1` (`victory replay --headless`): the flips
-        // go to a window never shown.
-        let hidden = std::env::var_os("VICTORY_WINDOW_HIDDEN").is_some_and(|v| v == "1");
         // Borderless by default (Stage 0 cleanup, runs 2072..2089; off with
         // `VICTORY_BORDERLESS=0`, `VICTORY_VK_BORDERLESS=0`, or
         // `VICTORY_DISPLAY=windowed`): a borderless popup covering the primary
@@ -120,6 +163,37 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
                 rect.bottom - rect.top,
             )
         };
+        Ok(Placement {
+            style,
+            x,
+            y,
+            w,
+            h,
+            borderless,
+        })
+    }
+}
+
+fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    const CLASS: PCWSTR = w!("VIctory");
+    // SAFETY: registers our class once and creates a window of it.
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance.into(),
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        // `VICTORY_WINDOW_HIDDEN=1` (`victory replay --headless`): the flips
+        // go to a window never shown.
+        let hidden = std::env::var_os("VICTORY_WINDOW_HIDDEN").is_some_and(|v| v == "1");
+        let Placement {
+            style, x, y, w, h, ..
+        } = placement(width, height)?;
         // Made hidden, given its dark title bar and icon, then shown, so the
         // first frame of the bar is not the light one.
         let hwnd = CreateWindowExW(

@@ -39,7 +39,7 @@
 //! The overlay's own cost is in the log (`stats overlay:` lines), not on screen.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 
 /// The level when `VICTORY_STATS` is not set.
 pub(crate) const DEFAULT_LEVEL: u8 = 3;
@@ -189,11 +189,23 @@ impl OsdCell {
 
 static OSD: OsdCell = OsdCell::new();
 
+/// The overlay was hidden by F8 (not by `VICTORY_STATS=0`).
+static HIDDEN_BY_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user hid the overlay with F8 (it is hidden now, and was
+/// hidden by the key, not by the switch at the start).
+pub(crate) fn hidden_by_key() -> bool {
+    HIDDEN_BY_KEY.load(Acquire)
+}
+
 /// F8 or Shift+F8, from the window's thread. A level that was 0 at the
 /// start gets its sampler here (the thread starts once, at the first time
 /// the overlay is visible).
 pub(crate) fn hotkey(press: Press) {
     let (old, new) = OSD.press(press, startup_level);
+    // The user hid it: the compile banner (`stats_draw::banner`) stays
+    // hidden too, until it is shown again.
+    HIDDEN_BY_KEY.store(new.level == 0, Release);
     if new.level > 0 {
         start();
     }

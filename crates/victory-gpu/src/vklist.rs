@@ -357,6 +357,12 @@ fn count_longest(us: u64) {
     COUNTS[C::WaitLongest as usize].fetch_max(us, Relaxed);
 }
 
+/// Draws and dispatches skipped so far because their pipeline was not made
+/// yet (the compile banner's sign of a wave, `stats_draw::banner`).
+pub(crate) fn not_ready_skips() -> u64 {
+    SKIPPED[Skip::NotReady as usize].load(Relaxed)
+}
+
 /// Counts a skip and says it the first time, per reason.
 fn skip(why: Skip, detail: &str) -> Skip {
     SKIPPED[why as usize].fetch_add(1, Relaxed);
@@ -2240,9 +2246,13 @@ impl Side {
                     return;
                 }
                 Err(Wait::TimedOut(why)) => {
-                    tracing::error!(%why, "vk: a recording fails");
-                    *failed = Some(why);
-                    skip(Skip::Failed, "a pipeline did not come");
+                    if timeout_fails() {
+                        tracing::error!(%why, "vk: a recording fails");
+                        *failed = Some(why);
+                        skip(Skip::Failed, "a pipeline did not come");
+                    } else {
+                        timed_out(&why);
+                    }
                     return;
                 }
             },
@@ -2827,9 +2837,13 @@ impl Side {
                     return;
                 }
                 Err(Wait::TimedOut(why)) => {
-                    tracing::error!(%why, "vk: a recording fails");
-                    *failed = Some(why);
-                    skip(Skip::Failed, "a pipeline did not come");
+                    if timeout_fails() {
+                        tracing::error!(%why, "vk: a recording fails");
+                        *failed = Some(why);
+                        skip(Skip::Failed, "a pipeline did not come");
+                    } else {
+                        timed_out(&why);
+                    }
                     return;
                 }
             };
@@ -5987,6 +6001,33 @@ fn root_uav_cap() -> u64 {
 }
 
 // ---- pipelines --------------------------------------------------------
+
+/// `VICTORY_VK_TIMEOUT_FAILS=1`: a pipeline that does not come within the
+/// ticket limit fails the whole recording, as before 12-12 (its list is
+/// skipped at Execute). Off by default: a failed list drops its fence
+/// writes with it, and the title then waits for a value that never comes
+/// (`pipeline::vk_warm`'s notes, runs 1236-1239: the cold-start hang). The
+/// draw or dispatch is skipped instead (one missing draw, or a dispatch's
+/// output unwritten for a frame) and the recording goes on. Only a wait
+/// past the ticket limit (8 s) gets here: a warm run never does.
+fn timeout_fails() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TIMEOUT_FAILS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A pipeline past the ticket limit: its draw or dispatch is skipped and
+/// the recording goes on (see [`timeout_fails`]); counted with the draws
+/// whose pipeline is not made yet, said each time (rare: 8 s waits).
+fn timed_out(why: &str) {
+    tracing::warn!(
+        %why,
+        "vk: a pipeline did not come in time: its draw or dispatch is skipped, the list (and its fence writes) kept"
+    );
+    skip(
+        Skip::NotReady,
+        "its pipeline did not come within the ticket limit",
+    );
+}
 
 /// Why a ticket gave no pipeline.
 enum Wait {

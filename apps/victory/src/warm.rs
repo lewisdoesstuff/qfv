@@ -1,11 +1,19 @@
 //! `victory warm`: compiles the Vulkan pipelines the last runs recorded
-//! (`vk/vk-warm.txt`, or `--list`) into the driver's pipeline blob, with the
-//! title not running (`victory_gpu::pipeline::warm_vk`).
+//! (`vk/vk-warm.txt`, or `--list`s), and with `--all-compute` every compute
+//! shader of the game's archive, into the driver's pipeline blob, with the
+//! title not running (`victory_gpu::pipeline::warm_vk`); in child batches
+//! (`--batch`, [`batch`]) that a driver crash or hang cannot end. When it
+//! is done (or its core is) it writes the stamp `vk/warm-stamp.txt`, which
+//! `--status` compares with now (`warm_stamp`).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use victory_gpu::pipeline::cache_dir::container_hash;
+use victory_gpu::pipeline::warm_stamp::{self, Done, Require};
+
+mod batch;
+pub(crate) mod queue;
 
 pub struct Options {
     /// The pipeline folder to fill instead of the configured one.
@@ -18,17 +26,36 @@ pub struct Options {
     pub dry_run: bool,
     /// Skip the running-game refusal (the caller checked).
     pub force: bool,
-    /// The pipeline list to compile (a preset, `.txt` or `.txt.gz`)
-    /// instead of the runs' record.
-    pub list: Option<PathBuf>,
+    /// The pipeline lists to compile (presets, `.txt` or `.txt.gz`, or a
+    /// run's record), in order; none: the runs' record, unless
+    /// `all_compute`.
+    pub lists: Vec<PathBuf>,
     /// A file whose appearance asks the warm to stop where it is: what is
     /// made is saved, and the command ends normally (`victory-launcher`'s
     /// "Stop Warm & Play Now").
     pub stop_file: Option<PathBuf>,
-    /// The number of records at the list's start that are its core (default:
-    /// the list's `# core <n>` header, else half the list).
+    /// The number of records at the queue's start that are its core
+    /// (default: the first list's core, and every compute pipeline the
+    /// archive adds).
     pub core: Option<usize>,
+    /// Every compute shader of the archive too (`--all-compute`).
+    pub all_compute: bool,
+    /// Records a child process warms (0: all in this one). Default: 512
+    /// with `--all-compute`, else 0.
+    pub batch: Option<usize>,
+    /// A child that makes nothing for this long is ended, and its batch cut
+    /// down to the record that hangs.
+    pub hang: Duration,
+    /// Writes no stamp (the children of a batched warm: their parent does).
+    pub no_stamp: bool,
+    /// Only says whether the blob is warm for this exe, environment and card
+    /// (`--status`), with `require`.
+    pub status: bool,
+    pub require: Require,
 }
+
+/// Records a child warms by default with `--all-compute`.
+pub const DEFAULT_BATCH: usize = 512;
 
 /// Prints one line and flushes it: a launcher reading our piped stdout
 /// must see each progress line as it is written. Rust's stdout is line
@@ -41,6 +68,54 @@ macro_rules! say {
         let _ = writeln!(out, $($t)*);
         let _ = out.flush();
     }};
+}
+
+/// `victory warm --status`: `Ok(true)` if the blob is warm for now.
+pub fn status(o: &Options) -> Result<bool> {
+    let cfg = victory_core::Config::load()?;
+    let dir = match &o.out {
+        Some(d) => d.clone(),
+        None => cfg.cache_subdir("pipelines")?,
+    };
+    let exe = std::env::current_exe().context("finding this program")?;
+    let now = warm_stamp::identity(&exe);
+    let stamp = warm_stamp::read(&dir);
+    let st = warm_stamp::status(stamp.as_ref(), &now, o.require);
+    say!("status       {}", if st.fresh { "fresh" } else { "stale" });
+    for r in &st.reasons {
+        say!("reason       {r}");
+    }
+    match &stamp {
+        Some(s) => {
+            let age = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                .saturating_sub(s.written);
+            say!(
+                "stamp        {} (written {age} s ago; compute {}, core {}, lists {})",
+                warm_stamp::path(&dir).display(),
+                yes(s.done.compute),
+                yes(s.done.core),
+                yes(s.done.lists)
+            );
+        }
+        None => say!("stamp        none at {}", warm_stamp::path(&dir).display()),
+    }
+    say!(
+        "identity     {} (stamp {})",
+        now.fingerprint(),
+        stamp
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |s| s.identity.fingerprint())
+    );
+    for p in warm_stamp::PARTS {
+        say!("now          {p} {}", now.get(p));
+    }
+    Ok(st.fresh)
+}
+
+fn yes(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
 }
 
 pub fn run(o: Options) -> Result<()> {
@@ -75,61 +150,112 @@ pub fn run(o: Options) -> Result<()> {
     run_vk(&o, &cfg, &dir)
 }
 
-/// `victory warm --vk`: the list (`--list`, or the runs' record), any
-/// containers it names that the cache lacks taken from the shader archive,
-/// then every pipeline compiled into the driver's blob.
+/// The lists to read: `--list`s, else the runs' record unless
+/// `--all-compute` (which needs none).
+fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
+    use victory_gpu::pipeline::vk_list;
+    if !o.lists.is_empty() || o.all_compute {
+        return o.lists.clone();
+    }
+    vec![dir.join("vk").join(vk_list::RECORD_FILE)]
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map_or_else(
+        || p.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// `victory warm --vk`: the queue (the lists, and with `--all-compute`
+/// every compute shader of the archive), any containers it names that the
+/// cache lacks taken from the shader archive, then every pipeline compiled
+/// into the driver's blob, here or in child batches.
 fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     use victory_gpu::pipeline::vk_list;
-    let list = o
-        .list
-        .clone()
-        .unwrap_or_else(|| dir.join("vk").join(vk_list::RECORD_FILE));
-    let text = vk_list::read(&list).with_context(|| format!("reading {}", list.display()))?;
     let containers = dir.join(vk_list::CONTAINERS);
     std::fs::create_dir_all(&containers)
         .with_context(|| format!("creating {}", containers.display()))?;
-    let wanted = vk_list::missing(&text, &containers);
-    say!(
-        "vk list      {}: {} records, {} shaders, {} not in {}",
-        list.display(),
-        vk_list::records(&text).count(),
-        vk_list::hashes(&text).len(),
-        wanted.len(),
-        containers.display()
-    );
-    if !wanted.is_empty() {
+    let mut lists = Vec::new();
+    let mut wanted = std::collections::BTreeSet::new();
+    for file in list_files(o, dir) {
+        let text = vk_list::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        let records: Vec<String> = vk_list::records(&text).map(str::to_owned).collect();
+        let missing = vk_list::missing(&text, &containers);
+        say!(
+            "vk list      {}: {} records, {} shaders, {} not in {}",
+            file.display(),
+            records.len(),
+            vk_list::hashes(&text).len(),
+            missing.len(),
+            containers.display()
+        );
+        wanted.extend(missing);
+        let core = core_records(None, vk_list::core_marker(&text), records.len());
+        lists.push(queue::List {
+            name: file_name(&file),
+            records,
+            core,
+        });
+    }
+    let jobs = o.jobs.unwrap_or_else(cores);
+    let mut compute = std::collections::BTreeSet::new();
+    if !wanted.is_empty() || o.all_compute {
         let sources = shader_sources(o, cfg);
         if sources.is_empty() {
+            if o.all_compute {
+                bail!(
+                    "--all-compute needs the game's shaders.rpf: set the game folder, or --rpf (and not --no-rpf)"
+                );
+            }
             say!(
                 "vk archive   none found (set the game folder, or --rpf): {} shaders stay missing",
                 wanted.len()
             );
-        }
-        let jobs = o.jobs.unwrap_or_else(cores);
-        let mut wanted = wanted;
-        for file in sources {
-            if wanted.is_empty() {
-                break;
+        } else {
+            let mut scan = |file: &Path, each: &mut dyn FnMut(&[u8])| scan_rpf(file, jobs, each);
+            let found = queue::scan_sources(
+                &sources,
+                o.all_compute,
+                &wanted,
+                &containers,
+                &mut scan,
+                &|p, b| save_atomically(p, b),
+                &|l| say!("{l}"),
+            )?;
+            if o.all_compute {
+                say!(
+                    "vk compute   {} compute shaders in the archive ({} new to {})",
+                    found.compute.len(),
+                    found.saved,
+                    containers.display()
+                );
             }
-            say!("vk archive   reading {}", file.display());
-            let started = std::time::Instant::now();
-            let found = fill_containers(&file, &wanted, &containers, jobs)?;
-            say!(
-                "vk archive   {} of {} shaders found in {} and saved to {} ({:.1} s)",
-                found.len(),
-                wanted.len(),
-                file.display(),
-                containers.display(),
-                started.elapsed().as_secs_f64()
-            );
-            wanted.retain(|h| !found.contains(h));
+            let lacking = wanted.difference(&found.found).count();
+            if lacking > 0 {
+                say!("vk archive   {lacking} shaders found nowhere: their pipelines are skipped");
+            }
+            compute = found.compute;
         }
-        if !wanted.is_empty() {
-            say!(
-                "vk archive   {} shaders found nowhere: their pipelines are skipped",
-                wanted.len()
-            );
-        }
+    }
+    let bad = queue::read_bad(dir);
+    let q = queue::build(&lists, &compute, o.all_compute, &bad, o.core);
+    if q.bad > 0 {
+        say!(
+            "vk bad       {} records left out: a child warm crashed or hung on them ({})",
+            q.bad,
+            queue::bad_path(dir).display()
+        );
+    }
+    let text = q.text();
+    if o.all_compute || lists.len() > 1 {
+        say!(
+            "vk list      queue: {} records, {} shaders, {} compute added from the archive, {} repeats left out",
+            q.records.len(),
+            vk_list::hashes(&text).len(),
+            q.extra_compute,
+            q.repeats
+        );
     }
     let check = vk_list::check(&text, &containers);
     say!(
@@ -143,6 +269,69 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     if o.dry_run {
         return Ok(());
     }
+    // Before the backend: its card query makes an instance of its own, and
+    // the converter's revision is read without the device's part.
+    let identity = (!o.no_stamp).then(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        warm_stamp::identity(&exe)
+    });
+    let names: Vec<String> = lists.iter().map(|l| l.name.clone()).collect();
+    let stamp = |done: Done| {
+        if let Some(id) = &identity {
+            match warm_stamp::record(dir, id, &done, &names) {
+                Ok(_) => say!(
+                    "vk stamp     {} (compute {}, core {}, lists {})",
+                    warm_stamp::path(dir).display(),
+                    yes(done.compute),
+                    yes(done.core),
+                    yes(done.lists)
+                ),
+                Err(e) => say!("vk stamp     not written: {e}"),
+            }
+        }
+    };
+    let has_lists = !lists.is_empty();
+    // What the stamp may say once the core, or all, is made.
+    let at_core = Done {
+        compute: o.all_compute && q.compute_in_core,
+        core: has_lists,
+        lists: false,
+    };
+    let at_end = Done {
+        compute: o.all_compute,
+        core: has_lists,
+        lists: has_lists,
+    };
+    let batch = o
+        .batch
+        .unwrap_or(if o.all_compute { DEFAULT_BATCH } else { 0 });
+    if batch > 0 {
+        return run_batched(
+            o,
+            dir,
+            &q,
+            batch,
+            identity.as_ref(),
+            &stamp,
+            &at_core,
+            &at_end,
+        );
+    }
+    let made = run_here(o, &q, &stamp, &at_core)?;
+    if !made.stopped {
+        stamp(at_end);
+    }
+    Ok(())
+}
+
+/// What [`run_here`] did.
+struct Here {
+    stopped: bool,
+}
+
+/// The queue warmed in this process (`--batch 0`).
+fn run_here(o: &Options, q: &queue::Queue, stamp: &dyn Fn(Done), at_core: &Done) -> Result<Here> {
+    let text = q.text();
     // SAFETY: set before any thread of ours reads the environment (the
     // backend is chosen on its first use, below).
     unsafe { std::env::set_var("VICTORY_BACKEND", "vk") };
@@ -159,8 +348,8 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         unsafe { std::env::set_var("VICTORY_VK_COMPILE_THREADS", cores().to_string()) };
     }
     let started = std::time::Instant::now();
-    let total = vk_list::records(&text).count();
-    let core = core_records(o.core, vk_list::core_marker(&text), total);
+    let total = q.records.len();
+    let core = q.core;
     if core > 0 {
         say!(
             "vk core      the first {core} of {total} pipelines are the core: when they are made, the game can start"
@@ -181,6 +370,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
                     m.core,
                     started.elapsed().as_secs_f64()
                 );
+                stamp(at_core.clone());
             }
         },
     };
@@ -198,6 +388,100 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     )
     .context("victory warm --vk")?;
     say!("vk warm      {said}");
+    Ok(Here {
+        stopped: said.contains("stopped early"),
+    })
+}
+
+/// The queue warmed in child processes, `batch` records each ([`batch`]).
+#[allow(clippy::too_many_arguments)]
+fn run_batched(
+    o: &Options,
+    dir: &Path,
+    q: &queue::Queue,
+    batch: usize,
+    identity: Option<&warm_stamp::Identity>,
+    stamp: &dyn Fn(Done),
+    at_core: &Done,
+    at_end: &Done,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let total = q.records.len();
+    if q.core > 0 {
+        say!(
+            "vk core      the first {} of {total} pipelines are the core: when they are made, the game can start",
+            q.core
+        );
+    }
+    let print = identity.map_or_else(String::new, warm_stamp::Identity::fingerprint);
+    let plan = batch::Plan {
+        queue: q,
+        dir,
+        identity: &print,
+        batch,
+        hang: o.hang,
+        jobs: o.jobs,
+        stop_file: o.stop_file.as_deref(),
+        out: o.out.as_deref(),
+    };
+    let last_said = std::cell::Cell::new(None::<std::time::Instant>);
+    let last_made = std::cell::Cell::new(usize::MAX);
+    let made = |n: usize| {
+        let n = n.min(total);
+        // Every two seconds or so, and the end at once.
+        let due = last_said
+            .get()
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        let ended = n == total && last_made.get() != total;
+        if !due && !ended {
+            return;
+        }
+        last_made.set(n);
+        last_said.set(Some(std::time::Instant::now()));
+        let elapsed = started.elapsed().as_secs_f64();
+        let rate = n as f64 / elapsed.max(0.001);
+        let left = total.saturating_sub(n) as f64 / rate.max(1e-9);
+        say!(
+            "vk warm      {n}/{total} asked or made, pool busy 0 ({elapsed:.1} s, {rate:.1}/s, ~{left:.0} s left)"
+        );
+        say!(
+            "{}",
+            made_line(&victory_gpu::pipeline::WarmMade {
+                made: n,
+                total,
+                core_made: n.min(q.core),
+                core: q.core,
+                core_ready: q.core > 0 && n >= q.core,
+                saved_blob: None,
+            })
+        );
+    };
+    let core = || {
+        say!(
+            "vk core      ready: the first {} pipelines are made and saved ({:.1} s)",
+            q.core,
+            started.elapsed().as_secs_f64()
+        );
+        stamp(at_core.clone());
+    };
+    let end = batch::run(&plan, &|l| say!("{l}"), &made, &core)?;
+    let stopped = if end.stopped {
+        format!(
+            "; stopped early at {}/{total} (what was made is kept)",
+            end.done
+        )
+    } else {
+        String::new()
+    };
+    say!(
+        "vk warm      records {total} (broken 0), batches {} of up to {batch}, bad {}; {:.1} s{stopped}",
+        end.children,
+        end.bad,
+        started.elapsed().as_secs_f64()
+    );
+    if !end.stopped && end.done >= total {
+        stamp(at_end.clone());
+    }
     Ok(())
 }
 
@@ -252,33 +536,6 @@ fn shader_sources(o: &Options, cfg: &victory_core::Config) -> Vec<PathBuf> {
     }
     out.retain(|p| p.is_file());
     out
-}
-
-/// Saves into `dir` (as `<hash>.cdxil`) every container of `rpf` whose hash
-/// is in `wanted`; their hashes.
-fn fill_containers(
-    rpf: &Path,
-    wanted: &std::collections::BTreeSet<String>,
-    dir: &Path,
-    jobs: usize,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut saved = std::collections::BTreeSet::new();
-    let mut failed = None;
-    scan_rpf(rpf, jobs, &mut |bytes| {
-        let hash = container_hash(bytes);
-        if wanted.contains(&hash) && !saved.contains(&hash) {
-            match save_atomically(&dir.join(format!("{hash}.cdxil")), bytes) {
-                Ok(()) => {
-                    saved.insert(hash);
-                }
-                Err(e) => failed = Some(e),
-            }
-        }
-    })?;
-    if let Some(e) = failed {
-        return Err(e).with_context(|| format!("saving shaders into {}", dir.display()));
-    }
-    Ok(saved)
 }
 
 /// Writes `bytes` to `path` through a temporary file beside it, so a
@@ -383,6 +640,37 @@ pub fn running_games() -> Vec<String> {
     out
 }
 
+/// A folder of its own for a test, removed when dropped.
+#[cfg(test)]
+pub(crate) struct TestDir(PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_dir(tag: &str) -> TestDir {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "victory-warm-test-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    TestDir(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,9 +697,6 @@ mod tests {
             core_ready: true,
             saved_blob: None,
         };
-        assert_eq!(
-            made_line(&m),
-            "vk made      2840/5585 made, core 2793/2793"
-        );
+        assert_eq!(made_line(&m), "vk made      2840/5585 made, core 2793/2793");
     }
 }

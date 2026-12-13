@@ -7,6 +7,8 @@ mod census;
 mod dxilq;
 mod inspect;
 #[cfg(windows)]
+mod prewarm;
+#[cfg(windows)]
 mod replay;
 mod run;
 mod shader;
@@ -224,22 +226,54 @@ enum Command {
         /// Vulkan.
         #[arg(long)]
         vk: bool,
-        /// The pipeline list to compile instead of the runs' record
-        /// (vk/vk-warm.txt), e.g. a preset (`.txt` or `.txt.gz`).
-        /// Shader containers it names that the cache lacks are taken from
+        /// A pipeline list to compile instead of the runs' record
+        /// (vk/vk-warm.txt), e.g. a preset (`.txt` or `.txt.gz`). May be
+        /// repeated: the lists are warmed in order, each record once.
+        /// Shader containers they name that the cache lacks are taken from
         /// the shader archive (--rpf, default shaders.rpf in the game
         /// folder), then from the game folder's own .exe and .dll files.
         #[arg(long, value_name = "FILE")]
-        list: Option<PathBuf>,
+        list: Vec<PathBuf>,
         /// Stop where it is (what is made is saved, the command ends
         /// normally) when this file appears.
         #[arg(long, value_name = "FILE")]
         stop_file: Option<PathBuf>,
-        /// How many records at the list's start are its core: when they are
+        /// How many records at the queue's start are its core: when they are
         /// made the warm says so (`vk core ... ready`) and saves the blob.
-        /// Default: the list's `# core <n>` header, else half the list.
+        /// Default: the first list's `# core <n>` header (else half that
+        /// list), and with --all-compute every compute pipeline.
         #[arg(long, value_name = "N")]
         core: Option<usize>,
+        /// Also every compute shader of the game's archive (shaders.rpf and
+        /// the game folder's .exe and .dll files), no list needed: the
+        /// compute pipelines are the ones a cold start cannot wait for.
+        /// With --dry-run, only counts them (saving any the cache lacks).
+        #[arg(long)]
+        all_compute: bool,
+        /// Records each child process warms: a driver crash or hang costs
+        /// that child, the batch is cut down to the record at fault, which
+        /// goes into vk/warm-bad.txt, and the warm goes on (and resumes where
+        /// it stopped when run again). 0: everything in this process.
+        /// Default: 512 with --all-compute, else 0.
+        #[arg(long, value_name = "N")]
+        batch: Option<usize>,
+        /// Seconds a child may make nothing before it is ended as hung.
+        #[arg(long, value_name = "S", default_value_t = 180)]
+        hang_s: u64,
+        /// Write no stamp (a batched warm's children; their parent does).
+        #[arg(long, hide = true)]
+        no_stamp: bool,
+        /// Only say whether the pipeline blob is warm for this exe, its
+        /// environment and the card (vk/warm-stamp.txt): `status fresh` (exit
+        /// 0) or `status stale` with a `reason` line each (exit 2). Opens no
+        /// device.
+        #[arg(long)]
+        status: bool,
+        /// With --status: what must have been warmed: `any` (only the stamp's
+        /// exe, translation and card), `compute` (and every compute
+        /// pipeline: the default) or `full` (and a list's core).
+        #[arg(long, value_name = "WHAT", default_value = "compute")]
+        require: String,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -446,17 +480,40 @@ fn main() -> Result<()> {
             list,
             stop_file,
             core,
-        } => warm::run(warm::Options {
-            out,
-            rpf,
-            no_rpf,
-            jobs,
-            dry_run,
-            force,
-            list,
-            stop_file,
-            core,
-        }),
+            all_compute,
+            batch,
+            hang_s,
+            no_stamp,
+            status,
+            require,
+        } => {
+            let Some(require) = victory_gpu::pipeline::warm_stamp::Require::parse(&require) else {
+                anyhow::bail!("--require {require}: expected any, compute or full");
+            };
+            let o = warm::Options {
+                out,
+                rpf,
+                no_rpf,
+                jobs,
+                dry_run,
+                force,
+                lists: list,
+                stop_file,
+                core,
+                all_compute,
+                batch,
+                hang: std::time::Duration::from_secs(hang_s.max(1)),
+                no_stamp,
+                status,
+                require,
+            };
+            if o.status {
+                // Exit 2 when stale, for scripts and the launcher.
+                let fresh = warm::status(&o)?;
+                std::process::exit(if fresh { 0 } else { 2 });
+            }
+            warm::run(o)
+        }
         #[cfg(not(windows))]
         Command::Warm { .. } => anyhow::bail!("victory warm needs Windows"),
         Command::Config => show_config(),

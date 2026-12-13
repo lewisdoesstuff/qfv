@@ -10,6 +10,7 @@ use eframe::egui::{self, RichText};
 
 use crate::bar;
 use crate::bindings;
+use crate::cache_check;
 use crate::config::{
     self, FpsCap, FpsLimit, PresentMode, Preset, Resolution, Settings, ShaderMode,
 };
@@ -56,6 +57,9 @@ struct WarmJob {
     stop_file: PathBuf,
     /// A stop was asked and the child is saving.
     stopping: Option<Stop>,
+    /// Started by Play ("Prepare shaders"): the game starts when it ends
+    /// well.
+    then_play: bool,
 }
 
 struct Stop {
@@ -93,6 +97,10 @@ pub struct App {
     /// The Resizable BAR check's verdict, once its thread has answered.
     bar: Option<bar::Verdict>,
     bar_rx: Option<std::sync::mpsc::Receiver<bar::Verdict>>,
+    /// `victory warm --status` for the game as Play would start it.
+    check: cache_check::Checker,
+    /// Play was pressed before the check had answered: decide when it does.
+    play_when_checked: bool,
 }
 
 impl App {
@@ -134,6 +142,8 @@ impl App {
             sdk_checked: None,
             bar: None,
             bar_rx: Some(Self::start_bar_check(&cc.egui_ctx)),
+            check: cache_check::Checker::default(),
+            play_when_checked: false,
         }
     }
 
@@ -398,6 +408,7 @@ impl App {
                     mode,
                     stop_file,
                     stopping: None,
+                    then_play: false,
                 });
             }
             Err(e) => self.say(
@@ -451,7 +462,119 @@ impl App {
         }
     }
 
+    /// The lists "Prepare shaders" warms: the chosen one, then the runs'
+    /// record.
+    fn prepare_lists(&self) -> Vec<PathBuf> {
+        let cache = self.cache_dir();
+        let chosen = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
+        let record = cache.map(|c| c.join("pipelines").join("vk").join(preset::RECORD_FILE));
+        launch::prepare_lists(chosen.as_deref(), record.as_deref())
+    }
+
+    /// What the cache check is for: the exe Play starts, with Play's
+    /// environment. None without an exe.
+    fn check_key(&self) -> Option<cache_check::Key> {
+        let exe = self.victory_exe().filter(|p| p.is_file())?;
+        let args = launch::status_args(!self.prepare_lists().is_empty());
+        Some(cache_check::key(
+            &exe,
+            args,
+            launch::environment(&self.s, self.cores),
+        ))
+    }
+
+    /// The check's answer for the game as Play would start it now.
+    fn cache_state(&self) -> Option<&cache_check::Status> {
+        self.check_key()
+            .and_then(|k| self.check.status(&k).or(self.check.last()))
+    }
+
+    /// "Prepare shaders": every compute pipeline, the chosen list and the
+    /// runs' record, in resumable child batches; `then_play` starts the game
+    /// when it ends well ("Launch Now" is offered at the core either way).
+    fn start_prepare(&mut self, ctx: &egui::Context, then_play: bool) {
+        if self.game.is_some() || self.warm.is_some() {
+            return;
+        }
+        let lists = self.prepare_lists();
+        let Some((exe, cwd)) = self.prepare() else {
+            return;
+        };
+        let logs = self.logs_dir();
+        let _ = std::fs::create_dir_all(&logs);
+        let stop_file = launch::stop_file(&logs, "prepare");
+        let _ = std::fs::remove_file(&stop_file);
+        let env = launch::environment(&self.s, self.cores);
+        let args = launch::prepare_args(&self.s, &lists, self.cores, Some(&stop_file));
+        let spec = process::Spec {
+            exe: &exe,
+            args: &args,
+            env: &env,
+            cwd: &cwd,
+            log: logs.join("victory-warm-latest.log"),
+            output: Output::Pipe,
+        };
+        match process::spawn(&spec, Self::notifier(ctx)) {
+            Ok(run) => {
+                self.log.clear();
+                self.log_title = "Preparing shaders".into();
+                self.output_open = true;
+                self.last_warm = None;
+                self.say(
+                    Tone::Info,
+                    if then_play {
+                        "Preparing shaders first (once after an update, a new driver or new settings); the game starts when they are ready. Launch Now is offered once the core is made."
+                    } else {
+                        "Preparing shaders: every compute pipeline, then the list."
+                    },
+                );
+                self.warm = Some(WarmJob {
+                    run,
+                    state: progress::Job::new(ShaderMode::Warm),
+                    mode: ShaderMode::Warm,
+                    stop_file,
+                    stopping: None,
+                    then_play,
+                });
+            }
+            Err(e) => self.say(
+                Tone::Error,
+                format!("Could not start {}: {e}", exe.display()),
+            ),
+        }
+    }
+
+    /// Play: the shader cache checked first (when "Prepare shaders before
+    /// Play" is on) and prepared if it is not warm for this game, else the
+    /// game.
     fn start_game(&mut self, ctx: &egui::Context) {
+        if self.warm.is_some() {
+            self.say(
+                Tone::Warning,
+                "Wait for the shader job to finish (or stop it) first.",
+            );
+            return;
+        }
+        if !self.s.auto_prepare {
+            return self.launch_game(ctx);
+        }
+        let Some(key) = self.check_key() else {
+            // No exe: `launch_game` says so.
+            return self.launch_game(ctx);
+        };
+        match self.check.status(&key) {
+            Some(cache_check::Status::Stale(_)) => self.start_prepare(ctx, true),
+            Some(_) => self.launch_game(ctx),
+            None => {
+                self.play_when_checked = true;
+                self.check.tick(&key, Instant::now(), true);
+                self.say(Tone::Info, "Checking the shader cache...");
+            }
+        }
+    }
+
+    /// Starts the game now.
+    fn launch_game(&mut self, ctx: &egui::Context) {
         if self.warm.is_some() {
             self.say(
                 Tone::Warning,
@@ -593,8 +716,11 @@ impl App {
             && let Some(job) = self.warm.take()
         {
             let _ = std::fs::remove_file(&job.stop_file);
+            // The stamp may have changed: check again.
+            self.check.invalidate();
             let stopped = job.stopping.is_some();
-            play = job.stopping.as_ref().is_some_and(|s| s.then_play);
+            play = job.stopping.as_ref().is_some_and(|s| s.then_play)
+                || (job.then_play && !stopped && status.success());
             let what = match job.mode {
                 ShaderMode::Warm => "Shaders warmed",
                 ShaderMode::Translate => "shaders.rpf translated",
@@ -619,7 +745,25 @@ impl App {
             self.last_warm = Some(job.state);
         }
         if play {
-            self.start_game(ctx);
+            self.launch_game(ctx);
+        }
+        // The shader cache's check, while nothing runs (a warm changes it,
+        // a game holds the folder).
+        if self.warm.is_none()
+            && self.game.is_none()
+            && let Some(key) = self.check_key()
+        {
+            let came = self
+                .check
+                .tick(&key, Instant::now(), self.play_when_checked);
+            if self.check.running() || self.check.status(&key).is_none() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            if came && self.play_when_checked && self.check.status(&key).is_some() {
+                self.play_when_checked = false;
+                self.message = None;
+                self.start_game(ctx);
+            }
         }
         if let Some(status) = game_ended
             && let Some(run) = self.game.take()
@@ -1531,10 +1675,13 @@ impl App {
         let warming = self.warm.is_some();
         let mode = self.warm.as_ref().map_or(self.s.shader_mode, |w| w.mode);
         let stopping = self.warm.as_ref().is_some_and(|w| w.stopping.is_some());
+        let check = self.cache_state().cloned();
+        let checking = self.check.running();
         let mut start = false;
         let mut stop = false;
         let mut play = false;
         let mut force = false;
+        let mut prepare_now = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let s = &mut self.s;
@@ -1618,8 +1765,38 @@ impl App {
                 (Some(_), None) => (String::new(), color::TEXT_SECONDARY),
             };
             ui.add(egui::Label::new(RichText::new(what).small().color(tone)).wrap());
-            let status = preset::cache_status(cache.as_deref(), SystemTime::now());
-            ui.label(RichText::new(status).small().color(color::TEXT_TERTIARY));
+            let blob = preset::cache_status(cache.as_deref(), SystemTime::now());
+            let (line, tone) = match &check {
+                Some(st) if st.stale() => (st.line(), color::CAUTION),
+                Some(st @ cache_check::Status::Fresh) => (st.line(), color::SUCCESS),
+                Some(st) => (st.line(), color::TEXT_TERTIARY),
+                None if checking => ("Shader cache: checking...".to_owned(), color::TEXT_TERTIARY),
+                None => (String::new(), color::TEXT_TERTIARY),
+            };
+            if !line.is_empty() {
+                ui.add(egui::Label::new(RichText::new(line).small().color(tone)).wrap());
+            }
+            ui.label(RichText::new(blob).small().color(color::TEXT_TERTIARY));
+            Self::divider(ui);
+            Self::toggle_row(
+                ui,
+                self.theme.accent,
+                "Prepare shaders before Play",
+                "When the cache is not warm for this victory.exe, these settings or a new driver: compile every compute pipeline and the list's core first (Launch Now at the core; safe to stop, it resumes)",
+                &mut s.auto_prepare,
+            );
+            if check.as_ref().is_some_and(cache_check::Status::stale) && !warming {
+                ui.horizontal(|ui| {
+                    let b = self.theme.with_icon(icon::FLASH, "Prepare Shaders Now");
+                    if ui
+                        .add_enabled(self.game.is_none(), egui::Button::new(b))
+                        .on_hover_text("Every compute pipeline of the game, then the list and the runs' own record, in batches a driver crash cannot end")
+                        .clicked()
+                    {
+                        prepare_now = true;
+                    }
+                });
+            }
             Self::divider(ui);
 
             let state = self
@@ -1747,6 +1924,9 @@ impl App {
         }
         if start {
             self.start_shader_job(ctx);
+        }
+        if prepare_now {
+            self.start_prepare(ctx, false);
         }
     }
 
@@ -1949,10 +2129,13 @@ impl App {
                         .as_ref()
                         .is_some_and(|w| w.stopping.is_none() && w.state.core_ready());
                     let stopping = self.warm.as_ref().is_some_and(|w| w.stopping.is_some());
+                    let prepare_first = self.s.auto_prepare
+                        && self.cache_state().is_some_and(cache_check::Status::stale);
                     let label = match self.warm.as_ref().map(|w| w.mode) {
                         Some(ShaderMode::Translate) if ready => "Stop & Play Now",
                         Some(_) if ready => "Stop Warm & Play Now",
                         Some(_) if stopping => "Stopping...",
+                        None if prepare_first => "Prepare Shaders & Play",
                         _ => "Launch Game",
                     };
                     let b = RichText::new(self.theme.with_icon(icon::PLAY, label))
