@@ -79,6 +79,7 @@ pub fn run(
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
+    let storage_dir = storage.clone();
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     // `VICTORY_CONSOLE=series-s` (or `series-x`) stands for `--console`: the
     // run queue's jobs (`tools/runq`) pass environment variables only. It
@@ -99,6 +100,14 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // A `settings.ini` beside the storage folder (the bench kit's console
+    // profile) goes into the title's `settings.xml`, which the title reads
+    // when it starts. Nothing happens without that file.
+    if execute {
+        let outcome =
+            crate::settings_ini::run(&storage_dir, crate::settings_ini::Overrides::from_env());
+        crate::settings_ini::say(&outcome);
+    }
     // DLSS (`VICTORY_DLSS=1`): Streamline starts before the title's DLLs,
     // the title and the Vulkan device (manual hooking; CUDA's room above
     // the title's window). Nothing happens without the switch.

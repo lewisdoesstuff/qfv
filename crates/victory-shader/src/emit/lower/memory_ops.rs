@@ -129,7 +129,7 @@ impl<'a> Lower<'a> {
                 unreachable!()
             };
             if *d16 || *a16 {
-                return Err("a 16-bit image atomic");
+                return Err("a sixteen-bit image atomic");
             }
             // Compare-exchange consumes a replacement followed by a comparand.
             let compare = code == u32::MAX;
@@ -341,7 +341,7 @@ impl<'a> Lower<'a> {
             // the bias, and the sampler is a comparison sampler.
             let cmp = matches!(op, 64 | 65);
             if cmp && (*a16 || dmask.count_ones() != 1) {
-                return Err("a comparison sample of 16-bit coordinates or several channels");
+                return Err("a comparison sample of sixteen-bit coordinates or several channels");
             }
             let sh = self.handle(site, ss, true, (14 | if cmp { 0x8000 } else { 0 }, 0))?;
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
@@ -1041,7 +1041,7 @@ impl<'a> Lower<'a> {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     self.s.m.bin(c, Bin::Add, index, off)
                 }
-                Some(_) => return Err("a byte or 16-bit buffer access by index"),
+                Some(_) => return Err("a byte or sixteen-bit buffer access by index"),
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);

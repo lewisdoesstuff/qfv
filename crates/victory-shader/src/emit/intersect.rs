@@ -76,7 +76,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         if *a16 || *d16 || *tfe || *lwe || *dmask != 0xf {
-            return Err("a ray-tracing node test with 16-bit operands or a partial result");
+            return Err("a ray-tracing node test with sixteen-bit operands or a partial result");
         }
         let wide = inst.name() == "image_bvh64_intersect_ray";
         // Operand VGPRs in order: the node pointer (two dwords in the

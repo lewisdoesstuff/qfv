@@ -222,7 +222,7 @@ impl Lower<'_> {
     fn load_gs_input(&mut self, id: usize, col: u8, vertex: u8) -> Result<super::V, Why> {
         if self.s.inputs[id].half {
             // shortcut: 16-bit geometry inputs are not unpacked.
-            return Err("a 16-bit geometry input");
+            return Err("a sixteen-bit geometry input");
         }
         let vertices = self.s.geometry.map_or(0, |g| g.input_vertices());
         if u32::from(vertex) >= vertices {
@@ -284,7 +284,7 @@ impl Lower<'_> {
             if self.s.outputs[id].half {
                 // shortcut: 16-bit outputs (as `export` packs them) are
                 // not followed into LDS.
-                return Err("a 16-bit output of a merged geometry stage");
+                return Err("a sixteen-bit output of a merged geometry stage");
             }
             let x = self.i32_of(out.value)?;
             stores.push((id, out.channel - self.s.outputs[id].col, out.value, x));
