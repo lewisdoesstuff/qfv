@@ -22,6 +22,9 @@
 //! Log lines (INFO, release too; read by tools/runq/bench.py, keep stable):
 //! `BENCH_WORLD`, `BENCH_START`, `BENCH_MARK`, `BENCH_SEG`, `BENCH_HITCH`,
 //! `BENCH_CLOCK`, `BENCH_DONE`, `BENCH_ERROR`; fields are `key=value`.
+//! (`BENCH_FLY` is a warning: a `fly=` path longer than its segment.)
+//! A `fly=<path>` segment ([`route`]) moves the title's script camera along
+//! the path by the route clock, every present, and counts as `moving=1`.
 
 pub mod record;
 pub mod route;
@@ -97,7 +100,7 @@ pub fn wants_title() -> bool {
             || b.route
                 .segs
                 .iter()
-                .any(|s| s.go.is_some() || s.cam.is_some())
+                .any(|s| s.go.is_some() || s.cam.is_some() || s.fly.is_some())
     })
 }
 
@@ -520,6 +523,9 @@ pub(crate) fn presented() {
                     }
                     Some(at) => *seg = Some(open(b, at, now, start, presents)),
                     None => {
+                        // The script camera goes back to the game's own.
+                        #[cfg(windows)]
+                        title::want_camera(None);
                         DONE_US.store(micros(now), Relaxed);
                         tracing::info!(
                             "BENCH_DONE route={} hash={:016x} laps={} wall_s={t:.1} present={presents}",
@@ -533,6 +539,16 @@ pub(crate) fn presented() {
                 }
             }
             let Some(g) = seg.as_mut() else { return };
+            // A flown camera: where the path is on the route clock (so
+            // `clock sim` flies the same path at any frame rate).
+            #[cfg(windows)]
+            if let Some(a) = at
+                && let Some(p) = b.route.segs[g.at.seg].fly
+                && title_ready()
+                && let Some(cam) = fly_cam(b, p, a.into, b.route.segs[g.at.seg].seconds)
+            {
+                title::update_camera(cam);
+            }
             g.all += 1;
             let into = (now - g.began).as_secs_f64();
             if into > b.route.trim_s {
@@ -588,6 +604,19 @@ fn resolve(rel: bool, at: [f32; 3]) -> Option<[f32; 3]> {
     Some([o[0] + at[0], o[1] + at[1], o[2] + at[2]])
 }
 
+/// The flown camera `into_s` seconds into a segment of `seg_seconds`, its
+/// place resolved as a view's.
+#[cfg(windows)]
+fn fly_cam(b: &Bench, path: usize, into_s: f64, seg_seconds: f64) -> Option<title::Cam> {
+    let p = &b.route.paths[path];
+    let s = p.sample(into_s, seg_seconds);
+    Some(title::Cam {
+        at: resolve(p.rel, s.at)?,
+        towards: s.towards,
+        wide: s.wide,
+    })
+}
+
 /// Whether the title's commands can be called (P1/P2 hook ready).
 fn title_ready() -> bool {
     #[cfg(windows)]
@@ -599,14 +628,30 @@ fn title_ready() -> bool {
 fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -> Segment {
     #[cfg(windows)]
     if title_ready() {
-        title::want_camera(b.route.segs[at.seg].cam.and_then(|v| {
-            let v = &b.route.views[v];
-            Some(title::Cam {
-                at: resolve(v.rel, v.at)?,
-                towards: v.towards,
-                wide: v.wide,
-            })
-        }));
+        let seg = &b.route.segs[at.seg];
+        title::want_camera(
+            seg.cam
+                .and_then(|v| {
+                    let v = &b.route.views[v];
+                    Some(title::Cam {
+                        at: resolve(v.rel, v.at)?,
+                        towards: v.towards,
+                        wide: v.wide,
+                    })
+                })
+                // A flight starts from its first waypoint.
+                .or_else(|| fly_cam(b, seg.fly?, 0.0, seg.seconds)),
+        );
+    }
+    if let Some(p) = b.route.segs[at.seg].fly {
+        let (path, secs) = (&b.route.paths[p], b.route.segs[at.seg].seconds);
+        if path.duration_s(secs) > secs {
+            tracing::warn!(
+                "BENCH_FLY path={} is {:.1} s of legs in a {secs:.1} s segment: it is cut short",
+                path.name,
+                path.duration_s(secs)
+            );
+        }
     }
     if at.seg == 0
         && let Some(ab) = &b.ab
@@ -708,7 +753,7 @@ fn close(b: &Bench, mut g: Segment, now: Instant, start: Instant, presents: u64)
     tracing::info!(
         "BENCH_SEG lap={lap} seg={i} name={} moving={} bits={bits} s={:.1} frames={} all={} fps={:.2} mean={:.1} p50={:.1} p90={:.1} p99={:.1} max={:.1} over100={} over125={} over200={} over500={} over1000={} long_ms={:.0} draws={:.0} refresh_ms={:.2} uploads={:.1} copy_mb={:.2} pipe_ms={:.2} disk_reads={:.1} disk_mb={:.1} guard_faults={:.1} vram_max={} vram_end={} shared_max={} commit_max={}",
         seg.name,
-        u8::from(seg.pad.moves()),
+        u8::from(seg.moves()),
         (now - g.began).as_secs_f64(),
         s.frames,
         g.all,

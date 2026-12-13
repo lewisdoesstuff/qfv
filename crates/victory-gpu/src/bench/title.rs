@@ -550,6 +550,9 @@ struct CamHold {
     since: Option<Instant>,
     checked: bool,
     seldom: Option<Instant>,
+    /// The camera is flown ([`update_camera`] moved it): the title shows
+    /// it a frame or two late, so the check allows for that.
+    flying: bool,
 }
 
 static CAM: Mutex<CamHold> = Mutex::new(CamHold {
@@ -558,6 +561,7 @@ static CAM: Mutex<CamHold> = Mutex::new(CamHold {
     since: None,
     checked: false,
     seldom: None,
+    flying: false,
 });
 
 /// The bench wants this fixed camera from now on (none: the game's own).
@@ -567,8 +571,24 @@ pub(super) fn want_camera(v: Option<Cam>) {
         c.want = v;
         c.checked = false;
         c.since = Some(Instant::now());
+        c.flying = false;
     }
 }
+
+/// A flown camera's next place (every present): the camera wanted moves,
+/// and the check of `BENCH_CAM` stays as it was (once, a second after
+/// [`want_camera`]). Nothing while no camera is wanted.
+pub(super) fn update_camera(v: Cam) {
+    let mut c = CAM.lock().unwrap_or_else(|e| e.into_inner());
+    if c.want.is_some() {
+        c.want = Some(v);
+        c.flying = true;
+    }
+}
+
+/// How far the picture's camera may trail a flown camera's place (m):
+/// a frame or two at 40 m/s, and the script's tick.
+const FLY_LAG_M: f32 = 6.0;
 
 fn v3(a: [f32; 3]) -> String {
     format!("{:.2},{:.2},{:.2}", a[0], a[1], a[2])
@@ -715,14 +735,18 @@ fn step_camera(t: &Title) {
                 + (seen[2] - v.at[2]).powi(2))
             .sqrt();
             // The title's scripts turn script cameras off at the end of a scene.
+            // (Idempotent, and at most every HOLD_EVERY, so a flown camera
+            // trailing by a few metres may trip it harmlessly.)
             if off > 5.0 {
                 t.show_cameras(true);
             }
             if !c.checked && c.since.is_some_and(|s| now - s > Duration::from_secs(1)) {
                 c.checked = true;
+                // A flown camera is seen from where it was a frame or two ago.
+                let within = if c.flying { FLY_LAG_M } else { 1.0 };
                 tracing::info!(
                     "BENCH_CAM state=check ok={} off_m={off:.2} seen_from={} towards={} wide={wide:.1}",
-                    u8::from(off <= 1.0),
+                    u8::from(off <= within),
                     v3(seen),
                     v3(towards)
                 );

@@ -16,6 +16,21 @@
 //! seg walk-pan  30  LY=0.50 RX=0.20 buttons=A
 //! ```
 //!
+//! A moving camera: `path <name>`, then `wp <name> [rel] x y z pitch roll
+//! yaw wide [speed=<m/s>]` lines (2 or more), flown by `seg ... fly=<name>`
+//! (not with `cam=`). `speed=` on a waypoint is the speed on the leg that
+//! leaves it and on later legs without one; with no `speed=` at all the
+//! path is flown at one speed over the segment's seconds (see
+//! [`Path::sample`]).
+//!
+//! ```text
+//! path sweep
+//! wp sweep rel 0 0 30 -20 0 170 60 speed=8
+//! wp sweep rel 40 0 30 -20 0 -170 60 speed=20
+//! wp sweep rel 120 0 30 -20 0 -100 60
+//! seg fly-sweep 12 fly=sweep
+//! ```
+//!
 //! The route's hash covers its lines as parsed (comments and spacing left
 //! out), so two runs compare only when they drove the same route.
 
@@ -99,6 +114,17 @@ pub struct Seg {
     /// P2: through the segment, a fixed camera at this view (an index of
     /// [`Route::views`]).
     pub cam: Option<usize>,
+    /// `fly=<path>`: through the segment, a moving camera along this path
+    /// (an index of [`Route::paths`]); not with `cam`.
+    pub fly: Option<usize>,
+}
+
+impl Seg {
+    /// Whether the picture moves in this segment: the sticks are off
+    /// centre, or a camera flies.
+    pub fn moves(&self) -> bool {
+        self.pad.moves() || self.fly.is_some()
+    }
 }
 
 /// `place <name> <x> <y> <z> <heading>`: where the player is put.
@@ -127,6 +153,129 @@ pub struct View {
     pub at: [f32; 3],
     pub towards: [f32; 3],
     pub wide: f32,
+}
+
+/// `wp <path> [rel] <x> <y> <z> <pitch> <roll> <yaw> <wide> [speed=<m/s>]`:
+/// one point of a camera path (degrees; metres).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waypoint {
+    pub at: [f32; 3],
+    /// Pitch, roll, yaw (degrees).
+    pub towards: [f32; 3],
+    pub wide: f32,
+    /// The speed (m/s) on the leg that leaves this waypoint, and on the
+    /// legs after it that name none. Not used on the last waypoint.
+    pub speed: Option<f64>,
+}
+
+/// `path <name>` and its `wp` lines: a camera path, flown by `seg ... fly=<name>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Path {
+    pub name: String,
+    /// As [`Place::rel`]; the same for every waypoint of a path (distances
+    /// between an absolute and a relative point are not known when the
+    /// route is read).
+    pub rel: bool,
+    pub waypoints: Vec<Waypoint>,
+}
+
+/// Where a flown camera is: [`View`]'s fields, as [`Path::sample`] finds them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub at: [f32; 3],
+    pub towards: [f32; 3],
+    pub wide: f32,
+}
+
+impl Path {
+    fn leg_m(&self, i: usize) -> f64 {
+        let (a, b) = (self.waypoints[i].at, self.waypoints[i + 1].at);
+        (0..3)
+            .map(|k| (f64::from(b[k]) - f64::from(a[k])).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    fn total_m(&self) -> f64 {
+        (0..self.waypoints.len() - 1).map(|i| self.leg_m(i)).sum()
+    }
+
+    /// Seconds on leg `i` (from waypoint `i` to `i + 1`) in a segment of
+    /// `seg_seconds`, given the path's whole length `total_m`.
+    ///
+    /// - Waypoint `i`'s `speed=`, else the last `speed=` of an earlier
+    ///   waypoint: the leg takes `distance / speed` (0 s for no distance).
+    /// - No `speed=` yet (none at all, or only on later waypoints): the
+    ///   uniform speed that covers the whole path in `seg_seconds`
+    ///   (`total_m / seg_seconds`). With no distance at all, the legs share
+    ///   `seg_seconds` equally.
+    fn leg_s(&self, i: usize, seg_seconds: f64, total_m: f64) -> f64 {
+        let d = self.leg_m(i);
+        let speed = self.waypoints[..=i].iter().rev().find_map(|w| w.speed);
+        match speed {
+            Some(v) => d / v,
+            None if total_m > 0.0 => d / total_m * seg_seconds,
+            None => seg_seconds / (self.waypoints.len() - 1) as f64,
+        }
+    }
+
+    /// Seconds the path takes in a segment of `seg_seconds`: `seg_seconds`
+    /// if no waypoint names a speed, else the legs' sum (which may be more
+    /// or less than the segment; the camera then holds the last waypoint,
+    /// or the segment ends first).
+    pub fn duration_s(&self, seg_seconds: f64) -> f64 {
+        let total_m = self.total_m();
+        (0..self.waypoints.len() - 1)
+            .map(|i| self.leg_s(i, seg_seconds, total_m))
+            .sum()
+    }
+
+    /// The camera `into_s` seconds into a segment of `seg_seconds`: the
+    /// position, pitch, roll and width linear along the leg, the yaw the
+    /// short way round (never a turn the long way over 180 degrees).
+    /// Before the start the first waypoint holds, after the path's duration
+    /// the last. A pure function of its arguments: the same on any run.
+    pub fn sample(&self, into_s: f64, seg_seconds: f64) -> Sample {
+        let n = self.waypoints.len();
+        let pick = |w: &Waypoint| Sample {
+            at: w.at,
+            towards: [w.towards[0], w.towards[1], wrap_deg(w.towards[2])],
+            wide: w.wide,
+        };
+        let total_m = self.total_m();
+        let mut t = if into_s.is_nan() { 0.0 } else { into_s };
+        for i in 0..n - 1 {
+            let s = self.leg_s(i, seg_seconds, total_m);
+            if t < s {
+                let k = (t.max(0.0) / s) as f32;
+                let (a, b) = (&self.waypoints[i], &self.waypoints[i + 1]);
+                let lerp = |x: f32, y: f32| x + (y - x) * k;
+                let yaw = a.towards[2] + short_deg(a.towards[2], b.towards[2]) * k;
+                return Sample {
+                    at: std::array::from_fn(|c| lerp(a.at[c], b.at[c])),
+                    towards: [
+                        lerp(a.towards[0], b.towards[0]),
+                        lerp(a.towards[1], b.towards[1]),
+                        wrap_deg(yaw),
+                    ],
+                    wide: lerp(a.wide, b.wide),
+                };
+            }
+            t -= s;
+        }
+        pick(&self.waypoints[if into_s <= 0.0 { 0 } else { n - 1 }])
+    }
+}
+
+/// An angle in degrees brought into [-180, 180).
+fn wrap_deg(a: f32) -> f32 {
+    (a + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// The signed turn from `a` to `b` the short way, in [-180, 180].
+fn short_deg(a: f32, b: f32) -> f32 {
+    let d = (b - a).rem_euclid(360.0);
+    if d > 180.0 { d - 360.0 } else { d }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,6 +328,7 @@ pub struct Route {
     pub segs: Vec<Seg>,
     pub places: Vec<Place>,
     pub views: Vec<View>,
+    pub paths: Vec<Path>,
     /// World holds through the title's commands (`bench/title.rs`).
     pub hold_clock: Option<ClockHold>,
     pub hold_weather: Option<WeatherHold>,
@@ -242,6 +392,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
         segs: Vec::new(),
         places: Vec::new(),
         views: Vec::new(),
+        paths: Vec::new(),
         hold_clock: None,
         hold_weather: None,
         hash: 0xcbf2_9ce4_8422_2325,
@@ -365,6 +516,57 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     wide: n(w)?,
                 });
             }
+            ("path", [name]) => {
+                if r.paths.iter().any(|p| p.name == *name) {
+                    return Err(at(format!("path {name} is declared twice")));
+                }
+                r.paths.push(Path {
+                    name: name.to_string(),
+                    rel: false,
+                    waypoints: Vec::new(),
+                });
+            }
+            ("wp", [name, more @ ..]) if matches!(more.len(), 7..=9) => {
+                let (speed, more) = match more {
+                    [v @ .., last] if last.starts_with("speed=") => {
+                        let s = number(&last[6..], "wp speed").map_err(at)?;
+                        if s <= 0.0 {
+                            return Err(at(format!("wp: speed must be over 0: {last}")));
+                        }
+                        (Some(s), v)
+                    }
+                    v => (None, v),
+                };
+                let (rel, v) = match more {
+                    ["rel", v @ ..] => (true, v),
+                    v => (false, v),
+                };
+                let [x, y, z, p, ro, ya, w] = v else {
+                    return Err(at(
+                        "wp wants <path> [rel] x y z pitch roll yaw wide [speed=<m/s>]".into(),
+                    ));
+                };
+                let n = |s: &str| number(s, "wp").map_err(at).map(|v| v as f32);
+                let wp = Waypoint {
+                    at: [n(x)?, n(y)?, n(z)?],
+                    towards: [n(p)?, n(ro)?, n(ya)?],
+                    wide: n(w)?,
+                    speed,
+                };
+                let path = r
+                    .paths
+                    .iter_mut()
+                    .find(|p| p.name == *name)
+                    .ok_or_else(|| at(format!("wp {name}: no such path (path line first)")))?;
+                if path.waypoints.is_empty() {
+                    path.rel = rel;
+                } else if path.rel != rel {
+                    return Err(at(format!(
+                        "wp {name}: rel must be the same on every waypoint of a path"
+                    )));
+                }
+                path.waypoints.push(wp);
+            }
             ("seg", [name, seconds, fields @ ..]) => {
                 let seconds = number(seconds, "seg seconds").map_err(at)?;
                 if seconds <= 0.0 {
@@ -372,7 +574,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
                 }
                 let mut axes = [0.0f32; 6];
                 let (mut pressed, mut ramp) = (0, 0.5);
-                let (mut go, mut settle, mut cam) = (None, 5.0, None);
+                let (mut go, mut settle, mut cam, mut fly) = (None, 5.0, None, None);
                 for f in fields {
                     let (k, v) = f
                         .split_once('=')
@@ -404,6 +606,15 @@ pub fn parse(text: &str) -> Result<Route, String> {
                                     at(format!("cam={v}: no such view (view lines first)"))
                                 })?)
                         }
+                        "fly" => {
+                            let i = r.paths.iter().position(|p| p.name == v).ok_or_else(|| {
+                                at(format!("fly={v}: no such path (path lines first)"))
+                            })?;
+                            if r.paths[i].waypoints.len() < 2 {
+                                return Err(at(format!("fly={v}: a path needs 2 waypoints")));
+                            }
+                            fly = Some(i);
+                        }
                         "buttons" => {
                             for b in v.split('+') {
                                 pressed |= button(b).map_err(at)?;
@@ -411,6 +622,9 @@ pub fn parse(text: &str) -> Result<Route, String> {
                         }
                         _ => return Err(at(format!("seg: unknown field {k}"))),
                     }
+                }
+                if cam.is_some() && fly.is_some() {
+                    return Err(at("seg: cam= and fly= are exclusive".into()));
                 }
                 r.segs.push(Seg {
                     name: name.to_string(),
@@ -420,6 +634,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     go,
                     settle,
                     cam,
+                    fly,
                 });
             }
             _ => return Err(at(format!("not understood: {}", words.join(" ")))),
@@ -642,6 +857,205 @@ seg a 5"
         assert!(parse("route x\nstart 90\nseg a 5").is_err());
         assert!(parse("route x\nfly away\nseg a 5").is_err());
         assert!(parse("route x\nseg a 5 buttons=Start").is_err());
+    }
+
+    const SWEEP: &str = "route x\npath p\nwp p rel 0 0 30 -20 0 170 60 speed=8\n\
+        wp p rel 40 0 30 -10 5 -170 50 speed=20\nwp p rel 120 0 30 0 0 -100 40 speed=40\n\
+        wp p rel 120 30 30 0 0 -100 40\n";
+
+    fn near(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+    }
+
+    #[test]
+    fn paths_and_flights_are_read() {
+        let r = parse(&format!("{SWEEP}seg a 5\nseg b 9 fly=p")).unwrap();
+        assert_eq!(r.paths.len(), 1);
+        let p = &r.paths[0];
+        assert!(p.rel && p.waypoints.len() == 4);
+        assert_eq!(p.waypoints[0].speed, Some(8.0));
+        assert_eq!(p.waypoints[3].speed, None);
+        assert_eq!(p.waypoints[1].towards, [-10.0, 5.0, -170.0]);
+        assert_eq!((r.segs[0].fly, r.segs[1].fly), (None, Some(0)));
+        assert!(r.segs[1].moves() && !r.segs[0].moves());
+        assert!(!r.segs[1].pad.moves());
+        // absolute, no speeds
+        let r = parse("route x\npath q\nwp q 1 2 3 0 0 0 60\nwp q 4 6 3 0 0 90 60\nseg a 5 fly=q")
+            .unwrap();
+        assert!(!r.paths[0].rel && r.paths[0].waypoints[1].speed.is_none());
+        // the route's hash covers the path lines
+        let h = parse(&format!("{SWEEP}seg a 5 fly=p")).unwrap().hash;
+        let changed = SWEEP.replace("speed=8", "speed=9");
+        assert_ne!(parse(&format!("{changed}seg a 5 fly=p")).unwrap().hash, h);
+        // a pad segment with sticks and a flight at once is fine
+        assert!(parse(&format!("{SWEEP}seg a 5 RX=0.3 fly=p")).is_ok());
+    }
+
+    #[test]
+    fn bad_paths_are_refused() {
+        let two = "route x\npath p\nwp p 0 0 0 0 0 0 60\nwp p 9 0 0 0 0 0 60\n";
+        assert!(parse(&format!("{two}seg a 5 fly=p")).is_ok());
+        // unknown path, a path with one waypoint, or none
+        assert!(parse(&format!("{two}seg a 5 fly=nowhere")).is_err());
+        assert!(parse("route x\npath p\nwp p 0 0 0 0 0 0 60\nseg a 5 fly=p").is_err());
+        assert!(parse("route x\npath p\nseg a 5 fly=p").is_err());
+        // wp before its path; a path twice
+        assert!(parse("route x\nwp p 0 0 0 0 0 0 60\nseg a 5").is_err());
+        assert!(parse(&format!("{two}path p\nseg a 5")).is_err());
+        // fly with cam
+        let view = "view v 0 0 0 0 0 0 60\n";
+        assert!(parse(&format!("{two}{view}seg a 5 cam=v fly=p")).is_err());
+        assert!(parse(&format!("{two}{view}seg a 5 fly=p cam=v")).is_err());
+        // speeds
+        assert!(parse(&format!("{two}wp p 1 0 0 0 0 0 60 speed=0\nseg a 5")).is_err());
+        assert!(parse(&format!("{two}wp p 1 0 0 0 0 0 60 speed=-3\nseg a 5")).is_err());
+        assert!(parse(&format!("{two}wp p 1 0 0 0 0 0 60 speed=fast\nseg a 5")).is_err());
+        // rel disagrees with the path's first waypoint
+        assert!(parse(&format!("{two}wp p rel 1 0 0 0 0 0 60\nseg a 5")).is_err());
+        assert!(
+            parse("route x\npath p\nwp p rel 0 0 0 0 0 0 60\nwp p 1 0 0 0 0 0 60\nseg a 5")
+                .is_err()
+        );
+        // wrong counts, and a top-level fly
+        assert!(parse(&format!("{two}wp p 1 0 0 0 0 60\nseg a 5")).is_err());
+        assert!(parse(&format!("{two}wp p 1 0 0 0 0 0 60 speed=1 extra\nseg a 5")).is_err());
+        assert!(parse("route x\nfly away\nseg a 5").is_err());
+    }
+
+    #[test]
+    fn a_path_at_one_speed_covers_the_segment() {
+        let r = parse(
+            "route x\npath p\nwp p 0 0 0 0 0 0 60\nwp p 10 0 0 0 0 0 60\n\
+             wp p 10 30 0 -40 10 90 40\nseg a 8 fly=p",
+        )
+        .unwrap();
+        let p = &r.paths[0];
+        // 40 m in 8 s: 5 m/s; the first leg takes 2 s, the second 6 s.
+        assert!((p.duration_s(8.0) - 8.0).abs() < 1e-9);
+        near(p.sample(0.0, 8.0).at[0], 0.0);
+        near(p.sample(1.0, 8.0).at[0], 5.0);
+        near(p.sample(2.0, 8.0).at[0], 10.0);
+        let m = p.sample(5.0, 8.0);
+        near(m.at[1], 15.0);
+        near(m.towards[0], -20.0);
+        near(m.towards[1], 5.0);
+        near(m.towards[2], 45.0);
+        near(m.wide, 50.0);
+        // the end holds the last waypoint, and so does any time after
+        for t in [8.0, 8.5, 1e9] {
+            let e = p.sample(t, 8.0);
+            assert_eq!(
+                (e.at, e.towards, e.wide),
+                ([10.0, 30.0, 0.0], [-40.0, 10.0, 90.0], 40.0)
+            );
+        }
+        // and before the start, the first
+        for t in [0.0, -3.0, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(p.sample(t, 8.0).at, [0.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn a_path_takes_each_legs_speed() {
+        // 40 m at 8, 80 m at 20, 30 m at 40 (the last waypoint names none, so
+        // the third leg's speed 40 stays): 5 s, 4 s, 0.75 s.
+        let r = parse(&format!("{SWEEP}seg a 30 fly=p")).unwrap();
+        let p = &r.paths[0];
+        assert!((p.duration_s(30.0) - 9.75).abs() < 1e-9);
+        // The segment's seconds do not matter once the speeds are named.
+        assert!((p.duration_s(5.0) - 9.75).abs() < 1e-9);
+        near(p.sample(2.5, 30.0).at[0], 20.0);
+        near(p.sample(5.0, 30.0).at[0], 40.0);
+        near(p.sample(7.0, 30.0).at[0], 80.0);
+        near(p.sample(9.0, 30.0).at[0], 120.0);
+        near(p.sample(9.0, 30.0).at[1], 0.0);
+        near(p.sample(9.375, 30.0).at[1], 15.0);
+        near(p.sample(9.75, 30.0).at[1], 30.0);
+        near(p.sample(20.0, 30.0).at[1], 30.0);
+        near(p.sample(1.0, 30.0).wide, 60.0 - 10.0 / 5.0);
+    }
+
+    #[test]
+    fn unnamed_speeds_carry_forward_or_fall_back_to_uniform() {
+        // Speed on the middle waypoint only: the first leg has none yet and
+        // flies at the uniform speed (total 30 m over 6 s = 5 m/s: 2 s), the
+        // second at 10 m/s (1 s) and the third (named by carry-over) too.
+        let r = parse(
+            "route x\npath p\nwp p 0 0 0 0 0 0 60\nwp p 10 0 0 0 0 0 60 speed=10\n\
+             wp p 20 0 0 0 0 0 60\nwp p 30 0 0 0 0 0 60\nseg a 6 fly=p",
+        )
+        .unwrap();
+        let p = &r.paths[0];
+        assert!((p.duration_s(6.0) - 4.0).abs() < 1e-9);
+        near(p.sample(1.0, 6.0).at[0], 5.0);
+        near(p.sample(2.0, 6.0).at[0], 10.0);
+        near(p.sample(2.5, 6.0).at[0], 15.0);
+        near(p.sample(3.5, 6.0).at[0], 25.0);
+        near(p.sample(4.0, 6.0).at[0], 30.0);
+        near(p.sample(6.0, 6.0).at[0], 30.0);
+        // A speed on the first waypoint holds for the rest of the path.
+        let r = parse(
+            "route x\npath p\nwp p 0 0 0 0 0 0 60 speed=10\nwp p 10 0 0 0 0 0 60\n\
+             wp p 30 0 0 0 0 0 60\nseg a 6 fly=p",
+        )
+        .unwrap();
+        assert!((r.paths[0].duration_s(6.0) - 3.0).abs() < 1e-9);
+        near(r.paths[0].sample(2.0, 6.0).at[0], 20.0);
+    }
+
+    #[test]
+    fn a_still_path_and_a_zero_leg_do_not_divide_by_zero() {
+        // No distance at all, no speeds: the legs share the seconds.
+        let r = parse(
+            "route x\npath p\nwp p 0 0 0 0 0 0 60\nwp p 0 0 0 -30 0 0 60\n\
+             wp p 0 0 0 -30 0 90 60\nseg a 4 fly=p",
+        )
+        .unwrap();
+        let p = &r.paths[0];
+        assert!((p.duration_s(4.0) - 4.0).abs() < 1e-9);
+        near(p.sample(1.0, 4.0).towards[0], -15.0);
+        near(p.sample(3.0, 4.0).towards[2], 45.0);
+        // A leg of no length with a speed takes no time.
+        let r = parse(
+            "route x\npath p\nwp p 0 0 0 0 0 0 60 speed=5\nwp p 0 0 0 0 0 0 60\n\
+             wp p 10 0 0 0 0 0 60\nseg a 4 fly=p",
+        )
+        .unwrap();
+        assert!((r.paths[0].duration_s(4.0) - 2.0).abs() < 1e-9);
+        near(r.paths[0].sample(1.0, 4.0).at[0], 5.0);
+    }
+
+    #[test]
+    fn the_yaw_turns_the_short_way() {
+        let r = parse(
+            "route x\npath p\nwp p 0 0 0 0 0 170 60\nwp p 10 0 0 0 0 -170 60\n\
+             wp p 20 0 0 0 0 -10 60\nwp p 30 0 0 0 0 10 60\nseg a 3 fly=p",
+        )
+        .unwrap();
+        let p = &r.paths[0];
+        let yaw = |t| p.sample(t, 3.0).towards[2];
+        near(yaw(0.0), 170.0);
+        // 170 to -170 goes up through 180 (20 degrees), not down through 0.
+        near(yaw(0.5).abs(), 180.0);
+        near(yaw(0.25), 175.0);
+        near(yaw(0.75), -175.0);
+        near(yaw(1.0), -170.0);
+        // -10 to 10 passes 0.
+        near(yaw(2.5), 0.0);
+        // Never a jump over a frame near the wrap.
+        let mut last = yaw(0.0);
+        for i in 1..=300 {
+            let y = yaw(f64::from(i) * 0.01);
+            let d = (y - last).rem_euclid(360.0);
+            assert!(d.min(360.0 - d) < 3.0, "jump {last} -> {y}");
+            last = y;
+        }
+        // And the other way: -170 to 170 goes down through -180.
+        let r =
+            parse("route x\npath p\nwp p 0 0 0 0 0 -170 60\nwp p 10 0 0 0 0 170 60\nseg a 2 fly=p")
+                .unwrap();
+        near(r.paths[0].sample(0.5, 2.0).towards[2], -175.0);
+        near(r.paths[0].sample(1.5, 2.0).towards[2], 175.0);
     }
 
     #[test]
