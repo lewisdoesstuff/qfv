@@ -1257,7 +1257,15 @@ impl Shared {
         q.urgent.push_back(job);
         drop(q);
         self.urgent_work.notify_one();
-        self.work.notify_one();
+        self.wake_general_for_urgent();
+    }
+
+    /// W39-2: the general workers an urgent job wakes ([`general_wake`]).
+    fn wake_general_for_urgent(&self) {
+        match general_wake(hurry_all_on()) {
+            GeneralWake::All => self.work.notify_all(),
+            GeneralWake::One => self.work.notify_one(),
+        }
     }
 
     fn enqueue(&self, job: Job) {
@@ -1300,17 +1308,20 @@ impl Shared {
         }
     }
 
-    /// The next job for a worker; `urgent_only`: the worker kept for the
-    /// jobs a recording waits for ([`CompilePool::hurry`]).
-    fn next_job(&self, urgent_only: bool) -> Option<Job> {
+    /// The next job for a worker, and whether it was a waited-for one;
+    /// `urgent_only`: the worker kept for the jobs a recording waits for
+    /// ([`CompilePool::hurry`]).
+    fn next_job(&self, urgent_only: bool) -> Option<(Job, bool)> {
         let mut q = lock(&self.queues);
         loop {
             if q.shutdown {
                 return None;
             }
             let q2 = &mut *q;
+            // `pick` takes a waited-for job first whenever there is one.
+            let from_urgent = !q2.urgent.is_empty();
             if let Some(j) = pick(&mut q2.urgent, &mut q2.fast, &mut q2.opt, urgent_only) {
-                return Some(j);
+                return Some((j, from_urgent));
             }
             // The urgent worker waits on its own condvar: a general job's
             // notify_one must not be spent waking it (r1f gate: a lost
@@ -1322,6 +1333,71 @@ impl Shared {
             };
             q = cv.wait(q).unwrap_or_else(|p| p.into_inner());
         }
+    }
+}
+
+// ---- W39-2 (12-13): pipeline bursts at cutscene cuts ----------------------
+//
+// Run 2339 (m1 intro): 1,423 pipeline evictions mid-cutscene under the code
+// default of 1200 frames (~35 s at the cutscene's rate; the launcher already
+// sets 18000), and camera cuts that each bind ~185 first pipelines (f4071:
+// an 880 ms frame). Every recording that misses hurries its ticket into
+// `urgent`, which the urgent worker (ABOVE_NORMAL) and every general worker
+// (`pick` prefers it) drain. But a hurried job was in `fast`, so no general
+// worker was idle (an idle one would have taken it from there): they finish
+// their background compile first and then take urgent jobs at BELOW_NORMAL
+// (Wave 35), where the title's own threads (~8.5 of 12 busy) preempt them.
+//
+// `VICTORY_VK_PIPE_HURRY_ALL` (on; `=0`: as before):
+// - a general worker runs a waited-for job at the urgent worker's priority
+//   (+1) and drops back to -1 for the next background job: raised only while
+//   it compiles something a title thread is blocked on;
+// - an urgent job wakes every idle general worker (`notify_all`), not one;
+// - a waiting recording parks on the pool's done condvar
+//   ([`CompilePool::park`]) between checks instead of a plain 200 us sleep,
+//   so it resumes as soon as a pipeline is published.
+// The eviction default is now [`EVICT_FRAMES_DEFAULT`] (no switch: set
+// `VICTORY_VK_PIPE_EVICT_FRAMES` for the old value).
+
+/// `VICTORY_VK_PIPE_EVICT_FRAMES` when unset or not a number (W39-2; the
+/// launcher's value).
+pub const EVICT_FRAMES_DEFAULT: u64 = 18_000;
+
+/// The eviction age in frames for `VICTORY_VK_PIPE_EVICT_FRAMES` = `v`.
+fn evict_frames_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(EVICT_FRAMES_DEFAULT)
+}
+
+/// `VICTORY_VK_PIPE_HURRY_ALL` (on; `=0` off).
+pub fn hurry_all_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_PIPE_HURRY_ALL").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Idle general workers an urgent job wakes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneralWake {
+    One,
+    All,
+}
+
+fn general_wake(hurry_all: bool) -> GeneralWake {
+    if hurry_all {
+        GeneralWake::All
+    } else {
+        GeneralWake::One
+    }
+}
+
+/// The thread priority a worker runs a job at (`set_current_thread_priority`
+/// units): the urgent worker always +1; a general one +1 for a waited-for
+/// job (`from_urgent`) under `hurry_all`, otherwise -1.
+fn job_priority(urgent_only: bool, from_urgent: bool, hurry_all: bool) -> i32 {
+    if urgent_only || (from_urgent && hurry_all) {
+        1
+    } else {
+        -1
     }
 }
 
@@ -1434,7 +1510,9 @@ impl CompilePool {
             let spawned = std::thread::Builder::new().name(name).spawn(move || {
                 // Wave 35: background shader compilers at BELOW_NORMAL (-1) like D3D12
                 // so they don't starve render/sync threads; urgent worker at ABOVE_NORMAL (+1).
-                crate::set_current_thread_priority(if urgent_only { 1 } else { -1 });
+                // W39-2: a general worker is raised while it runs a
+                // waited-for job (`worker`, `job_priority`).
+                crate::set_current_thread_priority(job_priority(urgent_only, false, false));
                 worker(sh, urgent_only)
             });
             match spawned {
@@ -1652,11 +1730,23 @@ impl CompilePool {
         let job = take_ticket(&mut q.fast, t.0, Job::ticket)?;
         q.urgent.push_back(job);
         drop(q);
-        // The urgent worker, and an idle general one if there is one
-        // (whichever comes first takes it; the other finds nothing and waits).
+        // The urgent worker, and idle general ones if there are any
+        // (whichever comes first takes it; the others find nothing and
+        // wait). W39-2: every idle one (`VICTORY_VK_PIPE_HURRY_ALL`).
         sh.urgent_work.notify_one();
-        sh.work.notify_one();
+        sh.wake_general_for_urgent();
         Some(at)
+    }
+
+    /// W39-2: sleeps a recording waiting for a pipeline for up to `d`, or
+    /// until a worker publishes any pipeline (`done_cv`), whichever comes
+    /// first; the caller checks its ticket again. A publish between the
+    /// caller's check and this lock is missed, and costs at most `d` (as
+    /// the plain sleep it replaces did).
+    pub fn park(&self, d: Duration) {
+        let sh = &self.shared;
+        let g = lock(&sh.done);
+        drop(sh.done_cv.wait_timeout(g, d));
     }
 
     /// Jobs queued or being compiled (`victory warm --vk` waits for 0, so the
@@ -1786,15 +1876,18 @@ impl CompilePool {
             unsafe { sh.device.destroy_pipeline(*lib, None) };
         }
         // Periodic LRU eviction of cold evictable (compute + monolithic gfx)
-        // pipelines (`VICTORY_VK_PIPE_EVICT_FRAMES`, default 1200, runs 2072..2089; 0 disables).
-        // Evicted handles go into `retire_fast` and are destroyed `retire_frames`
-        // later; if needed again, `get()` recreates them from `VkPipelineCache`.
+        // pipelines (`VICTORY_VK_PIPE_EVICT_FRAMES`, default
+        // [`EVICT_FRAMES_DEFAULT`] since W39-2, was 1200 in runs 2072..2089; 0
+        // disables). Evicted handles go into `retire_fast` and are destroyed
+        // `retire_frames` later; if needed again, `get()` recreates them from
+        // `VkPipelineCache`.
         static EVICT_FRAMES: OnceLock<u64> = OnceLock::new();
         let evict_frames = *EVICT_FRAMES.get_or_init(|| {
-            std::env::var("VICTORY_VK_PIPE_EVICT_FRAMES")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(1200)
+            evict_frames_of(
+                std::env::var("VICTORY_VK_PIPE_EVICT_FRAMES")
+                    .ok()
+                    .as_deref(),
+            )
         });
         let mut newly_evicted = 0u64;
         if evict_frames > 0 && frame > 0 && frame % 60 == 0 {
@@ -1991,7 +2084,16 @@ pub fn jobs_finished() -> u64 {
 }
 
 fn worker(sh: Arc<Shared>, urgent_only: bool) {
-    while let Some(job) = sh.next_job(urgent_only) {
+    // The priority the spawn set ([`job_priority`] of no urgent job).
+    let mut prio = job_priority(urgent_only, false, false);
+    while let Some((job, from_urgent)) = sh.next_job(urgent_only) {
+        // W39-2: a general worker runs a waited-for job at the urgent
+        // worker's priority, and drops back for the next background one.
+        let want = job_priority(urgent_only, from_urgent, hurry_all_on());
+        if want != prio {
+            crate::set_current_thread_priority(want);
+            prio = want;
+        }
         let id = job.ticket();
         RUNNING.fetch_add(1, Ordering::Relaxed);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&sh, job)));
@@ -3459,6 +3561,74 @@ mod hurry_tests {
             Some(4),
             "waited-for first"
         );
+    }
+
+    // W39-2 (run 2339: 1,423 evictions mid-cutscene at 1200): the code
+    // default is the launcher's 18000; the variable still sets it.
+    #[test]
+    fn vk_cpu_evict_frames_default_is_18000() {
+        assert_eq!(EVICT_FRAMES_DEFAULT, 18_000);
+        assert_eq!(evict_frames_of(None), 18_000);
+        assert_eq!(evict_frames_of(Some("not a number")), 18_000);
+        assert_eq!(evict_frames_of(Some(" 1200 ")), 1200);
+        assert_eq!(evict_frames_of(Some("0")), 0, "0 still disables");
+    }
+
+    // W39-2: an urgent job wakes every idle general worker; `=0` one.
+    #[test]
+    fn vk_cpu_urgent_jobs_wake_every_idle_general_worker() {
+        assert_eq!(general_wake(true), GeneralWake::All);
+        assert_eq!(general_wake(false), GeneralWake::One);
+    }
+
+    // W39-2: the policy on real threads: N workers idle on one condvar (as
+    // `next_job` waits), N urgent jobs queued at once under the lock and a
+    // single `All` wake: every worker starts (none waits for a later
+    // notify).
+    #[test]
+    fn vk_cpu_one_wake_starts_every_idle_worker_under_hurry_all() {
+        use std::sync::atomic::AtomicUsize;
+        const N: usize = 4;
+        let st = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut hs = Vec::new();
+        for _ in 0..N {
+            let (st, started) = (st.clone(), started.clone());
+            hs.push(std::thread::spawn(move || {
+                let (m, cv) = &*st;
+                let mut g = lock(m);
+                g.1 += 1; // idle
+                while g.0 == 0 {
+                    g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                }
+                g.0 -= 1; // took a job
+                started.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let (m, cv) = &*st;
+        while lock(m).1 < N {
+            std::thread::yield_now();
+        }
+        lock(m).0 = N;
+        match general_wake(true) {
+            GeneralWake::All => cv.notify_all(),
+            GeneralWake::One => cv.notify_one(),
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(started.load(Ordering::SeqCst), N);
+    }
+
+    // W39-2: a general worker is raised only for a waited-for job, and only
+    // under the switch; the urgent worker is always raised.
+    #[test]
+    fn vk_cpu_general_workers_are_raised_only_for_waited_for_jobs() {
+        assert_eq!(job_priority(true, false, false), 1);
+        assert_eq!(job_priority(true, true, true), 1);
+        assert_eq!(job_priority(false, false, true), -1, "background job");
+        assert_eq!(job_priority(false, true, true), 1, "waited-for job");
+        assert_eq!(job_priority(false, true, false), -1, "=0: as before");
     }
 }
 

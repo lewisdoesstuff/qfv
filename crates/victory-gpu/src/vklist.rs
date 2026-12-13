@@ -6150,7 +6150,15 @@ fn wait_ticket_for(
                         ticket_limit()
                     )));
                 }
-                std::thread::sleep(Duration::from_micros(200));
+                // W39-2: woken by any publish (`VICTORY_VK_PIPE_HURRY_ALL`);
+                // `=0`, a plain sleep. The recording sees only this draw's
+                // pipeline: the list's later ones were queued when they
+                // were made, and each is hurried when its draw comes.
+                if victory_vk::shader::pipeline::hurry_all_on() {
+                    b.compile.park(Duration::from_micros(200));
+                } else {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
             }
         }
     }
