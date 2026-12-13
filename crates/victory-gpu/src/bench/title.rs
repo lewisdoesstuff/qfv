@@ -14,10 +14,10 @@
 //! stands in its code (checked at start), so another build calls nothing.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use super::route::{ClockHold, WeatherHold};
+use super::route::{self, ClockHold, WeatherHold};
 
 /// Image words the title keeps its state in (1.0.2.1).
 const PLAYER_OBJECT: usize = 0xab56e38;
@@ -72,6 +72,12 @@ const ENTITY_GROUND_LOADED: Command = cmd("ENTITY_GROUND_LOADED", 0x3C0CE60, 0xA
 /// `(entity, on)`: the player takes no harm (a search drop may fall far).
 /// From steenax ef70b7147 commands.rs, checked against the image as the rest.
 const ENTITY_INVINCIBLE: Command = cmd("ENTITY_INVINCIBLE", 0x3C14370, 0x3BD903475A3C78C9, 3);
+/// Not in [`USED`]: only a route with `explode=` calls it, and an image
+/// without it takes away that, not the clock, weather or camera holds
+/// ([`check`], [`explode_ready`]). `(x y z, kind, damage scale, audible,
+/// invisible, camera shake)`; steenax ef70b7147 commands.rs and its
+/// director's `explode` (kind 2 is its menu's "Explosion").
+const EXPLODE: Command = cmd("EXPLODE", 0x3C04930, 0x6256DACF8290A709, 7);
 const CAMERA_PUT: Command = cmd("CAMERA_PUT", 0x3CD6730, 0x47C2B2F55B844000, 12);
 const CAMERA_ON: Command = cmd("CAMERA_ON", 0x3CD64A0, 0x9EC7FF3778D6A435, 2);
 const CAMERA_DROP: Command = cmd("CAMERA_DROP", 0x3CD00E0, 0x2802AEBAB1981F49, 2);
@@ -188,8 +194,13 @@ fn vec_of(ret: [u64; 4]) -> [f32; 3] {
     ]
 }
 
+/// The kind of explosion a burst sets off.
+const EXPLODE_KIND: u64 = 2;
+
 /// The title's image base once its commands were checked; 0 before.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// [`EXPLODE`] stands in the checked image's code.
+static EXPLODE_OK: AtomicBool = AtomicBool::new(false);
 
 struct Title {
     base: usize,
@@ -328,6 +339,13 @@ impl Title {
         self.call(ENTITY_INVINCIBLE, &[p.0, p.1, 1]);
     }
 
+    /// An explosion at `at`: full damage, heard and seen, the camera shaken.
+    fn explode(&self, at: [f32; 3]) {
+        let f = |v: f32| u64::from(v.to_bits());
+        let [a, b] = vec_cells(at);
+        self.call(EXPLODE, &[a, b, EXPLODE_KIND, f(1.0), 1, 0, f(1.0)]);
+    }
+
     fn teleporting(&self) -> bool {
         self.flag(TELEPORT_ON, &[])
     }
@@ -417,17 +435,49 @@ pub fn check(base: usize, size: usize) -> Result<(), String> {
             return Err(format!("{} is not where it should be", c.name));
         }
     }
+    // The optional command: a miss only turns `explode=` off.
+    let there = EXPLODE.rva + ID_WITHIN <= size
+        // SAFETY: inside the mapped image, its code (read only).
+        && is_at(&EXPLODE, unsafe {
+            std::slice::from_raw_parts((base + EXPLODE.rva) as *const u8, ID_WITHIN)
+        });
+    EXPLODE_OK.store(there, Relaxed);
     BASE.store(base, Relaxed);
     Ok(())
+}
+
+/// Whether a route sets off explosions and the command is there.
+pub(super) fn explode_ready() -> bool {
+    ready() && EXPLODE_OK.load(Relaxed)
+}
+
+/// Whether the route asks for any of the chaos lines (`hold-invincible`,
+/// `hold-wanted`, `explode=`): the log lines of `BENCH_CHAOS` are theirs.
+fn chaos_asked(b: &super::Bench) -> bool {
+    b.route.hold_invincible
+        || b.route.hold_wanted.is_some()
+        || b.route.segs.iter().any(|s| s.explode.is_some())
 }
 
 /// What became of [`check`] and the hook (run.rs).
 pub fn said(r: Result<(), String>) {
     match r {
-        Ok(()) => tracing::info!(
-            "BENCH_HOLD state=ready commands={} (after the title's script runs)",
-            USED.len()
-        ),
+        Ok(()) => {
+            tracing::info!(
+                "BENCH_HOLD state=ready commands={} (after the title's script runs)",
+                USED.len()
+            );
+            if super::bench().is_some_and(chaos_asked) {
+                tracing::info!(
+                    "BENCH_CHAOS state=ready explode_command={}",
+                    if EXPLODE_OK.load(Relaxed) {
+                        "ok"
+                    } else {
+                        "MISSING(no explosions)"
+                    }
+                );
+            }
+        }
         Err(e) => {
             BASE.store(0, Relaxed);
             tracing::warn!("BENCH_HOLD state=FAILED why={e:?}: no clock or weather hold");
@@ -443,6 +493,7 @@ struct Hold {
     report: Option<Instant>,
     clock_sets: u32,
     weather_sets: u32,
+    invincible_sets: u32,
 }
 
 static HOLD: Mutex<Hold> = Mutex::new(Hold {
@@ -453,7 +504,78 @@ static HOLD: Mutex<Hold> = Mutex::new(Hold {
     report: None,
     clock_sets: 0,
     weather_sets: 0,
+    invincible_sets: 0,
 });
+
+/// An explosion burst asked for ([`ask_explode`]): where it falls from (a
+/// place and heading in degrees; none: the player's) and its size.
+#[derive(Clone, Copy, Debug)]
+struct Burst {
+    from: Option<([f32; 3], f32)>,
+    count: u32,
+    radius: f32,
+}
+
+static BURSTS: Mutex<Vec<Burst>> = Mutex::new(Vec::new());
+/// Bursts and explosions set off so far.
+static BURSTS_FIRED: AtomicU32 = AtomicU32::new(0);
+static EXPLOSIONS: AtomicU32 = AtomicU32::new(0);
+/// More bursts than this waiting: the oldest go (a title that has stopped
+/// running scripts).
+const BURSTS_MAX: usize = 16;
+
+/// The bench asks for a burst of `count` explosions `radius` metres ahead of
+/// `from` (a place at the height they fall, and a heading in degrees), or of
+/// the player. They go off on the next title thread after its scripts.
+pub(super) fn ask_explode(from: Option<([f32; 3], f32)>, count: u32, radius: f32) {
+    let mut q = BURSTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= BURSTS_MAX {
+        q.remove(0);
+    }
+    q.push(Burst {
+        from,
+        count,
+        radius,
+    });
+}
+
+/// Bursts not yet set off are dropped (a segment opens, the route ends).
+pub(super) fn clear_explosions() {
+    BURSTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Sets off the bursts asked for, all of them, on a title thread.
+fn explode_bursts(t: &Title) {
+    let Ok(mut q) = BURSTS.try_lock() else { return };
+    if q.is_empty() {
+        return;
+    }
+    let asked: Vec<Burst> = std::mem::take(&mut *q);
+    drop(q);
+    for burst in asked {
+        let from = burst.from.or_else(|| {
+            let p = t.player()?;
+            let at = t.place(p);
+            Some(([at[0], at[1], at[2] + route::PLAYER_RISE_M], t.heading(p)))
+        });
+        let Some((at, yaw)) = from else {
+            tracing::warn!("BENCH_EXPLODE state=FAILED why=\"no player\"");
+            continue;
+        };
+        let points = route::burst_points(at, yaw, burst.count, burst.radius);
+        for p in &points {
+            t.explode(*p);
+        }
+        let n = BURSTS_FIRED.fetch_add(1, Relaxed) + 1;
+        EXPLOSIONS.fetch_add(points.len() as u32, Relaxed);
+        tracing::info!(
+            "BENCH_EXPLODE state=fired n={n} count={} first={} last={}",
+            points.len(),
+            v3(points[0]),
+            v3(points[points.len() - 1])
+        );
+    }
+}
 /// One title thread at a time.
 static TURN: Mutex<()> = Mutex::new(());
 
@@ -780,6 +902,7 @@ pub fn after_script() {
         step_go(&t);
         step_camera(&t);
         hold(&t);
+        explode_bursts(&t);
     }));
 }
 
@@ -829,6 +952,34 @@ fn hold(t: &Title) {
             names.join("+"),
             all.join("+")
         );
+        if chaos_asked(b) {
+            tracing::info!(
+                "BENCH_CHAOS state=start invincible={} wanted={} explode={}",
+                u8::from(b.route.hold_invincible),
+                match b.route.hold_wanted {
+                    None => "-".to_string(),
+                    // No wanted-level command of this build is known (none
+                    // of the forks or notes has one, and its number would
+                    // have to stand in the image's code): not guessed at.
+                    Some(n) => format!("unsupported level={n}"),
+                },
+                match (
+                    b.route.segs.iter().any(|s| s.explode.is_some()),
+                    explode_ready()
+                ) {
+                    (false, _) => "-",
+                    (true, true) => "ok",
+                    (true, false) => "unsupported",
+                }
+            );
+        }
+    }
+    // The player's own hurt is held off all through, not only on a teleport.
+    if b.route.hold_invincible
+        && let Some(p) = t.player()
+    {
+        t.invincible(p);
+        h.invincible_sets += 1;
     }
     if let Some((hh, mm)) = h.clock
         && t.clock() != (hh, mm)
@@ -868,6 +1019,14 @@ fn hold(t: &Title) {
         v(from_at),
         v(towards),
     );
+    if chaos_asked(b) {
+        tracing::info!(
+            "BENCH_CHAOS state=hold invincible_sets={} bursts={} explosions={}",
+            h.invincible_sets,
+            BURSTS_FIRED.load(Relaxed),
+            EXPLOSIONS.load(Relaxed)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -894,6 +1053,27 @@ mod tests {
                 c.name
             );
         }
+        // the optional command is none of the others
+        assert!(
+            USED.iter()
+                .all(|o| o.rva != EXPLODE.rva && o.id != EXPLODE.id)
+        );
+        assert_eq!(EXPLODE.argc, 7);
+    }
+
+    #[test]
+    fn bursts_wait_and_are_dropped() {
+        clear_explosions();
+        ask_explode(Some(([1.0, 2.0, 3.0], 90.0)), 3, 22.0);
+        ask_explode(None, 1, 10.0);
+        assert_eq!(BURSTS.lock().unwrap().len(), 2);
+        for _ in 0..40 {
+            ask_explode(None, 1, 10.0);
+        }
+        assert_eq!(BURSTS.lock().unwrap().len(), BURSTS_MAX);
+        clear_explosions();
+        assert!(BURSTS.lock().unwrap().is_empty());
+        assert!(!explode_ready());
     }
 
     #[test]

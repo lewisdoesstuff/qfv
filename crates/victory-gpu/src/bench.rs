@@ -22,6 +22,8 @@
 //! Log lines (INFO, release too; read by tools/runq/bench.py, keep stable):
 //! `BENCH_WORLD`, `BENCH_START`, `BENCH_MARK`, `BENCH_SEG`, `BENCH_HITCH`,
 //! `BENCH_CLOCK`, `BENCH_DONE`, `BENCH_ERROR`; fields are `key=value`.
+//! (`BENCH_CHAOS` and `BENCH_EXPLODE`, only for routes with `hold-invincible`,
+//! `hold-wanted` or `explode=`: see [`route`].)
 //! (`BENCH_FLY` is a warning: a `fly=` path longer than its segment.)
 //! A `fly=<path>` segment ([`route`]) moves the title's script camera along
 //! the path by the route clock, every present, and counts as `moving=1`.
@@ -91,12 +93,16 @@ fn bench() -> Option<&'static Bench> {
         .as_ref()
 }
 
-/// Whether the route holds the clock or the weather (then run.rs puts
-/// [`title::after_script`] behind the title's script runs).
+/// Whether the route holds the clock or the weather, keeps the player
+/// unhurt or sets off explosions (then run.rs puts [`title::after_script`]
+/// behind the title's script runs).
 pub fn wants_title() -> bool {
     bench().is_some_and(|b| {
         b.route.hold_clock.is_some()
             || b.route.hold_weather.is_some()
+            || b.route.hold_invincible
+            || b.route.hold_wanted.is_some()
+            || b.route.segs.iter().any(|s| s.explode.is_some())
             || b.route
                 .segs
                 .iter()
@@ -281,6 +287,8 @@ struct Segment {
     vram_end: u64,
     last_look: Instant,
     captured: bool,
+    /// Explosion bursts set off so far in the segment (`explode=`).
+    bursts: u32,
 }
 
 enum Stage {
@@ -525,7 +533,10 @@ pub(crate) fn presented() {
                     None => {
                         // The script camera goes back to the game's own.
                         #[cfg(windows)]
-                        title::want_camera(None);
+                        {
+                            title::want_camera(None);
+                            title::clear_explosions();
+                        }
                         DONE_US.store(micros(now), Relaxed);
                         tracing::info!(
                             "BENCH_DONE route={} hash={:016x} laps={} wall_s={t:.1} present={presents}",
@@ -548,6 +559,13 @@ pub(crate) fn presented() {
                 && let Some(cam) = fly_cam(b, p, a.into, b.route.segs[g.at.seg].seconds)
             {
                 title::update_camera(cam);
+            }
+            #[cfg(windows)]
+            if let Some(a) = at
+                && b.route.segs[g.at.seg].explode.is_some()
+                && title_ready()
+            {
+                explode_burst(b, g, a.into, a.lap);
             }
             g.all += 1;
             let into = (now - g.began).as_secs_f64();
@@ -728,9 +746,62 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
         vram_end: 0,
         last_look: now,
         captured: false,
+        bursts: 0,
     };
+    // Bursts begin again with each segment; none carry over from the last.
+    #[cfg(windows)]
+    title::clear_explosions();
     look(&mut g);
     g
+}
+
+/// The next explosion burst of a segment with `explode=` that is due
+/// `into_s` seconds into it on the route clock: burst `k` is due at
+/// [`route::EXPLODE_FIRST_S`] + `k` times the period, and every burst comes
+/// (a stalled frame sets off the missed ones one a present), each from where
+/// its own time puts the camera, so a lap repeats the last one's bursts
+/// whatever the frame rate.
+#[cfg(windows)]
+fn explode_burst(b: &Bench, g: &mut Segment, into_s: f64, lap: u32) {
+    let seg = &b.route.segs[g.at.seg];
+    let Some(e) = seg.explode else { return };
+    let due_s = route::EXPLODE_FIRST_S + f64::from(g.bursts) * e.every_s;
+    if into_s < due_s || due_s >= seg.seconds || !title::explode_ready() {
+        return;
+    }
+    // From the camera the segment shows (a flown one where it is at the
+    // burst's time), else from the player.
+    let from = match (seg.fly, seg.cam) {
+        (Some(p), _) => fly_cam(b, p, due_s, seg.seconds),
+        (_, Some(v)) => {
+            let v = &b.route.views[v];
+            resolve(v.rel, v.at).map(|at| title::Cam {
+                at,
+                towards: v.towards,
+                wide: v.wide,
+            })
+        }
+        _ => None,
+    }
+    .map(|c| {
+        (
+            [c.at[0], c.at[1], c.at[2] - route::CAM_DROP_M],
+            c.towards[2],
+        )
+    });
+    title::ask_explode(from, e.count, e.radius);
+    tracing::info!(
+        "BENCH_EXPLODE lap={lap} seg={} burst={} count={} radius={:.1} t_s={due_s:.2} from={}",
+        g.at.seg,
+        g.bursts,
+        e.count,
+        e.radius,
+        from.map_or("player".into(), |(at, yaw)| format!(
+            "{:.2},{:.2},{:.2} yaw={yaw:.1}",
+            at[0], at[1], at[2]
+        ))
+    );
+    g.bursts += 1;
 }
 
 fn close(b: &Bench, mut g: Segment, now: Instant, start: Instant, presents: u64) {

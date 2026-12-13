@@ -31,6 +31,21 @@
 //! seg fly-sweep 12 fly=sweep
 //! ```
 //!
+//! World chaos, for a heavy picture (all off without these lines; title
+//! commands, so they need the hook of `hold-clock` and friends, `title.rs`):
+//! `hold-invincible` keeps the player unhurt, `hold-wanted <0..5>` asks for a
+//! police level (this build has no checked command for it: the log says
+//! `BENCH_CHAOS wanted=unsupported`), and a segment's `explode=<every_s>`
+//! `[explode-n=<1..16>] [explode-r=<m>]` sets off bursts of explosions in
+//! front of its camera (or the player), the same ones in every lap (see
+//! [`burst_points`]).
+//!
+//! ```text
+//! hold-invincible
+//! hold-wanted 5
+//! seg fly-city 60 fly=sweep explode=1.5 explode-n=4 explode-r=25
+//! ```
+//!
 //! The route's hash covers its lines as parsed (comments and spacing left
 //! out), so two runs compare only when they drove the same route.
 
@@ -117,6 +132,59 @@ pub struct Seg {
     /// `fly=<path>`: through the segment, a moving camera along this path
     /// (an index of [`Route::paths`]); not with `cam`.
     pub fly: Option<usize>,
+    /// `explode=<every_s>`: explosion bursts through the segment.
+    pub explode: Option<Explode>,
+}
+
+/// A segment's explosion bursts: burst `k` at `EXPLODE_FIRST_S + k *
+/// every_s` seconds into the segment on the route clock, `count` explosions
+/// each, at `radius` metres ahead ([`burst_points`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Explode {
+    pub every_s: f64,
+    pub count: u32,
+    pub radius: f32,
+}
+
+/// Seconds into a segment of the first burst (the camera is in place).
+pub const EXPLODE_FIRST_S: f64 = 0.5;
+/// Most explosions in a burst, and the default count and radius (m).
+pub const EXPLODE_MAX: u32 = 16;
+const EXPLODE_COUNT: u32 = 3;
+const EXPLODE_RADIUS: f32 = 22.0;
+/// A burst's fan: half its width in degrees either side of straight ahead.
+const FAN_HALF_DEG: f32 = 40.0;
+/// Burst height: below a camera, and above the player's feet (m).
+pub const CAM_DROP_M: f32 = 4.0;
+pub const PLAYER_RISE_M: f32 = 1.0;
+
+/// Where a burst of `count` explosions falls: in a fan ahead of `from`
+/// looking `yaw_deg` (the title's heading: 0 is +Y, turning left is
+/// positive), evenly across [`FAN_HALF_DEG`] either side, at 0.75, 1 and 1.25
+/// times `radius` in turn (one explosion: straight ahead at `radius`), at
+/// `from`'s height. A pure function: the same burst in every lap.
+pub fn burst_points(from: [f32; 3], yaw_deg: f32, count: u32, radius: f32) -> Vec<[f32; 3]> {
+    let n = count.clamp(1, EXPLODE_MAX) as usize;
+    (0..n)
+        .map(|i| {
+            let side = if n == 1 {
+                0.0
+            } else {
+                (i as f32 / (n - 1) as f32 - 0.5) * 2.0 * FAN_HALF_DEG
+            };
+            let dist = if n == 1 {
+                radius
+            } else {
+                radius * (1.0 + 0.25 * ((i % 3) as f32 - 1.0))
+            };
+            let heading = (yaw_deg + side).to_radians();
+            [
+                from[0] - heading.sin() * dist,
+                from[1] + heading.cos() * dist,
+                from[2],
+            ]
+        })
+        .collect()
 }
 
 impl Seg {
@@ -332,6 +400,9 @@ pub struct Route {
     /// World holds through the title's commands (`bench/title.rs`).
     pub hold_clock: Option<ClockHold>,
     pub hold_weather: Option<WeatherHold>,
+    /// `hold-invincible`, `hold-wanted <0..5>`.
+    pub hold_invincible: bool,
+    pub hold_wanted: Option<u8>,
     /// FNV-1a over the parsed lines.
     pub hash: u64,
 }
@@ -395,6 +466,8 @@ pub fn parse(text: &str) -> Result<Route, String> {
         paths: Vec::new(),
         hold_clock: None,
         hold_weather: None,
+        hold_invincible: false,
+        hold_wanted: None,
         hash: 0xcbf2_9ce4_8422_2325,
     };
     for (n, line) in text.lines().enumerate() {
@@ -462,6 +535,15 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     ),
                     None => WeatherHold::Name(w.to_string()),
                 })
+            }
+            ("hold-invincible", []) => r.hold_invincible = true,
+            ("hold-wanted", [n]) => {
+                r.hold_wanted = Some(
+                    n.parse::<u8>()
+                        .ok()
+                        .filter(|n| *n <= 5)
+                        .ok_or_else(|| at(format!("hold-wanted wants 0-5: {n}")))?,
+                )
             }
             ("trim", [s]) => r.trim_s = number(s, "trim").map_err(at)?.max(0.0),
             ("laps", [n]) => {
@@ -575,6 +657,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
                 let mut axes = [0.0f32; 6];
                 let (mut pressed, mut ramp) = (0, 0.5);
                 let (mut go, mut settle, mut cam, mut fly) = (None, 5.0, None, None);
+                let (mut every, mut count, mut radius) = (None, None, None);
                 for f in fields {
                     let (k, v) = f
                         .split_once('=')
@@ -615,6 +698,26 @@ pub fn parse(text: &str) -> Result<Route, String> {
                             }
                             fly = Some(i);
                         }
+                        "explode" => {
+                            let s = number(v, "explode").map_err(at)?;
+                            if s <= 0.0 {
+                                return Err(at(format!("explode wants seconds over 0: {v}")));
+                            }
+                            every = Some(s);
+                        }
+                        "explode-n" => {
+                            let n: u32 = v
+                                .parse()
+                                .map_err(|_| at(format!("explode-n: not a count: {v}")))?;
+                            count = Some(n.clamp(1, EXPLODE_MAX));
+                        }
+                        "explode-r" => {
+                            let m = number(v, "explode-r").map_err(at)?;
+                            if m <= 0.0 {
+                                return Err(at(format!("explode-r wants metres over 0: {v}")));
+                            }
+                            radius = Some(m as f32);
+                        }
                         "buttons" => {
                             for b in v.split('+') {
                                 pressed |= button(b).map_err(at)?;
@@ -626,6 +729,9 @@ pub fn parse(text: &str) -> Result<Route, String> {
                 if cam.is_some() && fly.is_some() {
                     return Err(at("seg: cam= and fly= are exclusive".into()));
                 }
+                if every.is_none() && (count.is_some() || radius.is_some()) {
+                    return Err(at("seg: explode-n= and explode-r= need explode=".into()));
+                }
                 r.segs.push(Seg {
                     name: name.to_string(),
                     seconds,
@@ -635,6 +741,11 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     settle,
                     cam,
                     fly,
+                    explode: every.map(|every_s| Explode {
+                        every_s,
+                        count: count.unwrap_or(EXPLODE_COUNT),
+                        radius: radius.unwrap_or(EXPLODE_RADIUS),
+                    }),
                 });
             }
             _ => return Err(at(format!("not understood: {}", words.join(" ")))),
@@ -797,6 +908,115 @@ seg a 5"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn chaos_holds_are_read() {
+        let off = parse(HOUSE).unwrap();
+        assert!(!off.hold_invincible && off.hold_wanted.is_none());
+        assert!(off.segs.iter().all(|s| s.explode.is_none()));
+        let r = parse("route x\nhold-invincible\nhold-wanted 5\nseg a 5").unwrap();
+        assert!(r.hold_invincible);
+        assert_eq!(r.hold_wanted, Some(5));
+        assert_eq!(
+            parse("route x\nhold-wanted 0\nseg a 5")
+                .unwrap()
+                .hold_wanted,
+            Some(0)
+        );
+        assert!(parse("route x\nhold-wanted 6\nseg a 5").is_err());
+        assert!(parse("route x\nhold-wanted -1\nseg a 5").is_err());
+        assert!(parse("route x\nhold-wanted many\nseg a 5").is_err());
+        assert!(parse("route x\nhold-wanted\nseg a 5").is_err());
+        assert!(parse("route x\nhold-invincible yes\nseg a 5").is_err());
+        // they change the route's hash
+        assert_ne!(
+            parse("route x\nhold-invincible\nseg a 5").unwrap().hash,
+            parse("route x\nseg a 5").unwrap().hash
+        );
+    }
+
+    #[test]
+    fn explosions_are_read() {
+        let e = |t: &str| parse(&format!("route x\n{t}")).map(|r| r.segs[0].explode);
+        assert_eq!(e("seg a 5"), Ok(None));
+        assert_eq!(
+            e("seg a 5 explode=1.5"),
+            Ok(Some(Explode {
+                every_s: 1.5,
+                count: 3,
+                radius: 22.0
+            }))
+        );
+        assert_eq!(
+            e("seg a 5 explode-r=30 explode=2 explode-n=5"),
+            Ok(Some(Explode {
+                every_s: 2.0,
+                count: 5,
+                radius: 30.0
+            }))
+        );
+        // the count is clamped to 1..=16
+        assert_eq!(
+            e("seg a 5 explode=1 explode-n=0").unwrap().unwrap().count,
+            1
+        );
+        assert_eq!(
+            e("seg a 5 explode=1 explode-n=99").unwrap().unwrap().count,
+            16
+        );
+        for bad in [
+            "seg a 5 explode=0",
+            "seg a 5 explode=-1",
+            "seg a 5 explode=soon",
+            "seg a 5 explode=inf",
+            "seg a 5 explode=1 explode-n=2.5",
+            "seg a 5 explode=1 explode-n=-2",
+            "seg a 5 explode=1 explode-r=0",
+            "seg a 5 explode=1 explode-r=-4",
+            "seg a 5 explode=1 explode-r=far",
+            "seg a 5 explode-n=3",
+            "seg a 5 explode-r=20",
+        ] {
+            assert!(e(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_burst_falls_ahead_in_a_fan_and_is_repeatable() {
+        let from = [100.0, 200.0, 10.0];
+        for yaw in [0.0f32, 90.0, -135.0, 300.0] {
+            let h = yaw.to_radians();
+            let fwd = [-h.sin(), h.cos()];
+            let pts = burst_points(from, yaw, 5, 20.0);
+            assert_eq!(pts.len(), 5);
+            assert_eq!(pts, burst_points(from, yaw, 5, 20.0));
+            for p in &pts {
+                assert_eq!(p[2], 10.0);
+                let d = [p[0] - from[0], p[1] - from[1]];
+                let dist = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                assert!((15.0 - 1e-3..=25.0 + 1e-3).contains(&dist), "{dist}");
+                // within the fan, and in front
+                let cos = (d[0] * fwd[0] + d[1] * fwd[1]) / dist;
+                assert!(cos >= FAN_HALF_DEG.to_radians().cos() - 1e-4, "{cos}");
+            }
+        }
+        // yaw 0 looks along +Y: a single explosion is straight ahead
+        let one = burst_points(from, 0.0, 1, 22.0);
+        near(one[0][0], 100.0);
+        near(one[0][1], 222.0);
+        // turning left (yaw 90) looks along -X
+        let left = burst_points(from, 90.0, 1, 22.0);
+        near(left[0][0], 78.0);
+        near(left[0][1], 200.0);
+        // the count is clamped; two explosions sit at the fan's ends, the
+        // first on the right (0.75 of the radius), the second on the left
+        assert_eq!(burst_points(from, 0.0, 99, 20.0).len(), 16);
+        assert_eq!(burst_points(from, 0.0, 0, 20.0).len(), 1);
+        let two = burst_points(from, 0.0, 2, 20.0);
+        let s = FAN_HALF_DEG.to_radians().sin();
+        near(two[0][0] - from[0], 15.0 * s);
+        near(two[1][0] - from[0], -20.0 * s);
     }
 
     #[test]
