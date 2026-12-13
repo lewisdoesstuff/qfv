@@ -3045,6 +3045,18 @@ pub struct Recorder {
     /// clear recorded outside the title's pass queues a barrier for what
     /// follows ([`Self::fence_clears`]).
     clear_fence: bool,
+    /// Wave 36 (`crate::w36::on`, read at the list's begin; W36-5): a
+    /// barrier queued while clears wait goes to [`Self::clears_after`]
+    /// instead of recording them.
+    w36: bool,
+    /// Wave 36 (W36-5): the barriers queued after `pending_clears` (title
+    /// order: `pending_barrier`, the clears, this). Some only while clears
+    /// wait (or for the moment between a pass taking every one of them as
+    /// load ops and its barrier). [`Self::flush_clears_why`] merges it into
+    /// `pending_barrier` after recording them; a pass takes them as load ops
+    /// only all together ([`Self::take_load_clears`]); a clear deferred
+    /// after it records them first ([`Self::defer_clear`]).
+    clears_after: Option<Dep>,
     /// Tests: what the recorder recorded, in order ([`FenceEv`]).
     #[cfg(test)]
     fence_log: Vec<FenceEv>,
@@ -3373,6 +3385,8 @@ impl Recorder {
             compute_only,
             pending_clears: Vec::new(),
             clear_fence: crate::sync::clear_fence_on(),
+            w36: crate::w36::on(),
+            clears_after: None,
             #[cfg(test)]
             fence_log: Vec::new(),
         });
@@ -3527,12 +3541,25 @@ impl Recorder {
         ds: vk::PipelineStageFlags2,
         da: vk::AccessFlags2,
     ) {
-        // Wave 19A: a deferred clear comes before this barrier in title
-        // order (the barrier may order its writes for what follows).
-        self.flush_clears();
         // Objective 1: the shader writes this barrier makes available (it
         // is emitted before the next draw or dispatch).
         self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
+        if self.w36 && !self.pending_clears.is_empty() {
+            // Wave 36 (W36-5): the clears wait on, this barrier after them
+            // (`clears_after`): the next pass may still take them all as
+            // load ops; anything else records them, then this.
+            if self.clears_after.is_none() {
+                crate::w36::count(
+                    crate::w36::CLEAR_KEPT_ACROSS,
+                    self.pending_clears.len() as u64,
+                );
+            }
+            self.clears_after = Some(merge_dep(self.clears_after, (ss, sa, ds, da)));
+            return;
+        }
+        // Wave 19A: a deferred clear comes before this barrier in title
+        // order (the barrier may order its writes for what follows).
+        self.flush_clears_why(crate::w36::FLUSH_BARRIER);
         self.merge_pending((ss, sa, ds, da));
     }
 
@@ -3579,7 +3606,7 @@ impl Recorder {
     /// the command after this waits for them.
     #[inline]
     fn emit_barrier(&mut self) {
-        self.flush_clears();
+        self.flush_clears_why(crate::w36::FLUSH_OP);
         self.emit_pending_barrier();
     }
 
@@ -3589,8 +3616,16 @@ impl Recorder {
     /// Then queues the barrier that orders them for what follows
     /// ([`Self::fence_clears`]): the caller emits it before its own command,
     /// or merges a title barrier into it.
-    fn flush_clears(&mut self) {
+    ///
+    /// Wave 36 (W36-5): `why` is counted (`w36::FLUSH_NAMES`); the barriers
+    /// queued after the clears ([`Self::clears_after`]) are merged into the
+    /// pending barrier after them (with none waiting, after a pass took
+    /// them all: at once, nothing between it and the one before).
+    fn flush_clears_why(&mut self, why: usize) {
         if self.pending_clears.is_empty() {
+            if let Some(after) = self.clears_after.take() {
+                self.merge_pending(after);
+            }
             return;
         }
         let clears = std::mem::take(&mut self.pending_clears);
@@ -3598,6 +3633,10 @@ impl Recorder {
         self.emit_pending_barrier();
         chain_trace::note(|| format!("deferred clears recorded: {}", clears.len()));
         FAST_CLEAR_COUNTS[FC_FLUSHED].fetch_add(clears.len() as u64, Ordering::Relaxed);
+        crate::w36::count(crate::w36::FLUSH + why, clears.len() as u64);
+        if self.clears_after.is_some() {
+            crate::w36::count(crate::w36::CLEAR_UNFOLDED_ACROSS, clears.len() as u64);
+        }
         let mut src = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
         for p in &clears {
             let (s, a) = self.record_clear(p);
@@ -3605,6 +3644,10 @@ impl Recorder {
             src.1 |= a;
         }
         self.fence_clears(src);
+        // Wave 36: the title's barriers after the clears, after them.
+        if let Some(after) = self.clears_after.take() {
+            self.merge_pending(after);
+        }
     }
 
     /// Objective 1 (`sync::clear_fence_on`): after clears recorded outside
@@ -3737,6 +3780,12 @@ impl Recorder {
     fn defer_clear(&mut self, p: PendingClear) {
         debug_assert!(!self.pass_open);
         FAST_CLEAR_COUNTS[FC_DEFERRED].fetch_add(1, Ordering::Relaxed);
+        if self.clears_after.is_some() {
+            // Wave 36 (W36-5): a barrier came between the waiting clears and
+            // this one; it stays between them (they are recorded, it
+            // queued after them, this one waits behind it).
+            self.flush_clears_why(crate::w36::FLUSH_CLEAR_AFTER_BARRIER);
+        }
         if let Some(q) = self
             .pending_clears
             .iter_mut()
@@ -3771,7 +3820,7 @@ impl Recorder {
         if self.pending_clears.len() >= MAX_PENDING_CLEARS
             || self.pending_clears.iter().any(|q| q.overlaps(&p))
         {
-            self.flush_clears();
+            self.flush_clears_why(crate::w36::FLUSH_DEFER);
         }
         self.pending_clears.push(p);
     }
@@ -3840,7 +3889,9 @@ impl Recorder {
             return;
         }
         let loads = self.take_load_clears();
-        self.emit_barrier();
+        // `emit_barrier`, the clears left counted as the pass's.
+        self.flush_clears_why(crate::w36::FLUSH_PASS);
+        self.emit_pending_barrier();
         self.stages.gfx = true;
         let (area, layers) = begin_rendering(
             &self.dev,
@@ -3874,10 +3925,16 @@ impl Recorder {
         };
         let colors = &self.st.colors;
         let depth = self.st.depth;
-        let mut i = 0;
-        while i < self.pending_clears.len() {
-            let p = self.pending_clears[i];
-            let taken = whole(&p)
+        // Which waiting clears the pass takes (`MAX_PENDING_CLEARS` at most
+        // wait), and how many of each kind.
+        let mut taken = [false; MAX_PENDING_CLEARS];
+        if self.pending_clears.len() > MAX_PENDING_CLEARS {
+            // Never (`defer_clear` records them first): recorded, not taken.
+            return loads;
+        }
+        let (mut n_color, mut n_depth) = (0u64, 0u64);
+        for (i, p) in self.pending_clears.iter().enumerate() {
+            taken[i] = whole(p)
                 && match p.what {
                     ClearOf::Color(v) => {
                         let at = |c: &ColorTarget| c.view == p.view && c.image == p.image;
@@ -3889,7 +3946,7 @@ impl Recorder {
                                     && colors.iter().filter(|c| at(c)).count() == 1 =>
                             {
                                 loads.colors[slot] = Some(v);
-                                FAST_CLEAR_COUNTS[FC_COLOR].fetch_add(1, Ordering::Relaxed);
+                                n_color += 1;
                                 true
                             }
                             _ => false,
@@ -3904,17 +3961,37 @@ impl Recorder {
                         }) && loads.depth.is_none();
                         if ok {
                             loads.depth = Some((aspect, v));
-                            FAST_CLEAR_COUNTS[FC_DEPTH].fetch_add(1, Ordering::Relaxed);
+                            n_depth += 1;
                         }
                         ok
                     }
                 };
-            if taken {
-                self.pending_clears.remove(i);
-            } else {
-                i += 1;
-            }
         }
+        let n = self.pending_clears.len();
+        if self.clears_after.is_some() {
+            // Wave 36 (W36-5): barriers came after the clears. Only all of
+            // them move past those into the pass; else every one is
+            // recorded in title order, the barriers after them (as with
+            // W36 off: a clear left out would land after one taken, and a
+            // clear of memory another view of the pass aliases would
+            // change what the pass sees).
+            if !taken[..n].iter().all(|&t| t) {
+                return LoadOps::NONE;
+            }
+            crate::w36::count(crate::w36::CLEAR_FOLDED_ACROSS, n as u64);
+        }
+        if n_color > 0 {
+            FAST_CLEAR_COUNTS[FC_COLOR].fetch_add(n_color, Ordering::Relaxed);
+        }
+        if n_depth > 0 {
+            FAST_CLEAR_COUNTS[FC_DEPTH].fetch_add(n_depth, Ordering::Relaxed);
+        }
+        let mut i = 0;
+        self.pending_clears.retain(|_| {
+            let keep = !taken[i];
+            i += 1;
+            keep
+        });
         loads
     }
 
@@ -6010,6 +6087,7 @@ impl Recorder {
             && values_ok
             && self.pending_barrier.is_none()
             && self.pending_clears.is_empty()
+            && self.clears_after.is_none()
             && !self.pass_open
         {
             if Tracker::dependency(b).is_some() {
@@ -6046,8 +6124,9 @@ impl Recorder {
                 self.pending_barrier
             )
         });
-        // Wave 19A: clears deferred before the discard land before it.
-        self.flush_clears();
+        // Wave 19A: clears deferred before the discard land before it (and
+        // Wave 36: the barriers queued after them, with the pending one).
+        self.flush_clears_why(crate::w36::FLUSH_DISCARD);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let mut mem: [vk::MemoryBarrier2<'_>; 2] = [vk::MemoryBarrier2::default()

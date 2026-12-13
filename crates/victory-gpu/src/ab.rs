@@ -150,6 +150,25 @@ fn sync_switches() {
         if let Some(b) = *W35.get_or_init(|| bit("VICTORY_VK_W35_OPT")) {
             victory_vk::list::w35::set_on(on(b));
         }
+        // Wave 36: victory-vk's switch, which victory-gpu's structure builds
+        // read too (`vkrt::w36_on`): the RT barriers, TLAS sizes and drops
+        // (read per op / query / retired recording) and the recorders'
+        // deferred clears (read at each recording's begin).
+        static W36: OnceLock<Option<u32>> = OnceLock::new();
+        sync_w36(*W36.get_or_init(|| bit(W36_SWITCH)));
+    }
+}
+
+/// Wave 36's switch (`VICTORY_BENCH_AB=VICTORY_VK_W36_OPT`).
+#[cfg(feature = "vk")]
+const W36_SWITCH: &str = "VICTORY_VK_W36_OPT";
+
+/// Wave 36: victory-vk's switch follows bit `b` of the A/B, when the A/B
+/// names it.
+#[cfg(feature = "vk")]
+fn sync_w36(b: Option<u32>) {
+    if let Some(b) = b {
+        victory_vk::w36::set_on(on(b));
     }
 }
 
@@ -450,6 +469,37 @@ mod tests {
         assert_eq!(status_of(16, 0, 3, 20.0, 5.0).cycle, 2);
         // Without VICTORY_AB, nothing.
         assert!(status().is_none() && switches().is_none());
+    }
+
+    /// Wave 36: a lap A/B of `VICTORY_VK_W36_OPT` (one bit, the bench's)
+    /// flips victory-vk's switch, which victory-gpu's structure builds read
+    /// too; a run that does not name it leaves the switch alone.
+    #[cfg(feature = "vk")]
+    #[test]
+    fn serial_w36_lap_ab_flips_the_victory_vk_switch() {
+        let asked = vec!["VICTORY_VK_W35_OPT".to_string(), W36_SWITCH.to_string()];
+        let b = position(&asked, W36_SWITCH).map(|p| p as u32);
+        assert_eq!(b, Some(1));
+        let (was_bits, was_on) = (BITS.load(Relaxed), victory_vk::w36::on());
+        BITS.store(0b10, Relaxed);
+        sync_w36(b);
+        assert!(victory_vk::w36::on(), "bit set: on");
+        BITS.store(0b01, Relaxed);
+        sync_w36(b);
+        assert!(!victory_vk::w36::on(), "bit clear: off");
+        // Not named: untouched.
+        sync_w36(None);
+        assert!(!victory_vk::w36::on());
+        victory_vk::w36::set_on(true);
+        sync_w36(None);
+        assert!(victory_vk::w36::on());
+        BITS.store(was_bits, Relaxed);
+        victory_vk::w36::set_on(was_on);
+        assert_eq!(
+            position(&["VICTORY_A+VICTORY_VK_W36_OPT".to_string()], W36_SWITCH),
+            Some(0),
+            "in a bundle"
+        );
     }
 
     #[test]

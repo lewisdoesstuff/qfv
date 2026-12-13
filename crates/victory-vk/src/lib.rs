@@ -56,6 +56,9 @@ pub mod sync;
 pub mod testkit;
 pub mod tex;
 pub mod vram;
+/// Wave 36 (`VICTORY_VK_W36_OPT`): the switch, its counters and the
+/// background drop of retired structure sets.
+pub mod w36;
 
 pub use ash::vk::Format;
 pub use error::{Error, Result};

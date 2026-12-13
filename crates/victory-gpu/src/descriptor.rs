@@ -1209,6 +1209,12 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 if let Some(line) = crate::vkdesc::w35::line() {
                     tracing::info!("vk w35 (10 s) {line}");
                 }
+                // Wave 36: the structure builds' barriers, TLAS sizes and
+                // drops, and what flushed the deferred clears.
+                {
+                    let c = victory_vk::w36::take_counts();
+                    tracing::info!("vk w36 (10 s) {}", victory_vk::w36::line(&c));
+                }
                 // Wave 28A: the recorders' set-2 records (summed at each
                 // recording's end) and the stage binds that took the plan.
                 {
