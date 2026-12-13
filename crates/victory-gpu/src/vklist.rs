@@ -2222,9 +2222,6 @@ impl Side {
             skip(Skip::NoPipeline, "a compute pipeline without its shader");
             return;
         };
-        if should_skip_program(shader) {
-            return;
-        }
         // Wave 12B: the pipeline this recording resolved for it already.
         let cached = if opt {
             cmp_pipes.get(pipe_slot(*pipeline), pipeline)
@@ -2752,13 +2749,6 @@ impl Side {
             skip(Skip::NoPipeline, "draw");
             return;
         };
-        if !skip_programs().is_empty()
-            && crate::pipeline::shaders_of(this)
-                .iter()
-                .any(|s| should_skip_program(s))
-        {
-            return;
-        }
         // r1z4: a rectangle-list draw, by the draw's topology or by the type
         // the pipeline declares; it needs the rectangle geometry stage.
         let ia_rects = !draw.is_mesh() && *topology == RECTANGLES;
@@ -5774,60 +5764,6 @@ fn fenced_programs() -> &'static [(String, bool, bool)] {
             })
             .collect()
     })
-}
-
-fn skip_programs() -> &'static [String] {
-    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
-        let raw: Vec<String> = std::env::var("VICTORY_VK_SKIP_PROGRAMS")
-            .map(|v| {
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !raw.is_empty() {
-            tracing::warn!(programs = ?raw, "vk: draws and dispatches of these programs are dropped (VICTORY_VK_SKIP_PROGRAMS, diagnostic)");
-        }
-        raw
-    })
-}
-
-/// `VICTORY_VK_SKIP_PROGRAMS=<token>,..` (diagnostic, main 12-13, the Obj2
-/// G-buffer hunt): whether a draw or dispatch with this shader is dropped, to
-/// tell which program writes what. A token is a case-sensitive substring of
-/// the program's name (`TiledWeathering`, `ResolveToGBufferTiled`) or a prefix
-/// of its 16-digit hash. Each distinct program says so once. Free when the
-/// variable is unset.
-fn should_skip_program(shader: &crate::pipeline::Shader) -> bool {
-    let tokens = skip_programs();
-    if tokens.is_empty() {
-        return false;
-    }
-    let name = shader.program_name();
-    let hit = tokens.iter().any(|t| {
-        shader.hash.starts_with(t.as_str()) || name.as_deref().is_some_and(|n| n.contains(t.as_str()))
-    });
-    if hit {
-        static SAID: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-            std::sync::Mutex::new(None);
-        let first = SAID
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert_with(Default::default)
-            .insert(shader.hash.clone());
-        if first {
-            tracing::warn!(
-                hash = %shader.hash,
-                program = name.as_deref().unwrap_or("?"),
-                stage = shader.stage,
-                "vk: program skipped (VICTORY_VK_SKIP_PROGRAMS)"
-            );
-        }
-    }
-    hit
 }
 
 /// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,
