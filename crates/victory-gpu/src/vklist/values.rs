@@ -468,16 +468,36 @@ impl Heap {
 
     fn mark_ended(&self, index: u32) {
         let mut bits = self.ended.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(word) = bits.get_mut(index as usize / 64) {
-            *word |= 1 << (index % 64);
-        }
+        set_bit(&mut bits, index, true);
+    }
+
+    /// A query a recording skipped (begun inside another): an end of an
+    /// earlier frame no longer counts, or its stale pool result would resolve.
+    fn clear_ended(&self, index: u32) {
+        let mut bits = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        set_bit(&mut bits, index, false);
     }
 
     fn is_ended(&self, index: u32) -> bool {
         let bits = self.ended.lock().unwrap_or_else(|e| e.into_inner());
-        bits.get(index as usize / 64)
-            .is_some_and(|w| w & 1 << (index % 64) != 0)
+        get_bit(&bits, index)
     }
+}
+
+fn set_bit(bits: &mut [u64], index: u32, on: bool) {
+    if let Some(word) = bits.get_mut(index as usize / 64) {
+        let mask = 1 << (index % 64);
+        if on {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+}
+
+fn get_bit(bits: &[u64], index: u32) -> bool {
+    bits.get(index as usize / 64)
+        .is_some_and(|w| w & 1 << (index % 64) != 0)
 }
 
 impl Drop for Heap {
@@ -505,6 +525,16 @@ pub(crate) struct State {
     /// began it, so while one is open nothing may end the pass: another
     /// begin or a timestamp is skipped (counted `nested`).
     open: Option<(usize, u32)>,
+}
+
+/// Whether an occlusion query no recording ended (skipped as nested, or never
+/// begun) resolves as visible, as on D3D12 (`VICTORY_VK_SKIPPED_QUERY_VISIBLE`,
+/// on unless `0`). Zero samples read as occluded: the title culls what it
+/// believes hidden.
+#[inline]
+fn skipped_query_visible() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_SKIPPED_QUERY_VISIBLE").as_deref() != Ok("0"))
 }
 
 #[inline]
@@ -887,6 +917,9 @@ impl Side {
         }
         if st.open.is_some() {
             bad(C::Nested, "BeginQuery inside an open query");
+            if skipped_query_visible() {
+                h.clear_ended(index);
+            }
             return;
         }
         outside_pass(b, rec);
@@ -1025,7 +1058,15 @@ impl Side {
                         pool.record_resolve(&b.dev, cb, from, n, (r.buffer, to));
                         count(C::Resolves, 1);
                     } else {
-                        zero(b, cb, r.buffer, to, u64::from(n) * bytes);
+                        let span = u64::from(n) * bytes;
+                        match victory_decode::misc::resolved(kind).0 {
+                            victory_decode::misc::Resolved::Value(v)
+                                if fam == Some(Family::Occlusion) && skipped_query_visible() =>
+                            {
+                                visible(b, cb, r.buffer, to, span, v);
+                            }
+                            _ => zero(b, cb, r.buffer, to, span),
+                        }
                         count(C::Unwritten, u64::from(n));
                     }
                 }
@@ -1045,6 +1086,36 @@ fn zero(b: &Backend, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, len
     // memory (transfer destination), the range is inside it (`resolve` named
     // all of it) and in dwords.
     unsafe { b.dev.device.cmd_fill_buffer(cb, buffer, offset, len, 0) };
+}
+
+/// The bytes of `len / 8` qwords of `value`, little endian (`len` a multiple of 8).
+fn qwords(value: u64, len: u64) -> Vec<u8> {
+    std::iter::repeat_n(value.to_le_bytes(), (len / 8) as usize)
+        .flatten()
+        .collect()
+}
+
+/// Writes `len` bytes of qwords `value` at `offset` of `buffer`, in updates of
+/// at most 64 KiB (qwords: the offset and `len` are multiples of 8).
+fn visible(
+    b: &Backend,
+    cb: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    len: u64,
+    value: u64,
+) {
+    let data = qwords(value, len);
+    for (i, chunk) in data.chunks(65536).enumerate() {
+        // SAFETY: recording outside a pass; the buffer is the title's resolved
+        // memory (transfer destination), the range is inside it (`resolve`
+        // named all of it), and each update is in dwords of at most 64 KiB.
+        unsafe {
+            b.dev
+                .device
+                .cmd_update_buffer(cb, buffer, offset + (i * 65536) as u64, chunk)
+        };
+    }
 }
 
 #[cfg(test)]
@@ -1720,6 +1791,37 @@ mod tests {
         );
         assert_eq!(runs(ended, 1, 2), [(1, 2, true)]);
         assert_eq!(runs(ended, 3, 0), Vec::<(u32, u32, bool)>::new());
+    }
+
+    // Obj 2: a begin skipped as nested clears the query's ended bit, so a query ended in an
+    // earlier frame resolves as unwritten (visible) instead of its stale pool count.
+    #[test]
+    fn a_nested_begin_clears_the_ended_bit_of_its_query() {
+        let mut bits = vec![0u64; 2];
+        set_bit(&mut bits, 3, true);
+        set_bit(&mut bits, 70, true);
+        assert!(get_bit(&bits, 3) && get_bit(&bits, 70));
+        set_bit(&mut bits, 3, false);
+        assert!(!get_bit(&bits, 3), "cleared");
+        assert!(get_bit(&bits, 70), "others stay");
+        assert_eq!(
+            runs(|i| get_bit(&bits, i), 2, 3),
+            [(2, 3, false)],
+            "a resolve of the cleared query is unwritten"
+        );
+        // Out of range is ignored.
+        set_bit(&mut bits, 500, true);
+        assert!(!get_bit(&bits, 500));
+    }
+
+    #[test]
+    fn visible_qwords_are_little_endian_and_chunked_by_the_caller() {
+        let d = qwords(1 << 20, 24);
+        assert_eq!(d.len(), 24);
+        for q in d.chunks(8) {
+            assert_eq!(u64::from_le_bytes(q.try_into().unwrap()), 1 << 20);
+        }
+        assert!(qwords(1, 0).is_empty());
         assert_eq!(runs(|_| true, 4, 3), [(4, 3, true)]);
         assert_eq!(runs(|_| true, u32::MAX - 1, 5), [(u32::MAX - 1, 1, true)]);
     }
@@ -2340,7 +2442,11 @@ mod tests {
             "a binary query sees the top half: {binary}"
         );
         assert_eq!(get_u64(at + 16), 0, "a query around no draw");
-        assert_eq!(get_u64(at + 24), 0, "a query no recording ended");
+        assert_eq!(
+            get_u64(at + 24),
+            1 << 20,
+            "a query no recording ended is visible, as on D3D12"
+        );
         assert_eq!(get_words(at + 32, 22), [0; 22], "88 bytes of statistics");
         assert_eq!(get_words(at + 120, 8), [0xdead_beef; 8], "and no more");
         let after = counts();
@@ -2366,6 +2472,7 @@ mod tests {
     // P7, vk-lead 12-02: timestamp queries of a heap (EndQuery of type 2) resolve to the card's
     // ticks in order, a query nobody wrote resolves to 0, and a second recording that writes
     // the same queries again (each reset first, outside any pass) gives later ticks. VVL clean.
+    // (A timestamp nobody wrote stays zero: only occlusion queries resolve as visible.)
     #[test]
     fn gpu_vk_timestamp_queries_resolve_what_was_written_and_zero_the_rest() {
         if !in_vk("gpu_vk_timestamp_queries_resolve_what_was_written_and_zero_the_rest") {
