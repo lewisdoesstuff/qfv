@@ -244,14 +244,19 @@ pub enum ShaderMode {
     /// Translate every shader of `shaders.rpf`, the commonest first
     /// (`victory translate --warm all`).
     Translate,
+    /// Everything: every compute pipeline, the list, the runs' record and
+    /// the shader libraries of every graphics PSO the game has created
+    /// (`victory warm --all-compute --all-graphics`, the PSO book).
+    Full,
 }
 
 impl ShaderMode {
-    pub const ALL: [ShaderMode; 2] = [ShaderMode::Warm, ShaderMode::Translate];
+    pub const ALL: [ShaderMode; 3] = [ShaderMode::Warm, ShaderMode::Full, ShaderMode::Translate];
     pub fn label(self) -> &'static str {
         match self {
             ShaderMode::Warm => "Warm Pipelines",
             ShaderMode::Translate => "Pre-translate shaders.rpf (all shaders)",
+            ShaderMode::Full => "Precompile everything",
         }
     }
 }
@@ -685,6 +690,18 @@ mod tests {
             Settings::load(&path).unwrap().shader_mode,
             ShaderMode::Translate
         );
+        // "Precompile everything" is `full` in the file, and round-trips.
+        std::fs::write(&path, "shader_mode = \"full\"\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.shader_mode, ShaderMode::Full);
+        assert_eq!(s.shader_mode.label(), "Precompile everything");
+        s.save(&path).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("shader_mode = \"full\"")
+        );
+        assert!(ShaderMode::ALL.contains(&ShaderMode::Full));
     }
 
     #[test]

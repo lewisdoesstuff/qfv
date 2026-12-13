@@ -38,6 +38,9 @@ pub struct Plan<'a> {
     /// another exe or card starts over.
     pub identity: &'a str,
     pub batch: usize,
+    /// Records a child warms when they are all PSO-book (`p`) records; a
+    /// batch mixing kinds is cut at its share of each ([`batches`]).
+    pub book_batch: usize,
     pub hang: Duration,
     pub jobs: Option<usize>,
     pub stop_file: Option<&'a Path>,
@@ -92,13 +95,35 @@ fn save_progress(dir: &Path, hash: &str, done: usize) {
     let _ = std::fs::write(progress_path(dir), format!("queue {hash}\ndone {done}\n"));
 }
 
-/// The batches still to warm from `from`, of `batch` records each.
-pub fn batches(from: usize, total: usize, batch: usize) -> VecDeque<(usize, usize)> {
-    let batch = batch.max(1);
-    (from..total)
-        .step_by(batch)
-        .map(|a| (a, (a + batch).min(total)))
-        .collect()
+/// The batches still to warm of `records` from `from`: `batch` records
+/// each, or `book_batch` of PSO-book records (`p`, primed: two shader
+/// libraries each, most shared), a mixed batch ending where its records'
+/// shares (1/`batch` each, 1/`book_batch` a book record) reach one.
+pub fn batches(
+    records: &[String],
+    from: usize,
+    batch: usize,
+    book_batch: usize,
+) -> VecDeque<(usize, usize)> {
+    let (batch, book) = (batch.max(1), book_batch.max(1));
+    let full = batch * book;
+    let mut out = VecDeque::new();
+    let (mut start, mut cost) = (from, 0usize);
+    for (i, r) in records.iter().enumerate().skip(from) {
+        cost += if victory_gpu::pipeline::vk_list::is_created(r) {
+            batch
+        } else {
+            book
+        };
+        if cost >= full {
+            out.push_back((start, i + 1));
+            (start, cost) = (i + 1, 0);
+        }
+    }
+    if start < records.len() {
+        out.push_back((start, records.len()));
+    }
+    out
 }
 
 /// What became of one child.
@@ -148,7 +173,7 @@ pub fn run(p: &Plan, say: &dyn Fn(&str), made: &dyn Fn(usize), core: &dyn Fn()) 
         .dir
         .join("vk")
         .join(format!("warm-batch-{}.txt", std::process::id()));
-    let mut todo = batches(from, total, p.batch);
+    let mut todo = batches(&p.queue.records, from, p.batch, p.book_batch);
     let n_batches = todo.len();
     let stop = || p.stop_file.is_some_and(Path::exists);
     while let Some((a, b)) = todo.pop_front() {
@@ -358,19 +383,35 @@ pub fn parse_asked(line: &str) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
 
+    fn records(kinds: &str) -> Vec<String> {
+        kinds
+            .chars()
+            .map(|k| match k {
+                'p' => "p\tvertex:0000000000000001\t00".to_owned(),
+                'g' => "g\tvertex:0000000000000001\t00\t28\t0\t1\t0".to_owned(),
+                _ => "c\tcompute:0000000000000001".to_owned(),
+            })
+            .collect()
+    }
+
     #[test]
     fn batches_cover_the_rest_of_the_queue() {
-        assert_eq!(
-            batches(0, 10, 4).into_iter().collect::<Vec<_>>(),
-            vec![(0, 4), (4, 8), (8, 10)]
-        );
-        assert_eq!(
-            batches(5, 10, 4).into_iter().collect::<Vec<_>>(),
-            vec![(5, 9), (9, 10)]
-        );
-        assert!(batches(10, 10, 4).is_empty());
+        let ten = records("cccccccccc");
+        let cut =
+            |r: &[String], from, b, book| batches(r, from, b, book).into_iter().collect::<Vec<_>>();
+        assert_eq!(cut(&ten, 0, 4, 100), vec![(0, 4), (4, 8), (8, 10)]);
+        assert_eq!(cut(&ten, 5, 4, 100), vec![(5, 9), (9, 10)]);
+        assert!(batches(&ten, 10, 4, 100).is_empty());
         // A batch of 0 is taken as 1.
-        assert_eq!(batches(0, 2, 0).len(), 2);
+        assert_eq!(batches(&ten[..2], 0, 0, 0).len(), 2);
+        // Book records: `book_batch` a child.
+        let book = records("ppppppppppppp");
+        assert_eq!(cut(&book, 0, 2, 6), vec![(0, 6), (6, 12), (12, 13)]);
+        // Mixed: two compute records (1/4 of a child each), then book records
+        // at 1/8 each: 4 more fill the first child.
+        let mixed = records("ccppppppppgg");
+        assert_eq!(cut(&mixed, 0, 4, 8), vec![(0, 6), (6, 12)]);
+        assert_eq!(cut(&mixed, 3, 4, 8), vec![(3, 11), (11, 12)]);
     }
 
     #[test]

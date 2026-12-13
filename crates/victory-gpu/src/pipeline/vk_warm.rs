@@ -24,6 +24,17 @@
 //! same translation, root layouts and keys), waits until the pool is idle
 //! (the optimised pipelines too) and saves the driver's blob, which the next
 //! run loads.
+//!
+//! The PSO book (full precompile, 12-13): a run also records every graphics
+//! PSO the title creates, drawn or not ([`note_created`]: `p` lines in
+//! `vk/vk-created.txt`, [`vk_list::CREATED_FILE`]; the title creates ~50-84k
+//! at boot and draws with a few thousand). `victory warm --all-graphics`
+//! reads them back and primes each PSO's format-free shader libraries
+//! (`vkpipe::prime_declared`), so a pipeline first drawn in play links from
+//! cached libraries instead of compiling them (~1 s each, run 18:48's 296).
+//! A `g` record's libraries are primed too (`VICTORY_VK_WARM_PRIME=0`: not).
+//! The book's lines are made, deduplicated (by a digest) and written on the
+//! recorder's thread: the title's thread only sends the state.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -34,15 +45,24 @@ use std::time::{Duration, Instant};
 
 use victory_decode::pso::PsoState;
 
-use victory_vk::shader::pipeline::Ticket;
+use victory_vk::shader::pipeline::{PrimeReport, Primed, Ticket};
 
 use super::Shader;
 
-use super::vk_list::{self, CONTAINERS, RECORD_FILE};
+use super::vk_list::{self, CONTAINERS, CREATED_FILE, RECORD_FILE};
 
-/// A record to write: its line and the containers it names.
+/// What a note asks the writer to write.
+enum Body {
+    /// A line of the record (`vk-warm.txt`), deduplicated by the sender.
+    Line(String),
+    /// A PSO the title created: its `p` line for the book, made and
+    /// deduplicated on the writer's thread.
+    Created(PsoState),
+}
+
+/// A record to write and the containers it names.
 struct Note {
-    line: String,
+    body: Body,
     shaders: Vec<Arc<Shader>>,
 }
 
@@ -64,11 +84,51 @@ fn dirs() -> Option<(PathBuf, PathBuf)> {
     Some((dir.join("vk"), dir.join(CONTAINERS)))
 }
 
+/// A book line's digest: what the writer keeps of each line (the book is
+/// tens of MB of text; 16 bytes a line in memory).
+fn digest(line: &str) -> u128 {
+    let h = blake3::hash(line.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h.as_bytes()[..16]);
+    u128::from_le_bytes(b)
+}
+
+/// The digests of the book's lines on disk.
+fn book_digests(file: &Path) -> HashSet<u128> {
+    use std::io::BufRead as _;
+    let Ok(f) = std::fs::File::open(file) else {
+        return HashSet::new();
+    };
+    std::io::BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .map(|l| digest(l.trim_end()))
+        .collect()
+}
+
+/// Appends `line` to `path`, opening it once (`file`); one write a line.
+fn append(file: &mut Option<std::fs::File>, path: &Path, line: &str) -> std::io::Result<()> {
+    if file.is_none() {
+        *file = Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?,
+        );
+    }
+    let mut text = String::with_capacity(line.len() + 1);
+    text.push_str(line);
+    text.push('\n');
+    file.as_mut()
+        .map_or(Ok(()), |f| f.write_all(text.as_bytes()))
+}
+
 fn recorder() -> Option<&'static Mutex<Recorder>> {
     RECORDER
         .get_or_init(|| {
             let (vk_dir, containers) = dirs()?;
             let file = vk_dir.join(RECORD_FILE);
+            let book = vk_dir.join(CREATED_FILE);
             let seen: HashSet<String> = std::fs::read_to_string(&file)
                 .unwrap_or_default()
                 .lines()
@@ -80,22 +140,59 @@ fn recorder() -> Option<&'static Mutex<Recorder>> {
                 .spawn(move || {
                     let _ = std::fs::create_dir_all(&vk_dir);
                     let _ = std::fs::create_dir_all(&containers);
-                    let mut written = 0u64;
+                    let (mut written, mut booked) = (0u64, 0u64);
+                    // Containers known to be on disk.
+                    let mut saved: HashSet<String> = HashSet::new();
+                    // The book's line digests, read at the first created PSO.
+                    let mut in_book: Option<HashSet<u128>> = None;
+                    let (mut record_out, mut book_out) = (None, None);
                     while let Ok(note) = rx.recv() {
+                        let (line, created) = match note.body {
+                            Body::Line(line) => (line, false),
+                            Body::Created(state) => {
+                                let line = format!(
+                                    "p\t{}\t{}",
+                                    stages(&note.shaders),
+                                    hex(&state.encode())
+                                );
+                                if !in_book
+                                    .get_or_insert_with(|| book_digests(&book))
+                                    .insert(digest(&line))
+                                {
+                                    continue;
+                                }
+                                (line, true)
+                            }
+                        };
+                        // The containers first: a line never names one not there.
                         for s in &note.shaders {
+                            if saved.contains(&s.hash) {
+                                continue;
+                            }
                             let path = containers.join(format!("{}.cdxil", s.hash));
-                            if !path.exists() {
-                                let _ = super::cache_dir::write_atomically(&path, &s.container);
+                            if path.exists()
+                                || super::cache_dir::write_atomically(&path, &s.container).is_ok()
+                            {
+                                saved.insert(s.hash.clone());
                             }
                         }
-                        let ok = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&file)
-                            .and_then(|mut f| writeln!(f, "{}", note.line));
-                        if ok.is_ok() {
-                            written += 1;
-                            if written.is_power_of_two() && written >= 64 {
+                        let ok = if created {
+                            append(&mut book_out, &book, &line)
+                        } else {
+                            append(&mut record_out, &file, &line)
+                        };
+                        if ok.is_err() {
+                            continue;
+                        }
+                        let n = if created { &mut booked } else { &mut written };
+                        *n += 1;
+                        if n.is_power_of_two() && *n >= 64 {
+                            if created {
+                                tracing::info!(
+                                    created = booked,
+                                    "vk: PSOs booked for victory warm --all-graphics"
+                                );
+                            } else {
                                 tracing::info!(
                                     written,
                                     "vk: pipelines recorded for victory warm --vk"
@@ -117,10 +214,22 @@ fn send(line: String, shaders: &[Arc<Shader>]) {
     let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
     if r.seen.insert(line.clone()) {
         let _ = r.tx.send(Note {
-            line,
+            body: Body::Line(line),
             shaders: shaders.to_vec(),
         });
     }
+}
+
+/// A graphics PSO the title created (`vkpipe::make`), for the PSO book.
+/// The caller's cost is a clone of the state and a send: the line is made
+/// and deduplicated on the writer's thread.
+pub(crate) fn note_created(shaders: &[Arc<Shader>], state: &PsoState) {
+    let Some(r) = recorder() else { return };
+    let r = r.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = r.tx.send(Note {
+        body: Body::Created(state.clone()),
+        shaders: shaders.to_vec(),
+    });
 }
 
 fn stages(shaders: &[Arc<Shader>]) -> String {
@@ -173,6 +282,11 @@ enum Record {
         samples: u32,
         ia_rects: bool,
     },
+    /// A PSO-book record: its shader libraries are primed.
+    Created {
+        shaders: Vec<Arc<Shader>>,
+        state: PsoState,
+    },
 }
 
 fn read_shaders(
@@ -219,6 +333,60 @@ fn parse(
             samples,
             ia_rects,
         }),
+        vk_list::Line::Created { stages, state } => Some(Record::Created {
+            shaders: read_shaders(dir, &stages, containers)?,
+            state,
+        }),
+    }
+}
+
+/// A graphics record's PSO: its stages and state fields (`<stages>\t<state
+/// hex>`), the same for a `g` record and a `p` one, so the records of one
+/// PSO share one `vkpipe::make`.
+fn pso_of(line: &str) -> &str {
+    let mut at = line.match_indices('\t').map(|(i, _)| i);
+    match (at.next(), at.nth(1)) {
+        (Some(a), Some(b)) => &line[a + 1..b],
+        (Some(a), None) => &line[a + 1..],
+        _ => line,
+    }
+}
+
+/// Whether a warm primes the shader libraries of its `g` records too (on
+/// unless `VICTORY_VK_WARM_PRIME=0`; `p` records always are).
+fn prime_lists() -> bool {
+    std::env::var("VICTORY_VK_WARM_PRIME").map_or(true, |v| v.trim() != "0")
+}
+
+/// Shader libraries primed by a warm ([`Report`]).
+#[derive(Default)]
+struct PrimeCounts {
+    made: std::sync::atomic::AtomicUsize,
+    hits: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicUsize,
+}
+
+impl PrimeCounts {
+    fn add(&self, r: &Result<PrimeReport, String>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Ok(r) = r else { return };
+        for p in [&r.pre, &r.frag] {
+            match p {
+                Primed::Seen => self.seen.fetch_add(1, Relaxed),
+                Primed::Made { hit, .. } => {
+                    self.hits.fetch_add(usize::from(*hit), Relaxed);
+                    self.made.fetch_add(1, Relaxed)
+                }
+                Primed::Failed(e) => {
+                    let n = self.failed.fetch_add(1, Relaxed) + 1;
+                    if n <= 16 {
+                        tracing::warn!(error = %e, failed = n, "vk warm: a shader library was not primed (logged for the first 16)");
+                    }
+                    n
+                }
+            };
+        }
     }
 }
 
@@ -229,6 +397,14 @@ pub struct Report {
     pub broken: usize,
     pub compute: usize,
     pub graphics: usize,
+    /// PSO-book records (`p`) whose libraries were asked for.
+    pub created: usize,
+    /// Shader libraries made into the driver's cache (`hits` of them were
+    /// there already), shared with an earlier PSO (`seen`), refused.
+    pub primed: usize,
+    pub prime_hits: usize,
+    pub prime_seen: usize,
+    pub prime_failed: usize,
     pub refused: usize,
     pub failed: usize,
     pub blob_bytes: usize,
@@ -403,6 +579,8 @@ pub fn run(
             shaders: Vec<Arc<Shader>>,
             state: PsoState,
             variants: Vec<(usize, Vec<u32>, u32, u32, bool)>,
+            /// PSO-book records of this PSO: primed.
+            created: Vec<usize>,
         },
     }
     let mut work: Vec<Work> = Vec::new();
@@ -413,8 +591,11 @@ pub fn run(
             resolved[at].store(true, Relaxed);
             continue;
         };
-        match rec {
-            Record::Compute(shaders) => work.push(Work::Compute(at, shaders)),
+        let (shaders, state, variant) = match rec {
+            Record::Compute(shaders) => {
+                work.push(Work::Compute(at, shaders));
+                continue;
+            }
             Record::Graphics {
                 shaders,
                 state,
@@ -422,21 +603,26 @@ pub fn run(
                 depth,
                 samples,
                 ia_rects,
-            } => {
-                let key = line.rsplitn(5, '\t').last().unwrap_or(line).to_owned();
-                if let Some(&idx) = gfx_idx.get(&key) {
-                    if let Work::Graphics { variants, .. } = &mut work[idx] {
-                        variants.push((at, colors, depth, samples, ia_rects));
-                    }
-                } else {
-                    let idx = work.len();
-                    gfx_idx.insert(key, idx);
-                    work.push(Work::Graphics {
-                        shaders,
-                        state,
-                        variants: vec![(at, colors, depth, samples, ia_rects)],
-                    });
-                }
+            } => (shaders, state, Some((at, colors, depth, samples, ia_rects))),
+            Record::Created { shaders, state } => (shaders, state, None),
+        };
+        let key = pso_of(line).to_owned();
+        let idx = *gfx_idx.entry(key).or_insert_with(|| {
+            work.push(Work::Graphics {
+                shaders,
+                state,
+                variants: Vec::new(),
+                created: Vec::new(),
+            });
+            work.len() - 1
+        });
+        if let Work::Graphics {
+            variants, created, ..
+        } = &mut work[idx]
+        {
+            match variant {
+                Some(v) => variants.push(v),
+                None => created.push(at),
             }
         }
     }
@@ -453,6 +639,9 @@ pub fn run(
     let done_records = AtomicUsize::new(0);
     let compute_n = AtomicUsize::new(0);
     let graphics_n = AtomicUsize::new(0);
+    let created_n = AtomicUsize::new(0);
+    let primes = PrimeCounts::default();
+    let prime_g = prime_lists();
     let refused_n = AtomicUsize::new(0);
     let workers_left = AtomicUsize::new(threads);
     let stopping = AtomicBool::new(false);
@@ -478,6 +667,8 @@ pub fn run(
             let done_records = &done_records;
             let compute_n = &compute_n;
             let graphics_n = &graphics_n;
+            let created_n = &created_n;
+            let primes = &primes;
             let refused_n = &refused_n;
             let workers_left = &workers_left;
             let tickets_m = &tickets_m;
@@ -529,6 +720,7 @@ pub fn run(
                             shaders,
                             state,
                             variants,
+                            created,
                         } => {
                             match crate::vkpipe::make(shaders, Some(state.clone())) {
                                 Some(pso) => {
@@ -540,6 +732,13 @@ pub fn run(
                                             Ok(t) => {
                                                 push(*at, t);
                                                 graphics_n.fetch_add(1, Relaxed);
+                                                // The pool makes the monolithic one
+                                                // meanwhile; its libraries here.
+                                                if prime_g {
+                                                    primes.add(&crate::vkpipe::prime(
+                                                        &pso, colors, *depth, *samples, *ia_rects,
+                                                    ));
+                                                }
                                             }
                                             Err(_) => {
                                                 resolved[*at].store(true, Relaxed);
@@ -547,15 +746,28 @@ pub fn run(
                                             }
                                         }
                                     }
+                                    for &at in created {
+                                        let r = crate::vkpipe::prime_declared(&pso);
+                                        if r.is_ok() {
+                                            created_n.fetch_add(1, Relaxed);
+                                        } else {
+                                            refused_n.fetch_add(1, Relaxed);
+                                        }
+                                        primes.add(&r);
+                                        resolved[at].store(true, Relaxed);
+                                    }
                                 }
                                 None => {
                                     for (at, ..) in variants {
                                         resolved[*at].store(true, Relaxed);
                                     }
-                                    refused_n.fetch_add(variants.len(), Relaxed);
+                                    for &at in created {
+                                        resolved[at].store(true, Relaxed);
+                                    }
+                                    refused_n.fetch_add(variants.len() + created.len(), Relaxed);
                                 }
                             }
-                            done_records.fetch_add(variants.len(), Relaxed);
+                            done_records.fetch_add(variants.len() + created.len(), Relaxed);
                         }
                     }
                 }
@@ -576,6 +788,11 @@ pub fn run(
 
     rep.compute = compute_n.into_inner();
     rep.graphics = graphics_n.into_inner();
+    rep.created = created_n.into_inner();
+    rep.primed = primes.made.into_inner();
+    rep.prime_hits = primes.hits.into_inner();
+    rep.prime_seen = primes.seen.into_inner();
+    rep.prime_failed = primes.failed.into_inner();
     rep.refused = refused_n.into_inner();
     let mut tickets = tickets_m.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // The pool makes them in the order they were asked for, which is not
@@ -692,5 +909,41 @@ mod tests {
             )
             .is_none()
         );
+        // The PSO book's record of the same PSO, which groups with it.
+        let created = format!("p\t{}\t{}", stages(&shaders), hex(&state.encode()));
+        match parse(dir.path(), &created, &mut HashMap::new()) {
+            Some(Record::Created {
+                shaders: s,
+                state: st,
+            }) => {
+                assert_eq!(format!("{s:?}"), format!("{shaders:?}"));
+                assert_eq!(st, state);
+            }
+            _ => panic!("no book record"),
+        }
+        assert_eq!(pso_of(&line), pso_of(&created));
+        assert_eq!(
+            pso_of(&created),
+            format!("{}\t{}", stages(&shaders), hex(&state.encode()))
+        );
+    }
+
+    #[test]
+    fn book_lines_are_kept_as_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join(CREATED_FILE);
+        assert!(book_digests(&book).is_empty());
+        let mut out = None;
+        append(&mut out, &book, "p\ta\tb").unwrap();
+        append(&mut out, &book, "p\tc\td").unwrap();
+        drop(out);
+        assert_eq!(
+            std::fs::read_to_string(&book).unwrap(),
+            "p\ta\tb\np\tc\td\n"
+        );
+        let d = book_digests(&book);
+        assert_eq!(d.len(), 2);
+        assert!(d.contains(&digest("p\ta\tb")));
+        assert!(!d.contains(&digest("p\ta\tc")));
     }
 }

@@ -9,6 +9,11 @@
 //! sees the same choice and a bare run keys its shader cache exactly as a run
 //! that sets them (`VICTORY_BACKEND=vk VICTORY_VK_HW_RT=1`) does.
 //!
+//! On the vk backend the switches that key translations or pipelines and
+//! that every validated run set by hand are defaults too
+//! ([`VK_KEYED_DEFAULTS`]: W30, W33, W19C=3), exported the same way, so the
+//! caches those runs made stay valid for a bare run.
+//!
 //! An explicit value always wins: `VICTORY_BACKEND=d3d12` keeps the D3D12
 //! host (and then `VICTORY_VK_HW_RT` is left alone), `VICTORY_VK_HW_RT=0`
 //! turns ray tracing off.
@@ -59,6 +64,35 @@ pub fn missing(
     out
 }
 
+/// The validated Vulkan switches that key translations or pipelines, set
+/// when unset on the vk backend (12-13): Wave 30's room-checked roots, Wave
+/// 33's one layout and the W19C clean-ups, exactly as the launcher's and the
+/// run queue's explicit settings had them, so the raw translation key
+/// (`VICTORY_SHADER_W19C_OPT=3` is one of its switches), the DXIL and `.spv`
+/// caches and the warm stamp stay what those settings made. (W30 and W33
+/// also default on in victory-vk itself.)
+pub const VK_KEYED_DEFAULTS: [(&str, &str); 3] = [
+    ("VICTORY_VK_W30_BDA_ROOTS", "1"),
+    ("VICTORY_VK_W33_ONE_LAYOUT", "1"),
+    ("VICTORY_SHADER_W19C_OPT", "3"),
+];
+
+/// Which of [`VK_KEYED_DEFAULTS`] to set, given the backend and what is set
+/// (`get`: a value, blank counts as unset).
+pub fn keyed_missing(
+    vk_feature: bool,
+    backend: Option<&str>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, &'static str)> {
+    if !vk_feature || !matches!(backend, None | Some("vk")) {
+        return Vec::new();
+    }
+    VK_KEYED_DEFAULTS
+        .into_iter()
+        .filter(|(k, _)| get(k).is_none_or(|v| v.trim().is_empty()))
+        .collect()
+}
+
 /// Exports the defaults of [`missing`] into this process's environment.
 /// Call it first thing in a command that runs the title (before any thread
 /// of ours reads the environment). `series_s`: the command line asks for the
@@ -80,6 +114,12 @@ pub fn export_defaults(series_s: bool) {
     for (k, v) in missing(cfg!(feature = "vk"), backend.as_deref(), hw_rt.as_deref()) {
         // SAFETY: called at the start of `main`'s command dispatch, before
         // any thread of ours reads or writes the environment.
+        unsafe { std::env::set_var(k, v) };
+    }
+    for (k, v) in keyed_missing(cfg!(feature = "vk"), backend.as_deref(), &|k| {
+        std::env::var(k).ok()
+    }) {
+        // SAFETY: same single-threaded startup window as above.
         unsafe { std::env::set_var(k, v) };
     }
     // Under Vulkan, disable D3D12-only CLWB write-back recording/dirty tracking
@@ -252,6 +292,40 @@ mod tests {
     #[test]
     fn without_the_vk_feature_nothing_is_set() {
         assert_eq!(missing(false, None, None), vec![]);
+        assert_eq!(keyed_missing(false, None, &|_| None), vec![]);
+    }
+
+    #[test]
+    fn the_keyed_vk_switches_default_to_the_validated_profile() {
+        // Unset (or blank): the launcher's and run queue's explicit values.
+        assert_eq!(
+            keyed_missing(true, None, &|_| None),
+            VK_KEYED_DEFAULTS.to_vec()
+        );
+        assert_eq!(
+            keyed_missing(true, Some("vk"), &|k| (k == "VICTORY_SHADER_W19C_OPT")
+                .then(|| " ".to_owned())),
+            VK_KEYED_DEFAULTS.to_vec()
+        );
+        assert_eq!(
+            VK_KEYED_DEFAULTS,
+            [
+                ("VICTORY_VK_W30_BDA_ROOTS", "1"),
+                ("VICTORY_VK_W33_ONE_LAYOUT", "1"),
+                ("VICTORY_SHADER_W19C_OPT", "3"),
+            ]
+        );
+        // An explicit value wins (an A/B's =0 too).
+        let set = |k: &str| (k == "VICTORY_VK_W30_BDA_ROOTS").then(|| "0".to_owned());
+        assert_eq!(
+            keyed_missing(true, None, &set),
+            vec![
+                ("VICTORY_VK_W33_ONE_LAYOUT", "1"),
+                ("VICTORY_SHADER_W19C_OPT", "3")
+            ]
+        );
+        // D3D12: none of them.
+        assert_eq!(keyed_missing(true, Some("d3d12"), &|_| None), vec![]);
     }
 
     /// What `compat` gives for an environment of `vars` (name, value), as

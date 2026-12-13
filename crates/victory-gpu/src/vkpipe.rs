@@ -44,7 +44,7 @@ use victory_vk::desc::SamplerDesc;
 use victory_vk::shader::cache::Key;
 use victory_vk::shader::layout::{RootLayout, Spirv, Stage, Target};
 use victory_vk::shader::pipeline::{
-    Blend, DepthStencil, GraphicsKey, Layouts, Raster, StencilFace, Ticket, VertexAttr,
+    Blend, DepthStencil, GraphicsKey, Layouts, PrimeReport, Raster, StencilFace, Ticket, VertexAttr,
 };
 
 use crate::pipeline::{Shader, Translated};
@@ -1093,7 +1093,16 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
             Err(why) => refuse(why, shaders),
         },
         _ => match graphics_stages(b, shaders, state) {
-            Ok(g) => Kind::Graphics(Box::new(g)),
+            Ok(g) => {
+                // The PSO book (`vk/vk-created.txt`): every graphics PSO
+                // created, for `victory warm --all-graphics`. Formatted,
+                // deduplicated and written on the recorder's thread.
+                #[cfg(windows)]
+                if let Some(state) = &g.state {
+                    crate::pipeline::vk_warm::note_created(shaders, state);
+                }
+                Kind::Graphics(Box::new(g))
+            }
             Err(why) => refuse(why, shaders),
         },
     };
@@ -1194,6 +1203,80 @@ impl GraphicsPso {
             })
         })
     }
+
+    /// The programs (with their root layouts) and the stages' keys of a
+    /// pipeline of this PSO, with the rectangle stage when `rects`.
+    #[allow(clippy::type_complexity)]
+    fn programs(
+        &self,
+        b: &Backend,
+        rects: bool,
+    ) -> Result<(Vec<(Stage, Arc<Spirv>, RootLayout)>, Vec<(Stage, [u8; 32])>), Why> {
+        let mut programs: Vec<(Stage, Arc<Spirv>, RootLayout)> = self
+            .stages
+            .iter()
+            .map(|p| (p.stage, p.spirv.clone(), p.root.clone()))
+            .collect();
+        let mut stages: Vec<_> = self.stages.iter().map(|p| (p.stage, p.hash)).collect();
+        if rects {
+            // A title geometry shader and a rectangle draw into a pipeline of
+            // another topology type (a type-19 one is refused when it is made).
+            if self.stages.iter().any(|p| p.stage == Stage::Geometry) {
+                return Err(WHY_RECT_TITLE_GS.into());
+            }
+            match self.rect_stage(b) {
+                Ok(p) => {
+                    programs.push((p.stage, p.spirv.clone(), p.root.clone()));
+                    stages.push((p.stage, p.hash));
+                }
+                Err(why) => return Err(why.clone()),
+            }
+        }
+        Ok((programs, stages))
+    }
+}
+
+/// Full precompile (`victory warm`): primes the format-free shader libraries
+/// (`CompilePool::prime_graphics_libs`) of graphics PSO `pso` drawn as a
+/// [`graphics`] call with the same arguments would draw it. Only what those
+/// libraries hold matters: the program pairing, the raster state, and of
+/// the draw the depth/stencil aspects and the sample count (the colour
+/// formats are the output library's). `Err` says why the PSO has no
+/// pipeline.
+pub(crate) fn prime(
+    pso: &VkPso,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) -> Result<PrimeReport, Why> {
+    let g = match &pso.kind {
+        Kind::Graphics(g) => g,
+        Kind::Refused(why) => return Err(why.clone()),
+        Kind::Compute(..) => return Err("a compute pipeline".into()),
+    };
+    let Some(state) = &g.state else {
+        return Err("graphics state not kept (plain description)".into());
+    };
+    let rects = state.topology == RECTANGLES || ia_rects;
+    let bound = Bound::new(colors, depth, samples).with_rects(rects);
+    let (programs, stages) = g.programs(pso.b, rects)?;
+    let key = key_of(state, &bound, stages, &g.locations)?;
+    pso.b
+        .compile
+        .prime_graphics_libs(&key, &programs)
+        .map_err(|e| e.to_string())
+}
+
+/// [`prime`] for a PSO-book record (`p`: no draw seen): the depth format and
+/// sample count the PSO declares, no colour targets (they key nothing the
+/// shader libraries hold, and an unknown one would refuse the record), and
+/// the rectangle list only for a type-19 PSO.
+pub(crate) fn prime_declared(pso: &VkPso) -> Result<PrimeReport, Why> {
+    let Some(state) = pso.state() else {
+        return Err("graphics state not kept (plain description)".into());
+    };
+    prime(pso, &[], state.depth_format, state.sample_count, false)
 }
 
 /// The compile pool's ticket for graphics PSO `pso` drawn into `colors` (the
@@ -1225,26 +1308,7 @@ pub(crate) fn graphics(
     if let Some(&t) = tickets.get(&bound) {
         return Ok(t);
     }
-    let mut programs: Vec<(Stage, Arc<Spirv>, RootLayout)> = g
-        .stages
-        .iter()
-        .map(|p| (p.stage, p.spirv.clone(), p.root.clone()))
-        .collect();
-    let mut stages: Vec<_> = g.stages.iter().map(|p| (p.stage, p.hash)).collect();
-    if rects {
-        // A title geometry shader and a rectangle draw into a pipeline of
-        // another topology type (a type-19 one is refused when it is made).
-        if g.stages.iter().any(|p| p.stage == Stage::Geometry) {
-            return Err(WHY_RECT_TITLE_GS.into());
-        }
-        match g.rect_stage(pso.b) {
-            Ok(p) => {
-                programs.push((p.stage, p.spirv.clone(), p.root.clone()));
-                stages.push((p.stage, p.hash));
-            }
-            Err(why) => return Err(why.clone()),
-        }
-    }
+    let (programs, stages) = g.programs(pso.b, rects)?;
     let key = key_of(state, &bound, stages, &g.locations)?;
     let t = pso.b.compile.graphics(&key, programs);
     g.asks.fetch_add(1, Ordering::Relaxed);

@@ -331,6 +331,10 @@ impl App {
             return;
         }
         let mode = self.s.shader_mode;
+        // "Precompile everything" is "Prepare shaders" with the PSO book.
+        if mode == ShaderMode::Full {
+            return self.start_prepare(ctx, false);
+        }
         let cache = self.cache_dir();
         let list = preset::list_path(&self.s, &self.launcher_dir, cache.as_deref());
         if mode == ShaderMode::Warm {
@@ -364,7 +368,7 @@ impl App {
         let _ = std::fs::remove_file(&stop_file);
         let env = launch::environment(&self.s, self.cores);
         let (args, log, title) = match mode {
-            ShaderMode::Warm => (
+            ShaderMode::Warm | ShaderMode::Full => (
                 launch::warm_args(
                     &self.s,
                     list.as_deref().unwrap_or(Path::new("")),
@@ -475,7 +479,7 @@ impl App {
     /// environment. None without an exe.
     fn check_key(&self) -> Option<cache_check::Key> {
         let exe = self.victory_exe().filter(|p| p.is_file())?;
-        let args = launch::status_args(!self.prepare_lists().is_empty());
+        let args = launch::status_args(self.s.shader_mode, !self.prepare_lists().is_empty());
         Some(cache_check::key(
             &exe,
             args,
@@ -524,6 +528,8 @@ impl App {
                     Tone::Info,
                     if then_play {
                         "Preparing shaders first (once after an update, a new driver or new settings); the game starts when they are ready. Launch Now is offered once the core is made."
+                    } else if self.s.shader_mode == ShaderMode::Full {
+                        "Precompiling shaders: every compute pipeline, the list, then every graphics pipeline the game has made."
                     } else {
                         "Preparing shaders: every compute pipeline, then the list."
                     },
@@ -723,6 +729,7 @@ impl App {
                 || (job.then_play && !stopped && status.success());
             let what = match job.mode {
                 ShaderMode::Warm => "Shaders warmed",
+                ShaderMode::Full => "Shaders precompiled",
                 ShaderMode::Translate => "shaders.rpf translated",
             };
             let summary = job.state.summary().unwrap_or_default().to_owned();
@@ -1691,6 +1698,7 @@ impl App {
                 "Mode",
                 match s.shader_mode {
                     ShaderMode::Warm => "Compile the list's pipelines now, so the game doesn't stall compiling them",
+                    ShaderMode::Full => FULL_HELP,
                     ShaderMode::Translate => TRANSLATE_HELP,
                 },
                 |ui| {
@@ -1715,6 +1723,7 @@ impl App {
                 "Shader list",
                 match s.shader_mode {
                     ShaderMode::Warm => "Pipelines to compile before playing",
+                    ShaderMode::Full => "Pipelines compiled first, before the rest",
                     ShaderMode::Translate => "Shaders on this list are translated first",
                 },
                 |ui| {
@@ -1806,7 +1815,7 @@ impl App {
                 .or(self.last_warm.as_ref());
             let ready = self.warm.is_some() && state.is_some_and(|j| j.core_ready());
             let play_label = match mode {
-                ShaderMode::Warm => "Stop Warm & Play Now",
+                ShaderMode::Warm | ShaderMode::Full => "Stop Warm & Play Now",
                 ShaderMode::Translate => "Stop & Play Now",
             };
             ui.horizontal(|ui| {
@@ -1850,11 +1859,13 @@ impl App {
                 } else {
                     let label = match self.s.shader_mode {
                         ShaderMode::Warm => "Warm Shaders",
+                        ShaderMode::Full => "Precompile Everything",
                         ShaderMode::Translate => "Pre-translate shaders.rpf",
                     };
                     let b = self.theme.with_icon(icon::FLASH, label);
+                    // Only Warm needs a readable list: Full warms what it has.
                     let enabled = self.game.is_none()
-                        && (self.s.shader_mode == ShaderMode::Translate
+                        && (self.s.shader_mode != ShaderMode::Warm
                             || info.as_ref().is_some_and(|c| c.is_ok()));
                     if ui
                         .add_enabled(
@@ -1864,6 +1875,7 @@ impl App {
                         )
                         .on_hover_text(match self.s.shader_mode {
                             ShaderMode::Warm => "Compiles the list's pipelines. Safe to stop early: progress is saved.",
+                            ShaderMode::Full => "Compiles every compute pipeline, the list, then every graphics pipeline the game has made. Safe to stop early: progress is saved.",
                             ShaderMode::Translate => TRANSLATE_HELP,
                         })
                         .clicked()
@@ -2173,6 +2185,9 @@ enum PathField {
 
 /// What the pre-translation does, in a line.
 const TRANSLATE_HELP: &str = "Scans your shaders.rpf and pre-translates its shaders (most common first) so new areas don't hitch on first visit. Safe to stop early: progress is saved.";
+
+/// "Precompile everything" (`warm --all-compute --all-graphics`).
+const FULL_HELP: &str = "Compile every pipeline before playing: all compute, the list, and every graphics pipeline the game has made so far. Takes longest; afterwards the game should not stall compiling.";
 
 /// Opens a folder or file with Explorer (its default app for a file).
 fn open_path(p: &Path) {

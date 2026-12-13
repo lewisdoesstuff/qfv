@@ -661,13 +661,18 @@ pub fn warm_vk(
             String::new()
         };
         Ok(format!(
-            "records {} (broken {}), asked: compute {} graphics {}, refused {}, failed {}; blob {} MB; {:.1} s{stopped}",
+            "records {} (broken {}), asked: compute {} graphics {} created {}, refused {}, failed {}; shader libraries primed {} ({} already cached), {} shared, {} failed; blob {} MB; {:.1} s{stopped}",
             r.records,
             r.broken,
             r.compute,
             r.graphics,
+            r.created,
             r.refused,
             r.failed,
+            r.primed,
+            r.prime_hits,
+            r.prime_seen,
+            r.prime_failed,
             r.blob_bytes >> 20,
             r.elapsed.as_secs_f64()
         ))

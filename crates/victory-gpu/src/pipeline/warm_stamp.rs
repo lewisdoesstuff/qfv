@@ -17,6 +17,13 @@
 //! Everything in the identity is read without a backend: the converter's
 //! options part of the revision is not (its float controls come from the
 //! device; `vkpipe::revision_base`), the card's line stands for it.
+//!
+//! Version 2 (12-13): the switches part is made of **effective** values
+//! ([`effective_switches`]), not the raw environment: a switch set to what
+//! is also its default (`VICTORY_EARLY_DEPTH=1`, `VICTORY_SHADER_LOOP_LIMIT=
+//! 1048576`, `VICTORY_WAVE_SELECTIVE_SKIPS=1`, ...) no longer makes a stamp
+//! stale. And a warm says whether it primed every created PSO's shader
+//! libraries (`--all-graphics`: [`Done::graphics`], [`Require::All`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,11 +31,16 @@ use std::path::{Path, PathBuf};
 /// The stamp's file, in the pipeline folder's `vk` folder.
 pub const STAMP_FILE: &str = "warm-stamp.txt";
 
+/// The stamp's format; a stamp of another is read as none (stale once).
+pub const VERSION: u32 = 2;
+
 /// The runtime switches, beyond the translator's own
 /// (`victory_shader::emit::translation_switches`), that change the pipelines
 /// a run asks for: the root layouts (W30 BDA roots, W33 one layout), ray
 /// tracing, early depth, the converter's options, forced anisotropy (the
-/// samplers baked into a pipeline), and the backend.
+/// samplers baked into a pipeline), and the backend. Version 1 stamped them
+/// raw; [`effective_switches`] reads each through its effective value (the
+/// host's wave and view limits stay raw, [`RAW_SWITCHES`]).
 pub const KEY_SWITCHES: &[&str] = &[
     "VICTORY_BACKEND",
     "VICTORY_VK_W30_BDA_ROOTS",
@@ -109,6 +121,104 @@ fn shown(v: &str) -> String {
     }
 }
 
+/// The key switches whose raw value the stamp keeps: the host's wave and
+/// view limits (the translation settings name them as the backend sets
+/// them, which `--status` cannot know without a device).
+pub const RAW_SWITCHES: &[&str] = &[
+    "VICTORY_HOST_WAVE",
+    "VICTORY_VIEW_LIMIT",
+    "VICTORY_MEMORY_VIEW_LIMIT",
+];
+
+/// Translation switches on unless `=0` (each read as `is_none_or(v != "0")`
+/// in victory-shader: `sel_skips.rs`, `lower/exchange.rs`,
+/// `lower/dpp_rev.rs`, `water_tile_slots.rs`): `=1` translates as unset
+/// does, so the stamp drops it. (The translation cache still keys the raw
+/// string: `VICTORY_WAVE_SELECTIVE_SKIPS=1` stays in the launcher's profile.)
+pub const ON_UNLESS_ZERO: &[&str] = &[
+    "VICTORY_WAVE_SELECTIVE_SKIPS",
+    "VICTORY_WAVE_EXCHANGE_OPT",
+    "VICTORY_DPP_REV_SRC1",
+    "VICTORY_HALF_STRADDLE",
+    "VICTORY_WATER_TILE_SLOTS",
+];
+
+/// The translation settings' parts the backend sets (`--status` has none):
+/// left out of the stamp ([`RAW_SWITCHES`] stand for them).
+const HOST_PARTS: &[&str] = &["host-wave=", "host-nvidia=", "view-limit=", "memory-limit="];
+
+/// The stamp's switches part from the translation settings
+/// (`victory_shader::emit::translation_settings`: the loop limit, early
+/// depth rule, W19C bits, ray tracing, overrides... by value), the vk
+/// pipeline switches by value (`w30=`, `w33=`, `af=`), the backend, and
+/// [`RAW_SWITCHES`] raw. Leaves out what the backend sets, a W19C value
+/// (`w19c-opt=` keys it), and the [`ON_UNLESS_ZERO`] switches at `1`.
+pub fn effective_switches(
+    settings: &str,
+    w30: u32,
+    w33: bool,
+    force_af: u32,
+    backend: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let mut parts: Vec<String> = settings
+        .split_whitespace()
+        .filter(|t| !HOST_PARTS.iter().any(|p| t.starts_with(p)))
+        .filter(|t| !t.starts_with("VICTORY_SHADER_W19C_OPT="))
+        .filter(|t| {
+            !ON_UNLESS_ZERO
+                .iter()
+                .any(|n| t.strip_prefix(n).and_then(|r| r.strip_prefix('=')) == Some("1"))
+        })
+        .map(str::to_owned)
+        .collect();
+    parts.push(format!("w30={w30}"));
+    parts.push(format!("w33={}", u8::from(w33)));
+    parts.push(format!("af={force_af}"));
+    parts.push(format!("backend={backend}"));
+    let raw = switches_line(RAW_SWITCHES, get);
+    if !raw.is_empty() {
+        parts.push(raw);
+    }
+    parts.join(" ")
+}
+
+/// `VICTORY_VK_FORCE_AF`'s level as victory-vk reads it (`desc/cache.rs`
+/// `force_af_override`): 2..=16, else 0 (off).
+pub fn force_af(v: Option<&str>) -> u32 {
+    v.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v >= 2)
+        .map_or(0, |v| v.min(16))
+}
+
+/// The backend a run takes (`VICTORY_BACKEND`, `vk_env`'s default `vk`).
+fn backend(v: Option<&str>) -> String {
+    match v.map(str::trim) {
+        Some(b) if !b.is_empty() => b.to_ascii_lowercase(),
+        _ => "vk".into(),
+    }
+}
+
+/// This process's [`effective_switches`].
+fn switches_now() -> String {
+    let get = |n: &str| std::env::var(n).ok();
+    #[cfg(feature = "vk")]
+    let (w30, w33) = (
+        victory_vk::shader::layout::w30_bda_roots(),
+        victory_vk::shader::pipeline::one_layout(),
+    );
+    #[cfg(not(feature = "vk"))]
+    let (w30, w33) = (0, false);
+    effective_switches(
+        &victory_shader::emit::translation_settings(),
+        w30,
+        w33,
+        force_af(get("VICTORY_VK_FORCE_AF").as_deref()),
+        &backend(get("VICTORY_BACKEND").as_deref()),
+        &get,
+    )
+}
+
 /// The switches' part: every name of `names` set (not empty) in `get`, as
 /// `NAME=value`, sorted, space separated.
 pub fn switches_line(names: &[&str], get: &dyn Fn(&str) -> Option<String>) -> String {
@@ -126,9 +236,10 @@ pub fn switches_line(names: &[&str], get: &dyn Fn(&str) -> Option<String>) -> St
 }
 
 /// This process's identity: `exe` (normally `current_exe`) and its size and
-/// time, the translator, the converter's revision, the key switches from the
-/// environment and the card. Opens no device (only an instance, for the
-/// card's line).
+/// time, the translator, the converter's revision, the effective switches
+/// ([`effective_switches`]) and the card. Opens no device (only an instance,
+/// for the card's line). Call it after `vk_env`'s defaults are exported:
+/// the translation settings it reads are kept for the process.
 pub fn identity(exe: &Path) -> Identity {
     let exe_path = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let build = std::fs::metadata(&exe_path)
@@ -141,9 +252,7 @@ pub fn identity(exe: &Path) -> Identity {
             format!("{} bytes, modified {secs}", m.len())
         })
         .unwrap_or_else(|e| format!("unreadable ({e})"));
-    let mut names: Vec<&str> = KEY_SWITCHES.to_vec();
-    names.extend_from_slice(victory_shader::emit::translation_switches());
-    let switches = switches_line(&names, &|n| std::env::var(n).ok());
+    let switches = switches_now();
     Identity::from_pairs([
         ("exe", display(&exe_path)),
         ("build", build),
@@ -198,6 +307,10 @@ pub struct Done {
     pub core: bool,
     /// Every record of the lists is made.
     pub lists: bool,
+    /// `--all-graphics` ended: the shader libraries of every PSO the book
+    /// held (this many `p` records, 0 for an empty book) are primed. `None`:
+    /// never.
+    pub graphics: Option<u32>,
 }
 
 impl Done {
@@ -207,6 +320,7 @@ impl Done {
             compute: self.compute || o.compute,
             core: self.core || o.core,
             lists: self.lists || o.lists,
+            graphics: self.graphics.max(o.graphics),
         }
     }
 }
@@ -227,7 +341,7 @@ impl Stamp {
         let mut out = String::from(
             "# victory warm stamp: what pipelines/vk/pipeline.blob was warmed for (victory warm --status)\n",
         );
-        out.push_str("version 1\n");
+        out.push_str(&format!("version {VERSION}\n"));
         for p in PARTS {
             out.push_str(&format!("{p} {}\n", self.identity.get(p)));
         }
@@ -236,6 +350,12 @@ impl Stamp {
         out.push_str(&format!("compute {}\n", yes(self.done.compute)));
         out.push_str(&format!("core {}\n", yes(self.done.core)));
         out.push_str(&format!("lists-done {}\n", yes(self.done.lists)));
+        out.push_str(&format!(
+            "graphics {}\n",
+            self.done
+                .graphics
+                .map_or_else(|| "no".to_owned(), |n| n.to_string())
+        ));
         out.push_str(&format!("lists {}\n", self.lists.join(", ")));
         out.push_str(&format!("written {}\n", self.written));
         out
@@ -253,7 +373,7 @@ impl Stamp {
             let (k, v) = line.split_once(' ').unwrap_or((line, ""));
             fields.insert(k, v);
         }
-        if fields.get("version") != Some(&"1") {
+        if fields.get("version").copied() != Some(VERSION.to_string().as_str()) {
             return None;
         }
         let identity = Identity::from_pairs(
@@ -272,6 +392,7 @@ impl Stamp {
                 compute: yes("compute"),
                 core: yes("core"),
                 lists: yes("lists-done"),
+                graphics: fields.get("graphics").and_then(|g| g.trim().parse().ok()),
             },
             lists: fields
                 .get("lists")
@@ -300,6 +421,9 @@ pub enum Require {
     Compute,
     /// And a list's core made too.
     Full,
+    /// And an `--all-graphics` warm ended: its lists made and every created
+    /// PSO's shader libraries primed.
+    All,
 }
 
 impl Require {
@@ -308,6 +432,7 @@ impl Require {
             "any" => Some(Require::Any),
             "compute" => Some(Require::Compute),
             "full" => Some(Require::Full),
+            "all" => Some(Require::All),
             _ => None,
         }
     }
@@ -329,12 +454,19 @@ pub fn status(stamp: Option<&Stamp>, now: &Identity, require: Require) -> Status
         };
     };
     let mut reasons = now.changes_since(&stamp.identity);
-    if matches!(require, Require::Compute | Require::Full) && !stamp.done.compute {
+    if require != Require::Any && !stamp.done.compute {
         reasons
             .push("not every compute pipeline is warmed yet (victory warm --all-compute)".into());
     }
     if require == Require::Full && !stamp.done.core && !stamp.done.lists {
         reasons.push("no list's core is warmed yet (victory warm --list)".into());
+    }
+    // An `--all-graphics` warm that ended has made its lists whole too.
+    if require == Require::All && stamp.done.graphics.is_none() {
+        reasons.push(
+            "the created PSOs' shader libraries are not primed yet (victory warm --all-graphics)"
+                .into(),
+        );
     }
     Status {
         fresh: reasons.is_empty(),
@@ -415,18 +547,83 @@ mod tests {
                 compute: true,
                 core: false,
                 lists: false,
+                graphics: None,
             },
             lists: vec!["a.txt.gz".into(), "vk-warm.txt".into()],
             written: 42,
         };
         let text = s.render();
+        assert!(text.contains("\nversion 2\n"), "{text}");
+        assert!(text.contains("\ngraphics no\n"), "{text}");
         assert_eq!(Stamp::parse(&text), Some(s.clone()));
         // CRLF (a stamp copied around by hand) reads the same.
-        assert_eq!(Stamp::parse(&text.replace('\n', "\r\n")), Some(s));
+        assert_eq!(Stamp::parse(&text.replace('\n', "\r\n")), Some(s.clone()));
         // An edited part no longer matches the print.
         assert_eq!(Stamp::parse(&text.replace("driver 1", "driver 2")), None);
-        assert_eq!(Stamp::parse(&text.replace("version 1", "version 9")), None);
+        assert_eq!(Stamp::parse(&text.replace("version 2", "version 9")), None);
+        // A version 1 stamp (raw switches) is none: stale once.
+        assert_eq!(Stamp::parse(&text.replace("version 2", "version 1")), None);
         assert_eq!(Stamp::parse(""), None);
+        // An all-graphics warm's count reads back, an empty book's too.
+        for n in [0, 51_234] {
+            let g = Stamp {
+                done: Done {
+                    graphics: Some(n),
+                    ..s.done.clone()
+                },
+                ..s.clone()
+            };
+            assert_eq!(Stamp::parse(&g.render()), Some(g));
+        }
+    }
+
+    #[test]
+    fn switches_are_effective_values() {
+        // Version 2: a switch set to its default stamps as unset. A run's
+        // settings with the launcher's old profile (W19C, selective skips
+        // explicit; early depth and the loop limit are keyed by value in the
+        // settings, never raw) and a bare run's are one stamp.
+        let explicit = "loop-limit=1048576 group-sync=2 host-wave=32 host-nvidia=1 view-limit=0 shader-opt=63 opt=0 VICTORY_WAVE_SELECTIVE_SKIPS=1 VICTORY_SHADER_W19C_OPT=3 w19c-opt=3 early-depth=3 hw-rt=1 rq-miss-guard=1";
+        let bare = "loop-limit=1048576 group-sync=2 host-wave=64 host-nvidia=0 view-limit=7 shader-opt=63 opt=0 w19c-opt=3 early-depth=3 hw-rt=1 rq-miss-guard=1";
+        let none = |_: &str| None;
+        let a = effective_switches(explicit, 1, true, 0, "vk", &none);
+        let b = effective_switches(bare, 1, true, 0, "vk", &none);
+        assert_eq!(a, b);
+        assert_eq!(
+            a,
+            "loop-limit=1048576 group-sync=2 shader-opt=63 opt=0 w19c-opt=3 early-depth=3 hw-rt=1 rq-miss-guard=1 w30=1 w33=1 af=0 backend=vk"
+        );
+        // Those switches only reach the settings by value, never raw.
+        let keyed = victory_shader::emit::translation_switches();
+        for raw in [
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_EARLY_DEPTH_COVERAGE_LATE",
+            "VICTORY_EARLY_DEPTH_KILL_LATE",
+            "VICTORY_SHADER_LOOP_LIMIT",
+        ] {
+            assert!(!keyed.contains(&raw), "{raw} is keyed raw");
+        }
+        for n in ON_UNLESS_ZERO {
+            assert!(keyed.contains(n), "{n} is not a translation switch");
+        }
+        // What changes a pipeline still changes the stamp: =0, another
+        // layout, anisotropy, the backend, a host limit.
+        let off = explicit.replace("SELECTIVE_SKIPS=1", "SELECTIVE_SKIPS=0");
+        assert_ne!(effective_switches(&off, 1, true, 0, "vk", &none), a);
+        assert_ne!(effective_switches(bare, 0, true, 0, "vk", &none), a);
+        assert_ne!(effective_switches(bare, 1, false, 0, "vk", &none), a);
+        assert_ne!(effective_switches(bare, 1, true, 16, "vk", &none), a);
+        assert_ne!(effective_switches(bare, 1, true, 0, "d3d12", &none), a);
+        let wave = |n: &str| (n == "VICTORY_HOST_WAVE").then(|| "32".to_owned());
+        assert_ne!(effective_switches(bare, 1, true, 0, "vk", &wave), a);
+        // The anisotropy and backend as their readers take them.
+        assert_eq!(force_af(None), 0);
+        assert_eq!(force_af(Some("1")), 0);
+        assert_eq!(force_af(Some(" 8 ")), 8);
+        assert_eq!(force_af(Some("64")), 16);
+        assert_eq!(backend(None), "vk");
+        assert_eq!(backend(Some(" VK ")), "vk");
+        assert_eq!(backend(Some("d3d12")), "d3d12");
     }
 
     #[test]
@@ -449,6 +646,7 @@ mod tests {
                 compute: true,
                 core: false,
                 lists: false,
+                graphics: None,
             },
             ..Stamp::default()
         };
@@ -459,6 +657,32 @@ mod tests {
         assert!(!full.fresh);
         assert_eq!(full.reasons.len(), 1);
         assert!(full.reasons[0].contains("core"), "{:?}", full.reasons);
+        // All: an --all-graphics warm that ended (an empty book counts).
+        let all = status(Some(&warmed), &now, Require::All);
+        assert!(!all.fresh);
+        assert!(all.reasons[0].contains("all-graphics"), "{:?}", all.reasons);
+        for n in [0, 9] {
+            let primed = Stamp {
+                done: Done {
+                    graphics: Some(n),
+                    core: true,
+                    lists: true,
+                    ..warmed.done.clone()
+                },
+                ..warmed.clone()
+            };
+            assert!(status(Some(&primed), &now, Require::All).fresh);
+            assert!(status(Some(&primed), &now, Require::Full).fresh);
+        }
+        // ... and every compute pipeline.
+        let no_compute = Stamp {
+            done: Done {
+                graphics: Some(1),
+                ..Done::default()
+            },
+            ..warmed.clone()
+        };
+        assert!(!status(Some(&no_compute), &now, Require::All).fresh);
         // A new driver.
         let s = status(Some(&warmed), &id("driver 2"), Require::Any);
         assert!(!s.fresh);
@@ -500,9 +724,17 @@ mod tests {
             Done {
                 compute: true,
                 core: true,
-                lists: false
+                lists: false,
+                graphics: None,
             }
         );
+        // A later warm without --all-graphics keeps an earlier one's count.
+        let primed = Done {
+            graphics: Some(7),
+            ..Done::default()
+        };
+        assert_eq!(primed.and(&core).graphics, Some(7));
+        assert_eq!(core.and(&primed).graphics, Some(7));
         assert_eq!(m.lists, vec!["a".to_owned(), "b".to_owned()]);
         assert_eq!(m.written, 2);
         // Another identity: only what this warm did.
@@ -528,6 +760,7 @@ mod tests {
         assert_eq!(Require::parse("compute"), Some(Require::Compute));
         assert_eq!(Require::parse(" FULL "), Some(Require::Full));
         assert_eq!(Require::parse("any"), Some(Require::Any));
+        assert_eq!(Require::parse("all"), Some(Require::All));
         assert_eq!(Require::parse("0"), None);
     }
 

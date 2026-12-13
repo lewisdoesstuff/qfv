@@ -40,8 +40,12 @@ pub struct Options {
     pub core: Option<usize>,
     /// Every compute shader of the archive too (`--all-compute`).
     pub all_compute: bool,
+    /// Every graphics PSO of the PSO book too (`--all-graphics`,
+    /// `vk/vk-created.txt`): their shader libraries are primed.
+    pub all_graphics: bool,
     /// Records a child process warms (0: all in this one). Default: 512
-    /// with `--all-compute`, else 0.
+    /// with `--all-compute` or `--all-graphics` ([`book_batch`] for the
+    /// book's records), else 0.
     pub batch: Option<usize>,
     /// A child that makes nothing for this long is ended, and its batch cut
     /// down to the record that hangs.
@@ -56,6 +60,20 @@ pub struct Options {
 
 /// Records a child warms by default with `--all-compute`.
 pub const DEFAULT_BATCH: usize = 512;
+
+/// PSO-book records (`p`) a child warms by default: each primes two shader
+/// libraries (most of them shared, so quick), and every child loads the
+/// driver's blob (1.5 GB) again, so a batch of 512 would reload it ~100
+/// times over a book of 50-84k PSOs.
+pub const DEFAULT_BOOK_BATCH: usize = 2000;
+
+/// [`DEFAULT_BOOK_BATCH`], or `VICTORY_WARM_BOOK_BATCH` (at least 1).
+pub fn book_batch(get: &dyn Fn(&str) -> Option<String>) -> usize {
+    get("VICTORY_WARM_BOOK_BATCH")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_BOOK_BATCH)
+}
 
 /// Prints one line and flushes it: a launcher reading our piped stdout
 /// must see each progress line as it is written. Rust's stdout is line
@@ -92,11 +110,12 @@ pub fn status(o: &Options) -> Result<bool> {
                 .map_or(0, |d| d.as_secs())
                 .saturating_sub(s.written);
             say!(
-                "stamp        {} (written {age} s ago; compute {}, core {}, lists {})",
+                "stamp        {} (written {age} s ago; compute {}, core {}, lists {}, graphics {})",
                 warm_stamp::path(&dir).display(),
                 yes(s.done.compute),
                 yes(s.done.core),
-                yes(s.done.lists)
+                yes(s.done.lists),
+                graphics(s.done.graphics)
             );
         }
         None => say!("stamp        none at {}", warm_stamp::path(&dir).display()),
@@ -116,6 +135,11 @@ pub fn status(o: &Options) -> Result<bool> {
 
 fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
+}
+
+/// The stamp's `graphics` as said: `no`, or the book records primed.
+fn graphics(g: Option<u32>) -> String {
+    g.map_or_else(|| "no".to_owned(), |n| format!("{n} PSOs"))
 }
 
 pub fn run(o: Options) -> Result<()> {
@@ -151,13 +175,26 @@ pub fn run(o: Options) -> Result<()> {
 }
 
 /// The lists to read: `--list`s, else the runs' record unless
-/// `--all-compute` (which needs none).
+/// `--all-compute` (which needs none); then, with `--all-graphics`, the PSO
+/// book when there is one.
 fn list_files(o: &Options, dir: &Path) -> Vec<PathBuf> {
     use victory_gpu::pipeline::vk_list;
-    if !o.lists.is_empty() || o.all_compute {
-        return o.lists.clone();
+    let mut files = if !o.lists.is_empty() || o.all_compute {
+        o.lists.clone()
+    } else {
+        vec![dir.join("vk").join(vk_list::RECORD_FILE)]
+    };
+    let book = book_path(dir);
+    if o.all_graphics && book.is_file() && !files.iter().any(|f| same_dir(f, &book)) {
+        files.push(book);
     }
-    vec![dir.join("vk").join(vk_list::RECORD_FILE)]
+    files
+}
+
+/// The PSO book in pipeline folder `dir`.
+fn book_path(dir: &Path) -> PathBuf {
+    dir.join("vk")
+        .join(victory_gpu::pipeline::vk_list::CREATED_FILE)
 }
 
 fn file_name(p: &Path) -> String {
@@ -191,7 +228,12 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             containers.display()
         );
         wanted.extend(missing);
-        let core = core_records(None, vk_list::core_marker(&text), records.len());
+        // The book is never a core: it is the rest of the game's PSOs.
+        let core = if same_dir(&file, &book_path(dir)) {
+            0
+        } else {
+            core_records(None, vk_list::core_marker(&text), records.len())
+        };
         lists.push(queue::List {
             name: file_name(&file),
             records,
@@ -259,13 +301,20 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     }
     let check = vk_list::check(&text, &containers);
     say!(
-        "vk check     {} records: {} compute, {} graphics; {} unreadable, {} without a shader",
+        "vk check     {} records: {} compute, {} graphics, {} created PSOs; {} unreadable, {} without a shader",
         check.records,
         check.compute,
         check.graphics,
+        check.created,
         check.unreadable,
         check.without_container
     );
+    if o.all_graphics && check.created == 0 {
+        say!(
+            "vk book      no created PSOs recorded yet ({}): a run fills it",
+            book_path(dir).display()
+        );
+    }
     if o.dry_run {
         return Ok(());
     }
@@ -280,11 +329,12 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         if let Some(id) = &identity {
             match warm_stamp::record(dir, id, &done, &names) {
                 Ok(_) => say!(
-                    "vk stamp     {} (compute {}, core {}, lists {})",
+                    "vk stamp     {} (compute {}, core {}, lists {}, graphics {})",
                     warm_stamp::path(dir).display(),
                     yes(done.compute),
                     yes(done.core),
-                    yes(done.lists)
+                    yes(done.lists),
+                    graphics(done.graphics)
                 ),
                 Err(e) => say!("vk stamp     not written: {e}"),
             }
@@ -296,15 +346,23 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         compute: o.all_compute && q.compute_in_core,
         core: has_lists,
         lists: false,
+        graphics: None,
     };
+    // `--all-graphics`: every book record (`p`) of the queue primed.
+    let book_records = q.records.iter().filter(|r| vk_list::is_created(r)).count();
     let at_end = Done {
         compute: o.all_compute,
         core: has_lists,
         lists: has_lists,
+        graphics: o
+            .all_graphics
+            .then(|| u32::try_from(book_records).unwrap_or(u32::MAX)),
     };
-    let batch = o
-        .batch
-        .unwrap_or(if o.all_compute { DEFAULT_BATCH } else { 0 });
+    let batch = o.batch.unwrap_or(if o.all_compute || o.all_graphics {
+        DEFAULT_BATCH
+    } else {
+        0
+    });
     if batch > 0 {
         return run_batched(
             o,
@@ -419,6 +477,12 @@ fn run_batched(
         dir,
         identity: &print,
         batch,
+        // An explicit --batch is for every record.
+        book_batch: if o.batch.is_some() {
+            batch
+        } else {
+            book_batch(&|k| std::env::var(k).ok())
+        },
         hang: o.hang,
         jobs: o.jobs,
         stop_file: o.stop_file.as_deref(),
@@ -685,6 +749,22 @@ mod tests {
         assert_eq!(core_records(Some(500), None, 100), 100);
         assert_eq!(core_records(None, Some(500), 100), 100);
         assert_eq!(core_records(None, None, 0), 0);
+    }
+
+    #[test]
+    fn book_records_batch_bigger() {
+        assert_eq!(book_batch(&|_| None), DEFAULT_BOOK_BATCH);
+        assert_eq!(
+            book_batch(&|k| (k == "VICTORY_WARM_BOOK_BATCH").then(|| " 500 ".into())),
+            500
+        );
+        assert_eq!(
+            book_batch(&|_| Some("0".into())),
+            DEFAULT_BOOK_BATCH,
+            "0 is no batch"
+        );
+        assert_eq!(graphics(None), "no");
+        assert_eq!(graphics(Some(12)), "12 PSOs");
     }
 
     #[test]

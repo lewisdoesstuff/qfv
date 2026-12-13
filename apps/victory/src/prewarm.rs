@@ -18,6 +18,9 @@
 //!   that core is made.
 //! - `full`: the preset whole and the runs' own record too; the game starts
 //!   when all of it is made (or on Enter).
+//! - `all`: `full`, and every graphics PSO the game has created (the PSO
+//!   book, `--all-graphics`: their shader libraries); the game starts when
+//!   all of it is made (or on Enter).
 //! - `0`: no gate.
 //!
 //! Off under `VICTORY_BENCH`, and unless set explicitly in a scripted run
@@ -35,6 +38,20 @@ pub enum Mode {
     Off,
     Compute,
     Full,
+    /// `full` and the PSO book (`--all-graphics`).
+    All,
+}
+
+impl Mode {
+    /// The `VICTORY_PREWARM` value that asks for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "0",
+            Mode::Compute => "compute",
+            Mode::Full => "full",
+            Mode::All => "all",
+        }
+    }
 }
 
 /// The gate's mode from the switches (`get`: the environment).
@@ -49,6 +66,7 @@ pub fn mode(get: &dyn Fn(&str) -> Option<String>) -> Mode {
     match get("VICTORY_PREWARM").map(|v| v.trim().to_ascii_lowercase()) {
         Some(v) if ["0", "off", "false", "no"].contains(&v.as_str()) => Mode::Off,
         Some(v) if v == "full" => Mode::Full,
+        Some(v) if v == "all" => Mode::All,
         Some(v) if !v.is_empty() => Mode::Compute,
         _ if ["VICTORY_KEYS", "VICTORY_AB", "VICTORY_RUN_SAVES"]
             .iter()
@@ -88,11 +106,14 @@ pub fn warm_args(
     stop: &Path,
 ) -> Vec<String> {
     let mut a: Vec<String> = vec!["warm".into(), "--force".into(), "--all-compute".into()];
+    if mode == Mode::All {
+        a.push("--all-graphics".into());
+    }
     if let Some(p) = preset {
         a.push("--list".into());
         a.push(p.to_string_lossy().into_owned());
     }
-    if mode == Mode::Full
+    if matches!(mode, Mode::Full | Mode::All)
         && let Some(r) = record
     {
         a.push("--list".into());
@@ -103,9 +124,16 @@ pub fn warm_args(
     a
 }
 
-/// What `warm --status` must find: the preset's core too when there is one.
-pub fn require(preset: bool) -> &'static str {
-    if preset { "full" } else { "compute" }
+/// What `warm --status` must find: the preset's core too when there is one;
+/// in `all` mode an `--all-graphics` warm that ended.
+pub fn require(mode: Mode, preset: bool) -> &'static str {
+    if mode == Mode::All {
+        "all"
+    } else if preset {
+        "full"
+    } else {
+        "compute"
+    }
 }
 
 /// The child warm's progress as its lines tell it.
@@ -239,7 +267,12 @@ pub fn gate() {
     victory_gpu::splash::set("Checking the shader cache...", "", None);
     let started = Instant::now();
     let status = Command::new(&exe)
-        .args(["warm", "--status", "--require", require(preset.is_some())])
+        .args([
+            "warm",
+            "--status",
+            "--require",
+            require(mode, preset.is_some()),
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
@@ -296,11 +329,7 @@ pub fn gate() {
     println!(
         "prewarm      {} (VICTORY_PREWARM={}; Enter or Esc on the window skips)",
         args.join(" "),
-        if mode == Mode::Full {
-            "full"
-        } else {
-            "compute"
-        }
+        mode.name()
     );
     run_warm(
         &exe,
@@ -489,8 +518,36 @@ mod tests {
             warm_args(Mode::Compute, None, None, stop),
             ["warm", "--force", "--all-compute", "--stop-file", "s.stop"]
         );
-        assert_eq!(require(true), "full");
-        assert_eq!(require(false), "compute");
+        assert_eq!(
+            warm_args(Mode::All, Some(preset), Some(record), stop),
+            [
+                "warm",
+                "--force",
+                "--all-compute",
+                "--all-graphics",
+                "--list",
+                "p.txt.gz",
+                "--list",
+                "vk-warm.txt",
+                "--stop-file",
+                "s.stop"
+            ]
+        );
+        assert_eq!(require(Mode::Compute, true), "full");
+        assert_eq!(require(Mode::Full, true), "full");
+        assert_eq!(require(Mode::Compute, false), "compute");
+        assert_eq!(require(Mode::All, false), "all");
+        assert_eq!(require(Mode::All, true), "all");
+    }
+
+    #[test]
+    fn all_mode_waits_for_everything() {
+        assert_eq!(mode(&env(&[("VICTORY_PREWARM", "all")])), Mode::All);
+        assert_eq!(mode(&env(&[("VICTORY_PREWARM", " ALL ")])), Mode::All);
+        assert_eq!(Mode::All.name(), "all");
+        let mut p = Progress::default();
+        p.feed("vk made      100/4000 made, core 100/1000");
+        assert_eq!(p.target(Mode::All), 4000);
     }
 
     #[test]

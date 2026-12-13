@@ -5,15 +5,20 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{GAME_EXE, Settings};
+use crate::config::{GAME_EXE, Settings, ShaderMode};
 use crate::dlss::DlssPreset;
 use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 
 /// The validated Vulkan profile (runs 2077/2082/2087/2089, after wave 20): every switch the launcher
 /// sets that the user does not choose in the window. One table, so a switch
 /// that becomes victory's own default is one line to delete.
+///
+/// Not here (12-13): `VICTORY_SHADER_LOOP_LIMIT=1048576` (the loop limit's
+/// default, read only by a `diagnostics` build), and W30, W33 and W19C=3,
+/// which `victory.exe` exports itself when unset (`vk_env`). Kept:
+/// `VICTORY_WAVE_SELECTIVE_SKIPS=1`, whose raw value keys the translation
+/// cache (removing it would translate every shader again).
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
-    ("VICTORY_SHADER_LOOP_LIMIT", "1048576"),
     ("VICTORY_VK_RES_SHRINK_FRAMES", "20"),
     ("VICTORY_VK_BREADCRUMBS", "0"),
     ("VICTORY_VK_EXIT_ON_LOST", "1"),
@@ -174,9 +179,13 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         set(&mut env, "VICTORY_STATS", "0");
     }
     // The launcher prepares the shaders itself before Play (`prepare_args`);
-    // with that off, the game's own pre-warm gate is off too.
+    // with that off, the game's own pre-warm gate is off too. On, the game's
+    // gate (if the launcher's was skipped) warms what the mode asks for:
+    // the whole list, not just its core (`full`), or everything (`all`).
     if !s.auto_prepare {
         set(&mut env, "VICTORY_PREWARM", "0");
+    } else if let Some(mode) = prewarm_mode(s.shader_mode) {
+        set(&mut env, "VICTORY_PREWARM", mode);
     }
     let threads = match s.compile_threads {
         0 => auto_compile_threads(cores),
@@ -241,12 +250,25 @@ pub fn warm_args(s: &Settings, list: &Path, jobs: usize, stop_file: Option<&Path
     args
 }
 
+/// The game's own pre-warm gate (`VICTORY_PREWARM`) for a shader mode:
+/// `full` for Warm (the whole list, not stopping at its core), `all` for
+/// Full (and the PSO book), unset for Translate (the game's default).
+pub fn prewarm_mode(mode: ShaderMode) -> Option<&'static str> {
+    match mode {
+        ShaderMode::Warm => Some("full"),
+        ShaderMode::Full => Some("all"),
+        ShaderMode::Translate => None,
+    }
+}
+
 /// `victory.exe`'s arguments for "Prepare shaders": every compute
 /// pipeline of the game's archive and the `lists` (the chosen list, then
 /// the runs' own record), in child batches that a driver crash cannot end
 /// and that resume where a stopped one got to (`--all-compute` batches by
 /// default). The first list's core and the compute are the core: "Launch
-/// Now" is offered when they are made.
+/// Now" is offered when they are made. "Precompile everything"
+/// ([`ShaderMode::Full`]) adds `--all-graphics`: every graphics PSO the game
+/// has created (the PSO book) too.
 pub fn prepare_args(
     s: &Settings,
     lists: &[PathBuf],
@@ -259,6 +281,9 @@ pub fn prepare_args(
         "--vk".into(),
         "--all-compute".into(),
     ];
+    if s.shader_mode == ShaderMode::Full {
+        args.push("--all-graphics".into());
+    }
     for l in lists {
         args.push("--list".into());
         args.push(l.to_string_lossy().into_owned());
@@ -295,13 +320,19 @@ pub fn prepare_lists(chosen: Option<&Path>, record: Option<&Path>) -> Vec<PathBu
 }
 
 /// `victory.exe`'s arguments for the shader cache's check (`victory warm
-/// --status`): with lists to prepare, a list's core must be warm too.
-pub fn status_args(with_lists: bool) -> Vec<String> {
+/// --status`): with lists to prepare, a list's core must be warm too;
+/// "Precompile everything" needs an `--all-graphics` warm that ended.
+pub fn status_args(mode: ShaderMode, with_lists: bool) -> Vec<String> {
+    let require = match mode {
+        ShaderMode::Full => "all",
+        _ if with_lists => "full",
+        _ => "compute",
+    };
     vec![
         "warm".into(),
         "--status".into(),
         "--require".into(),
-        if with_lists { "full" } else { "compute" }.into(),
+        require.into(),
     ]
 }
 
@@ -977,6 +1008,21 @@ mod tests {
             a,
             ["warm", "--force", "--vk", "--all-compute", "--jobs", "1"]
         );
+        // "Precompile everything": the PSO book's graphics too.
+        s.shader_mode = ShaderMode::Full;
+        let a = prepare_args(&s, &[], 0, None);
+        assert_eq!(
+            a,
+            [
+                "warm",
+                "--force",
+                "--vk",
+                "--all-compute",
+                "--all-graphics",
+                "--jobs",
+                "1"
+            ]
+        );
     }
 
     #[test]
@@ -1005,19 +1051,48 @@ mod tests {
 
     #[test]
     fn the_status_check_asks_what_prepare_makes() {
-        assert_eq!(status_args(true), ["warm", "--status", "--require", "full"]);
+        let warm = ShaderMode::Warm;
         assert_eq!(
-            status_args(false),
+            status_args(warm, true),
+            ["warm", "--status", "--require", "full"]
+        );
+        assert_eq!(
+            status_args(warm, false),
             ["warm", "--status", "--require", "compute"]
         );
+        for with_lists in [true, false] {
+            assert_eq!(
+                status_args(ShaderMode::Full, with_lists),
+                ["warm", "--status", "--require", "all"]
+            );
+        }
     }
 
     #[test]
     fn auto_prepare_off_turns_the_games_gate_off_too() {
         let mut s = Settings::default();
+        assert_eq!(s.shader_mode, ShaderMode::Warm);
+        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("full"));
+        s.shader_mode = ShaderMode::Full;
+        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("all"));
+        s.shader_mode = ShaderMode::Translate;
         assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), None);
-        s.auto_prepare = false;
-        assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("0"));
+        for mode in ShaderMode::ALL {
+            s.shader_mode = mode;
+            s.auto_prepare = false;
+            assert_eq!(get(&environment(&s, 8), "VICTORY_PREWARM"), Some("0"));
+            s.auto_prepare = true;
+        }
+    }
+
+    #[test]
+    fn vk_defaults_leave_the_loop_limit_and_keep_selective_skips() {
+        assert!(
+            !VK_DEFAULTS
+                .iter()
+                .any(|(k, _)| *k == "VICTORY_SHADER_LOOP_LIMIT")
+        );
+        assert!(VK_DEFAULTS.contains(&("VICTORY_WAVE_SELECTIVE_SKIPS", "1")));
     }
 
     #[test]

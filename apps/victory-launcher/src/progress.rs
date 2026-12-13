@@ -439,7 +439,9 @@ pub enum Job {
 impl Job {
     pub fn new(mode: crate::config::ShaderMode) -> Self {
         match mode {
-            crate::config::ShaderMode::Warm => Job::Warm(Warm::default()),
+            crate::config::ShaderMode::Warm | crate::config::ShaderMode::Full => {
+                Job::Warm(Warm::default())
+            }
             crate::config::ShaderMode::Translate => Job::Translate(Translate::default()),
         }
     }

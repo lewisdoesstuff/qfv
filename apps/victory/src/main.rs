@@ -251,11 +251,18 @@ enum Command {
         /// With --dry-run, only counts them (saving any the cache lacks).
         #[arg(long)]
         all_compute: bool,
+        /// Also every graphics PSO the game has created (the PSO book,
+        /// vk/vk-created.txt, which runs fill): their format-free shader
+        /// libraries are compiled into the driver's cache, so a pipeline first
+        /// drawn in play links from them instead of compiling.
+        #[arg(long)]
+        all_graphics: bool,
         /// Records each child process warms: a driver crash or hang costs
         /// that child, the batch is cut down to the record at fault, which
         /// goes into vk/warm-bad.txt, and the warm goes on (and resumes where
         /// it stopped when run again). 0: everything in this process.
-        /// Default: 512 with --all-compute, else 0.
+        /// Default: 512 with --all-compute or --all-graphics (2000 for the
+        /// PSO book's records, `VICTORY_WARM_BOOK_BATCH`), else 0.
         #[arg(long, value_name = "N")]
         batch: Option<usize>,
         /// Seconds a child may make nothing before it is ended as hung.
@@ -272,7 +279,8 @@ enum Command {
         status: bool,
         /// With --status: what must have been warmed: `any` (only the stamp's
         /// exe, translation and card), `compute` (and every compute
-        /// pipeline: the default) or `full` (and a list's core).
+        /// pipeline: the default), `full` (and a list's core) or `all` (and
+        /// an --all-graphics warm that ended).
         #[arg(long, value_name = "WHAT", default_value = "compute")]
         require: String,
     },
@@ -489,6 +497,7 @@ fn main() -> Result<()> {
             stop_file,
             core,
             all_compute,
+            all_graphics,
             batch,
             hang_s,
             no_stamp,
@@ -496,7 +505,7 @@ fn main() -> Result<()> {
             require,
         } => {
             let Some(require) = victory_gpu::pipeline::warm_stamp::Require::parse(&require) else {
-                anyhow::bail!("--require {require}: expected any, compute or full");
+                anyhow::bail!("--require {require}: expected any, compute, full or all");
             };
             let o = warm::Options {
                 out,
@@ -509,6 +518,7 @@ fn main() -> Result<()> {
                 stop_file,
                 core,
                 all_compute,
+                all_graphics,
                 batch,
                 hang: std::time::Duration::from_secs(hang_s.max(1)),
                 no_stamp,

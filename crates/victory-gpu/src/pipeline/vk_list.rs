@@ -13,6 +13,9 @@
 //! Line formats (tab separated):
 //! - `c	<stages>`
 //! - `g	<stages>	<state hex>	<colors>	<depth>	<samples>	<ia rects>`
+//! - `p	<stages>	<state hex>`: a graphics PSO the title created (the PSO
+//!   book, `vk/vk-created.txt`, [`CREATED_FILE`]), drawn or not: `victory
+//!   warm --all-graphics` primes its format-free shader libraries.
 //!
 //! A list may be gzip-compressed (`.gz`): a preset of ~5k pipelines is
 //! ~2.6 MB as text and a few hundred KB packed.
@@ -25,6 +28,9 @@ use victory_decode::pso::PsoState;
 
 /// The record file vk runs write, in the library's `vk` folder.
 pub const RECORD_FILE: &str = "vk-warm.txt";
+/// The PSO book vk runs write beside it: every graphics PSO the title
+/// creates (`p` records).
+pub const CREATED_FILE: &str = "vk-created.txt";
 /// The containers' folder, in the library's folder.
 pub const CONTAINERS: &str = "containers";
 
@@ -105,15 +111,39 @@ pub enum Line<'a> {
         samples: u32,
         ia_rects: bool,
     },
+    /// A PSO-book record: the PSO as created, no draw.
+    Created {
+        stages: Vec<(&'static str, &'a str)>,
+        state: PsoState,
+    },
 }
 
 impl<'a> Line<'a> {
     /// Its stages: (stage name, container hash).
     pub fn stages(&self) -> &[(&'static str, &'a str)] {
         match self {
-            Line::Compute(s) | Line::Graphics { stages: s, .. } => s,
+            Line::Compute(s)
+            | Line::Graphics { stages: s, .. }
+            | Line::Created { stages: s, .. } => s,
         }
     }
+}
+
+/// Whether `record` is a PSO-book record (`p`).
+pub fn is_created(record: &str) -> bool {
+    record.starts_with("p\t")
+}
+
+/// The state words of a record's hex field.
+fn state_words(state: &str) -> Option<PsoState> {
+    if state.len() % 8 != 0 {
+        return None;
+    }
+    let words: Option<Vec<u32>> = (0..state.len())
+        .step_by(8)
+        .map(|i| u32::from_str_radix(state.get(i..i + 8)?, 16).ok())
+        .collect();
+    PsoState::decode(&words?)
 }
 
 /// The stage names records use (`Shader::stage`).
@@ -151,14 +181,11 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
     let f: Vec<&str> = line.split('\t').collect();
     match f.as_slice() {
         ["c", list] => Some(Line::Compute(parse_stages(list)?)),
+        ["p", list, state] => Some(Line::Created {
+            stages: parse_stages(list)?,
+            state: state_words(state)?,
+        }),
         ["g", list, state, colors, depth, samples, rects] => {
-            if state.len() % 8 != 0 {
-                return None;
-            }
-            let words: Option<Vec<u32>> = (0..state.len())
-                .step_by(8)
-                .map(|i| u32::from_str_radix(state.get(i..i + 8)?, 16).ok())
-                .collect();
             let colors: Option<Vec<u32>> = if colors.is_empty() {
                 Some(Vec::new())
             } else {
@@ -166,7 +193,7 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
             };
             Some(Line::Graphics {
                 stages: parse_stages(list)?,
-                state: PsoState::decode(&words?)?,
+                state: state_words(state)?,
                 colors: colors?,
                 depth: depth.parse().ok()?,
                 samples: samples.parse().ok()?,
@@ -242,6 +269,8 @@ pub struct Check {
     pub records: usize,
     pub compute: usize,
     pub graphics: usize,
+    /// PSO-book records (`p`): their shader libraries are primed.
+    pub created: usize,
     /// Lines this build cannot read.
     pub unreadable: usize,
     /// Readable lines naming a container `dir` lacks.
@@ -270,6 +299,7 @@ pub fn check(text: &str, dir: &Path) -> Check {
             }
             Some(Line::Compute(_)) => c.compute += 1,
             Some(Line::Graphics { .. }) => c.graphics += 1,
+            Some(Line::Created { .. }) => c.created += 1,
         }
     }
     c
@@ -292,6 +322,47 @@ mod tests {
             .map(|w| format!("{w:08x}"))
             .collect();
         format!("g\tvertex:{vs},pixel:{ps}\t{state}\t28,0\t45\t1\t0")
+    }
+
+    fn created_line(vs: &str, ps: &str) -> String {
+        let state: String = PsoState::default()
+            .encode()
+            .iter()
+            .map(|w| format!("{w:08x}"))
+            .collect();
+        format!("p\tvertex:{vs},pixel:{ps}\t{state}")
+    }
+
+    #[test]
+    fn parses_pso_book_lines() {
+        let p = created_line("00000000000000aa", "00000000000000bb");
+        assert!(is_created(&p));
+        assert!(!is_created(&graphics_line(
+            "00000000000000aa",
+            "00000000000000bb"
+        )));
+        match parse(&p) {
+            Some(Line::Created { stages, state }) => {
+                assert_eq!(
+                    stages,
+                    vec![
+                        ("vertex", "00000000000000aa"),
+                        ("pixel", "00000000000000bb")
+                    ]
+                );
+                assert_eq!(state, PsoState::default());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(parse(&p).unwrap().stages().len(), 2);
+        // A book line with a draw's fields, or a broken state, is no record.
+        for bad in [
+            format!("{p}\t28\t45\t1\t0"),
+            "p\tvertex:00000000000000aa\t0".to_owned(),
+            "p\tvertex:00000000000000aa".to_owned(),
+        ] {
+            assert_eq!(parse(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -393,9 +464,10 @@ mod tests {
         // Damaged: named c, holds a's bytes.
         std::fs::write(dir.path().join(format!("{hc}.cdxil")), &a).unwrap();
         let text = format!(
-            "c\tcompute:{ha}\n{}\n{}\nnot a record\n\n",
+            "c\tcompute:{ha}\n{}\n{}\nnot a record\n\n{}\n",
             graphics_line(&ha, &hb),
-            graphics_line(&ha, &hc)
+            graphics_line(&ha, &hc),
+            created_line(&hb, &ha)
         );
         assert_eq!(hashes(&text).len(), 3);
         assert_eq!(
@@ -406,9 +478,10 @@ mod tests {
         assert_eq!(
             c,
             Check {
-                records: 4,
+                records: 5,
                 compute: 1,
                 graphics: 1,
+                created: 1,
                 unreadable: 1,
                 without_container: 1,
             }
@@ -440,7 +513,7 @@ mod tests {
         if let Some(dir) = std::env::var_os("VICTORY_TEST_VK_CONTAINERS") {
             let c = check(&text, Path::new(&dir));
             assert_eq!(c.broken(), 0, "{c:?}");
-            assert_eq!(c.compute + c.graphics, n);
+            assert_eq!(c.compute + c.graphics + c.created, n);
         }
     }
 }
