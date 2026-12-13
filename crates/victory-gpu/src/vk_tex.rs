@@ -7809,6 +7809,8 @@ fn entry_steps(light: bool, mutate: bool, bake: bool) {
                     ep[3]
                 ),
                 unheld_drops = UNHELD_DROPS.swap(0, Relaxed),
+                // Texture slots that showed an image written a null.
+                live_to_null = crate::vkdesc::take_live_to_null(),
                 source_tick_ms = %format_args!("{s:.1}"),
                 reap_done_ms = %format_args!("{k:.1}"),
                 other_ms = %format_args!("{o:.1}"),

@@ -685,6 +685,8 @@ static UPLOADED_SUBS: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
 /// Uses of a handle with no image yet ([`texture`]).
 static NULLS: AtomicU64 = AtomicU64::new(0);
+/// Handles that took the image of the handle before them ([`succeed`]).
+static INHERITED: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of streamed texture levels the title has had read into our memory
 /// so far (`read_mb` of the periodic line, exact): the stats overlay's `TEX`
@@ -1338,6 +1340,70 @@ pub fn reads_pending(handle: u64) -> bool {
             false
         }
     })
+}
+
+/// `VICTORY_VK_MIPS_SUCCEED` (on; `=0`: a new handle shows nothing until
+/// the worker shows its own first image, as before).
+fn succeed_on() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_SUCCEED", on)
+}
+
+/// The title's texture moves from handle `old` to handle `new` (the swap-in
+/// of a job's levels, before its memory field names `new`). Until the
+/// worker shows `new`'s own first image, `new` shows `old`'s: the view the
+/// title writes next names `new`, and with no texture at `new` its slot was
+/// a null for the ~16 ms until `finish` re-pointed it (the one-frame black
+/// textures of mip promotion).
+///
+/// Only between handles of one description (same key and texinfo): both
+/// images are of the same full texture (`Shape::td`), so the worker's copy
+/// of kept levels from the shown image into `new`'s next one (residency
+/// `record_batch` uses the old image's extents for both) stays in range,
+/// and a view's levels clamp to what the lent image holds
+/// (`vkdesc::resident`). The lent image is shown under no store name, so
+/// `new` never releases a store hold it did not take; `finish` replaces it
+/// as any shown image (the swap branch: `new` has a texture).
+pub fn succeed(old: u64, new: u64) {
+    inherit_if(succeed_on(), old, new);
+}
+
+/// [`succeed`] with its switch given; whether `new` took `old`'s image.
+fn inherit_if(on: bool, old: u64, new: u64) -> bool {
+    if !on || old == 0 || new == 0 || old == new {
+        return false;
+    }
+    // Lock order as `finish`'s first image: the records, then the table.
+    let took = with_mips(|m| {
+        let (key, texinfo, first, image) = {
+            let Ok(o) = mip_record_ref(m, old) else {
+                return false;
+            };
+            let Some(s) = &o.shown else {
+                return false;
+            };
+            (o.key, o.range.texinfo, s.first, s.image.clone())
+        };
+        let Ok(n) = mip_record(m, new) else {
+            return false;
+        };
+        if n.vk.is_some() || n.shown.is_some() || n.key != key || n.range.texinfo != texinfo {
+            return false;
+        }
+        let vk = handle_texture(TexKey::Handle(new), image.clone());
+        super::global().handle_insert(TexKey::Handle(new), &vk);
+        n.vk = Some(vk);
+        n.shown = Some(Shown {
+            first,
+            image,
+            name: None,
+            whole: false,
+        });
+        true
+    });
+    if took {
+        INHERITED.fetch_add(1, Relaxed);
+    }
+    took
 }
 
 /// The handle is the title's no longer: its record goes, its texture leaves
@@ -2354,13 +2420,20 @@ fn finish(handle: u64, image: Option<(Arc<TexImage>, bool)>, done: Done, cpu: Op
             return;
         };
         let found = done.found.is_some();
-        // A found image the handle shows already: the change's hold goes.
+        // A found image the handle shows already: the change's hold goes,
+        // unless the handle shows it under no name (lent by [`succeed`]):
+        // then the hold is the handle's from now on.
         if found
-            && let Some(s) = &r.shown
+            && let Some(s) = r.shown.as_mut()
             && Arc::ptr_eq(&s.image, &image)
         {
-            if let Some(name) = done.name {
-                store.release(name, &image);
+            match (s.name, done.name) {
+                (None, Some(name)) => {
+                    s.name = Some(name);
+                    s.whole = true;
+                }
+                (_, Some(name)) => store.release(name, &image),
+                (_, None) => {}
             }
             return;
         }
@@ -3116,7 +3189,7 @@ pub(crate) fn line() -> String {
     format!(
         "mips: live={} handed={} loaded={} released={} changes={} reads={} read_mb={} saved={} saved_mb={} \
          found={} stored={} kept={} kept_mb={} kept_cap_mb={} kept_dropped={} items={} shows={} uploaded={} \
-         retries={} views={} objects={} nulls={} level_images={} regions={} region_mb={} pool_hits={} \
+         retries={} views={} objects={} nulls={} inherited={} level_images={} regions={} region_mb={} pool_hits={} \
          pool_misses={} pooled_mb={} premises={:?} w27b_trim={} w27b_held={} w27b_acute={}",
         LIVE.load(Relaxed),
         HANDED.load(Relaxed),
@@ -3140,6 +3213,7 @@ pub(crate) fn line() -> String {
         VIEWS.load(Relaxed),
         OBJECTS.load(Relaxed),
         NULLS.load(Relaxed),
+        INHERITED.load(Relaxed),
         LEVEL_IMAGES.load(Relaxed),
         REGIONS.load(Relaxed),
         REGION_BYTES.load(Relaxed) >> 20,
@@ -3427,5 +3501,290 @@ mod tests {
         // No shape (an empty description): the complete change is dropped.
         assert_eq!((open, covered), (0, None));
         release(h);
+    }
+
+    // ---- `succeed`: a new handle shows the old one's image until its own --
+
+    /// A whole range of texinfo `texinfo` from level `first`; `width` tells
+    /// descriptions apart. No shape: the worker is driven by hand
+    /// ([`finish`]).
+    fn mip_range(texinfo: usize, first: u32, width: u32) -> Range {
+        let mut desc = [0u32; 14];
+        desc[4] = width;
+        Range {
+            kind: Kind::Whole,
+            texinfo,
+            class: 0,
+            desc,
+            first,
+            size: 0x4000,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        }
+    }
+
+    static NEXT_IMAGE: AtomicU64 = AtomicU64::new(0x5ecc_0000);
+
+    /// A stand-in image (no card) of an 11-level texture holding the title
+    /// levels from `first` on, retired as a replaced image.
+    fn fake_image(first: u32) -> Arc<TexImage> {
+        let mut t = placeholder();
+        t.image = <vk::Image as vk::Handle>::from_raw(NEXT_IMAGE.fetch_add(1, Relaxed));
+        t.desc.mips = 11;
+        t.first_level = first;
+        let i = TexImage::new(t, super::super::global().dead.clone());
+        i.replace_later();
+        i
+    }
+
+    /// A change to the levels from `first` on that brings nothing.
+    fn done(first: u32) -> Done {
+        Done {
+            id: 0,
+            first,
+            new: (first, first),
+            region: None,
+            upload: Vec::new(),
+            missing: 0,
+            found: None,
+            name: None,
+            tries: 0,
+        }
+    }
+
+    /// The image the table's texture of `h` shows (no use counted).
+    fn shown_image(h: u64) -> Option<vk::Image> {
+        super::super::global()
+            .lookup(&TexKey::Handle(h))
+            .map(|t| t.texture().image)
+    }
+
+    fn users(name: Name) -> Option<u32> {
+        with_mips_ref(|m| m.store.by_name.get(&name).map(|s| s.users))
+    }
+
+    /// `h`'s shown image's first level, store name and whole flag.
+    fn shown_of(h: u64) -> Option<(u32, Option<Name>, bool)> {
+        with_mips_ref(|m| {
+            record_ref(m, h)
+                .ok()
+                .and_then(|r| r.shown.as_ref().map(|s| (s.first, s.name, s.whole)))
+        })
+    }
+
+    /// `h` holds `image` under the store's `name` (as an image it entered).
+    fn hold_in_store(h: u64, name: Name, image: &Arc<TexImage>) {
+        with_mips(|m| {
+            assert!(m.store.enter(name, [0; 14], image, 4096));
+            let Ok(r) = mip_record(m, h) else {
+                panic!("the handle lives")
+            };
+            r.shown.as_mut().expect("an image").name = Some(name);
+        });
+    }
+
+    /// The swap-in moved the texture from A to B: B shows A's image at once
+    /// (no null at a use), A's release leaves it, and B's own image is a
+    /// swap of the same texture, named by no store hold of B's.
+    #[test]
+    fn succeed_lends_the_old_image_until_the_new_one_shows() {
+        let a = hand_out(&mip_range(0x5ecc_0001, 3, 0));
+        let b = hand_out(&mip_range(0x5ecc_0001, 1, 0));
+        let i1 = fake_image(3);
+        finish(a, Some((i1.clone(), true)), done(3), None);
+        assert_eq!(shown_image(a), Some(i1.image));
+        assert_eq!(shown_image(b), None, "no image of its own yet");
+        let name = Name {
+            path: 0x5ecc_0001,
+            index: 1,
+            first: 3,
+        };
+        hold_in_store(a, name, &i1);
+        let inherited = INHERITED.load(Relaxed);
+        assert!(inherit_if(true, a, b));
+        assert!(INHERITED.load(Relaxed) > inherited);
+        let nulls = NULLS.load(Relaxed);
+        let vk_b = texture(b).expect("B shows A's image");
+        assert_eq!(NULLS.load(Relaxed), nulls, "a use of B is no null");
+        assert_eq!(vk_b.texture().image, i1.image);
+        assert_eq!(shown_of(b), Some((3, None, false)));
+        assert_eq!(users(name), Some(1), "B takes no store hold");
+        release(a);
+        assert_eq!(shown_image(a), None);
+        assert_eq!(shown_image(b), Some(i1.image), "A's release leaves B");
+        assert_eq!(users(name), Some(0), "A's hold went, once");
+        // B's own image: `finish`'s swap of the texture B has.
+        let swaps = vk_b.swaps.load(Relaxed);
+        let i2 = fake_image(1);
+        finish(b, Some((i2.clone(), true)), done(1), None);
+        let now = texture(b).expect("B shows");
+        assert!(Arc::ptr_eq(&now, &vk_b), "the same texture, swapped");
+        assert_eq!(now.texture().image, i2.image);
+        assert_eq!(vk_b.swaps.load(Relaxed), swaps + 1);
+        assert_eq!(shown_of(b).map(|s| (s.0, s.1)), Some((1, None)));
+        assert_eq!(users(name), Some(0), "B's swap releases no hold");
+        release(b);
+        assert_eq!(shown_image(b), None);
+        assert_eq!(users(name), Some(0));
+    }
+
+    /// B released before the worker shows its own image: its texture
+    /// leaves the table, no store hold moves, and the job's late end is
+    /// dropped; A still shows its image.
+    #[test]
+    fn a_new_handle_released_before_its_own_image_goes_cleanly() {
+        let a = hand_out(&mip_range(0x5ecc_0002, 2, 0));
+        let b = hand_out(&mip_range(0x5ecc_0002, 2, 0));
+        let i1 = fake_image(2);
+        finish(a, Some((i1.clone(), true)), done(2), None);
+        let name = Name {
+            path: 0x5ecc_0002,
+            index: 1,
+            first: 2,
+        };
+        hold_in_store(a, name, &i1);
+        assert!(inherit_if(true, a, b));
+        release(b);
+        assert_eq!(shown_image(b), None);
+        assert_eq!(users(name), Some(1), "B's release lets go of no hold");
+        finish(b, Some((fake_image(2), true)), done(2), None);
+        assert_eq!(shown_image(b), None, "the late job is dropped");
+        assert_eq!(shown_image(a), Some(i1.image));
+        assert_eq!(shown_of(a), Some((2, Some(name), true)));
+        release(a);
+        assert_eq!(users(name), Some(0));
+    }
+
+    /// B's change found in the store the very image B was lent: the
+    /// change's hold becomes B's (released once, at B's release).
+    #[test]
+    fn a_found_image_the_new_handle_was_lent_gives_it_the_hold() {
+        let a = hand_out(&mip_range(0x5ecc_0003, 2, 0));
+        let b = hand_out(&mip_range(0x5ecc_0003, 2, 0));
+        let i1 = fake_image(2);
+        finish(a, Some((i1.clone(), true)), done(2), None);
+        let name = Name {
+            path: 0x5ecc_0003,
+            index: 1,
+            first: 2,
+        };
+        hold_in_store(a, name, &i1);
+        assert!(inherit_if(true, a, b));
+        let found = with_mips(|m| m.store.find(name, &[0; 14], 0x5ecc_0003));
+        assert!(found.as_ref().is_some_and(|f| Arc::ptr_eq(f, &i1)));
+        assert_eq!(users(name), Some(2));
+        let mut d = done(2);
+        d.found = found;
+        d.name = Some(name);
+        finish(b, Some((i1.clone(), true)), d, None);
+        assert_eq!(shown_of(b), Some((2, Some(name), true)));
+        assert_eq!(users(name), Some(2), "the change's hold is B's now");
+        release(b);
+        assert_eq!(users(name), Some(1));
+        release(a);
+        assert_eq!(users(name), Some(0));
+    }
+
+    /// No image is lent where it must not be: the switch off, a handle to
+    /// itself or 0, an old handle with no image, another description or
+    /// texture, a loaded handle, or a new handle that shows its own.
+    #[test]
+    fn succeed_lends_nothing_where_it_must_not() {
+        let ti = 0x5ecc_0004;
+        let a = hand_out(&mip_range(ti, 2, 0));
+        let empty = hand_out(&mip_range(ti, 2, 0));
+        let b = hand_out(&mip_range(ti, 1, 0));
+        assert!(!inherit_if(true, empty, b), "nothing to lend");
+        finish(a, Some((fake_image(2), true)), done(2), None);
+        assert!(!inherit_if(false, a, b), "VICTORY_VK_MIPS_SUCCEED=0");
+        assert!(!inherit_if(true, a, a));
+        assert!(!inherit_if(true, 0, b));
+        assert!(!inherit_if(true, a, 0));
+        assert_eq!(shown_image(b), None);
+        let other_desc = hand_out(&mip_range(ti, 1, 64));
+        let other_tex = hand_out(&mip_range(ti + 1, 1, 0));
+        assert!(!inherit_if(true, a, other_desc));
+        assert!(!inherit_if(true, a, other_tex));
+        let loaded = hand_out(&mip_range(ti, 1, 0));
+        let set_loaded = |on: bool| {
+            with_mips(|m| {
+                if let Ok(r) = record(m, loaded) {
+                    r.loaded = on.then(|| {
+                        Box::new(Loading {
+                            field: false,
+                            told: false,
+                            objects: 0,
+                            memory: 0,
+                            size: 0,
+                            row_prefix: None,
+                        })
+                    });
+                }
+            })
+        };
+        set_loaded(true);
+        assert!(!inherit_if(true, a, loaded));
+        assert!(!inherit_if(true, loaded, b));
+        set_loaded(false);
+        let i2 = fake_image(1);
+        finish(b, Some((i2.clone(), true)), done(1), None);
+        assert!(!inherit_if(true, a, b), "B shows its own image");
+        assert_eq!(shown_image(b), Some(i2.image));
+        for h in [empty, other_desc, other_tex, loaded] {
+            assert_eq!(shown_image(h), None);
+        }
+        release(a);
+        assert!(!inherit_if(true, a, empty), "a released old handle");
+        for h in [empty, b, other_desc, other_tex, loaded] {
+            release(h);
+        }
+    }
+
+    /// B holds finer levels (from 0) than the lent image (from 3): its
+    /// views clamp to the levels the image holds; an unordered view of a
+    /// level it lacks is refused (a null), never another level's texels.
+    #[test]
+    fn a_finer_new_handle_sees_the_lent_images_levels_clamped() {
+        let a = hand_out(&mip_range(0x5ecc_0005, 3, 0));
+        let b = hand_out(&mip_range(0x5ecc_0005, 0, 0));
+        finish(a, Some((fake_image(3), true)), done(3), None);
+        assert!(inherit_if(true, a, b));
+        let first = texture(b).expect("lent").texture().first_level;
+        assert_eq!(first, 3);
+        let look = crate::vkdesc::Look {
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::R8G8B8A8_UNORM,
+            components: [vk::ComponentSwizzle::IDENTITY; 4],
+            base_mip: 0,
+            mips: 11,
+            base_layer: 0,
+            layers: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
+            storage: false,
+        };
+        let at = |base_mip: u32, mips: u32, storage: bool| {
+            crate::vkdesc::resident(
+                crate::vkdesc::Look {
+                    base_mip,
+                    mips,
+                    storage,
+                    ..look
+                },
+                first,
+            )
+            .map(|l| (l.base_mip, l.mips))
+        };
+        // Every title level: the image's 8.
+        assert_eq!(at(0, 11, false), Ok((0, 8)));
+        // B's finest two only: the image's finest alone.
+        assert_eq!(at(0, 2, false), Ok((0, 1)));
+        assert_eq!(at(1, 3, false), Ok((0, 1)));
+        // Levels the image holds: shifted down.
+        assert_eq!(at(5, 3, false), Ok((2, 3)));
+        assert!(at(1, 1, true).is_err());
+        assert_eq!(at(4, 1, true), Ok((1, 1)));
+        release(a);
+        release(b);
     }
 }

@@ -5797,6 +5797,15 @@ fn fill(
     fill_young(b, slot, view, unordered, t, old, Young::Write, &mut false)
 }
 
+/// Texture writes with no texture ([`Fill::Pending`]) over a slot that
+/// showed an image, since the last 10 s line ([`take_live_to_null`]).
+static LIVE_TO_NULL: AtomicU64 = AtomicU64::new(0);
+
+/// [`LIVE_TO_NULL`] taken (and zeroed), for the 10 s line.
+pub(crate) fn take_live_to_null() -> u64 {
+    LIVE_TO_NULL.swap(0, Relaxed)
+}
+
 /// [`fill`]; vk-w20a: `young` says what to do when the view to write is
 /// young ([`Young`]); `deferred` is set when it was not written (the caller
 /// queues the key's adopt).
@@ -5813,6 +5822,11 @@ fn fill_young(
 ) -> Fill {
     let kind = image_kind(unordered);
     let Some(t) = t else {
+        // A slot that showed an image becomes a null (a mip handle with no
+        // texture yet was the one-frame black of promotions: `mips::succeed`).
+        if b.views.slot_image(slot).is_some() {
+            LIVE_TO_NULL.fetch_add(1, Relaxed);
+        }
         null_slot(b, slot, kind, old);
         return Fill::Pending;
     };

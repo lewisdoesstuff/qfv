@@ -1271,6 +1271,9 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
             // 0x1443C4C9C
             4 * u32::from(class.pages(class.first(w)))
         };
+        // The new handle shows the old one's image until its own is shown:
+        // the view the title rewrites below (`set_min_mip`) names it.
+        layer::succeed(old, entry.memory());
         set_memory(texture, entry.memory());
         // SAFETY: the title's texture: the word +0xC and the dword +8.
         unsafe {
