@@ -153,7 +153,15 @@ const SHADERS: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
 
 /// The stages and accesses of a D3D12 state: the reads and writes it
 /// allows. `COMMON` (and anything unknown) is every stage, every access.
+/// [`state_scope_fenced`] under [`clear_fence_on`].
 pub fn state_scope(s: u32) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    state_scope_fenced(s, clear_fence_on())
+}
+
+/// [`state_scope`] with [`clear_fence_on`] given: `fence`, a render target
+/// is also written by clears (`vkCmdClearColorImage`, as a depth target
+/// is), so a barrier from or to it orders and makes visible those too.
+pub fn state_scope_fenced(s: u32, fence: bool) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
     if s == state::COMMON || s == state::PRESENT {
@@ -175,11 +183,19 @@ pub fn state_scope(s: u32) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
         A::VERTEX_ATTRIBUTE_READ | A::UNIFORM_READ | A::SHADER_READ,
     );
     on(state::INDEX_BUFFER, S::INDEX_INPUT, A::INDEX_READ);
-    on(
-        state::RENDER_TARGET,
-        S::COLOR_ATTACHMENT_OUTPUT,
-        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
-    );
+    if fence {
+        on(
+            state::RENDER_TARGET,
+            S::COLOR_ATTACHMENT_OUTPUT | S::CLEAR,
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::TRANSFER_WRITE,
+        );
+    } else {
+        on(
+            state::RENDER_TARGET,
+            S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+        );
+    }
     on(
         state::UNORDERED_ACCESS,
         SHADERS | S::CLEAR,
@@ -373,12 +389,106 @@ pub fn set_console_flush(on: bool) {
     CONSOLE_FLUSH.store(u8::from(on), Ordering::Relaxed);
 }
 
+/// [`clear_fence_on`]'s state: not read yet, off, on.
+static CLEAR_FENCE: AtomicU8 = AtomicU8::new(CONSOLE_BLOCK_UNREAD);
+
+/// On unless `VICTORY_VK_CLEAR_FENCE=0` (main 12-13, Objective 1): clears
+/// are ordered for what follows. Runs 2268/2279/2280: a deferred clear
+/// recorded outside a pass (`vkCmdClearColorImage`, or a pass of its own)
+/// was followed by a `LOAD` pass, a dispatch, or a render-target barrier
+/// that could not name the `CLEAR` stage, with no barrier in between, so
+/// readers of an alias-pool target saw the previous owner's bytes (the
+/// 16 px green/magenta/black bars). With it, the recorder queues a barrier
+/// after every clear it records outside the title's pass (the clear's
+/// stages and writes -> every later stage and access; it merges with a
+/// title barrier that follows), a `RENDER_TARGET` state or access also
+/// names clears ([`state_scope_fenced`], [`access_scope_fenced`]), and the
+/// console's colour/depth drain waits for transfers ([`eop_drain`]). Off is
+/// the `dbebdf3f7` mapping. Flippable by bench lap
+/// (`VICTORY_BENCH_AB=VICTORY_VK_CLEAR_FENCE`, [`set_clear_fence`]).
+/// Tests see it on.
+#[inline]
+pub fn clear_fence_on() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    match CLEAR_FENCE.load(Ordering::Relaxed) {
+        CONSOLE_BLOCK_UNREAD => {
+            let on = std::env::var("VICTORY_VK_CLEAR_FENCE").as_deref() != Ok("0");
+            if CLEAR_FENCE
+                .compare_exchange(
+                    CONSOLE_BLOCK_UNREAD,
+                    u8::from(on),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                tracing::info!(
+                    on,
+                    "vk VICTORY_VK_CLEAR_FENCE (clears outside a pass are fenced for what follows)"
+                );
+            }
+            CLEAR_FENCE.load(Ordering::Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// The bench A/B's value for [`clear_fence_on`] (victory-gpu's `ab.rs`).
+pub fn set_clear_fence(on: bool) {
+    CLEAR_FENCE.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// The barrier after clears recorded outside the title's pass
+/// ([`clear_fence_on`]), from their source scope `(ss, sa)`
+/// ([`clear_src`]): every later stage waits and sees the writes.
+pub fn post_clear_dep(
+    (ss, sa): (vk::PipelineStageFlags2, vk::AccessFlags2),
+) -> (
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+) {
+    (
+        ss,
+        sa,
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+    )
+}
+
+/// The source scope of one clear the recorder records outside the title's
+/// pass: an image clear (`vkCmdClearColorImage` /
+/// `vkCmdClearDepthStencilImage`) is the `CLEAR` stage's transfer write;
+/// `vkCmdClearAttachments` in a pass of its own (`mini_pass`) is the
+/// attachment's write (colour output, or the fragment tests for depth).
+pub fn clear_src(depth: bool, mini_pass: bool) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    match (mini_pass, depth) {
+        (false, _) => (S::CLEAR, A::TRANSFER_WRITE),
+        (true, false) => (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+        (true, true) => (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        ),
+    }
+}
+
 /// Outstanding shader writes ([`Tracker::dependency_dirty`]): a compute
 /// dispatch since the last barrier that covered compute writes.
 pub const DIRTY_COMPUTE: u8 = 1;
 /// A draw whose pipeline writes storage (`Pipeline::uav_writes`) since the
 /// last barrier that covered graphics shader writes.
 pub const DIRTY_GFX_UAV: u8 = 2;
+/// A command list's outstanding shader writes when it begins: the console
+/// does not flush at `ExecuteCommandLists` boundaries (GDK
+/// `enhanced-barriers.md`), so the lists before it may have left any. A
+/// sourced barrier at the head of a list (read to read, `NO_ACCESS`, a
+/// release half) flushes them, as on the console.
+pub const LIST_START_DIRTY: u8 = DIRTY_COMPUTE | DIRTY_GFX_UAV;
 
 /// The source stages that cover compute shader writes.
 const COMPUTE_COVER: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
@@ -424,12 +534,18 @@ fn dirty_in(dirty: u8, s0: vk::PipelineStageFlags2) -> u8 {
 /// for all earlier compute and graphics shader work, and one on copies
 /// drains compute and pixel shaders. Widens source stages `s0` to match, so
 /// outstanding shader writes ([`dirty_in`]) are drained and flushed too.
-fn eop_drain(s0: vk::PipelineStageFlags2) -> vk::PipelineStageFlags2 {
+/// With `fence` ([`clear_fence_on`]) the render-target and depth drains
+/// also wait for transfers: our clears of those targets
+/// (`vkCmdClearColorImage`) run there.
+fn eop_drain(s0: vk::PipelineStageFlags2, fence: bool) -> vk::PipelineStageFlags2 {
     use vk::PipelineStageFlags2 as S;
     let mut out = s0;
     if s0.intersects(S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS)
     {
         out |= S::COMPUTE_SHADER | S::FRAGMENT_SHADER | S::PRE_RASTERIZATION_SHADERS;
+        if fence {
+            out |= S::ALL_TRANSFER;
+        }
     }
     if s0.intersects(S::COPY | S::ALL_TRANSFER) {
         out |= S::COMPUTE_SHADER | S::FRAGMENT_SHADER;
@@ -493,8 +609,15 @@ pub fn sync_scope(sync: u32) -> vk::PipelineStageFlags2 {
 /// The accesses of an enhanced barrier's access bits. `COMMON` is every
 /// access; `NO_ACCESS` none (a sync-only barrier). Ray tracing, shading
 /// rate, video and unknown bits are the generic memory accesses (no
-/// feature-gated flags).
+/// feature-gated flags). [`access_scope_fenced`] under [`clear_fence_on`].
 pub fn access_scope(access: u32) -> vk::AccessFlags2 {
+    access_scope_fenced(access, clear_fence_on())
+}
+
+/// [`access_scope`] with [`clear_fence_on`] given: `fence`, a render
+/// target's access also covers our clears of it (`TRANSFER_WRITE`, as
+/// depth and UAV accesses do).
+pub fn access_scope_fenced(access: u32, fence: bool) -> vk::AccessFlags2 {
     use barrier_access as B;
     use vk::AccessFlags2 as A;
     if access & B::NO_ACCESS != 0 {
@@ -516,7 +639,11 @@ pub fn access_scope(access: u32) -> vk::AccessFlags2 {
     on(B::INDEX_BUFFER, A::INDEX_READ);
     on(
         B::RENDER_TARGET,
-        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+        if fence {
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::TRANSFER_WRITE
+        } else {
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE
+        },
     );
     on(
         B::UNORDERED_ACCESS,
@@ -644,11 +771,31 @@ impl Tracker {
     /// outstanding writes makes shader writes available and visible to
     /// every access, whatever its accesses (the console's shader-cache
     /// flush). `flush` false is exactly [`Self::dependency_with`].
+    /// [`Self::dependency_fenced`] under [`clear_fence_on`].
     pub fn dependency_dirty(
         b: &[ConsoleBarrier],
         block: bool,
         flush: bool,
         dirty: u8,
+    ) -> Option<(
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+    )> {
+        Tracker::dependency_fenced(b, block, flush, dirty, clear_fence_on())
+    }
+
+    /// [`Self::dependency_dirty`] with [`clear_fence_on`] given: `fence`,
+    /// render-target states and accesses name our clears of them
+    /// ([`state_scope_fenced`], [`access_scope_fenced`]) and the console's
+    /// colour/depth drain waits for transfers ([`eop_drain`]).
+    pub fn dependency_fenced(
+        b: &[ConsoleBarrier],
+        block: bool,
+        flush: bool,
+        dirty: u8,
+        fence: bool,
     ) -> Option<(
         vk::PipelineStageFlags2,
         vk::AccessFlags2,
@@ -671,11 +818,15 @@ impl Tracker {
             // them: their writes wait for the reads before).
             let (s0, a0, s1, a1, a1_title) = match *x {
                 ConsoleBarrier::Transition { before, after, .. } => {
-                    let (s0, a0) = state_scope(before);
-                    let (s1, a1) = state_scope(after);
+                    let (s0, a0) = state_scope_fenced(before, fence);
+                    let (s1, a1) = state_scope_fenced(after, fence);
                     // The console's EOP drains (render target, depth, copy
                     // states) wait for earlier shader work too.
-                    let s0 = if block && flush { eop_drain(s0) } else { s0 };
+                    let s0 = if block && flush {
+                        eop_drain(s0, fence)
+                    } else {
+                        s0
+                    };
                     let mut a0 = writes(a0);
                     if flush_dirty && dirty_in(dirty, s0) != 0 {
                         // Outstanding shader writes in the source stages:
@@ -737,8 +888,8 @@ impl Tracker {
                     access_before,
                     access_after,
                 } => {
-                    let a0 = access_scope(access_before);
-                    let a1 = access_scope(access_after);
+                    let a0 = access_scope_fenced(access_before, fence);
+                    let a1 = access_scope_fenced(access_after, fence);
                     // A sync-only barrier (no access on either side) still orders the work.
                     // A pure read-to-read enhanced barrier (no writes before or after) is a
                     // no-op, matching `Transition`.
@@ -754,7 +905,7 @@ impl Tracker {
                     // `SYNC_DEPTH_STENCIL`, `SYNC_COPY`) wait for earlier
                     // shader work too, so outstanding writes there drain.
                     let s0 = if block && flush && sync_before != barrier_sync::NONE {
-                        eop_drain(s0_title)
+                        eop_drain(s0_title, fence)
                     } else {
                         s0_title
                     };
@@ -1911,6 +2062,24 @@ mod tests {
 
     const EVERY: A = A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw());
 
+    /// [`dep_off`] / [`dep_on`] without the clear fence
+    /// (`VICTORY_VK_CLEAR_FENCE=0`): render targets name no clears.
+    fn dep_unfenced(b: &[ConsoleBarrier], block: bool) -> Dep {
+        Tracker::dependency_fenced(b, block, false, 0, false)
+    }
+
+    /// A render target's writes as a legacy state (`state_scope`), and as
+    /// an enhanced access (`support` adds the transfer stages), with the
+    /// clear fence: the colour writes and our clears of it.
+    const RT_STATE: (S, A) = (
+        S::from_raw(S::COLOR_ATTACHMENT_OUTPUT.as_raw() | S::CLEAR.as_raw()),
+        A::from_raw(A::COLOR_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
+    );
+    const RT_ACCESS: (S, A) = (
+        S::from_raw(S::COLOR_ATTACHMENT_OUTPUT.as_raw() | S::ALL_TRANSFER.as_raw()),
+        A::from_raw(A::COLOR_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
+    );
+
     #[test]
     fn vk_cpu_console_block_is_on_by_default() {
         use barrier_access as BA;
@@ -2001,14 +2170,20 @@ mod tests {
         assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
         let (_, _, ds, da) = dep_off(&b).unwrap();
         assert_eq!((ds, da), (S::COMPUTE_SHADER, A::SHADER_READ));
-        // Render target -> pixel reads: the source stays exact.
+        // Render target -> pixel reads: the source stays exact (with the
+        // clear fence, the target's clears too).
+        let rt = [g(
+            BS::RENDER_TARGET,
+            BA::RENDER_TARGET,
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
         assert_eq!(
-            dep_on(&[g(
-                BS::RENDER_TARGET,
-                BA::RENDER_TARGET,
-                BS::PIXEL_SHADING,
-                BA::SHADER_RESOURCE
-            )]),
+            dep_on(&rt),
+            Some((RT_ACCESS.0, RT_ACCESS.1, S::ALL_COMMANDS, EVERY))
+        );
+        assert_eq!(
+            dep_unfenced(&rt, true),
             Some((
                 S::COLOR_ATTACHMENT_OUTPUT,
                 A::COLOR_ATTACHMENT_WRITE,
@@ -2067,9 +2242,15 @@ mod tests {
 
     #[test]
     fn vk_cpu_console_block_covers_legacy_transitions() {
-        // RT -> PS resource: colour writes, visible to everything after.
+        // RT -> PS resource: colour writes (and clears, with the clear
+        // fence), visible to everything after.
+        let rt = [t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)];
         assert_eq!(
-            dep_on(&[t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)]),
+            dep_on(&rt),
+            Some((RT_STATE.0, RT_STATE.1, S::ALL_COMMANDS, EVERY))
+        );
+        assert_eq!(
+            dep_unfenced(&rt, true),
             Some((
                 S::COLOR_ATTACHMENT_OUTPUT,
                 A::COLOR_ATTACHMENT_WRITE,
@@ -2448,7 +2629,7 @@ mod tests {
         let (ss, sa, _, _) =
             Tracker::dependency_dirty(&cases[..1], true, false, DIRTY_COMPUTE).unwrap();
         assert!(!ss.intersects(S::COMPUTE_SHADER));
-        assert_eq!(sa, A::COLOR_ATTACHMENT_WRITE);
+        assert_eq!(sa, A::COLOR_ATTACHMENT_WRITE | A::TRANSFER_WRITE);
         for b in cases {
             for dirty in [0, DIRTY_COMPUTE, DIRTY_GFX_UAV, BOTH] {
                 for block in [false, true] {
@@ -2531,14 +2712,20 @@ mod tests {
     fn vk_cpu_enhanced_barriers_map_sync_and_access() {
         use barrier_access as BA;
         use barrier_sync as BS;
-        // Render target writes -> pixel-shader reads: exactly those.
+        // Render target writes -> pixel-shader reads: exactly those (with
+        // the clear fence, our clears of the target too).
+        let rt = [g(
+            BS::RENDER_TARGET,
+            BA::RENDER_TARGET,
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
         assert_eq!(
-            dep_off(&[g(
-                BS::RENDER_TARGET,
-                BA::RENDER_TARGET,
-                BS::PIXEL_SHADING,
-                BA::SHADER_RESOURCE
-            )]),
+            dep_off(&rt),
+            Some((RT_ACCESS.0, RT_ACCESS.1, S::FRAGMENT_SHADER, A::SHADER_READ))
+        );
+        assert_eq!(
+            dep_unfenced(&rt, false),
             Some((
                 S::COLOR_ATTACHMENT_OUTPUT,
                 A::COLOR_ATTACHMENT_WRITE,
@@ -2636,8 +2823,14 @@ mod tests {
         // A pixel-shader resource becoming a render target: the colour writes
         // must not start before the reads end (write-after-read). An
         // execution dependency, nothing to make visible.
+        // (With the clear fence, our clears of the target wait too.)
+        let war = [t(state::PIXEL_SHADER_RESOURCE, state::RENDER_TARGET)];
         assert_eq!(
-            dep_off(&[t(state::PIXEL_SHADER_RESOURCE, state::RENDER_TARGET)]),
+            dep_off(&war),
+            Some((S::FRAGMENT_SHADER, A::NONE, RT_STATE.0, A::NONE))
+        );
+        assert_eq!(
+            dep_unfenced(&war, false),
             Some((
                 S::FRAGMENT_SHADER,
                 A::NONE,
@@ -2664,14 +2857,17 @@ mod tests {
 
     #[test]
     fn vk_cpu_barriers_are_narrowed_from_the_states() {
-        // RT -> PS resource: colour writes to fragment reads, nothing else.
-        let (ss, sa, ds, da) =
-            dep_off(&[t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)]).unwrap();
+        // RT -> PS resource: colour writes (and our clears of the target,
+        // with the clear fence) to fragment reads, nothing else.
+        let rt = [t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)];
+        let (ss, sa, ds, da) = dep_off(&rt).unwrap();
+        assert_eq!((ss, sa), RT_STATE);
+        assert_eq!((ds, da), (S::FRAGMENT_SHADER, A::SHADER_READ));
+        let (ss, sa, ..) = dep_unfenced(&rt, false).unwrap();
         assert_eq!(
             (ss, sa),
             (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE)
         );
-        assert_eq!((ds, da), (S::FRAGMENT_SHADER, A::SHADER_READ));
         // Copy dest -> vertex/constant + index (GENERIC_READ-like): never ALL_COMMANDS.
         let (ss, sa, ds, _) = dep_off(&[t(
             state::COPY_DEST,
@@ -2863,5 +3059,170 @@ mod tests {
         dev.free(&buf);
         dev.free(&back);
         k.vvl_check().unwrap();
+    }
+
+    /// Objective 1 (`VICTORY_VK_CLEAR_FENCE`, runs 2268/2279/2280): a
+    /// render-target barrier, legacy or enhanced, orders and makes visible
+    /// our clears of the target (`vkCmdClearColorImage`: the `CLEAR`
+    /// stage's transfer write), as depth and UAV ones did; and the
+    /// console's colour/depth drain waits for transfers. Off: the old
+    /// mapping, which named no clear.
+    #[test]
+    fn vk_cpu_clear_fence_rt_barriers_cover_clears() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        assert!(clear_fence_on());
+        let (s, a) = state_scope(state::RENDER_TARGET);
+        assert!(s.contains(S::CLEAR) && a.contains(A::TRANSFER_WRITE));
+        let (s, a) = state_scope_fenced(state::RENDER_TARGET, false);
+        assert!(!s.intersects(S::ALL_TRANSFER) && !a.contains(A::TRANSFER_WRITE));
+        assert!(access_scope(BA::RENDER_TARGET).contains(A::TRANSFER_WRITE));
+        assert!(!access_scope_fenced(BA::RENDER_TARGET, false).contains(A::TRANSFER_WRITE));
+        // Clear-covering source: the stage the clear runs in (`CLEAR`, or
+        // `ALL_TRANSFER`, which contains it), and its write.
+        let covers = |d: Dep| {
+            let (ss, sa, ..) = d.unwrap();
+            ss.intersects(S::CLEAR | S::ALL_TRANSFER) && sa.contains(A::TRANSFER_WRITE)
+        };
+        let rt_srv = [
+            t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE),
+            t(state::RENDER_TARGET, state::NON_PIXEL_SHADER_RESOURCE),
+            g(
+                BS::RENDER_TARGET,
+                BA::RENDER_TARGET,
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::RENDER_TARGET,
+                BA::RENDER_TARGET,
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+        ];
+        for b in rt_srv {
+            for block in [false, true] {
+                for flush in [false, true] {
+                    for dirty in [0, BOTH] {
+                        let d = Tracker::dependency_fenced(&[b], block, flush, dirty, true);
+                        assert!(covers(d), "{b:?} {block} {flush} {dirty}");
+                        let d = Tracker::dependency_fenced(&[b], block, flush, dirty, false);
+                        assert!(!covers(d), "off: {b:?} {block} {flush} {dirty}");
+                    }
+                }
+            }
+            // The default (tests: fence on) is the fenced mapping.
+            assert_eq!(
+                dep_flush(&[b], 0),
+                Tracker::dependency_fenced(&[b], true, true, 0, true)
+            );
+        }
+        // A sync-only render-target / depth barrier under the console flush
+        // (Drain CB / DB): it waits for transfers too.
+        for sync in [BS::RENDER_TARGET, BS::DEPTH_STENCIL] {
+            let b = [g(sync, BA::NO_ACCESS, BS::PIXEL_SHADING, BA::NO_ACCESS)];
+            let (ss, ..) = Tracker::dependency_fenced(&b, true, true, 0, true).unwrap();
+            assert!(ss.contains(S::ALL_TRANSFER), "{sync:#x}");
+            let (ss, ..) = Tracker::dependency_fenced(&b, true, true, 0, false).unwrap();
+            assert!(!ss.intersects(S::ALL_TRANSFER), "off {sync:#x}");
+        }
+        // The fence leaves non-render-target barriers alone.
+        for b in [
+            t(state::UNORDERED_ACCESS, state::PIXEL_SHADER_RESOURCE),
+            t(state::COPY_DEST, state::PIXEL_SHADER_RESOURCE),
+            g(
+                BS::COMPUTE_SHADING,
+                BA::UNORDERED_ACCESS,
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+        ] {
+            assert_eq!(
+                Tracker::dependency_fenced(&[b], true, true, BOTH, true),
+                Tracker::dependency_fenced(&[b], true, true, BOTH, false),
+                "{b:?}"
+            );
+        }
+    }
+
+    /// Objective 1: a list begins with shader writes outstanding
+    /// (`LIST_START_DIRTY`; the console doesn't flush between
+    /// `ExecuteCommandLists`), so a sourced read-to-read, `NO_ACCESS` or
+    /// release-half barrier at the head of a list flushes the earlier
+    /// lists' shader writes under the console block and flush. With
+    /// nothing outstanding (later in the list) the read-to-read stays none.
+    #[test]
+    fn vk_cpu_list_start_dirty_flushes_head_of_list_barriers() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        assert_eq!(LIST_START_DIRTY, BOTH);
+        let reads = [
+            g(
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            t(
+                state::NON_PIXEL_SHADER_RESOURCE,
+                state::PIXEL_SHADER_RESOURCE,
+            ),
+            t(state::PIXEL_SHADER_RESOURCE, state::COPY_SOURCE),
+        ];
+        for b in reads {
+            let (ss, sa, ds, da) =
+                dep_flush(&[b], LIST_START_DIRTY).unwrap_or_else(|| panic!("{b:?}"));
+            assert!(sa.contains(A::SHADER_WRITE), "{b:?}");
+            assert!(
+                ss.intersects(S::COMPUTE_SHADER | S::FRAGMENT_SHADER),
+                "{b:?}"
+            );
+            assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY), "{b:?}");
+            assert_eq!(dep_flush(&[b], 0), None, "{b:?}");
+        }
+        // Sync-only and release halves: made memory dependencies.
+        for b in [
+            g(
+                BS::COMPUTE_SHADING,
+                BA::NO_ACCESS,
+                BS::PIXEL_SHADING,
+                BA::NO_ACCESS,
+            ),
+            g(
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::NONE,
+                BA::NO_ACCESS,
+            ),
+        ] {
+            let (_, sa, ds, da) =
+                dep_flush(&[b], LIST_START_DIRTY).unwrap_or_else(|| panic!("{b:?}"));
+            assert!(sa.contains(A::SHADER_WRITE), "{b:?}");
+            assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY), "{b:?}");
+            let (_, sa, ..) = dep_flush(&[b], 0).unwrap();
+            assert!(!sa.contains(A::SHADER_WRITE), "{b:?}");
+        }
+        // No `SyncBefore`: nothing to flush, at the head of a list too.
+        let acquire = [g(
+            BS::NONE,
+            BA::NO_ACCESS,
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
+        assert_eq!(dep_flush(&acquire, LIST_START_DIRTY), None);
+        // Without the console flush the start state changes nothing.
+        for b in reads {
+            assert_eq!(
+                Tracker::dependency_dirty(&[b], true, false, LIST_START_DIRTY),
+                Tracker::dependency_dirty(&[b], true, false, 0),
+                "{b:?}"
+            );
+        }
     }
 }

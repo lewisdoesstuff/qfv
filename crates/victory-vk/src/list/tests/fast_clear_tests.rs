@@ -418,3 +418,175 @@ fn vk_gpu_w19a_depth_and_stencil_clears_become_load_ops_aspect_by_aspect() {
     w.end(dev);
     k.vvl_check().unwrap();
 }
+
+/// Objective 1 (`VICTORY_VK_CLEAR_FENCE`): the recorder's events (`FenceEv`)
+/// in order.
+fn fence_events(r: &Recorder) -> Vec<FenceEv> {
+    r.fence_log.clone()
+}
+
+const EVERY: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::MEMORY_READ.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+);
+
+/// Objective 1 (runs 2268/2279/2280): a deferred whole clear, flushed by a
+/// rect clear of the same target (a pass of its own), then a `LOAD` pass
+/// over the targets. With the clear fence, a barrier from each clear's
+/// stage and write to every later stage and access comes between it and
+/// what follows; without it (`dbebdf3f7`), none did.
+#[test]
+fn vk_gpu_obj1_clear_fence_orders_clears_before_the_next_pass() {
+    use FenceEv::{Barrier, Clear, Pass};
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let w = world(dev, "obj1-fence-pass");
+    let _ = k.vvl_check();
+    for fence in [true, false] {
+        let mut r = w.recorder(dev);
+        r.clear_fence = fence;
+        r.clear_color_as(&w.colors[1], [4.0, 0.0, 0.0, 0.0], &[], Some(FORMATS[1]));
+        r.clear_color_as(
+            &w.colors[1],
+            [6.0, 0.0, 0.0, 0.0],
+            &[half(0)],
+            Some(FORMATS[1]),
+        );
+        setup(&mut r, &w, (W / 2) as i32);
+        r.draw(3, 1, 0, 0);
+        let got = fence_events(&r);
+        let want = if fence {
+            vec![
+                Clear,
+                Barrier(S::CLEAR, A::TRANSFER_WRITE, S::ALL_COMMANDS, EVERY),
+                Clear,
+                Barrier(
+                    S::COLOR_ATTACHMENT_OUTPUT,
+                    A::COLOR_ATTACHMENT_WRITE,
+                    S::ALL_COMMANDS,
+                    EVERY,
+                ),
+                Pass,
+            ]
+        } else {
+            vec![Clear, Clear, Pass]
+        };
+        assert_eq!(got, want, "fence {fence}");
+        w.run(dev, r.finish().unwrap());
+        let p = w.pixels(dev);
+        for y in 0..H {
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                if x < W / 2 {
+                    assert_eq!(p[1][i], 6, "the rect clear ({x},{y}) fence {fence}");
+                } else {
+                    assert!(drawn(&p, x, y), "drawn ({x},{y}) fence {fence}");
+                }
+            }
+        }
+    }
+    w.end(dev);
+    k.vvl_check().unwrap();
+}
+
+/// Objective 1: a direct image clear (a view of another format, never
+/// deferred) queues the clear fence, and the title's RT -> SRV barrier
+/// right after merges into it: one barrier, waiting for the clear and the
+/// colour writes, before the copy that reads the target.
+#[test]
+fn vk_gpu_obj1_direct_clear_fence_merges_with_the_title_barrier() {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let w = world(dev, "obj1-fence-merge");
+    let _ = k.vvl_check();
+    let mut r = w.recorder(dev);
+    r.clear_color_as(
+        &w.colors[1],
+        [2.0, 0.0, 0.0, 0.0],
+        &[],
+        Some(vk::Format::R32_SFLOAT),
+    );
+    assert_eq!(fence_events(&r), [FenceEv::Clear]);
+    let (ss, sa, ds, da) = r.pending_barrier.expect("the clear fence is queued");
+    assert_eq!(
+        (ss, sa, ds, da),
+        (S::CLEAR, A::TRANSFER_WRITE, S::ALL_COMMANDS, EVERY)
+    );
+    r.barrier(&[crate::sync::ConsoleBarrier::Transition {
+        image: Some(w.colors[1].image),
+        buffer: None,
+        subresource: 0,
+        before: crate::sync::state::RENDER_TARGET,
+        after: crate::sync::state::COPY_SOURCE,
+    }]);
+    r.copy_image_to_buffer(
+        w.back.buffer,
+        w.colors[1].image,
+        &[vk::BufferImageCopy2::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            })],
+    );
+    let ev = fence_events(&r);
+    assert_eq!(ev.len(), 2, "one clear, one merged barrier: {ev:?}");
+    let FenceEv::Barrier(ss, sa, ds, da) = ev[1] else {
+        panic!("{ev:?}")
+    };
+    assert!(ss.contains(S::CLEAR | S::COLOR_ATTACHMENT_OUTPUT), "{ss:?}");
+    assert!(
+        sa.contains(A::TRANSFER_WRITE | A::COLOR_ATTACHMENT_WRITE),
+        "{sa:?}"
+    );
+    assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+    w.run(dev, r.finish().unwrap());
+    let n = (W * H) as usize;
+    // The clear goes by the view's format (`R32_UINT`, as in
+    // `vk_gpu_w19a_a_view_of_another_format_is_cleared_at_once`).
+    assert_eq!(&w.back.words()[..n], &vec![2; n][..]);
+    w.end(dev);
+    k.vvl_check().unwrap();
+}
+
+/// Objective 1: a list begins with shader writes outstanding (the console
+/// doesn't flush between `ExecuteCommandLists`), so a sourced read-to-read
+/// barrier at its head flushes them; the next one, with nothing
+/// outstanding, records nothing.
+#[test]
+fn vk_gpu_obj1_a_read_to_read_barrier_at_a_lists_head_flushes_shader_writes() {
+    use vk::AccessFlags2 as A;
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let w = world(dev, "obj1-head-dirty");
+    let _ = k.vvl_check();
+    let mut r = w.recorder(dev);
+    assert_eq!(r.shader_dirty, crate::sync::LIST_START_DIRTY);
+    let rr = crate::sync::ConsoleBarrier::Global {
+        sync_before: crate::sync::barrier_sync::COMPUTE_SHADING,
+        sync_after: crate::sync::barrier_sync::PIXEL_SHADING,
+        access_before: crate::sync::barrier_access::SHADER_RESOURCE,
+        access_after: crate::sync::barrier_access::SHADER_RESOURCE,
+    };
+    r.barrier(&[rr]);
+    let (_, sa, _, da) = r.pending_barrier.expect("the head barrier flushes");
+    assert!(sa.contains(A::SHADER_WRITE) && da == EVERY, "{sa:?} {da:?}");
+    assert_eq!(r.shader_dirty & crate::sync::DIRTY_COMPUTE, 0);
+    let before = r.pending_barrier;
+    r.barrier(&[rr]);
+    assert_eq!(
+        r.pending_barrier, before,
+        "read to read, nothing outstanding"
+    );
+    w.run(dev, r.finish().unwrap());
+    w.end(dev);
+    k.vvl_check().unwrap();
+}

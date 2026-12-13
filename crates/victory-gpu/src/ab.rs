@@ -95,7 +95,8 @@ pub(crate) fn drive(bits: u32) {
 /// Switches read outside victory-gpu, which `toggled!` cannot reach: their
 /// crate gets the A/B's value whenever it may have changed (each present and
 /// each lap). Wave 14A: `VICTORY_VK_MEM_CLAIMS_OPT` (victory-mem's claim);
-/// also `VICTORY_VK_CONSOLE_BLOCK` and `VICTORY_VK_CONSOLE_FLUSH` (victory-vk's barriers).
+/// also `VICTORY_VK_CONSOLE_BLOCK`, `VICTORY_VK_CONSOLE_FLUSH` and
+/// `VICTORY_VK_CLEAR_FENCE` (victory-vk's barriers).
 /// Not named in the A/B: nothing is set, the crate reads its environment.
 fn sync_switches() {
     static CLAIMS: OnceLock<Option<u32>> = OnceLock::new();
@@ -135,6 +136,13 @@ fn sync_switches() {
         static CONSOLE_FLUSH: OnceLock<Option<u32>> = OnceLock::new();
         if let Some(b) = *CONSOLE_FLUSH.get_or_init(|| bit("VICTORY_VK_CONSOLE_FLUSH")) {
             victory_vk::sync::set_console_flush(on(b));
+        }
+        // Main 12-13 (Objective 1): the barrier after clears recorded
+        // outside a pass, and render-target barriers naming clears (read at
+        // each list's begin and per title barrier).
+        static CLEAR_FENCE: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(b) = *CLEAR_FENCE.get_or_init(|| bit("VICTORY_VK_CLEAR_FENCE")) {
+            victory_vk::sync::set_clear_fence(on(b));
         }
         // Wave 35: victory-vk's push blocks (read per push block); the
         // descriptor sync's half reads the same switch with `toggled!`.

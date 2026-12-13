@@ -399,6 +399,25 @@ fn drop_overwritten(vals: &mut Vec<(vk::Buffer, u64, ValueWrite)>) -> usize {
     n - vals.len()
 }
 
+/// A memory dependency: (source stages, source accesses, destination
+/// stages, destination accesses).
+type Dep = (
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+);
+
+/// `pending` with `dep` merged in: back-to-back barriers coalesce into one
+/// `vkCmdPipelineBarrier2` (the union of both sides).
+#[inline]
+fn merge_dep(pending: Option<Dep>, (ss, sa, ds, da): Dep) -> Dep {
+    match pending {
+        Some((pss, psa, pds, pda)) => (pss | ss, psa | sa, pds | ds, pda | da),
+        None => (ss, sa, ds, da),
+    }
+}
+
 /// The stages the recorder's own non-pass work runs in: compute (dispatches,
 /// the value writer, indirect clamps), transfers (copies, fills, clears,
 /// resolves, query copies) and indirect argument reads.
@@ -636,6 +655,99 @@ mod stage_track_tests {
         let (b, n) = t.emit(true, (S::ALL_COMMANDS, A::NONE, S::TRANSFER, A::NONE));
         assert!(n);
         assert_eq!((b.0, b.1), (NON_GFX_STAGES, A::NONE));
+    }
+
+    const EVERY: A = A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw());
+
+    /// Objective 1 (`VICTORY_VK_CLEAR_FENCE`): the barrier queued after a
+    /// clear recorded outside the title's pass is emitted as queued (it
+    /// waits for no `ALL_COMMANDS`, so `StageTrack` neither narrows it nor
+    /// takes it as a cover), and merged with the title barrier that comes
+    /// next it still waits for the clear and makes its write visible.
+    #[test]
+    fn vk_cpu_clear_fence_survives_stage_track_and_merges_with_a_title_barrier() {
+        use crate::sync::{clear_src, post_clear_dep};
+        for (depth, mini) in [(false, false), (true, false), (false, true), (true, true)] {
+            let src = clear_src(depth, mini);
+            let dep = post_clear_dep(src);
+            assert_eq!(dep, (src.0, src.1, S::ALL_COMMANDS, EVERY));
+            for start in [
+                StageTrack::START,
+                StageTrack {
+                    unknown: false,
+                    gfx: false,
+                },
+                StageTrack {
+                    unknown: false,
+                    gfx: true,
+                },
+            ] {
+                let mut t = start;
+                let (b, n) = t.emit(true, dep);
+                assert!(!n, "{depth} {mini} {start:?}");
+                assert_eq!(b, dep, "{depth} {mini} {start:?}");
+                assert_eq!(t, start, "not a cover: {depth} {mini}");
+            }
+        }
+        // Image clears: the transfer clear stage and write.
+        assert_eq!(clear_src(false, false), (S::CLEAR, A::TRANSFER_WRITE));
+        assert_eq!(clear_src(true, false), (S::CLEAR, A::TRANSFER_WRITE));
+        // A pass of its own: the attachment's stage and write.
+        assert_eq!(
+            clear_src(false, true),
+            (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE)
+        );
+        assert_eq!(
+            clear_src(true, true),
+            (
+                S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+                A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            )
+        );
+        // The title's RT -> SRV barrier queued right after the clear: one
+        // barrier, the clear's and the colour writes' sources, everything
+        // after waits and sees them.
+        let clear = post_clear_dep(clear_src(false, false));
+        let title = crate::sync::Tracker::dependency_dirty(
+            &[crate::sync::ConsoleBarrier::Transition {
+                image: None,
+                buffer: None,
+                subresource: 0,
+                before: crate::sync::state::RENDER_TARGET,
+                after: crate::sync::state::PIXEL_SHADER_RESOURCE,
+            }],
+            true,
+            true,
+            0,
+        )
+        .unwrap();
+        let (ss, sa, ds, da) = merge_dep(Some(clear), title);
+        assert!(ss.contains(S::CLEAR | S::COLOR_ATTACHMENT_OUTPUT), "{ss:?}");
+        assert!(
+            sa.contains(A::TRANSFER_WRITE | A::COLOR_ATTACHMENT_WRITE),
+            "{sa:?}"
+        );
+        assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+        assert_eq!(merge_dep(None, clear), clear);
+        // Merged with a full barrier after compute/transfer work only, the
+        // narrowing keeps the clear's stage (inside `ALL_TRANSFER`) and write.
+        let full = (S::ALL_COMMANDS, A::MEMORY_WRITE, S::ALL_COMMANDS, EVERY);
+        let mut t = StageTrack {
+            unknown: false,
+            gfx: false,
+        };
+        let (b, n) = t.emit(true, merge_dep(Some(clear), full));
+        assert!(n);
+        assert!(b.0.contains(S::ALL_TRANSFER) && b.1.contains(A::TRANSFER_WRITE));
+        // After a pass of its own (`gfx` set by the clear), never narrowed.
+        let mini = post_clear_dep(clear_src(false, true));
+        let mut t = StageTrack {
+            unknown: false,
+            gfx: true,
+        };
+        let (b, n) = t.emit(true, merge_dep(Some(mini), full));
+        assert!(!n);
+        assert!(b.0.contains(S::ALL_COMMANDS) && b.1.contains(A::COLOR_ATTACHMENT_WRITE));
     }
 }
 
@@ -2929,6 +3041,34 @@ pub struct Recorder {
     /// Wave 19A: whole-target clears not yet recorded, in title order (no
     /// two overlap); only while no pass is open ([`PendingClear`]).
     pending_clears: Vec<PendingClear>,
+    /// Objective 1 (`sync::clear_fence_on`, read at the list's begin): a
+    /// clear recorded outside the title's pass queues a barrier for what
+    /// follows ([`Self::fence_clears`]).
+    clear_fence: bool,
+    /// Tests: what the recorder recorded, in order ([`FenceEv`]).
+    #[cfg(test)]
+    fence_log: Vec<FenceEv>,
+}
+
+/// Tests: one recorder event, for the order of clears, barriers, passes
+/// and dispatches (`Recorder::fence_log`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceEv {
+    /// A clear outside the title's pass (an image clear or a pass of its own).
+    Clear,
+    /// A memory barrier as recorded: (source stages, source accesses,
+    /// destination stages, destination accesses).
+    Barrier(
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+    ),
+    /// A pass over the shadowed targets began.
+    Pass,
+    /// A dispatch's state was emitted (it is recorded next).
+    Dispatch,
 }
 
 /// Wave 12B: `VICTORY_VK_RECORD_OPT` as read from the environment (on
@@ -3193,7 +3333,9 @@ impl Recorder {
             clamps: Vec::new(),
             dev_ref: DevRef(std::ptr::from_ref(dev)),
             may_write: false,
-            shader_dirty: 0,
+            // The lists before may have left shader writes (no flush at
+            // `ExecuteCommandLists` boundaries on the console).
+            shader_dirty: crate::sync::LIST_START_DIRTY,
             written: WrittenPages::new(),
             gpu_writes: Vec::new(),
             named: Vec::new(),
@@ -3230,6 +3372,9 @@ impl Recorder {
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
             pending_clears: Vec::new(),
+            clear_fence: crate::sync::clear_fence_on(),
+            #[cfg(test)]
+            fence_log: Vec::new(),
         });
         r.card_mark(card_time::OWN);
         Ok(r)
@@ -3388,13 +3533,17 @@ impl Recorder {
         // Objective 1: the shader writes this barrier makes available (it
         // is emitted before the next draw or dispatch).
         self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
-        self.pending_barrier = Some(match self.pending_barrier {
-            Some((pss, psa, pds, pda)) => {
-                DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
-                (pss | ss, psa | sa, pds | ds, pda | da)
-            }
-            None => (ss, sa, ds, da),
-        });
+        self.merge_pending((ss, sa, ds, da));
+    }
+
+    /// Merges `dep` into `pending_barrier` ([`merge_dep`]), counted when it
+    /// coalesces with one already there.
+    #[inline]
+    fn merge_pending(&mut self, dep: Dep) {
+        if self.pending_barrier.is_some() {
+            DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
+        }
+        self.pending_barrier = Some(merge_dep(self.pending_barrier, dep));
     }
 
     /// Records the deferred value writes ([`Self::flush_values`]), then
@@ -3425,19 +3574,21 @@ impl Recorder {
     /// Emits any coalesced `pending_barrier` on `self.cb` (outside a pass),
     /// narrowed by [`StageTrack::emit`] under [`barrier_opt_on`], then
     /// records the deferred clears (Wave 19A; queued after that barrier):
-    /// every caller records a command after this.
+    /// every caller records a command after this. The barrier
+    /// [`Self::fence_clears`] queues after those clears is emitted too, so
+    /// the command after this waits for them.
     #[inline]
     fn emit_barrier(&mut self) {
-        if self.pending_clears.is_empty() {
-            self.emit_pending_barrier();
-        } else {
-            self.flush_clears();
-        }
+        self.flush_clears();
+        self.emit_pending_barrier();
     }
 
     /// Wave 19A: records the deferred clears ([`PendingClear`]) in title
     /// order, after the barrier pending when the first was deferred (nothing
     /// queued a barrier since: [`Self::queue_barrier`] flushes them first).
+    /// Then queues the barrier that orders them for what follows
+    /// ([`Self::fence_clears`]): the caller emits it before its own command,
+    /// or merges a title barrier into it.
     fn flush_clears(&mut self) {
         if self.pending_clears.is_empty() {
             return;
@@ -3447,14 +3598,44 @@ impl Recorder {
         self.emit_pending_barrier();
         chain_trace::note(|| format!("deferred clears recorded: {}", clears.len()));
         FAST_CLEAR_COUNTS[FC_FLUSHED].fetch_add(clears.len() as u64, Ordering::Relaxed);
+        let mut src = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
         for p in &clears {
-            self.record_clear(p);
+            let (s, a) = self.record_clear(p);
+            src.0 |= s;
+            src.1 |= a;
         }
+        self.fence_clears(src);
+    }
+
+    /// Objective 1 (`sync::clear_fence_on`): after clears recorded outside
+    /// the title's pass (an image clear or a pass of their own) with source
+    /// scope `src` (`sync::clear_src`), queues the barrier that makes every
+    /// later stage wait for and see them (`sync::post_clear_dep`). Runs
+    /// 2268/2279/2280: without it a `LOAD` pass, a dispatch, or a
+    /// render-target barrier (which named no clear stage) came right after
+    /// a clear of an alias-pool target, and its readers saw the previous
+    /// owner's bytes. Merged straight into `pending_barrier` (not
+    /// [`Self::queue_barrier`], which would flush the clears again): a
+    /// title barrier queued next merges into the same barrier; any other
+    /// command emits it first ([`Self::emit_barrier`]). It makes no shader
+    /// writes available, so `shader_dirty` is unchanged.
+    fn fence_clears(&mut self, src: (vk::PipelineStageFlags2, vk::AccessFlags2)) {
+        if !self.clear_fence || src.0.is_empty() {
+            return;
+        }
+        debug_assert!(!self.pass_open, "a clear fence with a pass open");
+        let dep = crate::sync::post_clear_dep(src);
+        chain_trace::note(|| format!("clear fence queued src={:?}/{:?}", dep.0, dep.1));
+        self.merge_pending(dep);
     }
 
     /// Wave 19A: records `p` outside a pass, as the clear it stands for
-    /// would have been recorded.
-    fn record_clear(&mut self, p: &PendingClear) {
+    /// would have been recorded. Returns its source scope
+    /// (`sync::clear_src`).
+    fn record_clear(&mut self, p: &PendingClear) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Clear);
+        let depth = matches!(p.what, ClearOf::Depth(..));
         let range = |aspect| {
             vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
@@ -3484,7 +3665,7 @@ impl Recorder {
                     ),
                 }
             }
-            return;
+            return crate::sync::clear_src(depth, false);
         }
         // A pass on the view alone, cleared whole by `vkCmdClearAttachments`.
         self.stages.gfx = true;
@@ -3546,6 +3727,7 @@ impl Recorder {
             self.dev.cmd_clear_attachments(self.cb, &[att], &r);
             self.dev.cmd_end_rendering(self.cb);
         }
+        crate::sync::clear_src(depth, true)
     }
 
     /// Wave 19A: defers `p` (a whole-view clear; no pass is open) unless a
@@ -3625,6 +3807,8 @@ impl Recorder {
                 &vk::DependencyInfo::default().memory_barriers(&mb),
             );
         }
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Barrier(ss, sa, ds, da));
         self.tracker.recorded += 1;
         self.seg_work += 1;
         DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
@@ -3668,6 +3852,8 @@ impl Recorder {
         );
         PASS_COUNTERS[PC_PASSES].fetch_add(1, Ordering::Relaxed);
         chain_trace::note(|| format!("pass begin cb={:?}", self.cb));
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Pass);
         self.pass_work = 0;
         self.seg_work += 1;
         self.pass_open = true;
@@ -4283,6 +4469,8 @@ impl Recorder {
         }
         self.push_block(CMP, &p);
         self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Dispatch);
         self.w30_call(CMP);
         true
     }
@@ -5376,6 +5564,9 @@ impl Recorder {
                     &[range],
                 )
             };
+            #[cfg(test)]
+            self.fence_log.push(FenceEv::Clear);
+            self.fence_clears(crate::sync::clear_src(false, false));
             return;
         }
         // Rects can't be expressed by an image clear: a pass on this target alone.
@@ -5398,6 +5589,9 @@ impl Recorder {
             self.dev.cmd_clear_attachments(self.cb, &att, &r);
             self.dev.cmd_end_rendering(self.cb);
         }
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Clear);
+        self.fence_clears(crate::sync::clear_src(false, true));
     }
 
     pub fn clear_depth(
@@ -5506,6 +5700,9 @@ impl Recorder {
                     &[range],
                 )
             };
+            #[cfg(test)]
+            self.fence_log.push(FenceEv::Clear);
+            self.fence_clears(crate::sync::clear_src(true, false));
             return;
         }
         self.stages.gfx = true;
@@ -5528,6 +5725,9 @@ impl Recorder {
             self.dev.cmd_clear_attachments(self.cb, &att, &r);
             self.dev.cmd_end_rendering(self.cb);
         }
+        #[cfg(test)]
+        self.fence_log.push(FenceEv::Clear);
+        self.fence_clears(crate::sync::clear_src(true, true));
     }
 
     /// Every write before is seen by every access after (main 12-04: the
