@@ -55,6 +55,82 @@ fn note_cb_page(va: u64, copied: u32, total: u32) {
     e.2 += total;
 }
 
+/// The last claim of a page ([`CLAIM_SRC`]): its write range, the
+/// `note_gpu_write_as` site that named it, and the frame.
+type ClaimSrc = (victory_mem::Range, &'static str, u32);
+
+/// The check's (`VICTORY_VK_CB_VERIFY=1`) side of [`CB_TOP`], same 10 s
+/// window: per address, the last claim of the page copied back there
+/// (`None`: no claim known); per claiming site, the copy-backs and the
+/// blocks they copied.
+type CbSrc = (
+    victory_mem::fxhash::FxHashMap<u64, Option<ClaimSrc>>,
+    victory_mem::fxhash::FxHashMap<&'static str, (u32, u32)>,
+);
+static CB_TOP_SRC: Mutex<Option<CbSrc>> = Mutex::new(None);
+
+/// [`note_cb_page`]'s claim, with the check on only.
+fn note_cb_src(va: u64, copied: u32, src: Option<ClaimSrc>) {
+    let mut g = CB_TOP_SRC.lock().unwrap_or_else(PoisonError::into_inner);
+    add_cb_src(g.get_or_insert_with(Default::default), va, copied, src);
+}
+
+/// One copy-back of the page at `va` into the window's claims: the latest
+/// known claim wins; one with none known keeps an earlier one.
+fn add_cb_src((by_va, by_site): &mut CbSrc, va: u64, copied: u32, src: Option<ClaimSrc>) {
+    let site = by_site.entry(src.map_or("unknown", |s| s.1)).or_default();
+    site.0 += 1;
+    site.1 += copied;
+    match src {
+        Some(s) => {
+            by_va.insert(va, Some(s));
+        }
+        None => {
+            by_va.entry(va).or_insert(None);
+        }
+    }
+}
+
+/// The check's line for the window's top addresses (`top`, as `top_va`
+/// lists them) and every claiming site, most copy-backs first.
+fn log_cb_src(top: &[u64]) {
+    let Some(src) = CB_TOP_SRC
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    let (top_src, sites) = cb_src_fields(src, top);
+    tracing::info!(
+        top_src = %top_src,
+        sites = %sites,
+        "vk copy_back claim sources (10 s, VICTORY_VK_CB_VERIFY=1)"
+    );
+}
+
+/// [`log_cb_src`]'s fields: `va:site@start+len/fFRAME` per top address
+/// (`va:unknown` for a page with no claim known), and `site:copy-backs(blocks
+/// copied b)` per site.
+fn cb_src_fields((by_va, by_site): CbSrc, top: &[u64]) -> (String, String) {
+    let top_src = top
+        .iter()
+        .map(|va| match by_va.get(va).copied().flatten() {
+            Some((r, s, f)) => format!("{va:#x}:{s}@{:#x}+{:#x}/f{f}", r.start, r.end - r.start),
+            None => format!("{va:#x}:unknown"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut sites: Vec<(&'static str, (u32, u32))> = by_site.into_iter().collect();
+    sites.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    let sites = sites
+        .iter()
+        .map(|(s, (n, cp))| format!("{s}:{n}({cp}b)"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (top_src, sites)
+}
+
 fn maybe_log_cb_split() {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -69,14 +145,18 @@ fn maybe_log_cb_split() {
             let p = CB_SPLIT[4].swap(0, Relaxed);
             let ad = CB_SPLIT[5].swap(0, Relaxed);
             let pf = victory_mem::Engine::take_prefetched_pages();
+            let mut top_vas: Vec<u64> = Vec::new();
             let top = {
                 let mut tm = CB_TOP.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut entries: Vec<(u64, (u32, u32, u32))> =
                     tm.as_mut().map(|m| m.drain().collect()).unwrap_or_default();
                 entries.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+                entries.truncate(8);
+                if verify_on() {
+                    top_vas = entries.iter().map(|e| e.0).collect();
+                }
                 entries
                     .into_iter()
-                    .take(8)
                     .map(|(va, (n, cp, tot))| format!("{va:#x}:{n}({cp}/{tot}b)"))
                     .collect::<Vec<_>>()
                     .join(" ")
@@ -92,6 +172,9 @@ fn maybe_log_cb_split() {
                 top_va = %top,
                 "vk copy_back split (10 s totals)"
             );
+            if verify_on() {
+                log_cb_src(&top_vas);
+            }
         }
     }
 }
@@ -545,8 +628,25 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         } else {
             vec![String::new(); plan.fetch.len()]
         };
+        // The check's claims of the pages, for the window's top addresses
+        // (none with the check off).
+        let claims: Vec<Option<ClaimSrc>> = if verify_on() {
+            let m = CLAIM_SRC.lock().unwrap_or_else(PoisonError::into_inner);
+            plan.fetch
+                .iter()
+                .map(|p| m.as_ref().and_then(|m| m.get(p).copied()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         engine.with_page_bytes(&plan.fetch, &mut |ptrs| {
-            for (((p, s), page), story) in ptrs.iter().zip(&downs).zip(&plan.fetch).zip(&stories) {
+            for (k, (((p, s), page), story)) in ptrs
+                .iter()
+                .zip(&downs)
+                .zip(&plan.fetch)
+                .zip(&stories)
+                .enumerate()
+            {
                 let story = story.as_str();
                 if let Some(p) = *p {
                     let kept: Vec<(usize, Vec<u8>)> = plan
@@ -642,6 +742,9 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                             );
                             let va = engine.pages.aliases(*page).first().copied().unwrap_or(0);
                             note_cb_page(va, copied as u32, h.len() as u32);
+                            if let Some(src) = claims.get(k) {
+                                note_cb_src(va, copied as u32, *src);
+                            }
                         }
                         _ => {
                             WHOLE_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1227,6 +1330,44 @@ mod tests {
         assert!(
             probe.upgrade().is_none(),
             "the engine is still held after its owners were dropped (the copy-back cycle)"
+        );
+    }
+
+    /// The check's claim line: each top address with its page's latest
+    /// known claim (a copy-back of no known claim keeps it), unknown for
+    /// one never claimed; sites by copy-backs, with the blocks copied.
+    #[test]
+    fn cb_claim_sources_name_the_latest_site_per_top_address() {
+        let mut src = CbSrc::default();
+        add_cb_src(
+            &mut src,
+            0x8703_20000,
+            0,
+            Some((Range::new(0x8703_20000, 0x100), "value-run", 7)),
+        );
+        add_cb_src(
+            &mut src,
+            0x8703_20000,
+            0,
+            Some((Range::new(0x8703_1ff00, 0x200), "value-8", 9)),
+        );
+        add_cb_src(&mut src, 0x8703_20000, 0, None);
+        add_cb_src(&mut src, 0x87e3_10000, 3, None);
+        add_cb_src(
+            &mut src,
+            0x86e3_20000,
+            2,
+            Some((Range::new(0x86e3_20000, 0x1000), "copy-dst", 9)),
+        );
+        let (top, sites) = cb_src_fields(src, &[0x8703_20000, 0x87e3_10000, 0x86e3_20000, 0x1000]);
+        assert_eq!(
+            top,
+            "0x870320000:value-8@0x87031ff00+0x200/f9 0x87e310000:unknown \
+             0x86e320000:copy-dst@0x86e320000+0x1000/f9 0x1000:unknown"
+        );
+        assert_eq!(
+            sites,
+            "unknown:2(3b) copy-dst:1(2b) value-8:1(0b) value-run:1(0b)"
         );
     }
 }
