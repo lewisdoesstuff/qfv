@@ -2,6 +2,14 @@
 //! victory-gpu sets it per lap with `VICTORY_BENCH_AB=VICTORY_VK_W36_OPT`
 //! through [`set_on`]). Its parts:
 //!
+//! - W36-1 (victory-gpu `vkrt`): a structure build op's TLAS run records
+//!   its remap dispatches right after the op's BLAS builds, and one barrier
+//!   (`rt::w36_merged_barrier`) orders both before the TLAS builds, in
+//!   place of the BLAS barrier, the `ALL_COMMANDS` pre-barrier and the remap
+//!   barrier. The pre-barrier only repeated what `Recorder::external`'s
+//!   entry barrier already ordered: nothing the op records before its TLAS
+//!   runs writes title memory, and its scratch blocks are never reused
+//!   inside a recording.
 //! - W36-2 (`rt::tlas_sizes`): the driver's TLAS sizes kept by
 //!   (device, flags, instance count) ([`SizesCache`]): exact answers, no
 //!   rounding.
@@ -45,18 +53,24 @@ pub fn set_on(on: bool) {
     STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
 }
 
+/// W36-1: driver barriers a structure build op left out.
+pub const RT_BARRIERS_SAVED: usize = 0;
+/// W36-1: TLAS runs whose remap dispatches shared the BLAS barrier.
+pub const RT_MERGED_RUNS: usize = 1;
 /// W36-2: TLAS sizes answered from [`SizesCache`].
-pub const TLAS_SIZE_HITS: usize = 0;
+pub const TLAS_SIZE_HITS: usize = 2;
 /// W36-2: TLAS sizes asked of the driver.
-pub const TLAS_SIZE_MISSES: usize = 1;
+pub const TLAS_SIZE_MISSES: usize = 3;
 /// W36-4: retired structure sets handed to the drop thread.
-pub const KEEP_DROP_OFFLOADED: usize = 2;
+pub const KEEP_DROP_OFFLOADED: usize = 4;
 /// W36-4: ... dropped where they were retired (switch off, queue full).
-pub const KEEP_DROP_INLINE: usize = 3;
+pub const KEEP_DROP_INLINE: usize = 5;
 /// Every counter.
-pub const N: usize = 4;
+pub const N: usize = 6;
 /// The counters' names for the 10 s line.
 pub const NAMES: [&str; N] = [
+    "rt_barriers_saved",
+    "rt_merged_runs",
     "tlas_size_hits",
     "tlas_size_misses",
     "keep_drop_offloaded",
@@ -319,7 +333,7 @@ mod tests {
         let l = line(&c);
         assert!(l.contains("tlas_size_hits=7"), "{l}");
         assert!(l.contains("keep_drop_inline=3"), "{l}");
-        assert!(l.contains("tlas_size_misses=0"), "{l}");
+        assert!(l.contains("rt_barriers_saved=0"), "{l}");
         assert!(l.contains("keep_drop_offloaded=0"), "{l}");
     }
 }

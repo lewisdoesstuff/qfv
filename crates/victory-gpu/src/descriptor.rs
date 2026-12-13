@@ -1209,7 +1209,7 @@ fn sync_split_line(take_ns: u64, pages_ns: u64, npages: usize) {
                 if let Some(line) = crate::vkdesc::w35::line() {
                     tracing::info!("vk w35 (10 s) {line}");
                 }
-                // Wave 36: the TLAS size cache and the structure sets' background drops.
+                // Wave 36: the structure builds' barriers, TLAS sizes and drops.
                 {
                     let c = victory_vk::w36::take_counts();
                     tracing::info!("vk w36 (10 s) {}", victory_vk::w36::line(&c));
