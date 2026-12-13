@@ -5012,7 +5012,9 @@ impl Recorder {
     /// `DispatchMesh`) directly against the title's resolved Vulkan buffers
     /// inside the active render pass — zero `end_pass`, zero `ALL_COMMANDS`
     /// full-GPU drain barrier, zero inline clamp compute dispatch, and zero
-    /// `begin_rendering` re-open.
+    /// `begin_rendering` re-open. victory-gpu sends no `DispatchMesh` here
+    /// (12-13): the console's mesh arguments are X only (`(X, 0, 0)` from
+    /// terrain), which Vulkan runs as no groups, so they go through the clamp.
     pub fn indirect_direct(
         &mut self,
         kind: Indirect,

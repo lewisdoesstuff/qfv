@@ -28,7 +28,9 @@
 //! - dispatches (and `0x69`): x at most 4 × 65,535 (the D3D12 path splits
 //!   those; Vulkan runs them whole), y and z at most 65,535, and more than
 //!   2^20 groups in all → empty;
-//! - mesh: one-dimensional, x at most 65,535, y and z at most 1;
+//! - mesh: one-dimensional, x at most 65,535, y and z always 1 (the console
+//!   ignores them, and terrain's `CS_CalcChunkOffsets` writes `(x, 0, 0, 0)`;
+//!   Vulkan runs x·y·z groups, so a 0 there would drop the whole call);
 //! - the count: `min(max_count, *count)`.
 //! The D3D12 path's per-list budget (2^27) is not here yet (carried).
 //!
@@ -352,8 +354,12 @@ mod tests {
         w[67..70].copy_from_slice(&[101_456, 1, 1]);
         w[70..73].copy_from_slice(&[300_000, 8, 1]);
         w[73..76].copy_from_slice(&[1024, 1024, 2]);
-        // Mesh (stride 12) at 512: wide and multi-dimensional.
+        // Mesh (stride 12) at 512: wide and multi-dimensional; the console's
+        // one-dimensional form (terrain writes (x, 0, 0)); empty; multi-dimensional.
         w[128..131].copy_from_slice(&[70_000, 3, 9]);
+        w[131..134].copy_from_slice(&[5, 0, 0]);
+        w[134..137].copy_from_slice(&[0, 0, 0]);
+        w[137..140].copy_from_slice(&[5, 9, 9]);
         // A count of 2 at 1000 (bytes).
         w[250] = 2;
         let a = src.address;
@@ -377,7 +383,7 @@ mod tests {
             Some(a + 1000),
             512,
         );
-        let mesh = e(Indirect::DispatchMesh, a + 512, 12, 1, None, 768);
+        let mesh = e(Indirect::DispatchMesh, a + 512, 12, 4, None, 768);
         // Inline: draws and the counted one. Batched: dispatches and mesh.
         let rows = [dispatches.row(), mesh.row()];
         for (i, row) in rows.iter().enumerate() {
@@ -426,9 +432,16 @@ mod tests {
             0xAAAA_AAAA,
             "nothing past max_count"
         );
-        // Mesh: one-dimensional, x at most 65,535.
-        assert_eq!(o[768 / 4], 1);
+        // Mesh: one-dimensional, x at most 65,535, y and z always 1.
+        assert_eq!(o[768 / 4], 4);
         assert_eq!(rec(768, 0, 3), vec![65_535, 1, 1]);
+        assert_eq!(
+            rec(768, 1, 3),
+            vec![5, 1, 1],
+            "the console's (x, 0, 0) runs x groups, not 0"
+        );
+        assert_eq!(rec(768, 2, 3), vec![0, 1, 1]);
+        assert_eq!(rec(768, 3, 3), vec![5, 1, 1]);
         for b in [&src, &ring, &table] {
             dev.free(b);
         }

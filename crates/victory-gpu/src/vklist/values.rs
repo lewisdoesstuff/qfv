@@ -553,6 +553,16 @@ fn direct_indirect_draws() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_DIRECT_INDIRECT_DRAWS").as_deref() != Ok("0"))
 }
 
+/// The draw kinds that may skip the clamp and read the title's records in
+/// place. Never `DispatchMesh`: the console's mesh arguments are X only (Y and
+/// Z are ignored there; terrain's `CS_CalcChunkOffsets` writes `(X, 0, 0, 0)`
+/// for `ST_DS_TerrainTransform`), and Vulkan runs X·Y·Z groups, so a direct
+/// call runs none. The clamp writes Y = Z = 1.
+#[inline]
+fn direct_draw_kind(kind: Indirect) -> bool {
+    matches!(kind, Indirect::Draw | Indirect::DrawIndexed)
+}
+
 #[inline]
 fn direct_indirect_dispatch() -> bool {
     // Always on (runs 1800..2094 all ran it with zero TDRs; bare run 2097
@@ -580,11 +590,7 @@ pub(crate) struct Call {
 impl Call {
     /// The recorder's call.
     pub(super) fn record(self, rec: &mut Recorder) {
-        let direct_draw = direct_indirect_draws()
-            && matches!(
-                self.kind,
-                Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh
-            );
+        let direct_draw = direct_indirect_draws() && direct_draw_kind(self.kind);
         let direct_disp = direct_indirect_dispatch()
             && matches!(self.kind, Indirect::Dispatch | Indirect::DispatchSingle)
             && self.count_buf.is_none();
@@ -1722,6 +1728,17 @@ mod tests {
     // console's single dispatch (105) at a stride that holds it; a signature that changes root
     // arguments (constants 5, views 3, 4, 6-8), has no or two arguments, or is too tight, is
     // refused.
+    // Objective 2 (12-13): the console's mesh arguments are X only (terrain writes (X, 0, 0, 0)),
+    // so `DispatchMesh` always goes through the clamp (Y = Z = 1), never the direct path.
+    #[test]
+    fn vk_cpu_mesh_indirect_never_takes_the_direct_path() {
+        assert!(!direct_draw_kind(Indirect::DispatchMesh));
+        assert!(direct_draw_kind(Indirect::Draw));
+        assert!(direct_draw_kind(Indirect::DrawIndexed));
+        assert!(!direct_draw_kind(Indirect::Dispatch));
+        assert!(!direct_draw_kind(Indirect::DispatchSingle));
+    }
+
     #[test]
     fn vk_cpu_indirect_signatures_map_to_kinds_and_root_arguments_are_refused() {
         let one = |kind: u32| [[kind, 0, 0, 0]];
