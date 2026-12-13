@@ -119,6 +119,8 @@ pub mod host;
 mod intersect_tests;
 #[cfg(all(test, windows))]
 mod lod_tests;
+#[cfg(test)]
+mod loop_latch_tests;
 mod lower;
 #[cfg(all(test, windows))]
 mod mesh_count_tests;

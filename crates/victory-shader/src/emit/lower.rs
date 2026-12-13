@@ -426,6 +426,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Latch blocks whose iteration the branch into them counted
+    /// ([`Self::branch_latch`]): the counter's next value by latch IR block,
+    /// the header's incoming value from the latch.
+    latched: HashMap<usize, V>,
     /// Two console lanes per host thread ([`with_pairs`]).
     paired: bool,
     /// [`Self::paired`]: the console half (0: lanes 0-31) whose lane the per-lane fields hold.
@@ -458,8 +462,11 @@ struct Lower<'a> {
 /// [`super::loop_limit`] says otherwise. The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
+/// until the driver resets it. A lane that reaches the limit at a back edge
+/// a conditional branch takes (or at a latch block only such a branch
+/// reaches, [`Lower::branch_latch`]) leaves the loop the branch's other way;
+/// at any other plain jump back it leaves the program as killed (a pixel
+/// discards, `abort_block`).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
@@ -2114,6 +2121,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            latched: HashMap::new(),
             paired,
             half: 0,
             other: paired.then(Box::default),
@@ -10874,6 +10882,17 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            // A latch the branch into it counted: the limit took the exit there.
+            LaneExit::Jump(t) if self.latched.contains_key(&b) => {
+                let next = self.latched.remove(&b).expect("counted");
+                let blk = self.cur;
+                self.counters
+                    .get_mut(&t)
+                    .expect("header")
+                    .1
+                    .push((next, blk));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -10914,11 +10933,29 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
+                // A latch block of its own, which only this branch reaches:
+                // counted here, so a lane at the limit takes the other way,
+                // the loop's exit, and is not killed in the latch.
+                let latch = |l: &Self, to: usize| {
+                    if taken == not_taken {
+                        None
+                    } else {
+                        l.branch_latch(b, to)
+                    }
+                };
                 let cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(h) = latch(self, taken) {
+                    let (ok, next) = self.count_next(h, pred::IULT);
+                    self.latched.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = latch(self, not_taken) {
+                    let (stop, next) = self.count_next(h, pred::IUGE);
+                    self.latched.insert(not_taken, next);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
@@ -10971,6 +11008,46 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_next(to, p);
+        let c = self.cur;
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        over
+    }
+
+    /// The header of the loop that block `to` closes, when `to` is a latch
+    /// of its own: a plain jump back to the header, reached from `b`'s
+    /// conditional branch alone. The console's compiler leaves such a
+    /// trampoline where the back edge restores EXEC (`s_and_b32 exec_lo, s3,
+    /// s2`): PS_TexturedDeferred's wet-puddle march (b84cabb9284b5ecc,
+    /// `0x6E80 -> 0x6D98 -> 0x6DA0`). Counted at the latch, a lane at the
+    /// limit was killed there: a pixel demoted after early depth tests wrote
+    /// its depth and no colour, the black wet shoreline (run 2271, frame
+    /// 7300). Counted at the branch, it leaves through the loop's exit.
+    fn branch_latch(&self, b: usize, to: usize) -> Option<usize> {
+        let LaneExit::Jump(h) = self.x.st.exits[to] else {
+            return None;
+        };
+        if !self.counters.contains_key(&h)
+            || self.rpo[h] > self.rpo[to]
+            || self.rq.skipped_blocks.contains(&to)
+            || self.rq.by_header.contains_key(&to)
+        {
+            return None;
+        }
+        let mut preds = self.x.p.blocks[to]
+            .preds
+            .iter()
+            .filter(|&&q| self.block[q].is_some());
+        (preds.next() == Some(&b) && preds.next().is_none()).then_some(h)
+    }
+
+    /// [`Self::count_iteration`] without the header's incoming value: the
+    /// compare and the count's next value.
+    fn count_next(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
@@ -10995,14 +11072,9 @@ impl<'a> Lower<'a> {
             named => named,
         };
         let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
-        over
+        (over, next)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
