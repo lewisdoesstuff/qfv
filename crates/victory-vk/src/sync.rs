@@ -5,7 +5,10 @@
 //!   enhanced barrier groups) become `vkCmdPipelineBarrier2` dependencies
 //!   with stage and access masks narrowed from the D3D12 states, never a
 //!   blanket `ALL_COMMANDS` (review C5d; host barriers were ~3 ms of card
-//!   time on D3D12, L27). Buffers are stateless (BDA). A barrier on a home
+//!   time on D3D12, L27). The destination side is the exception under
+//!   [`console_block_on`] (main 12-13): a barrier with a source scope waits
+//!   in every later stage, as the console's `BlockME` does; the source
+//!   stays narrow. Buffers are stateless (BDA). A barrier on a home
 //!   buffer is a global memory dependency (homes share arenas, L26).
 //! - **Images rest in `GENERAL`** (probe Q3: no cost against the optimal
 //!   layouts at 4K, compression intact), the swapchain image excepted. An
@@ -20,7 +23,7 @@
 //!   any thread returns `DeviceLost` (run 377 lost its report to a race).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -266,6 +269,55 @@ pub fn global_shader_writes_on() -> bool {
     })
 }
 
+/// [`console_block_on`]'s state: not read yet, off, on.
+const CONSOLE_BLOCK_UNREAD: u8 = 2;
+static CONSOLE_BLOCK: AtomicU8 = AtomicU8::new(CONSOLE_BLOCK_UNREAD);
+
+/// On unless `VICTORY_VK_CONSOLE_BLOCK=0` (main 12-13): barriers block as
+/// the console's do. On Xbox (GDK `enhanced-barriers.md`) every barrier
+/// whose `SyncBefore` is not `NONE` drains its source stages and blocks the
+/// micro engine (`BlockME`: *all* later work waits), flushing and
+/// invalidating the shader caches. So in [`Tracker::dependency`] such a
+/// barrier waits in every later stage (`ALL_COMMANDS`), makes its writes
+/// visible to every access, and a release half (`SyncAfter` `NONE`) is
+/// still an execution dependency (the next writer waits for the readers);
+/// read-to-read barriers stay no-ops (1.7 ms p50, runs 2210/2212). Off is
+/// the old narrowed mapping. Flippable by bench lap
+/// (`VICTORY_BENCH_AB=VICTORY_VK_CONSOLE_BLOCK`, [`set_console_block`]).
+/// Tests see it on.
+#[inline]
+pub fn console_block_on() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    match CONSOLE_BLOCK.load(Ordering::Relaxed) {
+        CONSOLE_BLOCK_UNREAD => {
+            let on = std::env::var("VICTORY_VK_CONSOLE_BLOCK").as_deref() != Ok("0");
+            if CONSOLE_BLOCK
+                .compare_exchange(
+                    CONSOLE_BLOCK_UNREAD,
+                    u8::from(on),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                tracing::info!(
+                    on,
+                    "vk VICTORY_VK_CONSOLE_BLOCK (barriers block all later work, as the console's BlockME)"
+                );
+            }
+            CONSOLE_BLOCK.load(Ordering::Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// The bench A/B's value for [`console_block_on`] (victory-gpu's `ab.rs`).
+pub fn set_console_block(on: bool) {
+    CONSOLE_BLOCK.store(u8::from(on), Ordering::Relaxed);
+}
+
 /// The stages of an enhanced barrier's sync bits. Ray tracing, video and
 /// unknown bits, and `SPLIT` (one half of a split barrier: waited for in
 /// full), are every stage; `NONE` is none.
@@ -427,9 +479,25 @@ impl Tracker {
 
     /// The dependency `b` needs: (source stages, source writes,
     /// destination stages, destination accesses). `None` when it needs none
-    /// (a read-to-read transition).
+    /// (a read-to-read transition). [`Self::dependency_with`] under
+    /// [`console_block_on`].
     pub fn dependency(
         b: &[ConsoleBarrier],
+    ) -> Option<(
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+    )> {
+        Tracker::dependency_with(b, console_block_on())
+    }
+
+    /// [`Self::dependency`] with [`console_block_on`] given: `block`, a
+    /// barrier with a source scope blocks every later stage and makes its
+    /// writes visible to every access, as the console's `BlockME` does.
+    pub fn dependency_with(
+        b: &[ConsoleBarrier],
+        block: bool,
     ) -> Option<(
         vk::PipelineStageFlags2,
         vk::AccessFlags2,
@@ -441,22 +509,47 @@ impl Tracker {
         let (mut ss, mut sa, mut ds, mut da) = (S::NONE, A::NONE, S::NONE, A::NONE);
         let mut exec = false;
         for x in b {
-            let (s0, a0, s1, a1) = match *x {
+            // (source stages, source writes, destination stages,
+            // destination accesses, the accesses after as the title gave
+            // them: their writes wait for the reads before).
+            let (s0, a0, s1, a1, a1_title) = match *x {
                 ConsoleBarrier::Transition { before, after, .. } => {
                     let (s0, a0) = state_scope(before);
                     let (s1, a1) = state_scope(after);
-                    (s0, writes(a0), s1, a1)
+                    let a0 = writes(a0);
+                    if block {
+                        // Legacy transitions are enhanced barriers on the
+                        // console (`SyncBefore` from the state before): the
+                        // same block. Read to read stays nothing (no writes
+                        // before, none after: no dependency below).
+                        let a1x = if a0.is_empty() {
+                            a1
+                        } else {
+                            A::MEMORY_READ | A::MEMORY_WRITE
+                        };
+                        (s0, a0, S::ALL_COMMANDS, a1x, a1)
+                    } else {
+                        (s0, a0, s1, a1, a1)
+                    }
                 }
-                ConsoleBarrier::Uav { .. } => (
-                    SHADERS | S::CLEAR,
-                    A::SHADER_WRITE | A::TRANSFER_WRITE,
-                    SHADERS | S::CLEAR | S::DRAW_INDIRECT,
-                    A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_WRITE | A::INDIRECT_COMMAND_READ,
-                ),
+                ConsoleBarrier::Uav { .. } => {
+                    let a1 = A::SHADER_READ
+                        | A::SHADER_WRITE
+                        | A::TRANSFER_WRITE
+                        | A::INDIRECT_COMMAND_READ;
+                    (
+                        SHADERS | S::CLEAR,
+                        A::SHADER_WRITE | A::TRANSFER_WRITE,
+                        SHADERS | S::CLEAR | S::DRAW_INDIRECT,
+                        a1,
+                        a1,
+                    )
+                }
                 ConsoleBarrier::Aliasing { .. } => (
                     S::ALL_COMMANDS,
                     A::MEMORY_WRITE,
                     S::ALL_COMMANDS,
+                    A::MEMORY_READ | A::MEMORY_WRITE,
                     A::MEMORY_READ | A::MEMORY_WRITE,
                 ),
                 ConsoleBarrier::Global {
@@ -503,17 +596,36 @@ impl Tracker {
                     } else {
                         A::NONE
                     };
-                    (
-                        s0,
-                        writes(a0) | shader_writes,
-                        support(sync_scope(sync_after), a1),
-                        a1,
-                    )
+                    let w0 = writes(a0) | shader_writes;
+                    if block && sync_before != barrier_sync::NONE {
+                        // The console's BlockME (`console_block_on`): the
+                        // source stages drain and all later work waits,
+                        // whatever `SyncAfter` names (a release half's
+                        // `NONE` too: it is not a no-op there, and an
+                        // under-declared `SyncAfter`, say COMPUTE for a
+                        // pixel or copy consumer, still holds). Writes
+                        // become visible to every access (the L0/L1
+                        // invalidate). A release half orders the work even
+                        // after reads only (the next writer waits for the
+                        // readers). Reads to reads with both syncs set stay
+                        // nothing (`exec` not set, no writes).
+                        if sync_after == barrier_sync::NONE {
+                            exec = true;
+                        }
+                        let a1x = if w0.is_empty() {
+                            a1
+                        } else {
+                            A::MEMORY_READ | A::MEMORY_WRITE
+                        };
+                        (s0, w0, S::ALL_COMMANDS, a1x, a1)
+                    } else {
+                        (s0, w0, support(sync_scope(sync_after), a1), a1, a1)
+                    }
                 }
             };
             // Writes after reads (write-after-read): the writes wait for the
             // reads, an execution dependency with nothing to make visible.
-            if !writes(a1).is_empty() {
+            if !writes(a1_title).is_empty() {
                 exec = true;
             }
             // A read-only source needs only an execution dependency.
@@ -1576,13 +1688,211 @@ mod tests {
         }
     }
 
+    type Dep = Option<(S, A, S, A)>;
+
+    /// The narrowed mapping (`VICTORY_VK_CONSOLE_BLOCK=0`), as before it.
+    fn dep_off(b: &[ConsoleBarrier]) -> Dep {
+        Tracker::dependency_with(b, false)
+    }
+
+    /// The console's BlockME mapping (`VICTORY_VK_CONSOLE_BLOCK`, default).
+    fn dep_on(b: &[ConsoleBarrier]) -> Dep {
+        Tracker::dependency_with(b, true)
+    }
+
+    const EVERY: A = A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw());
+
+    #[test]
+    fn vk_cpu_console_block_is_on_by_default() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        assert!(console_block_on());
+        let b = [g(
+            BS::COMPUTE_SHADING,
+            BA::UNORDERED_ACCESS,
+            BS::NONE,
+            BA::NO_ACCESS,
+        )];
+        assert_eq!(Tracker::dependency(&b), dep_on(&b));
+        assert_ne!(dep_on(&b), dep_off(&b));
+    }
+
+    #[test]
+    fn vk_cpu_console_block_release_half_blocks_everything_after() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // UAV writes released to nothing (`SyncAfter` NONE): a Vulkan
+        // no-op destination before; on the console all later work waits
+        // and sees the writes.
+        let b = [g(
+            BS::COMPUTE_SHADING,
+            BA::UNORDERED_ACCESS,
+            BS::NONE,
+            BA::NO_ACCESS,
+        )];
+        let (ss, sa, ds, da) = dep_on(&b).unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER) && !ss.contains(S::ALL_COMMANDS));
+        assert!(sa.contains(A::SHADER_WRITE));
+        assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+        // Off: the old mapping, a destination of nothing.
+        let (_, _, ds, da) = dep_off(&b).unwrap();
+        assert_eq!((ds, da), (S::NONE, A::NONE));
+    }
+
+    #[test]
+    fn vk_cpu_console_block_read_release_orders_the_next_writer() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Pixel-shader reads released (the WAR half): an execution
+        // dependency, so whoever writes next waits for the readers.
+        let b = [g(
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::NONE,
+            BA::NO_ACCESS,
+        )];
+        assert_eq!(
+            dep_on(&b),
+            Some((S::FRAGMENT_SHADER, A::NONE, S::ALL_COMMANDS, A::NONE))
+        );
+        assert_eq!(dep_off(&b), None);
+        // A sync-only release too.
+        assert_eq!(
+            dep_on(&[g(BS::COPY, BA::NO_ACCESS, BS::NONE, BA::NO_ACCESS)]),
+            Some((S::COPY, A::NONE, S::ALL_COMMANDS, A::NONE))
+        );
+        // The acquire half (`SyncBefore` NONE) waits for nothing: the
+        // release blocked already.
+        assert_eq!(
+            dep_on(&[g(
+                BS::NONE,
+                BA::NO_ACCESS,
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE
+            )]),
+            None
+        );
+    }
+
+    #[test]
+    fn vk_cpu_console_block_widens_an_under_declared_sync_after() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // COMPUTE -> COMPUTE, UAV -> SRV, but a pixel shader or a copy
+        // reads it next: every stage waits, every access sees the writes.
+        let b = [g(
+            BS::COMPUTE_SHADING,
+            BA::UNORDERED_ACCESS,
+            BS::COMPUTE_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
+        let (ss, sa, ds, da) = dep_on(&b).unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER) && !ss.contains(S::ALL_COMMANDS));
+        assert!(sa.contains(A::SHADER_WRITE));
+        assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+        let (_, _, ds, da) = dep_off(&b).unwrap();
+        assert_eq!((ds, da), (S::COMPUTE_SHADER, A::SHADER_READ));
+        // Render target -> pixel reads: the source stays exact.
+        assert_eq!(
+            dep_on(&[g(
+                BS::RENDER_TARGET,
+                BA::RENDER_TARGET,
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE
+            )]),
+            Some((
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::COLOR_ATTACHMENT_WRITE,
+                S::ALL_COMMANDS,
+                EVERY
+            ))
+        );
+        // Sync-only: the execution order, every stage after.
+        assert_eq!(
+            dep_on(&[g(
+                BS::COMPUTE_SHADING,
+                BA::NO_ACCESS,
+                BS::COPY,
+                BA::NO_ACCESS
+            )]),
+            Some((S::COMPUTE_SHADER, A::NONE, S::ALL_COMMANDS, A::NONE))
+        );
+        // Shader reads -> UAV (the exposure histogram): shader writes made
+        // visible to everything after.
+        let (_, sa, ds, da) = dep_on(&[g(
+            BS::ALL_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::ALL_SHADING,
+            BA::UNORDERED_ACCESS,
+        )])
+        .unwrap();
+        assert!(sa.contains(A::SHADER_WRITE));
+        assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+    }
+
+    #[test]
+    fn vk_cpu_console_block_keeps_read_to_read_a_no_op() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Runs 2210/2212: making these barriers cost ~1.7 ms p50.
+        for b in [
+            g(
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE),
+            t(state::PIXEL_SHADER_RESOURCE, state::COPY_SOURCE),
+        ] {
+            assert_eq!(dep_on(&[b]), None, "{b:?}");
+            assert_eq!(dep_off(&[b]), None, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn vk_cpu_console_block_covers_legacy_transitions() {
+        // RT -> PS resource: colour writes, visible to everything after.
+        assert_eq!(
+            dep_on(&[t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)]),
+            Some((
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::COLOR_ATTACHMENT_WRITE,
+                S::ALL_COMMANDS,
+                EVERY
+            ))
+        );
+        // PS resource -> RT (write after read): execution only.
+        assert_eq!(
+            dep_on(&[t(state::PIXEL_SHADER_RESOURCE, state::RENDER_TARGET)]),
+            Some((S::FRAGMENT_SHADER, A::NONE, S::ALL_COMMANDS, A::NONE))
+        );
+        // UAV and aliasing barriers are as before.
+        let uav = [ConsoleBarrier::Uav {
+            image: None,
+            buffer: None,
+        }];
+        assert_eq!(dep_on(&uav), dep_off(&uav));
+        let alias = [ConsoleBarrier::Aliasing {
+            before: None,
+            after: None,
+        }];
+        assert_eq!(dep_on(&alias), dep_off(&alias));
+    }
+
     #[test]
     fn vk_cpu_enhanced_barriers_map_sync_and_access() {
         use barrier_access as BA;
         use barrier_sync as BS;
         // Render target writes -> pixel-shader reads: exactly those.
         assert_eq!(
-            Tracker::dependency(&[g(
+            dep_off(&[g(
                 BS::RENDER_TARGET,
                 BA::RENDER_TARGET,
                 BS::PIXEL_SHADING,
@@ -1597,7 +1907,7 @@ mod tests {
         );
         // Compute UAV writes -> indirect arguments: never every stage; the
         // destination includes the indirect stage and the clamp's compute read.
-        let (ss, sa, ds, da) = Tracker::dependency(&[g(
+        let (ss, sa, ds, da) = dep_off(&[g(
             BS::COMPUTE_SHADING,
             BA::UNORDERED_ACCESS,
             BS::EXECUTE_INDIRECT,
@@ -1610,7 +1920,7 @@ mod tests {
         assert!(da.contains(A::INDIRECT_COMMAND_READ));
         // Sync-only (NO_ACCESS both sides): the execution order alone.
         assert_eq!(
-            Tracker::dependency(&[g(
+            dep_off(&[g(
                 BS::COMPUTE_SHADING,
                 BA::NO_ACCESS,
                 BS::COPY,
@@ -1620,12 +1930,11 @@ mod tests {
         );
         // Nothing before (SYNC_NONE, NO_ACCESS): nothing to wait for.
         assert_eq!(
-            Tracker::dependency(&[g(BS::NONE, BA::NO_ACCESS, BS::DRAW, BA::RENDER_TARGET)]),
+            dep_off(&[g(BS::NONE, BA::NO_ACCESS, BS::DRAW, BA::RENDER_TARGET)]),
             None
         );
         // COMMON access is every access; ALL is every stage.
-        let (ss, sa, ..) =
-            Tracker::dependency(&[g(BS::ALL, BA::COMMON, BS::ALL, BA::COMMON)]).unwrap();
+        let (ss, sa, ..) = dep_off(&[g(BS::ALL, BA::COMMON, BS::ALL, BA::COMMON)]).unwrap();
         assert_eq!((ss, sa), (S::ALL_COMMANDS, A::MEMORY_WRITE));
         // SPLIT, ray tracing and unknown sync bits: every stage.
         for bit in [BS::SPLIT, BS::RAYTRACING, 0x200_0000] {
@@ -1634,8 +1943,7 @@ mod tests {
         // A sync that doesn't perform the access gets the access's stages
         // (VUID VkMemoryBarrier2-dstAccessMask-03903 and siblings).
         let (_, _, ds, _) =
-            Tracker::dependency(&[g(BS::COPY, BA::COPY_DEST, BS::COPY, BA::UNORDERED_ACCESS)])
-                .unwrap();
+            dep_off(&[g(BS::COPY, BA::COPY_DEST, BS::COPY, BA::UNORDERED_ACCESS)]).unwrap();
         assert!(ds.contains(S::COPY) && ds.intersects(SHADERS));
     }
 
@@ -1645,7 +1953,7 @@ mod tests {
         use barrier_sync as BS;
         // The exposure histogram (main 12-12): atomics, then a
         // SHADER_RESOURCE -> UNORDERED_ACCESS barrier, then the read.
-        let (ss, sa, ds, da) = Tracker::dependency(&[g(
+        let (ss, sa, ds, da) = dep_off(&[g(
             BS::ALL_SHADING,
             BA::SHADER_RESOURCE,
             BS::ALL_SHADING,
@@ -1658,7 +1966,7 @@ mod tests {
         assert!(da.contains(A::SHADER_READ));
         // Shader reads -> shader reads: still no barrier (read to read).
         assert_eq!(
-            Tracker::dependency(&[g(
+            dep_off(&[g(
                 BS::ALL_SHADING,
                 BA::SHADER_RESOURCE,
                 BS::ALL_SHADING,
@@ -1668,7 +1976,7 @@ mod tests {
         );
         // Shader reads -> render target: the target's writes wait for the
         // reads, nothing to make visible.
-        let (_, sa, ..) = Tracker::dependency(&[g(
+        let (_, sa, ..) = dep_off(&[g(
             BS::ALL_SHADING,
             BA::SHADER_RESOURCE,
             BS::RENDER_TARGET,
@@ -1677,13 +1985,8 @@ mod tests {
         .unwrap();
         assert!(!sa.contains(A::SHADER_WRITE));
         // A copy before (no shader stage): no shader writes to make visible.
-        let (_, sa, ..) = Tracker::dependency(&[g(
-            BS::COPY,
-            BA::COPY_SOURCE,
-            BS::COPY,
-            BA::COPY_DEST,
-        )])
-        .unwrap();
+        let (_, sa, ..) =
+            dep_off(&[g(BS::COPY, BA::COPY_SOURCE, BS::COPY, BA::COPY_DEST)]).unwrap();
         assert!(!sa.contains(A::SHADER_WRITE));
     }
 
@@ -1693,7 +1996,7 @@ mod tests {
         // must not start before the reads end (write-after-read). An
         // execution dependency, nothing to make visible.
         assert_eq!(
-            Tracker::dependency(&[t(state::PIXEL_SHADER_RESOURCE, state::RENDER_TARGET)]),
+            dep_off(&[t(state::PIXEL_SHADER_RESOURCE, state::RENDER_TARGET)]),
             Some((
                 S::FRAGMENT_SHADER,
                 A::NONE,
@@ -1703,7 +2006,7 @@ mod tests {
         );
         // Read -> read still records nothing.
         assert_eq!(
-            Tracker::dependency(&[t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE)]),
+            dep_off(&[t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE)]),
             None
         );
     }
@@ -1722,14 +2025,14 @@ mod tests {
     fn vk_cpu_barriers_are_narrowed_from_the_states() {
         // RT -> PS resource: colour writes to fragment reads, nothing else.
         let (ss, sa, ds, da) =
-            Tracker::dependency(&[t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)]).unwrap();
+            dep_off(&[t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE)]).unwrap();
         assert_eq!(
             (ss, sa),
             (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE)
         );
         assert_eq!((ds, da), (S::FRAGMENT_SHADER, A::SHADER_READ));
         // Copy dest -> vertex/constant + index (GENERIC_READ-like): never ALL_COMMANDS.
-        let (ss, sa, ds, _) = Tracker::dependency(&[t(
+        let (ss, sa, ds, _) = dep_off(&[t(
             state::COPY_DEST,
             state::VERTEX_AND_CONSTANT_BUFFER | state::INDEX_BUFFER,
         )])
@@ -1739,11 +2042,11 @@ mod tests {
         assert!(ds.contains(S::INDEX_INPUT | S::VERTEX_ATTRIBUTE_INPUT));
         // Read -> read needs no barrier (D3D12 allows it as a no-op).
         assert_eq!(
-            Tracker::dependency(&[t(state::PIXEL_SHADER_RESOURCE, state::COPY_SOURCE)]),
+            dep_off(&[t(state::PIXEL_SHADER_RESOURCE, state::COPY_SOURCE)]),
             None
         );
         // Several barriers in one call merge into one dependency.
-        let (_, sa, ds, _) = Tracker::dependency(&[
+        let (_, sa, ds, _) = dep_off(&[
             t(state::UNORDERED_ACCESS, state::INDIRECT_ARGUMENT),
             t(state::DEPTH_WRITE, state::DEPTH_READ),
         ])
@@ -1751,7 +2054,7 @@ mod tests {
         assert!(sa.contains(A::SHADER_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE));
         assert!(ds.contains(S::DRAW_INDIRECT | S::EARLY_FRAGMENT_TESTS));
         // UAV barrier: shader writes to shader reads and writes.
-        let (ss, sa, ds, da) = Tracker::dependency(&[ConsoleBarrier::Uav {
+        let (ss, sa, ds, da) = dep_off(&[ConsoleBarrier::Uav {
             image: None,
             buffer: None,
         }])
@@ -1759,9 +2062,9 @@ mod tests {
         assert!(ss.contains(S::COMPUTE_SHADER) && sa.contains(A::SHADER_WRITE));
         assert!(ds.contains(S::FRAGMENT_SHADER) && da.contains(A::SHADER_READ | A::SHADER_WRITE));
         // COMMON and unknown bits are the full barrier.
-        let (ss, ..) = Tracker::dependency(&[t(state::COMMON, state::COPY_SOURCE)]).unwrap();
+        let (ss, ..) = dep_off(&[t(state::COMMON, state::COPY_SOURCE)]).unwrap();
         assert_eq!(ss, S::ALL_COMMANDS);
-        let (ss, ..) = Tracker::dependency(&[t(state::STREAM_OUT, state::COPY_SOURCE)]).unwrap();
+        let (ss, ..) = dep_off(&[t(state::STREAM_OUT, state::COPY_SOURCE)]).unwrap();
         assert_eq!(ss, S::ALL_COMMANDS);
     }
 
