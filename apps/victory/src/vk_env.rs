@@ -199,6 +199,11 @@ pub fn compat(get: Get, series_s_flag: bool) -> Vec<(&'static str, String, &'sta
                 "1",
                 "bench run: a lost device ends the run",
             ),
+            (
+                "VICTORY_PREWARM",
+                "0",
+                "bench run: the kit warms shaders itself",
+            ),
         ] {
             if unset(k) {
                 out.push((k, v.to_owned(), why));
@@ -440,6 +445,7 @@ mod tests {
                 Some("1"),
                 "{k}"
             );
+            assert_eq!(has(&asked, "VICTORY_PREWARM").as_deref(), Some("0"), "{k}");
             // Ray tracing is on (unset is on): no stand-in light.
             assert_eq!(has(&asked, "VICTORY_AMBIENT"), None, "{k}");
         }
@@ -449,6 +455,7 @@ mod tests {
             "VICTORY_STATS",
             "VICTORY_MNK",
             "VICTORY_VK_EXIT_ON_LOST",
+            "VICTORY_PREWARM",
             "VICTORY_AMBIENT",
         ] {
             assert_eq!(has(&asked, k), None, "{k}");
@@ -463,6 +470,7 @@ mod tests {
                 ("VICTORY_STATS", "3"),
                 ("VICTORY_MNK", "1"),
                 ("VICTORY_VK_EXIT_ON_LOST", "0"),
+                ("VICTORY_PREWARM", "compute"),
                 ("VICTORY_VK_HW_RT", "0"),
                 ("VICTORY_AMBIENT", "floor:0.3"),
             ],
