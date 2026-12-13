@@ -444,7 +444,12 @@ pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
     // unordered access is made in the D3D12 path's stand-in (`STAND_INS`:
     // 86/115 -> 28 RGBA8, 67 -> 10 RGBA16F); its views name it too
     // (`vkdesc::view_dxgi`). `VICTORY_VK_STAND_INS=0`: off.
-    if flags & 4 != 0 && matches!(dxgi, 86 | 115) && stand_ins_on() {
+    // Main 12-13 (run 2242: `id=2121`, a 2560x1440 B4G4R4A4 render target,
+    // flags 0xc00001, was A4R4G4B4 on vk, which NVIDIA cannot render to:
+    // 7,473 draws and 989 clears skipped as `UnrenderableTarget`): the
+    // render-target bit (1) takes the stand-in too, as the comment above
+    // always said. R9G9B9E5 (67) keeps its own format here.
+    if flags & 5 != 0 && matches!(dxgi, 86 | 115) && stand_ins_on() {
         return 28;
     }
     if flags & 2 == 0 || !on {

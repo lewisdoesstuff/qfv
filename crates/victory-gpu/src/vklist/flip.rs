@@ -392,11 +392,45 @@ fn table_log_takes(dispatch: bool) -> bool {
 /// A draw into `targets`: logged by the r1l picture log if one of them is
 /// the texture the last present showed (24 a frame), or (r1n, run 1128: the
 /// scene target t1703 was black) any other draw (another 24 a frame).
+/// Main 12-13 (run 2242: the G-buffer t2198/t2200-t2203 is exact zero on
+/// the wet shoreline): any draw into a texture named in
+/// `VICTORY_VK_WRITERS_OF` (engine texture ids, comma separated) is logged
+/// too, with its shaders and tables (the first 64 a capture frame).
 pub(crate) fn draw_log_wanted(targets: &[Target]) -> bool {
+    let watched = writers_of();
+    if !watched.is_empty() && targets.iter().any(|t| watched.contains(&t.id)) {
+        return writers_log_takes();
+    }
     if targets.iter().any(|t| was_presented(t.id)) {
         return table_log_takes(false);
     }
     other_draw_log_takes()
+}
+
+/// The texture ids of `VICTORY_VK_WRITERS_OF` (none when unset).
+fn writers_of() -> &'static [u64] {
+    static W: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        std::env::var("VICTORY_VK_WRITERS_OF")
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// `(frame, draws logged)` of the `VICTORY_VK_WRITERS_OF` log.
+static WRITER_DRAWS: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+fn writers_log_takes() -> bool {
+    let frame = crate::frame::current();
+    if !crate::capture::wanted(frame) {
+        return false;
+    }
+    let mut g = WRITER_DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != frame {
+        *g = (frame, 0);
+    }
+    g.1 += 1;
+    g.1 <= 64
 }
 
 /// `(frame, other draws logged)` of the r1n picture log.

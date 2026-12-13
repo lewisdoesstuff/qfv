@@ -1456,6 +1456,60 @@ fn usage_bits_come_from_the_resource_flags() {
     assert!(td.source.is_none(), "a depth texture has no source");
 }
 
+/// Main 12-13 (run 2242: `id=2121`, a 2560x1440 B4G4R4A4 render target,
+/// flags 0xc00001, skipped as unrenderable A4R4G4B4): a 16-bit colour
+/// texture the card renders to or writes as unordered access is made in the
+/// RGBA8 stand-in, and its views (render target views among them) name it; a
+/// sampled-only one keeps its own format. (Default environment: stand-ins on.)
+#[test]
+fn sixteen_bit_colour_targets_are_made_rgba8() {
+    use vk::ImageUsageFlags as U;
+    assert_eq!(image_dxgi(1, 115), 28, "B4G4R4A4 render target");
+    assert_eq!(image_dxgi(0xc0_0001, 115), 28, "run 2242's id=2121 flags");
+    assert_eq!(image_dxgi(1, 86), 28, "B5G5R5A1 render target");
+    assert_eq!(
+        image_dxgi(4, 86),
+        28,
+        "B5G5R5A1 unordered access (run 1231)"
+    );
+    assert_eq!(image_dxgi(1 | 4, 115), 28);
+    assert_eq!(image_dxgi(0, 115), 115, "sampled only: stays 16-bit");
+    assert_eq!(image_dxgi(0, 86), 86, "sampled only: stays 16-bit");
+    assert_eq!(image_dxgi(8, 115), 115, "deny-shader-resource alone");
+    // R9G9B9E5 keeps its own format (its R32_UINT views and DLSS).
+    assert_eq!(image_dxgi(1, 67), 67);
+    assert_eq!(image_dxgi(4, 67), 67);
+    // Depth is unchanged.
+    assert_eq!(image_dxgi(2, 39), 40);
+    assert_eq!(image_dxgi(1, RGBA8), RGBA8);
+    // Views of the stand-in (render target views through `target_view`).
+    assert_eq!(crate::vkdesc::view_dxgi(28, 115), 28);
+    assert_eq!(crate::vkdesc::view_dxgi(28, 86), 28);
+    assert_eq!(
+        crate::vkdesc::view_dxgi(28, 0),
+        28,
+        "no format: the image's"
+    );
+    assert_eq!(crate::vkdesc::view_dxgi(28, 28), 28);
+    assert_eq!(crate::vkdesc::view_dxgi(115, 115), 115, "no stand-in");
+    // Through the conversion: a colour attachment, nothing uploaded (the
+    // title's memory has 2-byte texels, the image 4).
+    let rt = Desc {
+        flags: 0xc0_0001,
+        ..plain(256, 128, 115, 1)
+    };
+    let (td, why) = texture_desc(&rt, A).unwrap();
+    assert_eq!(td.dxgi, 28);
+    assert!(td.usage.contains(U::COLOR_ATTACHMENT | U::SAMPLED));
+    assert!(!td.usage.contains(U::STORAGE));
+    assert!(td.source.is_none(), "a stand-in has no source");
+    assert!(why.is_some());
+    let sampled = plain(256, 128, 115, 1);
+    let (td, _) = texture_desc(&sampled, A).unwrap();
+    assert_eq!(td.dxgi, 115);
+    assert_eq!(td.usage, U::SAMPLED);
+}
+
 // ---- ids ----
 
 #[test]

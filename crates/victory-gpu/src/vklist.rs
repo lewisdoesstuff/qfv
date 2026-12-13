@@ -3081,7 +3081,10 @@ impl Side {
             }
             if victory_vk::list::chain_trace::on() {
                 victory_vk::list::chain_trace::note(|| {
-                    let h: Vec<String> = shaders.iter().map(|s| s.hash.to_string()[..8].to_string()).collect();
+                    let h: Vec<String> = shaders
+                        .iter()
+                        .map(|s| s.hash.to_string()[..8].to_string())
+                        .collect();
                     format!("draw {}", h.join("+"))
                 });
             }
@@ -4259,8 +4262,9 @@ fn renderable(b: &Backend, format: vk::Format, depth: bool) -> bool {
 
 /// The texture of `resource` (made at its first use, P2b) and a view of the
 /// slice `words` describe (none: the whole texture in its own format).
-/// The view's format is the title's, through `pc_format`: the one the image
-/// was made with (`vk_tex::texture_desc`; no stand-in).
+/// The view's format is the title's, through `pc_format` and
+/// `vkdesc::view_dxgi`: the one the image was made with
+/// (`vk_tex::texture_desc`, the RGBA8 stand-in of a 16-bit colour target).
 /// r1w (runs 1148/1149: a depth clear's breadcrumb named an image the depth
 /// log never had): each depth target's image the first time it is cleared
 /// or drawn to (the first 512 images), so a breadcrumb's image is found by
@@ -4315,11 +4319,9 @@ fn target_view(
     let own =
         crate::vk_tex::image_dxgi(plain.flags, victory_decode::format::pc_format(plain.format));
     let w = words.unwrap_or([own, if depth { 3 } else { 4 }, 0, 0, 0, 0]);
-    let dxgi = if w[0] == 0 {
-        own
-    } else {
-        victory_decode::format::pc_format(w[0])
-    };
+    // Main 12-13: a view of a 16-bit colour target names the RGBA8 stand-in
+    // its image was made in (`vk_tex::image_dxgi`), as shader views do.
+    let dxgi = crate::vkdesc::view_dxgi(own, w[0]);
     let info = victory_vk::fmt::from_dxgi(dxgi).ok_or(TargetErr::Format)?;
     if !renderable(b, info.vk, depth) {
         static LOGGED: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
@@ -5810,7 +5812,11 @@ fn say_constants(roots: &[Root], t: &crate::pipeline::Translated, label: &str) {
         if LINES.fetch_add(1, Relaxed) >= 40_000 {
             return;
         }
-        let want = if size == 0 { 384 } else { (size as usize).min(384) };
+        let want = if size == 0 {
+            384
+        } else {
+            (size as usize).min(384)
+        };
         let mut buf = vec![0u8; want];
         let mut got = 0usize;
         // SAFETY: a read of our own process into a local buffer; a bad
