@@ -1061,6 +1061,8 @@ impl Side {
             return;
         };
         outside_pass(b, rec);
+        // Recorded on the recorder's command buffer behind its back.
+        rec.note_cb_write();
         let cb = rec.cb();
         match h {
             Some(h) => {

@@ -799,6 +799,10 @@ fn maybe_log_submit_sub() {
             let ch = crate::list::CLAMP_DIAG[0].swap(0, Ordering::Relaxed);
             let ci = crate::list::CLAMP_DIAG[1].swap(0, Ordering::Relaxed);
             let cd = crate::list::CLAMP_DIAG[2].swap(0, Ordering::Relaxed);
+            let cpart = crate::list::CLAMP_DIAG[crate::list::CD_PART].swap(0, Ordering::Relaxed);
+            let csplit = crate::list::CLAMP_DIAG[crate::list::CD_SPLITS].swap(0, Ordering::Relaxed);
+            let cbatch =
+                crate::list::CLAMP_DIAG[crate::list::CD_PART_BATCHES].swap(0, Ordering::Relaxed);
             let pm: [u64; 3] = std::array::from_fn(|i| pump_mem::COUNTS[i].load(Ordering::Relaxed));
             tracing::info!(
                 pump_mem = %format_args!(
@@ -818,7 +822,10 @@ fn maybe_log_submit_sub() {
                 pres_khr_ms = %format_args!("{pk:.0}"),
                 present_handoff_ms = %format_args!("{ph:.0}"),
                 pres_gpu = %format_args!("waited={pg}/{pc} pending={pb} gap={pgap}"),
-                clamps = %format_args!("hoisted={ch} inline={ci} direct={cd}"),
+                clamps = %format_args!(
+                    "hoisted={ch} inline={ci} direct={cd} part={cpart} part_splits={csplit} part_batches={cbatch} part_on={}",
+                    crate::list::part_clamps_on()
+                ),
                 present_wait_ms = %format_args!("{pw:.0}"),
                 bg_wait_ms = %format_args!("{w:.0}"),
                 // Per queue g/c/t: vkQueueSubmit2 calls, infos, command
@@ -2138,10 +2145,10 @@ impl Shared {
                 c.push(vk::CommandBufferSubmitInfo::default().command_buffer(extra[i]));
             }
             if let Work::Segment { list, seg } = p.item.work {
-                c.push(
-                    vk::CommandBufferSubmitInfo::default()
-                        .command_buffer(st.lists[&list].rec.rec().segments[seg].cb),
-                );
+                // Wave 37: a segment's parts and their batched clamps.
+                for &cb in st.lists[&list].rec.rec().segments[seg].cbs() {
+                    c.push(vk::CommandBufferSubmitInfo::default().command_buffer(cb));
+                }
             }
             waits.push(w);
             cbs.push(c);
@@ -3818,7 +3825,12 @@ mod tests {
                     );
                 }
                 end(d, cb).unwrap();
-                segments.push(crate::list::Segment { cb, wait, writes });
+                segments.push(crate::list::Segment {
+                    cb,
+                    wait,
+                    writes,
+                    run: Vec::new(),
+                });
             }
             Recorded {
                 segments,

@@ -10,6 +10,11 @@
 //!   or the count (the recorder saw no dispatch, copy or clear before the
 //!   call) → batched with the list's other hoisted entries, run by submit
 //!   just before the list's first segment;
+//! - **part** (Wave 37): not hoistable, but nothing in the call's own part
+//!   (command buffer) before it writes buffer memory. The recorder starts a
+//!   new part before a render pass that follows writes, so a pass's calls
+//!   are clamped in one batch that runs just before that part, behind an
+//!   `ALL_COMMANDS` barrier: no pass break (run 2327: 432k a 10 s inline);
 //! - **inline**: an earlier dispatch, copy or clear in the list may write
 //!   them (run 732 hung when hoisting crossed a writer) → a clamp dispatch
 //!   plus a compute → indirect barrier right before the call.
@@ -84,6 +89,10 @@ pub enum ClampAt {
     Hoisted,
     /// Right before the call, after the writers before it.
     Inline,
+    /// Wave 37: batched just before part `n` of the list (its `n`th command
+    /// buffer, counted over every segment), where nothing in that part
+    /// before the call writes buffer memory (`Recorder::indirect`).
+    Part(u32),
 }
 
 /// One indirect call's arguments to clamp.

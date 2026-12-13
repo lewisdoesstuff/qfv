@@ -1017,11 +1017,30 @@ fn depth24(d: &ash::Device) -> Option<&'static Depth24> {
 /// A finished segment.
 #[derive(Debug)]
 pub struct Segment {
+    /// The segment's first part (its only command buffer when `run` is
+    /// empty).
     pub cb: vk::CommandBuffer,
     /// The wait before this segment (none for the first).
     pub wait: Option<ValueWait>,
     /// Value writes recorded in this segment, in order.
     pub writes: Vec<ValueWrite>,
+    /// Wave 37: every command buffer of the segment in submission order,
+    /// when it has more than `cb`: its parts (`cb` and the ones the recorder
+    /// began before a render pass, [`indirect::ClampAt::Part`]), each after
+    /// the command buffer of its batched clamp if it has one. Empty: `cb`
+    /// alone.
+    pub run: Vec<vk::CommandBuffer>,
+}
+
+impl Segment {
+    /// The command buffers to submit for this segment, in order.
+    pub fn cbs(&self) -> &[vk::CommandBuffer] {
+        if self.run.is_empty() {
+            std::slice::from_ref(&self.cb)
+        } else {
+            &self.run
+        }
+    }
 }
 
 /// Query slots per timestamp pool of an arena.
@@ -2222,7 +2241,8 @@ impl CmdArenaPool {
 pub struct Recorded {
     pub segments: Vec<Segment>,
     /// Every indirect call's clamp, in call order (inline ones are already
-    /// recorded in place; the hoisted ones are also in `hoisted`).
+    /// recorded in place; the hoisted ones are also in `hoisted`, and a
+    /// part's are in its batch's command buffer in the segment's `run`).
     pub clamps: Vec<ClampEntry>,
     /// The hoisted clamps' table, which submit runs just before the list's
     /// first segment (`ClampProgram::record_batch`); `None` when there are none.
@@ -2272,6 +2292,77 @@ pub struct HoistedClamps {
     pub table: vk::DeviceAddress,
     pub rows: u32,
     pub most: u32,
+}
+
+/// Wave 37: one part's batched clamp on `cb` (its own command buffer, run
+/// just before the part): every earlier write on the queue (the parts before
+/// it included) before the clamp reads, then `record_batch`, which ends with
+/// the clamp → indirect barrier. As an inline clamp's barriers, without the
+/// pass break.
+fn record_part_clamps(
+    d: &ash::Device,
+    clamp: &indirect::ClampProgram,
+    cb: vk::CommandBuffer,
+    h: HoistedClamps,
+) {
+    let mb = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+    // SAFETY: `cb` is recording, outside a pass.
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+    clamp.record_batch(d, cb, h.table, h.rows, h.most);
+}
+
+/// Wave 37: the batches of a list's [`indirect::ClampAt::Part`] clamps, as
+/// `(part, first row, rows, most)` in call order, their rows numbered from
+/// `first_row` in the clamp table (after the hoisted ones). Parts begin in
+/// call order, so a part's calls are consecutive.
+fn part_batches(clamps: &[ClampEntry], first_row: u32) -> Vec<(u32, u32, u32, u32)> {
+    let mut batches: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut row = first_row;
+    for e in clamps {
+        let indirect::ClampAt::Part(p) = e.at else {
+            continue;
+        };
+        match batches.last_mut() {
+            Some(b) if b.0 == p => {
+                b.2 += 1;
+                b.3 = b.3.max(e.max_count);
+            }
+            _ => {
+                debug_assert!(batches.last().is_none_or(|b| b.0 < p), "parts out of order");
+                batches.push((p, row, 1, e.max_count));
+            }
+        }
+        row += 1;
+    }
+    batches
+}
+
+/// Wave 37: each of `segs` segments' [`Segment::run`] from the list's parts
+/// (`(segment, command buffer)` in order) and the batched clamp's command
+/// buffer before each part (`before[part]`): empty for a segment of one part
+/// with no batch, else its parts in order, each after its batch.
+fn segment_runs(
+    parts: &[(usize, vk::CommandBuffer)],
+    before: &[Option<vk::CommandBuffer>],
+    segs: usize,
+) -> Vec<Vec<vk::CommandBuffer>> {
+    let mut runs = vec![Vec::new(); segs];
+    let mut at = 0;
+    for (i, run) in runs.iter_mut().enumerate() {
+        let end = at + parts[at..].iter().take_while(|p| p.0 == i).count();
+        if end - at > 1 || before[at..end].iter().any(Option::is_some) {
+            for (p, &(_, cb)) in parts.iter().enumerate().take(end).skip(at) {
+                run.extend(before[p]);
+                run.push(cb);
+            }
+        }
+        at = end;
+    }
+    runs
 }
 
 /// Dirty bits of the shadowed dynamic state (what the next draw must emit).
@@ -2365,12 +2456,33 @@ impl Default for StageArgs {
 
 /// The set-2 record a bind point's draws and dispatches read (D3): where it
 /// is in the arena's rings, and the (address, range) of each binding it holds.
-/// Wave 27+28: 10 s counters `[hoisted, inline, direct]` for `Recorder::indirect*`.
-pub(crate) static CLAMP_DIAG: [std::sync::atomic::AtomicU64; 3] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+/// Wave 27+28: 10 s counters `[hoisted, inline, direct]` for
+/// `Recorder::indirect*`; Wave 37 adds `[part, splits, part batches]`: calls
+/// clamped before their part, parts begun before a render pass, and the
+/// batched clamps run before parts.
+pub(crate) static CLAMP_DIAG: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) const CD_PART: usize = 3;
+pub(crate) const CD_SPLITS: usize = 4;
+pub(crate) const CD_PART_BATCHES: usize = 5;
+
+/// Wave 37: an indirect call whose clamp can't be hoisted is clamped in a
+/// batch before its own part when nothing earlier in the part writes buffer
+/// memory, and a new part (command buffer) begins before a render pass that
+/// follows such writes ([`Recorder::indirect`]); on unless
+/// `VICTORY_VK_PART_CLAMPS=0` (every such clamp inline, as before).
+#[inline]
+pub fn part_clamps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_VK_PART_CLAMPS").as_deref() != Ok("0");
+        tracing::info!(
+            on,
+            "vk VICTORY_VK_PART_CLAMPS (indirect clamps batched before their part)"
+        );
+        on
+    })
+}
 
 /// Wave 26: do not treat image-only ops (clears, image copies, resolves,
 /// timestamps) or mesh draws as potential indirect-argument buffer writers,
@@ -2411,6 +2523,12 @@ impl WrittenPages {
             bits: [0; 16],
             all: false,
         }
+    }
+
+    /// No write declared yet.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.all && self.bits.iter().all(|&b| b == 0)
     }
 
     #[inline]
@@ -2949,6 +3067,22 @@ pub struct Recorder {
     /// `may_write`; an indirect call stays hoisted unless its args or count
     /// pages may be among these.
     written: WrittenPages,
+    /// Wave 37 ([`part_clamps_on`]): the command buffers closed so far
+    /// (parts, in order: a part's id is its index), each with the index of
+    /// its segment; `cb` is part `parts.len()`. A part ends at a segment's
+    /// end or where [`Self::ensure_pass`] begins a new one.
+    parts: Vec<(usize, vk::CommandBuffer)>,
+    /// Something recorded in `cb` (outside the open pass) may write buffer
+    /// memory: a dispatch, a buffer copy, a value write, a timestamp, the
+    /// frontend's own commands, or a draw that writes storage in a pass
+    /// that has ended. An indirect call's clamp can then not run before the
+    /// part ([`indirect::ClampAt::Part`]).
+    part_dirty: bool,
+    /// A draw in the open pass writes storage: `part_dirty` once it ends.
+    /// It does not hold back the pass's own indirect calls: a write in a pass
+    /// that feeds an indirect call in the same pass needs a title barrier
+    /// between them, which ends the pass.
+    pass_dirty: bool,
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
     named_weak: Vec<victory_mem::Range>,
@@ -3337,6 +3471,9 @@ impl Recorder {
             // `ExecuteCommandLists` boundaries on the console).
             shader_dirty: crate::sync::LIST_START_DIRTY,
             written: WrittenPages::new(),
+            parts: Vec::new(),
+            part_dirty: false,
+            pass_dirty: false,
             gpu_writes: Vec::new(),
             named: Vec::new(),
             named_weak: Vec::new(),
@@ -3466,6 +3603,13 @@ impl Recorder {
         self.may_write = true;
     }
 
+    /// The frontend records a buffer write of its own on [`Self::cb`] (a
+    /// query resolve, outside a pass): later indirect calls of this part
+    /// can't have their clamps batched before it (Wave 37).
+    pub fn note_cb_write(&mut self) {
+        self.part_dirty = true;
+    }
+
     /// Whether no declared GPU write so far may touch `r` (title range): an
     /// indirect call reading `r` can have its clamp hoisted (false negatives
     /// only cost an inline clamp).
@@ -3509,6 +3653,8 @@ impl Recorder {
             unsafe { self.dev.cmd_end_rendering(self.cb) };
             chain_trace::note(|| format!("pass end ({why:?}) work={}", self.pass_work));
             self.pass_open = false;
+            // Wave 37: the pass's storage writes come before what follows.
+            self.part_dirty |= std::mem::take(&mut self.pass_dirty);
             DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
             PASS_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
             if self.pass_work == 0 {
@@ -3840,6 +3986,9 @@ impl Recorder {
             return;
         }
         let loads = self.take_load_clears();
+        if self.split_due() {
+            self.split_part();
+        }
         self.emit_barrier();
         self.stages.gfx = true;
         let (area, layers) = begin_rendering(
@@ -3859,6 +4008,54 @@ impl Recorder {
         self.pass_open = true;
         self.pass_area = area;
         self.pass_layers = layers;
+    }
+
+    /// Wave 37: the pass about to begin goes into a new part, so that its
+    /// indirect calls' clamps can run in one batch before it: something in
+    /// `cb` may have written buffer memory (or value writes are queued), the
+    /// list's clamps are no longer hoisted, and no query is open (a query
+    /// begins and ends in one command buffer).
+    #[inline]
+    fn split_due(&self) -> bool {
+        (self.part_dirty || !self.deferred_values.is_empty())
+            && (self.may_write || !self.written.is_empty())
+            && self.open_queries == 0
+            && part_clamps_on()
+    }
+
+    /// Wave 37: ends `cb` (outside a pass) and continues the segment in a
+    /// new command buffer, behind no wait and with no state emitted (as
+    /// [`Self::open_segment`]). The queued value writes and the pending
+    /// barrier are recorded at the end of the old part first, so a batched
+    /// clamp before the new part sees them. Nothing changes if no command
+    /// buffer can be had (the calls' clamps are then inline).
+    fn split_part(&mut self) {
+        debug_assert!(!self.pass_open, "a part split with a pass open");
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        let Ok(next) = arena
+            .next_cb(&self.dev)
+            .and_then(|cb| begin_cb(&self.dev, cb).map(|()| cb))
+        else {
+            return;
+        };
+        self.flush_values(FlushWhy::Other);
+        self.emit_barrier();
+        self.card_mark(card_time::END);
+        // SAFETY: `cb` is recording and no pass is open.
+        if let Err(r) = unsafe { self.dev.end_command_buffer(self.cb) } {
+            self.fail = Some(Error::vk("vkEndCommandBuffer", r));
+        }
+        chain_trace::note(|| format!("part split cb={:?} -> {next:?}", self.cb));
+        self.parts.push((self.segments.len(), self.cb));
+        self.cb = next;
+        self.stages = StageTrack::START;
+        self.st.reemit_all();
+        self.part_dirty = false;
+        self.pass_dirty = false;
+        self.card_mark(card_time::OWN);
+        CLAMP_DIAG[CD_SPLITS].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Wave 19A: the deferred clears the pass about to begin over the
@@ -4436,6 +4633,7 @@ impl Recorder {
         self.pass_work += 1;
         if p.uav_writes {
             self.shader_dirty |= crate::sync::DIRTY_GFX_UAV;
+            self.pass_dirty = true;
         }
         self.w30_call(GFX);
         true
@@ -4469,6 +4667,7 @@ impl Recorder {
         }
         self.push_block(CMP, &p);
         self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
+        self.part_dirty = true;
         #[cfg(test)]
         self.fence_log.push(FenceEv::Dispatch);
         self.w30_call(CMP);
@@ -4991,6 +5190,16 @@ impl Recorder {
     /// 5. **Hoisted:** the entry's row goes into the arena's host-visible
     ///    clamp table at `finish`, as [`Recorded::hoisted`] (the table grows
     ///    as needed, like the rings, and is reset at checkout).
+    ///
+    ///    **Part** (Wave 37, [`part_clamps_on`]), in place of inline when
+    ///    nothing recorded in the call's part (command buffer) before it may
+    ///    write buffer memory (`part_dirty`; storage writes of draws in the
+    ///    open pass don't count): the row goes into the table too, in the
+    ///    part's batch, which `finish` records in a command buffer of its own
+    ///    that the segment's `run` puts just before the part. A draw's pass
+    ///    is begun first: a pass after such writes begins a new part
+    ///    ([`Self::ensure_pass`]), so its calls are batched with no pass
+    ///    break.
     /// 6. The call reads the slot: count at `+0`, records at
     ///    `+ RING_HEADER`.
     ///    - `Draw`: `vkCmdDrawIndirectCount`, after `flush_graphics(false)`.
@@ -5159,14 +5368,31 @@ impl Recorder {
                 return;
             }
         };
-        let inline = self.may_write || (hoist_ranges_on() && !range_clear);
-        let at = if inline {
-            CLAMP_DIAG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            indirect::ClampAt::Inline
+        let hoisted = !self.may_write && !(hoist_ranges_on() && !range_clear);
+        let parts = part_clamps_on();
+        // Wave 37: a draw's pass begins here, as its `flush_graphics` below
+        // would begin it, so the part it runs in is known (a pass after
+        // writes begins a new part).
+        if !hoisted
+            && parts
+            && !matches!(kind, Indirect::Dispatch | Indirect::DispatchSingle)
+            && !self.pass_open
+            && self.st.pipeline[GFX].is_some()
+            && !(self.compute_list && self.compute_only)
+        {
+            self.ensure_pass();
+            if self.fail.is_some() {
+                return;
+            }
+        }
+        let (at, diag) = if hoisted {
+            (indirect::ClampAt::Hoisted, 0)
+        } else if parts && !self.part_dirty {
+            (indirect::ClampAt::Part(self.parts.len() as u32), CD_PART)
         } else {
-            CLAMP_DIAG[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            indirect::ClampAt::Hoisted
+            (indirect::ClampAt::Inline, 1)
         };
+        CLAMP_DIAG[diag].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let entry = ClampEntry {
             kind,
             args,
@@ -5286,6 +5512,7 @@ impl Recorder {
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
         live!(self);
         self.may_write = true;
+        self.part_dirty = true;
         self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::CopyBuffer, dst.1);
@@ -5368,6 +5595,7 @@ impl Recorder {
             return;
         }
         self.may_write = true;
+        self.part_dirty = true;
         self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.crumb_op(crate::sync::CrumbOp::ImageToBuffer, 0);
@@ -5827,6 +6055,7 @@ impl Recorder {
             return false;
         };
         self.may_write = true;
+        self.part_dirty = true;
         self.end_pass(PassEnd::Copy);
         self.flush_barrier();
         self.seg_work += 1;
@@ -6134,6 +6363,7 @@ impl Recorder {
         self.flush_values(FlushWhy::Other);
         DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
         self.may_write = true;
+        self.part_dirty = true;
         self.end_pass(PassEnd::Value);
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         // The store comes after the work before it, and orders against the
@@ -6208,6 +6438,7 @@ impl Recorder {
             }
             return;
         }
+        self.part_dirty = true;
         self.end_pass(PassEnd::Value);
         self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         use vk::AccessFlags2 as A;
@@ -6268,6 +6499,7 @@ impl Recorder {
             }
         }
         self.end_pass(PassEnd::Value);
+        self.part_dirty = true;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -6346,6 +6578,7 @@ impl Recorder {
         self.may_write = true;
         self.flush_values(FlushWhy::Other);
         self.end_pass(PassEnd::External);
+        self.part_dirty = true;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -6402,6 +6635,8 @@ impl Recorder {
             self.may_write = true;
         }
         self.end_pass(PassEnd::Timestamp);
+        // The query result is copied into a buffer.
+        self.part_dirty = true;
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
@@ -6480,10 +6715,21 @@ impl Recorder {
         // SAFETY: `cb` is recording and no pass is open.
         let ended = unsafe { self.dev.end_command_buffer(self.cb) }
             .map_err(|r| Error::vk("vkEndCommandBuffer", r));
+        let seg = self.segments.len();
+        self.parts.push((seg, self.cb));
+        // The segment's first part (`finish` lists the others in `run`).
+        let first = self
+            .parts
+            .iter()
+            .rev()
+            .take_while(|p| p.0 == seg)
+            .last()
+            .map_or(self.cb, |p| p.1);
         self.segments.push(Segment {
-            cb: self.cb,
+            cb: first,
             wait: self.wait.take(),
             writes: std::mem::take(&mut self.writes),
+            run: Vec::new(),
         });
         ended
     }
@@ -6501,6 +6747,8 @@ impl Recorder {
         self.stages = StageTrack::START;
         self.st.reemit_all();
         self.seg_work = 0;
+        self.part_dirty = false;
+        self.pass_dirty = false;
         self.card_mark(card_time::OWN);
         Ok(())
     }
@@ -6564,34 +6812,71 @@ impl Recorder {
         coalesce_pages(&mut named);
         let mut named_weak = std::mem::take(&mut self.named_weak);
         coalesce_pages(&mut named_weak);
-        // The hoisted clamps' rows go into the arena's table, in call order.
-        let rows: Vec<indirect::ClampRow> = self
+        // The hoisted clamps' rows go into the arena's table, in call order,
+        // then (Wave 37) each part's batch, its rows in call order.
+        let mut rows: Vec<indirect::ClampRow> = Vec::new();
+        let mut most = 0;
+        for e in self
             .clamps
             .iter()
             .filter(|e| e.at == indirect::ClampAt::Hoisted)
-            .map(ClampEntry::row)
-            .collect();
-        let most = self
-            .clamps
-            .iter()
-            .filter(|e| e.at == indirect::ClampAt::Hoisted)
-            .map(|e| e.max_count)
-            .max()
-            .unwrap_or(0);
-        let hoisted = if rows.is_empty() {
-            None
-        } else {
+        {
+            rows.push(e.row());
+            most = most.max(e.max_count);
+        }
+        let hoisted_rows = rows.len() as u32;
+        let batches = part_batches(&self.clamps, hoisted_rows);
+        rows.extend(
+            self.clamps
+                .iter()
+                .filter(|e| matches!(e.at, indirect::ClampAt::Part(_)))
+                .map(ClampEntry::row),
+        );
+        let mut hoisted = None;
+        // Per part: the command buffer of its batched clamp, if it has one.
+        let mut before: Vec<Option<vk::CommandBuffer>> = vec![None; self.parts.len()];
+        if !rows.is_empty() {
             let dev = self.dev_ref.get();
             let arena = self
                 .arena
                 .as_mut()
                 .ok_or_else(|| Error::Other("recorder already finished".into()))?;
-            Some(HoistedClamps {
-                table: arena.write_table(dev, &rows)?,
-                rows: rows.len() as u32,
-                most,
-            })
-        };
+            let table = arena.write_table(dev, &rows)?;
+            if hoisted_rows > 0 {
+                hoisted = Some(HoistedClamps {
+                    table,
+                    rows: hoisted_rows,
+                    most,
+                });
+            }
+            if !batches.is_empty() {
+                let clamp = self.pool.clamp(dev)?;
+                for &(part, first, n, most) in &batches {
+                    let cb = arena.next_cb(&self.dev)?;
+                    begin_cb(&self.dev, cb)?;
+                    record_part_clamps(
+                        &self.dev,
+                        clamp,
+                        cb,
+                        HoistedClamps {
+                            table: table
+                                + u64::from(first) * size_of::<indirect::ClampRow>() as u64,
+                            rows: n,
+                            most,
+                        },
+                    );
+                    // SAFETY: recording, no pass open.
+                    unsafe { self.dev.end_command_buffer(cb) }
+                        .map_err(|r| Error::vk("vkEndCommandBuffer", r))?;
+                    before[part as usize] = Some(cb);
+                    CLAMP_DIAG[CD_PART_BATCHES].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let runs = segment_runs(&self.parts, &before, self.segments.len());
+        for (seg, run) in self.segments.iter_mut().zip(runs) {
+            seg.run = run;
+        }
         let mut arena = self
             .arena
             .take()
@@ -7059,7 +7344,8 @@ mod tests {
             let cbs: Vec<_> = r
                 .segments
                 .iter()
-                .map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.cb))
+                .flat_map(|s| s.cbs())
+                .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb))
                 .collect();
             // SAFETY: recorded, ended command buffers of ours; waited below.
             unsafe {
@@ -7897,12 +8183,16 @@ mod tests {
         let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
         assert_eq!(
             at,
-            vec![indirect::ClampAt::Hoisted, indirect::ClampAt::Inline],
-            "a wait_value orders the list after other work: inline after it"
+            vec![indirect::ClampAt::Hoisted, indirect::ClampAt::Part(1)],
+            "a wait_value orders the list after other work: not hoisted after it, \
+             but batched before its segment (Wave 37), behind the wait"
         );
         assert_ne!(rec.clamps[0].ring, rec.clamps[1].ring, "a slot per call");
         let h = rec.hoisted.expect("one hoisted clamp");
         assert_eq!((h.rows, h.most), (1, 1));
+        assert!(rec.segments[0].run.is_empty());
+        assert_eq!(rec.segments[1].run.len(), 2, "the batch, then the part");
+        assert_eq!(rec.segments[1].run[1], rec.segments[1].cb);
         run_clamped(&w, dev, rec);
         // z clamped to 65,535: 2 x 65,535 groups, twice.
         assert_eq!(counter(), 4 * 65_535);
@@ -7964,10 +8254,11 @@ mod tests {
     }
 
     #[test]
-    fn vk_gpu_indirect_draw_count_hoisted_then_inline_after_a_copy() {
+    fn vk_gpu_indirect_draw_count_hoisted_then_part_after_a_copy() {
         // Draws: vkCmdDrawIndirectCount from the slot. The first (left half,
         // count 1 of 4) is hoisted: state setting and draws don't make a call
-        // inline. A copy then makes the second (right half) inline; the pass
+        // inline. A copy then makes the second (right half) not hoistable:
+        // its pass begins a new part, clamped before it (Wave 37); the pass
         // resumes with LOAD, so the left half stays drawn.
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
@@ -7995,10 +8286,11 @@ mod tests {
         let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
         assert_eq!(
             at,
-            vec![indirect::ClampAt::Hoisted, indirect::ClampAt::Inline],
-            "a draw before the call: still hoisted; a copy: inline"
+            vec![indirect::ClampAt::Hoisted, indirect::ClampAt::Part(1)],
+            "a draw before the call: still hoisted; a copy: batched before the next part"
         );
         assert_eq!(rec.hoisted.map(|h| (h.rows, h.most)), Some((1, 4)));
+        assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
         run_clamped(&w, dev, rec);
         let p = w.pixels(dev);
         for y in 0..H {
@@ -8009,6 +8301,154 @@ mod tests {
         dev.free(&args);
         w.end(dev);
         k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_part_clamps_batch_a_pass_after_a_copy_with_no_pass_break() {
+        // Wave 37 (run 2327: every mesh call after a write ended its pass,
+        // 432k pass breaks a 10 s). A clean list's call is hoisted, with no
+        // part split. Then a copy writes the draw record (the record's slot
+        // starts empty: a clamp that ran before the copy would draw
+        // nothing), and a pass holds three indirect draws: the pass begins a
+        // new part, the three clamps run in one batch before it, after the
+        // copy, and the pass is never ended for them.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "part-clamps");
+        let args = args_buffer(dev);
+        args.words()[..4].fill(0);
+        args.words()[16..20].copy_from_slice(&[3, 1, 0, 0]);
+
+        // 1. Nothing written: hoisted, one part.
+        let mut r = w.recorder(dev);
+        setup(&mut r, &w, 0);
+        r.indirect(Indirect::Draw, args.address + 64, 16, 1, None, true);
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Hoisted);
+        assert!(rec.segments[0].run.is_empty(), "no part split");
+        run_clamped(&w, dev, rec);
+
+        // 2. A copy, then a pass of three indirect draws.
+        let mut r = w.recorder(dev);
+        r.copy_buffer((args.buffer, 0), (args.buffer, 64), 16);
+        setup(&mut r, &w, 0);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        r.set_scissors(&[half((W / 2) as i32)]);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        let passes = r
+            .fence_log
+            .iter()
+            .filter(|e| matches!(e, FenceEv::Pass))
+            .count();
+        assert_eq!(passes, 1, "one pass: no break for the clamps");
+        let rec = r.finish().unwrap();
+        let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
+        assert_eq!(at, vec![indirect::ClampAt::Part(1); 3]);
+        assert_eq!(rec.hoisted, None);
+        assert_eq!(rec.segments.len(), 1);
+        let run = &rec.segments[0].run;
+        assert_eq!(
+            run.len(),
+            3,
+            "part 0 (the copy), the batch, part 1 (the pass)"
+        );
+        assert_eq!(run[0], rec.segments[0].cb);
+        run_clamped(&w, dev, rec);
+        let p = w.pixels(dev);
+        for y in 0..H {
+            for x in 0..W {
+                assert!(
+                    drawn(&p, x, y),
+                    "({x},{y}): the batch saw the copied record"
+                );
+            }
+        }
+        dev.free(&args);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_part_clamps_a_dispatch_after_a_dispatch_stays_inline() {
+        // Wave 37: an indirect dispatch (no pass) after a dispatch in its own
+        // part, whose args a declared write may touch: inline, as before.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "part-inline");
+        let count = counter_pipeline(&w);
+        let args = args_buffer(dev);
+        let cnt = args_buffer(dev);
+        args.words()[..3].copy_from_slice(&[2, 3, 1]);
+        let mut r = w.recorder(dev);
+        r.set_pipeline(&count);
+        r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
+        r.dispatch(1, 1, 1);
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None, false);
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Inline);
+        assert_eq!(rec.hoisted, None);
+        assert!(rec.segments[0].run.is_empty(), "no part split, no batch");
+        run_clamped(&w, dev, rec);
+        assert_eq!(cnt.words()[0], 1 + 2 * 3, "the dispatch, then 2x3 groups");
+        dev.free(&args);
+        dev.free(&cnt);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_part_batches_group_each_parts_calls() {
+        let e = |at, max_count| ClampEntry {
+            kind: Indirect::DispatchMesh,
+            args: 0x1000,
+            stride: 12,
+            max_count,
+            count_at: None,
+            at,
+            ring: 0x2000,
+        };
+        use indirect::ClampAt as A;
+        let clamps = [
+            e(A::Hoisted, 9),
+            e(A::Part(1), 3),
+            e(A::Part(1), 7),
+            e(A::Inline, 50),
+            e(A::Part(3), 2),
+        ];
+        // One hoisted row first: the part rows start at 1.
+        assert_eq!(
+            part_batches(&clamps, 1),
+            vec![(1, 1, 2, 7), (3, 3, 1, 2)],
+            "(part, first row, rows, most)"
+        );
+        assert!(part_batches(&clamps[..1], 1).is_empty());
+    }
+
+    #[test]
+    fn vk_cpu_segment_runs_put_each_batch_before_its_part() {
+        use ash::vk::Handle;
+        let cb = |n: u64| vk::CommandBuffer::from_raw(n);
+        // Segment 0: parts 0 and 1 (a batch before 1); segment 1: part 2
+        // alone, no batch; segment 2: part 3 alone, a batch before it.
+        let parts = [(0, cb(1)), (0, cb(2)), (1, cb(3)), (2, cb(4))];
+        let before = [None, Some(cb(10)), None, Some(cb(11))];
+        assert_eq!(
+            segment_runs(&parts, &before, 3),
+            vec![vec![cb(1), cb(10), cb(2)], vec![], vec![cb(11), cb(4)]]
+        );
+        // Two parts, no batch: both listed.
+        assert_eq!(
+            segment_runs(&parts[..2], &[None, None], 1),
+            vec![vec![cb(1), cb(2)]]
+        );
+        let seg = Segment {
+            cb: cb(3),
+            wait: None,
+            writes: Vec::new(),
+            run: Vec::new(),
+        };
+        assert_eq!(seg.cbs(), &[cb(3)]);
     }
 
     // ---- WP-21 (D3, main 12-02): bounded root views. ----
