@@ -537,6 +537,16 @@ fn skipped_query_visible() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_SKIPPED_QUERY_VISIBLE").as_deref() != Ok("0"))
 }
 
+/// Whether *every* occlusion query skips hardware measurement and resolves as
+/// visible (`VICTORY_VK_ALL_QUERIES_VISIBLE=1`, exact D3D12 parity; avoids the
+/// pass break and `VUID-vkCmdEndQuery-None-07007` when a title query spans a
+/// pass break).
+#[inline]
+fn all_queries_visible() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ALL_QUERIES_VISIBLE").as_deref() == Ok("1"))
+}
+
 #[inline]
 fn direct_indirect_draws() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -915,6 +925,10 @@ impl Side {
             bad(C::OutOfRange, "BeginQuery");
             return;
         }
+        if all_queries_visible() {
+            h.clear_ended(index);
+            return;
+        }
         if st.open.is_some() {
             bad(C::Nested, "BeginQuery inside an open query");
             if skipped_query_visible() {
@@ -942,6 +956,9 @@ impl Side {
         };
         match family(kind) {
             Some(Family::Occlusion) => {
+                if all_queries_visible() {
+                    return;
+                }
                 let Some(pool) = h.pool(kind) else {
                     bad(C::BadQuery, "EndQuery on a heap of another kind");
                     return;
@@ -1061,7 +1078,8 @@ impl Side {
                         let span = u64::from(n) * bytes;
                         match victory_decode::misc::resolved(kind).0 {
                             victory_decode::misc::Resolved::Value(v)
-                                if fam == Some(Family::Occlusion) && skipped_query_visible() =>
+                                if fam == Some(Family::Occlusion)
+                                    && (skipped_query_visible() || all_queries_visible()) =>
                             {
                                 visible(b, cb, r.buffer, to, span, v);
                             }
