@@ -110,6 +110,8 @@ mod diff_tests;
 pub mod dxc;
 #[cfg(all(test, windows))]
 mod geometry_tests;
+#[cfg(test)]
+mod group_all_tests;
 pub mod group_base;
 #[cfg(all(test, windows))]
 mod group_base_tests;

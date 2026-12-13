@@ -78,6 +78,9 @@ mod f16_native;
 pub(super) mod exchange;
 // Wave 13B (`VICTORY_SHADER_NAN_SCRUB=1`): NaN/Inf colours and float image stores as 0.
 pub(crate) mod nan_scrub;
+// The blocks every thread of a group of several console waves runs as often: where the split
+// form's own group barriers may go.
+pub(super) mod group_all;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -368,6 +371,11 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// A console wave run as two host waves in a group of several console waves: per IR block
+    /// whether every thread of the group runs it as often ([`group_all`]), where the group
+    /// barriers of this form may go; and the first block that got one elsewhere.
+    group_all: Option<Vec<bool>>,
+    parted_sync: Option<usize>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -516,7 +524,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
-fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -537,6 +545,23 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// [`lane_regions`], with the branches the wave takes together too (`wide`): whose waves of a
 /// group may still part there.
 fn branch_regions(st: &Structured, wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    regions_where(st, |d, when| {
+        // (not a wave-wide or uniform branch: all lanes go the same way)
+        !(!wide && st.wide.contains(&d)
+            || st
+                .bools
+                .support(when)
+                .iter()
+                .all(|a| matches!(a, Atom::Uniform(_))))
+    })
+}
+
+/// The branches (by block) on which `parts(block, when)` holds, each with its region: the
+/// blocks reachable from it that do not post-dominate it. None with an indirect exit.
+fn regions_where(
+    st: &Structured,
+    parts: impl Fn(usize, Bool) -> bool,
+) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -591,14 +616,8 @@ fn branch_regions(st: &Structured, wide: bool) -> Option<Vec<(usize, Vec<bool>)>
         let LaneExit::Branch { when, .. } = *e else {
             continue;
         };
-        if (!wide && st.wide.contains(&d))
-            || st
-                .bools
-                .support(when)
-                .iter()
-                .all(|a| matches!(a, Atom::Uniform(_)))
-        {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
+        if !parts(d, when) {
+            continue;
         }
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
@@ -636,8 +655,15 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
-    what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+    what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE || what == PARTED_SYNC
 }
+
+/// A group barrier of the split form's own (an exchange, an LDS meeting) in a block not every
+/// console wave of the group runs as often ([`group_all`]): the host would pair barriers of
+/// different iterations or wait for waves that never come. Another form of the program
+/// (two console lanes per host thread) has none.
+pub(super) const PARTED_SYNC: Why =
+    "a group barrier of the two host waves where the console waves of the group may part";
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
 /// (its "... where not every lane runs" refusals), which it forgets.
@@ -1469,6 +1495,10 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The last lowering on this thread: whether two console lanes per host thread, and the IR
+    /// block of each group barrier it made (the title's and its own).
+    pub(super) static LAST_BARRIERS: std::cell::RefCell<(bool, Vec<usize>)> =
+        const { std::cell::RefCell::new((false, Vec::new())) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1727,6 +1757,8 @@ impl<'a> Lower<'a> {
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
+        // with two host waves a console wave in groups of several: where their barriers may go
+        let mut sync_at: Option<Vec<bool>> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // its exchanges in arrays of their own ([`exchange`])
@@ -1791,6 +1823,7 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
+                let mut why_parted = false;
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -1804,19 +1837,54 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if let Some(all) = all_lane_blocks(x.st) {
-                        let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
-                            blk.insts.iter().enumerate().all(|(k, inst)| {
-                                !lds(inst)
-                                    || rq_ref.is_eliminated(b, k)
-                                    || all.get(b).copied().unwrap_or(false)
+                    // Several console waves: the barriers go only where every thread of the
+                    // group gets as often, not inside a branch or loop whose condition differs
+                    // between the console waves ([`group_all`]; one console wave: its lanes'
+                    // blocks).
+                    let groups = |all: &Vec<bool>| {
+                        if group > 64 {
+                            group_all::group_all(p, x.st, &cs)
+                        } else {
+                            Some(group_all::GroupAll {
+                                all: all.clone(),
+                                looped: vec![false; all.len()],
                             })
-                        });
+                        }
+                    };
+                    if let Some(all) = all_lane_blocks(x.st)
+                        && let Some(g) = groups(&all)
+                    {
+                        let lds_at = |b: usize| {
+                            p.blocks[b]
+                                .insts
+                                .iter()
+                                .enumerate()
+                                .any(|(k, inst)| lds(inst) && !rq_ref.is_eliminated(b, k))
+                        };
+                        let ok = (0..p.blocks.len())
+                            .all(|b| !lds_at(b) || g.all.get(b).copied().unwrap_or(false));
+                        // (LDS in a loop the console waves leave at different iterations: a
+                        // barrier there is not met by every thread, one around it orders
+                        // nothing inside)
+                        let looped = (0..p.blocks.len())
+                            .any(|b| lds_at(b) && g.looped.get(b).copied().unwrap_or(true));
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
-                            lds_meet = Some((all.clone(), meet));
+                        if !lds_ok
+                            && !looped
+                            && let Some(meet) = lds_meetings(p, x.st, &g.all)
+                        {
+                            lds_meet = Some((g.all.clone(), meet));
                             lds_ok = true;
                         }
+                        if lds_ok && group > 64 {
+                            sync_at = Some(g.all);
+                        }
+                        // (refused only for the console waves' parting, `VICTORY_WAVE_WHY`)
+                        why_parted = !lds_ok
+                            && group > 64
+                            && ((0..p.blocks.len())
+                                .all(|b| !lds_at(b) || all.get(b).copied().unwrap_or(false))
+                                || lds_meetings(p, x.st, &all).is_some());
                         if !lds_ok {
                             // (the blocks whose LDS accesses not every lane runs: with the
                             // branches around them taken wave-wide they get their barriers)
@@ -1876,6 +1944,9 @@ impl<'a> Lower<'a> {
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
+                        if why_parted {
+                            why.push("LDS where the console waves of the group may part");
+                        }
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
                             Some(all) if lds_meetings(p, x.st, &all).is_none() => {
@@ -2072,6 +2143,8 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            group_all: sync_at,
+            parted_sync: None,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -2969,6 +3042,8 @@ impl<'a> Lower<'a> {
 
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        #[cfg(test)]
+        LAST_BARRIERS.set((self.paired, Vec::new()));
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -3064,6 +3139,9 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
+        }
+        if let Some(b) = self.parted_sync {
+            return Err(unsupported(p.blocks[b].offset, PARTED_SYNC));
         }
         // (the second call finds the loop counters taken)
         if self.paired {
@@ -4388,8 +4466,30 @@ impl<'a> Lower<'a> {
         cl
     }
 
+    /// A group barrier of this form's own in the IR block being lowered: noted where the
+    /// console waves of the group may part there ([`PARTED_SYNC`]).
+    fn note_sync(&mut self, b: usize) {
+        #[cfg(test)]
+        LAST_BARRIERS.with_borrow_mut(|l| l.1.push(b));
+        if self.parted_sync.is_none()
+            && self
+                .group_all
+                .as_ref()
+                .is_some_and(|all| !all.get(b).copied().unwrap_or(false))
+        {
+            self.parted_sync = Some(b);
+        }
+    }
+
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        // (the entry, IR block 0, runs once in every thread)
+        let at = if block == self.s.entry {
+            0
+        } else {
+            self.cur_ir
+        };
+        self.note_sync(at);
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s
@@ -5603,6 +5703,7 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            self.note_sync(b);
             let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s
@@ -5629,6 +5730,8 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
+                #[cfg(test)]
+                LAST_BARRIERS.with_borrow_mut(|l| l.1.push(b));
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -5675,6 +5778,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.note_sync(self.cur_ir);
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s

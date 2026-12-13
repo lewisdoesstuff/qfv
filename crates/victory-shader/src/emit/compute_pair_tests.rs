@@ -16,19 +16,19 @@ use crate::native::{
 use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
-const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
+pub(super) const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 
 /// `buffer_store_dword v<data>, v15, s[8:11], 0 offen offset:<bytes>`.
-fn store(data: u32, bytes: u32) -> [u32; 2] {
+pub(super) fn store(data: u32, bytes: u32) -> [u32; 2] {
     [0xE070_1000 | bytes, 0x8002_000F | data << 8]
 }
 
 /// `v_lshlrev_b32 v15, 4, v0`: four dwords per console thread for [`store`].
-const ROW: u32 = 0x341E_0084;
+pub(super) const ROW: u32 = 0x341E_0084;
 
 /// A wave64 compute program of `threads` threads (thread index in v0), root constants in
 /// s0..s3, a raw UAV's descriptor in s[8:11], `lds` bytes of LDS, then `body`.
-fn native(body: &[u32], threads: u32, lds: u32) -> NativeProgram {
+pub(super) fn native(body: &[u32], threads: u32, lds: u32) -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
@@ -294,36 +294,36 @@ fn gpu_a_mask_set_by_halves_tests_its_high_dword_in_lanes_32_to_63() {
 }
 
 /// A small assembler: words with branch targets patched once the labels are known.
-struct Asm {
+pub(super) struct Asm {
     words: Vec<u32>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, usize)>,
 }
 
 impl Asm {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             words: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
         }
     }
-    fn label(&mut self) -> usize {
+    pub(super) fn label(&mut self) -> usize {
         self.labels.push(None);
         self.labels.len() - 1
     }
-    fn here(&mut self, l: usize) {
+    pub(super) fn here(&mut self, l: usize) {
         self.labels[l] = Some(self.words.len());
     }
-    fn w(&mut self, words: &[u32]) {
+    pub(super) fn w(&mut self, words: &[u32]) {
         self.words.extend_from_slice(words);
     }
     /// A SOPP branch (`opcode` word with a zero offset) to `l`.
-    fn branch(&mut self, opcode: u32, l: usize) {
+    pub(super) fn branch(&mut self, opcode: u32, l: usize) {
         self.fixups.push((self.words.len(), l));
         self.words.push(opcode);
     }
-    fn done(mut self) -> Vec<u32> {
+    pub(super) fn done(mut self) -> Vec<u32> {
         for (at, l) in self.fixups {
             let target = self.labels[l].expect("label placed") as i64;
             let delta = target - (at as i64 + 1);
