@@ -346,6 +346,14 @@ fn blend_off() -> Blend {
     }
 }
 
+/// A target the pipeline does not write: no blending and an empty write mask.
+fn blend_unwritten() -> Blend {
+    Blend {
+        write_mask: vk::ColorComponentFlags::empty(),
+        ..blend_off()
+    }
+}
+
 /// The blend state of render target `i`: with independent blending its own
 /// entry, else entry 0's. A logic operation replaces blending (D3D12 allows
 /// only one of them).
@@ -465,7 +473,16 @@ pub(crate) fn key_of(
             return unknown("render target format", f);
         };
         color_formats.push(info.vk);
-        blend.push(blend_of(state, i)?);
+        // D3D12: a render target slot at or past the pipeline's declared count
+        // is not written by it, whatever is bound there. Vulkan has no such
+        // rule: an attachment the pipeline keys with a write mask of RGBA but
+        // the shader has no output for is written with undefined values (zeros
+        // on NVIDIA). Key those slots with no write mask.
+        if i >= state.target_count as usize {
+            blend.push(blend_unwritten());
+        } else {
+            blend.push(blend_of(state, i)?);
+        }
     }
     let (depth_format, stencil_format) = depth_formats(bound.depth)?;
     let r = &state.raster;
@@ -1623,8 +1640,12 @@ mod tests {
         vec![(Stage::Vertex, [1; 32]), (Stage::Pixel, [2; 32])]
     }
 
+    /// The key of `state` drawn into `colors`, the state declaring as many
+    /// render targets as there are slots (see `vk_cpu_undeclared_slots_are_not_written`).
     fn key(state: &PsoState, colors: &[u32], depth: u32) -> Result<GraphicsKey, Why> {
-        key_of(state, &Bound::new(colors, depth, 1), no_stages(), &[])
+        let mut state = state.clone();
+        state.target_count = colors.len() as u32;
+        key_of(&state, &Bound::new(colors, depth, 1), no_stages(), &[])
     }
 
     // P4, vk-lead 12-02: the default state (what a stream without subobjects
@@ -1744,6 +1765,35 @@ mod tests {
             (17, 4, words(&[1, 0])),
         ]);
         stream_of(&subs)
+    }
+
+    // Main 12-13: a slot at or past the declared target count is keyed with
+    // no write mask (the bound RTV of a 0-RT or 1-RT pipeline must stay
+    // untouched), whatever blend state the stream carries.
+    #[test]
+    fn vk_cpu_undeclared_slots_are_not_written() {
+        let mut s = PsoState::default();
+        s.blend.targets[0].write_mask = 0xf;
+        let bound = Bound::new(&[28, 28, 28], 0, 1);
+        let keyed = |count: u32| {
+            let mut s = s.clone();
+            s.target_count = count;
+            key_of(&s, &bound, no_stages(), &[]).unwrap().blend
+        };
+        let none = blend_unwritten();
+        assert_eq!(none.write_mask, vk::ColorComponentFlags::empty());
+        assert!(!none.enable);
+        // 0 targets: nothing is written; 1: slot 0 only; 3: all.
+        assert_eq!(keyed(0), [none, none, none]);
+        assert_eq!(keyed(1), [blend_off(), none, none]);
+        assert_eq!(keyed(3), [blend_off(), blend_off(), blend_off()]);
+        // An empty bound slot stays an empty slot.
+        let mut s0 = s.clone();
+        s0.target_count = 0;
+        let k = key_of(&s0, &Bound::new(&[0, 28], 0, 1), no_stages(), &[]).unwrap();
+        assert_eq!(k.blend, [blend_off(), none]);
+        // The key differs from the declared one only in those slots.
+        assert_ne!(keyed(1), keyed(3));
     }
 
     // P4, vk-lead 12-02: blending is per target when independent, else
