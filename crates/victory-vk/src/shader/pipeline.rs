@@ -515,6 +515,11 @@ pub struct Pipeline {
     /// `GraphicsKey::strip_cut`: the recorder enables primitive restart for
     /// a draw on a strip topology (dynamic state; false for compute).
     pub strip_cut: bool,
+    /// Objective 1: some stage may write storage memory (a UAV store, image
+    /// write or atomic; [`writes_storage`]), so a draw with it leaves shader
+    /// writes for the next barrier to flush (`sync::DIRTY_GFX_UAV`). Always
+    /// true for compute (every dispatch counts). Not part of any key.
+    pub uav_writes: bool,
 }
 
 /// A request in the pool.
@@ -735,6 +740,7 @@ struct PipeMeta {
     push_bytes: u32,
     robust: bool,
     strip_cut: bool,
+    uav_writes: bool,
 }
 
 impl PipeMeta {
@@ -747,6 +753,7 @@ impl PipeMeta {
             push_bytes: p.push_bytes,
             robust: p.robust,
             strip_cut: p.strip_cut,
+            uav_writes: p.uav_writes,
         }
     }
 
@@ -760,6 +767,7 @@ impl PipeMeta {
             push_bytes: self.push_bytes,
             robust: self.robust,
             strip_cut: self.strip_cut,
+            uav_writes: self.uav_writes,
         }
     }
 }
@@ -899,6 +907,8 @@ struct OptJob {
     strip_cut: bool,
     /// `Pipeline::robust` of the job (after P3's narrowing, [`gfx_robust`]).
     robust: bool,
+    /// `Pipeline::uav_writes` of the job ([`gfx_uav_writes`]).
+    uav_writes: bool,
 }
 
 enum Job {
@@ -1861,6 +1871,7 @@ fn run(sh: &Shared, job: Job) {
                             layout: j.layout,
                             strip_cut: j.key.strip_cut,
                             robust: gfx_robust(&j),
+                            uav_writes: fast.uav_writes,
                         },
                         guard,
                     );
@@ -1882,6 +1893,7 @@ fn run(sh: &Shared, job: Job) {
                         push_bytes: j.push_bytes,
                         robust: j.robust,
                         strip_cut: j.strip_cut,
+                        uav_writes: j.uav_writes,
                     },
                     None,
                 ),
@@ -1969,6 +1981,7 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         push_bytes: j.push_bytes,
         robust,
         strip_cut: false,
+        uav_writes: true,
     })
 }
 
@@ -2056,6 +2069,187 @@ fn gfx_robust(j: &GfxJob) -> bool {
     j.programs
         .iter()
         .any(|(s, p)| stage_robust_of(&j.push, *s, p))
+}
+
+/// `Pipeline::uav_writes` of a graphics job: some program may write
+/// storage memory ([`writes_storage`]).
+fn gfx_uav_writes(j: &GfxJob) -> bool {
+    j.programs.iter().any(|(_, p)| writes_storage(&p.words))
+}
+
+/// Whether the SPIR-V module `words` may write storage memory (Objective 1:
+/// a graphics program with a UAV): an `OpImageWrite`, an atomic other than
+/// a load, or a store or memory copy through a pointer in a storage class
+/// other than the stage's own memory (`Function`, `Private`, `Output`,
+/// `Workgroup`, the task payload). Conservative: a store through a pointer
+/// whose storage class the scan could not tell counts, and so does a
+/// malformed module. One pass in module order (SSA: a store's pointer is
+/// defined before it, `OpPhi` aside, whose unknown operands count).
+pub fn writes_storage(words: &[u32]) -> bool {
+    // Storage classes that are not memory a later draw or dispatch sees.
+    const PRIVATE_CLASSES: [u32; 7] = [
+        1,    // Input
+        3,    // Output
+        4,    // Workgroup
+        6,    // Private
+        7,    // Function
+        9,    // PushConstant
+        5402, // TaskPayloadWorkgroupEXT
+    ];
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FORWARD_POINTER: u32 = 39;
+    const OP_STORE: u32 = 62;
+    const OP_COPY_MEMORY: u32 = 63;
+    const OP_COPY_MEMORY_SIZED: u32 = 64;
+    const OP_IMAGE_WRITE: u32 = 99;
+    const OP_ATOMIC_LOAD: u32 = 227;
+    // Pointer-valued results: (result type, result id) at words 1 and 2.
+    const POINTER_RESULTS: [u32; 15] = [
+        1,   // OpUndef
+        46,  // OpConstantNull
+        55,  // OpFunctionParameter
+        57,  // OpFunctionCall
+        59,  // OpVariable
+        60,  // OpImageTexelPointer
+        61,  // OpLoad (a pointer loaded from memory)
+        65,  // OpAccessChain
+        66,  // OpInBoundsAccessChain
+        67,  // OpPtrAccessChain
+        70,  // OpInBoundsPtrAccessChain
+        83,  // OpCopyObject
+        120, // OpConvertUToPtr
+        124, // OpBitcast
+        169, // OpSelect
+    ];
+    const OP_PHI: u32 = 245;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return true;
+    }
+    let bound = words[3] as usize;
+    // Per id: 0 unknown, else storage class + 1 (types and values alike).
+    let mut class = vec![0u32; bound.min(1 << 22)];
+    let get = |class: &[u32], id: u32| class.get(id as usize).copied().unwrap_or(0);
+    let mut i = 5;
+    while i < words.len() {
+        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if n == 0 || i + n > words.len() {
+            return true;
+        }
+        let w = &words[i..i + n];
+        let set = |class: &mut Vec<u32>, id: u32, c: u32| {
+            if let Some(slot) = class.get_mut(id as usize) {
+                *slot = c;
+            }
+        };
+        let writes_through = |class: &[u32], ptr: u32| match get(class, ptr) {
+            0 => true,
+            c => !PRIVATE_CLASSES.contains(&(c - 1)),
+        };
+        match op {
+            OP_TYPE_POINTER | OP_TYPE_FORWARD_POINTER if n >= 3 => {
+                set(&mut class, w[1], w[2] + 1);
+            }
+            OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if n >= 2 => {
+                if writes_through(&class, w[1]) {
+                    return true;
+                }
+            }
+            OP_IMAGE_WRITE => return true,
+            // OpAtomicStore .. OpAtomicXor, the flag ones, float add/min/max.
+            228..=242 | 318 | 319 | 5614 | 5615 | 6035 => return true,
+            OP_ATOMIC_LOAD => {}
+            OP_PHI if n >= 3 => {
+                let c = get(&class, w[1]);
+                if c != 0 {
+                    set(&mut class, w[2], c);
+                }
+            }
+            _ if n >= 3 && POINTER_RESULTS.contains(&op) => {
+                let c = get(&class, w[1]);
+                if c != 0 {
+                    set(&mut class, w[2], c);
+                }
+            }
+            _ => {}
+        }
+        i += n;
+    }
+    false
+}
+
+#[cfg(test)]
+mod writes_storage_tests {
+    use super::writes_storage;
+
+    /// One instruction: opcode and operands.
+    fn op(code: u32, operands: &[u32]) -> Vec<u32> {
+        let mut w = vec![((operands.len() as u32 + 1) << 16) | code];
+        w.extend_from_slice(operands);
+        w
+    }
+
+    /// A module (header, bound 100): `%1` float, `%4` a float constant,
+    /// `%2`/`%3` an Output pointer type and variable, `%5`/`%6` a
+    /// StorageBuffer pointer type and variable, `%7` a
+    /// PhysicalStorageBuffer pointer type, then `body`.
+    fn module(body: &[Vec<u32>]) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
+        for i in [
+            op(22, &[1, 32]),
+            op(43, &[1, 4, 0]),
+            op(32, &[2, 3, 1]),
+            op(59, &[2, 3, 3]),
+            op(32, &[5, 12, 1]),
+            op(59, &[5, 6, 12]),
+            op(32, &[7, 5349, 1]),
+        ] {
+            w.extend(i);
+        }
+        for i in body {
+            w.extend(i);
+        }
+        w
+    }
+
+    #[test]
+    fn vk_cpu_writes_storage_sees_uav_writes_only() {
+        // Outputs only (a pixel shader without UAVs): no.
+        assert!(!writes_storage(&module(&[op(62, &[3, 4])])));
+        // Through an access chain into the output: no.
+        assert!(!writes_storage(&module(&[
+            op(65, &[2, 10, 3]),
+            op(62, &[10, 4])
+        ])));
+        // Loads and an atomic load: no.
+        assert!(!writes_storage(&module(&[
+            op(61, &[1, 11, 6]),
+            op(227, &[1, 12, 6, 13, 14])
+        ])));
+        // A store to a storage buffer: yes, and through a chain of it.
+        assert!(writes_storage(&module(&[op(62, &[6, 4])])));
+        assert!(writes_storage(&module(&[
+            op(65, &[5, 10, 6]),
+            op(62, &[10, 4])
+        ])));
+        // A device-address store (a root UAV): yes.
+        assert!(writes_storage(&module(&[
+            op(120, &[7, 8, 9]),
+            op(62, &[8, 4])
+        ])));
+        // Image writes and read-modify-write atomics: yes.
+        assert!(writes_storage(&module(&[op(99, &[20, 21, 22])])));
+        assert!(writes_storage(&module(&[op(234, &[1, 12, 6, 13, 14, 4])])));
+    }
+
+    #[test]
+    fn vk_cpu_writes_storage_is_conservative() {
+        // A store through a pointer of unknown class, or a bad module: yes.
+        assert!(writes_storage(&module(&[op(62, &[99, 4])])));
+        assert!(writes_storage(&[1, 2, 3]));
+        let mut cut = module(&[op(62, &[3, 4])]);
+        cut.push(5 << 16 | 62);
+        assert!(writes_storage(&cut));
+    }
 }
 
 #[cfg(test)]
@@ -2336,6 +2530,7 @@ fn build_graphics_monolithic(
             push_bytes: j.push_bytes,
             robust: gfx_robust(j),
             strip_cut: key.strip_cut,
+            uav_writes: gfx_uav_writes(j),
         })),
         Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) if fail_on_compile => Ok(None),
         Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines (monolithic)", e)),
@@ -2426,6 +2621,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         push_bytes: j.push_bytes,
         robust: gfx_robust(j),
         strip_cut: key.strip_cut,
+        uav_writes: gfx_uav_writes(j),
     };
     Ok((fast, libs))
 }

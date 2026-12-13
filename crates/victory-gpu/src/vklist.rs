@@ -2331,8 +2331,11 @@ impl Side {
         // barrier before and after each dispatch of these programs.
         if victory_vk::list::chain_trace::on() {
             let h = shader.hash.to_string();
+            // `VICTORY_CAPTURE_FRAMES` frames too (main 12-13), not only a
+            // capture burst's.
             if victory_vk::list::chain_trace::named(&h)
-                && crate::capture::in_burst(crate::frame::current())
+                && (crate::capture::in_burst(crate::frame::current())
+                    || crate::capture::wanted(crate::frame::current()))
             {
                 victory_vk::list::chain_trace::hit(&format!(
                     "frame {} dispatch of {h}",
@@ -9343,6 +9346,7 @@ mod tests {
             push_bytes: 0,
             robust: false,
             strip_cut: false,
+            uav_writes: false,
         };
         let mut c: PipeCache<GfxKey> = PipeCache::new();
         let k1: GfxKey = (0x1000, [28, 0, 0, 0, 0, 0, 0, 0], 1, 45, 1, false);

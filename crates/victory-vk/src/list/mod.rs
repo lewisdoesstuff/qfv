@@ -2818,6 +2818,13 @@ pub struct Recorder {
     /// The list has recorded something that may write memory (or orders it
     /// after other work) before now: an indirect call's clamp can't be hoisted.
     may_write: bool,
+    /// Objective 1 (`sync::console_flush_on`): shader writes outstanding
+    /// since the last barrier that covered them (`sync::DIRTY_COMPUTE`: a
+    /// compute dispatch; `sync::DIRTY_GFX_UAV`: a draw whose pipeline writes
+    /// storage). A title barrier whose source covers them flushes them
+    /// ([`Tracker::dependency_dirty`]); [`Self::queue_barrier`] and the alias
+    /// discard clear what they cover.
+    shader_dirty: u8,
     /// The 64 KiB pages of the declared GPU writes so far (`note_gpu_write`):
     /// with `VICTORY_VK_HOIST_RANGES` (default on) a dispatch no longer sets
     /// `may_write`; an indirect call stays hoisted unless its args or count
@@ -3171,6 +3178,7 @@ impl Recorder {
             clamps: Vec::new(),
             dev_ref: DevRef(std::ptr::from_ref(dev)),
             may_write: false,
+            shader_dirty: 0,
             written: WrittenPages::new(),
             gpu_writes: Vec::new(),
             named: Vec::new(),
@@ -3361,6 +3369,9 @@ impl Recorder {
         // Wave 19A: a deferred clear comes before this barrier in title
         // order (the barrier may order its writes for what follows).
         self.flush_clears();
+        // Objective 1: the shader writes this barrier makes available (it
+        // is emitted before the next draw or dispatch).
+        self.shader_dirty &= !crate::sync::shader_writes_covered(ss, sa);
         self.pending_barrier = Some(match self.pending_barrier {
             Some((pss, psa, pds, pda)) => {
                 DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
@@ -4202,6 +4213,9 @@ impl Recorder {
         }
         self.w30_counts[W30_VK_CMDS] += cmds;
         self.pass_work += 1;
+        if p.uav_writes {
+            self.shader_dirty |= crate::sync::DIRTY_GFX_UAV;
+        }
         self.w30_call(GFX);
         true
     }
@@ -4233,6 +4247,7 @@ impl Recorder {
             return false;
         }
         self.push_block(CMP, &p);
+        self.shader_dirty |= crate::sync::DIRTY_COMPUTE;
         self.w30_call(CMP);
         true
     }
@@ -5693,24 +5708,34 @@ impl Recorder {
     /// `ALL_COMMANDS` pre-barrier merged into this one (T2.6c).
     pub fn barrier_scoped(&mut self, b: &[ConsoleBarrier], textures_only: bool) {
         live!(self);
+        let block = crate::sync::console_block_on();
+        let flush = block && crate::sync::console_flush_on();
+        let dirty = if flush { self.shader_dirty } else { 0 };
+        let dep = Tracker::dependency_dirty(b, block, flush, dirty);
         chain_trace::note(|| {
-            format!(
-                "title barrier {b:?} textures_only={textures_only} -> {:?}",
-                Tracker::dependency(b)
-            )
+            format!("title barrier {b:?} textures_only={textures_only} dirty={dirty} -> {dep:?}")
         });
+        let keep_values = textures_only && barrier_narrow_on();
         // A read-to-read barrier records nothing: the pass stays open.
-        if let Some((ss, sa, ds, da)) = Tracker::dependency(b) {
+        if let Some((ss, sa, ds, da)) = dep {
             self.end_pass(PassEnd::Barrier);
             self.queue_barrier(ss, sa, ds, da);
             self.pending_src |= SRC_TITLE;
-            if textures_only && barrier_narrow_on() {
+            if keep_values {
                 if !self.deferred_values.is_empty() {
                     DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
                 }
             } else {
                 self.flush_values(FlushWhy::Title);
             }
+        } else if flush
+            && !keep_values
+            && !self.deferred_values.is_empty()
+            && Tracker::has_source(b)
+        {
+            // Objective 1: no shader writes outstanding, but the console's
+            // BlockME still waits for the value writes queued before it.
+            self.flush_values(FlushWhy::Title);
         }
     }
 
@@ -5743,6 +5768,7 @@ impl Recorder {
             && !self.pass_open
         {
             if Tracker::dependency(b).is_some() {
+                // The discard's ALL_COMMANDS barrier cleared `shader_dirty`.
                 DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
             }
             chain_trace::note(|| format!("title barrier DROPPED after a discard {b:?}"));
@@ -5847,6 +5873,7 @@ impl Recorder {
             unknown: false,
             gfx: false,
         };
+        self.shader_dirty = 0;
     }
 
     /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the

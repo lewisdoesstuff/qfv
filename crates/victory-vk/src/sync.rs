@@ -318,6 +318,116 @@ pub fn set_console_block(on: bool) {
     CONSOLE_BLOCK.store(u8::from(on), Ordering::Relaxed);
 }
 
+/// [`console_flush_on`]'s state: not read yet, off, on.
+static CONSOLE_FLUSH: AtomicU8 = AtomicU8::new(CONSOLE_BLOCK_UNREAD);
+
+/// On unless `VICTORY_VK_CONSOLE_FLUSH=0` (main 12-13, Objective 1): with
+/// [`console_block_on`], barriers also flush the shader caches as the
+/// console's `BlockME` does. Run 2262: fencing six tiling/classification
+/// compute programs removed Mission 1's horizontal bars, which
+/// `CONSOLE_BLOCK` alone did not; a console barrier with a `SyncBefore`
+/// writes back and drops the shader caches *whatever its accesses say*
+/// (read to read, `NO_ACCESS`, a release half, SRV -> indirect argument).
+/// So [`Tracker::dependency_dirty`] makes such a barrier a memory
+/// dependency (`SHADER_WRITE` -> every access) when shader writes are
+/// outstanding in its source stages: a compute dispatch, or a draw whose
+/// pipeline writes storage (`Pipeline::uav_writes`), since the last
+/// barrier that covered them ([`shader_writes_covered`]). Graphics passes
+/// without UAVs never dirty, so their read-to-read barriers stay no-ops.
+/// Also gated by it, so off is exactly the `7312aa646` mapping: an
+/// `ALL_COMMANDS`/`ALL_GRAPHICS` source counts as shader stages for the
+/// shader-writes rule, and a UAV barrier under `block` waits in and is
+/// seen by every stage (copies and clears too). Flippable by bench lap
+/// (`VICTORY_BENCH_AB=VICTORY_VK_CONSOLE_FLUSH`, [`set_console_flush`]).
+/// Tests see it on.
+#[inline]
+pub fn console_flush_on() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    match CONSOLE_FLUSH.load(Ordering::Relaxed) {
+        CONSOLE_BLOCK_UNREAD => {
+            let on = std::env::var("VICTORY_VK_CONSOLE_FLUSH").as_deref() != Ok("0");
+            if CONSOLE_FLUSH
+                .compare_exchange(
+                    CONSOLE_BLOCK_UNREAD,
+                    u8::from(on),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                tracing::info!(
+                    on,
+                    "vk VICTORY_VK_CONSOLE_FLUSH (barriers flush outstanding shader writes, as the console's BlockME)"
+                );
+            }
+            CONSOLE_FLUSH.load(Ordering::Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// The bench A/B's value for [`console_flush_on`] (victory-gpu's `ab.rs`).
+pub fn set_console_flush(on: bool) {
+    CONSOLE_FLUSH.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// Outstanding shader writes ([`Tracker::dependency_dirty`]): a compute
+/// dispatch since the last barrier that covered compute writes.
+pub const DIRTY_COMPUTE: u8 = 1;
+/// A draw whose pipeline writes storage (`Pipeline::uav_writes`) since the
+/// last barrier that covered graphics shader writes.
+pub const DIRTY_GFX_UAV: u8 = 2;
+
+/// The source stages that cover compute shader writes.
+const COMPUTE_COVER: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+);
+
+/// The source stages that cover graphics shader writes.
+const GFX_COVER: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS.as_raw()
+        | vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+        | vk::PipelineStageFlags2::GEOMETRY_SHADER.as_raw()
+        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags2::ALL_GRAPHICS.as_raw()
+        | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+);
+
+/// The source stages a barrier must name for the shader-writes rules: the
+/// shader stages, and (under [`console_flush_on`]) the stage sets that
+/// contain them.
+const SHADER_COVER: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    SHADERS.as_raw()
+        | vk::PipelineStageFlags2::ALL_GRAPHICS.as_raw()
+        | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+);
+
+/// The [`DIRTY_COMPUTE`]/[`DIRTY_GFX_UAV`] bits of `dirty` whose writes a
+/// barrier from source stages `s0` waits for.
+fn dirty_in(dirty: u8, s0: vk::PipelineStageFlags2) -> u8 {
+    let mut out = 0;
+    if dirty & DIRTY_COMPUTE != 0 && s0.intersects(COMPUTE_COVER) {
+        out |= DIRTY_COMPUTE;
+    }
+    if dirty & DIRTY_GFX_UAV != 0 && s0.intersects(GFX_COVER) {
+        out |= DIRTY_GFX_UAV;
+    }
+    out
+}
+
+/// The dirty bits an emitted barrier `(ss, sa) -> ...` makes clean: its
+/// source covers the stages and makes shader (or all) writes available.
+pub fn shader_writes_covered(ss: vk::PipelineStageFlags2, sa: vk::AccessFlags2) -> u8 {
+    use vk::AccessFlags2 as A;
+    if !sa.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::MEMORY_WRITE) {
+        return 0;
+    }
+    dirty_in(DIRTY_COMPUTE | DIRTY_GFX_UAV, ss)
+}
+
 /// The stages of an enhanced barrier's sync bits. Ray tracing, video and
 /// unknown bits, and `SPLIT` (one half of a split barrier: waited for in
 /// full), are every stage; `NONE` is none.
@@ -504,7 +614,35 @@ impl Tracker {
         vk::PipelineStageFlags2,
         vk::AccessFlags2,
     )> {
+        Tracker::dependency_dirty(b, block, false, 0)
+    }
+
+    /// [`Self::dependency_with`] with [`console_flush_on`] given (`flush`)
+    /// and the recorder's outstanding shader writes (`dirty`,
+    /// [`DIRTY_COMPUTE`] | [`DIRTY_GFX_UAV`]). With `block` and `flush`,
+    /// a barrier with a source scope (a legacy transition, or an enhanced
+    /// one whose `SyncBefore` is not `NONE`) whose source stages cover
+    /// outstanding writes makes shader writes available and visible to
+    /// every access, whatever its accesses (the console's shader-cache
+    /// flush). `flush` false is exactly [`Self::dependency_with`].
+    pub fn dependency_dirty(
+        b: &[ConsoleBarrier],
+        block: bool,
+        flush: bool,
+        dirty: u8,
+    ) -> Option<(
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+        vk::PipelineStageFlags2,
+        vk::AccessFlags2,
+    )> {
         use vk::AccessFlags2 as A;
+        // The console's shader-cache flush on a barrier with a source scope.
+        let flush_dirty = block && flush && dirty != 0;
+        // Before Objective 1, only the shader stages themselves counted for
+        // the shader-writes rule (an `ALL`/`DRAW` sync is ALL_COMMANDS /
+        // ALL_GRAPHICS, which missed it).
+        let shader_cover = if flush { SHADER_COVER } else { SHADERS };
         use vk::PipelineStageFlags2 as S;
         let (mut ss, mut sa, mut ds, mut da) = (S::NONE, A::NONE, S::NONE, A::NONE);
         let mut exec = false;
@@ -516,7 +654,13 @@ impl Tracker {
                 ConsoleBarrier::Transition { before, after, .. } => {
                     let (s0, a0) = state_scope(before);
                     let (s1, a1) = state_scope(after);
-                    let a0 = writes(a0);
+                    let mut a0 = writes(a0);
+                    if flush_dirty && dirty_in(dirty, s0) != 0 {
+                        // Outstanding shader writes in the source stages:
+                        // the console's BlockME flushes them (`dirty_in`
+                        // means `s0` has a shader stage for the access).
+                        a0 |= A::SHADER_WRITE;
+                    }
                     if block {
                         // Legacy transitions are enhanced barriers on the
                         // console (`SyncBefore` from the state before): the
@@ -531,6 +675,19 @@ impl Tracker {
                     } else {
                         (s0, a0, s1, a1, a1)
                     }
+                }
+                ConsoleBarrier::Uav { .. } if block && flush => {
+                    // The console's BlockME: copies and clears wait too, and
+                    // every access after sees the writes (an indirect
+                    // argument, a copy source, a vertex fetch).
+                    let a1 = A::MEMORY_READ | A::MEMORY_WRITE;
+                    (
+                        SHADERS | S::CLEAR | S::ALL_TRANSFER,
+                        A::SHADER_WRITE | A::TRANSFER_WRITE,
+                        S::ALL_COMMANDS,
+                        a1,
+                        a1,
+                    )
                 }
                 ConsoleBarrier::Uav { .. } => {
                     let a1 = A::SHADER_READ
@@ -590,13 +747,24 @@ impl Tracker {
                     // 2210/2212 against 2208/2211).
                     let shader_writes = if global_shader_writes_on()
                         && a1.contains(A::SHADER_READ | A::SHADER_WRITE)
-                        && s0.intersects(SHADERS)
+                        && s0.intersects(shader_cover)
                     {
                         A::SHADER_WRITE
                     } else {
                         A::NONE
                     };
-                    let w0 = writes(a0) | shader_writes;
+                    // Objective 1: outstanding shader writes in the source
+                    // stages are flushed by any barrier with a `SyncBefore`
+                    // (read to read, `NO_ACCESS`, a release half too).
+                    let dirty_writes = if flush_dirty
+                        && sync_before != barrier_sync::NONE
+                        && dirty_in(dirty, s0) != 0
+                    {
+                        A::SHADER_WRITE
+                    } else {
+                        A::NONE
+                    };
+                    let w0 = writes(a0) | shader_writes | dirty_writes;
                     if block && sync_before != barrier_sync::NONE {
                         // The console's BlockME (`console_block_on`): the
                         // source stages drain and all later work waits,
@@ -644,6 +812,16 @@ impl Tracker {
             return Some((ss, A::NONE, ds, A::NONE));
         }
         Some((ss, sa, ds, da))
+    }
+
+    /// Whether any of `b` has a source scope: on the console it drains and
+    /// blocks (`BlockME`). Legacy transitions, UAV and aliasing barriers
+    /// always do; an enhanced one unless its `SyncBefore` is `NONE`.
+    pub fn has_source(b: &[ConsoleBarrier]) -> bool {
+        b.iter().any(|x| match *x {
+            ConsoleBarrier::Global { sync_before, .. } => sync_before != barrier_sync::NONE,
+            _ => true,
+        })
     }
 
     /// Records the title's barriers on `cb`.
@@ -1884,6 +2062,341 @@ mod tests {
             after: None,
         }];
         assert_eq!(dep_on(&alias), dep_off(&alias));
+    }
+
+    /// Objective 1's mapping (`VICTORY_VK_CONSOLE_BLOCK` and
+    /// `VICTORY_VK_CONSOLE_FLUSH`, both default) with outstanding shader
+    /// writes `dirty`.
+    fn dep_flush(b: &[ConsoleBarrier], dirty: u8) -> Dep {
+        Tracker::dependency_dirty(b, true, true, dirty)
+    }
+
+    const BOTH: u8 = DIRTY_COMPUTE | DIRTY_GFX_UAV;
+
+    #[test]
+    fn vk_cpu_console_flush_makes_read_to_read_after_a_dispatch_a_flush() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Compute SRV -> pixel SRV after a dispatch: on the console the
+        // shader caches are written back and dropped (run 2262's bars).
+        let b = [g(
+            BS::COMPUTE_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
+        let (ss, sa, ds, da) = dep_flush(&b, DIRTY_COMPUTE).unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER));
+        assert_eq!(sa, A::SHADER_WRITE);
+        assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+        // The same through ALL / ALL_SHADING syncs.
+        for sync in [BS::ALL, BS::ALL_SHADING, BS::NON_PIXEL_SHADING] {
+            let (_, sa, ds, da) = dep_flush(
+                &[g(sync, BA::SHADER_RESOURCE, sync, BA::SHADER_RESOURCE)],
+                DIRTY_COMPUTE,
+            )
+            .unwrap_or_else(|| panic!("sync {sync:#x}"));
+            assert_eq!((sa, ds, da), (A::SHADER_WRITE, S::ALL_COMMANDS, EVERY));
+        }
+        // A legacy read-to-read transition from compute-visible reads.
+        let (ss, sa, ds, da) = dep_flush(
+            &[t(
+                state::NON_PIXEL_SHADER_RESOURCE,
+                state::PIXEL_SHADER_RESOURCE,
+            )],
+            DIRTY_COMPUTE,
+        )
+        .unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER));
+        assert_eq!((sa, ds, da), (A::SHADER_WRITE, S::ALL_COMMANDS, EVERY));
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_keeps_read_to_read_free_without_shader_writes() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Graphics passes without UAVs (nothing dirty): still no barrier,
+        // the pass stays open (runs 2210/2212: ~1.7 ms p50).
+        for b in [
+            g(
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::ALL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE),
+            t(state::PIXEL_SHADER_RESOURCE, state::COPY_SOURCE),
+        ] {
+            assert_eq!(dep_flush(&[b], 0), None, "{b:?}");
+        }
+        // Dirty writes outside the barrier's source stages: not its to wait for.
+        let px = [g(
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
+        assert_eq!(dep_flush(&px, DIRTY_COMPUTE), None);
+        let cs = [g(
+            BS::COMPUTE_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::COMPUTE_SHADING,
+            BA::SHADER_RESOURCE,
+        )];
+        assert_eq!(dep_flush(&cs, DIRTY_GFX_UAV), None);
+        // No shader stage before (a copy source): no SHADER_WRITE to name.
+        assert_eq!(
+            dep_flush(&[t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE)], BOTH),
+            None
+        );
+        // A UAV draw's writes are the pixel barrier's.
+        let (ss, sa, ds, da) = dep_flush(&px, DIRTY_GFX_UAV).unwrap();
+        assert!(ss.contains(S::FRAGMENT_SHADER));
+        assert_eq!((sa, ds, da), (A::SHADER_WRITE, S::ALL_COMMANDS, EVERY));
+        // The acquire half (`SyncBefore` NONE) waits for nothing.
+        assert_eq!(
+            dep_flush(
+                &[g(
+                    BS::NONE,
+                    BA::NO_ACCESS,
+                    BS::COMPUTE_SHADING,
+                    BA::SHADER_RESOURCE
+                )],
+                BOTH
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_counts_all_commands_as_shader_stages() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // `SyncBefore` ALL, SRV -> UAV (nothing dirty): the shader-writes
+        // rule applies; before, `ALL_COMMANDS` did not intersect SHADERS
+        // and it was an execution dependency only.
+        let b = [g(
+            BS::ALL,
+            BA::SHADER_RESOURCE,
+            BS::ALL,
+            BA::UNORDERED_ACCESS,
+        )];
+        let (_, sa, ds, da) = dep_flush(&b, 0).unwrap();
+        assert_eq!((sa, ds, da), (A::SHADER_WRITE, S::ALL_COMMANDS, EVERY));
+        let (_, sa, ds, da) = dep_on(&b).unwrap();
+        assert_eq!((sa, ds, da), (A::NONE, S::ALL_COMMANDS, A::NONE));
+        // DRAW (ALL_GRAPHICS) gets the shader stages from its reads already.
+        let b = [g(
+            BS::DRAW,
+            BA::SHADER_RESOURCE,
+            BS::DRAW,
+            BA::UNORDERED_ACCESS,
+        )];
+        let (_, sa, ds, da) = dep_flush(&b, 0).unwrap();
+        assert_eq!((sa, ds, da), (A::SHADER_WRITE, S::ALL_COMMANDS, EVERY));
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_widens_uav_barriers() {
+        let uav = [ConsoleBarrier::Uav {
+            image: None,
+            buffer: None,
+        }];
+        let (ss, sa, ds, da) = dep_flush(&uav, 0).unwrap();
+        assert!(ss.contains(S::ALL_TRANSFER | S::CLEAR | S::COMPUTE_SHADER | S::FRAGMENT_SHADER));
+        assert_eq!(sa, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        assert_eq!((ds, da), (S::ALL_COMMANDS, EVERY));
+        assert_eq!(dep_flush(&uav, BOTH), dep_flush(&uav, 0));
+        // Without the flush, as `7312aa646` (narrow, block or not).
+        let (ss, _, ds, _) = dep_on(&uav).unwrap();
+        assert!(!ss.contains(S::ALL_TRANSFER));
+        assert!(!ds.contains(S::ALL_COMMANDS));
+        assert_eq!(
+            Tracker::dependency_dirty(&uav, false, true, BOTH),
+            dep_off(&uav)
+        );
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_release_half_and_sync_only_flush_dirty_writes() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Reads released (`SyncAfter` NONE) after a dispatch: a full memory
+        // flush, not only the execution order.
+        let rel = [g(
+            BS::COMPUTE_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::NONE,
+            BA::NO_ACCESS,
+        )];
+        assert_eq!(
+            dep_flush(&rel, DIRTY_COMPUTE),
+            Some((S::COMPUTE_SHADER, A::SHADER_WRITE, S::ALL_COMMANDS, EVERY))
+        );
+        assert_eq!(
+            dep_flush(&rel, 0),
+            Some((S::COMPUTE_SHADER, A::NONE, S::ALL_COMMANDS, A::NONE))
+        );
+        // NO_ACCESS -> NO_ACCESS (sync only) after a dispatch.
+        let sync_only = [g(
+            BS::COMPUTE_SHADING,
+            BA::NO_ACCESS,
+            BS::COMPUTE_SHADING,
+            BA::NO_ACCESS,
+        )];
+        assert_eq!(
+            dep_flush(&sync_only, DIRTY_COMPUTE),
+            Some((S::COMPUTE_SHADER, A::SHADER_WRITE, S::ALL_COMMANDS, EVERY))
+        );
+        // SRV -> indirect argument after the dispatch that wrote the args.
+        let (ss, sa, ds, da) = dep_flush(
+            &[g(
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::EXECUTE_INDIRECT,
+                BA::INDIRECT_ARGUMENT,
+            )],
+            DIRTY_COMPUTE,
+        )
+        .unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER));
+        assert_eq!((sa, ds, da), (A::SHADER_WRITE, S::ALL_COMMANDS, EVERY));
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_off_is_the_block_mapping() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // `VICTORY_VK_CONSOLE_FLUSH=0`: exactly `7312aa646`, dirty or not.
+        let all = [
+            g(
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            g(BS::ALL, BA::SHADER_RESOURCE, BS::ALL, BA::UNORDERED_ACCESS),
+            g(
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+                BS::NONE,
+                BA::NO_ACCESS,
+            ),
+            g(
+                BS::COMPUTE_SHADING,
+                BA::NO_ACCESS,
+                BS::COMPUTE_SHADING,
+                BA::NO_ACCESS,
+            ),
+            g(
+                BS::COMPUTE_SHADING,
+                BA::UNORDERED_ACCESS,
+                BS::COMPUTE_SHADING,
+                BA::SHADER_RESOURCE,
+            ),
+            t(
+                state::NON_PIXEL_SHADER_RESOURCE,
+                state::PIXEL_SHADER_RESOURCE,
+            ),
+            t(state::UNORDERED_ACCESS, state::NON_PIXEL_SHADER_RESOURCE),
+            t(state::RENDER_TARGET, state::PIXEL_SHADER_RESOURCE),
+            ConsoleBarrier::Uav {
+                image: None,
+                buffer: None,
+            },
+            ConsoleBarrier::Aliasing {
+                before: None,
+                after: None,
+            },
+        ];
+        for b in all {
+            for dirty in [0, DIRTY_COMPUTE, DIRTY_GFX_UAV, BOTH] {
+                for block in [false, true] {
+                    assert_eq!(
+                        Tracker::dependency_dirty(&[b], block, false, dirty),
+                        Tracker::dependency_with(&[b], block),
+                        "{b:?} dirty {dirty} block {block}"
+                    );
+                }
+                // Without the block the flush has no dirty promotion.
+                assert_eq!(
+                    Tracker::dependency_dirty(&[b], false, true, dirty),
+                    Tracker::dependency_dirty(&[b], false, true, 0),
+                    "{b:?} dirty {dirty}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_console_flush_dirty_bits_cleared_by_covering_barriers() {
+        assert_eq!(
+            shader_writes_covered(S::COMPUTE_SHADER, A::SHADER_WRITE),
+            DIRTY_COMPUTE
+        );
+        assert_eq!(
+            shader_writes_covered(S::ALL_COMMANDS, A::MEMORY_WRITE),
+            BOTH
+        );
+        assert_eq!(
+            shader_writes_covered(S::FRAGMENT_SHADER, A::SHADER_WRITE),
+            DIRTY_GFX_UAV
+        );
+        assert_eq!(
+            shader_writes_covered(S::ALL_GRAPHICS, A::MEMORY_WRITE),
+            DIRTY_GFX_UAV
+        );
+        assert_eq!(
+            shader_writes_covered(SHADERS | S::CLEAR, A::SHADER_WRITE | A::TRANSFER_WRITE),
+            BOTH
+        );
+        // Execution only, or writes of another kind: nothing made available.
+        assert_eq!(shader_writes_covered(S::COMPUTE_SHADER, A::NONE), 0);
+        assert_eq!(shader_writes_covered(S::ALL_TRANSFER, A::TRANSFER_WRITE), 0);
+        assert_eq!(
+            shader_writes_covered(S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+            0
+        );
+        // Every flush the dirty path emits clears what it was for.
+        let (ss, sa, _, _) = dep_flush(
+            &[g(
+                barrier_sync::COMPUTE_SHADING,
+                barrier_access::NO_ACCESS,
+                barrier_sync::NONE,
+                barrier_access::NO_ACCESS,
+            )],
+            DIRTY_COMPUTE,
+        )
+        .unwrap();
+        assert_eq!(shader_writes_covered(ss, sa) & DIRTY_COMPUTE, DIRTY_COMPUTE);
+    }
+
+    #[test]
+    fn vk_cpu_has_source_is_sync_before() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        assert!(Tracker::has_source(&[t(
+            state::COPY_SOURCE,
+            state::PIXEL_SHADER_RESOURCE
+        )]));
+        assert!(Tracker::has_source(&[g(
+            BS::PIXEL_SHADING,
+            BA::SHADER_RESOURCE,
+            BS::COPY,
+            BA::COPY_SOURCE
+        )]));
+        assert!(!Tracker::has_source(&[g(
+            BS::NONE,
+            BA::NO_ACCESS,
+            BS::COPY,
+            BA::COPY_SOURCE
+        )]));
     }
 
     #[test]
