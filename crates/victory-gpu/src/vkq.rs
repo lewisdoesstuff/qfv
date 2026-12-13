@@ -924,6 +924,11 @@ mod coalesce {
             w18b = crate::w18b_opt(),
             w18b_dry_park = W18B_DRY_PARK.load(Ordering::Relaxed),
             w18b_dry_tick = W18B_DRY_TICK.load(Ordering::Relaxed),
+            // W39-3: wakes by a queue going dry, and breaker passes after
+            // one that flushed (since the start; `w39_dry` = the switch).
+            w39_dry = dry_flush_on(),
+            w39_dry_wake = W39_DRY_WAKE.load(Ordering::Relaxed),
+            w39_dry_wake_flush = W39_DRY_WAKE_FLUSH.load(Ordering::Relaxed),
             ecl_tids,
             flush_tids,
             "ecl_coalesce: ExecuteCommandLists calls parked and flushed (10 s; park_ms per frame)"
@@ -956,6 +961,7 @@ mod coalesce {
                     // before this park makes it return at once).
                     std::thread::park_timeout(wait);
                     let kicked = KICKED.swap(false, Ordering::AcqRel);
+                    let dry_woken = DRY_WOKEN.swap(false, Ordering::AcqRel);
                     let n = PENDING.load(Ordering::Acquire);
                     let (reason, limit) = if kicked {
                         (FlushReason::Poll, env().cfg.max_age_ns)
@@ -997,6 +1003,9 @@ mod coalesce {
                         })
                     }) {
                         W18B_DRY_TICK.fetch_add(1, Ordering::Relaxed);
+                        if dry_woken {
+                            W39_DRY_WAKE_FLUSH.fetch_add(1, Ordering::Relaxed);
+                        }
                         c.core.flush(FlushReason::Idle)
                     } else {
                         Vec::new()
@@ -1021,11 +1030,91 @@ mod coalesce {
             });
         if let Ok(h) = spawned {
             let _ = BREAKER_THREAD.set(h.thread().clone());
+            // W39-3: the watcher wakes it when a queue runs dry.
+            victory_vk::submit::set_queue_dry_hook(on_queue_dry);
         }
     }
 
     /// The breaker's thread, once it runs.
     static BREAKER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+    // ---- W39-3 (12-13): a queue that runs dry wakes the breaker ----------
+    //
+    // Run 2339 (m1 intro cutscene), checked against the code: Wave 18B
+    // already flushes a call at its park when its queue is starving
+    // (`w18b_dry_park`), and the breaker polls every [`W18B_DRY_POLL`] (1 ms)
+    // while anything is parked and flushes on a dry card (`w18b_dry_tick`).
+    // Both are counted as `idle=` in the 10 s line: `idle=209/259` were those
+    // flushes working (+68 park and +100 tick in the 23:21:04 split; one tick
+    // can flush several queues' batches). The `stall=` flushes (8 warnings,
+    // 7 a split at most) came with the card 95-100% busy (the `host` line:
+    // "nothing of ours queued 0.1-1.9 ms") at cuts where the title made no
+    // call for 20 ms (first binds, a budget reclaim at 23:19:08 and
+    // 23:19:32): not dry, so neither 18B check could fire, and an earlier
+    // flush would only have queued behind busy work. No fence poll was
+    // waiting on them either (a poll past the age kicks the breaker:
+    // `poll=`). Those flushes cost nothing and stay.
+    //
+    // The gap left: a batch parked while its queue was busy waits up to the
+    // 1 ms poll after the queue drains (`w18b_dry_tick` grew 100-1200 a
+    // split). With `VICTORY_VK_COALESCE_DRY_FLUSH` (toggled!, on; `=0`: the
+    // poll alone), the submitter's watcher, which wakes on every
+    // completion, reports a graphics or compute queue the moment it has
+    // completed everything handed to Vulkan
+    // (`victory_vk::submit::set_queue_dry_hook`), and with lists parked
+    // that unparks the breaker, whose 18B check then flushes at once.
+    // `w39_dry_wake=` / `w39_dry_wake_flush=` in the 10 s line (since the
+    // start): the wakes, and the breaker passes after one that flushed.
+
+    /// `VICTORY_VK_COALESCE_DRY_FLUSH` (on; `=0` off).
+    pub(super) fn dry_flush_on() -> bool {
+        crate::toggled!("VICTORY_VK_COALESCE_DRY_FLUSH", on)
+    }
+
+    /// The breaker was unparked by a queue going dry ([`on_queue_dry`]).
+    static DRY_WOKEN: AtomicBool = AtomicBool::new(false);
+    pub(super) static W39_DRY_WAKE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static W39_DRY_WAKE_FLUSH: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether queue `qi` going dry wakes the breaker: the switch and 18B
+    /// on, lists parked, and graphics or compute (nothing parks on
+    /// transfer).
+    pub(super) fn dry_wake_wanted(on: bool, w18b: bool, pending: usize, qi: usize) -> bool {
+        on && w18b && pending > 0 && qi < 2
+    }
+
+    /// The watcher's hook (on its thread: no lock, no wait).
+    fn on_queue_dry(qi: usize) {
+        if !dry_wake_wanted(
+            dry_flush_on(),
+            crate::w18b_opt(),
+            PENDING.load(Ordering::Acquire),
+            qi,
+        ) {
+            return;
+        }
+        let Some(t) = BREAKER_THREAD.get() else {
+            return;
+        };
+        DRY_WOKEN.store(true, Ordering::Release);
+        W39_DRY_WAKE.fetch_add(1, Ordering::Relaxed);
+        t.unpark();
+    }
+
+    #[cfg(test)]
+    mod w39_tests {
+        use super::dry_wake_wanted;
+
+        #[test]
+        fn coalesce_dry_wake_only_with_parked_lists_on_graphics_or_compute() {
+            assert!(dry_wake_wanted(true, true, 1, 0), "graphics");
+            assert!(dry_wake_wanted(true, true, 3, 1), "compute");
+            assert!(!dry_wake_wanted(true, true, 1, 2), "transfer never parks");
+            assert!(!dry_wake_wanted(true, true, 0, 0), "nothing parked");
+            assert!(!dry_wake_wanted(false, true, 1, 0), "=0");
+            assert!(!dry_wake_wanted(true, false, 1, 0), "18B off: no dry flush");
+        }
+    }
 
     // ---- Wave 18B: flush when the card has run dry ----------------------
     //

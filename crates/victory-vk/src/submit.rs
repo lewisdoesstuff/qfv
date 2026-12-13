@@ -739,6 +739,29 @@ fn note_card_idle(handed: &[u64; 3], done: &[u64; 3]) {
     }
 }
 
+/// W39-3: called by the watcher with a queue's index when that queue has
+/// just completed everything handed to Vulkan (it was busy at the
+/// watcher's last look). Set once ([`set_queue_dry_hook`]); it must be
+/// cheap and never block (it runs on the watcher thread).
+static QUEUE_DRY_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Sets the [`QUEUE_DRY_HOOK`] (the first call wins).
+pub fn set_queue_dry_hook(f: fn(usize)) {
+    let _ = QUEUE_DRY_HOOK.set(f);
+}
+
+/// The queues that went dry since the watcher's last look (`was_dry`, then
+/// updated): `handed` and `done` as in [`note_card_idle`].
+fn dry_edges(was_dry: &mut [bool; 3], handed: &[u64; 3], done: &[u64; 3]) -> [bool; 3] {
+    let mut edge = [false; 3];
+    for i in 0..3 {
+        let dry = handed[i] <= done[i];
+        edge[i] = dry && !was_dry[i];
+        was_dry[i] = dry;
+    }
+    edge
+}
+
 /// Nanoseconds the card has had nothing of ours in flight since the start,
 /// the stretch in progress included (lock-free reads; a stretch that ends
 /// between them is read again).
@@ -2512,6 +2535,8 @@ const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// flight; while anything is held or waited for it looks every
 /// [`BUSY_POLL`].
 fn watch(sh: Arc<Shared>) {
+    // W39-3: each queue's dryness at the last look (all dry at the start).
+    let mut was_dry = [true; 3];
     while !sh.stop.load(Ordering::Acquire) {
         let done = match sh.completed() {
             Ok(done) => {
@@ -2552,6 +2577,12 @@ fn watch(sh: Arc<Shared>) {
         };
         let _ = sh.flip_presents(flips);
         note_card_idle(&handed, &done.0);
+        let edges = dry_edges(&mut was_dry, &handed, &done.0);
+        if let Some(hook) = QUEUE_DRY_HOOK.get() {
+            for (qi, _) in edges.iter().enumerate().filter(|(_, e)| **e) {
+                hook(qi);
+            }
+        }
         // Wave 18B: proactive streaming readback of hot card-owned pages whose
         // GPU epoch has already completed. Runs off `sh.st` in one batched
         // Transfer DMA so title threads never hit `NoAccess` faults on
@@ -3530,6 +3561,33 @@ mod tests {
     use super::*;
     use crate::list::ValueWrite;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    // W39-3: the watcher reports a queue once, when it goes from work in
+    // flight to everything handed completed; not while it stays dry, and
+    // again after new work.
+    #[test]
+    fn vk_cpu_dry_edges_fire_once_per_busy_to_dry_change() {
+        let mut was = [true; 3];
+        // Graphics busy, compute busy: nothing went dry.
+        assert_eq!(dry_edges(&mut was, &[5, 3, 0], &[4, 2, 0]), [false; 3]);
+        // Graphics completes everything: one edge.
+        assert_eq!(
+            dry_edges(&mut was, &[5, 3, 0], &[5, 2, 0]),
+            [true, false, false]
+        );
+        // Still dry: no edge again.
+        assert_eq!(dry_edges(&mut was, &[5, 3, 0], &[5, 2, 0]), [false; 3]);
+        // Compute completes; graphics gets new work.
+        assert_eq!(
+            dry_edges(&mut was, &[6, 3, 0], &[5, 3, 0]),
+            [false, true, false]
+        );
+        // Graphics completes the new work: an edge again.
+        assert_eq!(
+            dry_edges(&mut was, &[6, 3, 0], &[6, 3, 0]),
+            [true, false, false]
+        );
+    }
 
     // Frame pacing (12-09): the present gate and skip follow what the glue
     // sets each frame (the in-run A/B), whatever the environment said.
