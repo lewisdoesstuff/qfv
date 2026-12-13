@@ -5488,19 +5488,26 @@ impl Recorder {
         let audit_base = arena.audit_base();
         let hoisted = !self.may_write && !(hoist_ranges_on() && !range_clear);
         let parts = part_clamps_on();
-        // Wave 37: a draw's pass begins here, as its `flush_graphics` below
-        // would begin it, so the part it runs in is known (a pass after
-        // writes begins a new part; Wave 38: only here).
+        // Wave 37/38b: a draw's pass begins here in a fresh part when writes
+        // happened in the current part, so every clamped draw in the pass
+        // batches into one part clamp before it. If a plain draw already
+        // opened the pass while the part was dirty (e.g. terrain/shadow ST_DS
+        // draws inside a shared pass), end the pass once and split the part
+        // once rather than breaking the pass inline on every single call.
         if !hoisted
             && parts
             && !matches!(kind, Indirect::Dispatch | Indirect::DispatchSingle)
-            && !self.pass_open
             && self.st.pipeline[GFX].is_some()
             && !(self.compute_list && self.compute_only)
         {
-            self.ensure_pass_split();
-            if self.fail.is_some() {
-                return;
+            if self.pass_open && self.part_dirty && self.open_queries == 0 && self.split_due() {
+                self.end_pass(PassEnd::Indirect);
+            }
+            if !self.pass_open {
+                self.ensure_pass_split();
+                if self.fail.is_some() {
+                    return;
+                }
             }
         }
         let (at, diag) = if hoisted {
@@ -8536,17 +8543,20 @@ mod tests {
         let p = w.pixels(dev);
         assert!(drawn(&p, 0, 0), "the batch saw the copied record");
 
-        // 3. A copy, a plain draw's pass, then a clamped call in it: inline
-        //    (the pass breaks for it), no part split.
+        // 3. Wave 38b: a copy, a plain draw's pass, then two clamped calls in
+        //    it: the first breaks the pass once and splits a new part, and
+        //    both clamped calls batch into that part with no further breaks.
         let mut r = w.recorder(dev);
         r.copy_buffer((args.buffer, 0), (args.buffer, 64), 16);
         setup(&mut r, &w, 0);
         r.draw(3, 1, 0, 0);
         r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
-        assert_eq!(passes(&r), 2, "the inline clamp broke the pass");
+        r.indirect(Indirect::Draw, args.address, 16, 1, None, true);
+        assert_eq!(passes(&r), 2, "one pass break to split into a clean part");
         let rec = r.finish().unwrap();
-        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Inline);
-        assert!(rec.segments[0].run.is_empty(), "no part split, no batch");
+        assert_eq!(rec.clamps[0].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.clamps[1].at, indirect::ClampAt::Part(1));
+        assert_eq!(rec.segments[0].run.len(), 3, "part 0, the batch, part 1");
         run_clamped(&w, dev, rec);
         dev.free(&args);
         w.end(dev);
