@@ -114,6 +114,8 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    dropped: u64,
+    last_busy: usize,
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -128,6 +130,17 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            dropped: {
+                #[cfg(all(windows, feature = "vk"))]
+                {
+                    crate::vklist::not_ready_skips()
+                }
+                #[cfg(not(all(windows, feature = "vk")))]
+                {
+                    0
+                }
+            },
+            last_busy: 0,
             logged: now,
             caption: None,
         }
@@ -218,14 +231,25 @@ impl Meter {
                 );
             }
             // The tools read this line (`framestats.py`, `measure.py`): its
-            // text stays as it was. The fields no vk path feeds (dropped
-            // draws, pipelines being made) are 0.
+            // text stays as it was, with real counts for draws skipped while
+            // their pipeline was compiling and pipelines currently in flight.
+            #[cfg(all(windows, feature = "vk"))]
+            let (dropped, making) = {
+                let now = crate::vklist::not_ready_skips();
+                let delta = now.saturating_sub(self.dropped);
+                self.dropped = now;
+                let (busy, _) = crate::vkpipe::compile_load(self.last_busy);
+                self.last_busy = busy;
+                (delta, busy)
+            };
+            #[cfg(not(all(windows, feature = "vk")))]
+            let (dropped, making) = (0u64, 0usize);
             tracing::info!(
                 target: "victory_gpu::host::frame_lines",
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped 0 without a host pipeline (0 being made) and \
+                 dropped {dropped} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect"
             );
             // Once, in every build: whether mimalloc got large pages.

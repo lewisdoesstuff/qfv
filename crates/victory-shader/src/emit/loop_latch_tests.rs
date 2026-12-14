@@ -161,9 +161,9 @@ fn endless_latch_loop() -> Vec<u32> {
     words
 }
 
-/// Run on the module interpreter: the lane stopped by the limit goes on
-/// after the loop and exports the count it reached (the pixel keeps its
-/// colour), and nothing discards.
+/// Run on the module interpreter with an explicit cap (`TEST_LOOP_LIMIT=128`):
+/// the lane stopped by the limit goes on after the loop and exports the count
+/// it reached (the pixel keeps its colour), and nothing discards.
 #[test]
 fn a_lane_stopped_by_the_limit_at_a_latch_exports_its_colour() {
     use super::bitcode::interp::{LAST, SEEDS};
@@ -176,9 +176,11 @@ fn a_lane_stopped_by_the_limit_at_a_latch_exports_its_colour() {
     let res = resource::track(&p, &n.layout, n.stage, None).unwrap();
     let io = io::raise(&p, &n).unwrap();
     let st = structure::structure(&p).unwrap();
+    TEST_LOOP_LIMIT.with(|l| l.set(Some(128)));
     SEEDS.with(|s| *s.borrow_mut() = vec![0, 1]);
     let r = emit(&c, &n, &p, &st, &io, &res);
     SEEDS.with(|s| s.borrow_mut().clear());
+    TEST_LOOP_LIMIT.with(|l| l.set(None));
     r.unwrap();
     let runs = LAST.with(|l| std::mem::take(&mut *l.borrow_mut()));
     assert_eq!(runs.len(), 2);
@@ -195,9 +197,39 @@ fn a_lane_stopped_by_the_limit_at_a_latch_exports_its_colour() {
             .map(|(_, args)| f32::from_bits(*args.last().unwrap() as u32))
             .collect();
         assert_eq!(colours.len(), 4, "{run:?}");
-        // v2 counts 1, 2, ... once an iteration: the limit's count (128 in a pixel program).
+        // v2 counts 1, 2, ... once an iteration: the explicit 128 cap.
         for c in colours {
             assert!((127.0..=129.0).contains(&c), "{c}: {run:?}");
         }
     }
+}
+
+/// By default (`loop_limit() == 0`), a finite loop runs uncapped and emits no
+/// loop-guard discard or cap truncation.
+#[test]
+fn default_loop_limit_runs_uncapped_without_counter_cap() {
+    use super::bitcode::interp::{LAST, SEEDS};
+    let n = native(&latch_loop());
+    let isg1 = container::signature(&[], true);
+    let osg1 = container::signature(&[target()], false);
+    let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&n.patched_code(), n.wave64, n.vgprs).unwrap();
+    let res = resource::track(&p, &n.layout, n.stage, None).unwrap();
+    let io = io::raise(&p, &n).unwrap();
+    let st = structure::structure(&p).unwrap();
+    assert_eq!(loop_limit(), 0);
+    SEEDS.with(|s| *s.borrow_mut() = vec![0]);
+    let r = emit(&c, &n, &p, &st, &io, &res);
+    SEEDS.with(|s| s.borrow_mut().clear());
+    r.unwrap();
+    let runs = LAST.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    assert_eq!(runs.len(), 1);
+    let colours: Vec<f32> = runs[0]
+        .effects
+        .iter()
+        .filter(|(what, _)| what.contains("storeOutput"))
+        .map(|(_, args)| f32::from_bits(*args.last().unwrap() as u32))
+        .collect();
+    assert_eq!(colours, vec![5.0, 5.0, 5.0, 5.0]);
 }

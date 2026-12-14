@@ -3125,7 +3125,7 @@ impl Side {
                 base,
                 first_instance,
             } => rec.draw_indexed(indices, instances, first, base, first_instance),
-            Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
+            Draw::Mesh { x, y, z } => rec.dispatch_mesh(x, y, z),
             // Wave 38: an indirect mesh call of an `ST_DS_…` pipeline is
             // clamped (Y = Z = 1); found once per pipeline, asked of mesh
             // calls only. `VICTORY_VK_MESH_YZ_AUDIT`: every indirect mesh
@@ -4019,9 +4019,8 @@ pub(crate) enum Draw {
         base: i32,
         first_instance: u32,
     },
-    /// `DispatchMesh` with `x` groups (the title's mesh programs take x
-    /// only).
-    Mesh { x: u32 },
+    /// `DispatchMesh(x, y, z)` (direct mesh-task draw).
+    Mesh { x: u32, y: u32, z: u32 },
     /// `ExecuteIndirect` of a draw, indexed draw or mesh signature (P7).
     Indirect(values::Call),
 }
@@ -6216,24 +6215,36 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
     wait_ticket_kind(b, ticket, false)
 }
 
-/// `WAIT_PIPELINES=1` (also `LARP_WAIT_PIPELINES=1` /
-/// `VICTORY_WAIT_PIPELINES=1`): never skip a draw or dispatch while its
-/// pipeline is compiling; wait until the compile pool finishes it, overriding
-/// `VICTORY_VK_GFX_WAIT_MS` and `VICTORY_VK_WAIT_BUDGET_S`.
+/// Whether draws and dispatches wait until their pipeline finishes compiling
+/// instead of skipping (`Skip::NotReady`).
+///
+/// Default: **on** (`true`), so geometry and compute work are never skipped
+/// while pipelines compile. Explicit wait switches (`WAIT_PIPELINES`,
+/// `LARP_WAIT_PIPELINES`, `VICTORY_WAIT_PIPELINES`) take precedence when set
+/// (`0` opts into skipping, any other non-empty value waits); otherwise
+/// `VICTORY_ASYNC_PIPELINES` (`0` waits, any other non-empty value allows
+/// skipping within `VICTORY_VK_WAIT_BUDGET_S` / `VICTORY_VK_GFX_WAIT_MS`).
 fn wait_pipelines_from(get: impl Fn(&str) -> Option<String>) -> bool {
-    const NAMES: [&str; 3] = [
+    const WAIT_NAMES: [&str; 3] = [
         "WAIT_PIPELINES",
         "LARP_WAIT_PIPELINES",
         "VICTORY_WAIT_PIPELINES",
     ];
-    NAMES.iter().any(|name| {
-        get(name)
-            .map(|v| {
-                let t = v.trim();
-                !t.is_empty() && t != "0"
-            })
-            .unwrap_or(false)
-    })
+    for name in WAIT_NAMES {
+        if let Some(v) = get(name) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t != "0";
+            }
+        }
+    }
+    if let Some(v) = get("VICTORY_ASYNC_PIPELINES") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t == "0";
+        }
+    }
+    true
 }
 
 fn wait_pipelines_on() -> bool {
@@ -6241,16 +6252,16 @@ fn wait_pipelines_on() -> bool {
     *ON.get_or_init(|| wait_pipelines_from(|k| std::env::var(k).ok()))
 }
 
-/// `VICTORY_VK_GFX_WAIT_MS=n` (main 12-03, run 1182): a draw waits at most
-/// n ms for its pipeline, then is skipped (a missing draw for a frame); a
-/// dispatch keeps the thread's budget (its output may be read by the title).
-/// Unset: 50 ms, the production profile's value (runs 2072..2089); a
-/// non-number is no limit.
+/// `VICTORY_VK_GFX_WAIT_MS=n`: when pipeline waiting is explicitly disabled
+/// (`VICTORY_WAIT_PIPELINES=0` or `VICTORY_ASYNC_PIPELINES=1`), a draw waits
+/// at most `n` ms for its pipeline before skipping; unset or non-number means
+/// no per-draw cap beyond `VICTORY_VK_WAIT_BUDGET_S`.
 fn gfx_wait_limit() -> Option<Duration> {
     static L: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *L.get_or_init(|| {
         std::env::var("VICTORY_VK_GFX_WAIT_MS")
-            .map_or(Some(50), |v| v.parse::<u64>().ok())
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_millis)
     })
 }
@@ -9789,21 +9800,34 @@ mod tests {
     #[test]
     fn vk_cpu_wait_pipelines_env_honors_standard_and_larp_switches() {
         let none = |_: &str| None;
-        assert!(!wait_pipelines_from(none));
-        let off = |k: &str| match k {
-            "WAIT_PIPELINES" | "LARP_WAIT_PIPELINES" | "VICTORY_WAIT_PIPELINES" => {
-                Some("0".to_string())
-            }
-            _ => None,
-        };
-        assert!(!wait_pipelines_from(off));
+        assert!(
+            wait_pipelines_from(none),
+            "default waits instead of skipping"
+        );
         for key in [
             "WAIT_PIPELINES",
             "LARP_WAIT_PIPELINES",
             "VICTORY_WAIT_PIPELINES",
         ] {
+            let off = |k: &str| (k == key).then(|| "0".to_string());
+            assert!(!wait_pipelines_from(off), "{key}=0 must allow skipping");
             let on = |k: &str| (k == key).then(|| "1".to_string());
             assert!(wait_pipelines_from(on), "{key}=1 must enable full waits");
         }
+        assert!(
+            wait_pipelines_from(|k| (k == "VICTORY_ASYNC_PIPELINES").then(|| "0".to_string())),
+            "VICTORY_ASYNC_PIPELINES=0 must enable full waits"
+        );
+        assert!(
+            !wait_pipelines_from(|k| (k == "VICTORY_ASYNC_PIPELINES").then(|| "1".to_string())),
+            "VICTORY_ASYNC_PIPELINES=1 must allow skipping"
+        );
+        // Explicit wait switch overrides VICTORY_ASYNC_PIPELINES=1.
+        let both = |k: &str| match k {
+            "VICTORY_WAIT_PIPELINES" => Some("1".to_string()),
+            "VICTORY_ASYNC_PIPELINES" => Some("1".to_string()),
+            _ => None,
+        };
+        assert!(wait_pipelines_from(both));
     }
 }

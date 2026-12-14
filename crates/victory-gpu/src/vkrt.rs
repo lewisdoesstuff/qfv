@@ -1822,6 +1822,9 @@ mod host {
                 *last = now;
                 d
             };
+            let skipped = STATS[S_SKIPPED].load(Ordering::Relaxed);
+            let skip_why: [u64; 12] = std::array::from_fn(|i| SKIP_WHY[i].load(Ordering::Relaxed));
+            let skip_why_sum: u64 = skip_why.iter().sum();
             tracing::info!(
                 cbs = c[R_CBS],
                 ops = c[R_OPS],
@@ -1923,6 +1926,23 @@ mod host {
                 ),
                 tx_opt = u8::from(transform_on()),
                 flip_non_meshlet = c[R_FLIP_NON_MESHLET],
+                skipped = %format_args!(
+                    "total={} why_sum={} blas={}/{}/{} tlas={}/{}/{} geom={}/{}/{}/{}/{}/{}",
+                    skipped,
+                    skip_why_sum,
+                    skip_why[W_BLAS_EMPTY],
+                    skip_why[W_BLAS_INACTIVE],
+                    skip_why[W_BLAS_ERR],
+                    skip_why[W_TLAS_EMPTY],
+                    skip_why[W_TLAS_RESOLVE],
+                    skip_why[W_TLAS_ERR],
+                    skip_why[W_GEOM_AABB],
+                    skip_why[W_GEOM_VFMT16],
+                    skip_why[W_GEOM_VFMT_OTHER],
+                    skip_why[W_GEOM_IFMT53],
+                    skip_why[W_GEOM_IFMT_OTHER],
+                    skip_why[W_GEOM_RESOLVE],
+                ),
                 "vk RT: 10 s"
             );
         }

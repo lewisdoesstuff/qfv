@@ -466,17 +466,13 @@ struct Lower<'a> {
     tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
-/// its data says; data the host has not mirrored yet (a null view reads
-/// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit at a back edge
-/// a conditional branch takes (or at a latch block only such a branch
-/// reaches, [`Lower::branch_latch`]) leaves the loop the branch's other way;
-/// at any other plain jump back it leaves the program as killed (a pixel
-/// discards, `abort_block`).
-// shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+/// Default loop iteration limit: `0` (uncapped). Loops run until their own
+/// exit condition, matching console execution. If `VICTORY_SHADER_LOOP_LIMIT`
+/// is set to a non-zero count, each loop header counts iterations up to that
+/// cap: a lane reaching the limit at a conditional back edge (or a latch block
+/// only such a branch reaches, [`Lower::branch_latch`]) leaves via the loop's
+/// natural exit; at any other plain jump back it leaves through `abort_block`.
+pub(super) const LOOP_LIMIT: u32 = 0;
 
 /// Whether the title's program `p` writes to unordered views: stores or atomics to images or
 /// buffers, or through flat global addresses (title memory, through a view of ours too). Only
@@ -487,8 +483,10 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 /// traversals out, so translations with `VICTORY_EARLY_DEPTH=0` are unchanged.)
 pub(super) fn writes_uavs(p: &Program) -> bool {
     p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
-            && (i.name().contains("store") || i.name().contains("atomic"))
+        matches!(
+            i.fields,
+            Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+        ) && (i.name().contains("store") || i.name().contains("atomic"))
     })
 }
 
@@ -1721,9 +1719,15 @@ impl<'a> Lower<'a> {
         // The console's early depth test, where it asks for one and the rule gives it
         // (`VICTORY_EARLY_DEPTH` and its guards, [`super::early_depth_of`]): DXIL's
         // ForceEarlyDepthStencil, SPIR-V's `EarlyFragmentTests`.
-        if let StageIo::Ps { db_shader_control, .. } = &x.native.io
-            && super::early_depth_of(*db_shader_control, &s.outputs, writes_uavs(p), super::EarlyDepthRule::now())
-                == super::EarlyDepth::Given
+        if let StageIo::Ps {
+            db_shader_control, ..
+        } = &x.native.io
+            && super::early_depth_of(
+                *db_shader_control,
+                &s.outputs,
+                writes_uavs(p),
+                super::EarlyDepthRule::now(),
+            ) == super::EarlyDepth::Given
         {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
@@ -1988,8 +1992,9 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
-            let cut_short =
-                x.st.exits
+            let cut_short = super::loop_limit() != 0
+                && x.st
+                    .exits
                     .iter()
                     .enumerate()
                     .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
@@ -3061,21 +3066,24 @@ impl<'a> Lower<'a> {
         if self.rq.is_active() && self.paired {
             return Err(unsupported(0, "a lifted ray query with paired lanes"));
         }
-        // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
+        // Optional loop-header iteration counters (only when
+        // `VICTORY_SHADER_LOOP_LIMIT` is non-zero). Not emitted for lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`).
-        for &b in &order {
-            if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
-                continue;
-            }
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
+        if super::loop_limit() != 0 {
+            for &b in &order {
+                if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
+                    continue;
+                }
+                let header = p.blocks[b]
+                    .preds
+                    .iter()
+                    .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+                if header {
+                    let blk = self.block[b].expect("reachable");
+                    let phi = self.s.m.phi(blk, self.s.t.i32);
+                    self.counters.insert(b, (phi, Vec::new()));
+                }
             }
         }
         self.cur = self.s.entry;
@@ -11158,23 +11166,11 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = super::loop_limit();
+        debug_assert!(
+            limit > 0,
+            "count_next is only emitted with a non-zero loop limit"
+        );
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);

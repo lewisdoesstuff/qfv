@@ -99,11 +99,11 @@ pub(crate) mod bitcode;
 mod choice_tests;
 #[cfg(test)]
 mod compute_pair_tests;
-#[cfg(test)]
-mod cuts_tests;
 pub(crate) mod container;
 #[cfg(all(test, windows))]
 mod cube_level_tests;
+#[cfg(test)]
+mod cuts_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(windows)]
@@ -229,26 +229,33 @@ pub use shader::{
     set_memory_view_limit, set_view_heap_limit, view_heap_limit,
 };
 
-/// The loop limit without an override: 2^20.
+/// The loop limit without an override: `0` (uncapped; loops run until their
+/// own exit condition, matching console execution).
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
-/// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
+#[cfg(test)]
+thread_local! {
+    /// Per-test override for [`loop_limit`] so unit tests can exercise a finite
+    /// loop cap without changing global process state.
+    pub(super) static TEST_LOOP_LIMIT: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Optional iteration cap after which a translated loop is left, per lane and
+/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`] (`0`, uncapped).
 ///
-/// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
-/// every lane of a full-screen pass still runs for seconds (2^20 times a
-/// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`victory-gpu`'s does).
+/// Setting `VICTORY_SHADER_LOOP_LIMIT` (decimal or `0x` hex, `>= 1`) caps
+/// loops at that exact count as a diagnostic/TDR aid; unset or `0` emits no
+/// loop counter at all. The value is part of the translation, so the shader
+/// cache keys on it (`translation_settings`).
 pub fn loop_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_LOOP_LIMIT.with(|l| l.get()) {
+        return n;
+    }
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
+        parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
     })
 }
 
@@ -345,7 +352,9 @@ pub fn early_depth_coverage_late() -> bool {
         return coverage;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH_COVERAGE_LATE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_EARLY_DEPTH_COVERAGE_LATE").is_none_or(|v| v != "0")
+    })
 }
 
 /// Whether a pixel program that may discard ([`KILL_ENABLE`]) and writes no unordered views
@@ -381,7 +390,11 @@ pub(crate) struct EarlyDepthRule {
 impl EarlyDepthRule {
     /// The rule this run translates by.
     pub(crate) fn now() -> Self {
-        Self { on: early_depth(), coverage_late: early_depth_coverage_late(), kill_late: early_depth_kill_late() }
+        Self {
+            on: early_depth(),
+            coverage_late: early_depth_coverage_late(),
+            kill_late: early_depth_kill_late(),
+        }
     }
 
     /// One bit a switch: 1 [`early_depth`], 2 [`early_depth_coverage_late`], 4
@@ -459,14 +472,18 @@ static EARLY_DEPTH_COUNTS: [[std::sync::atomic::AtomicU64; 5]; 2] =
 /// ([`early_depth_coverage_late`]), because they may discard and write no unordered views
 /// ([`early_depth_kill_late`]). (Translations served from the shader cache are not counted.)
 pub fn early_depth_counts() -> [u64; 5] {
-    EARLY_DEPTH_COUNTS[0].each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+    EARLY_DEPTH_COUNTS[0]
+        .each_ref()
+        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// [`early_depth_counts`] of the translations for the direct SPIR-V emitter
 /// (`emit_spirv::translate_spirv`, the vk route): `given` is the modules declaring
 /// `EarlyFragmentTests`. (Those served from the SPIR-V cache are not counted.)
 pub fn early_depth_counts_spirv() -> [u64; 5] {
-    EARLY_DEPTH_COUNTS[1].each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+    EARLY_DEPTH_COUNTS[1]
+        .each_ref()
+        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -996,8 +1013,8 @@ pub mod w19c {
     }
 }
 
-/// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0. Pure, for testing.
+/// `VICTORY_SHADER_LOOP_LIMIT`'s value; `0` (uncapped) when it is unset,
+/// unreadable or `0`. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -1990,9 +2007,14 @@ fn emit_program(
     let geometry = geometry_state(c, native)?;
     // (as `lower` decides it, counted for a program that translates)
     let early = match &native.io {
-        crate::native::StageIo::Ps { db_shader_control, .. } => {
-            early_depth_of(*db_shader_control, &outputs, lower::writes_uavs(p), EarlyDepthRule::now())
-        }
+        crate::native::StageIo::Ps {
+            db_shader_control, ..
+        } => early_depth_of(
+            *db_shader_control,
+            &outputs,
+            lower::writes_uavs(p),
+            EarlyDepthRule::now(),
+        ),
         _ => EarlyDepth::NotAsked,
     };
     let l = lower::lower(&lower::Parts {
@@ -2242,6 +2264,7 @@ mod tests {
 
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
+        assert_eq!(LOOP_LIMIT, 0);
         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
         assert_eq!(parse_loop_limit(Some("4096")), 4096);
         assert_eq!(parse_loop_limit(Some(" 0x1000 ")), 4096);
@@ -2378,7 +2401,11 @@ mod tests {
             usage: 1,
             half: false,
         };
-        let rule = |on, coverage_late, kill_late| EarlyDepthRule { on, coverage_late, kill_late };
+        let rule = |on, coverage_late, kill_late| EarlyDepthRule {
+            on,
+            coverage_late,
+            kill_late,
+        };
         let all = rule(true, true, true);
         let none = rule(true, false, false);
         let off = rule(false, true, true);
@@ -2388,35 +2415,69 @@ mod tests {
         // and motion with atomics (unordered views).
         let glass = 0x1450;
         for r in [all, none] {
-            assert_eq!(early_depth_of(glass, &target, true, r), EarlyDepth::Given, "{r:?}");
+            assert_eq!(
+                early_depth_of(glass, &target, true, r),
+                EarlyDepth::Given,
+                "{r:?}"
+            );
         }
         assert_eq!(early_depth_of(glass, &target, true, off), EarlyDepth::Off);
-        assert_eq!(early_depth_of(glass, &target, false, rule(false, false, false)), EarlyDepth::Off);
+        assert_eq!(
+            early_depth_of(glass, &target, false, rule(false, false, false)),
+            EarlyDepth::Off
+        );
         // Plain opaque: depth before the program, no kill, no views written.
         let opaque = 0x1410;
-        assert_eq!(early_depth_of(opaque, &target, false, all), EarlyDepth::Given);
+        assert_eq!(
+            early_depth_of(opaque, &target, false, all),
+            EarlyDepth::Given
+        );
         assert_eq!(early_depth_of(opaque, &target, false, off), EarlyDepth::Off);
         // Early Z then late Z alone is the hardware's choice, not the title's.
-        assert_eq!(early_depth_of(0x50, &target, false, all), EarlyDepth::NotAsked);
+        assert_eq!(
+            early_depth_of(0x50, &target, false, all),
+            EarlyDepth::NotAsked
+        );
         assert_eq!(early_depth_of(0, &target, false, all), EarlyDepth::NotAsked);
         // A depth or stencil export keeps the late test, whatever the switches.
         for r in [all, none, off] {
             for flag in [1, 2, 4] {
-                assert_eq!(early_depth_of(glass | flag, &target, true, r), EarlyDepth::Exports, "{flag} {r:?}");
+                assert_eq!(
+                    early_depth_of(glass | flag, &target, true, r),
+                    EarlyDepth::Exports,
+                    "{flag} {r:?}"
+                );
             }
             for kind in 17..=20 {
-                assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true, r), EarlyDepth::Exports, "{kind} {r:?}");
+                assert_eq!(
+                    early_depth_of(glass, &[el(16), el(kind)], true, r),
+                    EarlyDepth::Exports,
+                    "{kind} {r:?}"
+                );
             }
         }
         // A coverage export (MASK_EXPORT_ENABLE or SV_Coverage) keeps the late
         // test with its guard, also where it writes views; without the guard,
         // the early test as before.
         let coverage = [el(16), el(14)];
-        for (control, outputs) in [(opaque | MASK_EXPORT_ENABLE, &target[..]), (opaque, &coverage[..])] {
+        for (control, outputs) in [
+            (opaque | MASK_EXPORT_ENABLE, &target[..]),
+            (opaque, &coverage[..]),
+        ] {
             for uavs in [false, true] {
-                assert_eq!(early_depth_of(control, outputs, uavs, all), EarlyDepth::Coverage, "{control:#x}");
-                assert_eq!(early_depth_of(control, outputs, uavs, rule(true, true, false)), EarlyDepth::Coverage);
-                assert_eq!(early_depth_of(control, outputs, uavs, none), EarlyDepth::Given);
+                assert_eq!(
+                    early_depth_of(control, outputs, uavs, all),
+                    EarlyDepth::Coverage,
+                    "{control:#x}"
+                );
+                assert_eq!(
+                    early_depth_of(control, outputs, uavs, rule(true, true, false)),
+                    EarlyDepth::Coverage
+                );
+                assert_eq!(
+                    early_depth_of(control, outputs, uavs, none),
+                    EarlyDepth::Given
+                );
                 assert_eq!(early_depth_of(control, outputs, uavs, off), EarlyDepth::Off);
             }
         }
@@ -2425,13 +2486,28 @@ mod tests {
         // views (glass) keeps the early one; without the guard, early as before.
         let dither = opaque | KILL_ENABLE;
         assert_eq!(dither, glass);
-        assert_eq!(early_depth_of(dither, &target, false, all), EarlyDepth::Discards);
-        assert_eq!(early_depth_of(dither, &target, false, rule(true, false, true)), EarlyDepth::Discards);
-        assert_eq!(early_depth_of(dither, &target, true, all), EarlyDepth::Given);
-        assert_eq!(early_depth_of(dither, &target, false, none), EarlyDepth::Given);
+        assert_eq!(
+            early_depth_of(dither, &target, false, all),
+            EarlyDepth::Discards
+        );
+        assert_eq!(
+            early_depth_of(dither, &target, false, rule(true, false, true)),
+            EarlyDepth::Discards
+        );
+        assert_eq!(
+            early_depth_of(dither, &target, true, all),
+            EarlyDepth::Given
+        );
+        assert_eq!(
+            early_depth_of(dither, &target, false, none),
+            EarlyDepth::Given
+        );
         assert_eq!(early_depth_of(dither, &target, false, off), EarlyDepth::Off);
         // A coverage export that may discard counts as a coverage export.
-        assert_eq!(early_depth_of(dither | MASK_EXPORT_ENABLE, &target, false, all), EarlyDepth::Coverage);
+        assert_eq!(
+            early_depth_of(dither | MASK_EXPORT_ENABLE, &target, false, all),
+            EarlyDepth::Coverage
+        );
     }
 
     /// The rule's cache-key bits, and [`translation_settings`]' ` early-depth=` part: 7 by
@@ -2439,7 +2515,11 @@ mod tests {
     /// the guards).
     #[test]
     fn the_early_depth_rule_is_keyed_only_when_on() {
-        let rule = |on, coverage_late, kill_late| EarlyDepthRule { on, coverage_late, kill_late };
+        let rule = |on, coverage_late, kill_late| EarlyDepthRule {
+            on,
+            coverage_late,
+            kill_late,
+        };
         assert_eq!(rule(true, true, true).bits(), 7);
         assert_eq!(rule(true, false, true).bits(), 5);
         assert_eq!(rule(true, true, false).bits(), 3);
@@ -2531,7 +2611,13 @@ mod tests {
                 geometry: None,
             })
             .unwrap();
-            let route = |spirv| if spirv { early_depth_counts_spirv() } else { early_depth_counts() };
+            let route = |spirv| {
+                if spirv {
+                    early_depth_counts_spirv()
+                } else {
+                    early_depth_counts()
+                }
+            };
             let before = route(spirv);
             let (dxil, words) = if spirv {
                 let (out, words) = crate::emit_spirv::capture_for_test(&Default::default(), || {
@@ -2540,7 +2626,10 @@ mod tests {
                 out.unwrap();
                 (Vec::new(), words.unwrap().0)
             } else {
-                (emit(&c, &native, &p, &st, &io, &res).unwrap().dxil, Vec::new())
+                (
+                    emit(&c, &native, &p, &st, &io, &res).unwrap().dxil,
+                    Vec::new(),
+                )
             };
             let after = route(spirv);
             EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
@@ -2560,22 +2649,43 @@ mod tests {
         assert!(after[0] > before[0], "counted as given");
         // With kill: the late test for its discards (the dither fade-in).
         let (discards, _, before, after) = guarded(0x1450, true, both);
-        assert!(!discards, "may discard, writes no unordered views: the late test");
-        assert!(after[4] > before[4], "counted as left late for its discards");
+        assert!(
+            !discards,
+            "may discard, writes no unordered views: the late test"
+        );
+        assert!(
+            after[4] > before[4],
+            "counted as left late for its discards"
+        );
         let (kill_early, _, _, _) = guarded(0x1450, true, Some((true, false)));
-        assert!(kill_early, "VICTORY_EARLY_DEPTH_KILL_LATE=0: the early test, as before");
+        assert!(
+            kill_early,
+            "VICTORY_EARLY_DEPTH_KILL_LATE=0: the early test, as before"
+        );
         // A coverage export: the late test, and the translation the switch off gives.
         let (coverage, mask_dxil, before, after) = guarded(0x1510, true, both);
         assert!(!coverage, "a coverage export keeps the late test");
-        assert!(after[3] > before[3], "counted as left late for its coverage");
+        assert!(
+            after[3] > before[3],
+            "counted as left late for its coverage"
+        );
         let (_, off_dxil, _, _) = guarded(0x1510, false, both);
-        assert_eq!(mask_dxil, off_dxil, "a coverage export's translation changed with the switch");
+        assert_eq!(
+            mask_dxil, off_dxil,
+            "a coverage export's translation changed with the switch"
+        );
         let (coverage_early, _, _, _) = guarded(0x1510, true, Some((false, true)));
-        assert!(coverage_early, "VICTORY_EARLY_DEPTH_COVERAGE_LATE=0: the early test, as before");
+        assert!(
+            coverage_early,
+            "VICTORY_EARLY_DEPTH_COVERAGE_LATE=0: the early test, as before"
+        );
         let (off, off_opaque, before, after) = guarded(0x1410, false, both);
         assert!(!off, "switched off: the late test, as before");
         assert!(after[1] > before[1], "counted as left late");
-        assert_ne!(dxil, off_opaque, "the declaration is in the DXIL (so in vkpipe's SPIR-V key)");
+        assert_ne!(
+            dxil, off_opaque,
+            "the declaration is in the DXIL (so in vkpipe's SPIR-V key)"
+        );
         let (late, _, _, _) = guarded(0, true, both);
         assert!(!late, "the console tests after the program: the late test");
         // The direct SPIR-V route: `OpExecutionMode %main EarlyFragmentTests` exactly where
@@ -2597,7 +2707,11 @@ mod tests {
         EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(both));
         let (given, _, words, before, after) = translate(0x1410, true, true);
         assert!(given);
-        assert_eq!(early_fragment_tests(&words), 1, "opaque: EarlyFragmentTests");
+        assert_eq!(
+            early_fragment_tests(&words),
+            1,
+            "opaque: EarlyFragmentTests"
+        );
         assert!(after[0] > before[0], "counted as given on the SPIR-V route");
         crate::emit_spirv::tests::validate_spirv_structure(&words).unwrap();
         crate::emit_spirv::tests::spirv_val(&words);

@@ -13,17 +13,16 @@ use crate::graphics::DEFAULT_RENDER_SCALE_PCT;
 /// sets that the user does not choose in the window. One table, so a switch
 /// that becomes victory's own default is one line to delete.
 ///
-/// Not here (12-13): `VICTORY_SHADER_LOOP_LIMIT=1048576` (the loop limit's
-/// default, read only by a `diagnostics` build), and W30, W33 and W19C=3,
-/// which `victory.exe` exports itself when unset (`vk_env`). Kept:
+/// Not here: `VICTORY_SHADER_LOOP_LIMIT` (uncapped by default),
+/// `VICTORY_VK_GFX_WAIT_MS` / `VICTORY_VK_WAIT_BUDGET_S` (draws wait for
+/// compiling pipelines by default), and W30, W33 and W19C=3, which
+/// `victory.exe` exports itself when unset (`vk_env`). Kept:
 /// `VICTORY_WAVE_SELECTIVE_SKIPS=1`, whose raw value keys the translation
 /// cache (removing it would translate every shader again).
 pub const VK_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_VK_RES_SHRINK_FRAMES", "20"),
     ("VICTORY_VK_BREADCRUMBS", "0"),
     ("VICTORY_VK_EXIT_ON_LOST", "1"),
-    ("VICTORY_VK_WAIT_BUDGET_S", "8"),
-    ("VICTORY_VK_GFX_WAIT_MS", "50"),
     ("VICTORY_VK_CMD_POOL", "release"),
     ("VICTORY_VK_CLASS_C", "1"),
     ("VICTORY_VK_RES_HIGH", "90"),
@@ -1091,6 +1090,11 @@ mod tests {
             !VK_DEFAULTS
                 .iter()
                 .any(|(k, _)| *k == "VICTORY_SHADER_LOOP_LIMIT")
+        );
+        assert!(
+            !VK_DEFAULTS
+                .iter()
+                .any(|(k, _)| *k == "VICTORY_VK_GFX_WAIT_MS")
         );
         assert!(VK_DEFAULTS.contains(&("VICTORY_WAVE_SELECTIVE_SKIPS", "1")));
     }

@@ -870,17 +870,12 @@ pub(crate) mod state {
             side.dispatch(x, y, z);
         }
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(crate) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         #[cfg(all(windows, feature = "vk"))]
         if let Some(mut side) = super::vk_side(this) {
             super::count_draw();
-            if y * z != 1 {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
-            }
-            side.draw(crate::vklist::Draw::Mesh { x });
+            side.draw(crate::vklist::Draw::Mesh { x, y, z });
         }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -900,7 +895,7 @@ pub(crate) mod state {
                 side.dispatch_mesh_indirect(indirect);
                 return;
             }
-            side.draw(crate::vklist::Draw::Mesh { x });
+            side.draw(crate::vklist::Draw::Mesh { x, y: 1, z: 1 });
         }
     }
     pub(crate) extern "system" fn draw_indexed(

@@ -7768,17 +7768,19 @@ impl<'a> Lower<'a> {
                     let saved_merge = self.block[*merge_block];
                     self.block[*merge_block] = Some(cb_commit_blk);
 
-                    // Pre-create loop counters for any inner waterfall loops inside callback!
-                    let cb_set: HashSet<usize> = blocks.iter().copied().collect();
-                    for &b in blocks {
-                        let is_hdr = p.blocks[b]
-                            .preds
-                            .iter()
-                            .any(|&pr| cb_set.contains(&pr) && self.rpo[b] <= self.rpo[pr]);
-                        if is_hdr {
-                            let blk = self.block[b].expect("reachable");
-                            let phi = self.s.m.phi(blk, self.s.t.i32);
-                            self.counters.insert(b, (phi, Vec::new()));
+                    // Pre-create optional loop counters for any inner waterfall loops inside callback.
+                    if crate::emit::loop_limit() != 0 {
+                        let cb_set: HashSet<usize> = blocks.iter().copied().collect();
+                        for &b in blocks {
+                            let is_hdr = p.blocks[b]
+                                .preds
+                                .iter()
+                                .any(|&pr| cb_set.contains(&pr) && self.rpo[b] <= self.rpo[pr]);
+                            if is_hdr {
+                                let blk = self.block[b].expect("reachable");
+                                let phi = self.s.m.phi(blk, self.s.t.i32);
+                                self.counters.insert(b, (phi, Vec::new()));
+                            }
                         }
                     }
 
