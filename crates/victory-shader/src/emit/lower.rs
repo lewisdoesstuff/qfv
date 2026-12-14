@@ -368,6 +368,8 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// Cached [`all_lane_blocks`] for `self.x.st` (computed at most once per lowering).
+    all_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -626,6 +628,13 @@ fn regions_where(
             }
             seen[b] = true;
             stack.extend(succ[b].iter().copied());
+        }
+        // A branch that loops back to itself (a self-loop `d -> d`, or any
+        // block in its region with an edge back to `d`) runs `d` itself on a
+        // subset of lanes on iteration 2+: `d` trivially post-dominates itself
+        // in `pdom[d]`, so include it explicitly (matching `group_all.rs`).
+        if succ[d].contains(&d) || (0..n).any(|b| seen[b] && succ[b].contains(&d)) {
+            seen[d] = true;
         }
         regions.push((d, seen));
     }
@@ -2147,6 +2156,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            all_blocks: std::cell::OnceCell::new(),
             lds_meet,
             group_all: sync_at,
             parted_sync: None,
@@ -2935,8 +2945,7 @@ impl<'a> Lower<'a> {
         let every = if halves {
             self.all_lanes(self.cur_ir)
         } else {
-            all_lane_blocks(self.x.st)
-                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+            self.all_blocks_has(self.cur_ir)
         };
         if !every {
             if halves {
@@ -3711,10 +3720,7 @@ impl<'a> Lower<'a> {
             && self.console_lanes
             && self.mask_data == MaskData::Console
             && self.s.threads.is_some();
-        let own_whole = own_waves
-            && made.is_none_or(|b| {
-                all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
-            });
+        let own_whole = own_waves && made.is_none_or(|b| self.all_blocks_has(b));
         // (paired: every lane runs every block, both halves' bits are at hand)
         let whole = self.paired
             || own_whole
@@ -4704,6 +4710,14 @@ impl<'a> Lower<'a> {
             .s
             .m
             .cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
+    }
+
+    /// Whether every lane runs IR block `b` (cached [`all_lane_blocks`]).
+    fn all_blocks_has(&self, b: usize) -> bool {
+        self.all_blocks
+            .get_or_init(|| all_lane_blocks(self.x.st))
+            .as_ref()
+            .is_some_and(|all| all.get(b).copied().unwrap_or(false))
     }
 
     /// Whether every lane runs IR block `b` (always true without `exchange`).

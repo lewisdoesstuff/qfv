@@ -1889,9 +1889,9 @@ fn widen(
         _ => return Err(NOT),
     }
     let mut wide = std::collections::HashSet::new();
+    let io = io::raise(p, native)?;
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);

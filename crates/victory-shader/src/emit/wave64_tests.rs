@@ -919,3 +919,74 @@ fn three_exchanges_keep_one_group_barrier_each() {
     assert!(super::lower::exchange::on());
     assert_eq!(super::bitcode::barriers::LAST.get(), (7, 3));
 }
+
+/// Regression test (`CS_ProjDecalReduceClassification_Scalarized`, `1f1fbd86759b3da2`):
+/// a wave64 waterfall self-loop (`v_readfirstlane_b32`, `v_cmp_eq_u32`,
+/// `s_andn2_b64 exec, exec, vcc`, `s_cbranch_execnz` back to itself) has the
+/// deciding branch in its own loop block. `regions_where` must include that
+/// self-loop block in its own region so `all_lane_blocks` marks it `false`
+/// and split-form lowering refuses to put a wave64-on-wave32 LDS exchange +
+/// group barrier inside the per-lane loop (which otherwise deadlocks / spins
+/// forever once one wave32 half exits before the other).
+#[test]
+fn self_loop_waterfall_refuses_split_exchange_and_names_self_branch() {
+    // Key v1 = v0 >> 5 (0 for lower wave32 half, 1 for upper wave32 half).
+    // Self-loop:
+    //   s6 = readfirstlane(v1)
+    //   vcc = (s6 == v1)
+    //   v2 = v2 + s6 (guarded by vcc via EXEC or direct)
+    //   exec = exec & ~vcc
+    //   s_cbranch_execnz -5
+    let words = vec![
+        0xBE87_107E, // s_bcnt1_i32_b64 s7, exec (forces wave64-on-wave32 exchange mode)
+        0x2C02_0085, // v_lshrrev_b32 v1, 5, v0
+        0x7E04_0207, // v_mov_b32 v2, s7
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        // loop (pc = 4, 5 dwords):
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+        0x7D84_0206, // v_cmp_eq_u32 vcc, s6, v1
+        0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0xBF89_FFFB, // s_cbranch_execnz -5 (back to v_readfirstlane_b32)
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 2, // buffer_store_dword v2, off, s[8:11], 0
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let loop_blk = (0..p.blocks.len())
+        .find(|&b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .any(|i| i.name() == "v_readfirstlane_b32")
+        })
+        .expect("waterfall loop block");
+    let all = lower::all_lane_blocks(&st).expect("all_lane_blocks");
+    assert!(
+        !all[loop_blk],
+        "self-loop block {loop_blk} must not be marked all_lanes (exits={:?})",
+        st.exits
+    );
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a first-lane read where not every lane runs"),
+        "expected split-form refusal inside per-lane self-loop, got: {:?}",
+        per_lane.err()
+    );
+    let needs = lower::take_needs();
+    assert_eq!(
+        lower::branches_around(&st, &needs),
+        Some(vec![loop_blk]),
+        "branches_around must name the self-loop block {loop_blk}"
+    );
+    // Widening the self-loop branch succeeds cleanly.
+    let wide = HashSet::from([loop_blk]);
+    let shader = lowered(&native, &p, &wide).expect("widened self-loop lowers");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}

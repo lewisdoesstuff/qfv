@@ -193,9 +193,11 @@ fn lds_in_a_loop_each_lane_leaves_on_its_own_count_takes_no_barrier_inside() {
         assert!(loops[b], "the add is in the loop");
         assert!(g.looped[b] && !g.all[b], "block {b}: {g:?}");
     }
-    // (the loop's exit tests EXEC: the same in the lanes of one console wave only)
+    // Because the structurer turns the loop's EXEC exit into a per-lane
+    // self-loop branch, `all_lane_blocks` must also mark the loop block false
+    // so split-form wave64-on-wave32 exchanges cannot land inside it.
     let lane = lower::all_lane_blocks(&st).expect("no indirect exit");
-    assert!(lds_blocks.iter().all(|&b| lane[b]), "{lane:?}");
+    assert!(lds_blocks.iter().all(|&b| !lane[b]), "{lane:?}");
 
     // the split form keeps 64-lane waves (which the host refuses: the retries go on)
     let (wave, _) = split(&native).expect("lowered");
@@ -245,15 +247,29 @@ fn native_of_exec_bound() -> NativeProgram {
 
 #[test]
 fn an_exchange_in_a_loop_each_lane_leaves_on_its_own_count_is_refused() {
-    // one console wave per group: its two host waves go round together
+    // One console wave per group: the un-widened split form refuses to put an
+    // exchange inside a per-lane self-loop (otherwise one host wave could exit
+    // before the other and deadlock at the barrier); full `translate` widens
+    // the branch or pairs lanes so both halves stay together.
     let one = native(&program(true, Body::LanesLeft), 64, 1024);
-    let (wave, _) = split(&one).expect("lowered");
-    assert_eq!(wave, Some(32));
+    assert!(
+        matches!(
+            split(&one),
+            Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+        ),
+        "{:?}",
+        split(&one)
+    );
+    let (_, _, _) = translate(&one);
     // four: the exchange's barriers would pair across iterations
     let four = native(&program(true, Body::LanesLeft), 256, 1024);
     let r = split(&four);
     assert!(
-        matches!(&r, Err(ShaderError::Unsupported { what, .. }) if *what == lower::PARTED_SYNC),
+        matches!(
+            &r,
+            Err(ShaderError::Unsupported { what, .. })
+                if *what == lower::PARTED_SYNC || lower::needs_every_lane(what)
+        ),
         "{r:?}"
     );
     let (p, _) = parts(&four);
