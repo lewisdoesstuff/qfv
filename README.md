@@ -1,60 +1,71 @@
 # QFV (quite-fast-victory)
 
-QFV (*quite-fast-victory*) is a fork of [VIctory](https://github.com/Marvisak/VIctory)
-by Marvisak and its contributors. It runs an Xbox Series X|S title natively on
-Windows using files that you supply. The title's x86-64 code runs unchanged
-inside our process while the runtime provides the platform underneath it
-(loader, system services, graphics, storage, audio, and input) and converts the
-title's data ahead of time where it can and on first use where it must (shaders).
+QFV (*quite-fast-victory*) runs an Xbox Series X|S title natively on Windows
+using files from your own copy of the game. It is a pure-Vulkan fork of
+[VIctory](https://github.com/Marvisak/VIctory) — the legacy Direct3D 12 host
+backend has been dropped in favor of a native Vulkan renderer, direct SPIR-V
+shader translation, hardware ray tracing, and a shared memory engine built for
+high frame rates and low stutter.
 
-QFV keeps upstream's loader, runtime services, Direct3D 12 backend, and shader
-translator, and adds a native Vulkan backend, a shared memory engine, a Windows
-launcher, and many fixes aimed at one title. Executables (`victory.exe`), config
-files (`victory.toml`), and environment variables (`VICTORY_*`) keep their
-upstream names for compatibility.
+For everyday play, start **`victory-launcher.exe`** to point QFV at your game
+folder, pick a graphics preset (or enable NVIDIA DLSS Super Resolution), warm
+your shader cache, and launch the game without touching a command line.
+Internal binary names (`victory.exe`), config files (`victory.toml`), and
+environment variables (`VICTORY_*`) keep their upstream names for compatibility.
 
-**This repository contains no game files, code or assets.** You need your own
+**This repository contains no game files, code, or assets.** You need your own
 copy of the game. The project is not affiliated with or endorsed by the game's
 developer or publisher. See [docs/asset-policy.md](docs/asset-policy.md).
 
+## Quick start (Launcher)
+
+1. Run **`victory-launcher.exe`** (beside `victory.exe`).
+2. Under **Setup**, select your game folder (containing `game_scarlett_master.exe`
+   and `shaders.rpf`). Cache and data folders can be left blank to use the
+   defaults under `%LOCALAPPDATA%\victory`.
+3. Under **Settings**, pick a graphics preset and display options. If you have
+   an NVIDIA RTX GPU and want DLSS, select **NVIDIA DLSS Super Resolution**
+   under **Display** and click **Download NVIDIA DLSS SDK** (see
+   [docs/dlss.md](docs/dlss.md)).
+4. Click **Launch Game**. With **Warm shaders before launch** enabled, QFV
+   automatically precompiles shaders the first time (or after a driver or
+   settings change) before starting the game.
+
 ## Status
 
-The project is a work in progress and targets one title on Windows. Many changes
-are specific to that title, and some are marked `shortcut:` in the code where
-they approximate what the console does.
+QFV is a work in progress targeting one title on Windows. Some code paths are
+marked `shortcut:` where they approximate console behavior.
 
 | Area | State |
 |------|-------|
-| Loader, runtime services, saves, input, audio | Work. The title boots, shows its menus and loads its world. |
-| Direct3D 12 backend | The default. It renders the world through translated shaders. |
-| Vulkan backend (`VICTORY_BACKEND=vk`) | Present and under active development. It has its own memory, descriptor, texture, shader, submission and ray-tracing layers. |
-| Ray tracing | The title's own acceleration-structure builder and traversal run as translated compute shaders. On the Vulkan backend you can ask for the GPU's ray-tracing hardware instead (`VICTORY_VK_HW_RT=1`). Without it, expect missing ray-traced light and shadows. See [docs/ray-tracing.md](docs/ray-tracing.md). |
-| Shaders | Console GPU code is translated to DXIL on first use and cached on disk. The Vulkan backend emits SPIR-V directly from the translator's lowered module. |
-| Series S mode | Selectable with `--console series-s`. |
+| Graphics backend | **Vulkan only.** The Direct3D 12 host backend has been removed. Vulkan handles memory, descriptors, textures, submission, presentation, and ray tracing natively. |
+| Shaders | Console GFX10 shaders translate directly to SPIR-V and cache on disk. The launcher and `victory warm --vk` precompile pipelines ahead of time to avoid in-game stutter. |
+| Ray tracing | Hardware ray tracing (`VICTORY_VK_HW_RT=1`, enabled by default on supported GPUs) handles indirect lighting and shadows. See [docs/ray-tracing.md](docs/ray-tracing.md). |
+| Upscaling | Built-in TAAU works on all GPUs; optional NVIDIA DLSS Super Resolution (including DLAA) is available on RTX GPUs via NVIDIA's Streamline SDK. See [docs/dlss.md](docs/dlss.md). |
+| Loader, runtime services, saves, input, audio | Working. The title boots, runs menus, loads the world, and supports XInput, PlayStation/HID controllers, and keyboard + mouse. |
+| Series S mode | Selectable in the launcher or with `--console series-s`. |
 
-Known gaps:
+Known notes:
 
-- Light that the title gets from ray tracing is missing unless the Vulkan
-  hardware path is on.
-- Memory use is high, both in system RAM and on the card. On a PC with modest
-  RAM or video memory, the layer has little headroom.
-- A few clippy lints are switched off in the workspace `Cargo.toml` until the
-  newer code is tidied.
+- Enable **Resizable BAR** and **Above 4G Decoding** in BIOS/UEFI. The launcher
+  checks this at startup; without it, CPU-visible VRAM is limited to 256 MiB
+  and performance or memory headroom suffers.
+- Memory use is high in both system RAM and VRAM. Several GiB of free Windows
+  commit are needed at startup (check **Committed** under **Task Manager →
+  Performance → Memory**; Windows error 1455 in `crashes.log` means the paging
+  file is too small).
 
 ## Requirements
 
-- Windows 10 or 11 on x64, with a CPU that supports AVX2.
-- Rust, pinned in `rust-toolchain.toml` (target `x86_64-pc-windows-msvc`).
-- For the Direct3D 12 backend: a GPU with shader model 6.6 and mesh shaders.
-- For the Vulkan backend: a Vulkan 1.4 driver that offers the extensions listed
-  in `WANTED` in `crates/victory-vk/src/device.rs` (descriptor buffer, mesh
-  shaders, ray query and acceleration structures, graphics pipeline libraries
+- Windows 10 or 11 (x64) with an AVX2-capable CPU.
+- A Vulkan 1.4-capable GPU and driver offering the extensions listed in
+  `WANTED` in `crates/victory-vk/src/device.rs` (descriptor buffer, mesh
+  shaders, ray query and acceleration structures, graphics pipeline libraries,
   and others).
-- Several GiB of free Windows commit at startup. Check **Committed** under
-  **Task Manager → Performance → Memory**. If `crashes.log` reports Windows
-  error 1455, close other applications or enlarge the paging file.
+- To build from source: Rust, pinned in `rust-toolchain.toml` (target
+  `x86_64-pc-windows-msvc`).
 
-## Getting started
+## Building from source
 
 ```powershell
 cargo xtask install-hooks                # asset-policy check on every commit
@@ -63,39 +74,29 @@ cargo test --workspace                   # needs no game data
 cargo run -p victory -- config           # check your paths
 ```
 
-`victory.toml` is git-ignored. Its paths, and the environment variables that
-override them, are listed in `victory.example.toml`. Every path must lie outside
+`victory.toml` is git-ignored. Its paths and the environment variables that
+override them are listed in `victory.example.toml`. Every path must lie outside
 the repository.
 
-### Build and run (Direct3D 12)
+### Build and run
+
+Vulkan is the sole backend and is enabled by default:
 
 ```powershell
 cargo build --release -p victory
+cargo build --release -p victory-launcher
 target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
-### Build and run (Vulkan)
-
-The Vulkan backend sits behind the `vk` feature of `victory-gpu`, which is off
-by default so that Direct3D 12 builds do not rebuild when `victory-vk` changes.
+Precompile shaders from the command line while the title is not running:
 
 ```powershell
-cargo build --release -p victory --features victory-gpu/vk
-$env:VICTORY_BACKEND = "vk"
-target\release\victory.exe run <game dir>\<the title's exe> --execute
+target\release\victory.exe warm --vk
 ```
 
-Compile pipelines ahead of a run, with the title not running:
-
-```powershell
-target\release\victory.exe warm          # Direct3D 12 pipeline library
-target\release\victory.exe warm --vk     # recorded Vulkan pipelines
-```
-
-Saves, settings and `crashes.log` are kept under the data folder (default
-`%LOCALAPPDATA%\victory\data`). Derived data (translated shaders, pipeline
-libraries) is kept under the cache folder (default
-`%LOCALAPPDATA%\victory\cache`).
+Saves, settings, and `crashes.log` live under the data folder (default
+`%LOCALAPPDATA%\victory\data`). Derived data (translated shaders and pipeline
+caches) lives under the cache folder (default `%LOCALAPPDATA%\victory\cache`).
 
 ### Input
 
@@ -168,10 +169,6 @@ Some of the switches it enables:
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
 | `VICTORY_SHOT=<dir>` | frame shot: every command of one frame, with timestamps and pictures of the textures |
-| `VICTORY_D3D12_DEBUG=1` | host debug layer (Direct3D 12) |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation |
-| `VICTORY_D3D12_DRED=1` | after a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_D3D12_WARP=1` | Direct3D 12 host on the software adapter (slow, and it cannot reset the driver) |
 | `VICTORY_VK_VVL=1` | Khronos validation layer (Vulkan); `VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add more checks |
 | `VICTORY_GPU_TIMING=1` | each list of a submission runs and is timed on its own |
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | omits draws and dispatches whose pipeline contains a listed 16-digit shader hash |
@@ -210,9 +207,10 @@ set.
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): how the crates fit together,
-  import resolution, memory, shaders and caches.
+  import resolution, memory, shaders, and caches.
 - [docs/vulkan-backend.md](docs/vulkan-backend.md): the Vulkan backend and its
   memory engine.
+- [docs/dlss.md](docs/dlss.md): NVIDIA DLSS Super Resolution setup and switches.
 - [docs/ray-tracing.md](docs/ray-tracing.md): what the title does for ray
   tracing and how this tree handles it.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be stored
@@ -237,6 +235,21 @@ hashes in those comments identify the exact revisions.
 
 ### Other forks and projects whose code or ideas are used
 
+- **`larp`** (`larpcity/larp`, GPL-3.0): mip-level texture streaming hooks and
+  residency layer (`vk_tex::mips`, `mips_tex_hooks.rs`), streamed chunk and
+  write-combined heap finalizers (`streamed_wcheap_hooks.rs`,
+  `victory-mem/src/finals.rs`, `xmem/finals.rs`), static TLS handling
+  (`victory-loader/src/tls.rs`), mouse capture and dead-zone logic
+  (`gameinput/mouse.rs`), `XboxBvhBuilder` triangle decoding (`vkrt/decode.rs`),
+  map-watch lock mode (`resource.rs`), and the compile progress banner layout
+  (`stats_draw/banner.rs`).
+- **[mothercore](https://github.com/motherforge/mothercore)** (formerly
+  **Project Luna**, GPL-3.0): borderless/Alt+Enter and fit-to-monitor window
+  handling (`window_mode.rs`), startup splash screen (`splash.rs`), shader
+  compile banner timing (`stats_draw/banner.rs`), guard-rest fault throttling
+  (`VICTORY_VK_GUARD_REST_US`, `victory-mem/src/guard`), NaN scrubbing
+  (`victory-shader/src/emit/lower/nan_scrub.rs`), pure-waterfall collapse
+  (`collapse.rs`), and lifecycle shutdown helpers (`lifecycle.rs`).
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-3.0): the decoder and handler that emulate console-only CPU
   instructions (`victory-loader/src/console_insn*.rs`), ported from its
