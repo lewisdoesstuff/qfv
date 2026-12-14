@@ -588,16 +588,9 @@ pub(crate) fn presented() {
                 }
             }
             let Some(g) = seg.as_mut() else { return };
-            // A flown camera: where the path is on the route clock (so
-            // `clock sim` flies the same path at any frame rate).
-            #[cfg(windows)]
-            if let Some(a) = at
-                && let Some(p) = b.route.segs[g.at.seg].fly
-                && title_ready()
-                && let Some(cam) = fly_cam(b, p, a.into, b.route.segs[g.at.seg].seconds)
-            {
-                title::update_camera(cam);
-            }
+            // Flown cameras are sampled directly on the title's sim thread
+            // (`live_fly_cam` inside `title::step_camera`) so camera updates
+            // stay 1:1 with the simulation tick without present-thread beat.
             #[cfg(windows)]
             if let Some(a) = at
                 && b.route.segs[g.at.seg].explode.is_some()
@@ -658,6 +651,25 @@ fn resolve(rel: bool, at: [f32; 3]) -> Option<[f32; 3]> {
     }
     let o = title::origin()?;
     Some([o[0] + at[0], o[1] + at[1], o[2] + at[2]])
+}
+
+/// Current flying camera sampled directly on the simulation thread (`after_script`)
+/// from the route clock, avoiding present-vs-sim thread beat jitter (1-frame TAA shimmer).
+#[cfg(windows)]
+fn live_fly_cam() -> Option<title::Cam> {
+    let b = bench()?;
+    if DONE_US.load(Relaxed) != 0 || IN_GAP.load(Relaxed) {
+        return None;
+    }
+    let start = START_US.load(Relaxed);
+    if start == 0 {
+        return None;
+    }
+    let wall_s = micros(Instant::now()).saturating_sub(start) as f64 / 1e6;
+    let at = b.route.at(route_s(wall_s), b.laps)?;
+    let seg = &b.route.segs[at.seg];
+    let path = seg.fly?;
+    fly_cam(b, path, at.into, seg.seconds)
 }
 
 /// The flown camera `into_s` seconds into a segment of `seg_seconds`, its

@@ -699,17 +699,6 @@ pub(super) fn want_camera(v: Option<Cam>) {
     }
 }
 
-/// A flown camera's next place (every present): the camera wanted moves,
-/// and the check of `BENCH_CAM` stays as it was (once, a second after
-/// [`want_camera`]). Nothing while no camera is wanted.
-pub(super) fn update_camera(v: Cam) {
-    let mut c = CAM.lock().unwrap_or_else(|e| e.into_inner());
-    if c.want.is_some() {
-        c.want = Some(v);
-        c.flying = true;
-    }
-}
-
 /// How far the picture's camera may trail a flown camera's place (m):
 /// a frame or two at 40 m/s, and the script's tick.
 const FLY_LAG_M: f32 = 6.0;
@@ -846,6 +835,16 @@ fn step_camera(t: &Title) {
             }
         },
         (Some(v), Some(n)) => {
+            // For `fly=` paths, sample on this simulation thread 1:1 with the
+            // title's sim clock so camera motion vectors never beat against
+            // the async present thread (eliminates 1-frame TAA/foliage shimmer).
+            let v = if let Some(live) = super::live_fly_cam() {
+                c.want = Some(live);
+                c.flying = true;
+                live
+            } else {
+                v
+            };
             t.put_camera(n, &v);
             t.focus(v.at);
             let now = Instant::now();

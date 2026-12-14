@@ -80,10 +80,12 @@ pub(super) struct Convolver {
     /// Impulse response partitions: `parts` blocks of `B` bins, split re/im.
     h_re: Vec<f32>,
     h_im: Vec<f32>,
+    h_nonzero: Vec<bool>,
     parts: usize,
     /// Ring buffer of the last `parts` input spectra; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
+    x_nonzero: Vec<bool>,
     head: usize,
     /// Consecutive silent input blocks; once `>= parts`, output is zero without
     /// running any FFT or MAC.
@@ -108,24 +110,30 @@ impl Convolver {
         let parts = blocks.max(1);
         let mut h_re = vec![0f32; parts * B];
         let mut h_im = vec![0f32; parts * B];
+        let mut h_nonzero = vec![false; parts];
         let mut bad = 0usize;
         for k in 0..blocks {
             let block = &ir[k * N..(k + 1) * N];
+            let mut nz = false;
             for bin in 0..B {
                 let (r, i) = (block[2 * bin], block[2 * bin + 1]);
-                h_re[k * B + bin] = if r.is_finite() {
+                let rf = if r.is_finite() {
                     r
                 } else {
                     bad += 1;
                     0.0
                 };
-                h_im[k * B + bin] = if i.is_finite() {
+                let imf = if i.is_finite() {
                     i
                 } else {
                     bad += 1;
                     0.0
                 };
+                h_re[k * B + bin] = rf;
+                h_im[k * B + bin] = imf;
+                nz |= rf != 0.0 || imf != 0.0;
             }
+            h_nonzero[k] = nz;
         }
         if bad > 0 {
             tracing::warn!(
@@ -137,9 +145,11 @@ impl Convolver {
         Some(Self {
             h_re,
             h_im,
+            h_nonzero,
             parts,
             x_re: vec![0f32; parts * B],
             x_im: vec![0f32; parts * B],
+            x_nonzero: vec![false; parts],
             head: 0,
             quiet: usize::MAX,
         })
@@ -160,8 +170,7 @@ impl Convolver {
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
         if silent {
-            self.x_re[slot..slot + B].fill(0.0);
-            self.x_im[slot..slot + B].fill(0.0);
+            self.x_nonzero[self.head] = false;
             if self.quiet >= self.parts {
                 output.fill(0.0);
                 return;
@@ -175,17 +184,44 @@ impl Convolver {
             fft().run(&mut re, &mut im, false);
             self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
             self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
+            self.x_nonzero[self.head] = true;
+        }
+
+        let g0 = if gains[0].is_finite() { gains[0] } else { 0.0 };
+        let g1 = if gains[1].is_finite() { gains[1] } else { g0 };
+        if g0 == 0.0 && g1 == 0.0 {
+            output.fill(0.0);
+            return;
         }
 
         // Accumulate sum_k X[t - k] * H[k] over lower half bins 0..B.
+        // Tile in 256-bin strips (2 KiB for yr+yi) so the accumulator stays in
+        // L1D across all partitions and skip zero input/IR partitions.
+        const STRIP: usize = 256;
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
-        for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
-            let h = k * B;
-            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-            mac(&mut yr[..B], &mut yi[..B], xr, xi, hr, hi);
+        for base in (0..B).step_by(STRIP) {
+            let yr_s = &mut yr[base..base + STRIP];
+            let yi_s = &mut yi[base..base + STRIP];
+            for k in 0..self.parts {
+                if !self.h_nonzero[k] {
+                    continue;
+                }
+                let x_idx = (self.head + self.parts - k) % self.parts;
+                if !self.x_nonzero[x_idx] {
+                    continue;
+                }
+                let x = x_idx * B + base;
+                let h = k * B + base;
+                mac(
+                    yr_s,
+                    yi_s,
+                    &self.x_re[x..x + STRIP],
+                    &self.x_im[x..x + STRIP],
+                    &self.h_re[h..h + STRIP],
+                    &self.h_im[h..h + STRIP],
+                );
+            }
         }
 
         // Conjugate symmetry for a real time-domain output (Nyquist bin stays 0).
@@ -198,8 +234,6 @@ impl Convolver {
         fft().run(&mut yr, &mut yi, true);
 
         let inv_n = 1.0 / (N as f32);
-        let g0 = if gains[0].is_finite() { gains[0] } else { 0.0 };
-        let g1 = if gains[1].is_finite() { gains[1] } else { g0 };
         if g0 == g1 {
             let scale = g0 * inv_n;
             for (o, &v) in output.iter_mut().zip(&yr[B..]) {
@@ -214,10 +248,16 @@ impl Convolver {
     }
 }
 
-/// Complex multiply-accumulate over `B` bins:
+/// Complex multiply-accumulate over a slice of bins (length multiple of 8):
 /// `yr += xr * hr - xi * hi`, `yi += xr * hi + xi * hr`.
 fn mac(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
-    debug_assert_eq!(yr.len(), B);
+    let len = yr.len();
+    debug_assert_eq!(yi.len(), len);
+    debug_assert_eq!(xr.len(), len);
+    debug_assert_eq!(xi.len(), len);
+    debug_assert_eq!(hr.len(), len);
+    debug_assert_eq!(hi.len(), len);
+    debug_assert_eq!(len % 8, 0);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if avx2_fma() {
         // SAFETY: `avx2_fma()` verified both AVX2 and FMA at runtime.
@@ -236,7 +276,7 @@ fn avx2_fma() -> bool {
 }
 
 fn mac_scalar(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
-    for bin in 0..B {
+    for bin in 0..yr.len() {
         yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
         yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
     }
@@ -250,8 +290,8 @@ unsafe fn mac_avx2(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    for bin in (0..B).step_by(8) {
-        // SAFETY: `B` is 1024 (a multiple of 8) and every slice has length `B`.
+    for bin in (0..yr.len()).step_by(8) {
+        // SAFETY: `yr.len()` is a multiple of 8 and every slice has equal length.
         unsafe {
             let yri = _mm256_loadu_ps(yr.as_ptr().add(bin));
             let yii = _mm256_loadu_ps(yi.as_ptr().add(bin));

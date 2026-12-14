@@ -267,21 +267,79 @@ impl Residency {
         if jobs.is_empty() {
             return Vec::new();
         }
+        // Stage uploads OUTSIDE `run_item` (and therefore outside the global
+        // submitter lock `sh.st`). `prepare_upload_ring` touches no command
+        // buffer, so distinct textures can also be staged in parallel.
+        let mut rest: Vec<Vec<u32>> = vec![Vec::new(); jobs.len()];
+        let mut failed: Vec<Option<Error>> = vec![None; jobs.len()];
+        let wanted_indices: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, p))| !p.wanted.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let mut staged: Vec<crate::tex::PreparedUpload> = Vec::with_capacity(wanted_indices.len());
+        if wanted_indices.len() >= 2 {
+            let mut results: Vec<Option<Result<crate::tex::PreparedUpload>>> =
+                (0..wanted_indices.len()).map(|_| None).collect();
+            let workers = wanted_indices.len().min(4);
+            let chunk = wanted_indices.len().div_ceil(workers);
+            let ring = cx.ring;
+            let engine = cx.engine;
+            std::thread::scope(|scope| {
+                for (ci, out_chunk) in results.chunks_mut(chunk).enumerate() {
+                    let idxs = &wanted_indices[ci * chunk..ci * chunk + out_chunk.len()];
+                    let jobs_ref = &jobs;
+                    scope.spawn(move || {
+                        for (slot, &ji) in out_chunk.iter_mut().zip(idxs) {
+                            let (_, p) = &jobs_ref[ji];
+                            *slot = Some(crate::tex::prepare_upload_ring(
+                                ring, engine, &p.new, &p.wanted,
+                            ));
+                        }
+                    });
+                }
+            });
+            for (ji, res) in wanted_indices.into_iter().zip(results) {
+                match res.expect("every slot filled") {
+                    Ok(up) => {
+                        rest[ji] = up.uploaded().not_done;
+                        staged.push(up);
+                    }
+                    Err(e) => failed[ji] = Some(e),
+                }
+            }
+        } else {
+            for ji in wanted_indices {
+                let (_, p) = &jobs[ji];
+                match crate::tex::prepare_upload_ring(cx.ring, cx.engine, &p.new, &p.wanted) {
+                    Ok(up) => {
+                        rest[ji] = up.uploaded().not_done;
+                        staged.push(up);
+                    }
+                    Err(e) => failed[ji] = Some(e),
+                }
+            }
+        }
         // Read before `run_item`: everything handed so far is in what the
         // copies wait for (the item clamps it to what was handed).
         let after = cx.run.submitted();
         let mut tickets: Vec<Ticket> = Vec::new();
-        let mut rest: Vec<Vec<u32>> = vec![Vec::new(); jobs.len()];
-        let mut failed: Vec<Option<Error>> = vec![None; jobs.len()];
         let ran = cx.run.run_item(after, &mut |d, cb| {
-            record_batch(d, cb, cx, &jobs, &mut tickets, &mut rest, &mut failed)
+            record_batch(d, cb, &jobs, &staged, &mut tickets)
         });
         let e_copy = match ran {
             Ok(e) => e,
             Err(e) => {
                 // The item did not go out (or the device is lost for good):
                 // no new image was used by the card.
-                cx.ring.cancel(&tickets);
+                if tickets.is_empty() {
+                    for up in staged {
+                        up.cancel(cx.ring);
+                    }
+                } else {
+                    cx.ring.cancel(&tickets);
+                }
                 return jobs
                     .into_iter()
                     .map(|(_, p)| {
@@ -384,16 +442,14 @@ fn free_now(cx: &ResidencyCtx<'_>, t: Texture) {
 }
 
 /// What the batch's item records (under the submitter's lock): see the
-/// module doc and [`Residency::begin`]. `rest[i]` and `failed[i]` are job
-/// `i`'s not-done subresources and recording error.
+/// module doc and [`Residency::begin`]. `staged` was already prepared outside
+/// the submitter lock.
 fn record_batch(
     d: &ash::Device,
     cb: vk::CommandBuffer,
-    cx: &ResidencyCtx<'_>,
     jobs: &[(&Texture, Prepared)],
+    staged: &[crate::tex::PreparedUpload],
     tickets: &mut Vec<Ticket>,
-    rest: &mut [Vec<u32>],
-    failed: &mut [Option<Error>],
 ) {
     // Every new image: UNDEFINED -> GENERAL, and everything the old images'
     // earlier writes did, visible to the copies' reads. One barrier.
@@ -472,24 +528,10 @@ fn record_batch(
         }
     }
 
-    // The levels only a new image holds, from the title (the grows): each
-    // job staged on its own (an error is that job's), then one emit for all
-    // of them. The uploads' own barriers order them after the copies.
-    let mut staged = Vec::new();
-    for (i, (_, p)) in jobs.iter().enumerate() {
-        if p.wanted.is_empty() {
-            continue;
-        }
-        match crate::tex::prepare_upload_ring(cx.ring, cx.engine, &p.new, &p.wanted) {
-            Ok(up) => {
-                rest[i] = up.uploaded().not_done;
-                staged.push(up);
-            }
-            Err(e) => failed[i] = Some(e),
-        }
-    }
+    // Emit uploads staged before `run_item`. The uploads' own barriers order
+    // them after the copies.
     if !staged.is_empty() {
-        crate::tex::emit_uploads(d, cb, &staged, tickets);
+        crate::tex::emit_uploads(d, cb, staged, tickets);
     }
     // Everything this item wrote, visible to all later commands (the
     // timeline signal orders the other queues).

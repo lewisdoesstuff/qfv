@@ -525,9 +525,25 @@ impl Pool {
                         } else {
                             (size + align).max(self.min_chunk)
                         };
-                        let b = dev
-                            .buffer(cap, self.usage, self.want)
-                            .map_err(Error::Other)?;
+                        // For host-coherent pools (e.g. `BuildScratch::instances`,
+                        // read back by `harvest_liveness` / `remap_stats` on the
+                        // watcher thread), prefer `HOST_CACHED` to avoid uncached
+                        // WC read stalls (uProf IPC 0.036), falling back if absent.
+                        let b = if self.want.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                            && !self.want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                            && !self.want.contains(vk::MemoryPropertyFlags::HOST_CACHED)
+                        {
+                            dev.buffer(
+                                cap,
+                                self.usage,
+                                self.want | vk::MemoryPropertyFlags::HOST_CACHED,
+                            )
+                            .or_else(|_| dev.buffer(cap, self.usage, self.want))
+                            .map_err(Error::Other)?
+                        } else {
+                            dev.buffer(cap, self.usage, self.want)
+                                .map_err(Error::Other)?
+                        };
                         CHUNK_STATS[CH_ALLOC].fetch_add(1, Ordering::Relaxed);
                         CHUNK_STATS[CH_ALLOC_B].fetch_add(b.size, Ordering::Relaxed);
                         b
