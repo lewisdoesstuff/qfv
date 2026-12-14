@@ -98,6 +98,8 @@ use std::collections::HashSet;
 
 mod census;
 #[cfg(test)]
+mod claim_4k_tests;
+#[cfg(test)]
 mod claims_opt_tests;
 mod finals_hook;
 mod gpu_read;
@@ -751,6 +753,9 @@ pub struct Engine {
     /// T3.2: the class A named meter and the class C texture refresh
     /// (`engine/gpu_read.rs`).
     gpu_read: gpu_read::GpuRead,
+    /// W41-2's switch for this engine: 0 the environment decides
+    /// ([`crate::own::claim_4k_env`]), 1 off, 2 on ([`Engine::force_claim_4k`]).
+    claim_4k: std::sync::atomic::AtomicU8,
 }
 
 /// The counters of [`Engine::claim_written`] (WP-M27), reported on the
@@ -861,6 +866,14 @@ pub fn claim_pages(runs: &[PhysRange]) -> Vec<PhysPage> {
     pages
 }
 
+/// Whether the carry's hot run `r` goes to the log at a claim of `units`
+/// (sorted by page): it touches a unit the claim owns.
+fn claims_hot_run(units: &[(PhysPage, u16)], r: &PhysRange) -> bool {
+    units
+        .binary_search_by_key(&r.page, |u| u.0)
+        .is_ok_and(|i| units[i].1 & crate::guard::unit_mask(r.offset, r.len) != 0)
+}
+
 fn split_add(i: usize, since: std::time::Instant) -> std::time::Instant {
     let now = std::time::Instant::now();
     MEM_SPLIT[i].fetch_add((now - since).as_nanos() as u64, Ordering::Relaxed);
@@ -964,7 +977,26 @@ impl Engine {
             finals: Default::default(),
             tex_bypass: Default::default(),
             gpu_read: Default::default(),
+            claim_4k: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// W41-2 (`VICTORY_VK_CLAIM_4K`, on; `=0` off): whether a claim owns
+    /// the 4 KiB units its runs write ([`crate::own::claim_page_units`]),
+    /// not their whole pages. Read once a claim.
+    pub fn claim_4k_on(&self) -> bool {
+        match self.claim_4k.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => crate::own::claim_4k_env(),
+        }
+    }
+
+    /// Sets [`claim_4k_on`](Engine::claim_4k_on) for this engine (tests, an
+    /// in-run A/B).
+    pub fn force_claim_4k(&self, on: bool) {
+        self.claim_4k
+            .store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     }
 
     // ---- the virtual map --------------------------------------------------
@@ -1175,26 +1207,34 @@ impl Engine {
     /// `None`: the guard table doesn't track the page (never backed or
     /// claimed), so any protection on a view of it is the title's own.
     /// Lock order: xmem's `PHYSICAL`, then this, then xmem's view list.
+    ///
+    /// W41-2: `apply`'s second argument is the units of a write-guarded page
+    /// the card claimed ([`GuardTable::part_units`](crate::guard::GuardTable::part_units)):
+    /// no access at the new view, whatever the page's protection says.
     pub fn with_protection(
         &self,
         page: PhysPage,
-        apply: impl FnOnce(Option<crate::guard::Protect>),
+        apply: impl FnOnce(Option<crate::guard::Protect>, u16),
     ) {
         let _p = self.lock_protect_page(page);
-        apply(self.guards.tracked(page));
+        apply(self.guards.tracked(page), self.guards.part_units(page));
     }
 
     /// [`with_protection`](Engine::with_protection) with the units the page
     /// has protected (`armed` of a write-guarded page, the OS truth at every
     /// view; all of a no-access page): xmem's new view gets those units'
     /// protection only (`guard::new_view_exact_on`).
+    /// The second argument as in [`with_protection`](Engine::with_protection).
     pub fn with_protection_units(
         &self,
         page: PhysPage,
-        apply: impl FnOnce(Option<(crate::guard::Protect, u16)>),
+        apply: impl FnOnce(Option<(crate::guard::Protect, u16)>, u16),
     ) {
         let _p = self.lock_protect_page(page);
-        apply(self.guards.tracked_units(page));
+        apply(
+            self.guards.tracked_units(page),
+            self.guards.part_units(page),
+        );
     }
 
     /// [`with_protection_units`](Engine::with_protection_units) for several
@@ -1204,10 +1244,13 @@ impl Engine {
     pub fn with_protection_units_many(
         &self,
         pages: &[PhysPage],
-        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>]),
+        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>], &[u16]),
     ) {
         let _p = self.lock_protect_pages(pages);
-        apply(&self.guards.tracked_units_many(pages));
+        apply(
+            &self.guards.tracked_units_many(pages),
+            &self.guards.part_units_many(pages),
+        );
     }
 
     /// [`with_protection_units_many`](Engine::with_protection_units_many)
@@ -1219,10 +1262,13 @@ impl Engine {
         &self,
         pages: &[PhysPage],
         vas: &[u64],
-        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>]),
+        apply: impl FnOnce(&[Option<(crate::guard::Protect, u16)>], &[u16]),
     ) {
         let _p = self.lock_protect_pages(pages);
-        apply(&self.guards.new_view_units_many(pages, vas));
+        apply(
+            &self.guards.new_view_units_many(pages, vas),
+            &self.guards.part_units_many(pages),
+        );
     }
 
     // ---- names --------------------------------------------------------------
@@ -2058,6 +2104,9 @@ impl Engine {
         if runs.is_empty() {
             return unbacked;
         }
+        // W41-2: the units each page's claim owns (whole pages with it off).
+        let units = crate::own::claim_page_units(&runs, self.claim_4k_on());
+        debug_assert!(units.iter().map(|u| u.0).eq(pages.iter().copied()));
         MEM_SPLIT[9].fetch_add(pages.len() as u64, Ordering::Relaxed);
         // Main 12-03 (runs 1180/1183, Neon review): hot units are open, so
         // the title's writes to them are logged only at the next
@@ -2069,7 +2118,7 @@ impl Engine {
                 let mut carry = locked(&self.carry);
                 let (on, off): (Vec<PhysRange>, Vec<PhysRange>) = std::mem::take(&mut carry.hot)
                     .into_iter()
-                    .partition(|r| pages.binary_search(&r.page).is_ok());
+                    .partition(|r| claims_hot_run(&units, r));
                 carry.hot = off;
                 on
             };
@@ -2138,9 +2187,9 @@ impl Engine {
         // sees either the old state with its protection or the new one.
         let _p = protector.map(|_| self.lock_protect_pages(&pages));
         let ts = split_add(6, ts);
-        self.owners.note_gpu_write(&runs, epoch);
+        self.owners.note_gpu_write_units(&units, epoch);
         if let Some(protector) = protector {
-            protector.protect_as(Vp::Claim, &self.guards.claimed(&pages));
+            protector.protect_as(Vp::Claim, &self.guards.claimed_units(&units));
         }
         drop(_p);
         drop(pushed);
@@ -2192,15 +2241,30 @@ impl Engine {
             return 0;
         }
         let protector = self.protector.get();
+        // W41-2: the units each page's claim owns (whole pages with it off),
+        // in the order of `all`.
+        let on_4k = self.claim_4k_on();
+        let units: Vec<(PhysPage, u16)> = if on_4k {
+            crate::own::claim_page_units(runs, true)
+        } else {
+            all.iter().map(|&p| (p, crate::own::ALL_UNITS)).collect()
+        };
+        debug_assert!(units.iter().map(|u| u.0).eq(all.iter().copied()));
         let ts = split_add(2, ts);
         // The steady re-claim (guard look, then ownership look; never the
         // other way round, see `renew_gpu_claims`). Without a protector no
         // page is ever no-access.
         let mut rest: Vec<PhysPage> = match protector {
             Some(_) => {
-                let steady = self.guards.no_access_many(all);
+                let steady = if on_4k {
+                    self.guards.claimed_steady_many(&units)
+                } else {
+                    self.guards.no_access_many(all)
+                };
                 if steady.contains(&true) {
-                    self.owners.renew_gpu_claims(all, &steady, epoch)
+                    let masks: Vec<u16> = units.iter().map(|u| u.1).collect();
+                    self.owners
+                        .renew_gpu_claims_units(all, &masks, &steady, epoch)
                 } else {
                     all.to_vec()
                 }
@@ -2255,9 +2319,10 @@ impl Engine {
                     Vec::new()
                 } else {
                     let (on, off): (Vec<PhysRange>, Vec<PhysRange>) =
-                        std::mem::take(&mut carry.hot)
-                            .into_iter()
-                            .partition(|r| claimed.binary_search(&r.page).is_ok());
+                        std::mem::take(&mut carry.hot).into_iter().partition(|r| {
+                            claims_hot_run(&units, r)
+                                && unbacked_pages.binary_search(&r.page).is_err()
+                        });
                     carry.hot = off;
                     on
                 }
@@ -2321,12 +2386,27 @@ impl Engine {
         let ts = if rest.is_empty() {
             ts
         } else {
+            // The claims of `rest` (pages of `all`; a page not found there,
+            // which cannot happen, is claimed whole).
+            let rest_units: Vec<(PhysPage, u16)> = rest
+                .iter()
+                .map(|p| {
+                    let m = units
+                        .binary_search_by_key(p, |u| u.0)
+                        .map_or(crate::own::ALL_UNITS, |i| units[i].1);
+                    (*p, m)
+                })
+                .collect();
             // Claim and protect together (module doc).
             let _p = protector.map(|_| self.lock_protect_pages(&rest));
             let ts = split_add(6, ts);
-            self.owners.note_gpu_write_pages(&rest, epoch);
+            if on_4k {
+                self.owners.note_gpu_write_units(&rest_units, epoch);
+            } else {
+                self.owners.note_gpu_write_pages(&rest, epoch);
+            }
             if let Some(protector) = protector {
-                protector.protect_as(Vp::Claim, &self.guards.claimed(&rest));
+                protector.protect_as(Vp::Claim, &self.guards.claimed_units(&rest_units));
             }
             drop(_p);
             ts
@@ -2448,7 +2528,9 @@ impl Engine {
                 let Some(b) = self.page_bytes.get() else {
                     return false;
                 };
-                if crate::copy::card_owned(self.owners.owner(page)) {
+                // W41-2: only when the card owns a unit the value lies in.
+                let want = crate::guard::unit_mask(offset as u32, out.len() as u32);
+                if self.owners.card_units(page) & want != 0 {
                     if self.copy_back.get().is_none() {
                         return false;
                     }
@@ -3105,8 +3187,12 @@ impl Engine {
         {
             let runs = self.class_b_runs(&[range]);
             for r in &runs {
-                if self.guards.protection(r.page) == crate::guard::Protect::NoAccess {
-                    let _ = self.on_touch(r.page, r.offset, true);
+                // W41-2: the run's units the card owns (all of a no-access
+                // page's): a touch of the first one fetches them.
+                let na =
+                    self.guards.no_access_units(r.page) & crate::guard::unit_mask(r.offset, r.len);
+                if na != 0 {
+                    let _ = self.on_touch(r.page, na.trailing_zeros() * UNIT, true);
                 }
             }
             let _p = self.lock_protect_all();
@@ -3821,6 +3907,7 @@ mod tests {
                 wait: plan.wait.clone(),
                 keep: plan.keep.clone(),
                 fault: plan.fault,
+                units: plan.units.clone(),
             });
             true
         }
@@ -4281,7 +4368,8 @@ mod tests {
     fn a_card_owned_orphan_stays_backed_and_reachable() {
         let (e, _, _) = guarded();
         back_page_0(&e);
-        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        // The whole page (a claim of `+0, 0x40` owns unit 0 only, W41-2).
+        e.end_submission(&[Range::new(A, PAGE)], GpuEpoch([7, 0, 0]));
         e.map(A, pg(1));
         assert!(e.pages.orphans().is_empty(), "{:?}", e.pages.orphans());
         let plan = e.begin_submission(2, &[]);
@@ -4371,11 +4459,11 @@ mod tests {
     fn a_new_view_is_protected_under_the_engines_lock() {
         let e = engine();
         let mut seen = None;
-        e.with_protection(pg(5), |p| seen = Some(p));
+        e.with_protection(pg(5), |p, _| seen = Some(p));
         // Never tracked: any protection on a view of it is the title's own.
         assert_eq!(seen, Some(None));
         e.guards.claimed(&[pg(5)]);
-        e.with_protection(pg(5), |p| seen = Some(p));
+        e.with_protection(pg(5), |p, _| seen = Some(p));
         assert_eq!(seen, Some(Some(crate::guard::Protect::NoAccess)));
     }
 
@@ -4384,7 +4472,7 @@ mod tests {
     fn giving_up_a_page_opens_it_in_the_table_and_at_the_protector() {
         let (e, ops, _) = guarded();
         back_page_0(&e);
-        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        e.end_submission(&[Range::new(A, PAGE)], GpuEpoch([7, 0, 0]));
         assert_eq!(e.guards.protection(pg(0)), Protect::NoAccess);
         e.give_up(pg(0));
         assert_eq!(

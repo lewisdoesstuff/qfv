@@ -1490,7 +1490,8 @@ fn a_kernel_write_into_a_card_owned_page_fetches_it_first() {
     t.e.backed(pg(2), Backing { block: 0, page: 2 });
     t.e.arm(&plan);
     t.e.take_binds();
-    t.e.end_submission(&[Range::new(t.va(2, 0), 0x40)], GpuEpoch([1, 0, 0]));
+    // The whole page (a claim of `+0, 0x40` owns unit 0 only, W41-2).
+    t.e.end_submission(&[Range::new(t.va(2, 0), 16 * U)], GpuEpoch([1, 0, 0]));
     assert!(t.os.all(pg(2), Protect::NoAccess));
     let r = Range::new(t.va(2, 8), U);
     let k = t.e.kernel_will_write(r);

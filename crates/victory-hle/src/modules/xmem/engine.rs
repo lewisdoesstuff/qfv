@@ -1058,12 +1058,17 @@ fn mem_report(s: &State) {
 /// which units are armed, and a store to an open unit that faults is opened
 /// again, harmless). The engine reads the page's protection and hands it to
 /// us under its protect lock, so a claim made meanwhile cannot slip past.
+///
+/// W41-2: the units the card claimed of a write-guarded page are no access
+/// here (never read-only first).
 fn guard_new_view(s: &State, page: PhysPage, at: usize) {
-    s.engine.with_protection(page, |now| {
+    s.engine.with_protection(page, |now, part| {
         if let Some(now @ (Protect::WriteGuard | Protect::NoAccess)) = now {
-            s.views
-                .read()
-                .set_units(page, at, u16::MAX, os_protection(now));
+            let views = s.views.read();
+            views.set_units(page, at, u16::MAX & !part, os_protection(now));
+            if part != 0 {
+                views.set_units(page, at, part, PAGE_NOACCESS);
+            }
         }
     });
 }
@@ -1074,12 +1079,18 @@ fn guard_new_view(s: &State, page: PhysPage, at: usize) {
 /// whole), one `VirtualProtect` per run; nothing if none is. Called before
 /// the map's own watch changes, which then reach this view with the others.
 /// Under the engine's protect lock, as `guard_new_view`.
+///
+/// W41-2: and the units the card claimed of a write-guarded page no access.
 fn guard_new_view_exact(s: &State, page: PhysPage, at: usize) {
-    s.engine.with_protection_units(page, |now| {
+    s.engine.with_protection_units(page, |now, part| {
         let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = now else {
             return;
         };
-        s.views.read().set_units(page, at, units, os_protection(to));
+        let views = s.views.read();
+        views.set_units(page, at, units & !part, os_protection(to));
+        if part != 0 {
+            views.set_units(page, at, part, PAGE_NOACCESS);
+        }
     });
 }
 
@@ -1098,51 +1109,64 @@ fn new_view_batch_on() -> bool {
 /// at this view are one `VirtualProtect`.
 fn guard_new_view_exact_many(s: &State, pages: &[PhysPage], base: usize) {
     let vas: Vec<u64> = (0..pages.len()).map(|k| (base + k * PAGE) as u64).collect();
-    s.engine.with_new_view_units_many(pages, &vas, |now| {
-        let r = s.views.read();
-        let _l = stripe::lock_many(pages.iter().copied());
-        let mut segs: Vec<Seg> = Vec::new();
-        for (k, (&page, now)) in pages.iter().zip(now).enumerate() {
-            let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = *now else {
-                continue;
-            };
-            let at = base + k * PAGE;
-            let Some(shown) = r.shown_at(page, at) else {
-                continue;
-            };
-            let prot = os_protection(to);
-            each_run(units, |first, n| {
-                segs.push(Seg {
-                    at: at + first * UNIT as usize,
-                    len: n * UNIT as usize,
-                    view: shown.view,
-                    prot,
-                    shadow: Some((&shown.prot, ((((1u32 << n) - 1) << first) & 0xffff) as u16)),
-                })
-            });
-        }
-        let mut start = 0;
-        while start < segs.len() {
-            let mut end = start + 1;
-            let mut run = segs[start];
-            while end < segs.len()
-                && segs[end].prot == run.prot
-                && segs[end].view == run.view
-                && run.at + run.len == segs[end].at
-            {
-                run.len += segs[end].len;
-                end += 1;
+    s.engine
+        .with_new_view_units_many(pages, &vas, |now, parts| {
+            let r = s.views.read();
+            let _l = stripe::lock_many(pages.iter().copied());
+            let mut segs: Vec<Seg> = Vec::new();
+            let mut any_part = false;
+            for (k, (&page, now)) in pages.iter().zip(now).enumerate() {
+                let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = *now else {
+                    continue;
+                };
+                let at = base + k * PAGE;
+                let Some(shown) = r.shown_at(page, at) else {
+                    continue;
+                };
+                // W41-2: the card's units of a write-guarded page: no access.
+                let part = parts.get(k).copied().unwrap_or(0);
+                any_part |= part != 0;
+                for (units, prot) in [(units & !part, os_protection(to)), (part, PAGE_NOACCESS)] {
+                    each_run(units, |first, n| {
+                        segs.push(Seg {
+                            at: at + first * UNIT as usize,
+                            len: n * UNIT as usize,
+                            view: shown.view,
+                            prot,
+                            shadow: Some((
+                                &shown.prot,
+                                ((((1u32 << n) - 1) << first) & 0xffff) as u16,
+                            )),
+                        })
+                    });
+                }
             }
-            apply_run(
-                &Seg {
-                    shadow: None,
-                    ..run
-                },
-                &segs[start..end],
-            );
-            start = end;
-        }
-    });
+            // Runs of both kinds of one page in address order, for the merge.
+            if any_part {
+                segs.sort_by_key(|g| g.at);
+            }
+            let mut start = 0;
+            while start < segs.len() {
+                let mut end = start + 1;
+                let mut run = segs[start];
+                while end < segs.len()
+                    && segs[end].prot == run.prot
+                    && segs[end].view == run.view
+                    && run.at + run.len == segs[end].at
+                {
+                    run.len += segs[end].len;
+                    end += 1;
+                }
+                apply_run(
+                    &Seg {
+                        shadow: None,
+                        ..run
+                    },
+                    &segs[start..end],
+                );
+                start = end;
+            }
+        });
 }
 
 /// The view at `at` (`size` bytes, showing `slice`) was taken away. Pages in
@@ -1515,11 +1539,16 @@ impl State {
         let mut ours = false;
         let exact = victory_mem::guard::new_view_exact_on();
         let unit = 1u16 << ((addr % PAGE) / UNIT as usize);
-        self.engine.with_protection_units(page, |now| {
+        self.engine.with_protection_units(page, |now, part| {
             let Some((now, armed)) = now else {
                 return;
             };
             ours = true;
+            // W41-2: a unit the card claimed since `on_touch`: the retry
+            // faults into the engine and fetches it.
+            if part & unit != 0 {
+                return;
+            }
             let want = match (now, write) {
                 (Protect::Open, _) => Protect::Open,
                 // `VICTORY_VK_NEW_VIEW_EXACT`: the unit as the page has it
@@ -1546,7 +1575,7 @@ impl State {
             // only (`shadow::fault_view`), or the page was let go with
             // nothing armed in the table. Ours to open; a protection the
             // title set itself is in no shadow and goes on as before.
-            self.engine.with_protection_units(page, |now| {
+            self.engine.with_protection_units(page, |now, _| {
                 if now.is_some() {
                     return; // tracked again meanwhile: the retry faults into it
                 }
@@ -2304,6 +2333,62 @@ mod tests {
         engine.guards.finish_fetch(&[p]);
         assert!(s.settled(a, p, false));
         assert_eq!(os_prot(a), PAGE_READONLY);
+        release(&pages, a);
+    }
+
+    /// W41-2 (`VICTORY_VK_CLAIM_4K`): a page the card claimed units 14..15
+    /// of. A view mapped after the claim (the batched new view, as `mapped`
+    /// does it) and the other new-view paths have those units no access and
+    /// the armed rest read-only; `settled` never opens a claimed unit.
+    #[test]
+    fn serial_a_new_view_of_a_partly_claimed_page_hides_the_claimed_units_only() {
+        let (pages, a, engine) = attached(1);
+        let p = page_id(pages[0]);
+        // Backed (armed whole), then units 14..15 claimed.
+        let _ = engine.guards.after_push(&[p], &[]);
+        let _ = engine.guards.claimed_units(&[(p, 0xC000)]);
+        assert_eq!(engine.guards.part_units(p), 0xC000);
+        let c = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!c.is_null());
+        assert_eq!(XMemMapPhysicalPages(c, 1, pages.as_ptr()), c);
+        let c_at = c as usize;
+        let check = |what: &str| {
+            for u in 0..16 {
+                let want = if u >= 14 {
+                    PAGE_NOACCESS
+                } else {
+                    PAGE_READONLY
+                };
+                assert_eq!(os_prot(c_at + u * UNIT as usize), want, "{what}: unit {u}");
+            }
+        };
+        check("mapped");
+        let s = state().unwrap();
+        for (what, f) in [
+            ("exact", guard_new_view_exact as fn(&State, PhysPage, usize)),
+            ("whole", guard_new_view),
+        ] {
+            let mut old = 0;
+            // SAFETY: our view; opened, then protected again by `f`.
+            unsafe { VirtualProtect(c, PAGE, PAGE_READWRITE, &mut old) };
+            f(s, p, c_at);
+            check(what);
+        }
+        // A read of a claimed unit is the engine's to fetch: retried, never
+        // opened here.
+        assert!(s.settled(c_at + 0xe000, p, false));
+        assert_eq!(os_prot(c_at + 0xe000), PAGE_NOACCESS);
+        let mut old = 0;
+        // SAFETY: our view, opened again before it goes.
+        unsafe { VirtualProtect(c, PAGE, PAGE_READWRITE, &mut old) };
+        assert_eq!(XMemMapPhysicalPages(c, 1, std::ptr::null()), c);
+        let _ = engine.guards.forget(&[p]);
         release(&pages, a);
     }
 

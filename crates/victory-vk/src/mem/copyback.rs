@@ -259,6 +259,21 @@ fn claimed_units(r: victory_mem::Range, va: u64) -> u16 {
     (first..=last).fold(0u16, |m, u| m | 1 << u)
 }
 
+/// W41-2: the byte runs `(offset, len)` of a page's 4 KiB units in `units`
+/// (one a run of adjacent units; the whole page for `u16::MAX`).
+fn unit_runs(units: u16) -> Vec<(usize, usize)> {
+    const UNIT: usize = 0x1000;
+    let mut out = Vec::new();
+    let mut m = u32::from(units);
+    while m != 0 {
+        let first = m.trailing_zeros() as usize;
+        let n = (m >> first).trailing_ones() as usize;
+        out.push((first * UNIT, n * UNIT));
+        m &= !(((1u32 << n) - 1) << first);
+    }
+    out
+}
+
 /// W40-2, the check's fault side of a window (`VICTORY_VK_CB_VERIFY=1`):
 /// faults that landed in a 4 KiB unit the page's last claim covers, outside
 /// them, on a page with no claim known; blocks the card changed inside and
@@ -783,22 +798,31 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         // W40-2 (check on only): per page, the 4 KiB units its last claim
         // covers (at the alias the claim names), whether the fault that
         // asked for it landed in them, and the claiming shader.
+        // W41-2: a page the card owns some units of is checked against those
+        // (the units this copy-back writes, from every claim since the
+        // page's last fetch), not against the last claim's.
         let units: Vec<(Option<u16>, Option<bool>, Option<ShaderOf>)> = if verify_on() {
             let sh = CLAIM_SHADER.lock().unwrap_or_else(PoisonError::into_inner);
             plan.fetch
                 .iter()
                 .zip(&claims)
-                .map(|(p, c)| {
-                    let mask = c.map(|(r, _, _)| {
-                        let vas = engine.pages.aliases(*p);
-                        let va = vas
-                            .iter()
-                            .copied()
-                            .find(|&v| r.start < v + PAGE && r.end > v)
-                            .or_else(|| vas.first().copied())
-                            .unwrap_or(0);
-                        claimed_units(r, va)
-                    });
+                .enumerate()
+                .map(|(k, (p, c))| {
+                    let owned = plan.units_of(k);
+                    let mask = if owned != u16::MAX {
+                        Some(owned)
+                    } else {
+                        c.map(|(r, _, _)| {
+                            let vas = engine.pages.aliases(*p);
+                            let va = vas
+                                .iter()
+                                .copied()
+                                .find(|&v| r.start < v + PAGE && r.end > v)
+                                .or_else(|| vas.first().copied())
+                                .unwrap_or(0);
+                            claimed_units(r, va)
+                        })
+                    };
                     let fault = plan
                         .fault
                         .filter(|f| f.0 == *p)
@@ -820,6 +844,9 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 .enumerate()
             {
                 let story = story.as_str();
+                // W41-2: the units the card owns; the others hold the CPU's
+                // current bytes and are never written here.
+                let owned = plan.units_of(k);
                 if let Some(p) = *p {
                     let kept: Vec<(usize, Vec<u8>)> = plan
                         .keep
@@ -853,6 +880,26 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                 // bytes of both (as the whole-page copy below).
                                 let card =
                                     unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
+                                if owned != u16::MAX && owned & (1 << ((i * bs) >> 12)) == 0 {
+                                    // Not the card's unit. The check counts a
+                                    // block the card holds other bytes of than
+                                    // its base and the title (a card write the
+                                    // claim did not cover: chg_out); the
+                                    // title's own pushes there are not one.
+                                    if verify_on() && victory_mem::engine::block_hash(card) != *want
+                                    {
+                                        // SAFETY: block `i` of the page, as below.
+                                        let title = unsafe {
+                                            std::slice::from_raw_parts(p.as_ptr().add(i * bs), bs)
+                                        };
+                                        if title != card
+                                            && let Some(c) = chg.get_mut(k)
+                                        {
+                                            c.1 += 1;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if victory_mem::engine::block_hash(card) != *want {
                                     if let (Some((Some(mask), _, _)), Some(c)) =
                                         (units.get(k), chg.get_mut(k))
@@ -929,19 +976,30 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                         }
                         _ => {
                             WHOLE_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if verify_on() {
-                                // SAFETY: `PAGE` bytes of both, as the copy below.
-                                let (old, new) = unsafe {
-                                    (
-                                        std::slice::from_raw_parts(p.as_ptr(), PAGE as usize),
-                                        std::slice::from_raw_parts(s.ptr, PAGE as usize),
+                            // The card's units only (the whole page when it
+                            // owns it whole), one copy a run of them.
+                            for (from, len) in unit_runs(owned) {
+                                if verify_on() {
+                                    // SAFETY: inside the `PAGE` bytes of both,
+                                    // as the copy below.
+                                    let (old, new) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(p.as_ptr().add(from), len),
+                                            std::slice::from_raw_parts(s.ptr.add(from), len),
+                                        )
+                                    };
+                                    verify_write(*page, story, from, old, new);
+                                }
+                                // SAFETY: `[from, from + len)` lies inside the
+                                // `PAGE` bytes of both; distinct allocations.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        s.ptr.add(from),
+                                        p.as_ptr().add(from),
+                                        len,
                                     )
                                 };
-                                verify_write(*page, story, 0, old, new);
                             }
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize)
-                            };
                         }
                     }
                     for (o, bytes) in &kept {
@@ -1075,6 +1133,65 @@ mod tests {
         assert_eq!((c[0].0, c[1].0), (0, 0), "tickets left uncommitted");
         rig.engine.owners.finish_cpu_acquire(&plan.fetch);
         teardown(k, rig, sub, cb);
+    }
+
+    /// W41-2 (`VICTORY_VK_CLAIM_4K`): a claim of units 14..15 (run 2345's
+    /// `+0xe000, 0x1eb0`) owns those only. A reader of unit 0 needs nothing;
+    /// a reader of unit 14 gets a copy-back that writes units 14..15 and
+    /// leaves the title's bytes of units 0..13 as they are, though the card
+    /// holds other bytes there.
+    #[test]
+    fn vk_gpu_a_partial_claim_copies_back_its_units_only() {
+        let Some(k) = Kit::for_test() else { return };
+        let (rig, sub, cb) = setup(k, 41);
+        rig.engine.force_claim_4k(true);
+        let card = pattern(2, PAGE as usize);
+        let p0 = rig.page_at(0, 0, 1);
+        let at = Range::new(rig.va(0) + 0xe000, 0x1eb0);
+        let list = recorded(&[at], &[]);
+        rig.release(&[&list]);
+        rig.pool_put(rig.va(0), &card);
+        rig.engine.end_submission(&[at], GpuEpoch::default());
+        assert_eq!(rig.engine.owners.card_units(p0), 0xC000);
+        let near = rig
+            .engine
+            .acquire_for_cpu(Range::new(rig.va(0) + 0x10, 4), false);
+        assert!(near.is_empty(), "unit 0 is the CPU's");
+        let plan = rig
+            .engine
+            .acquire_for_cpu(Range::new(rig.va(0) + 0xe010, 4), false);
+        assert_eq!(
+            (plan.fetch.clone(), plan.units.clone()),
+            (vec![p0], vec![0xC000])
+        );
+        assert!(cb.copy_back(&plan), "copy_back failed");
+        let got = rig.bytes.get(p0, 0, PAGE as usize);
+        let old = pattern(1, PAGE as usize);
+        same(
+            &got[..0xe000],
+            &old[..0xe000],
+            "units 0..13 stay the title's",
+        );
+        same(
+            &got[0xe000..],
+            &card[0xe000..],
+            "units 14..15 are the card's",
+        );
+        rig.engine.owners.finish_cpu_acquire(&plan.fetch);
+        assert_eq!(rig.engine.owners.owner(p0), Owner::Cpu);
+        teardown(k, rig, sub, cb);
+    }
+
+    /// W41-2: the byte runs of a unit mask.
+    #[test]
+    fn unit_runs_are_the_byte_runs_of_adjacent_units() {
+        assert_eq!(unit_runs(u16::MAX), vec![(0, PAGE as usize)]);
+        assert_eq!(unit_runs(0xC000), vec![(0xe000, 0x2000)]);
+        assert_eq!(
+            unit_runs(0b1000_0101),
+            vec![(0, 0x1000), (0x2000, 0x1000), (0x7000, 0x1000)]
+        );
+        assert!(unit_runs(0).is_empty());
     }
 
     #[test]

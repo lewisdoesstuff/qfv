@@ -82,6 +82,11 @@ pub struct CopyBackPlan {
     /// copy-back check's in/out of the claimed 4 KiB units). Nothing reads
     /// it with the check off.
     pub fault: Option<(PhysPage, u32)>,
+    /// W41-2 (`VICTORY_VK_CLAIM_4K`): per `fetch` page, the 4 KiB units the
+    /// card owns (bit `u`: bytes `[u * 4 KiB, (u + 1) * 4 KiB)`). The
+    /// copy-back writes those units only: the others hold the CPU's current
+    /// bytes. A missing entry is the whole page ([`CopyBackPlan::units_of`]).
+    pub units: Vec<u16>,
 }
 
 /// `VICTORY_VK_KEEP_CPU` (on; `=0` off): a copy-back leaves the title's
@@ -96,6 +101,80 @@ impl CopyBackPlan {
     pub fn is_empty(&self) -> bool {
         self.fetch.is_empty() && self.wait.is_empty()
     }
+
+    /// The card's units of `fetch[k]` (the whole page when not listed).
+    pub fn units_of(&self, k: usize) -> u16 {
+        self.units.get(k).copied().unwrap_or(ALL_UNITS)
+    }
+}
+
+/// Every 4 KiB unit of a 64 KiB page.
+pub const ALL_UNITS: u16 = u16::MAX;
+
+/// W41-2 (`VICTORY_VK_CLAIM_4K`, on; `=0` off): a card claim owns the 4 KiB
+/// units its write ranges cover, not the whole 64 KiB page. Run 2345: every
+/// hot zero-change copy-back was a title read of another unit of a page the
+/// card wrote two units of (`fault_out=1 chg_out=0`, ~20 ms a stall).
+pub fn claim_4k_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CLAIM_4K").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The 4 KiB units of each page `runs` write, unioned per page, sorted by
+/// page (one entry a page). `on` false: every claimed page whole.
+pub fn claim_page_units(runs: &[PhysRange], on: bool) -> Vec<(PhysPage, u16)> {
+    let mut v: Vec<(PhysPage, u16)> = runs
+        .iter()
+        .filter(|r| r.len > 0)
+        .map(|r| {
+            let m = crate::guard::unit_mask(r.offset, r.len);
+            // A run the mask can't place (past the page's end) claims it whole.
+            (r.page, if on && m != 0 { m } else { ALL_UNITS })
+        })
+        .collect();
+    v.sort_unstable_by_key(|(p, _)| *p);
+    let mut out: Vec<(PhysPage, u16)> = Vec::with_capacity(v.len());
+    for (p, m) in v {
+        match out.last_mut() {
+            Some(last) if last.0 == p => last.1 |= m,
+            _ => out.push((p, m)),
+        }
+    }
+    out
+}
+
+/// `r` cut at the borders of `units`: the pieces outside them, then the
+/// pieces inside them (each in order).
+fn split_at_units(r: PhysRange, units: u16) -> (Vec<PhysRange>, Vec<PhysRange>) {
+    let unit = crate::guard::UNIT;
+    let (start, end) = (r.offset, r.offset.saturating_add(r.len));
+    let (mut out, mut inside) = (Vec::new(), Vec::new());
+    let mut at = start;
+    while at < end {
+        let u = at / unit;
+        let owned = u < 16 && units & (1 << u) != 0;
+        // The end of the stretch of units with the same ownership.
+        let mut stop = (u + 1).saturating_mul(unit).min(end);
+        while stop < end {
+            let v = stop / unit;
+            if (v < 16 && units & (1 << v) != 0) != owned {
+                break;
+            }
+            stop = (v + 1).saturating_mul(unit).min(end);
+        }
+        let piece = PhysRange {
+            page: r.page,
+            offset: at,
+            len: stop - at,
+        };
+        if owned {
+            inside.push(piece);
+        } else {
+            out.push(piece);
+        }
+        at = stop;
+    }
+    (out, inside)
 }
 
 /// What a drain may push to the card.
@@ -132,6 +211,8 @@ pub struct OwnCounters {
     pub refused: u64,
     /// CPU writes planned for a Fetching page, all time (invariant 3).
     pub writes_while_fetching: u64,
+    /// W41-2: card-owned pages the card owns only some units of, now.
+    pub partial: u64,
 }
 
 pub(crate) mod slots;
@@ -208,6 +289,10 @@ struct State {
     /// Refused inexact CPU runs per card-owned page (offset, len), handed to
     /// the page's next copy-back as [`CopyBackPlan::keep`].
     keep: HashMap<PhysPage, Vec<(u32, u32)>>,
+    /// W41-2: the units the card owns of a card-owned page it does not own
+    /// whole (absent: the whole page). Only card-owned pages are listed;
+    /// `clear` drops the entry.
+    units: HashMap<PhysPage, u16>,
     fetched: u64,
     refused: u64,
     writes_while_fetching: u64,
@@ -218,6 +303,7 @@ impl State {
         State {
             store: Store::new(dense_opt_on()),
             keep: HashMap::default(),
+            units: HashMap::default(),
             fetched: 0,
             refused: 0,
             writes_while_fetching: 0,
@@ -251,9 +337,43 @@ impl State {
         }
     }
 
+    /// The units the card owns of `page` (0: CPU-owned).
+    #[inline]
+    fn card_units(&self, page: PhysPage) -> u16 {
+        match self.owner(page) {
+            Owner::Cpu => 0,
+            _ => self.units.get(&page).copied().unwrap_or(ALL_UNITS),
+        }
+    }
+
+    /// The card claims `mask` of `page` at `epoch`: a CPU page becomes
+    /// `Gpu(epoch)` owning `mask`; a card-owned one becomes `Gpu` with the
+    /// max epoch (queue by queue) and the union of its units. Mixed ends
+    /// here (the push went ahead of this claim, invariant 1); Fetching too
+    /// (a later `finish_cpu_acquire` leaves a Gpu page alone).
+    fn claim(&mut self, page: PhysPage, mask: u16, epoch: GpuEpoch) {
+        let (claim, units) = match self.owner(page) {
+            Owner::Cpu => (epoch, mask),
+            Owner::Gpu(old) | Owner::Mixed(old) | Owner::Fetching(old) => {
+                (old.max(&epoch), self.card_units(page) | mask)
+            }
+        };
+        self.set(page, Owner::Gpu(claim));
+        self.set_units(page, units);
+    }
+
+    fn set_units(&mut self, page: PhysPage, units: u16) {
+        if units == ALL_UNITS || units == 0 {
+            self.units.remove(&page);
+        } else {
+            self.units.insert(page, units);
+        }
+    }
+
     /// The page becomes CPU-owned. Whether it was card-owned before.
     fn clear(&mut self, page: PhysPage) -> bool {
         self.keep.remove(&page);
+        self.units.remove(&page);
         match &mut self.store {
             Store::Hash { owners, by_section } => {
                 if owners.remove(&page).is_none() {
@@ -343,13 +463,24 @@ impl OwnershipTable {
         self.lock().owner(page)
     }
 
+    /// W41-2: the 4 KiB units of `page` the card owns (0: CPU-owned;
+    /// [`ALL_UNITS`] for a page claimed whole).
+    pub fn card_units(&self, page: PhysPage) -> u16 {
+        self.lock().card_units(page)
+    }
+
     /// Wave 33: retain only card-owned runs under ONE lock (replaces N per-run locks).
+    /// W41-2: a run on a page the card owns part of is card-owned when it
+    /// touches one of the card's units.
     pub fn retain_card_owned(&self, runs: &mut Vec<PhysRange>) {
         if runs.is_empty() {
             return;
         }
         let st = self.lock();
-        runs.retain(|r| crate::copy::card_owned(st.owner(r.page)));
+        runs.retain(|r| {
+            let u = st.card_units(r.page);
+            u != 0 && (u == ALL_UNITS || u & crate::guard::unit_mask(r.offset, r.len) != 0)
+        });
     }
 
     /// Wave 33: retain only CPU-owned pages under ONE lock.
@@ -415,14 +546,23 @@ impl OwnershipTable {
             if r.len == 0 {
                 continue;
             }
-            let claim = match st.owner(r.page) {
-                Owner::Cpu => epoch,
-                Owner::Gpu(old) | Owner::Mixed(old) | Owner::Fetching(old) => old.max(&epoch),
-            };
             // Mixed ends here: the push went ahead of this claim (invariant
             // 1), and the claim covers the whole page again. Fetching ends
             // here too: a later `finish_cpu_acquire` leaves a Gpu page alone.
-            st.set(r.page, Owner::Gpu(claim));
+            st.claim(r.page, ALL_UNITS, epoch);
+        }
+    }
+
+    /// W41-2: [`note_gpu_write`](OwnershipTable::note_gpu_write) by page
+    /// and unit (`claims`: [`claim_page_units`]). A CPU page becomes
+    /// `Gpu(epoch)` owning the claim's units; a card-owned one takes the
+    /// max epoch and the union of its units and the claim's.
+    pub fn note_gpu_write_units(&self, claims: &[(PhysPage, u16)], epoch: GpuEpoch) {
+        let mut st = self.lock();
+        for &(page, mask) in claims {
+            if mask != 0 {
+                st.claim(page, mask, epoch);
+            }
         }
     }
 
@@ -435,6 +575,12 @@ impl OwnershipTable {
     /// pages.
     pub fn note_gpu_write_pages(&self, pages: &[PhysPage], epoch: GpuEpoch) {
         let mut st = self.lock();
+        // A page claimed whole owns every unit again.
+        if !st.units.is_empty() {
+            for p in pages {
+                st.units.remove(p);
+            }
+        }
         if let Store::Dense(slots) = &mut st.store {
             // Wave 15B: one walk of the slots (no `by_section` to keep).
             slots.update_many(pages, |_, o| {
@@ -481,16 +627,36 @@ impl OwnershipTable {
         steady: &[bool],
         epoch: GpuEpoch,
     ) -> Vec<PhysPage> {
+        self.renew_gpu_claims_units(pages, &vec![ALL_UNITS; pages.len()], steady, epoch)
+    }
+
+    /// W41-2: [`renew_gpu_claims`](OwnershipTable::renew_gpu_claims) of
+    /// claims of `masks[i]` of `pages[i]`: a page is renewed in place only
+    /// if the card owns every unit of its claim already (`steady[i]`: the
+    /// guard table has those units no-access); the full claim would change
+    /// only its epoch.
+    pub fn renew_gpu_claims_units(
+        &self,
+        pages: &[PhysPage],
+        masks: &[u16],
+        steady: &[bool],
+        epoch: GpuEpoch,
+    ) -> Vec<PhysPage> {
         debug_assert_eq!(pages.len(), steady.len());
+        debug_assert_eq!(pages.len(), masks.len());
         let mut rest = Vec::new();
         let mut st = self.lock();
-        match &mut st.store {
+        let State { store, units, .. } = &mut *st;
+        // Whether the card owns all of `mask` of `p` (given it is `Gpu`).
+        let owns = |p: &PhysPage, mask: u16| units.get(p).is_none_or(|&u| u & mask == mask);
+        match store {
             Store::Dense(slots) => {
                 // Wave 15B: one walk of the slots in page order. A page
                 // that is not exactly `Gpu`, or not steady, is left as it is.
                 slots.update_many(pages, |i, o| {
                     if steady[i]
                         && let Owner::Gpu(old) = o
+                        && owns(&pages[i], masks[i])
                     {
                         *old = old.max(&epoch);
                     } else {
@@ -499,8 +665,10 @@ impl OwnershipTable {
                 });
             }
             Store::Hash { owners, .. } => {
-                for (&p, &s) in pages.iter().zip(steady) {
-                    if s && let Some(Owner::Gpu(old)) = owners.get_mut(&p) {
+                for (i, (&p, &s)) in pages.iter().zip(steady).enumerate() {
+                    if s && owns(&p, masks[i])
+                        && let Some(Owner::Gpu(old)) = owners.get_mut(&p)
+                    {
                         *old = old.max(&epoch);
                         continue;
                     }
@@ -533,31 +701,55 @@ impl OwnershipTable {
             } else {
                 HashSet::default()
             };
-            let mut seen = HashSet::default();
-            let mut st = self.lock();
+            // The units the runs touch, per page, in the order of the pages'
+            // first runs.
+            let mut index: HashMap<PhysPage, usize> = HashMap::default();
+            let mut asked: Vec<(PhysPage, u16)> = Vec::new();
             for r in runs {
-                if r.len == 0 || !seen.insert(r.page) {
+                if r.len == 0 {
                     continue;
                 }
-                match st.owner(r.page) {
+                let m = match crate::guard::unit_mask(r.offset, r.len) {
+                    0 => ALL_UNITS,
+                    m => m,
+                };
+                match index.get(&r.page) {
+                    Some(&i) => asked[i].1 |= m,
+                    None => {
+                        index.insert(r.page, asked.len());
+                        asked.push((r.page, m));
+                    }
+                }
+            }
+            let mut st = self.lock();
+            for (page, m) in asked {
+                // W41-2: units the card does not own hold the CPU's bytes
+                // (a copy-back never writes them): a reader of those only
+                // needs nothing, whatever the rest of the page is doing.
+                let card = st.card_units(page);
+                if card & m == 0 {
+                    continue;
+                }
+                match st.owner(page) {
                     Owner::Cpu => {}
                     // A fetch in flight lands over the title bytes, so even
                     // an overwriting caller waits for it.
-                    Owner::Fetching(_) => plan.wait.push(r.page),
+                    Owner::Fetching(_) => plan.wait.push(page),
                     Owner::Gpu(e) | Owner::Mixed(e) => {
-                        if covered.contains(&r.page) {
-                            st.clear(r.page);
+                        if covered.contains(&page) {
+                            st.clear(page);
                         } else {
-                            st.set(r.page, Owner::Fetching(e));
-                            if let Some(k) = st.keep.remove(&r.page) {
+                            st.set(page, Owner::Fetching(e));
+                            if let Some(k) = st.keep.remove(&page) {
                                 plan.keep
                                     .extend(k.into_iter().map(|(offset, len)| PhysRange {
-                                        page: r.page,
+                                        page,
                                         offset,
                                         len,
                                     }));
                             }
-                            plan.fetch.push(r.page);
+                            plan.fetch.push(page);
+                            plan.units.push(card);
                             plan.after = plan.after.max(&e);
                         }
                     }
@@ -639,31 +831,20 @@ impl OwnershipTable {
             if r.len == 0 {
                 continue;
             }
-            match st.owner(r.page) {
-                Owner::Cpu => {
-                    let start = u64::from(r.offset);
-                    cpu.push((r.page, start, start + u64::from(r.len)));
-                    continue;
+            // W41-2: a run on a page the card owns part of is cut at the
+            // card's units. The pieces outside them hold the CPU's bytes and
+            // go as written (never bridged: a bridge could reach into a card
+            // unit); the pieces inside go as on a card-owned page.
+            let card = st.card_units(r.page);
+            if card != 0 && card != ALL_UNITS {
+                let (out, inside) = split_at_units(r, card);
+                plan.runs.extend(out);
+                for piece in inside {
+                    Self::plan_one(&mut st, &mut plan, &mut cpu, piece, exact);
                 }
-                Owner::Gpu(e) => {
-                    if exact {
-                        st.set(r.page, Owner::Mixed(e));
-                    }
-                }
-                Owner::Mixed(_) => {}
-                Owner::Fetching(_) => st.writes_while_fetching += 1,
+                continue;
             }
-            // A card-owned page: exact runs go as written, never widened
-            // (run 498); inexact ones would overwrite card bytes.
-            if exact {
-                plan.runs.push(r);
-            } else {
-                st.refused += 1;
-                if keep_cpu() {
-                    st.keep.entry(r.page).or_default().push((r.offset, r.len));
-                }
-                plan.refused.push(r);
-            }
+            Self::plan_one(&mut st, &mut plan, &mut cpu, r, exact);
         }
         drop(st);
         // Bridge CPU-owned runs closer than BRIDGE_GAP on the same page.
@@ -687,6 +868,43 @@ impl OwnershipTable {
         plan.runs
             .sort_by_key(|r| (r.page.section.0, r.page.page, r.offset));
         plan
+    }
+
+    /// One run of [`plan_push`](OwnershipTable::plan_push): on a CPU-owned
+    /// page into `cpu` (bridged later); on a card-owned page (or inside the
+    /// card's units of one) exact runs go and inexact ones are refused.
+    fn plan_one(
+        st: &mut State,
+        plan: &mut PushPlan,
+        cpu: &mut Vec<(PhysPage, u64, u64)>,
+        r: PhysRange,
+        exact: bool,
+    ) {
+        match st.owner(r.page) {
+            Owner::Cpu => {
+                let start = u64::from(r.offset);
+                cpu.push((r.page, start, start + u64::from(r.len)));
+                return;
+            }
+            Owner::Gpu(e) => {
+                if exact {
+                    st.set(r.page, Owner::Mixed(e));
+                }
+            }
+            Owner::Mixed(_) => {}
+            Owner::Fetching(_) => st.writes_while_fetching += 1,
+        }
+        // A card-owned page: exact runs go as written, never widened
+        // (run 498); inexact ones would overwrite card bytes.
+        if exact {
+            plan.runs.push(r);
+        } else {
+            st.refused += 1;
+            if keep_cpu() {
+                st.keep.entry(r.page).or_default().push((r.offset, r.len));
+            }
+            plan.refused.push(r);
+        }
     }
 
     /// Splits cold pages for reclaim (invariant 4).
@@ -713,6 +931,9 @@ impl OwnershipTable {
     pub fn drop_section(&self, s: SectionId) {
         {
             let mut st = self.lock();
+            if !st.units.is_empty() {
+                st.units.retain(|p, _| p.section != s);
+            }
             match &mut st.store {
                 Store::Hash { owners, by_section } => {
                     if let Some(pages) = by_section.remove(&s) {
@@ -736,6 +957,7 @@ impl OwnershipTable {
             fetched: st.fetched,
             refused: st.refused,
             writes_while_fetching: st.writes_while_fetching,
+            partial: st.units.len() as u64,
             ..OwnCounters::default()
         };
         let mut count = |o: Owner| match o {

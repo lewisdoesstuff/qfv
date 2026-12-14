@@ -213,8 +213,8 @@ use std::collections::HashMap;
 
 use super::own_write::{OwnWrites, TITLE, UNKNOWN};
 use super::{
-    ALL, GuardOp, GuardTable, Inner, PageGuard, Protect, UNIT, clear_hot, merge_ops, set_protect,
-    unit_mask,
+    ALL, GuardOp, GuardTable, Inner, PageGuard, Protect, UNIT, clear_hot, merge_ops, part_to_whole,
+    set_protect, unit_mask,
 };
 use crate::page::PageTable;
 use crate::{PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
@@ -1009,6 +1009,20 @@ impl Inner {
             .pages
             .entry(page)
             .or_insert_with(|| PageGuard::new(sub));
+        // W41-2: a watch knows whole card pages only: one the card claimed
+        // some units of is made no-access whole first (the fetch arms it).
+        if g.part != 0 {
+            let units = part_to_whole(&mut self.c, g);
+            self.pages.nox_entered(page);
+            ops.push(GuardOp {
+                page,
+                units,
+                to: Protect::NoAccess,
+            });
+        }
+        let Some(g) = self.pages.get_mut(&page) else {
+            return;
+        };
         g.watched |= mask;
         let mut armed_now = 0;
         match g.protect {
@@ -2007,10 +2021,13 @@ impl GuardTable {
         } = &mut *inner;
         let (mut ops, mut pins) = (Vec::new(), Vec::new());
         for r in runs {
-            let mask = unit_mask(r.offset, r.len);
             let Some(g) = pages.get_mut(&r.page) else {
                 continue;
             };
+            // W41-2: the card's units stay no-access (`kernel_will_write`
+            // fetched the ones the write covers; a claim since then keeps
+            // them, as it keeps a whole claimed page).
+            let mask = unit_mask(r.offset, r.len) & !g.part;
             if mask == 0 || g.protect != Protect::WriteGuard {
                 continue;
             }

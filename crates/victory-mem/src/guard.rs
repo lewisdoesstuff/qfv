@@ -537,6 +537,12 @@ struct PageGuard {
     /// submission (frame) `hist_sub` (cleared when the history moves): a
     /// stream of stores goes on across them ([`crate::w23b`]).
     seq: u16,
+    /// W41-2 (`VICTORY_VK_CLAIM_4K`): units of a write-guarded page the
+    /// card claimed: no access at every view (never armed, open, hot,
+    /// resting or final), while the page's other units keep their
+    /// write-guard state. 0 on a page that is not write-guarded (a page the
+    /// card claims whole is `NoAccess`).
+    part: u16,
 }
 
 impl PageGuard {
@@ -558,6 +564,7 @@ impl PageGuard {
             rest: 0,
             stamp: [0; N],
             seq: 0,
+            part: 0,
         }
     }
 
@@ -823,6 +830,26 @@ fn clear_hot(c: &mut GuardCounters, g: &mut PageGuard) {
     c.hot_units -= g.hot.count_ones() as u64;
     g.hot = 0;
     g.probe = 0;
+}
+
+/// W41-2: a page the card claimed some units of (`PageGuard::part`) becomes
+/// no-access whole, as a whole claim leaves it (a CPU watch or texture
+/// guard is about to cover it: those know whole card pages only). Returns
+/// the units that were not no-access yet; the caller marks the page in the
+/// no-access mirror and sets them. The ownership table keeps the card's
+/// units: the fetch the next touch makes writes those only, and the other
+/// units' unpushed writes are still in the log.
+fn part_to_whole(c: &mut GuardCounters, g: &mut PageGuard) -> u16 {
+    let units = ALL & !g.part;
+    g.part = 0;
+    clear_hot(c, g);
+    end_final(c, g, ALL, EndWhy::Claimed);
+    g.armed = 0;
+    g.rest = 0;
+    g.seq = 0;
+    g.hashed = 0;
+    set_protect(c, g, Protect::NoAccess);
+    units
 }
 
 /// The units a run of `len` bytes at `offset` touches (any overlap).
@@ -1399,6 +1426,13 @@ impl GuardTable {
                 Hit::NotOurs
             }
             Protect::NoAccess => Hit::NoAccess,
+            // W41-2: a unit the card claimed of a write-guarded page: fetch
+            // (any touch). The page's other units go on as below.
+            Protect::WriteGuard
+                if offset < crate::PAGE as u32 && g.part & (1 << (offset / UNIT)) != 0 =>
+            {
+                Hit::NoAccess
+            }
             Protect::WriteGuard => {
                 if !write || offset >= crate::PAGE as u32 {
                     c.not_ours += 1;
@@ -1583,6 +1617,22 @@ impl GuardTable {
             let Some(g) = table.get_mut(&page) else {
                 continue;
             };
+            // W41-2: the card's units of a write-guarded page came back:
+            // write-guarded like the rest of it; its other units are left as
+            // they are (open ones keep their pending push).
+            if g.protect == Protect::WriteGuard && g.part != 0 {
+                let units = std::mem::take(&mut g.part);
+                end_final(c, g, units, EndWhy::Fetch);
+                g.armed |= units;
+                watch.fetched(page);
+                c.fetch_faults += 1;
+                ops.push(GuardOp {
+                    page,
+                    units,
+                    to: Protect::WriteGuard,
+                });
+                continue;
+            }
             if g.protect != Protect::NoAccess {
                 continue;
             }
@@ -1762,7 +1812,9 @@ impl GuardTable {
         // own, in order (`push_run`); Wave 28B finds the page once for the
         // runs of it that come together.
         let mut push_run = |g: &mut PageGuard, r: &PhysRange| {
-            let mask = unit_mask(r.offset, r.len);
+            // W41-2: the card's units stay no-access (a push into them is
+            // an exact run of a mixed page, never a reason to re-arm).
+            let mask = unit_mask(r.offset, r.len) & !g.part;
             if mask == 0 || g.protect != Protect::WriteGuard {
                 return;
             }
@@ -1899,8 +1951,9 @@ impl GuardTable {
                     // unbacked): open as the table says, nobody's to push.
                     g.rest = 0;
                 }
-                // Armed, hot or final by another path meanwhile: not resting.
-                g.rest &= !g.armed & !g.hot & !g.fin.fin;
+                // Armed, hot, final or claimed by another path meanwhile: not
+                // resting.
+                g.rest &= !g.armed & !g.hot & !g.fin.fin & !g.part;
                 if g.rest == 0 {
                     rest_pages.remove(&p);
                     continue;
@@ -1965,6 +2018,19 @@ impl GuardTable {
 
     /// The card claimed these pages (`end_submission`): no access.
     pub fn claimed(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
+        let whole: Vec<(PhysPage, u16)> = pages.iter().map(|&p| (p, ALL)).collect();
+        self.claimed_units(&whole)
+    }
+
+    /// W41-2: the card claimed units `mask` of each page (`end_submission`;
+    /// [`crate::own::claim_page_units`]). A write-guarded page the card
+    /// backs, in no CPU watch or texture guard, has only those units made
+    /// no-access: its other units keep their state (armed, open with a push
+    /// pending, hot, resting, final), so the title reads them, and writes
+    /// them through the usual write guard, while the card owns the rest.
+    /// Any other page (or a claim that leaves no unit out) is claimed whole,
+    /// as before.
+    pub fn claimed_units(&self, claims: &[(PhysPage, u16)]) -> Vec<GuardOp> {
         let mut inner = self.lock();
         let Inner {
             pages: table,
@@ -1973,12 +2039,46 @@ impl GuardTable {
             watch,
             ..
         } = &mut *inner;
-        let mut ops = Vec::with_capacity(pages.len());
-        for &page in pages {
+        let mut ops = Vec::with_capacity(claims.len());
+        for &(page, mask) in claims {
+            if mask == 0 {
+                continue;
+            }
             let g = table.entry(page).or_insert_with(|| PageGuard::new(*sub));
             if g.protect == Protect::NoAccess {
                 continue;
             }
+            if g.protect == Protect::WriteGuard
+                && g.card
+                && g.watched == 0
+                && (g.part | mask) != ALL
+            {
+                let new = mask & !g.part;
+                if new == 0 {
+                    continue;
+                }
+                g.part |= new;
+                let hot = g.hot & new;
+                if hot != 0 {
+                    g.hot &= !hot;
+                    c.hot_units -= u64::from(hot.count_ones());
+                }
+                g.probe &= !new;
+                end_final(c, g, new, EndWhy::Claimed);
+                g.armed &= !new;
+                g.rest &= !new;
+                g.seq &= !new;
+                // The card may write these units: what was pushed there is
+                // no longer what the card holds.
+                g.hashed &= !new;
+                ops.push(GuardOp {
+                    page,
+                    units: new,
+                    to: Protect::NoAccess,
+                });
+                continue;
+            }
+            g.part = 0;
             g.card = true;
             if g.watched != 0 {
                 watch.c.claimed += 1;
@@ -2325,6 +2425,55 @@ impl GuardTable {
         })
     }
 
+    /// W41-2: the units the card claimed of a write-guarded page (no access
+    /// at every view while the page's other units are as
+    /// [`tracked_units`](GuardTable::tracked_units) says); 0 for any other
+    /// page (a no-access page is no-access whole).
+    pub fn part_units(&self, page: PhysPage) -> u16 {
+        self.lock().pages.get(&page).map_or(0, |g| g.part)
+    }
+
+    /// [`part_units`](GuardTable::part_units) of each of `pages`, in one
+    /// hold of the table's lock.
+    pub fn part_units_many(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| inner.pages.get(p).map_or(0, |g| g.part))
+            .collect()
+    }
+
+    /// W41-2: the units of `page` a touch of fetches: every unit of a
+    /// no-access page, the card's units of a write-guarded one, else none.
+    pub fn no_access_units(&self, page: PhysPage) -> u16 {
+        self.lock().pages.get(&page).map_or(0, |g| match g.protect {
+            Protect::NoAccess => ALL,
+            Protect::WriteGuard => g.part,
+            Protect::Open => 0,
+        })
+    }
+
+    /// W41-2: [`no_access_many`](GuardTable::no_access_many) for claims of
+    /// units: whether every unit of each claim is no-access now (so the
+    /// claim again changes nothing here). A whole claim asks the no-access
+    /// mirror only; a claim of some units looks at the page itself when the
+    /// mirror does not have it whole.
+    pub fn claimed_steady_many(&self, claims: &[(PhysPage, u16)]) -> Vec<bool> {
+        let pages: Vec<PhysPage> = claims.iter().map(|c| c.0).collect();
+        let mut out = self.no_access_many(&pages);
+        if claims.iter().zip(&out).any(|(c, &b)| !b && c.1 != ALL) {
+            let inner = self.lock();
+            for ((page, mask), b) in claims.iter().zip(out.iter_mut()) {
+                if !*b && *mask != ALL {
+                    *b = inner.pages.get(page).is_some_and(|g| {
+                        g.protect == Protect::WriteGuard && g.part & mask == *mask
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Wave 15B: bytes the no-access mirror holds, and its pages.
     pub fn nox_state(&self) -> (usize, usize) {
         let inner = self.lock();
@@ -2515,7 +2664,8 @@ impl GuardTable {
             // A page the title stored into lately (any unit faulted in the
             // hot window) is not write-once: none of it becomes final.
             let faulted = g.hist[..W].iter().fold(0u16, |a, h| a | h);
-            let mut m = mask & !g.watched & !g.fin.fin;
+            // W41-2: never the card's units of the page.
+            let mut m = mask & !g.watched & !g.fin.fin & !g.part;
             if faulted != 0 {
                 c.final_skipped_faulted += u64::from(m.count_ones());
                 continue;
@@ -2613,6 +2763,10 @@ impl GuardTable {
                 m_out.unguarded += u64::from(mask.count_ones());
                 continue;
             }
+            // W41-2: the card's units of the page are not guarded by us now.
+            let claimed = mask & g.part;
+            m_out.unguarded += u64::from(claimed.count_ones());
+            let mask = mask & !g.part;
             let watched = mask & g.watched;
             m_out.watched += u64::from(watched.count_ones());
             let mut m = mask & !g.watched;

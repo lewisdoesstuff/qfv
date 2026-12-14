@@ -155,7 +155,13 @@ const N: u32 = 12;
 ///
 /// Hot runs are left on 6 (claimed now) and 10 (not).
 fn scene() -> (Engine, Arc<Ops>) {
+    scene_4k(false)
+}
+
+/// [`scene`] with W41-2's 4 KiB claims `on` (`Engine::force_claim_4k`).
+fn scene_4k(on: bool) -> (Engine, Arc<Ops>) {
     let (e, ops, _) = engine(POOL);
+    e.force_claim_4k(on);
     back_pages_where(&e, N, |i| i != 8 && i != 11);
     e.claim_runs_old(
         &[whole(0), whole(1), whole(2), whole(3), whole(4), whole(9)],
@@ -240,11 +246,19 @@ fn claim_pages_are_the_distinct_written_pages_ascending() {
     assert!(claim_pages(&[]).is_empty());
 }
 
+/// Both ways of W41-2's switch: with 4 KiB claims, page 6's claim (`+0, 4`)
+/// owns unit 0 only, so its hot unit 1 stays hot and unlogged.
 #[test]
 fn the_page_claim_ends_in_the_state_of_the_old_claim() {
+    for on in [false, true] {
+        page_claim_is_the_old_claim(on);
+    }
+}
+
+fn page_claim_is_the_old_claim(on: bool) {
     let based = [pg(6)];
-    let (old, old_ops) = scene();
-    let (opt, opt_ops) = scene();
+    let (old, old_ops) = scene_4k(on);
+    let (opt, opt_ops) = scene_4k(on);
     assert_eq!(seen(&old, N), seen(&opt, N), "the two scenes start equal");
     let u_old = old.claim_runs_old(&claim(), E5, &based);
     let u_opt = opt.claim_runs_opt(&claim(), None, E5, &based);
@@ -271,17 +285,23 @@ fn the_page_claim_ends_in_the_state_of_the_old_claim() {
         s_opt.pushed.iter().all(|r| r.page != pg(2)),
         "claim ends the pushed runs"
     );
+    let hot_6 = run(6, 0x1000, 0x1000);
+    let hot = if on {
+        vec![hot_6, run(10, 0x2000, 0x1000)]
+    } else {
+        vec![run(10, 0x2000, 0x1000)]
+    };
+    assert_eq!(s_opt.hot, hot, "claimed hot runs logged");
     assert_eq!(
-        s_opt.hot,
-        vec![run(10, 0x2000, 0x1000)],
-        "claimed hot runs logged"
+        s_opt.log_pending.iter().any(|(r, _)| *r == hot_6),
+        !on,
+        "page 6's hot unit is logged only when its claim owns it"
     );
-    assert!(
-        s_opt
-            .log_pending
-            .iter()
-            .any(|(r, _)| *r == run(6, 0x1000, 0x1000))
-    );
+    if on {
+        // Page 7's claim (`+0x100, 0x10`) owns unit 0 only.
+        assert_eq!(s_opt.guards[7], Some((Protect::WriteGuard, 0xFFFE)));
+        assert_eq!(opt.guards.part_units(pg(7)), 1);
+    }
     assert!(!s_opt.hashes[6], "a based page waits for the card's hashes");
 }
 

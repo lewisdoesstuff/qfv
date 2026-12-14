@@ -2759,6 +2759,9 @@ pub(crate) mod tests {
         pub(crate) fn new(k: &'static Kit, slot: u64, ring: (u64, u32), guards: bool) -> Rig {
             let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
             let engine = Arc::new(Engine::new(Range::new(POOL_BASE, POOL_SIZE)));
+            // The rig's tests are of whole-page claims (their small write
+            // ranges stand for a page); W41-2's own turn 4 KiB claims on.
+            engine.force_claim_4k(false);
             engine.edit_ranges(|t| {
                 t.insert(
                     Range::new(POOL_BASE, POOL_SIZE),
