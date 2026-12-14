@@ -854,43 +854,47 @@ fn the_turns_on_the_pool_narrow_as_the_serial_walk() {
 #[test]
 fn several_batches_are_emitted_in_order_with_or_without_the_overlap() {
     for (begin, overlap, threads) in PAR_WAYS {
-        walk_par(begin, overlap, threads, || {
-            let (t, card) = setup();
-            card.hashing.store(true, Relaxed);
-            let n = tex_batch_max() * 2 + 22;
-            let xs: Vec<_> = (1..=n as u64)
-                .map(|k| {
-                    t.get_or_create(key(k), &plain(64, 64, RGBA8, 1), addr(k))
-                        .expect("create")
-                })
-                .collect();
-            let release = || {
-                for x in &xs {
-                    x.last_upload_frame.store(u32::MAX, Relaxed);
-                }
-                let marks: Vec<_> = xs
-                    .iter()
-                    .map(|x| (x.texture_id(), sub_range(x, 0)))
-                    .collect();
-                card.emits.lock().unwrap().clear();
-                t.on_release_with(&rec(), &marks, &mut Vec::new());
-                card.emits.lock().unwrap().clone()
-            };
-            let b = tex_batch_max();
-            assert_eq!(release(), vec![b, b, 22], "begin={begin} overlap={overlap}");
-            let staged = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
-            assert_eq!(staged(&card), n);
-            release();
-            assert_eq!(staged(&card), n, "unchanged: skipped");
-            card.digests.lock().unwrap().insert(0, 5);
-            release();
-            assert_eq!(staged(&card), 2 * n, "changed: staged again");
-            for x in &xs {
-                assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0], vec![0]]);
-            }
-            assert!(lock(&t.table).pending.is_empty());
-        });
+        several_batches(begin, overlap, threads);
     }
+}
+
+fn several_batches(begin: bool, overlap: bool, threads: usize) {
+    walk_par(begin, overlap, threads, || {
+        let (t, card) = setup();
+        card.hashing.store(true, Relaxed);
+        let n = tex_batch_max() * 2 + 22;
+        let xs: Vec<_> = (1..=n as u64)
+            .map(|k| {
+                t.get_or_create(key(k), &plain(64, 64, RGBA8, 1), addr(k))
+                    .expect("create")
+            })
+            .collect();
+        let release = || {
+            for x in &xs {
+                x.last_upload_frame.store(u32::MAX, Relaxed);
+            }
+            let marks: Vec<_> = xs
+                .iter()
+                .map(|x| (x.texture_id(), sub_range(x, 0)))
+                .collect();
+            card.emits.lock().unwrap().clear();
+            t.on_release_with(&rec(), &marks, &mut Vec::new());
+            card.emits.lock().unwrap().clone()
+        };
+        let b = tex_batch_max();
+        assert_eq!(release(), vec![b, b, 22], "begin={begin} overlap={overlap}");
+        let staged = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
+        assert_eq!(staged(&card), n);
+        release();
+        assert_eq!(staged(&card), n, "unchanged: skipped");
+        card.digests.lock().unwrap().insert(0, 5);
+        release();
+        assert_eq!(staged(&card), 2 * n, "changed: staged again");
+        for x in &xs {
+            assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0], vec![0]]);
+        }
+        assert!(lock(&t.table).pending.is_empty());
+    });
 }
 
 /// The ring runs out while several threads take turns: what was not
@@ -899,38 +903,63 @@ fn several_batches_are_emitted_in_order_with_or_without_the_overlap() {
 #[test]
 fn a_full_ring_under_parallel_turns_leaves_the_rest_pending_once() {
     for (begin, overlap, threads) in PAR_WAYS {
-        walk_par(begin, overlap, threads, || {
-            let (t, card) = setup();
-            card.hashing.store(true, Relaxed);
-            let xs: Vec<_> = (1..=12)
-                .map(|n| {
-                    t.get_or_create(key(n), &plain(256, 256, RGBA8, MIPS), addr(n))
-                        .expect("create")
-                })
-                .collect();
-            *card.ring_room.lock().unwrap() = Some(3);
-            let marks: Vec<_> = xs
-                .iter()
-                .map(|x| (x.texture_id(), sub_range(x, 0)))
-                .collect();
-            t.on_release_with(&rec(), &marks, &mut Vec::new());
-            let done = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
-            assert_eq!(done(&card), 3, "three fit");
-            assert!(card.ring_refusals.load(Relaxed) >= 1);
-            assert_eq!(lock(&t.table).pending.len(), 9, "the rest wait");
-            *card.ring_room.lock().unwrap() = None;
-            t.on_release_with(&rec(), &[], &mut Vec::new());
-            assert_eq!(done(&card), 12);
-            assert!(lock(&t.table).pending.is_empty());
-            for x in &xs {
-                assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0]], "once each");
-            }
-            assert_eq!(
-                card.violations.load(Relaxed),
-                0,
-                "no card call under `table`"
-            );
-        });
+        full_ring(begin, overlap, threads);
+    }
+}
+
+fn full_ring(begin: bool, overlap: bool, threads: usize) {
+    walk_par(begin, overlap, threads, || {
+        let (t, card) = setup();
+        card.hashing.store(true, Relaxed);
+        let xs: Vec<_> = (1..=12)
+            .map(|n| {
+                t.get_or_create(key(n), &plain(256, 256, RGBA8, MIPS), addr(n))
+                    .expect("create")
+            })
+            .collect();
+        *card.ring_room.lock().unwrap() = Some(3);
+        let marks: Vec<_> = xs
+            .iter()
+            .map(|x| (x.texture_id(), sub_range(x, 0)))
+            .collect();
+        t.on_release_with(&rec(), &marks, &mut Vec::new());
+        let done = |card: &FakeCard| card.uploads_to.lock().unwrap().len();
+        assert_eq!(done(&card), 3, "three fit");
+        assert!(card.ring_refusals.load(Relaxed) >= 1);
+        assert_eq!(lock(&t.table).pending.len(), 9, "the rest wait");
+        *card.ring_room.lock().unwrap() = None;
+        t.on_release_with(&rec(), &[], &mut Vec::new());
+        assert_eq!(done(&card), 12);
+        assert!(lock(&t.table).pending.is_empty());
+        for x in &xs {
+            assert_eq!(uploads_to(&card, image_of(x)), vec![vec![0]], "once each");
+        }
+        assert_eq!(
+            card.violations.load(Relaxed),
+            0,
+            "no card call under `table`"
+        );
+    });
+}
+
+/// Wave 40-5: big uncached class A turns taken on the walk's thread before
+/// the pool (`WC_UNNEST_TEST`: every turn, or every other one): batches are
+/// still emitted in order, each texture staged once and skipped by its own
+/// hash; a full ring still leaves the rest pending, each uploaded once.
+#[test]
+fn big_uncached_turns_before_the_pool_keep_the_batch_order_and_the_ring() {
+    for k in [1u8, 2] {
+        WC_UNNEST_TEST.with(|c| c.set(Some(k)));
+        let before = WC_UNNEST_RAN.with(std::cell::Cell::get);
+        for (begin, overlap, threads) in PAR_WAYS.into_iter().filter(|w| w.0 && w.2 > 1) {
+            several_batches(begin, overlap, threads);
+            full_ring(begin, overlap, threads);
+        }
+        WC_UNNEST_TEST.with(|c| c.set(None));
+        assert!(
+            WC_UNNEST_RAN.with(std::cell::Cell::get) > before,
+            "turns were taken before the pool (k={k})"
+        );
     }
 }
 

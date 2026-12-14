@@ -976,6 +976,12 @@ pub fn pool_stats() -> (u64, u64, u64) {
     )
 }
 
+/// Wave 40-5: whether a [`run_parallel`] from this thread would run inline
+/// at once (a pool worker, or the caller that holds the pool).
+pub fn in_pool() -> bool {
+    IN_POOL.with(std::cell::Cell::get)
+}
+
 /// The OS thread id of the [`run_parallel`] caller that holds the pool now
 /// (0: none).
 pub fn pool_owner() -> u32 {

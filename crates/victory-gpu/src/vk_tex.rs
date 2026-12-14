@@ -2147,6 +2147,20 @@ fn tex_par_begin_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_PAR_BEGIN").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_VK_CLASS_A_WC_SCRATCH` (Wave 40-5, on; `=0` off): a class A
+/// source in an uncached import (`victory_vk::mem::host_import::uncached_at`)
+/// is copied once into cached scratch with streaming loads and hashed and
+/// detiled there (`victory_vk::tex`), and a batch's turns over 4 MiB of such
+/// a source run on the walk's thread before the pool
+/// ([`Textures::run_batch_par`]), so their hash and copy get the pool.
+fn class_a_wc_scratch_on() -> bool {
+    crate::toggled!("VICTORY_VK_CLASS_A_WC_SCRATCH", on)
+}
+
+/// Wave 40-5: a turn whose uncached class A source asks this much or more
+/// runs before the batch's pool, on the walk's thread.
+const WC_UNNEST_MIN: u64 = 4 << 20;
+
 /// `VICTORY_VK_TEX_EMIT_OVERLAP` (vk-tex-hook-round2): with
 /// [`tex_par_begin_on`], a batch's card halves are recorded by the walk's
 /// thread while the pool runs the next batch's turns (on; `=0`: right after
@@ -2183,6 +2197,12 @@ thread_local! {
     static TEX_PAR_BEGIN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEX_EMIT_OVERLAP_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Wave 40-5: which of a batch's turns count as big uncached class A
+    /// ones (`run_batch_par`): 1 every one, 2 every other one (`None`: the
+    /// imports and [`WC_UNNEST_MIN`] say).
+    static WC_UNNEST_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// Turns this thread took before a batch's pool (Wave 40-5).
+    static WC_UNNEST_RAN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 struct TexHookStats {
@@ -2250,6 +2270,9 @@ struct TexHookStats {
     coal_back: AtomicU64,
     sup_same_bytes: AtomicU64,
     sup_eager_bytes: AtomicU64,
+    /// Wave 40-5: turns of big uncached class A textures taken on the
+    /// walk's thread before the batch's pool ([`Textures::run_batch_par`]).
+    wc_unnest: AtomicU64,
     last_ms: AtomicU64,
     hot: OnceLock<Mutex<HashMap<u32, HotTex>>>,
 }
@@ -2355,6 +2378,7 @@ static TEX_HOOK_STATS: TexHookStats = TexHookStats {
     coal_back: AtomicU64::new(0),
     sup_same_bytes: AtomicU64::new(0),
     sup_eager_bytes: AtomicU64::new(0),
+    wc_unnest: AtomicU64::new(0),
     last_ms: AtomicU64::new(0),
     hot: OnceLock::new(),
 };
@@ -2478,6 +2502,9 @@ impl TexHookStats {
         let coal_back = self.coal_back.swap(0, Relaxed);
         let sup_same_mb = self.sup_same_bytes.swap(0, Relaxed) >> 20;
         let sup_eager_mb = self.sup_eager_bytes.swap(0, Relaxed) >> 20;
+        let (wc_scratch_n, wc_scratch_bytes) = victory_vk::tex::take_wc_scratch();
+        let wc_unnest_n = self.wc_unnest.swap(0, Relaxed);
+        let (imp_cached, imp_uncached, imp_live) = victory_vk::mem::host_import::uncached_counts();
         let eager = &global().eager;
         let eager_now = [
             eager.staled_retry.load(Relaxed),
@@ -2592,6 +2619,11 @@ impl TexHookStats {
             coal_back,
             sup_same_mb,
             sup_eager_mb,
+            wc_scratch = class_a_wc_scratch_on(),
+            wc_scratch_n,
+            wc_scratch_mb = wc_scratch_bytes >> 20,
+            wc_unnest_n,
+            wc_imports = %format_args!("{imp_uncached}/{}/{imp_live}", imp_cached + imp_uncached),
             eager = %format_args!(
                 "on={} marked={} same={} asked={} staled={} staled_retry={} named={} skipped={} reask={} reasked={} queued={} index={} worker={}",
                 eager_super::on(),
@@ -6188,13 +6220,19 @@ impl Textures {
         }
         let n = items.len();
         let threads = n.min(tex_par_threads());
+        // Wave 40-5: big uncached class A turns go first, on this thread,
+        // when it is not in the pool itself (their nested `run_parallel`s
+        // then get the pool).
+        let unnest = threads > 1 && class_a_wc_scratch_on() && !victory_vk::mem::release::in_pool();
         // Largest first (the source bytes asked, as far as the walk can
         // tell before the turn: what `pending` had and the marks).
         let mut order: Vec<usize> = (0..n).collect();
+        let mut big_wc = vec![false; n];
         {
             let size: Vec<u64> = items
                 .iter()
-                .map(|(w, t)| {
+                .enumerate()
+                .map(|(i, (w, t))| {
                     let Some(t) = t else { return 0 };
                     let cur = t.texture();
                     let Some(src) = cur.desc.source.as_ref() else {
@@ -6208,7 +6246,15 @@ impl Textures {
                         .map(|s| s.1)
                         .sum();
                     let marked: u64 = w.ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
-                    (pend + marked).min(total)
+                    let size = (pend + marked).min(total);
+                    big_wc[i] = unnest
+                        && size >= WC_UNNEST_MIN
+                        && victory_vk::mem::host_import::uncached_at(src.address);
+                    #[cfg(test)]
+                    if let Some(k) = WC_UNNEST_TEST.with(std::cell::Cell::get) {
+                        big_wc[i] = unnest && (k == 1 || i % 2 == 0);
+                    }
+                    size
                 })
                 .collect();
             order.sort_by_key(|&i| std::cmp::Reverse(size[i]));
@@ -6278,6 +6324,26 @@ impl Textures {
                 .fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
             out
         };
+        let t_prep = std::time::Instant::now();
+        // Wave 40-5: the big uncached class A turns, biggest first, here;
+        // the pool takes the rest in the same order (what a full ring left
+        // unstarted stays unstarted, as in the pool).
+        if big_wc.iter().any(|&b| b) {
+            let (first, rest): (Vec<usize>, Vec<usize>) = order.iter().partition(|&&i| big_wc[i]);
+            for i in first {
+                if ring_full.load(Relaxed) {
+                    break;
+                }
+                let o = turn(i);
+                *lock(&outs[i]) = Some(o);
+                TEX_HOOK_STATS.wc_unnest.fetch_add(1, Relaxed);
+                #[cfg(test)]
+                WC_UNNEST_RAN.with(|c| c.set(c.get() + 1));
+            }
+            order = rest;
+        }
+        // Nothing left for the pool: its first thread's emit only.
+        let threads = threads.min(order.len().max(1));
         let job = |tid: usize, _nt: usize| {
             if tid == 0 {
                 let prev = std::mem::take(&mut *lock(&pending_emit));
@@ -6301,7 +6367,6 @@ impl Textures {
                 *lock(&outs[i]) = Some(o);
             }
         };
-        let t_prep = std::time::Instant::now();
         if threads > 1 {
             victory_vk::mem::release::run_parallel(threads, job);
         } else {
@@ -6522,6 +6587,7 @@ impl Textures {
         // takes effect from the next pump; a plain run reads the default).
         victory_vk::submit::set_pump_mem(crate::toggled!("VICTORY_VK_PUMP_MEM", on));
         victory_mem::guard::set_keep_open(crate::toggled!("VICTORY_VK_KEEP_OPEN", on));
+        victory_vk::tex::set_class_a_wc_scratch(class_a_wc_scratch_on());
         crate::vk_arenas::sync_ring_vram(d, cb, p);
         self.on_release_with(&rec, &p.dirty_textures, &mut p.uploads);
     }

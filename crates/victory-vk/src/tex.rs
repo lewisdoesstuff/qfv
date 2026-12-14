@@ -1184,6 +1184,244 @@ fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     r
 }
 
+/// Wave 40-5 (`VICTORY_VK_CLASS_A_WC_SCRATCH`, on; `=0` off): a class A
+/// source in an import whose memory type is not `HOST_CACHED`
+/// ([`crate::mem::host_import::uncached_at`]) is copied once into this
+/// thread's cached scratch with streaming loads, then hashed and detiled
+/// there (stripes cut at the same 64 KiB title pages: the same digests).
+/// victory-gpu sets it from its in-run A/B switch at each release.
+static CLASS_A_WC_SCRATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets [`CLASS_A_WC_SCRATCH`].
+pub fn set_class_a_wc_scratch(on: bool) {
+    CLASS_A_WC_SCRATCH.store(on, Ordering::Relaxed);
+}
+
+/// Wave 40-5: `[uploads, bytes]` copied into the scratch since the last
+/// [`take_wc_scratch`].
+static WC_SCRATCH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `(uploads, bytes)` of class A sources read through the scratch
+/// ([`CLASS_A_WC_SCRATCH`]) since the last call.
+pub fn take_wc_scratch() -> (u64, u64) {
+    (
+        WC_SCRATCH[0].swap(0, Ordering::Relaxed),
+        WC_SCRATCH[1].swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Where a class A title address's bytes are read: at `to + (va - base)`
+/// (the scratch they were copied into), or at the address itself
+/// ([`Rebase::NONE`]).
+#[derive(Clone, Copy, Debug)]
+struct Rebase {
+    base: u64,
+    to: usize,
+}
+
+impl Rebase {
+    const NONE: Rebase = Rebase { base: 0, to: 0 };
+
+    fn at(self, va: u64) -> usize {
+        self.to.wrapping_add(va.wrapping_sub(self.base) as usize)
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst` with streaming loads
+/// ([`crate::mem::bar::read_bar`]) in pieces cut at `src`'s 256 KiB
+/// boundaries: on the `vk-par` pool (up to 6 threads) from 1 MiB when `par`
+/// and this thread is not in the pool; else in turn on this thread (so
+/// `read_bar` never starts threads of its own from a pool job).
+///
+/// # Safety
+/// `len` bytes readable at `src` and writable at `dst`, not overlapping,
+/// nothing writing `dst` meanwhile.
+unsafe fn read_uncached(dst: *mut u8, src: *const u8, len: usize, par: bool) {
+    const CHUNK: usize = 256 << 10;
+    const PAR_MIN: usize = 1 << 20;
+    if len == 0 {
+        return;
+    }
+    let (s, d) = (src as usize, dst as usize);
+    let first = s / CHUNK;
+    let n = (s + len - 1) / CHUNK - first + 1;
+    // Piece `c`: `(offset, len)` from `src`.
+    let piece = move |c: usize| {
+        let from = ((first + c) * CHUNK).max(s);
+        let to = ((first + c + 1) * CHUNK).min(s + len);
+        (from - s, to - from)
+    };
+    if par && len >= PAR_MIN && !crate::mem::release::in_pool() {
+        crate::mem::release::run_parallel(n.min(6), |tid, nt| {
+            for c in tid * n / nt..(tid + 1) * n / nt {
+                let (o, l) = piece(c);
+                // SAFETY: the caller's; disjoint pieces of its ranges.
+                unsafe { crate::mem::bar::read_bar((d + o) as *mut u8, (s + o) as *const u8, l) };
+            }
+        });
+    } else {
+        for c in 0..n {
+            let (o, l) = piece(c);
+            // SAFETY: as above.
+            unsafe { crate::mem::bar::read_bar((d + o) as *mut u8, (s + o) as *const u8, l) };
+        }
+    }
+}
+
+/// Wave 40-5: one upload's class A source bytes in this thread's scratch
+/// (taken from [`SCRATCH`], given back on drop): byte `va - base` holds title
+/// byte `va`, for the subresources (or rectangles) copied so far; the rest
+/// is stale and never read.
+struct WcCopy {
+    buf: Vec<u8>,
+    base: u64,
+    size: u64,
+    /// Subresources copied whole.
+    copied: Vec<u32>,
+    bytes: u64,
+    par: bool,
+}
+
+impl WcCopy {
+    /// For a class A source at `base` of `size` bytes, as
+    /// [`CLASS_A_WC_SCRATCH`] and the imports say ([`Self::when`]).
+    fn for_source(base: u64, size: u64, ranges: impl Iterator<Item = Range>) -> Option<Self> {
+        let on = CLASS_A_WC_SCRATCH.load(Ordering::Relaxed);
+        Self::when(
+            on,
+            || crate::mem::host_import::uncached_at(base),
+            base,
+            size,
+            ranges,
+        )
+    }
+
+    /// A copy when `on`, the jobs' `ranges` all lie inside the source, the
+    /// texture fits [`SCRATCH_KEEP`], the source is `uncached` and its bytes
+    /// are all committed; `None` otherwise (read in place, as before).
+    fn when(
+        on: bool,
+        uncached: impl FnOnce() -> bool,
+        base: u64,
+        size: u64,
+        mut ranges: impl Iterator<Item = Range>,
+    ) -> Option<Self> {
+        if !on {
+            return None;
+        }
+        let end = base.checked_add(size)?;
+        let fits = size > 0
+            && size as usize <= SCRATCH_KEEP
+            && ranges.all(|r| base <= r.start && r.start <= r.end && r.end <= end);
+        if !(fits && uncached() && committed_span(base, size)) {
+            return None;
+        }
+        Some(Self::new(base, size, true))
+    }
+
+    fn new(base: u64, size: u64, par: bool) -> Self {
+        WcCopy {
+            buf: Vec::new(),
+            base,
+            size,
+            copied: Vec::new(),
+            bytes: 0,
+            par,
+        }
+    }
+
+    /// The thread's scratch, taken at the first copy (an upload that reads
+    /// nothing whole, e.g. only narrowed stripes, never takes it).
+    fn grab(&mut self) {
+        if self.buf.len() >= self.size as usize {
+            return;
+        }
+        let mut buf = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        crate::mem::hostmem::scratch_taken(buf.capacity());
+        if buf.len() < self.size as usize {
+            // Zeroed pages the OS hands out lazily: only touched bytes cost.
+            buf = vec![0u8; self.size as usize];
+        }
+        self.buf = buf;
+    }
+
+    fn rebase(&self) -> Rebase {
+        Rebase {
+            base: self.base,
+            to: self.buf.as_ptr() as usize,
+        }
+    }
+
+    fn has(&self, index: u32) -> bool {
+        self.copied.contains(&index)
+    }
+
+    /// Copies title bytes `va..va + len` (inside the source) into place.
+    /// False (nothing copied) outside it.
+    fn copy_span(&mut self, va: u64, len: usize) -> bool {
+        let Some(off) = va.checked_sub(self.base) else {
+            return false;
+        };
+        if off.checked_add(len as u64).is_none_or(|e| e > self.size) {
+            return false;
+        }
+        self.grab();
+        // SAFETY: `for_source`: the source's `size` bytes are committed
+        // class A title memory at their own address; `off + len <= size <=
+        // buf.len()`; different allocations.
+        unsafe {
+            read_uncached(
+                self.buf.as_mut_ptr().add(off as usize),
+                va as usize as *const u8,
+                len,
+                self.par,
+            )
+        };
+        self.bytes += len as u64;
+        true
+    }
+
+    /// Subresource `index` (its title `range`), copied once.
+    fn ensure(&mut self, index: u32, range: Range) -> bool {
+        if self.has(index) {
+            return true;
+        }
+        let ok = self.copy_span(range.start, (range.end - range.start) as usize);
+        if ok {
+            self.copied.push(index);
+        }
+        ok
+    }
+
+    /// Whether the scratch is taken ([`Self::bytes`] may be called).
+    fn taken(&self) -> bool {
+        self.buf.len() >= self.size as usize
+    }
+
+    /// The source's `size` bytes as the layout reads them (see the type).
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.size as usize]
+    }
+}
+
+impl Drop for WcCopy {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            WC_SCRATCH[0].fetch_add(1, Ordering::Relaxed);
+            WC_SCRATCH[1].fetch_add(self.bytes, Ordering::Relaxed);
+        }
+        let v = std::mem::take(&mut self.buf);
+        // Nothing taken: the thread's scratch was never touched.
+        if v.capacity() == 0 {
+            return;
+        }
+        if v.len() <= SCRATCH_KEEP {
+            crate::mem::hostmem::scratch_kept(v.capacity());
+            SCRATCH.with(|s| *s.borrow_mut() = v);
+        }
+    }
+}
+
 /// One subresource on its way into the ring, or one dirty rectangle of it
 /// (vk-dirty-stripe-upload: a partial subresource is several jobs with the
 /// same `index`, consecutive).
@@ -1693,6 +1931,40 @@ unsafe fn hash_stripes(n: usize, at: impl Fn(usize) -> (usize, usize) + Sync, ou
 /// # Safety
 /// `range` is class A (or C) title memory readable at its own address.
 unsafe fn class_a_digest(range: Range, out: &mut Vec<u64>) -> u64 {
+    // SAFETY: the caller's contract.
+    unsafe { class_a_digest_in(range, Rebase::NONE, out) }
+}
+
+/// [`class_a_digest`] of subresource `index` (its title `range`), read in
+/// `wc`'s scratch when there is one (copied there first, once).
+///
+/// # Safety
+/// As [`class_a_digest`].
+unsafe fn class_a_digest_wc(
+    wc: &mut Option<WcCopy>,
+    index: u32,
+    range: Range,
+    out: &mut Vec<u64>,
+) -> u64 {
+    if let Some(w) = wc.as_mut()
+        && w.ensure(index, range)
+    {
+        // SAFETY: the scratch holds the subresource's bytes (`ensure`).
+        return unsafe { class_a_digest_in(range, w.rebase(), out) };
+    }
+    // SAFETY: the caller's contract.
+    unsafe { class_a_digest(range, out) }
+}
+
+/// [`class_a_digest`] with the bytes read where `at` puts them (Wave 40-5:
+/// the scratch a [`WcCopy`] made): the stripes are cut at the title
+/// addresses all the same, so the digest and the stripe hashes are the
+/// title's.
+///
+/// # Safety
+/// `at.at(va)` is readable for every byte `va` of `range`, and nothing
+/// writes it meanwhile.
+unsafe fn class_a_digest_in(range: Range, at: Rebase, out: &mut Vec<u64>) -> u64 {
     let n = stripe_hash::stripe_count(range);
     // SAFETY: the caller's contract; every stripe is inside `range`.
     unsafe {
@@ -1700,7 +1972,7 @@ unsafe fn class_a_digest(range: Range, out: &mut Vec<u64>) -> u64 {
             n,
             |i| {
                 let (a, l) = stripe_at(range, i);
-                (a as usize, l)
+                (at.at(a), l)
             },
             out,
         )
@@ -1878,6 +2150,17 @@ pub fn prepare_upload_ring_planned(
     let is_bar = !class_b && engine.home_class(src.address) == Some(victory_mem::Class::CardArena);
     // Class C: no hashing (its bytes are read across the bus; unchanged).
     let plan = plan.filter(|_| !is_bar && !jobs.is_empty());
+    // Wave 40-5: a class A source the CPU reads uncached, copied into the
+    // scratch as its bytes are first needed (hash or detile).
+    let mut wc = if class_b || is_bar || jobs.is_empty() {
+        None
+    } else {
+        WcCopy::for_source(
+            src.address,
+            shape.layout.size,
+            jobs.iter().map(|j| j.sub.range),
+        )
+    };
     let mut hash_skipped: Vec<u32> = Vec::new();
     let mut hash_skipped_bytes = 0u64;
     let mut new_hashes: Vec<(u32, u64)> = Vec::new();
@@ -2007,7 +2290,7 @@ pub fn prepare_upload_ring_planned(
                 digests[ji] = Some(match narrowed {
                     Some(d) => d,
                     // SAFETY: class A title memory at its own address.
-                    None => unsafe { class_a_digest(range, &mut buf) },
+                    None => unsafe { class_a_digest_wc(&mut wc, job.index, range, &mut buf) },
                 });
                 if keep(job) {
                     keep_stripes[ji] = Some(buf.clone());
@@ -2255,7 +2538,8 @@ pub fn prepare_upload_ring_planned(
             // `Fused` reads it for the hash first; `CopyOnly` doesn't.
             if !job.prehashed && fuse.is_some_and(|p| p.mode == HashMode::Fused) {
                 // SAFETY: class A title memory at its own address.
-                fused[ji] = Some(unsafe { class_a_digest(job.sub.range, &mut buf) });
+                fused[ji] =
+                    Some(unsafe { class_a_digest_wc(&mut wc, job.index, job.sub.range, &mut buf) });
             } else {
                 continue;
             }
@@ -2283,11 +2567,29 @@ pub fn prepare_upload_ring_planned(
             skip.iter_mut().for_each(|s| *s = true);
             Ok(())
         } else if any_cpu {
-            // SAFETY: class A title memory at its own address (the
-            // module's contract), `size` bytes of the texture it is, all
-            // committed (checked above).
-            let tiled = unsafe { title_bytes(src.address, size) };
-            detile_all(&shape, tiled, &jobs, &staged, &skip)
+            // Wave 40-5: what is detiled is copied into the scratch first
+            // (once): whole subresources, or a rectangle's blocks.
+            let in_scratch = wc.as_mut().is_some_and(|w| {
+                jobs.iter()
+                    .zip(&skip)
+                    .filter(|(_, sk)| !**sk)
+                    .all(|(job, _)| match &job.rect {
+                        Some((r, geo)) if !w.has(job.index) => r
+                            .segments(geo)
+                            .all(|(o, len)| w.copy_span(job.sub.range.start + o, len as usize)),
+                        _ => w.ensure(job.index, job.sub.range),
+                    })
+            });
+            match wc.as_ref().filter(|w| in_scratch && w.taken()) {
+                Some(w) => detile_all(&shape, w.bytes(), &jobs, &staged, &skip),
+                None => {
+                    // SAFETY: class A title memory at its own address (the
+                    // module's contract), `size` bytes of the texture it is,
+                    // all committed (checked above).
+                    let tiled = unsafe { title_bytes(src.address, size) };
+                    detile_all(&shape, tiled, &jobs, &staged, &skip)
+                }
+            }
         } else {
             Ok(())
         }
@@ -5781,5 +6083,243 @@ mod narrow_tests {
         assert_eq!((d, read), (d2, 0));
         // Another cut (a stale stripe count): no narrowed digest.
         assert!(narrow(range, &whole2[1..], &[mark]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod wc_scratch_tests {
+    //! Wave 40-5: a class A source copied into the scratch
+    //! ([`WcCopy`], [`read_uncached`]) hashes as the title's own bytes.
+    use super::*;
+
+    fn bytes(n: usize, seed: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| ((i.wrapping_mul(2654435761) >> 7) ^ seed ^ (i >> 13)) as u8)
+            .collect()
+    }
+
+    fn range_at(b: &[u8], from: usize, len: usize) -> Range {
+        let start = b.as_ptr() as u64 + from as u64;
+        Range {
+            start,
+            end: start + len as u64,
+        }
+    }
+
+    /// `range`'s digest and stripes read at its own address, and read from
+    /// a copy of `title` (whose byte 0 is title address `base`) placed at
+    /// byte `shift` of another buffer.
+    fn both(title: &[u8], range: Range, shift: usize) -> ((u64, Vec<u64>), (u64, Vec<u64>)) {
+        let base = title.as_ptr() as u64;
+        let mut copy = vec![0u8; title.len() + shift];
+        copy[shift..].copy_from_slice(title);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        // SAFETY: `range` lies in `title`, a live buffer of the test.
+        let da = unsafe { class_a_digest(range, &mut a) };
+        let at = Rebase {
+            base,
+            to: copy.as_ptr() as usize + shift,
+        };
+        // SAFETY: byte `va - base` of the copy's tail is title byte `va`.
+        let db = unsafe { class_a_digest_in(range, at, &mut b) };
+        ((da, a), (db, b))
+    }
+
+    #[test]
+    fn vk_cpu_wc_rebased_stripe_digests_are_the_titles() {
+        // Over 16 stripes (the hash's threaded cut) and under; starts and
+        // ends off the 64 KiB pages; copies at odd alignments.
+        let title = bytes(20 * PAGE as usize + 4321, 0x3C);
+        let p = PAGE as usize;
+        for (from, len) in [
+            (0, title.len()),
+            (1, 17 * p + 3),
+            (7, 3 * p),
+            (p - 1, 2),
+            (p + 13, 18 * p + 999),
+            (5 * p, p),
+            (333, 100),
+        ] {
+            let range = range_at(&title, from, len);
+            for shift in [0usize, 1, 3, 16, 63, 4097] {
+                let ((da, a), (db, b)) = both(&title, range, shift);
+                assert_eq!(a, b, "stripes from={from} len={len} shift={shift}");
+                assert_eq!(da, db, "digest from={from} len={len} shift={shift}");
+                assert_eq!(a.len(), stripe_hash::stripe_count(range));
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_wc_rebased_changes_mark_the_same_stripes() {
+        // A byte changed: the same stripes differ from the old ones whether
+        // read in place or from the copy (the dirty mask is the same).
+        let mut title = bytes(9 * PAGE as usize + 77, 0x11);
+        let range = range_at(&title, 5, title.len() - 9);
+        let ((_, old), _) = both(&title, range, 0);
+        let marks = [
+            6usize,
+            PAGE as usize - 1,
+            PAGE as usize,
+            4 * PAGE as usize + 3,
+        ];
+        for at in marks {
+            title[at] ^= 0xA5;
+        }
+        let ((da, now_a), (db, now_b)) = both(&title, range, 9);
+        assert_eq!((da, &now_a), (db, &now_b));
+        let changed =
+            |now: &[u64]| -> Vec<usize> { (0..now.len()).filter(|&i| now[i] != old[i]).collect() };
+        assert_eq!(changed(&now_a), changed(&now_b));
+        // The stripes over the changed bytes (cut at the title's own pages).
+        let mut want: Vec<usize> = marks
+            .iter()
+            .map(|&at| ((title.as_ptr() as u64 + at as u64) / PAGE - range.start / PAGE) as usize)
+            .collect();
+        want.dedup();
+        assert_eq!(changed(&now_a), want);
+        // The narrowed digest over the copy is the in-place one too.
+        let dirty = [Range {
+            start: range.start + PAGE,
+            end: range.start + PAGE + 1,
+        }];
+        let base = title.as_ptr() as u64;
+        let copy = title.clone();
+        let at = Rebase {
+            base,
+            to: copy.as_ptr() as usize,
+        };
+        let narrow = |rb: Rebase| {
+            let mut out = Vec::new();
+            // SAFETY: `rb` reads `title` or its copy, live buffers.
+            let r = unsafe {
+                narrow_digest(
+                    range.end - range.start,
+                    stripe_hash::stripe_count(range),
+                    &old,
+                    &dirty,
+                    |i| {
+                        let (a, l) = stripe_at(range, i);
+                        (a, a + l as u64)
+                    },
+                    |i| {
+                        let (a, l) = stripe_at(range, i);
+                        (rb.at(a), l)
+                    },
+                    &mut out,
+                )
+            };
+            (r, out)
+        };
+        assert_eq!(narrow(Rebase::NONE), narrow(at));
+    }
+
+    #[test]
+    fn vk_cpu_wc_read_uncached_copies_every_byte() {
+        let src = bytes(3 * (1 << 20) + 4096, 0x77);
+        for len in [
+            0usize,
+            1,
+            15,
+            63,
+            64,
+            65,
+            (256 << 10) - 1,
+            (256 << 10) + 17,
+            (1 << 20) + 33,
+            3 << 20,
+        ] {
+            for s_off in [0usize, 1, 15, 17, 63] {
+                for d_off in [0usize, 3] {
+                    for par in [false, true] {
+                        let mut dst = vec![0xEEu8; len + d_off + 8];
+                        // SAFETY: `len` bytes of `src` from `s_off` (inside
+                        // it) into `dst` from `d_off` (inside it).
+                        unsafe {
+                            read_uncached(
+                                dst.as_mut_ptr().add(d_off),
+                                src.as_ptr().add(s_off),
+                                len,
+                                par,
+                            )
+                        };
+                        assert_eq!(
+                            &dst[d_off..d_off + len],
+                            &src[s_off..s_off + len],
+                            "len={len} s_off={s_off} d_off={d_off} par={par}"
+                        );
+                        assert!(dst[..d_off].iter().all(|&b| b == 0xEE));
+                        assert!(dst[d_off + len..].iter().all(|&b| b == 0xEE));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vk_cpu_wc_copy_holds_the_titles_bytes_at_their_offsets() {
+        let title = bytes(4 * PAGE as usize + 300, 0x42);
+        let base = title.as_ptr() as u64;
+        let size = title.len() as u64;
+        let sub = range_at(&title, PAGE as usize + 7, 2 * PAGE as usize);
+        let mut w = WcCopy::when(true, || true, base, size, [sub].into_iter()).expect("a copy");
+        assert!(!w.taken());
+        assert!(w.ensure(3, sub));
+        assert!(w.has(3) && w.taken());
+        // Copied once: a second ask reads nothing.
+        assert!(w.ensure(3, sub));
+        assert_eq!(w.bytes, sub.end - sub.start);
+        let (s, e) = ((sub.start - base) as usize, (sub.end - base) as usize);
+        assert_eq!(&w.bytes()[s..e], &title[s..e]);
+        assert_eq!(w.bytes().len(), title.len());
+        // A span outside the source is refused, nothing copied.
+        assert!(!w.copy_span(base + size - 4, 8));
+        assert!(!w.copy_span(base - 1, 4));
+        assert_eq!(w.bytes, sub.end - sub.start);
+        // The digest over the copy is the title's.
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        // SAFETY: `sub` lies in `title`; the copy holds it.
+        let (da, db) = unsafe {
+            (
+                class_a_digest(sub, &mut a),
+                class_a_digest_in(sub, w.rebase(), &mut b),
+            )
+        };
+        assert_eq!((da, a), (db, b));
+    }
+
+    #[test]
+    fn vk_cpu_wc_off_or_cached_or_outside_reads_in_place() {
+        let title = bytes(2 * PAGE as usize, 0x01);
+        let base = title.as_ptr() as u64;
+        let size = title.len() as u64;
+        let sub = range_at(&title, 0, PAGE as usize);
+        // `=0`: never a copy, the source's memory never asked about.
+        let asked = std::cell::Cell::new(false);
+        let off = WcCopy::when(
+            false,
+            || {
+                asked.set(true);
+                true
+            },
+            base,
+            size,
+            [sub].into_iter(),
+        );
+        assert!(off.is_none() && !asked.get());
+        // A cached import: in place.
+        assert!(WcCopy::when(true, || false, base, size, [sub].into_iter()).is_none());
+        // A job reaching past the source: in place.
+        let past = Range {
+            start: sub.start,
+            end: base + size + 1,
+        };
+        assert!(WcCopy::when(true, || true, base, size, [sub, past].into_iter()).is_none());
+        // Empty, or bigger than the kept scratch: in place.
+        assert!(WcCopy::when(true, || true, base, 0, std::iter::empty()).is_none());
+        let huge = SCRATCH_KEEP as u64 + 1;
+        assert!(WcCopy::when(true, || true, base, huge, std::iter::empty()).is_none());
+        // On, uncached, inside: a copy.
+        assert!(WcCopy::when(true, || true, base, size, [sub].into_iter()).is_some());
     }
 }

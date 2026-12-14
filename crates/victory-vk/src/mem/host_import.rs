@@ -30,6 +30,50 @@ pub fn keep_imports() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_KEEP_ARENAS").is_ok_and(|v| v == "1"))
 }
 
+/// Wave 40-5: the live imports whose memory type has no `HOST_CACHED`
+/// (`[start, end)`, a handful). Run 2342: every class A import took type 2
+/// (`HOST_VISIBLE | HOST_COHERENT`, heap 1), and its texture sources hashed
+/// at ~0.7 GB/s a thread against ~15 GB/s for cached RAM. xmem gives the
+/// title's pages the host's protection bits only (`HOST_PROTECTION`,
+/// 0x1ff: no `PAGE_WRITECOMBINE` or `PAGE_NOCACHE`), so `VirtualQuery`
+/// cannot tell; the import's memory type is the only mark there is.
+static UNCACHED: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+/// Imports made, all-time: `[cached, uncached]`.
+static MADE: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Whether `at` lies in a live import whose memory type is not
+/// `HOST_CACHED` (Wave 40-5: such a class A source is copied once with
+/// streaming loads before it is hashed and detiled). One read lock and a
+/// scan of a few ranges.
+pub fn uncached_at(at: u64) -> bool {
+    UNCACHED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(s, e)| s <= at && at < e)
+}
+
+/// `(cached, uncached)` imports made since the start, and the uncached ones
+/// live now.
+pub fn uncached_counts() -> (u64, u64, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let live = UNCACHED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    (MADE[0].load(Relaxed), MADE[1].load(Relaxed), live)
+}
+
+fn uncached_forget(range: Range) {
+    UNCACHED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(s, e)| (s, e) != (range.start, range.end));
+}
+
 impl HostImport {
     /// Imports `[ptr, ptr + len)`. Nothing is copied; the title keeps writing
     /// it. `ptr` and `len` must be multiples of the import alignment (`Other`
@@ -178,6 +222,19 @@ impl HostImport {
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
+        let cached = dev.mem.memory_types[ty as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_CACHED);
+        MADE[usize::from(!cached)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !cached {
+            let end = ptr as u64 + len;
+            let mut u = UNCACHED
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A range made again at the same place replaces the old one.
+            u.retain(|&(s, e)| e <= ptr as u64 || end <= s);
+            u.push((ptr as u64, end));
+        }
         Ok(HostImport {
             arena,
             memory,
@@ -189,6 +246,7 @@ impl HostImport {
 
     /// Hands the import to the retire queue (freed after `last`).
     pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
+        uncached_forget(self.range);
         let device = dev.device.clone();
         let (buffer, memory) = (self.buffer, self.memory);
         // Runs 1120-1124's A/B: a freed import's card address may still be
@@ -216,6 +274,7 @@ impl HostImport {
 
     /// Frees it now (the caller knows the card is done: tests, teardown).
     pub fn destroy(self, dev: &Device) {
+        uncached_forget(self.range);
         crate::vram::sys_freed(self.memory);
         // SAFETY: ours; the caller knows the card is done with both.
         unsafe {
